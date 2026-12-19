@@ -1916,7 +1916,7 @@ async fn unqualified_claude_delegations_never_start_a_process() {
 fn claude_candidate() -> omgui_harness::qualification::CandidateGuard {
     use omgui_harness::qualification::{ALL, Os, Profile, Versions, install_candidate};
     install_candidate(Profile {
-        harness: "claude-code", agent: None, os: Os::current(), versions: Versions::Exact("2.1.346 (Claude Code)"),
+        harness: "claude-code", agent: None, os: Os::current(), versions: Versions::Exact("2.1.346 (Claude Code)".into()),
         target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (test)",
     })
 }

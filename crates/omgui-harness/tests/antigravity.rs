@@ -972,7 +972,7 @@ async fn an_unverified_release_advertises_only_ask_until_a_candidate_qualifies_i
     }
 
     let _candidate = qualification::install_candidate(Profile {
-        harness: HARNESS, agent: None, os: Os::current(), versions: Versions::Exact("1.6.1"),
+        harness: HARNESS, agent: None, os: Os::current(), versions: Versions::Exact("1.6.1".into()),
         target: &AccessLevel::ALL, caller: true, auto_approval: true, usage: false, evidence: "#1294 (test)",
     });
     let dir = tempfile::tempdir().unwrap();
@@ -1051,7 +1051,7 @@ fn fixture_161() -> serde_json::Value {
 fn candidate_161() -> omgui_harness::qualification::CandidateGuard {
     use omgui_harness::qualification::{ALL, Os, Profile, Versions, install_candidate};
     install_candidate(Profile {
-        harness: "antigravity", agent: None, os: Os::current(), versions: Versions::Exact("1.6.1"),
+        harness: "antigravity", agent: None, os: Os::current(), versions: Versions::Exact("1.6.1".into()),
         target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (test)",
     })
 }

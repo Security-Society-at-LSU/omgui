@@ -334,7 +334,7 @@ server.serve_forever()
 
     fn candidate() -> qualification::CandidateGuard {
         qualification::install_candidate(Profile {
-            harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact(VERSION),
+            harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact(VERSION.into()),
             target: ACCESS, caller: true, auto_approval: false, usage: false, evidence: "#1295 (test)",
         })
     }

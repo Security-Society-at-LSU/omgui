@@ -239,7 +239,7 @@ fn every_verified_patch_reads_the_fixture_identically() {
 fn candidate_161() -> crate::qualification::CandidateGuard {
     crate::qualification::install_candidate(crate::qualification::Profile {
         harness: "antigravity", agent: None, os: crate::qualification::Os::current(),
-        versions: crate::qualification::Versions::Exact("1.6.1"),
+        versions: crate::qualification::Versions::Exact("1.6.1".into()),
         target: crate::qualification::ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (test)",
     })
 }

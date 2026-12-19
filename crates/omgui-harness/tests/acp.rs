@@ -294,7 +294,7 @@ const OPENCODE_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::As
 
 fn opencode_candidate() -> CandidateGuard {
     qualification::install_candidate(Profile {
-        harness: "acp", agent: Some("opencode"), os: Os::current(), versions: Versions::Exact(OPENCODE_VERSION),
+        harness: "acp", agent: Some("opencode"), os: Os::current(), versions: Versions::Exact(OPENCODE_VERSION.into()),
         target: OPENCODE_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1293 (test)",
     })
 }
@@ -385,7 +385,11 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
     assert_eq!(fake.args(), ["acp"]);
     let env = fake.env();
     let content: serde_json::Value = serde_json::from_str(env.get("OPENCODE_CONFIG_CONTENT").expect("the permission config")).unwrap();
-    assert_eq!(content["permission"], serde_json::json!({"edit":"deny","bash":"deny","webfetch":"deny","external_directory":"deny"}));
+    assert_eq!(content["permission"], serde_json::json!({
+        "*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow", "todowrite": "allow",
+        "edit": "deny", "bash": "deny", "webfetch": "deny", "websearch": "deny", "external_directory": "deny",
+        "task": "deny", "doom_loop": "deny", "mcp_*": "deny", "loa_*": "deny"
+    }));
     let root = private.join("opencode");
     for (key, value) in [("OPENCODE_CONFIG_DIR", root.join("config")), ("XDG_CONFIG_HOME", root.join("config")), ("XDG_DATA_HOME", root.join("data")), ("XDG_STATE_HOME", root.join("state")), ("XDG_CACHE_HOME", root.join("cache")), ("TMP", root.join("tmp")), ("TEMP", root.join("tmp")), ("TMPDIR", root.join("tmp"))] {
         assert_eq!(std::path::Path::new(env.get(key).unwrap_or_else(|| panic!("{key} is set"))), value, "{key}");
@@ -430,9 +434,16 @@ async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_ver
         (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()), (attr::NATIVE_ID, "native-1".into()),
         (attr::DELEGATED_ACCESS, "read-only".into()),
     ];
-    DomWriter::new(&*sink).insert(omgui_core_api::DOCUMENT, K::Session, attrs, "").unwrap();
+    let writer = DomWriter::new(&*sink);
+    let root = writer.insert(omgui_core_api::DOCUMENT, K::Session, attrs, "").unwrap();
+    let dom = sink.dom();
+    let live = Arc::new(WatchSink { inner: MemorySink::from_dom(dom.clone()), ..Default::default() });
     let config = SessionConfig { session_id: "app-8".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
-    let error = adapter.resume(config, &sink.dom(), Arc::new(WatchSink::default())).await.err().expect("a changed version fails closed");
+    let error = match adapter.resume(config, &dom, live).await {
+        Ok(_) => panic!("a changed version fails closed"),
+        Err(error) => error,
+    };
+    assert_eq!(dom.root().map(|node| node.id), Some(root));
     assert_eq!(error.code, Errc::Unsupported);
     assert!(error.message.contains("target_access_unsupported") && error.message.contains("ACP 1.19.7"), "{}", error.message);
     assert!(fake.received().iter().any(|frame| frame["method"] == "initialize"), "the version is checked at the handshake");
@@ -471,7 +482,7 @@ async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant(
     let cancelled = sent.iter().find(|frame| frame["id"] == "p1").expect("the agent gets a cancelled outcome");
     assert_eq!(cancelled["result"]["outcome"], serde_json::json!({"outcome": "cancelled"}));
     assert!(sent.iter().any(|frame| frame["method"] == "session/cancel"));
-    let error = session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], reason: None, by: "owner".into() }).await.err().expect("the cancelled decision cannot be granted");
+    let error = session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], reason: None, by: "owner".into() }).await.expect_err("the cancelled decision cannot be granted");
     assert_eq!(error.code, Errc::NotFound);
     assert!(fake.received().iter().all(|frame| frame["id"] != "p1" || frame["result"]["outcome"].get("optionId").is_none()));
     session.shutdown().await.unwrap();
@@ -486,7 +497,6 @@ async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
 > {{"jsonrpc":"2.0","id":{{{{new}}}},"result":{{"sessionId":"native-1"}}}}
 < session/prompt prompt
 > {{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"native-1","toolCall":{{"toolCallId":"c1","name":"edit","title":"Edit note.txt","rawInput":{{"filePath":"note.txt","content":"changed"}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}}}
-< p1
 exit 0
 "#);
     let _guard = opencode_candidate();
@@ -501,7 +511,7 @@ exit 0
     session.wait_closed().await;
     let dom = sink.inner.dom();
     assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")));
-    let error = session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], reason: None, by: "owner".into() }).await.err().expect("a closed turn grants nothing");
+    let error = session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], reason: None, by: "owner".into() }).await.expect_err("a closed turn grants nothing");
     assert_eq!(error.code, Errc::NotFound);
     let _ = session.shutdown().await;
 }

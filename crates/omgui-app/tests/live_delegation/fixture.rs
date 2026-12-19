@@ -6,6 +6,7 @@ use omgui_app::{
 };
 use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
 use omgui_bus_api::NodeKey;
+use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_harness::{Answer, Capabilities, Prompt, SessionConfig};
 use omgui_core::{attr, CallStatus, DecisionStatus, Dom, Draft, ElementKind, MessageStatus, PatchSink, TurnStatus, Value};
 use omgui_core_api::{answer, DecisionKind};
@@ -91,7 +92,9 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop {
         harness: case.harness.id(),
         agent: None,
         os: Os::current(),
-        versions: Versions::Exact(Box::leak(version.to_owned().into_boxed_str())),
+        versions: Versions::Exact(version.to_owned().into()),
+        target: if case.harness == Harness::Codex { CODEX_TARGET } else { &AccessLevel::ALL[..] },
+        caller: true,
         auto_approval: antigravity,
         usage: antigravity,
         evidence: "#1294 live candidate",

@@ -30,9 +30,9 @@ pub struct Profile {
     pub evidence: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Versions {
-    Exact(&'static str),
+    Exact(std::borrow::Cow<'static, str>),
     Range { min: (u64, u64, u64), below: (u64, u64, u64) },
 }
 
@@ -55,8 +55,8 @@ pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::A
 // caller is true for these rows because caller access was governed by interop settings and approval-mode
 // ceilings before the registry existed; keep that behaviour when a consumer gates caller injection.
 static SHIPPED: &[Profile] = &[
-    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact("2.1.346 (Claude Code)"), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
-    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact("codex-cli 0.177.3"), target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.346 (Claude Code)")), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("codex-cli 0.177.3")), target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
@@ -138,9 +138,9 @@ pub fn qualify_on(os: Os, harness: &str, agent: Option<&str>, version: &str) -> 
 }
 
 fn matches_version(versions: &Versions, version: &str) -> bool {
-    match *versions {
-        Versions::Exact(line) => line == version,
-        Versions::Range { min, below } => parse_range_version(version).is_some_and(|found| found >= min && found < below),
+    match versions {
+        Versions::Exact(line) => line.as_ref() == version,
+        Versions::Range { min, below } => parse_range_version(version).is_some_and(|found| found >= *min && found < *below),
     }
 }
 
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn candidate_profiles_qualify_until_dropped() {
         let profile = || Profile {
-            harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact("codex-cli 0.172.0"),
+            harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact("codex-cli 0.172.0".into()),
             target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "test",
         };
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));

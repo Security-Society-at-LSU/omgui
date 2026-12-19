@@ -108,8 +108,8 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
 fn verified_window() -> ((u64, u64, u64), (u64, u64, u64)) {
     let profile = crate::qualification::shipped(crate::qualification::Os::current(), "antigravity", None)
         .expect("Antigravity has a shipped qualification profile");
-    match profile.versions {
-        crate::qualification::Versions::Range { min, below } => (min, below),
+    match &profile.versions {
+        crate::qualification::Versions::Range { min, below } => (*min, *below),
         crate::qualification::Versions::Exact(_) => ((0, 0, 0), (0, 0, 0)),
     }
 }
