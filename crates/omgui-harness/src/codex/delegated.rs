@@ -178,9 +178,46 @@ fn check_native_settings(home: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    match fs::symlink_metadata("/etc/codex") {
-        Ok(_) => fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration"),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata("/etc/codex") {
+            Ok(_) => fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration"),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use crate::platform::windows::{HKEY_LOCAL_MACHINE, program_data, registry_value_exists};
+        let Some(system_dir) = program_data().map(|base| base.join("OpenAI").join("Codex")) else {
+            return fail(Errc::Rejected, "Cannot locate the system Codex configuration directory");
+        };
+        if crate::platform::windows::reparse_point(&system_dir) || crate::platform::windows::reparse_components(&system_dir) {
+            return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration");
+        }
+        for entry in ["config.toml", "requirements.toml"] {
+            match fs::symlink_metadata(system_dir.join(entry)) {
+                Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration"),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let rules = system_dir.join("rules");
+        match fs::symlink_metadata(&rules) {
+            Ok(meta) if meta.is_dir() => {
+                for entry in fs::read_dir(&rules)? {
+                    if entry?.path().extension().is_some_and(|ext| ext == "rules") {
+                        return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration");
+                    }
+                }
+            }
+            Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation cannot use an unsafe system rules directory"),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if registry_value_exists(HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\OpenAI\\Codex", "RequirementsPath")? {
+            return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration");
+        }
+        Ok(())
     }
 }

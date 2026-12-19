@@ -6,7 +6,7 @@ use omgui_contracts_base::tools::{CallCtx, ToolOutput, ToolSpec};
 use omgui_core::{Dom, DomWriter, ElementKind, MemorySink, Node, SessionMode, attr};
 use omgui_core_api::answer;
 use omgui_harness::claude::{ClaudeAdapter, HOST_SERVER};
-use omgui_harness::testing::WatchSink;
+use omgui_harness::testing::{FakeProcess, WatchSink};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -1896,15 +1896,9 @@ async fn claude_refuses_a_sandbox_only_worker_launch() {
 #[tokio::test]
 async fn unqualified_claude_delegations_never_start_a_process() {
     let files = Files::new();
-    #[cfg(target_os = "linux")]
-    let adapter = {
-        let exe = files.dir.path().join("claude");
-        omgui_util::exec::write_executable(&exe, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.2.0 (Claude Code)'; else touch args; fi\n").unwrap();
-        ClaudeAdapter::with_executable(exe)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let adapter = claude();
-    #[cfg(target_os = "linux")]
+    let fake = FakeProcess::install(files.dir.path(), "").unwrap();
+    std::fs::write(files.dir.path().join("version"), "2.2.0 (Claude Code)\n").unwrap();
+    let adapter = ClaudeAdapter::with_executable(fake.executable());
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.delegation_access().is_empty());
     for level in AccessLevel::ALL {
@@ -1915,7 +1909,7 @@ async fn unqualified_claude_delegations_never_start_a_process() {
         let error = adapter.start(config, Arc::<WatchSink>::default()).await.err().unwrap();
         assert_eq!(error.code, Errc::Unsupported);
     }
-    assert!(!files.dir.path().join("args").exists());
+    assert!(fake.args().is_empty(), "an unqualified Claude Code was started");
 }
 
 #[cfg(target_os = "linux")]

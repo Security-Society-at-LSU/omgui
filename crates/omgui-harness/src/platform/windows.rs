@@ -1,0 +1,321 @@
+#![allow(dead_code)]
+
+use std::ffi::OsString;
+use std::io;
+use std::mem::size_of;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+
+use omgui_util_api::error::{Errc, Result};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, TRUSTEE_IS_SID,
+    TRUSTEE_IS_USER, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetTokenInformation, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT};
+use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+pub(crate) use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Registry::{KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+pub(crate) fn reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+pub(crate) fn reparse_components(path: &Path) -> bool {
+    path.ancestors().any(|part| !part.as_os_str().is_empty() && reparse_point(part))
+}
+
+pub(crate) fn program_files() -> Option<PathBuf> {
+    env_dir("ProgramW6432")
+        .or_else(|| env_dir("ProgramFiles"))
+        .or_else(|| known_folder(&FOLDERID_ProgramFilesX64))
+        .or_else(|| known_folder(&FOLDERID_ProgramFiles))
+}
+
+pub(crate) fn program_data() -> Option<PathBuf> {
+    env_dir("ProgramData").or_else(|| known_folder(&FOLDERID_ProgramData))
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    let mut ptr: *mut u16 = null_mut();
+    if unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut ptr) } != 0 || ptr.is_null() {
+        return None;
+    }
+    let mut len = 0;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let path = PathBuf::from(OsString::from_wide(unsafe { std::slice::from_raw_parts(ptr, len) }));
+    unsafe { CoTaskMemFree(ptr.cast::<std::ffi::c_void>()) };
+    Some(path)
+}
+
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+pub(crate) fn registry_value_exists(hive: HKEY, subkey: &str, name: &str) -> io::Result<bool> {
+    let key = wide_str(subkey);
+    let mut handle: HKEY = null_mut();
+    let result = unsafe { RegOpenKeyExW(hive, key.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut handle) };
+    if result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND {
+        return Ok(false);
+    }
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let key = RegKey(handle);
+    let name = wide_str(name);
+    let mut kind = 0u32;
+    let mut size = 0u32;
+    let result = unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), &mut kind, null_mut(), &mut size) };
+    match result {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(false),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+struct Acl(*mut ACL);
+
+impl Drop for Acl {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0.cast::<std::ffi::c_void>()) };
+    }
+}
+
+struct Sd(PSECURITY_DESCRIPTOR);
+
+impl Drop for Sd {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0.cast::<std::ffi::c_void>()) };
+    }
+}
+
+struct UserSid(Vec<usize>);
+
+impl UserSid {
+    fn current() -> io::Result<Self> {
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut needed = 0u32;
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(buffer))
+    }
+
+    fn ptr(&self) -> PSID {
+        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+fn user_acl(sid: &UserSid) -> io::Result<Acl> {
+    let access = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_ALL_ACCESS,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: sid.ptr().cast(),
+        },
+    };
+    let mut acl = null_mut();
+    let result = unsafe { SetEntriesInAclW(1, &access, null(), &mut acl) };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    Ok(Acl(acl))
+}
+
+pub(crate) struct PrivateDir {
+    recursive: bool,
+}
+
+impl PrivateDir {
+    pub(crate) fn new() -> Self {
+        Self { recursive: false }
+    }
+
+    pub(crate) fn recursive(&mut self, recursive: bool) -> &mut Self {
+        self.recursive = recursive;
+        self
+    }
+
+    pub(crate) fn create(&self, path: &Path) -> io::Result<()> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "private directory path is not absolute"));
+        }
+        let mut missing = Vec::new();
+        let mut cursor = Some(path);
+        while let Some(part) = cursor {
+            if part.as_os_str().is_empty() { break; }
+            match std::fs::symlink_metadata(part) {
+                Ok(meta) => {
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "private directory path is not a plain directory"));
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if !self.recursive && part != path { return Err(error); }
+                    missing.push(part);
+                    if !self.recursive { break; }
+                    cursor = part.parent();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if missing.is_empty() {
+            if !self.recursive {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "private directory already exists"));
+            }
+            return check_private_dir_io(path);
+        }
+        if reparse_components(missing.last().unwrap().as_path()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "private directory path passes through a reparse point"));
+        }
+        let sid = UserSid::current()?;
+        let acl = user_acl(&sid)?;
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let desc: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
+        let initialized = unsafe {
+            InitializeSecurityDescriptor(desc, SECURITY_DESCRIPTOR_REVISION) != 0
+                && SetSecurityDescriptorOwner(desc, sid.ptr(), 0) != 0
+                && SetSecurityDescriptorDacl(desc, 1, acl.0, 0) != 0
+                && SetSecurityDescriptorControl(desc, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+        };
+        if !initialized {
+            return Err(io::Error::last_os_error());
+        }
+        let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: desc, bInheritHandle: 0 };
+        for dir in missing.iter().rev() {
+            let wide = wide(dir)?;
+            if unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } == 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                    return Err(error);
+                }
+            }
+        }
+        check_private_dir_io(path)
+    }
+}
+
+pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
+    check_private_dir_io(path).map_err(|error| match error.kind() {
+        io::ErrorKind::PermissionDenied => omgui_util::error::err(Errc::InvalidArgument, format!("Unsafe delegated session directory: {}", path.display())),
+        _ => error.into(),
+    })
+}
+
+fn check_private_dir_io(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() || reparse_components(path) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not a plain directory"));
+    }
+    let sid = UserSid::current()?;
+    let wide = wide(path)?;
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let descriptor = Sd(descriptor);
+    if owner.is_null() || unsafe { EqualSid(owner, sid.ptr()) } == 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not owned by the current user"));
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if control & SE_DACL_PROTECTED == 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "inherits access from its parent"));
+    }
+    let mut present: i32 = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut defaulted: i32 = 0;
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "has no access control list"));
+    }
+    let count = unsafe { (*dacl).AceCount } as u32;
+    if count == 0 {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "has an empty access control list"));
+    }
+    for index in 0..count {
+        let mut ace: *mut std::ffi::c_void = null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+        let ace_type = unsafe { (*allowed).Header.AceType };
+        if u32::from(ace_type) != ACCESS_ALLOWED_ACE_TYPE {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "has an access entry that is not an allow entry"));
+        }
+        let ace_sid = unsafe { (&raw mut (*allowed).SidStart).cast::<std::ffi::c_void>() };
+        if unsafe { EqualSid(ace_sid, sid.ptr()) } == 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "grants access to another principal"));
+        }
+    }
+    Ok(())
+}
+
+fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"));
+    }
+    Ok(wide)
+}
+
+fn wide_str(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}

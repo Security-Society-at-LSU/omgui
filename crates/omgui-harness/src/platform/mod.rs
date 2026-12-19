@@ -7,6 +7,8 @@ pub(crate) mod claude;
 pub(crate) mod omp;
 #[cfg(any(feature = "claude", feature = "codex", feature = "omp"))]
 pub(crate) mod plugins;
+#[cfg(windows)]
+pub(crate) mod windows;
 
 pub(crate) fn opener_command(url: &str) -> (&'static str, Vec<&str>) {
     if cfg!(target_os = "macos") {
@@ -26,16 +28,21 @@ pub(crate) const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOM
 #[cfg(any(feature = "claude", feature = "codex"))]
 pub(crate) const DELEGATION_SUPPORTED: bool = cfg!(target_os = "linux");
 
-#[cfg(any(feature = "claude", feature = "codex", feature = "omp"))]
+#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp"), unix))]
 pub(crate) fn private_dir() -> std::fs::DirBuilder {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder
-    }
-    #[cfg(not(unix))]
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp"), windows))]
+pub(crate) fn private_dir() -> windows::PrivateDir {
+    windows::PrivateDir::new()
+}
+
+#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp"), not(any(unix, windows))))]
+pub(crate) fn private_dir() -> std::fs::DirBuilder {
     std::fs::DirBuilder::new()
 }
 
