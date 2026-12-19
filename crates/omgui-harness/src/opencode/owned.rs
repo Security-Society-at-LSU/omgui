@@ -8,7 +8,7 @@ use omgui_util::text::random_hex;
 use omgui_util::workload::{Owner, track_tokio};
 use omgui_util_api::error::{Errc, Result};
 use reqwest::Method;
-use serde_json::{Value as Json, json};
+use serde_json::{Map, Value as Json, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -19,30 +19,151 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const LISTENING: &str = "opencode server listening on ";
 const SUBDIRS: [&str; 5] = ["config", "data", "state", "cache", "tmp"];
-const BASE_ENV: [&str; 20] = [
-    "HOME", "USER", "PATH", "LANG", "TERM", "XDG_RUNTIME_DIR", "SystemRoot", "SystemDrive", "windir",
-    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "SHELL",
-    "TMP", "TEMP", "TMPDIR",
-];
+const TRANSIENT: [&str; 3] = ["tmp", "cache", "state"];
+pub(crate) const STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
 
 /// A per-session `opencode serve` process with its own credentials and private state.
 pub(super) struct OwnedServer {
     pub(super) client: Client,
-    child: Mutex<Option<RpcChild>>,
-    root: PathBuf,
+    guard: Guard,
     mcp: Mutex<Vec<String>>,
-    stopped: AtomicBool,
 }
 
-fn permission_config(access: Option<AccessLevel>) -> Json {
-    let permission = match access {
-        Some(AccessLevel::ReadOnly) => json!({"edit": "deny", "bash": "deny", "webfetch": "deny", "external_directory": "deny"}),
-        Some(AccessLevel::Ask) => json!({"edit": "ask", "bash": "ask", "webfetch": "ask", "external_directory": "ask"}),
-        Some(AccessLevel::Edits) => json!({"edit": "allow", "bash": "ask", "webfetch": "ask", "external_directory": "deny"}),
-        Some(AccessLevel::Full) => json!({"edit": "allow", "bash": "allow", "webfetch": "allow", "external_directory": "ask"}),
-        None => json!({}),
+struct Guard {
+    child: Mutex<Option<RpcChild>>,
+    root: PathBuf,
+    persistent: bool,
+    cleaned: AtomicBool,
+}
+
+struct ReapOnDrop(Option<RpcChild>);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            child.stop();
+            reap(child);
+        }
+    }
+}
+
+fn reap(mut child: RpcChild) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        });
+    }
+}
+
+fn remove_path(path: &Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(25)),
+            _ => return,
+        }
+    }
+}
+
+impl Guard {
+    fn clean(&self) {
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.persistent {
+            for sub in TRANSIENT {
+                remove_path(&self.root.join(sub));
+            }
+        } else {
+            remove_path(&self.root);
+        }
+    }
+
+    fn teardown(&self) {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            child.stop();
+            reap(child);
+        }
+        self.clean();
+    }
+
+    async fn finish(&self) {
+        let mut guard = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().map(|mut child| {
+            child.stop();
+            ReapOnDrop(Some(child))
+        });
+        if let Some(guard) = &mut guard
+            && let Some(child) = guard.0.as_mut()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            guard.0 = None;
+        }
+        drop(guard);
+        self.clean();
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+fn permission_config(config: &SessionConfig) -> Json {
+    let mut policy = Map::new();
+    let grant = config.delegated_access;
+    match grant {
+        Some(AccessLevel::ReadOnly) => {
+            policy.insert("*".into(), json!("deny"));
+            for key in ["read", "glob", "grep", "list", "todowrite"] {
+                policy.insert(key.into(), json!("allow"));
+            }
+            for key in ["edit", "bash", "webfetch", "websearch", "external_directory", "task", "doom_loop", "mcp_*"] {
+                policy.insert(key.into(), json!("deny"));
+            }
+        }
+        Some(AccessLevel::Ask) | None => {
+            policy.insert("*".into(), json!("deny"));
+            for key in ["read", "glob", "grep", "list", "todowrite"] {
+                policy.insert(key.into(), json!("allow"));
+            }
+            for key in ["edit", "bash", "webfetch", "websearch", "mcp_*"] {
+                policy.insert(key.into(), json!("ask"));
+            }
+            policy.insert("external_directory".into(), json!("deny"));
+            policy.insert("task".into(), json!("deny"));
+        }
+        Some(AccessLevel::Edits) => {
+            policy.insert("*".into(), json!("deny"));
+            for key in ["read", "glob", "grep", "list", "todowrite", "edit"] {
+                policy.insert(key.into(), json!("allow"));
+            }
+            for key in ["bash", "webfetch", "websearch", "mcp_*"] {
+                policy.insert(key.into(), json!("ask"));
+            }
+            policy.insert("external_directory".into(), json!("deny"));
+            policy.insert("task".into(), json!("deny"));
+        }
+        Some(AccessLevel::Full) => {
+            policy.insert("*".into(), json!("allow"));
+            policy.insert("external_directory".into(), json!("ask"));
+            for key in ["edit", "bash", "webfetch", "websearch", "mcp_*", "task"] {
+                policy.insert(key.into(), json!("allow"));
+            }
+        }
+    }
+    let mcp = match grant {
+        Some(AccessLevel::ReadOnly) => "deny",
+        Some(AccessLevel::Full) => "allow",
+        Some(AccessLevel::Ask) | Some(AccessLevel::Edits) | None => "ask",
     };
-    json!({ "permission": permission })
+    for server in &config.mcp_servers {
+        policy.insert(format!("{}_*", sanitize(&server.name)), json!(mcp));
+    }
+    json!({ "permission": policy })
 }
 
 fn private_root(config: &SessionConfig) -> Result<PathBuf> {
@@ -64,21 +185,11 @@ fn valid_url(url: &str) -> bool {
     url.strip_prefix("http://127.0.0.1:").is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<OwnedServer> {
+/// Give a child OpenCode process private state folders and the permission config for its delegated access.
+pub(crate) fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionConfig) -> Result<PathBuf> {
     let root = private_root(config)?;
-    let password = random_hex(32);
     let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
-    let mut cmd = tokio::process::Command::new(omgui_util::exec::resolve(executable));
-    cmd.no_window();
-    cmd.current_dir(&config.cwd).env_clear();
-    for key in BASE_ENV {
-        if let Some(value) = std::env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
-    for (key, value) in &config.env {
-        cmd.env(key, value);
-    }
+    crate::target::base_environment(cmd);
     cmd.env("OPENCODE_CONFIG_DIR", &config_dir)
         .env("XDG_CONFIG_HOME", &config_dir)
         .env("XDG_DATA_HOME", &data)
@@ -88,16 +199,42 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
         .env("OPENCODE_PURE", "1")
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-        .env("OPENCODE_SERVER_USERNAME", "opencode")
+        .env("OPENCODE_CONFIG_CONTENT", permission_config(config).to_string());
+    Ok(root)
+}
+
+fn leaks(line: &[u8], secret: &str) -> bool {
+    let text = String::from_utf8_lossy(line).to_ascii_lowercase();
+    ["password", "authorization", "basic ", "bearer ", "opencode:"].iter().any(|needle| text.contains(needle))
+        || (!secret.is_empty() && text.contains(&secret.to_ascii_lowercase()))
+}
+
+fn sanitized_tail(tail: &str) -> String {
+    tail.lines().filter(|line| !leaks(line.as_bytes(), "")).collect::<Vec<_>>().join("\n")
+}
+
+pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<OwnedServer> {
+    crate::launch_review::visit(&config.cwd, STARTUP_FILES, |_, _, _| fail(
+        Errc::Unsupported,
+        "launch_review_required: this folder has OpenCode startup files; start a new delegation to review them",
+    ))?;
+    let password = random_hex(32);
+    let mut cmd = tokio::process::Command::new(omgui_util::exec::resolve(executable));
+    cmd.no_window();
+    cmd.current_dir(&config.cwd);
+    let root = configure_isolated(&mut cmd, config)?;
+    let persistent = config.delegated_access.is_some();
+    cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_SERVER_PASSWORD", &password)
-        .env("OPENCODE_CONFIG_CONTENT", permission_config(config.delegated_access).to_string())
         .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
         .stdin(Stdio::null());
     let tracked = track_tokio(cmd, Owner::Session(config.session_id.clone()))
         .map_err(|error| omgui_util::error::err(Errc::Io, format!("could not start OpenCode: {error}")))?;
-    let Piped { mut child, stdin, mut stdout, stderr } = crate::platform::process::spawn_filtered(tracked, |_| true)
+    let secret = password.clone();
+    let Piped { child, stdin, mut stdout, stderr } = crate::platform::process::spawn_filtered(tracked, move |line| !leaks(line, &secret))
         .map_err(|error| omgui_util::error::err(Errc::Io, format!("could not start OpenCode: {error}")))?;
     drop(stdin);
+    let guard = Guard { child: Mutex::new(Some(child)), root, persistent, cleaned: AtomicBool::new(false) };
     let base = match tokio::time::timeout(START_TIMEOUT, async {
         let mut lines = BufReader::new(&mut stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -109,27 +246,19 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
     }).await {
         Ok(Some(url)) if valid_url(&url) => url,
         other => {
-            child.stop();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            let _ = std::fs::remove_dir_all(&root);
+            guard.teardown();
             let reason = match other {
                 Ok(Some(url)) => format!("OpenCode printed an unexpected server address `{url}`"),
                 Ok(None) => "OpenCode exited before it was listening".to_owned(),
                 Err(_) => "OpenCode did not start listening in time".to_owned(),
             };
-            let tail = stderr.joined();
+            let tail = sanitized_tail(&stderr.joined());
             let tail = if tail.trim().is_empty() { String::new() } else { format!(": {tail}") };
             return fail(Errc::Io, format!("{reason}{tail}"));
         }
     };
     let client = Client::with_password(&base, &config.cwd.to_string_lossy(), &password);
-    Ok(OwnedServer {
-        client,
-        child: Mutex::new(Some(child)),
-        root,
-        mcp: Mutex::new(Vec::new()),
-        stopped: AtomicBool::new(false),
-    })
+    Ok(OwnedServer { client, guard, mcp: Mutex::new(Vec::new()) })
 }
 
 impl OwnedServer {
@@ -145,34 +274,21 @@ impl OwnedServer {
     }
 
     pub(super) async fn shutdown(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
+        struct Cancel<'a>(&'a Guard, bool);
+        impl Drop for Cancel<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.teardown();
+                }
+            }
         }
+        let mut cancel = Cancel(&self.guard, true);
         self.revoke().await;
-        let child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(mut child) = child {
-            child.stop();
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        }
-        self.remove_state();
+        self.guard.finish().await;
+        cancel.1 = false;
     }
 
     pub(super) fn kill_now(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if let Some(mut child) = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            child.stop();
-        }
-        self.remove_state();
-    }
-
-    fn remove_state(&self) {
-        for _ in 0..10 {
-            match std::fs::remove_dir_all(&self.root) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
-                _ => return,
-            }
-        }
+        self.guard.teardown();
     }
 }

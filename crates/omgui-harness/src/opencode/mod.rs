@@ -6,12 +6,12 @@ pub use mapper::HARNESS;
 pub use native::OpenCodeNative;
 
 use crate::kit::NativeCodec;
-use crate::qualification::{Qualification, qualify};
+use crate::qualification::{Profile, Qualification, qualify};
 use async_trait::async_trait;
 use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_harness::{Adapter, Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, HarnessSession, ModelSelection, ModelSwitch, Prompt, SessionConfig, SessionState, refuse_sandbox_launch, unsupported};
 use omgui_util::exec;
-use omgui_contracts_account::McpTransport;
+use omgui_contracts_account::{McpServerSpec, McpTransport};
 use omgui_core::{Dom, DomWriter, PatchSink, SCHEMA_VERSION, SessionMode, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::DecisionKind;
@@ -71,7 +71,13 @@ impl Client {
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let request = self.http.request(method, format!("{}{path}", self.base)).header("x-opencode-directory", &self.directory);
         match &self.authorization {
-            Some(value) => request.header(AUTHORIZATION, value),
+            Some(value) => match reqwest::header::HeaderValue::from_str(value) {
+                Ok(mut value) => {
+                    value.set_sensitive(true);
+                    request.header(AUTHORIZATION, value)
+                }
+                Err(_) => request,
+            },
             None => request,
         }
     }
@@ -88,7 +94,12 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
-        fail(Errc::Protocol, format!("{what}: HTTP {status}: {}", resp.text().await.unwrap_or_default()))
+        let body = resp.text().await.unwrap_or_default();
+        let body: String = body.lines().filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !["password", "authorization", "basic ", "bearer ", "opencode:"].iter().any(|needle| lower.contains(needle))
+        }).collect::<Vec<_>>().join("\n");
+        fail(Errc::Protocol, format!("{what}: HTTP {status}: {body}"))
     }
 
     async fn json<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Json>) -> Result<T> {
@@ -124,48 +135,65 @@ impl OpenCodeAdapter {
         self
     }
 
-    fn qualified(&self) -> Option<crate::qualification::Profile> {
-        match self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-            Some(Qualification::Available(profile)) => Some(profile.clone()),
+    fn cached(&self) -> Option<Qualification> {
+        self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn qualified(&self) -> Option<Profile> {
+        match self.cached() {
+            Some(Qualification::Available(profile)) => Some(profile),
             _ => None,
         }
     }
 
-    async fn probe_qualification(&self, executable: &Path) -> std::io::Result<(PathBuf, String)> {
-        let exe = exec::which(executable).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("`{}` not found", executable.display())))?;
-        let line = exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await?;
-        *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(qualify(HARNESS, None, &line));
-        Ok((exe, line))
+    /// Probe the owned CLI independently of the external server. Always updates the cache, including failures.
+    async fn probe_qualification(&self, executable: &Path) -> Result<(PathBuf, Qualification)> {
+        let exe = match exec::which(executable) {
+            Some(exe) => exe,
+            None => {
+                let reason = format!("`{}` not found", executable.display());
+                *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Qualification::Unavailable(reason.clone()));
+                return fail(Errc::NotFound, reason);
+            }
+        };
+        let line = match exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await {
+            Ok(line) => line,
+            Err(error) => {
+                let reason = format!("`{} --version` failed: {error}", exe.display());
+                *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Qualification::Unavailable(reason.clone()));
+                return fail(Errc::Io, reason);
+            }
+        };
+        let qualification = qualify(HARNESS, None, &line);
+        *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(qualification.clone());
+        Ok((exe, qualification))
     }
 
     async fn owned(&self, config: &SessionConfig) -> Result<owned::OwnedServer> {
         let Some(executable) = &self.executable else {
             return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
         };
-        let qualification = match self.probe_qualification(executable).await {
-            Ok(_) => self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-            Err(error) => return fail(Errc::Unsupported, format!("OpenCode is not available for interop sessions: {error}")),
-        };
+        let (exe, qualification) = self.probe_qualification(executable).await
+            .map_err(|error| omgui_util::error::err(Errc::Unsupported, format!("OpenCode is not available for interop sessions: {}", error.message)))?;
         let profile = match qualification {
-            Some(Qualification::Available(profile)) => profile,
-            Some(Qualification::Unavailable(reason)) => return fail(Errc::Unsupported, reason),
-            None => return fail(Errc::Unsupported, "OpenCode has not been qualified for delegated access"),
+            Qualification::Available(profile) => profile,
+            Qualification::Unavailable(reason) => return fail(Errc::Unsupported, reason),
         };
         if let Some(grant) = config.delegated_access
             && !profile.target.contains(&grant)
         {
             return fail(Errc::Unsupported, "target_access_unsupported");
         }
-        owned::launch(config, executable).await
+        owned::launch(config, &exe).await
     }
 
     async fn attach(&self, config: SessionConfig, sink: Arc<dyn PatchSink>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch(HARNESS, &config)?;
-        let owned = if self.executable.is_some() && (config.delegated_access.is_some() || !config.mcp_servers.is_empty()) {
-            Some(self.owned(&config).await?)
-        } else {
-            None
-        };
+        if config.delegated_access.is_some() && self.executable.is_none() {
+            return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
+        }
+        let interop = self.executable.is_some() && (config.delegated_access.is_some() || !config.mcp_servers.is_empty());
+        let owned = if interop { Some(self.owned(&config).await?) } else { None };
         self.attach_with(&config, sink, owned, mapper).await
     }
 
@@ -186,6 +214,10 @@ impl OpenCodeAdapter {
             Err(error) => { if let Some(server) = &server { server.kill_now(); } return Err(error); }
         };
         if let Some(server) = &server {
+            if let Err(error) = register_mcp(&server.client, &config.mcp_servers).await {
+                server.kill_now();
+                return Err(error);
+            }
             server.set_mcp(config.mcp_servers.iter().map(|s| s.name.clone()).collect());
         }
         let state = watch::Sender::new(mapper.state());
@@ -195,6 +227,19 @@ impl OpenCodeAdapter {
         let worker = tokio::spawn(read_events(inner.clone(), events));
         Ok(Box::new(OpenCodeSession { inner, worker, owned }))
     }
+}
+
+async fn register_mcp(client: &Client, servers: &[McpServerSpec]) -> Result<()> {
+    for server in servers {
+        let config = match &server.transport {
+            McpTransport::Http { url, headers } => json!({ "type": "remote", "url": url, "headers": headers }),
+            McpTransport::Stdio { command, args, env } => {
+                json!({ "type": "local", "command": std::iter::once(command).chain(args).collect::<Vec<_>>(), "environment": env })
+            }
+        };
+        client.endpoint(Method::POST, "/mcp", Some(json!({ "name": server.name, "config": config }))).await?;
+    }
+    Ok(())
 }
 
 async fn client_health(client: &Client) -> Result<()> {
@@ -216,13 +261,6 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn availability(&self) -> Availability {
-        if let Some(executable) = &self.executable {
-            return match self.probe_qualification(executable).await {
-                Ok((exe, line)) => Availability::ready(Some(exe), exec::parse_version(&line)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Availability::unavailable(AvailabilityStatus::NotInstalled, error.to_string()),
-                Err(error) => Availability::unavailable(AvailabilityStatus::Failed, error.to_string()),
-            };
-        }
         let directory = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
         let client = Client::new(&self.base, &directory);
         let base = &client.base;
@@ -262,7 +300,7 @@ impl Adapter for OpenCodeAdapter {
         if self.executable.is_none() {
             return &[];
         }
-        match self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        match self.cached() {
             Some(Qualification::Available(profile)) => profile.target,
             _ => &[],
         }
@@ -270,35 +308,41 @@ impl Adapter for OpenCodeAdapter {
 
     fn delegation_reason(&self) -> Option<String> {
         self.executable.as_ref()?;
-        match self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        match self.cached() {
             Some(Qualification::Available(_)) => None,
-            Some(Qualification::Unavailable(reason)) => Some(reason.clone()),
+            Some(Qualification::Unavailable(reason)) => Some(reason),
             None if !crate::qualification::supported(HARNESS, None) => qualify(HARNESS, None, "").unavailable().map(str::to_owned),
             None => None,
         }
     }
 
     fn interop_restriction(&self) -> Option<&'static str> {
-        if self.executable.is_none() || self.qualified().is_none() {
+        if !self.qualified().is_some_and(|profile| profile.caller) {
             return Some(RESTRICTION);
         }
         None
+    }
+
+    fn launch_review(&self, cwd: &Path) -> Result<Vec<omgui_contracts_harness::LaunchReviewFile>> {
+        crate::launch_review::review(cwd, owned::STARTUP_FILES)
+    }
+
+    async fn ensure_capabilities(&self) {
+        if let Some(executable) = &self.executable {
+            let _ = self.probe_qualification(executable).await;
+        }
     }
 
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         if !config.host_tools.is_empty() || !config.disabled_tools.is_empty() {
             return Err(unsupported(HARNESS, "host tools or disabled tools"));
         }
-        self.attach(config, sink, async |client: &Client, w: &DomWriter, start: &SessionConfig| {
+        // Owned servers register MCP again after health in `attach_with`; external servers register here.
+        let external = self.executable.is_none();
+        self.attach(config, sink, async move |client: &Client, w: &DomWriter, start: &SessionConfig| {
             let native = client.json(Method::POST, "/session", Some(json!({}))).await?;
-            for server in &start.mcp_servers {
-                let config = match &server.transport {
-                    McpTransport::Http { url, headers } => json!({ "type": "remote", "url": url, "headers": headers }),
-                    McpTransport::Stdio { command, args, env } => {
-                        json!({ "type": "local", "command": std::iter::once(command).chain(args).collect::<Vec<_>>(), "environment": env })
-                    }
-                };
-                client.endpoint(Method::POST, "/mcp", Some(json!({ "name": server.name, "config": config }))).await?;
+            if external {
+                register_mcp(client, &start.mcp_servers).await?;
             }
             Mapper::start(w, start, native)
         })
