@@ -87,6 +87,7 @@ pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness:
         .ok_or_else(|| omgui_util::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
     let mut builder = crate::platform::private_dir();
     builder.recursive(true).create(dir)?;
+    #[cfg(not(windows))]
     unsafe_private_dir(dir)?;
     config.executable = Some(exe);
     config.env.clear();
@@ -98,10 +99,8 @@ pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness:
     Ok(Some(profile))
 }
 
+#[cfg(not(windows))]
 fn unsafe_private_dir(dir: &Path) -> Result<()> {
-    #[cfg(windows)]
-    crate::platform::windows::check_private_dir(dir)?;
-    #[cfg(not(windows))]
     if !std::fs::symlink_metadata(dir)?.is_dir() { return fail(Errc::InvalidArgument, "Unsafe delegated session directory"); }
     Ok(())
 }
