@@ -17,6 +17,18 @@ fn delegated_tool_rules_are_antigravity_only() {
 }
 
 #[test]
+fn delegated_tool_rules_name_the_characters_that_force_approval() {
+    let mut prompt = String::new();
+    append_target_tool_rules(&mut prompt, "antigravity", AccessLevel::Full, None);
+    assert!(prompt.contains("`git grep -n -F <word>`"));
+    assert!(prompt.contains("avoid regular expressions"));
+    for c in omgui_harness::antigravity::BREAKOUT_CHARS.iter().chain(omgui_harness::antigravity::SUSPICIOUS_CHARS) {
+        assert!(prompt.contains(&format!("`{}`", c.escape_default())), "{c:?}");
+    }
+    assert!(!prompt.contains("`]`"));
+}
+
+#[test]
 fn delegated_tool_rules_list_full_access_defaults() {
     let mut prompt = String::new();
     append_target_tool_rules(&mut prompt, "antigravity", AccessLevel::Full, None);

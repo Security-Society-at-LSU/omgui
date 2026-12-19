@@ -54,6 +54,15 @@ pub(crate) enum Decision {
     AskUser,
 }
 
+pub const BREAKOUT_CHARS: &[char] = &[';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\n', '\r', '%', '@', '#'];
+pub const SUSPICIOUS_CHARS: &[char] = &['*', '?', '['];
+
+#[derive(Clone, Debug)]
+struct Token {
+    text: String,
+    single_quoted: bool,
+}
+
 #[derive(Clone, Debug)]
 enum Part {
     Literal(String),
@@ -71,16 +80,16 @@ impl Rule {
         let tokens = tokens(pattern)?;
         let (first, rest) = tokens.split_first()?;
         Some(Self {
-            program: program(first)?,
-            rest: rest.iter().map(|token| if token == "*" { Part::Any } else { Part::Literal(token.clone()) }).collect(),
+            program: program(&first.text)?,
+            rest: rest.iter().map(|token| if token.text == "*" { Part::Any } else { Part::Literal(token.text.clone()) }).collect(),
         })
     }
 
-    fn matches(&self, program: &str, tail: &[String]) -> bool {
+    fn matches(&self, program: &str, tail: &[Token]) -> bool {
         self.program == program && !self.rest.is_empty() && self.rest.len() <= tail.len()
             && self.rest.iter().zip(tail).all(|(part, token)| match part {
                 Part::Any => true,
-                Part::Literal(literal) => literal == token,
+                Part::Literal(literal) => literal == &token.text,
             })
     }
 }
@@ -167,13 +176,20 @@ impl Policy {
             return Decision::AskUser;
         }
         let Some(line) = args.get("CommandLine").and_then(Json::as_str) else { return Decision::AskUser };
-        if line.trim().is_empty() || line.chars().any(breakout) {
+        if line.trim().is_empty() {
             return Decision::AskUser;
         }
         let Some(tokens) = tokens(line) else { return Decision::AskUser };
         let Some(first) = tokens.first() else { return Decision::AskUser };
-        let Some(executable) = program(first) else { return Decision::AskUser };
-        if suspicious(&tokens) || dangerous(&tokens, &executable) {
+        let Some(executable) = program(&first.text) else { return Decision::AskUser };
+        if tokens.iter().any(|token| token.single_quoted && token.text.starts_with('-')) {
+            return Decision::AskUser;
+        }
+        let exempt = grep_pattern(&tokens, &executable).filter(|&index| tokens[index].single_quoted);
+        if tokens.iter().enumerate().any(|(index, token)| Some(index) != exempt && token.text.chars().any(breakout)) {
+            return Decision::AskUser;
+        }
+        if suspicious(&tokens, exempt) || dangerous(&tokens, &executable) {
             return Decision::AskUser;
         }
         if !self.rules.iter().any(|rule| rule.matches(&executable, &tokens[1..])) {
@@ -201,20 +217,38 @@ fn program(token: &str) -> Option<String> {
 }
 
 fn breakout(c: char) -> bool {
-    matches!(c, ';' | '&' | '|' | '<' | '>' | '`' | '$' | '(' | ')' | '{' | '}' | '\n' | '\r' | '%' | '@' | '#')
+    BREAKOUT_CHARS.contains(&c)
 }
 
-fn suspicious(tokens: &[String]) -> bool {
-    tokens.iter().any(|token| {
+fn grep_pattern(tokens: &[Token], program: &str) -> Option<usize> {
+    if program != "git" || tokens.get(1).is_none_or(|token| token.text != "grep") {
+        return None;
+    }
+    let mut index = 2;
+    while index < tokens.len() {
+        match tokens[index].text.as_str() {
+            "-e" | "--regexp" => return (index + 1 < tokens.len()).then_some(index + 1),
+            "--" => return None,
+            text if text.starts_with('-') => index += 1,
+            _ => return Some(index),
+        }
+    }
+    None
+}
+
+fn suspicious(tokens: &[Token], exempt: Option<usize>) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        if Some(index) == exempt {
+            return false;
+        }
+        let token = token.text.as_str();
         let lower = token.to_ascii_lowercase();
         (token.starts_with('-') && token.contains(':'))
             || lower == "-enc"
             || lower.starts_with("-enc:")
             || lower == "-encodedcommand"
             || lower.starts_with("-encodedcommand:")
-            || token.contains('*')
-            || token.contains('?')
-            || token.contains('[')
+            || token.chars().any(|c| SUSPICIOUS_CHARS.contains(&c))
             || token.starts_with('~')
             || token.chars().any(lookalike)
     })
@@ -233,7 +267,10 @@ fn command_rules(commands: Option<&[String]>) -> impl Iterator<Item = (&str, Rul
 pub fn append_delegated_tool_rules(prompt: &mut String, access: AccessLevel, commands: Option<&[String]>) {
     prompt.push_str("\n\nAntigravity tool rules:\n\
         - Stay inside the workspace. Use the file viewer to read, `git ls-files` to list, and `git grep -n` to search. Avoid PowerShell cmdlets, `find`, `dir`, and `findstr` for these tasks.\n\
-        - Run one command at a time, without pipes, chaining, or redirection.");
+        - Search for plain words with `git grep -n -F <word>` and avoid regular expressions. Keep these characters out of commands: ");
+    let forbidden: Vec<String> = BREAKOUT_CHARS.iter().chain(SUSPICIOUS_CHARS).map(|c| format!("`{}`", c.escape_default())).collect();
+    prompt.push_str(&forbidden.join(" "));
+    prompt.push_str(".\n- Run one command at a time, without pipes, chaining, or redirection.");
     if access != AccessLevel::Full { return; }
 
     prompt.push_str("\n- Full access command allow list (normal path and argument checks still apply):");
@@ -247,28 +284,57 @@ pub fn append_delegated_tool_rules(prompt: &mut String, access: AccessLevel, com
     prompt.push_str("\n- Commands outside this list wait for the user's approval.");
 }
 
-fn tokens(line: &str) -> Option<Vec<String>> {
+fn tokens(line: &str) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut started = false;
+    let mut single_quoted = true;
     let mut quote: Option<char> = None;
-    for c in line.chars() {
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '\n' | '\r') || lookalike(c) {
+            return None;
+        }
         match quote {
+            Some('\'') if c == '\'' => {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    current.push('\'');
+                } else {
+                    quote = None;
+                }
+            }
+            Some('\'') => current.push(c),
             Some(open) if c == open => quote = None,
-            Some(_) => current.push(c),
-            None if c == '\'' || c == '"' => {
-                quote = Some(c);
+            Some(_) => {
+                if breakout(c) {
+                    return None;
+                }
+                current.push(c);
+            }
+            None if c == '\'' => {
+                quote = Some('\'');
                 started = true;
+            }
+            None if c == '"' => {
+                quote = Some('"');
+                started = true;
+                single_quoted = false;
             }
             None if c.is_whitespace() => {
                 if started {
-                    tokens.push(std::mem::take(&mut current));
+                    tokens.push(Token { text: std::mem::take(&mut current), single_quoted });
                     started = false;
+                    single_quoted = true;
                 }
             }
             None => {
+                if breakout(c) {
+                    return None;
+                }
                 current.push(c);
                 started = true;
+                single_quoted = false;
             }
         }
     }
@@ -276,7 +342,7 @@ fn tokens(line: &str) -> Option<Vec<String>> {
         return None;
     }
     if started {
-        tokens.push(current);
+        tokens.push(Token { text: current, single_quoted });
     }
     Some(tokens)
 }
@@ -285,23 +351,23 @@ fn flag(token: &str, name: &str) -> bool {
     token == name || token.strip_prefix(name).is_some_and(|rest| rest.starts_with('='))
 }
 
-fn dangerous(tokens: &[String], program: &str) -> bool {
-    let any = |pred: &dyn Fn(&str) -> bool| tokens.iter().any(|token| pred(token));
+fn dangerous(tokens: &[Token], program: &str) -> bool {
+    let any = |pred: &dyn Fn(&str) -> bool| tokens.iter().any(|token| pred(&token.text));
     match program {
         "cargo" => {
-            tokens.get(1).is_some_and(|toolchain| toolchain.starts_with('+'))
+            tokens.get(1).is_some_and(|toolchain| toolchain.text.starts_with('+'))
                 || any(&|token| {
                     token == "-Z" || token.starts_with("-Z")
                         || ["--config", "--manifest-path", "--target-dir", "--artifact-dir", "--out-dir"].iter().any(|name| flag(token, name))
                 })
         }
         "git" => {
-            tokens.get(1).map(String::as_str).is_none_or(|sub| sub.starts_with('-') || !GIT_READ_ONLY.contains(&sub))
+            tokens.get(1).map(|token| token.text.as_str()).is_none_or(|sub| sub.starts_with('-') || !GIT_READ_ONLY.contains(&sub))
                 || any(&|token| token == "-o" || token == "-O" || token.starts_with("-c") || denied_long(token))
-                || tokens.get(1..).is_some_and(|rest| rest.iter().any(|token| operand_unsafe(token)))
+                || tokens.get(1..).is_some_and(|rest| rest.iter().any(|token| operand_unsafe(&token.text)))
         }
         "npx" => {
-            tokens.get(1).is_none_or(|runner| !NPX_RUNNERS.contains(&runner.as_str()))
+            tokens.get(1).is_none_or(|runner| !NPX_RUNNERS.contains(&runner.text.as_str()))
                 || any(&|token| {
                     matches!(token, "-y" | "--yes" | "-p" | "--package" | "-c" | "--call") || token.starts_with("--package=")
                 })
