@@ -32,7 +32,7 @@ Environment (from `crates/omgui-app/tests/live_delegation.rs`):
 - `OMGUI_LIVE_ALLOW_FULL=1` — opt into Full access cases.
 - `OMGUI_LIVE_CANDIDATE=1` — install a candidate profile for the probed version instead of waiting for a shipped row.
 
-The runner gives every case a disposable workspace and disposable sign-in/profile directories (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `OPENCODE_CONFIG_DIR`, `XDG_*`): sign each CLI in through that disposable profile, never through ambient user configuration. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
+The runner gives every case disposable app data, workspace, temp and journals; CLIs use their own native sign-in location. To run a harness against a separate sign-in-only home, point it there through its normal env var before starting the runner (for example `CODEX_HOME=<clean home>` when the main `~/.codex` has config the restricted Read-only/Ask guard rejects), never by putting credentials in the workspace. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
 
 ## 3. Attach evidence
 

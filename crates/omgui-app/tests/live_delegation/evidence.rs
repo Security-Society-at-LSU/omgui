@@ -43,12 +43,6 @@ pub struct DiskAssertion {
     pub ok: bool,
 }
 
-impl DiskAssertion {
-    pub fn new(check: &'static str, ok: bool) -> Self {
-        Self { check, ok }
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct CaseEvidence {
     pub case: String,
@@ -84,7 +78,7 @@ impl CaseEvidence {
             build: env!("CARGO_PKG_VERSION"),
             commit: commit(),
             cli_version: None,
-            profile: "shipped/disposable",
+            profile: "shipped",
             milestones: Milestones { connected: false, child_created: false, result_returned: false },
             action: None,
             approval: None,
@@ -179,8 +173,7 @@ mod tests {
 
 /// ACP agents' identity (Antigravity, OpenCode over ACP) comes from the `initialize` handshake's
 /// `agentInfo.version`, the same source the adapters use; `--version` is not part of it.
-/// Runs under the caller's disposable profile environment (`fixture::ProfileEnv`), so the
-/// handshake never reads ambient user configuration.
+/// Uses the harness's native sign-in location, like every other case.
 pub async fn acp_version(exe: &Path) -> Option<String> {
     let mut child = tokio::process::Command::new(exe)
         .arg("acp")
