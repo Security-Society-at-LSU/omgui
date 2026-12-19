@@ -27,13 +27,16 @@ pub const HARNESS: &str = "antigravity";
 pub const EXECUTABLE: &str = "agy";
 pub const APPROVAL_MODES: &[&str] = &["default", "accept-edits", "auto"];
 pub(crate) const AUTH_REQUIRED: &str = "-32000";
+/// Unverified agy releases at or above the shipped floor keep a legacy Ask-only path without session tools.
+pub(crate) const ASK_ONLY: &[AccessLevel] = &[AccessLevel::Ask];
 
 pub static DIALECT: Dialect<AcpMapper> = Dialect {
     harness: HARNESS,
     launch,
     approval_mode: |m, ceiling| if ceiling { m.caller_mode.clone() } else { m.mode_id().map(str::to_owned) },
     probe: Probe::Handshake,
-    delegation_access: &AccessLevel::ALL,
+    delegation_access: &[],
+    qualify: Some(qualify),
     launch_review,
     new_mapper: |root, config| Ok((acp::DIALECT.new_mapper)(root, config)?.with_antigravity(config)),
     resume_mapper: |dom, config| Ok((acp::DIALECT.resume_mapper)(dom, config)?.with_antigravity(config)),
@@ -115,13 +118,6 @@ fn verified_min() -> (u64, u64, u64) {
     verified_window().0
 }
 
-pub(crate) fn policy_verified(version: &str) -> bool {
-    match crate::qualification::qualify("antigravity", None, version) {
-        crate::qualification::Qualification::Available(profile) => profile.auto_approval,
-        crate::qualification::Qualification::Unavailable(_) => false,
-    }
-}
-
 pub(crate) fn usage_verified(version: &str) -> bool {
     match crate::qualification::qualify("antigravity", None, version) {
         crate::qualification::Qualification::Available(profile) => profile.usage,
@@ -133,9 +129,29 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
-pub(crate) fn verified_range() -> String {
-    let (min, below) = verified_window();
-    format!("{} to below {}", version_text(min), version_text(below))
+
+fn qualify(_: &Path, info: &Json) -> Option<crate::qualification::Qualification> {
+    let version = info["version"].as_str().unwrap_or_default();
+    match crate::qualification::qualify(HARNESS, None, version) {
+        crate::qualification::Qualification::Unavailable(_) if parse_version(version).is_some_and(|found| found >= verified_min()) => {
+            Some(crate::qualification::Qualification::Available(crate::qualification::Profile {
+                harness: HARNESS,
+                agent: None,
+                os: crate::qualification::Os::current(),
+                versions: crate::qualification::Versions::Range { min: verified_min(), below: (u64::MAX, u64::MAX, u64::MAX) },
+                target: ASK_ONLY,
+                auto_approval: false,
+                usage: false,
+                evidence: "#893 unverified agy: legacy Ask-only without session tools",
+            }))
+        }
+        qualified => Some(qualified),
+    }
+}
+
+/// The registry's explanation for why a version is not qualified for the requested grant.
+pub(crate) fn qualification_reason(version: Option<&str>) -> Option<String> {
+    crate::qualification::qualify(HARNESS, None, version.unwrap_or_default()).unavailable().map(str::to_owned)
 }
 
 pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
@@ -186,7 +202,8 @@ mod version_tests {
             (Some("2.0.0"), true, false),
         ] {
             assert_eq!(check_version(version, true).is_ok(), delegated, "{version:?}");
-            assert_eq!(version.is_some_and(policy_verified), automatic, "{version:?}");
+            let shipped = |version: &str| crate::qualification::qualify("antigravity", None, version).available().is_some_and(|profile| profile.auto_approval);
+            assert_eq!(version.is_some_and(shipped), automatic, "{version:?}");
             assert_eq!(version.is_some_and(usage_verified), automatic, "{version:?}");
         }
     }
@@ -199,7 +216,7 @@ mod version_tests {
             "1.6.0-rc.1", "1.6.0-beta.1",
         ] {
             assert!(check_version(Some(version), true).is_err(), "{version}");
-            assert!(!policy_verified(version) && !usage_verified(version), "{version}");
+            assert!(!crate::qualification::qualify("antigravity", None, version).available().is_some_and(|profile| profile.auto_approval) && !usage_verified(version), "{version}");
         }
     }
 }

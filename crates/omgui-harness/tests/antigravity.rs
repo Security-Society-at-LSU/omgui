@@ -89,7 +89,7 @@ async fn all_delegated_access_levels_need_a_private_folder() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeProcess::install(dir.path(), "").unwrap();
     let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
-    assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
+    assert!(adapter.delegation_access().is_empty(), "no grant is advertised before the executable is probed");
     for access in AccessLevel::ALL {
         let config = SessionConfig { session_id: "child-1".into(), cwd: dir.path().to_owned(), delegated_access: Some(access), ..Default::default() };
         let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a delegated session needs a private folder");
@@ -122,11 +122,11 @@ async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
 
     let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
     for (version, access, allowed) in [
-        ("1.5.29", AccessLevel::Full, true),
-        ("1.5.29", AccessLevel::ReadOnly, false),
-        ("1.6.0", AccessLevel::Ask, true),
-        ("1.6.0", AccessLevel::Edits, false),
-        ("1.6.0", AccessLevel::Full, false),
+        ("1.5.29", AccessLevel::Full, Some(true)),
+        ("1.5.29", AccessLevel::ReadOnly, Some(false)),
+        ("1.6.0", AccessLevel::Ask, Some(false)),
+        ("1.6.0", AccessLevel::Edits, None),
+        ("1.6.0", AccessLevel::Full, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeProcess::install(dir.path(), &modes_script(version, modes)).unwrap();
@@ -140,6 +140,13 @@ async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
                 headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
             },
         });
+        let Some(allowed) = allowed else {
+            let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release refuses Edits and Full");
+            assert_eq!(error.code, Errc::Unsupported, "{version} {access:?}");
+            assert!(error.message.contains("target_access_unsupported") && error.message.contains(version) && error.message.contains("has not been qualified"), "{}", error.message);
+            assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{version} {access:?}");
+            continue;
+        };
         let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
         let sent = fake.received();
         let params = &sent.iter().find(|frame| frame["method"] == "session/new").unwrap()["params"];
@@ -839,7 +846,7 @@ async fn read_only_refuses_unverified_versions_conflicting_modes_and_startup_fil
     let fake = FakeProcess::install(dir.path(), &policy_script("1.6.0", "read_file", "read", &json!({}))).unwrap();
     let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
     let error = adapter.start(config.clone(), Arc::new(WatchSink::default())).await.err().unwrap();
-    assert!(error.message.contains("verified agy release"), "{error}");
+    assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.6.0") && error.message.contains("has not been qualified"), "{error}");
     assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
 
     let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}"#;
@@ -925,16 +932,57 @@ async fn full_asks_about_an_mcp_tool() {
 }
 
 #[tokio::test]
-async fn a_release_newer_than_verified_runs_at_ask_and_says_why() {
+async fn a_release_newer_than_verified_refuses_edits_and_full_and_runs_ask_strictly() {
     let dir = tempfile::tempdir().unwrap();
     let inside = dir.path().join("inside.txt");
-    let (fake, sink, session) = policy_session(dir.path(), AccessLevel::Full, "1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" })).await;
-    let notice = sink.inner.with_dom(|dom| dom.iter().find(|node| node.kind == K::Ext && node.str_attr(attr::TYPE) == Some("notice")).map(|node| node.text.clone()));
-    let notice = notice.expect("the session explains the demotion");
-    assert!(notice.contains("1.6.0") && notice.contains("verified"), "{notice}");
+    for access in [AccessLevel::Edits, AccessLevel::Full] {
+        let fake = FakeProcess::install(dir.path(), &policy_script("1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" }))).unwrap();
+        let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+        let config = SessionConfig { session_id: "child-1".into(), cwd: dir.path().to_owned(), delegated_access: Some(access), private_dir: Some(dir.path().join("private")), ..Default::default() };
+        let sink = Arc::new(WatchSink::default());
+        let error = adapter.start(config, sink.clone()).await.err().expect("an unverified release is refused instead of downgraded");
+        assert_eq!(error.code, Errc::Unsupported);
+        assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.6.0") && error.message.contains("has not been qualified"), "{}", error.message);
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "no session is created");
+        assert!(sink.inner.with_dom(|dom| dom.iter().all(|node| !(node.kind == K::Ext && node.str_attr(attr::TYPE) == Some("notice")))));
+    }
+    let (fake, sink, session) = policy_session(dir.path(), AccessLevel::Ask, "1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" })).await;
     session.send(omgui_contracts_harness::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
     sink.until("the permission", |dom| waiting_decision(dom).is_some()).await;
-    assert!(reply(&fake, "p1").is_none(), "a newer release asks even for a workspace write");
+    assert!(reply(&fake, "p1").is_none(), "an unverified release asks even for a workspace write");
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unverified_release_advertises_only_ask_until_a_candidate_qualifies_it() {
+    use omgui_harness::qualification::{self, Os, Profile, Versions};
+    let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProcess::install(dir.path(), &modes_script("1.6.1", modes)).unwrap();
+    let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+    assert!(adapter.availability().await.is_ready());
+    assert_eq!(adapter.delegation_access(), &[AccessLevel::Ask], "an unverified release advertises only the legacy Ask level");
+    assert!(adapter.can_be_delegation_target());
+    for access in [AccessLevel::ReadOnly, AccessLevel::Edits, AccessLevel::Full] {
+        let config = SessionConfig { delegated_access: Some(access), ..delegated_config(dir.path(), &dir.path().join("private")) };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release handles only Ask");
+        assert_eq!(error.code, Errc::Unsupported);
+        assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.6.1") && error.message.contains("has not been qualified"), "{}", error.message);
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{access:?}");
+    }
+
+    let _candidate = qualification::install_candidate(Profile {
+        harness: HARNESS, agent: None, os: Os::current(), versions: Versions::Exact("1.6.1"),
+        target: &AccessLevel::ALL, auto_approval: true, usage: false, evidence: "#1294 (test)",
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProcess::install(dir.path(), &modes_script("1.6.1", modes)).unwrap();
+    let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+    assert!(adapter.availability().await.is_ready());
+    assert_eq!(adapter.delegation_access(), &AccessLevel::ALL, "a candidate qualification advertises its levels");
+    assert!(adapter.can_be_delegation_target());
+    let session = adapter.start(delegated_config(dir.path(), &dir.path().join("private")), Arc::new(WatchSink::default())).await.unwrap();
+    assert!(fake.received().iter().any(|frame| frame["method"] == "session/new"));
     session.shutdown().await.unwrap();
 }
 

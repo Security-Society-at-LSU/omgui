@@ -135,6 +135,13 @@ pub fn find(id: &str) -> Option<&'static Harness> {
 #[cfg(feature = "acp")]
 const ACP_AGENTS: [(&str, &[&str]); 2] = [("opencode", &["acp"]), ("gemini", &["--experimental-acp"])];
 
+/// The known ACP agent a launched executable belongs to, from its filename.
+#[cfg(feature = "acp")]
+pub(crate) fn acp_agent(program: &std::path::Path) -> Option<&'static str> {
+    let name = program.file_stem()?.to_str()?;
+    ACP_AGENTS.iter().find_map(|(agent, _)| agent.eq_ignore_ascii_case(name).then_some(*agent))
+}
+
 #[cfg(feature = "acp")]
 pub fn detected_acp_executable() -> Option<PathBuf> {
     ACP_AGENTS.iter().find_map(|(name, _)| omgui_util::exec::which(name))

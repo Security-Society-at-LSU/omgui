@@ -193,17 +193,19 @@ pub struct AcpMapper {
     pub(super) usage: Option<Recorder>,
     pub(super) delegated: bool,
     pub(super) policy: Policy,
+    agy: bool,
 }
 
 impl AcpMapper {
     pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
         let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, policy: Policy::default() }
+        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, policy: Policy::default(), agy: false }
     }
 
     pub(crate) fn with_antigravity(mut self, config: &SessionConfig) -> Self {
         self.scratch = config.private_dir.as_ref().filter(|_| self.delegated).map(|dir| Scratch(dir.join("tmp")));
         self.usage = Recorder::for_config(config);
+        self.agy = true;
         self
     }
 
@@ -564,7 +566,8 @@ impl AcpMapper {
         let read_only = self.policy.is_read_only();
         if read_only { request.options.retain(|option| option.kind != OptionKind::AllowAlways); }
         let ours = self.native.as_deref().is_some_and(|native| request.session_id.as_deref() == Some(native));
-        let decision = if ours && (!read_only || self.mode_id() == Some(super::ASK_MODE)) {
+        let established = !self.agy || self.mode_id() == Some(super::ASK_MODE);
+        let decision = if ours && (!read_only || established) {
             self.policy.classify(self.host.root(), &PolicyRequest {
                 name: request.tool_call.name.as_deref(),
                 args: request.tool_call.raw_input.as_ref().filter(|value| !value.is_null()),
@@ -600,7 +603,7 @@ impl AcpMapper {
         if let Some((value, rule, reason, option)) = auto {
             let action = if value == answer::DENY { "Auto-denied" } else { "Auto-approved" };
             attrs.push((attr::ANSWER, Value::List(vec![value.into()])));
-            attrs.push((attr::BY, "antigravity-policy".into()));
+            attrs.push((attr::BY, if self.agy { "antigravity-policy" } else { "delegation-policy" }.into()));
             attrs.push((attr::REASON, format!("{action}: {reason} (rule: {rule})").into()));
             attrs.push((attr::ENDED, w.now().into()));
             attrs.extend(option.map(|option| (X_OPTION, option.option_id.as_str().into())));

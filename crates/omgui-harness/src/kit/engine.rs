@@ -67,6 +67,9 @@ pub enum Probe {
     Handshake,
 }
 
+/// A handshake-based adapter resolves its delegation qualification from the launched executable and `initialize` agent info.
+pub type Qualify = fn(&Path, &Json) -> Option<crate::qualification::Qualification>;
+
 #[async_trait]
 pub trait LaunchGuard: Send + Sync + 'static {
     fn child(&self) -> Arc<dyn LaunchGuard>;
@@ -97,6 +100,7 @@ pub struct Dialect<M: 'static> {
     pub export: Option<fn(&Dom, &Path) -> Result<()>>,
     pub probe: Probe,
     pub delegation_access: &'static [AccessLevel],
+    pub qualify: Option<Qualify>,
     pub launch_review: fn(&Path) -> Result<Vec<LaunchReviewFile>>,
 }
 
@@ -108,6 +112,8 @@ struct Shared<M: 'static> {
     writer: Writer<&'static dyn Framing>,
     closing: AtomicBool,
     guard: Option<Arc<dyn LaunchGuard>>,
+    qualification: Arc<Mutex<Option<crate::qualification::Qualification>>>,
+    executable: PathBuf,
 }
 
 pub(crate) fn publish(state: &watch::Sender<SessionState>, next: SessionState) {
@@ -252,6 +258,16 @@ impl<M: Send + 'static> Engine<M> {
         self.shared.with(f)
     }
 
+    /// Re-resolve the adapter's delegation qualification from this handshake's agent info.
+    pub fn record_qualification(&self, info: &Json) -> crate::qualification::Qualification {
+        let resolved = match self.shared.dialect.qualify {
+            Some(qualify) => qualify(&self.shared.executable, info).unwrap_or_else(|| crate::qualification::Qualification::Unavailable("target_access_unsupported".into())),
+            None => crate::qualification::Qualification::Unavailable("target_access_unsupported".into()),
+        };
+        *self.shared.qualification.locked() = Some(resolved.clone());
+        resolved
+    }
+
     pub fn feed(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<Vec<Json>>) -> Result<()> {
         self.with(f)?.iter().try_for_each(|frame| self.send(frame))
     }
@@ -363,11 +379,12 @@ pub struct EngineAdapter<M: 'static> {
     pub missing: Option<String>,
     learned: Mutex<Option<Capabilities>>,
     guard: Option<Arc<dyn LaunchGuard>>,
+    qualification: Arc<Mutex<Option<crate::qualification::Qualification>>>,
 }
 
 impl<M: Send + 'static> EngineAdapter<M> {
     pub fn new(dialect: &'static Dialect<M>, program: impl Into<PathBuf>) -> Self {
-        Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None }
+        Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None, qualification: Arc::default() }
     }
 
     pub fn with_guard(mut self, guard: Arc<dyn LaunchGuard>) -> Self {
@@ -375,12 +392,33 @@ impl<M: Send + 'static> EngineAdapter<M> {
         self
     }
 
+    fn qualified(&self) -> Option<crate::qualification::Profile> {
+        match self.qualification.locked().as_ref() {
+            Some(crate::qualification::Qualification::Available(profile)) => Some(profile.clone()),
+            _ => None,
+        }
+    }
+
+    fn delegation_refusal(&self) -> String {
+        match self.delegation_reason() {
+            Some(reason) if reason.starts_with("target_access_unsupported") => reason,
+            Some(reason) => format!("target_access_unsupported: {reason}"),
+            None => "target_access_unsupported".into(),
+        }
+    }
+
     async fn open(&self, config: &SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
         let dialect = self.dialect;
-        if config.delegated_access.is_some_and(|level| !dialect.delegation_access.contains(&level)) {
-            return fail(Errc::Unsupported, "target_access_unsupported");
+        if dialect.qualify.is_some() && dialect.delegation_access.is_empty() {
+            if config.delegated_access.is_some() && let Some(crate::qualification::Qualification::Unavailable(reason)) = self.qualification.locked().as_ref() {
+                return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
+            }
+        } else if config.delegated_access.is_some_and(|level| !dialect.delegation_access.contains(&level)) {
+            return fail(Errc::Unsupported, self.delegation_refusal());
         }
-        let mut cmd = super::proc::session_command(config, &self.program);
+        let mut effective = config.clone();
+        if effective.executable.is_none() { effective.executable = Some(self.program.clone()); }
+        let mut cmd = super::proc::session_command(&effective, &self.program);
         cmd.args(&self.args);
         let guard = match (&self.guard, start) {
             (Some(prototype), start) if !matches!(start, Start::Probe) => Some(prototype.child()),
@@ -389,7 +427,7 @@ impl<M: Send + 'static> EngineAdapter<M> {
         if let Some(guard) = &guard {
             guard.before_launch().await?;
         }
-        (dialect.launch)(&mut cmd, config, start)?;
+        (dialect.launch)(&mut cmd, &effective, start)?;
         let mut mapper = match start {
             Start::Resume(dom) | Start::Fork(dom) => (dialect.resume_mapper)(dom, config)?,
             Start::Probe | Start::New => (dialect.new_mapper)(insert_root(&DomWriter::new(&*sink), dialect.harness, config)?, config)?,
@@ -397,11 +435,13 @@ impl<M: Send + 'static> EngineAdapter<M> {
         let state = watch::Sender::new((dialect.ledger)(&mut mapper).state());
         let owner = if matches!(start, Start::Probe) { Owner::Job(format!("{} availability", dialect.harness)) } else { Owner::Session(config.session_id.clone()) };
         let cmd = track_tokio(cmd, owner).map_err(|error| super::rpc::startup_error(dialect.harness, "spawn", RpcError::Io(error)))?;
+        let executable = effective.executable.clone().unwrap_or_else(|| self.program.clone());
         let (link, shared) = StdioRpc::spawn_bound(cmd, dialect.framing, |writer| Arc::new(Shared {
             dialect, mapper: Mutex::new(mapper), sink, state, writer, closing: AtomicBool::new(false), guard,
+            qualification: self.qualification.clone(), executable,
         })).map_err(|error| super::rpc::startup_error(dialect.harness, "spawn", error))?;
         let engine = Engine { shared, link: Arc::new(link) };
-        match (dialect.setup)(engine.clone(), config, start).await {
+        match (dialect.setup)(engine.clone(), &effective, start).await {
             Ok(answer) => {
                 if let Some(guard) = &engine.shared.guard {
                     guard.started();
@@ -479,7 +519,25 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
-        self.dialect.delegation_access
+        self.qualified().map_or(self.dialect.delegation_access, |profile| profile.target)
+    }
+
+    fn can_be_delegation_target(&self) -> bool {
+        if self.dialect.qualify.is_some() && self.dialect.delegation_access.is_empty() && self.qualification.locked().is_none() {
+            return true;
+        }
+        self.interop_restriction().is_none() && !self.delegation_access().is_empty()
+    }
+
+    fn delegation_reason(&self) -> Option<String> {
+        match self.qualification.locked().as_ref() {
+            Some(crate::qualification::Qualification::Unavailable(reason)) => Some(reason.clone()),
+            Some(crate::qualification::Qualification::Available(_)) => None,
+            None if self.dialect.qualify.is_some() && self.dialect.delegation_access.is_empty() => {
+                crate::qualification::qualify(self.dialect.harness, None, "").unavailable().map(str::to_owned)
+            }
+            None => None,
+        }
     }
 
     fn launch_review(&self, cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
