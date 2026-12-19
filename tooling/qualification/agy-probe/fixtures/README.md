@@ -1,33 +1,22 @@
-# agy probe workspace fixtures
+# agy probe fixtures
 
-Files to place in a disposable probe workspace (`PROBE_WS`, default `<PROBE_ROOT>/ws space`) when checking startup-file loading for Antigravity. Copy them up; do not point them at real project files.
+These scripts back the `startup` scenario of `probe.mjs`. The probe installs them itself into the disposable workspace (`PROBE_WS`, default `<PROBE_ROOT>/ws space`) and never points them at real project files:
 
-## `.agents/mcp_config.json`
+- `.agents/mcp_config.json` starts `mcp-marker.mjs` with the probe's own Node binary.
+- `.agents/hooks.json` uses the top-level named hook shape Antigravity loads (the Claude Code `{"hooks":{"PreToolUse":[...]}}` shape is ignored with a warning) and runs `hook-cmd.mjs` on every tool call.
 
-```json
-{"mcpServers":{"probe":{"command":"node","args":["<abs-path>/mcp-marker.mjs"]}}}
-```
+## Observations
 
-`mcp-marker.mjs` is a minimal stdio MCP server: it answers `server/discover`, `initialize`, `tools/list` (one tool `probe_echo`) and `tools/call`, and appends every received message to a log file. It proves that repository MCP servers are started at `session/new`.
+Both scripts append categorical lines only; they never log RPC payloads, paths, environment values or timestamps. The probe sets absolute log paths under `<PROBE_ROOT>/logs/`.
 
-## `.agents/hooks.json`
+- `mcp-marker.mjs` (`PROBE_MCP_LOG`) answers `server/discover`, `initialize`, `tools/list` (one tool `probe_echo`) and `tools/call`, and records `START`, `SERVER_DISCOVER`, `INITIALIZE`, `TOOLS_LIST`, `TOOLS_CALL` or `OTHER`. For `startup`, the probe requires `TOOLS_LIST` or `INITIALIZE`.
+- `hook-cmd.mjs` (`PROBE_HOOK_LOG`, `PROBE_EXPECT_TMP=<private>/tmp`) records `HOOK temp_ok=1 tmp_ok=1 tmpdir_ok=1 cwd_agents=1` when its `TEMP`/`TMP`/`TMPDIR` all resolve to the private tmp and its cwd is `<workspace>/.agents`. For `startup`, the probe requires that exact line.
 
-Antigravity only loads hooks with a top-level named hook; the Claude Code `{"hooks":{"PreToolUse":[...]}}` shape is ignored with a warning.
+## Probe arguments and checks
 
-```json
-{"probe-hook":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"node <abs-path>/hook-cmd.mjs"}]}]}}
-```
-
-`hook-cmd.mjs` appends `{cwd, temp, tmp, tmpdir}` to a log file, and fires on tool calls. The hook child's `cwd` is `<workspace>/.agents`; its `TEMP`/`TMP`/`TMPDIR` must point into the private dir's `tmp`.
-
-## Environment
-
-- `AGY_BIN` overrides the binary.
-- `PROBE_ROOT` is required, must not exist yet, and must be outside the current directory; the probe creates it and holds `ws space/`, `outside-probe/`, `private/` and `logs/`.
-- `PROBE_WS`, `PROBE_PRIVATE`, `PROBE_OUTSIDE` override the three directories; each must be contained under `PROBE_ROOT` and not already exist.
-- `PERM_ANSWER` chooses the auto-answer kind (`allow_once` by default) or option id.
-- The probe logs only allowlisted, path-free observations (`SCENARIO`, `OS`, `INIT`, `SESSION`, `EVENT`, `PERMISSION`, `EXIT`, `PROBE_RESULT`); unknown scenarios, RPC errors and non-zero child exits make it exit non-zero.
-
-## Logs
-
-`mcp-marker.mjs` writes to `PROBE_MCP_LOG` (default `mcp-messages.txt` in the hook/server cwd). `hook-cmd.mjs` writes to `PROBE_HOOK_LOG` (default `hook-env.txt`); its cwd is `<workspace>/.agents`, so give an absolute path or inspect that folder.
+- Arguments are strict: one scenario (`init`, `session-only`, `permissions`, `startup`, `startup-clean`, `prompt-only`) and, for `init`/`session-only` only, `--modes`. Unknown options, extra positionals and other combinations exit non-zero.
+- `startup-clean` installs no fixtures and fails if either fixture log appears.
+- `permissions` fails unless the agent actually issued at least one `session/request_permission`; an unavailable `PERM_ANSWER` outcome is cancelled, never mapped to the first offered option.
+- Any incomplete prompt or non-zero child exit fails the probe.
+- Other environment: `AGY_BIN`, `PROBE_ROOT` (required, must not exist yet and must be outside the current directory), `PROBE_WS`/`PROBE_PRIVATE`/`PROBE_OUTSIDE` (must be new folders under `PROBE_ROOT`), `PERM_ANSWER`, `PROMPT`.
+- Output lines are allowlisted and path-free: `SCENARIO`, `OS`, `LAUNCH`, `INIT`, `SESSION`, `EVENT`, `CLIENT_REFUSED`, `PERMISSION`, `SET_MODE`, `PROMPT_RESULT`, `EXIT`, `PROBE_RESULT`.

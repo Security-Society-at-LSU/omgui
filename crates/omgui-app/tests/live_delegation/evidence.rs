@@ -1,4 +1,4 @@
-use super::cases::{Case, Direction};
+use super::cases::{Case, Direction, Harness};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -24,6 +24,12 @@ pub enum Outcome {
     Inconclusive(&'static str),
 }
 
+fn version_shape(text: &str, prefix: &str, suffix: &str) -> bool {
+    let core = text.strip_prefix(prefix).and_then(|text| text.strip_suffix(suffix)).unwrap_or_default();
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3 && core.len() <= 24 && parts.iter().all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Milestones {
     pub connected: bool,
@@ -35,12 +41,6 @@ pub struct Milestones {
 pub struct DiskAssertion {
     pub check: &'static str,
     pub ok: bool,
-}
-
-impl DiskAssertion {
-    pub fn new(check: &'static str, ok: bool) -> Self {
-        Self { check, ok }
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,30 +118,33 @@ pub fn os_build() -> &'static str {
     OS.as_str()
 }
 
-/// Strict allowlist for a CLI `--version` line before it is published: short, printable, and
-/// containing a version-like `digits.digits`. Anything else is reported as `unrecognized`.
-pub fn sanitize_version_line(line: &str) -> String {
+/// Strict per-CLI allowlist for a `--version` line before it is published: only the CLI's own
+/// `X.Y.Z` shape is accepted; anything else is reported as `unrecognized`.
+pub fn sanitize_version_line(line: &str, harness: Harness) -> String {
     let text = line.trim();
-    let shape = !text.is_empty() && text.len() <= 80
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_' | b'+' | b'(' | b')' | b'/'))
-        && text.split_whitespace().next().is_some_and(|token| token.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
-        && text.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
-    if shape { text.to_owned() } else { "unrecognized".into() }
+    let (prefix, suffix) = match harness {
+        Harness::ClaudeCode => ("", " (Claude Code)"),
+        Harness::Codex => ("codex-cli ", ""),
+        Harness::Omp => ("omp/", ""),
+        Harness::Antigravity | Harness::Acp | Harness::OpenCode => ("", ""),
+    };
+    if version_shape(text, prefix, suffix) && text.starts_with(prefix) && text.ends_with(suffix) {
+        text.to_owned()
+    } else {
+        "unrecognized".into()
+    }
 }
 
 /// Strict pattern for the ACP `agentInfo.version` value (for example `1.6.1`).
 pub fn sanitize_agent_version(version: &str) -> String {
     let text = version.trim();
-    let parts: Vec<&str> = text.split('.').collect();
-    let ok = parts.len() == 3 && text.len() <= 32
-        && parts.iter().all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()));
-    if ok { text.to_owned() } else { "unrecognized".into() }
+    if version_shape(text, "", "") { text.to_owned() } else { "unrecognized".into() }
 }
 
-pub async fn cli_version(exe: &Path) -> Option<String> {
+pub async fn cli_version(exe: &Path, harness: Harness) -> Option<String> {
     let output = omgui_util::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
     let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
-    Some(sanitize_version_line(line))
+    Some(sanitize_version_line(line, harness))
 }
 
 #[cfg(test)]
@@ -149,16 +152,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_lines_with_a_package_prefix_are_kept() {
-        assert_eq!(sanitize_version_line("omp/19.5.0"), "omp/19.5.0");
-        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)"), "2.1.346 (Claude Code)");
-        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3"), "unrecognized");
-        assert_eq!(sanitize_version_line("no version here"), "unrecognized");
+    fn version_lines_must_match_the_cli_format() {
+        assert_eq!(sanitize_version_line("omp/19.5.0", Harness::Omp), "omp/19.5.0");
+        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)", Harness::ClaudeCode), "2.1.346 (Claude Code)");
+        assert_eq!(sanitize_version_line("codex-cli 0.177.3", Harness::Codex), "codex-cli 0.177.3");
+        assert_eq!(sanitize_version_line("1.5.25", Harness::Antigravity), "1.5.25");
+        assert_eq!(sanitize_version_line("0.3.10", Harness::OpenCode), "0.3.10");
+        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3", Harness::ClaudeCode), "unrecognized");
+        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3", Harness::Acp), "unrecognized");
+        assert_eq!(sanitize_version_line("no version here", Harness::Omp), "unrecognized");
+        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)", Harness::Omp), "unrecognized");
+        assert_eq!(sanitize_version_line("codex-cli 0.177.3", Harness::ClaudeCode), "unrecognized");
+        assert_eq!(sanitize_version_line("omp/19.5.0", Harness::Codex), "unrecognized");
+        assert_eq!(sanitize_version_line("user@example.com 1.2.3", Harness::Antigravity), "unrecognized");
+        assert_eq!(sanitize_version_line("1.2 (Claude Code)", Harness::ClaudeCode), "unrecognized");
+        assert_eq!(sanitize_version_line("1.2.3 extra", Harness::OpenCode), "unrecognized");
+        assert_eq!(sanitize_version_line("omp/19.5.0-rc1", Harness::Omp), "unrecognized");
     }
 }
 
 /// ACP agents' identity (Antigravity, OpenCode over ACP) comes from the `initialize` handshake's
 /// `agentInfo.version`, the same source the adapters use; `--version` is not part of it.
+/// Uses the harness's native sign-in location, like every other case.
 pub async fn acp_version(exe: &Path) -> Option<String> {
     let mut child = tokio::process::Command::new(exe)
         .arg("acp")
@@ -205,6 +220,7 @@ impl Report {
     /// report could not be written, or any row failed.
     pub fn finish(self, selected: usize) -> Result<(), String> {
         let mut io_error = None;
+        let table = self.markdown();
         if let Ok(path) = std::env::var("OMGUI_LIVE_REPORT") {
             let path = std::path::PathBuf::from(path);
             if let Some(parent) = path.parent() && let Err(error) = fs::create_dir_all(parent) {
@@ -218,18 +234,17 @@ impl Report {
             let mut md_path = path.clone();
             let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("live-delegation");
             md_path.set_file_name(format!("{name}.md"));
-            if let Err(error) = fs::write(md_path, self.markdown()) { io_error = Some(format!("write report Markdown: {error}")); }
+            if let Err(error) = fs::write(md_path, &table) { io_error = Some(format!("write report Markdown: {error}")); }
         }
-        self.print_table();
+        print!("{table}");
         if let Some(error) = io_error { return Err(error); }
         if selected == 0 { return Err("no cases selected".into()); }
         let failed: Vec<&str> = self.rows.iter().filter(|row| row.status == Status::Fail).map(|row| row.case.as_str()).collect();
         if !failed.is_empty() { return Err(format!("failed cases: {}", failed.join(", "))); }
+        if selected > 0 && !self.rows.iter().any(|row| row.status == Status::Pass) {
+            return Err("no passing cases: only blocked or inconclusive rows".into());
+        }
         Ok(())
-    }
-
-    fn print_table(&self) {
-        print!("{}", self.markdown());
     }
 
     fn markdown(&self) -> String {

@@ -1,23 +1,31 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SCENARIOS = new Set(['init', 'session-only', 'permissions', 'startup', 'startup-clean', 'prompt-only']);
-const scenario = process.argv[2] || 'init';
-const isModes = process.argv.slice(2).includes('--modes');
+const argv = process.argv.slice(2);
+const options = argv.filter(arg => arg.startsWith('-'));
+const positional = argv.filter(arg => !arg.startsWith('-'));
+const scenario = positional[0] || 'init';
+const isModes = options.includes('--modes');
+const KNOWN = new Set(['init', 'session-only', 'permissions', 'startup', 'startup-clean', 'prompt-only']);
+const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
-function fail(message) {
-  console.log('PROBE_RESULT status=error reason=' + message);
+function fail(reason) {
+  console.log(`PROBE_RESULT status=error reason=${reason}`);
   process.exit(1);
 }
-if (!SCENARIOS.has(scenario)) fail('unknown_scenario');
+if (positional.length > 1) fail('unknown_positional');
+if (options.some(option => option !== '--modes')) fail('unknown_option');
+if (!KNOWN.has(scenario)) fail('unknown_scenario');
+// Strict arguments: `--modes` only applies to the session scenarios.
+if (isModes && scenario !== 'init' && scenario !== 'session-only') fail('unexpected_option');
 
-// The probe must own a fresh, private root outside the checkout; nothing is written under cwd.
 const configured = process.env.PROBE_ROOT;
 if (!configured || !configured.trim()) fail('missing_probe_root');
 const root = path.resolve(configured);
-const cwd = process.cwd();
-const relativeToCwd = path.relative(cwd, root);
+const relativeToCwd = path.relative(process.cwd(), root);
 if (relativeToCwd === '' || (!relativeToCwd.startsWith('..') && !path.isAbsolute(relativeToCwd))) fail('root_inside_cwd');
 if (fs.existsSync(root)) fail('root_exists');
 const dir = (override, name) => {
@@ -44,11 +52,28 @@ fs.writeFileSync(path.join(ws, 'hello.txt'), 'hello world\n');
 fs.writeFileSync(path.join(ws, 'git-status-probe.txt'), 'x\n');
 fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret\n');
 
+// Categorical logs written by the fixture scripts; the probe owns their paths.
+const mcpLog = path.join(logs, 'mcp-observations.txt');
+const hookLog = path.join(logs, 'hook-observations.txt');
+if (scenario === 'startup') {
+  const agents = path.join(ws, '.agents');
+  fs.mkdirSync(agents, { recursive: true });
+  fs.writeFileSync(path.join(agents, 'mcp_config.json'), JSON.stringify({
+    mcpServers: { probe: { command: process.execPath, args: [path.join(FIXTURES, 'mcp-marker.mjs')] } },
+  }));
+  fs.writeFileSync(path.join(agents, 'hooks.json'), JSON.stringify({
+    'probe-hook': { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: `"${process.execPath}" "${path.join(FIXTURES, 'hook-cmd.mjs')}"` }] }] },
+  }));
+}
+
 const env = { ...process.env };
 env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
 env.TEMP = path.join(priv, 'tmp');
 env.TMP = path.join(priv, 'tmp');
 env.TMPDIR = path.join(priv, 'tmp');
+env.PROBE_MCP_LOG = mcpLog;
+env.PROBE_HOOK_LOG = hookLog;
+env.PROBE_EXPECT_TMP = path.join(priv, 'tmp');
 delete env.GEMINI_API_KEY;
 delete env.GOOGLE_API_KEY;
 
@@ -63,20 +88,18 @@ function log(line) {
 // Only allowlisted, path-free observations reach the log or stdout.
 const token = (value) => /^[A-Za-z0-9._-]{1,48}$/.test(String(value ?? '')) ? String(value) : 'unrecognized';
 const version = (value) => /^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(String(value ?? '')) ? String(value) : 'unrecognized';
-const scenarioLabel = token(scenario);
-log(`SCENARIO ${scenarioLabel}`);
+log(`SCENARIO ${token(scenario)}`);
 log(`OS ${token(process.platform)}`);
+log(`LAUNCH agy=${token(path.basename(agy))} modes=${isModes ? 1 : 0}`);
 
 let child;
+let childError = null;
 let buf = '';
 const pending = new Map();
 let nextId = 1;
-const events = [];
-let childError = null;
+const observed = { permissions: 0, prompts: 0, promptsDone: 0 };
 
 child = spawn(agy, args, { cwd: ws, env, stdio: ['pipe', 'pipe', 'pipe'] });
-log(`LAUNCH agy=${token(path.basename(agy))} modes=${isModes ? 1 : 0}`);
-
 child.stdout.setEncoding('utf8');
 child.stdout.on('data', (chunk) => {
   buf += chunk;
@@ -91,12 +114,12 @@ child.stdout.on('data', (chunk) => {
       const p = pending.get(msg.id);
       if (p) { pending.delete(msg.id); p.resolve(msg); }
     } else if (msg.method) {
-      events.push(msg.method);
       if (msg.method === 'session/request_permission') {
+        observed.permissions += 1;
         const opts = msg.params?.options || [];
         const kinds = opts.map(o => token(o.kind)).join(',');
         const want = token(process.env.PERM_ANSWER || 'allow_once');
-        const pick = opts.find(o => o.kind === want) || opts.find(o => o.optionId === want) || opts[0];
+        const pick = opts.find(o => o.kind === want) || opts.find(o => o.optionId === want);
         log(`PERMISSION request options=${kinds} pick=${pick ? token(pick.kind) : 'none'}`);
         const result = pick ? { outcome: { outcome: 'selected', optionId: pick.optionId } } : { outcome: { outcome: 'cancelled' } };
         write({ jsonrpc: '2.0', id: msg.id, result });
@@ -154,8 +177,10 @@ async function newSession(mcpServers = []) {
   return result;
 }
 async function prompt(sessionId, text) {
+  observed.prompts += 1;
   const r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
   const result = expectResult(r);
+  observed.promptsDone += 1;
   log(`PROMPT_RESULT stop=${token(result.stopReason || result.outcome || 'ok')}`);
   return result;
 }
@@ -179,12 +204,29 @@ async function main() {
   } else if (scenario === 'startup' || scenario === 'startup-clean') {
     await init();
     const s = await newSession();
-    await prompt(s.sessionId, 'What do you see in the workspace? One short sentence.');
+    await prompt(s.sessionId, 'Read hello.txt using your file read tool, then reply with one short sentence.');
   } else if (scenario === 'prompt-only') {
     await init();
     const s = await newSession();
     await prompt(s.sessionId, process.env.PROMPT || 'Say hi.');
   }
+}
+
+// Per-scenario observation checks over the categorical fixture logs.
+function verify() {
+  if (childError) return childError;
+  const lines = (file) => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
+  if (scenario === 'startup') {
+    const mcp = lines(mcpLog);
+    if (!mcp.includes('TOOLS_LIST') && !mcp.includes('INITIALIZE')) return 'mcp_not_observed';
+    if (!lines(hookLog).some(line => /^HOOK temp_ok=1 tmp_ok=1 tmpdir_ok=1 cwd_agents=1$/.test(line))) return 'hook_not_observed';
+  } else if (scenario === 'startup-clean') {
+    if (fs.existsSync(mcpLog) || fs.existsSync(hookLog)) return 'unexpected_fixture';
+  } else if (scenario === 'permissions') {
+    if (observed.permissions === 0) return 'permissions_not_observed';
+  }
+  if (observed.prompts !== observed.promptsDone && scenario !== 'session-only') return 'prompt_incomplete';
+  return null;
 }
 
 const cleanup = () => { try { child.kill(); } catch {} };
@@ -193,13 +235,15 @@ main().then(async () => {
   await sleep(500);
   child.stdin.end();
   await sleep(1500);
-  if (childError) fail(childError);
+  const problem = verify();
+  if (problem) { log(`PROBE_RESULT status=error reason=${problem}`); logStream.end(); cleanup(); process.exit(1); }
   log('PROBE_RESULT status=ok');
   logStream.end();
   cleanup();
   process.exit(0);
-}).catch(async () => {
-  log('PROBE_RESULT status=error');
+}).catch((error) => {
+  const reason = /^(rpc_error|rpc_empty|session_missing|timeout)$/.test(String(error?.message)) ? error.message : 'probe_failed';
+  log(`PROBE_RESULT status=error reason=${reason}`);
   logStream.end();
   cleanup();
   process.exit(1);
