@@ -542,6 +542,8 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     let harness = "opencode";
     let registered = registry::find(harness).unwrap();
     let adapter = (registered.build)(&Default::default(), Some(directory.path().join("not-installed")));
+    let external = omgui_harness::opencode::OpenCodeAdapter::new(omgui_harness::opencode::DEFAULT_URL);
+    assert!(external.interop_restriction().is_some(), "external-URL OpenCode stays restricted");
     app.register_adapter(adapter, registered.traits.approval_modes);
     app.config().edit(|config| {
         config.interop.allow(harness, true, true);
