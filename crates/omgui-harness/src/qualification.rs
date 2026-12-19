@@ -309,7 +309,7 @@ mod support_tests {
         // Unlisted valid version => Unverified where a native mapping exists, no rounding down.
         let unlisted = support(Os::Linux, "codex", None, Some("codex-cli 0.178.0"), caveat);
         assert_eq!(unlisted.status(ReadOnly), &LevelStatus::Unverified { caveat: "ReadOnly unverified".into() });
-        assert_eq!(unlisted.admit(ReadOnly, false).unwrap_err().is_empty(), false);
+        assert!(!unlisted.admit(ReadOnly, false).unwrap_err().is_empty());
         assert_eq!(unlisted.admit(ReadOnly, true), Ok(Some("ReadOnly unverified".into())));
         assert_eq!(unlisted.status(Full), &LevelStatus::Unsupported { reason: "Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access".into() });
         assert_eq!(unlisted.admit(Full, true).unwrap_err(), "Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access");

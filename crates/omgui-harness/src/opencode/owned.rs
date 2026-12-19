@@ -182,9 +182,7 @@ fn private_root(config: &SessionConfig) -> Result<PathBuf> {
     let root = root_path(config)?;
     let base = root.parent().expect("root path has a parent").to_path_buf();
     let mut builder = crate::platform::private_dir();
-    builder.recursive(true).create(&base)?;
-    #[cfg(windows)]
-    crate::platform::windows::check_private_dir(&base)?;
+    builder.recursive(true).create(&base)?; // Windows `PrivateDir::create` verifies owner, DACL and ancestry.
     #[cfg(not(windows))]
     if !std::fs::symlink_metadata(&base)?.is_dir() {
         return fail(Errc::InvalidArgument, "Unsafe private directory");
