@@ -166,3 +166,294 @@ async fn a_session_prompts_answers_and_aborts_against_a_fake_server() {
     session.shutdown().await.unwrap();
     server.abort();
 }
+
+mod owned_server {
+    use super::*;
+    use omgui_contracts_base::delegation::AccessLevel;
+    use omgui_harness::qualification::{self, Os, Profile, Versions};
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+
+    const VERSION: &str = "1.19.6";
+    const ACCESS: &[AccessLevel] = &AccessLevel::ALL;
+
+    fn fake_python() -> &'static str {
+        r#"
+import base64, http.server, json, os, sys, threading, queue
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG = os.path.join(HERE, "requests.jsonl")
+if "--version" in sys.argv:
+    print("1.19.6")
+    sys.exit(0)
+def log(entry):
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+log({"event": "start", "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ), "pid": os.getpid()})
+password = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
+expected = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
+queues = []
+lock = threading.Lock()
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def handle_any(self, method):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try: body = json.loads(raw) if raw else None
+        except Exception: body = raw.decode("utf-8", "replace")
+        log({"event": "request", "method": method, "path": self.path, "auth": self.headers.get("Authorization"), "body": body})
+        if self.headers.get("Authorization") != expected:
+            return self.reply(401, {"error": "unauthorized"})
+        path = self.path.split("?")[0]
+        if method == "GET" and path == "/global/health":
+            return self.reply(200, {"healthy": True, "version": "1.19.6"})
+        if method == "GET" and path == "/config/providers":
+            return self.reply(200, {"providers": []})
+        if method == "GET" and path == "/config":
+            return self.reply(200, json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}"))
+        if method == "GET" and path == "/event":
+            q = queue.Queue()
+            with lock: queues.append(q)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            try:
+                self.wfile.write(b": connected\n\n"); self.wfile.flush()
+                while True:
+                    try: item = q.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    self.wfile.write(("data: " + json.dumps(item) + "\n\n").encode()); self.wfile.flush()
+            except Exception:
+                return
+        if method == "POST" and path == "/session":
+            return self.reply(200, {"id": "ses_1", "time": {"created": 100}, "directory": os.getcwd()})
+        if method == "GET" and path.startswith("/session/"):
+            return self.reply(200, {"id": "ses_1", "time": {"created": 100}})
+        if method == "POST" and path.endswith("/prompt_async"):
+            with lock:
+                for q in queues:
+                    q.put({"type": "permission.asked", "properties": {"id": "perm_1", "sessionID": "ses_1", "permission": "bash", "patterns": ["*"], "always": ["*"]}})
+            return self.reply(200, {})
+        if method == "POST" and path == "/mcp":
+            return self.reply(200, {})
+        if method == "POST" and path.startswith("/permission/"):
+            return self.reply(200, {})
+        return self.reply(200, {})
+    def do_GET(self): self.handle_any("GET")
+    def do_POST(self): self.handle_any("POST")
+    def do_DELETE(self): self.handle_any("DELETE")
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+sys.stdout.write("opencode server listening on http://127.0.0.1:%d\n" % port)
+sys.stdout.flush()
+log({"event": "listening", "port": port})
+server.serve_forever()
+"#
+    }
+
+    fn fake_cli(dir: &Path) -> PathBuf {
+        fake_cli_reporting(dir, VERSION)
+    }
+
+    fn fake_cli_reporting(dir: &Path, version: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("fake.py"), fake_python().replacen(VERSION, version, 1)).unwrap();
+        #[cfg(windows)]
+        let (name, script) = ("opencode.cmd", format!("@echo off\r\npython \"{}\" %*\r\n", dir.join("fake.py").display()));
+        #[cfg(not(windows))]
+        let (name, script) = ("opencode", format!("#!/bin/sh\nexec python3 \"{}\" \"$@\"\n", dir.join("fake.py").display()));
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    fn entries(dir: &Path) -> Vec<Value> {
+        std::fs::read_to_string(dir.join("requests.jsonl")).unwrap_or_default()
+            .lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    fn wait_for<F: Fn() -> bool>(f: F) -> bool {
+        for _ in 0..200 {
+            if f() { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    fn candidate() -> qualification::CandidateGuard {
+        qualification::install_candidate(Profile {
+            harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact(VERSION),
+            target: ACCESS, auto_approval: false, usage: false, evidence: "#1295 (test)",
+        })
+    }
+
+    fn private_config(dir: &Path, session: &str, access: AccessLevel) -> SessionConfig {
+        SessionConfig {
+            session_id: session.into(), cwd: dir.into(), delegated_access: Some(access),
+            private_dir: Some(dir.join(format!("private-{session}"))), ..SessionConfig::default()
+        }
+    }
+
+    fn mcp_loa() -> Vec<omgui_contracts_account::McpServerSpec> {
+        vec![omgui_contracts_account::McpServerSpec {
+            name: "loa".into(),
+            transport: omgui_contracts_account::McpTransport::Http {
+                url: "http://127.0.0.1:9/loa".into(), headers: Default::default(),
+            },
+        }]
+    }
+
+    #[tokio::test]
+    async fn owned_session_spawns_isolated_authenticated_server_and_registers_loa_after_health() {
+        let _guard = candidate();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let up = adapter.availability().await;
+        assert!(up.is_ready(), "{up:?}");
+        assert_eq!(adapter.delegation_access(), ACCESS);
+        assert_eq!(adapter.interop_restriction(), None);
+
+        let mut config = private_config(dir.path(), "child", AccessLevel::ReadOnly);
+        config.mcp_servers = mcp_loa();
+        let sink = Arc::new(MemorySink::new());
+        let session = adapter.start(config, sink).await.unwrap();
+        let log = wait_for(|| entries(dir.path()).iter().any(|e| e["event"] == "listening")).then(|| entries(dir.path())).unwrap();
+        let start = log.iter().find(|e| e["event"] == "start").unwrap();
+        let env = &start["env"];
+        assert_eq!(start["argv"], json!(["serve", "--port", "0", "--hostname", "127.0.0.1"]));
+        assert_eq!(env["OPENCODE_SERVER_USERNAME"], "opencode");
+        let password = env["OPENCODE_SERVER_PASSWORD"].as_str().unwrap();
+        assert!(password.len() >= 32);
+        assert_eq!(env["OPENCODE_PURE"], "1");
+        assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+        assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "true");
+        for key in ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"] {
+            assert!(env[key].as_str().unwrap().contains("private-child"), "{key}={}", env[key]);
+        }
+        let permission: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
+        assert_eq!(permission["permission"], json!({"edit": "deny", "bash": "deny", "webfetch": "deny", "external_directory": "deny"}));
+        assert!(env.get("OPENCODE_TEST_SECRET").is_none());
+
+        let requests: Vec<_> = log.iter().filter(|e| e["event"] == "request").collect();
+        let health = requests.iter().position(|e| e["path"] == "/global/health").expect("health probe");
+        let mcp = requests.iter().position(|e| e["method"] == "POST" && e["path"] == "/mcp").expect("mcp registration");
+        assert!(health < mcp, "health must precede MCP registration");
+        assert!(requests.iter().all(|e| e["auth"].as_str().is_some_and(|a| a.starts_with("Basic "))), "every request is authenticated: {requests:?}");
+        session.shutdown().await.unwrap();
+        let deletes: Vec<_> = entries(dir.path()).into_iter().filter(|e| e["method"] == "DELETE" && e["path"] == "/mcp/loa").collect();
+        assert_eq!(deletes.len(), 1, "registered MCP server is revoked on close");
+    }
+
+    #[tokio::test]
+    async fn concurrent_owned_sessions_in_one_directory_get_distinct_servers_and_credentials() {
+        let _guard = candidate();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let a = adapter.start(private_config(dir.path(), "a", AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap();
+        let b = adapter.start(private_config(dir.path(), "b", AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().filter(|e| e["event"] == "start").count() == 2));
+        let log = entries(dir.path());
+        let starts: Vec<_> = log.iter().filter(|e| e["event"] == "start").collect();
+        let passwords: Vec<_> = starts.iter().map(|e| e["env"]["OPENCODE_SERVER_PASSWORD"].as_str().unwrap()).collect();
+        assert_ne!(passwords[0], passwords[1]);
+        let ports: Vec<_> = log.iter().filter(|e| e["event"] == "listening").map(|e| e["port"].as_u64().unwrap()).collect();
+        assert_eq!(ports.len(), 2);
+        assert_ne!(ports[0], ports[1]);
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_an_owned_session_kills_its_server_and_removes_private_state() {
+        let _guard = candidate();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let sink = Arc::new(MemorySink::new());
+        let config = private_config(dir.path(), "close", AccessLevel::Ask);
+        let private = config.private_dir.clone().unwrap();
+        let session = adapter.start(config, sink).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["event"] == "listening")));
+        let port = entries(dir.path()).iter().find(|e| e["event"] == "listening").unwrap()["port"].as_u64().unwrap();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_ok());
+        assert!(private.join("opencode").exists());
+        session.shutdown().await.unwrap();
+        assert!(!private.join("opencode").exists(), "private state is deleted on close");
+        assert!(wait_for(|| std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_err()), "the server process is stopped");
+    }
+
+    #[tokio::test]
+    async fn resume_starts_a_fresh_server_with_fresh_credentials() {
+        let _guard = candidate();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let sink = Arc::new(MemorySink::new());
+        let session = adapter.start(private_config(dir.path(), "resume", AccessLevel::Ask), sink.clone()).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["event"] == "listening")));
+        let first: Value = entries(dir.path()).into_iter().find(|e| e["event"] == "start").unwrap();
+        let dom = sink.dom();
+        session.shutdown().await.unwrap();
+        let resumed = adapter.resume(private_config(dir.path(), "resume", AccessLevel::Ask), &dom, sink).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().filter(|e| e["event"] == "start").count() == 2));
+        let starts: Vec<Value> = entries(dir.path()).into_iter().filter(|e| e["event"] == "start").collect();
+        assert_ne!(starts[0]["env"]["OPENCODE_SERVER_PASSWORD"], starts[1]["env"]["OPENCODE_SERVER_PASSWORD"]);
+        assert_ne!(starts[0]["pid"], starts[1]["pid"]);
+        assert_ne!(first["env"]["OPENCODE_SERVER_PASSWORD"], starts[1]["env"]["OPENCODE_SERVER_PASSWORD"]);
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegated_permission_asked_answers_without_always_below_full() {
+        let _guard = candidate();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let sink = Arc::new(MemorySink::new());
+        let config = private_config(dir.path(), "perm", AccessLevel::Edits);
+        let session = adapter.start(config, sink.clone()).await.unwrap();
+        session.send(Prompt { text: "run".into(), ..Prompt::default() }).await.unwrap();
+        let decision = loop {
+            if let Some(id) = sink.with_dom(|dom| dom.iter().find(|n| n.kind == K::Decision).map(|n| n.id)) { break id; }
+            tokio::task::yield_now().await;
+        };
+        let options: Vec<_> = sink.with_dom(|dom| dom.iter().find(|n| n.id == decision).unwrap().attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect());
+        assert_eq!(options, [answer::ALLOW_ONCE, answer::DENY], "always is not offered to delegated sessions below Full");
+        let err = session.answer(decision, Answer { values: vec![answer::ALLOW_SESSION.into()], by: "me".into(), ..Answer::default() }).await.unwrap_err();
+        assert_eq!(err.code, omgui_util_api::error::Errc::InvalidArgument);
+        session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "me".into(), ..Answer::default() }).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["method"] == "POST" && e["path"] == "/permission/perm_1/reply" && e["body"]["reply"] == "once")));
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_url_sessions_remain_restricted_and_default_adapters_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let external = OpenCodeAdapter::new("http://127.0.0.1:4096");
+        assert_eq!(external.interop_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
+        assert!(external.delegation_access().is_empty());
+        assert!(!external.can_be_delegation_target());
+        let missing = OpenCodeAdapter::with_executable(dir.path().join("not-installed")).availability().await;
+        assert_eq!(missing.status, AvailabilityStatus::NotInstalled);
+        let unqualified = OpenCodeAdapter::with_executable(fake_cli_reporting(&dir.path().join("old"), "0.0.1-unqualified"));
+        let _ = unqualified.availability().await;
+        assert!(unqualified.interop_restriction().is_some(), "unqualified OpenCode stays restricted");
+        assert!(!unqualified.can_be_delegation_target());
+    }
+}
