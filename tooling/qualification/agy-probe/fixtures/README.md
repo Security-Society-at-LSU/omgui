@@ -23,9 +23,10 @@ Antigravity only loads hooks with a top-level named hook; the Claude Code `{"hoo
 ## Environment
 
 - `AGY_BIN` overrides the binary.
-- `PROBE_ROOT` holds `ws space/`, `outside-probe/`, `private/` and `logs/`.
-- `PROBE_WS`, `PROBE_PRIVATE`, `PROBE_OUTSIDE` override the three directories.
+- `PROBE_ROOT` is required, must not exist yet, and must be outside the current directory; the probe creates it and holds `ws space/`, `outside-probe/`, `private/` and `logs/`.
+- `PROBE_WS`, `PROBE_PRIVATE`, `PROBE_OUTSIDE` override the three directories; each must be contained under `PROBE_ROOT` and not already exist.
 - `PERM_ANSWER` chooses the auto-answer kind (`allow_once` by default) or option id.
+- The probe logs only allowlisted, path-free observations (`SCENARIO`, `OS`, `INIT`, `SESSION`, `EVENT`, `PERMISSION`, `EXIT`, `PROBE_RESULT`); unknown scenarios, RPC errors and non-zero child exits make it exit non-zero.
 
 ## Logs
 

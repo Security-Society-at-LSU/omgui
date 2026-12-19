@@ -24,10 +24,6 @@ pub enum Harness {
     Codex,
     Antigravity,
     Omp,
-    #[allow(dead_code)]
-    Acp,
-    #[allow(dead_code)]
-    OpenCode,
 }
 
 impl Harness {
@@ -37,8 +33,6 @@ impl Harness {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Omp => "omp",
-            Self::Acp => "acp",
-            Self::OpenCode => "opencode",
         }
     }
 
@@ -47,8 +41,7 @@ impl Harness {
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "agy",
-            Self::Omp | Self::Acp => "omp",
-            Self::OpenCode => "opencode",
+            Self::Omp => "omp",
         }
     }
 
@@ -70,9 +63,9 @@ impl Harness {
             (Self::Antigravity, AccessLevel::Ask) => "default",
             (Self::Antigravity, AccessLevel::Edits) => "accept-edits",
             (Self::Antigravity, AccessLevel::Full) => "auto",
-            (Self::Omp | Self::Acp | Self::OpenCode, AccessLevel::Full) => "yolo",
-            (Self::Omp | Self::Acp | Self::OpenCode, AccessLevel::Edits) => "write",
-            (Self::Omp | Self::Acp | Self::OpenCode, _) => "always-ask",
+            (Self::Omp, AccessLevel::Full) => "yolo",
+            (Self::Omp, AccessLevel::Edits) => "write",
+            (Self::Omp, _) => "always-ask",
         }
     }
 
@@ -81,7 +74,7 @@ impl Harness {
             (Self::ClaudeCode | Self::Codex, Direction::Target) => 1292,
             (Self::ClaudeCode | Self::Codex, Direction::Caller) => 1137,
             (Self::Antigravity, _) => 1136,
-            (Self::Omp | Self::Acp | Self::OpenCode, _) => 1294,
+            (Self::Omp, _) => 1294,
         }
     }
 }

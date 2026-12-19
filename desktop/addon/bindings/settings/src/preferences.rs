@@ -37,13 +37,9 @@ impl HarnessSupport {
 fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let caps = adapter.capabilities();
     let restriction = adapter.interop_restriction();
-    let supported = adapter.can_be_delegation_target();
-    let target_reason = adapter.delegation_reason().or_else(|| {
-        if supported || restriction.is_some()
-            || !matches!(adapter.harness(), "claude-code" | "codex" | "antigravity") { return None; }
-        omgui_harness::qualification::qualify(adapter.harness(), None, "").unavailable().map(str::to_owned)
-    });
-    let target = supported && target_reason.is_none();
+    // Target opt-in and availability are separate: a qualified adapter may still be disabled.
+    let target = adapter.can_be_delegation_target();
+    let target_reason = adapter.delegation_reason();
     HarnessSupport {
         native_rules: caps.has(Feature::AdvisorRules),
         inject: restriction.is_none() && (caps.host_tools || caps.mcp_servers),
@@ -55,6 +51,12 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
 
 static HARNESS_SUPPORT: LazyLock<BTreeMap<&'static str, HarnessSupport>> = LazyLock::new(|| HARNESSES.iter()
     .map(|h| (h.id, harness_support((h.build)(&Default::default(), None).as_ref()))).collect());
+
+fn support_for(lease: &Lease, harness: &str) -> Option<HarnessSupport> {
+    let entry = HARNESSES.iter().find(|h| h.id == harness)?;
+    Some(lease.app().and_then(|app| app.adapter(harness))
+        .map_or_else(|| HARNESS_SUPPORT[entry.id].clone(), |adapter| harness_support(adapter.as_ref())))
+}
 type Io<T> = io::Result<T>;
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -351,6 +353,7 @@ struct HarnessSetting {
     interop_target: Option<bool>,
     interop_restriction: Option<&'static str>,
     interop_target_reason: Option<String>,
+    // `interop_target` is the opt-in state; `interop_target_reason` explains why it is unavailable.
 }
 
 #[derive(Deserialize, Serialize)]
@@ -384,8 +387,7 @@ fn load(store: &ConfigStore) -> Result<Config> {
 
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = HARNESSES.iter().map(|h| {
-        let support = lease.app().and_then(|app| app.adapter(h.id))
-            .map_or_else(|| HARNESS_SUPPORT[h.id].clone(), |adapter| harness_support(adapter.as_ref()));
+        let support = support_for(lease, h.id).expect("registered harness");
         HarnessSetting {
             id: h.id, label: h.label,
             app_rules: (!support.native_rules).then(|| config.interop.hook(h.id, SessionHook::Rules)),
@@ -478,7 +480,7 @@ fn set_key(doc: &mut dyn TableLike, keys: &[&str], new: Option<Item>) -> Result<
     Ok(())
 }
 
-fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
+fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSupport>, setting: Setting) -> Result<Config> {
     let mut snapshot = Snapshot::load(store.path()).map_err(|e| operation_error("Read app config", e))?;
     let mut config = load(store)?;
     let mut edit = |keys: &[&str], item| -> Result<()> {
@@ -552,7 +554,7 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
         }
         Setting::InteropHarness { harness, injection, value: enabled } => {
             let field = if injection { "inject" } else { "target" };
-            let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if !(if injection { support.inject } else { support.target }) {
                 let fallback = support.restriction.or_else(|| if injection { None } else { support.target_reason.as_deref() }).unwrap_or(
                     if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." });
@@ -566,7 +568,7 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
             }
         }
         Setting::InteropCallerMode { harness, value: enabled } => {
-            let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if !support.caller_mode(&harness) {
                 return Err(Error::from_reason(support.restriction.unwrap_or("This harness does not support caller mode settings.")));
             }
@@ -597,7 +599,7 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
             config.interop.max_live = live;
         }
         Setting::AppRules { harness, value: enabled } => {
-            let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if support.native_rules {
                 return Err(Error::from_reason("This harness reads rules natively"));
             }
@@ -642,7 +644,7 @@ pub fn with_config_edit<T>(edit: impl FnOnce() -> Result<T>) -> Result<T> {
 
 pub fn set_harness_default(data_dir: &Path, id: &str) -> Result<()> {
     let _edit = omgui_node_workspace::config_edit();
-    edit_setting(&store(data_dir)?, Setting::DefaultHarness { value: id.to_owned() })?;
+    edit_setting(&store(data_dir)?, &|harness| HARNESS_SUPPORT.get(harness).cloned(), Setting::DefaultHarness { value: id.to_owned() })?;
     Ok(())
 }
 
@@ -694,7 +696,7 @@ pub(crate) async fn preferences_edit_setting(data_dir: String, input: String) ->
     let change = decode(&input)?;
     blocking(move || {
         let _edit = omgui_node_workspace::config_edit();
-        let config = edit_setting(&store(lease.data_dir())?, change)?;
+        let config = edit_setting(&store(lease.data_dir())?, &|harness| support_for(&lease, harness), change)?;
         settings(&lease, &config)
     }).await
 }

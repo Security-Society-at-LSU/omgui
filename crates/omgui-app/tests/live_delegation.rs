@@ -34,9 +34,12 @@ async fn live_delegation_qualification() {
     if std::env::var("OMGUI_LIVE_DELEGATION").as_deref() != Ok("1") {
         return;
     }
+    let selected = cases::selected();
     let mut report = evidence::Report::default();
-    for case in cases::selected() {
-        report.push(fixture::run(&case).await);
+    for case in &selected {
+        report.push(fixture::run(case).await);
     }
-    report.finish();
+    if let Err(error) = report.finish(selected.len()) {
+        panic!("live delegation qualification failed: {error}");
+    }
 }

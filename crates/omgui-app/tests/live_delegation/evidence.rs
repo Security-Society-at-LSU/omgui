@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -11,6 +13,15 @@ pub enum Status {
     Pass,
     Fail,
     Blocked,
+    Inconclusive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Fail(&'static str),
+    Blocked(&'static str),
+    Inconclusive(&'static str),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -46,7 +57,9 @@ pub struct CaseEvidence {
     pub cli_version: Option<String>,
     pub profile: &'static str,
     pub milestones: Milestones,
+    pub action: Option<&'static str>,
     pub approval: Option<String>,
+    pub caller_error: Option<String>,
     pub disk: Vec<DiskAssertion>,
     pub status: Status,
     pub reason: Option<String>,
@@ -67,26 +80,24 @@ impl CaseEvidence {
             cli_version: None,
             profile: "shipped",
             milestones: Milestones { connected: false, child_created: false, result_returned: false },
+            action: None,
             approval: None,
+            caller_error: None,
             disk: Vec::new(),
-            status: Status::Blocked,
+            status: Status::Inconclusive,
             reason: None,
         }
     }
 
-    pub fn pass(&mut self) {
-        self.status = Status::Pass;
-        self.reason = None;
-    }
-
-    pub fn fail(&mut self, reason: impl Into<String>) {
-        self.status = Status::Fail;
-        self.reason = Some(reason.into());
-    }
-
-    pub fn blocked(&mut self, reason: impl Into<String>) {
-        self.status = Status::Blocked;
-        self.reason = Some(reason.into());
+    pub fn finish(&mut self, outcome: Outcome) {
+        let (status, reason) = match outcome {
+            Outcome::Pass => (Status::Pass, None),
+            Outcome::Fail(reason) => (Status::Fail, Some(reason)),
+            Outcome::Blocked(reason) => (Status::Blocked, Some(reason)),
+            Outcome::Inconclusive(reason) => (Status::Inconclusive, Some(reason)),
+        };
+        self.status = status;
+        self.reason = reason.map(str::to_owned);
     }
 }
 
@@ -107,10 +118,63 @@ pub fn os_build() -> &'static str {
     OS.as_str()
 }
 
+/// Strict allowlist for a CLI `--version` line before it is published: short, printable, and
+/// containing a version-like `digits.digits`. Anything else is reported as `unrecognized`.
+pub fn sanitize_version_line(line: &str) -> String {
+    let text = line.trim();
+    let shape = !text.is_empty() && text.len() <= 80
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_' | b'+' | b'(' | b')'))
+        && text.split_whitespace().next().is_some_and(|token| token.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
+        && text.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
+    if shape { text.to_owned() } else { "unrecognized".into() }
+}
+
+/// Strict pattern for the ACP `agentInfo.version` value (for example `1.6.1`).
+pub fn sanitize_agent_version(version: &str) -> String {
+    let text = version.trim();
+    let parts: Vec<&str> = text.split('.').collect();
+    let ok = parts.len() == 3 && text.len() <= 32
+        && parts.iter().all(|part| !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit()));
+    if ok { text.to_owned() } else { "unrecognized".into() }
+}
+
 pub async fn cli_version(exe: &Path) -> Option<String> {
-    let output = omgui_util::exec::probe_cli(exe, &["--version"], std::time::Duration::from_secs(10)).await.ok()?;
+    let output = omgui_util::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
     let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
-    Some(line.chars().take(80).collect())
+    Some(sanitize_version_line(line))
+}
+
+/// Antigravity's identity comes from the ACP `initialize` handshake's `agentInfo.version`, the
+/// same source the adapter uses; `--version` is not part of its delegated identity.
+pub async fn antigravity_version(exe: &Path) -> Option<String> {
+    let mut child = tokio::process::Command::new(exe)
+        .arg("acp")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn().ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": { "name": "omgui-live", "version": "0" } },
+    });
+    if stdin.write_all(format!("{init}\n").as_bytes()).await.is_err() { return None; }
+    let mut lines = BufReader::new(stdout).lines();
+    let version = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+            if msg["id"] == 1 && msg.get("result").is_some() {
+                return msg["result"]["agentInfo"]["version"].as_str().map(str::to_owned);
+            }
+            if msg["id"] == 1 && msg.get("error").is_some() { return None; }
+        }
+        None
+    }).await.ok().flatten();
+    let _ = child.kill().await;
+    version.map(|v| sanitize_agent_version(&v))
 }
 
 #[derive(Default)]
@@ -124,22 +188,31 @@ impl Report {
         self.rows.push(row);
     }
 
-    pub fn finish(self) {
-        let Ok(path) = std::env::var("OMGUI_LIVE_REPORT") else {
-            self.print_table();
-            return;
-        };
-        let path = std::path::PathBuf::from(path);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    /// Writes the report (JSON + Markdown) first, then fails when the selection was empty, the
+    /// report could not be written, or any row failed.
+    pub fn finish(self, selected: usize) -> Result<(), String> {
+        let mut io_error = None;
+        if let Ok(path) = std::env::var("OMGUI_LIVE_REPORT") {
+            let path = std::path::PathBuf::from(path);
+            if let Some(parent) = path.parent() && let Err(error) = fs::create_dir_all(parent) {
+                io_error = Some(format!("create report folder: {error}"));
+            }
+            let json = match serde_json::to_string_pretty(&self.rows) {
+                Ok(json) => json,
+                Err(error) => { io_error = Some(format!("serialize report: {error}")); "[]".into() }
+            };
+            if let Err(error) = fs::write(&path, json) { io_error = Some(format!("write report JSON: {error}")); }
+            let mut md_path = path.clone();
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("live-delegation");
+            md_path.set_file_name(format!("{name}.md"));
+            if let Err(error) = fs::write(md_path, self.markdown()) { io_error = Some(format!("write report Markdown: {error}")); }
         }
-        let json = serde_json::to_string_pretty(&self.rows).unwrap_or_else(|_| "[]".into());
-        let _ = fs::write(&path, json);
-        let markdown = self.markdown();
-        let mut md_path = path.clone();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("live-delegation");
-        md_path.set_file_name(format!("{name}.md"));
-        let _ = fs::write(md_path, markdown);
+        self.print_table();
+        if let Some(error) = io_error { return Err(error); }
+        if selected == 0 { return Err("no cases selected".into()); }
+        let failed: Vec<&str> = self.rows.iter().filter(|row| row.status == Status::Fail).map(|row| row.case.as_str()).collect();
+        if !failed.is_empty() { return Err(format!("failed cases: {}", failed.join(", "))); }
+        Ok(())
     }
 
     fn print_table(&self) {
@@ -147,14 +220,17 @@ impl Report {
     }
 
     fn markdown(&self) -> String {
-        let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Status | Reason |\n");
-        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        let mut out = String::from("| Case | Issue | Direction | Harness | Requested | Effective | Profile | Action | Approval | Status | Reason |\n");
+        out.push_str("|---|---|---|---|---|---|---|---|---|---|---|\n");
         for row in &self.rows {
-            let status = match row.status { Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked" };
+            let status = match row.status {
+                Status::Pass => "pass", Status::Fail => "fail", Status::Blocked => "blocked", Status::Inconclusive => "inconclusive",
+            };
             out.push_str(&format!(
-                "| {} | #{} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 row.case, row.issue, row.direction, row.harness, row.requested,
-                row.effective.as_deref().unwrap_or("-"), status, row.reason.as_deref().unwrap_or("-"),
+                row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
+                row.approval.as_deref().unwrap_or("-"), status, row.reason.as_deref().unwrap_or("-"),
             ));
         }
         out
