@@ -19,17 +19,14 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub fn prepare(config: &mut SessionConfig, levels: &[AccessLevel]) -> Result<Option<Self>> {
-        let Some(grant) = config.delegated_access else { return Ok(None) };
-        let access = config.approval_mode.as_deref().filter(|name| permission::requested(Some(name)).is_some())
-            .map(|name| mode_access(super::HARNESS, Some(name)))
-            .filter(|level| *level < grant && levels.contains(level)).unwrap_or(grant);
-        let preset = match access {
-            AccessLevel::ReadOnly => &permission::READ_ONLY,
-            AccessLevel::Ask => &permission::ASK,
-            AccessLevel::Full => &permission::FULL,
-            AccessLevel::Edits => return fail(Errc::Unsupported, "target_access_unsupported"),
-        };
+    pub fn prepare(config: &mut SessionConfig) -> Result<Option<Self>> {
+        let Some(access) = config.delegated_access else { return Ok(None) };
+        if let Some(name) = config.approval_mode.as_deref().filter(|name| permission::requested(Some(name)).is_some())
+            && mode_access(super::HARNESS, Some(name)) < access
+        {
+            return fail(Errc::Unsupported, "target_access_unsupported");
+        }
+        let preset = permission::preset(access);
         config.cwd = omgui_util::fs::canonicalize(&config.cwd)?;
         if config.cwd.to_str().is_none() {
             return fail(Errc::InvalidArgument, "Delegated Codex requires a UTF-8 workspace path");
@@ -93,15 +90,24 @@ impl Policy {
     }
 
     fn confirmed(&self, settings: &Json, sandbox: &Json) -> bool {
+        let workspace = json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true});
         str_at(settings, "approvalPolicy") == Some(self.preset.policy)
             && str_at(settings, "approvalsReviewer") == Some("user")
             && str_at(settings, "cwd").map(Path::new) == Some(self.cwd.as_path())
             && settings.get("activePermissionProfile").is_none_or(Json::is_null)
             && *sandbox == match self.access {
                 AccessLevel::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
-                AccessLevel::Ask => json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true}),
-                _ => json!({"type": "dangerFullAccess"}),
+                AccessLevel::Ask | AccessLevel::Edits => workspace,
+                AccessLevel::Full => json!({"type": "dangerFullAccess"}),
             }
+    }
+
+    /// Native Codex mappings; Edits uses AUTO, whose workspace shell commands run without approval.
+    pub fn native(version: &str, access: AccessLevel) -> Option<String> {
+        Some(match access {
+            AccessLevel::Edits => "Workspace shell commands can run without approval".to_owned(),
+            _ => format!("Codex {version} on {}: delegated enforcement not verified", crate::target::platform_name()),
+        })
     }
 
     fn single_workspace(&self, value: &Json) -> bool {
