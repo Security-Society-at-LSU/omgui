@@ -240,7 +240,7 @@ mod tests {
             let _guard = install_candidate(profile());
             let Qualification::Available(profile) = qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0\r\n") else { panic!("candidate must qualify") };
             assert_eq!(profile.evidence, "test");
-            assert_eq!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.173.0").unavailable().as_deref(),
+            assert_eq!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.173.0").unavailable(),
                 Some("Codex codex-cli 0.173.0 on Windows has not been qualified for delegated access"));
         }
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));

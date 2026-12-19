@@ -269,9 +269,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn delegation_reason(&self) -> Option<String> {
-        if self.executable.is_none() {
-            return None;
-        }
+        self.executable.as_ref()?;
         match self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             Some(Qualification::Available(_)) => None,
             Some(Qualification::Unavailable(reason)) => Some(reason.clone()),
