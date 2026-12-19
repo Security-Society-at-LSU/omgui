@@ -410,15 +410,8 @@ impl<M: Send + 'static> EngineAdapter<M> {
     async fn open(&self, config: &SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
         let dialect = self.dialect;
         if dialect.qualify.is_some() && dialect.delegation_access.is_empty() {
-            if let Some(level) = config.delegated_access {
-                let known = self.qualification.locked().clone();
-                let allowed = match &known {
-                    Some(crate::qualification::Qualification::Available(profile)) => profile.target,
-                    _ => &[] as &'static [AccessLevel],
-                };
-                if !allowed.contains(&level) {
-                    return fail(Errc::Unsupported, self.delegation_refusal());
-                }
+            if config.delegated_access.is_some() && let Some(crate::qualification::Qualification::Unavailable(reason)) = self.qualification.locked().as_ref() {
+                return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
             }
         } else if config.delegated_access.is_some_and(|level| !dialect.delegation_access.contains(&level)) {
             return fail(Errc::Unsupported, self.delegation_refusal());

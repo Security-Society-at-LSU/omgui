@@ -160,37 +160,35 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 });
             }
             let info = &init["agentInfo"];
-            if !agy {
-                let qualified = e.record_qualification(info);
-                if let Some(access) = config.delegated_access {
-                    match qualified {
-                        crate::qualification::Qualification::Available(profile) if profile.target.contains(&access) => {
-                            e.with(|m, _| {
-                                m.policy = Policy::for_config(config);
-                                Ok(())
-                            })?;
-                        }
-                        crate::qualification::Qualification::Available(_) => return fail(Errc::Unsupported, "target_access_unsupported"),
-                        crate::qualification::Qualification::Unavailable(reason) => return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
-                    }
-                }
-            }
-            let verified_policy = agy && config.delegated_access.is_some() && info["version"].as_str().is_some_and(antigravity::policy_verified);
-            let downgraded = agy && config.delegated_access.is_some_and(|access| access >= AccessLevel::Edits) && !verified_policy;
+            let qualified = e.record_qualification(info);
             if agy {
                 antigravity::check_version(info["version"].as_str(), config.delegated_access.is_some())?;
-                if read_only && !verified_policy {
-                    return fail(Errc::Unsupported, format!("target_access_unsupported: read-only Antigravity needs a verified agy release ({})", antigravity::verified_range()));
-                }
-                e.with(|m, w| {
-                    let version = info["version"].as_str();
-                    if let Some(usage) = &mut m.usage {
-                        usage.set_version(version);
+            }
+            let profile = match config.delegated_access {
+                Some(access) => match qualified {
+                    crate::qualification::Qualification::Available(profile) if profile.target.contains(&access) => Some(profile),
+                    crate::qualification::Qualification::Available(_) => {
+                        return match if agy { antigravity::qualification_reason(info["version"].as_str()) } else { None } {
+                            Some(reason) => fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                            None => fail(Errc::Unsupported, "target_access_unsupported"),
+                        };
                     }
-                    if downgraded {
-                        let version = version.unwrap_or_default();
-                        let notice = format!("agy {version} isn't verified for automatic approvals. Edits and Full use Ask without app session tools; Read-only delegation is unavailable.");
-                        w.ext(m.root(), HARNESS, "notice", &notice)?;
+                    crate::qualification::Qualification::Unavailable(reason) => return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                },
+                None => None,
+            };
+            if !agy && profile.is_some() {
+                e.with(|m, _| {
+                    m.policy = Policy::for_config(config);
+                    Ok(())
+                })?;
+            }
+            let verified_policy = agy && profile.as_ref().is_some_and(|profile| profile.auto_approval);
+            let legacy_ask = agy && profile.as_ref().is_some_and(|profile| profile.target == antigravity::ASK_ONLY && !profile.auto_approval);
+            if agy {
+                e.with(|m, _| {
+                    if let Some(usage) = &mut m.usage {
+                        usage.set_version(info["version"].as_str());
                     }
                     Ok(())
                 })?;
@@ -207,7 +205,7 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 Ok(m.host.root().to_string_lossy().into_owned())
             })?;
             let delegated = config.delegated_access.is_some();
-            let servers = if delegated && (read_only || !agy) { Vec::new() } else { mcp_servers(config, &agent, !downgraded)? };
+            let servers = if delegated && (read_only || !agy) { Vec::new() } else { mcp_servers(config, &agent, !legacy_ask)? };
             if read_only && agy { antigravity::check_read_only_startup(&config.cwd)?; }
             let mut params = json!({ "cwd": cwd, "mcpServers": servers });
             let (offered, native) = match start.native() {
