@@ -9,7 +9,7 @@ Delegation gates read one table: `crates/omgui-harness/src/qualification.rs` (`S
 
 Never point a probe at a real project, account store, or the user's home config. Use a temp workspace and a temp private dir:
 
-- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|prompt-only>`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness/src/antigravity/mod.rs`. See `tooling/qualification/agy-probe/fixtures/README.md` for the workspace `.agents/` fixtures. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
+- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|startup-clean|prompt-only> [--modes]`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness/src/antigravity/mod.rs`. It installs the `.agents/` startup fixtures itself for `startup` and fails unless its scenario actually observed its expected events; see `tooling/qualification/agy-probe/fixtures/README.md`. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
 - Probe at minimum:
   - exact `--version` line and ACP `agentInfo.version`;
   - initialize capability shape and every permission payload (workspace read/write/edit, outside-workspace read/write, plain and compound commands, MCP tools) and the offered permission options;
@@ -32,7 +32,7 @@ Environment (from `crates/omgui-app/tests/live_delegation.rs`):
 - `OMGUI_LIVE_ALLOW_FULL=1` — opt into Full access cases.
 - `OMGUI_LIVE_CANDIDATE=1` — install a candidate profile for the probed version instead of waiting for a shipped row.
 
-Always isolate the desktop profile (`XDG_DATA_HOME`/`APPDATA` to a temp dir) and use a disposable workspace. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
+The runner gives every case a disposable workspace and disposable sign-in/profile directories (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `OPENCODE_CONFIG_DIR`, `XDG_*`): sign each CLI in through that disposable profile, never through ambient user configuration. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
 
 ## 3. Attach evidence
 
@@ -54,4 +54,4 @@ Then add or update fixtures under `crates/omgui-harness/tests/fixtures/`: scrub 
 
 ## 5. Blocked is not pass
 
-A case that could not run (signed out, no credentials, no network, unsupported platform, missing CLI) is recorded as `blocked` with its reason. It is never a pass and must not justify adding a row, widening an `auto_approval`/`usage` flag or merging a range. Only observed results count; report blocked cases in the PR.
+A case that could not run (explicit sign-in, rate-limit or not-installed signal from the CLI) is recorded as `blocked` with its reason. It is never a pass and must not justify adding a row, widening an `auto_approval`/`usage` flag or merging a range. Only observed results count; a selection with only blocked or inconclusive rows fails with a distinct error after writing the report, and protocol or child failures are `fail`, not `blocked`. Report blocked cases in the PR.
