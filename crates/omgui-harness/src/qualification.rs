@@ -1,5 +1,6 @@
 //! Evidence-backed delegation qualification registry: the single table every delegation gate reads.
 use omgui_contracts_base::delegation::AccessLevel;
+use omgui_contracts_harness::{DelegationSupport, LevelStatus};
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
 
@@ -169,6 +170,42 @@ fn candidate(os: Os, harness: &str, agent: Option<&str>) -> Option<Profile> {
 #[cfg(not(any(test, feature = "testing")))]
 fn candidate(_: Os, _: &str, _: Option<&str>) -> Option<Profile> { None }
 
+/// Whether a version line is a well-formed identity for `harness`.
+fn parsed_version(harness: &str, version: &str) -> bool {
+    #[cfg(feature = "acp")]
+    if harness == "antigravity" {
+        return crate::antigravity::parse_version(version).is_some();
+    }
+    omgui_util::exec::parse_version(version).is_some()
+}
+
+/// Central builder: profile match => Verified for profile.target levels; `native(level)` returns Some(caveat) when the harness has an
+/// implementable native mapping without evidence => Unverified{caveat}; None => Unsupported{reason}.
+pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>, native: impl Fn(AccessLevel) -> Option<String>) -> DelegationSupport {
+    let unsupported = |reason: String| DelegationSupport(AccessLevel::ALL.map(|_| LevelStatus::Unsupported { reason: reason.clone() }));
+    if os == Os::Other {
+        return unsupported(format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
+    }
+    let Some(version) = version.map(|version| version.trim_end_matches(['\r', '\n'])).filter(|version| !version.is_empty()) else {
+        return unsupported(format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
+    };
+    if !parsed_version(harness, version) {
+        return unsupported(format!("Could not identify the {} version", display_harness(harness)));
+    }
+    let profile = candidate(os, harness, agent).filter(|profile| matches_version(&profile.versions, version))
+        .or_else(|| shipped(os, harness, agent).filter(|profile| matches_version(&profile.versions, version)).cloned());
+    let unlisted = format!("{} {} on {} has not been qualified for delegated access", display_harness(harness), version, display_os(os));
+    DelegationSupport(AccessLevel::ALL.map(|level| {
+        if profile.as_ref().is_some_and(|profile| profile.target.contains(&level)) {
+            return LevelStatus::Verified;
+        }
+        match native(level) {
+            Some(caveat) => LevelStatus::Unverified { caveat },
+            None => LevelStatus::Unsupported { reason: unlisted.clone() },
+        }
+    }))
+}
+
 /// Test/live-qualification only: register a candidate profile for the current process. The guard removes it on drop.
 #[cfg(any(test, feature = "testing"))]
 pub struct CandidateGuard(u64);
@@ -253,5 +290,36 @@ mod tests {
         }
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));
         assert_eq!(qualify_on(Os::Linux, "codex", None, "codex-cli 0.177.3").unavailable(), None);
+    }
+}
+
+#[cfg(test)]
+mod support_tests {
+    use super::*;
+
+    #[test]
+    fn support_never_rounds_down_and_marks_native_mappings_unverified() {
+        use omgui_contracts_base::delegation::AccessLevel::*;
+        let caveat = |level: AccessLevel| (level != Full).then(|| format!("{level:?} unverified"));
+        let listed = support(Os::Linux, "codex", None, Some("codex-cli 0.177.3"), caveat);
+        assert_eq!(listed.status(ReadOnly), &LevelStatus::Verified);
+        assert_eq!(listed.status(Ask), &LevelStatus::Verified);
+        assert_eq!(listed.status(Edits), &LevelStatus::Unverified { caveat: "Edits unverified".into() }, "levels outside profile.target use the native mapping");
+        assert_eq!(listed.status(Full), &LevelStatus::Verified);
+        // Unlisted valid version => Unverified where a native mapping exists, no rounding down.
+        let unlisted = support(Os::Linux, "codex", None, Some("codex-cli 0.178.0"), caveat);
+        assert_eq!(unlisted.status(ReadOnly), &LevelStatus::Unverified { caveat: "ReadOnly unverified".into() });
+        assert_eq!(unlisted.admit(ReadOnly, false).unwrap_err().is_empty(), false);
+        assert_eq!(unlisted.admit(ReadOnly, true), Ok(Some("ReadOnly unverified".into())));
+        assert_eq!(unlisted.status(Full), &LevelStatus::Unsupported { reason: "Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access".into() });
+        assert_eq!(unlisted.admit(Full, true).unwrap_err(), "Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access");
+        assert_eq!(unlisted.allowed(false), Vec::<AccessLevel>::new());
+        assert_eq!(unlisted.allowed(true), vec![ReadOnly, Ask, Edits]);
+        // Failed/malformed/unknown identities are Unsupported without consulting native coverage.
+        for (version, os) in [(None, Os::Linux), (Some(""), Os::Linux), (Some("not a version"), Os::Linux), (Some("codex-cli 0.178.0"), Os::Other)] {
+            let result = support(os, "codex", None, version, |_| Some("caveat".into()));
+            assert_eq!(result.allowed(true), Vec::<AccessLevel>::new(), "{version:?} {os:?}");
+            assert!(result.admit(ReadOnly, true).is_err());
+        }
     }
 }

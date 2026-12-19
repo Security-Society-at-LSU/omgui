@@ -124,7 +124,7 @@ impl Runtime<'_> {
     pub(super) fn target_adapter(&self, id: &str) -> Result<Arc<dyn Adapter>, &'static str> {
         let adapter = self.handle.adapter(id).ok_or("target_unavailable")?;
         if adapter.interop_restriction().is_some() { return Err("target_interop_restricted"); }
-        if !adapter.can_be_delegation_target() { return Err("target_access_unsupported"); }
+        if !probe_eligible(adapter.as_ref()) { return Err("target_access_unsupported"); }
         self.state.targets.get(id).filter(|target| target.available && target.is_current(&adapter))
             .map(|_| adapter).ok_or("target_unavailable")
     }
@@ -138,7 +138,7 @@ impl Runtime<'_> {
     pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
         self.state.targets.iter().filter(|(_, target)| target.available).filter_map(|(id, target)| {
             let adapter = self.handle.adapter(id)?;
-            (target.is_current(&adapter) && adapter.can_be_delegation_target() && !adapter.delegation_access().is_empty())
+            (target.is_current(&adapter) && target.available && probe_eligible(adapter.as_ref()))
                 .then_some((id.as_str(), target.models.as_slice(), adapter))
         })
     }
@@ -157,12 +157,12 @@ impl Runtime<'_> {
     }
 
     pub fn needs_target_probe(&self, id: &str) -> bool {
-        self.handle.adapter(id).is_some_and(|adapter| adapter.can_be_delegation_target()
+        self.handle.adapter(id).is_some_and(|adapter| probe_eligible(adapter.as_ref())
             && self.state.targets.get(id).is_none_or(|target| !target.is_current(&adapter)))
     }
     pub(super) fn has_unprobed_targets(&self, policy: &omgui_settings::app::InteropSettings) -> bool {
         self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
-            .any(|(&id, row)| policy.target(id) && row.adapter.can_be_delegation_target()
+            .any(|(&id, row)| policy.target(id) && probe_eligible(row.adapter.as_ref())
                 && self.state.targets.get(id).is_none_or(|target| !target.is_current(&row.adapter)))
     }
     pub(super) fn configured_access(&self, id: &str) -> Option<String> {
@@ -176,6 +176,13 @@ impl Runtime<'_> {
             Err(error) => { self.notify(format!("{title}: {error}")); None }
         }
     }
+}
+
+/// An adapter that can be probed for delegated targets before qualification: it has no hard
+/// interop restriction and either declares some support or is still probe-able on this platform.
+pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
+    adapter.delegation_support().allowed(true).is_empty() && adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
+        || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty())
 }
 
 fn canonical_tool(name: &str) -> &str {
@@ -451,10 +458,21 @@ impl Application {
         let Ok(settings) = self.config().load() else { return; };
         let project = settings.project_tools(config.project.as_deref().unwrap_or_default());
         let delegated = config.delegated_access.is_some();
+        if delegated {
+            config.allow_unverified = settings.interop.allow_unverified_levels(harness);
+        }
         for name in if delegated { project.disabled_tools.clone().into_iter().collect() } else { omgui_mcp::session_disabled_tools(&project) } {
             if !config.disabled_tools.contains(&name) { config.disabled_tools.push(name); }
         }
         if let Some(access) = config.delegated_access {
+            // Unverified sessions never receive session tools.
+            if config.allow_unverified && config.delegated_caveat.is_some() {
+                self.forget_interop_caller(&config.session_id);
+                config.mcp_servers.clear();
+                config.host_tools.clear();
+                config.allowed_tools.clear();
+                return;
+            }
             if matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
                 self.forget_interop_caller(&config.session_id);
                 config.mcp_servers.clear();
@@ -739,11 +757,13 @@ impl Application {
             let state = self.0.orchestration.state.locked();
             let adapters = self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             adapters.iter().filter(|(id, row)| target.is_none_or(|target| target == **id)
-                && config.interop.target(id) && row.adapter.can_be_delegation_target()
+                && config.interop.target(id) && probe_eligible(row.adapter.as_ref())
                 && state.targets.get(**id).is_none_or(|target| !target.is_current(&row.adapter)))
                 .map(|(&id, row)| (id, row.adapter.clone())).collect::<Vec<_>>()
         };
         let availability = futures::future::join_all(candidates.into_iter().map(|(id, adapter)| async move {
+            // Probe the CLI/qualification independently of an external server's health.
+            adapter.ensure_capabilities().await;
             let availability = adapter.availability().await;
             (id, adapter, availability)
         })).await;
@@ -752,13 +772,17 @@ impl Application {
         for (id, adapter, availability) in availability {
             if self.adapter(id).is_none_or(|current| !Arc::ptr_eq(&current, &adapter)) { continue; }
             if state.targets.get(id).is_some_and(|target| target.is_current(&adapter)) { continue; }
-            if availability.status == AvailabilityStatus::Unknown {
+            let configured = self.config().load().ok().and_then(|mut config| config.harness.executables.remove(id));
+            let cli_probed = adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
+                && adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty());
+            if availability.status == AvailabilityStatus::Unknown && !cli_probed {
                 complete = false;
                 continue;
             }
             state.targets.insert(id.to_owned(), TargetInfo {
                 label: id.to_owned(),
-                available: availability.is_ready(), executable: availability.executable,
+                available: availability.is_ready() || cli_probed,
+                executable: availability.executable.or(configured),
                 models: Vec::new(), adapter: Arc::downgrade(&adapter),
             });
         }

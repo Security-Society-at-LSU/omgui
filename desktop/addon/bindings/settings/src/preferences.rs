@@ -26,7 +26,14 @@ const MAX_DOCUMENT: usize = 256 * 1024;
 const MAX_DOCUMENTS: usize = 1024;
 
 #[derive(Clone)]
-struct HarnessSupport { native_rules: bool, inject: bool, target: bool, restriction: Option<&'static str>, target_reason: Option<String> }
+struct HarnessSupport {
+    native_rules: bool, inject: bool, target: bool,
+    caller_restriction: Option<&'static str>, target_restriction: Option<&'static str>,
+    target_reason: Option<String>, levels: Vec<LevelBadge>, has_unverified: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct LevelBadge { level: &'static str, status: &'static str, caveat: Option<String>, reason: Option<String> }
 
 impl HarnessSupport {
     fn caller_mode(&self, harness: &str) -> bool {
@@ -36,16 +43,27 @@ impl HarnessSupport {
 
 fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let caps = adapter.capabilities();
-    let restriction = adapter.interop_restriction();
+    let target_restriction = adapter.interop_restriction();
+    let caller_restriction = adapter.caller_restriction();
+    let support = adapter.delegation_support();
+    let levels: Vec<_> = omgui_contracts_base::delegation::AccessLevel::ALL.into_iter().map(|level| match support.status(level) {
+        omgui_contracts_harness::LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
+        omgui_contracts_harness::LevelStatus::Unverified { caveat } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
+        omgui_contracts_harness::LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason.clone()) },
+    }).collect();
+    let has_unverified = levels.iter().any(|level| level.status == "unverified");
     // Target opt-in and availability are separate: a qualified adapter may still be disabled.
-    let target = adapter.can_be_delegation_target();
+    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || has_unverified || !support.allowed(true).is_empty());
     let target_reason = adapter.delegation_reason();
     HarnessSupport {
         native_rules: caps.has(Feature::AdvisorRules),
-        inject: restriction.is_none() && (caps.host_tools || caps.mcp_servers),
+        inject: caller_restriction.is_none() && (caps.host_tools || caps.mcp_servers),
         target,
-        restriction,
+        caller_restriction,
+        target_restriction,
         target_reason,
+        levels,
+        has_unverified,
     }
 }
 
@@ -352,7 +370,10 @@ struct HarnessSetting {
     interop_caller_mode: Option<bool>,
     interop_target: Option<bool>,
     interop_restriction: Option<&'static str>,
+    interop_caller_restriction: Option<&'static str>,
     interop_target_reason: Option<String>,
+    interop_allow_unverified: Option<bool>,
+    interop_levels: Vec<LevelBadge>,
     // `interop_target` is the opt-in state; `interop_target_reason` explains why it is unavailable.
 }
 
@@ -394,8 +415,12 @@ fn settings(lease: &Lease, config: &Config) -> Result<String> {
             interop_inject: support.inject.then(|| config.interop.allows(h.id, true)),
             interop_caller_mode: support.caller_mode(h.id).then(|| config.interop.follows_caller_mode(h.id)),
             interop_target: support.target.then(|| config.interop.allows(h.id, false)),
-            interop_restriction: support.restriction,
+            interop_restriction: support.target_restriction,
+            interop_caller_restriction: support.caller_restriction,
             interop_target_reason: support.target_reason.clone(),
+            interop_allow_unverified: (support.has_unverified || config.interop.allow_unverified_levels(h.id))
+                .then(|| config.interop.allow_unverified_levels(h.id)),
+            interop_levels: support.levels.clone(),
         }
     }).collect();
     encode(Settings {
@@ -446,6 +471,7 @@ enum Setting {
     BusyMessageMode { value: BusySendMode },
     InteropEnabled { value: bool },
     InteropHarness { harness: String, injection: bool, value: bool },
+    InteropUnverified { harness: String, value: bool },
     InteropCallerMode { harness: String, value: bool },
     InteropLimits { value: Limits<String> },
     AppRules { harness: String, value: bool },
@@ -555,9 +581,11 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
         Setting::InteropHarness { harness, injection, value: enabled } => {
             let field = if injection { "inject" } else { "target" };
             let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
-            if !(if injection { support.inject } else { support.target }) {
-                let fallback = support.restriction.or_else(|| if injection { None } else { support.target_reason.as_deref() }).unwrap_or(
-                    if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." });
+            if enabled && !(if injection { support.inject } else { support.target }) {
+                let fallback = if injection { support.caller_restriction }
+                    .or(if injection { Some("This harness does not accept session tools.") } else { support.target_restriction })
+                    .or(if injection { None } else { support.target_reason.as_deref() })
+                    .unwrap_or(if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." });
                 return Err(Error::from_reason(fallback));
             }
             if config.interop.allows(&harness, injection) != enabled {
@@ -567,10 +595,21 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
                 edit(&["interop", "harness", &harness, field], flag.map(value))?;
             }
         }
+        Setting::InteropUnverified { harness, value: enabled } => {
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            if enabled && !support.has_unverified {
+                return Err(Error::from_reason("This harness has no unverified access levels to allow."));
+            }
+            if config.interop.allow_unverified_levels(&harness) != enabled {
+                config.interop.allow_unverified(&harness, enabled);
+                let flag = config.interop.harness.get(&harness).map(|policy| policy.allow_unverified_levels);
+                edit(&["interop", "harness", &harness, "allow_unverified_levels"], flag.and_then(|flag| flag.then(|| value(true))))?;
+            }
+        }
         Setting::InteropCallerMode { harness, value: enabled } => {
             let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if !support.caller_mode(&harness) {
-                return Err(Error::from_reason(support.restriction.unwrap_or("This harness does not support caller mode settings.")));
+                return Err(Error::from_reason(support.caller_restriction.unwrap_or("This harness does not support caller mode settings.")));
             }
             if config.interop.follows_caller_mode(&harness) != enabled {
                 config.interop.follow_caller_mode(&harness, enabled);

@@ -198,6 +198,51 @@ pub struct LspBroker {
     pub token: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LevelStatus {
+    Verified,
+    Unverified { caveat: String },
+    Unsupported { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationSupport(pub [LevelStatus; 4]);
+
+impl DelegationSupport {
+    pub fn unsupported(reason: &str) -> Self {
+        Self(std::array::from_fn(|_| LevelStatus::Unsupported { reason: reason.to_owned() }))
+    }
+
+    pub fn status(&self, level: AccessLevel) -> &LevelStatus {
+        let index = match level {
+            AccessLevel::ReadOnly => 0,
+            AccessLevel::Ask => 1,
+            AccessLevel::Edits => 2,
+            AccessLevel::Full => 3,
+        };
+        &self.0[index]
+    }
+
+    /// Levels a user may select: Verified always; Unverified only when opt_in.
+    pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
+        AccessLevel::ALL.into_iter().filter(|&level| match self.status(level) {
+            LevelStatus::Verified => true,
+            LevelStatus::Unverified { .. } => opt_in,
+            LevelStatus::Unsupported { .. } => false,
+        }).collect()
+    }
+
+    /// Exact admission (never rounds down): Ok(Some(caveat)) for Unverified+opt_in, Ok(None) for Verified, Err(reason) otherwise.
+    pub fn admit(&self, level: AccessLevel, opt_in: bool) -> Result<Option<String>, String> {
+        match self.status(level) {
+            LevelStatus::Verified => Ok(None),
+            LevelStatus::Unverified { caveat } if opt_in => Ok(Some(caveat.clone())),
+            LevelStatus::Unverified { .. } => Err(format!("{} access is unverified; enable unverified access levels in Settings to allow it", level.as_str())),
+            LevelStatus::Unsupported { reason } => Err(reason.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct SessionConfig {
     pub session_id: String,
@@ -210,6 +255,10 @@ pub struct SessionConfig {
     pub mode: Option<SessionMode>,
     pub approval_mode: Option<String>,
     pub delegated_access: Option<AccessLevel>,
+    /// App-derived from settings; never from delegate args.
+    pub allow_unverified: bool,
+    /// The admitted caveat (None when Verified).
+    pub delegated_caveat: Option<String>,
     pub delegated_commands: Option<Vec<String>>,
     pub delegation_source_cwd: Option<PathBuf>,
     pub private_dir: Option<PathBuf>,
@@ -375,6 +424,16 @@ pub trait Adapter: Send + Sync {
     fn capabilities(&self) -> Capabilities;
 
     fn delegation_access(&self) -> &'static [AccessLevel] { &[] }
+
+    /// Per-level delegation support derived from the qualification registry or probe evidence.
+    fn delegation_support(&self) -> DelegationSupport {
+        let levels = self.delegation_access();
+        DelegationSupport(AccessLevel::ALL.map(|level| if levels.contains(&level) {
+            LevelStatus::Verified
+        } else {
+            LevelStatus::Unsupported { reason: "not supported".into() }
+        }))
+    }
 
     fn interop_restriction(&self) -> Option<&'static str> { None }
 

@@ -121,3 +121,15 @@ test('delegation limits use exact TOML integers and reject malformed edits', () 
     {kind: 'interopHarness', harness: 'omp', value: false, injection: 'false'},
   ]), /preference change/);
 });
+
+
+test('unverified opt-in edits are discrete harness booleans and only enable via host', () => {
+  const parse = requests.preferencesEditSetting.parse;
+  for (const value of [false, true]) {
+    const edit = {kind: 'interopUnverified', harness: 'codex', value};
+    assert.deepEqual(parse([edit]), [edit]);
+  }
+  for (const invalid of [{harness: 'bad/name'}, {value: 'yes'}, {injection: true}]) {
+    assert.throws(() => parse([{kind: 'interopUnverified', harness: 'codex', value: true, ...invalid}]), /preference change/);
+  }
+});
