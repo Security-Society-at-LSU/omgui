@@ -64,13 +64,11 @@ fn valid_url(url: &str) -> bool {
     url.strip_prefix("http://127.0.0.1:").is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<OwnedServer> {
+/// Give a child OpenCode process private state folders and the permission config for its delegated access.
+pub(crate) fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionConfig) -> Result<PathBuf> {
     let root = private_root(config)?;
-    let password = random_hex(32);
     let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
-    let mut cmd = tokio::process::Command::new(omgui_util::exec::resolve(executable));
-    cmd.no_window();
-    cmd.current_dir(&config.cwd).env_clear();
+    cmd.env_clear();
     for key in BASE_ENV {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
@@ -88,9 +86,18 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
         .env("OPENCODE_PURE", "1")
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-        .env("OPENCODE_SERVER_USERNAME", "opencode")
+        .env("OPENCODE_CONFIG_CONTENT", permission_config(config.delegated_access).to_string());
+    Ok(root)
+}
+
+pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<OwnedServer> {
+    let password = random_hex(32);
+    let mut cmd = tokio::process::Command::new(omgui_util::exec::resolve(executable));
+    cmd.no_window();
+    cmd.current_dir(&config.cwd);
+    let root = configure_isolated(&mut cmd, config)?;
+    cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_SERVER_PASSWORD", &password)
-        .env("OPENCODE_CONFIG_CONTENT", permission_config(config.delegated_access).to_string())
         .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
         .stdin(Stdio::null());
     let tracked = track_tokio(cmd, Owner::Session(config.session_id.clone()))

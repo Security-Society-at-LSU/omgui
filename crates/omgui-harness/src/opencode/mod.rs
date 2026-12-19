@@ -1,6 +1,6 @@
 pub mod mapper;
 mod native;
-mod owned;
+pub(crate) mod owned;
 
 pub use mapper::HARNESS;
 pub use native::OpenCodeNative;
