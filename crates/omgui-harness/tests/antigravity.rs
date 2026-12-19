@@ -994,6 +994,8 @@ async fn a_permission_for_another_session_id_waits_for_the_user() {
 
 const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-acp.json");
 
+static CANDIDATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 fn fixture_161() -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(FIXTURE_161).unwrap()).unwrap()
 }
@@ -1071,6 +1073,7 @@ async fn policy_outcome(version: &str, access: AccessLevel, workspace: &Path, ca
 
 #[tokio::test]
 async fn the_1_6_1_fixture_gets_the_same_policy_decisions_as_1_5_x() {
+    let _lock = CANDIDATE_LOCK.lock().await;
     let fixture = fixture_161();
     let workspace = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -1098,6 +1101,7 @@ async fn the_1_6_1_fixture_gets_the_same_policy_decisions_as_1_5_x() {
 
 #[tokio::test]
 async fn mcp_tools_are_never_auto_approved_at_any_access() {
+    let _lock = CANDIDATE_LOCK.lock().await;
     let fixture = fixture_161();
     let workspace = tempfile::tempdir().unwrap();
     let mcp = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "mcp").unwrap()["toolCall"].clone();
@@ -1111,6 +1115,7 @@ async fn mcp_tools_are_never_auto_approved_at_any_access() {
 
 #[tokio::test]
 async fn malformed_or_unqualified_1_6_1_versions_fail_closed() {
+    let _lock = CANDIDATE_LOCK.lock().await;
     let fixture = fixture_161();
     let workspace = tempfile::tempdir().unwrap();
     let mcp = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "mcp").unwrap()["toolCall"].clone();
