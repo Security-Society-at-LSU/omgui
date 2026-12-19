@@ -1896,7 +1896,7 @@ async fn claude_refuses_a_sandbox_only_worker_launch() {
 #[tokio::test]
 async fn unqualified_claude_delegations_never_start_a_process() {
     let files = Files::new();
-    let fake = FakeProcess::install(files.dir.path(), "").unwrap();
+    let fake = FakeProcess::install(files.dir.path(), "exit 1\n").unwrap();
     std::fs::write(files.dir.path().join("version"), "2.2.0 (Claude Code)\n").unwrap();
     let adapter = ClaudeAdapter::with_executable(fake.executable());
     assert!(adapter.availability().await.is_ready());
@@ -1910,6 +1910,45 @@ async fn unqualified_claude_delegations_never_start_a_process() {
         assert_eq!(error.code, Errc::Unsupported);
     }
     assert!(fake.args().is_empty(), "an unqualified Claude Code was started");
+}
+
+#[tokio::test]
+async fn claude_unverified_levels_require_opt_in_and_malformed_versions_are_unsupported() {
+    use omgui_contracts_harness::LevelStatus;
+    let files = Files::new();
+    let fake = FakeProcess::install(files.dir.path(), "exit 1\n").unwrap();
+    std::fs::write(files.dir.path().join("version"), "2.2.0 (Claude Code)\n").unwrap();
+    let adapter = ClaudeAdapter::with_executable(fake.executable());
+    adapter.availability().await;
+    let support = adapter.delegation_support();
+    for level in AccessLevel::ALL {
+        assert_eq!(support.status(level), &LevelStatus::Unverified {
+            caveat: format!("Claude Code 2.2.0 (Claude Code) on {}: delegated enforcement not verified", if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "MacOS" } else { "Linux" }),
+        }, "{level:?}");
+    }
+    assert!(adapter.delegation_access().is_empty());
+    let mut config = SessionConfig {
+        executable: None, private_dir: Some(files.dir.path().join("private")),
+        delegated_access: Some(AccessLevel::Edits), ..files.config(None)
+    };
+    config.mcp_servers.clear();
+    config.host_tools.clear();
+    let error = adapter.start(config.clone(), Arc::<WatchSink>::default()).await.err().unwrap();
+    assert_eq!(error.code, Errc::Unsupported);
+    let admitted = SessionConfig {
+        allow_unverified: true, delegated_caveat: Some(support.admit(AccessLevel::Edits, true).unwrap().unwrap()),
+        ..config
+    };
+    let error = adapter.start(admitted, Arc::<WatchSink>::default()).await.err().unwrap();
+    assert_ne!(error.code, Errc::Unsupported, "the launcher must reach the native process: {error}");
+    assert!(!fake.args().is_empty(), "an opted-in unverified Claude launch should spawn");
+    std::fs::write(files.dir.path().join("version"), "not a version\n").unwrap();
+    let adapter = ClaudeAdapter::with_executable(fake.executable());
+    adapter.availability().await;
+    let support = adapter.delegation_support();
+    for level in AccessLevel::ALL {
+        assert!(matches!(support.status(level), LevelStatus::Unsupported { .. }), "{level:?}");
+    }
 }
 
 #[cfg(target_os = "linux")]

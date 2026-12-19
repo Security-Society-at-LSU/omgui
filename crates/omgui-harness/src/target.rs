@@ -1,5 +1,5 @@
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Availability, AvailabilityStatus, SessionConfig};
+use omgui_contracts_harness::{Availability, AvailabilityStatus, DelegationSupport, LevelStatus, SessionConfig};
 use omgui_util::{exec, workload};
 use omgui_util::error::fail;
 use omgui_util_api::error::{Errc, Result};
@@ -10,45 +10,83 @@ use tokio::process::Command;
 enum ProbeState {
     #[default]
     Unprobed,
-    Qualified(crate::qualification::Profile),
-    Unqualified(String),
+    Probed { version: String, profile: Option<crate::qualification::Profile> },
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Probe(Arc<Mutex<ProbeState>>);
 
+/// Whether the current OS has native delegation mappings (unlisted versions remain probe-able as Unverified).
+pub(crate) fn probeable() -> bool {
+    crate::qualification::Os::current() != crate::qualification::Os::Other
+}
+
+pub(crate) fn platform_name() -> &'static str {
+    match crate::qualification::Os::current() {
+        crate::qualification::Os::Linux => "Linux",
+        crate::qualification::Os::Windows => "Windows",
+        crate::qualification::Os::Macos => "MacOS",
+        crate::qualification::Os::Other => "an unrecognized OS",
+    }
+}
+
 impl Probe {
+    fn state(&self) -> ProbeState {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Legacy default-off projection: only verified profile levels.
     pub(crate) fn levels(&self) -> &'static [AccessLevel] {
         match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            ProbeState::Qualified(profile) => profile.target,
+            ProbeState::Probed { profile: Some(profile), .. } => profile.target,
             _ => &[],
         }
     }
 
-    /// Why this harness cannot be delegated to, when known: a failed probe or an OS with no profile.
-    pub(crate) fn reason(&self, harness: &str) -> Option<String> {
-        match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            ProbeState::Qualified(_) => None,
-            ProbeState::Unqualified(reason) => Some(reason.clone()),
-            ProbeState::Unprobed if !crate::qualification::supported(harness, None) =>
+    pub(crate) fn support(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<String>) -> DelegationSupport {
+        match self.state() {
+            ProbeState::Unprobed => DelegationSupport::unsupported("not probed"),
+            ProbeState::Failed(reason) => DelegationSupport::unsupported(&reason),
+            ProbeState::Probed { version, .. } => crate::qualification::support(
+                crate::qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level)),
+        }
+    }
+
+    /// Why this harness cannot be delegated to, when known: a failed probe, a malformed version or an unrecognized OS.
+    pub(crate) fn reason(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<String>) -> Option<String> {
+        match self.state() {
+            ProbeState::Unprobed if !probeable() =>
                 crate::qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
             ProbeState::Unprobed => None,
+            ProbeState::Failed(reason) => Some(reason),
+            ProbeState::Probed { version, .. } => {
+                let support = crate::qualification::support(
+                    crate::qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level));
+                support.0.iter().find_map(|status| match status {
+                    LevelStatus::Unsupported { reason } => Some(reason.clone()),
+                    _ => None,
+                }).filter(|_| support.0.iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })))
+            }
         }
     }
 
     pub(crate) async fn availability(&self, executable: &Path, harness: &str) -> Availability {
         let Some(exe) = exec::which(executable) else {
             let reason = format!("`{}` not found", executable.display());
-            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ProbeState::Unqualified(reason.clone());
+            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ProbeState::Failed(reason.clone());
             return Availability::unavailable(AvailabilityStatus::NotInstalled, reason);
         };
         let version = exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await;
         let state = match &version {
-            Ok(line) => match crate::qualification::qualify(harness, None, line) {
-                crate::qualification::Qualification::Available(profile) => ProbeState::Qualified(profile),
-                crate::qualification::Qualification::Unavailable(reason) => ProbeState::Unqualified(reason),
-            },
-            Err(error) => ProbeState::Unqualified(error.to_string()),
+            Ok(line) => {
+                let profile = match crate::qualification::qualify(harness, None, line) {
+                    crate::qualification::Qualification::Available(profile) => Some(profile),
+                    crate::qualification::Qualification::Unavailable(_) => None,
+                };
+                ProbeState::Probed { version: line.trim_end_matches(['\r', '\n']).to_owned(), profile }
+            }
+            Err(error) => ProbeState::Failed(error.to_string()),
         };
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
         match version {
@@ -69,20 +107,21 @@ async fn version_line(exe: &Path) -> Result<String> {
     String::from_utf8(output.stdout).map_err(|_| omgui_util::error::err(Errc::Parse, "Invalid CLI version output"))
 }
 
-pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str) -> Result<Option<crate::qualification::Profile>> {
-    let Some(grant) = config.delegated_access else { return Ok(None) };
-    if !crate::qualification::supported(harness, None) {
-        let reason = crate::qualification::qualify(harness, None, "").unavailable().map(str::to_owned);
-        return fail(Errc::Unsupported, reason.unwrap_or_else(|| "target_access_unsupported".into()));
-    }
+pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<String>) -> Result<()> {
+    let Some(grant) = config.delegated_access else { return Ok(()) };
     let exe = exec::which(config.executable.as_deref().unwrap_or(default))
         .ok_or_else(|| omgui_util::error::err(Errc::NotFound, format!("{harness} executable not found")))?;
     let exe = std::path::absolute(exe)?;
-    let profile = match crate::qualification::qualify(harness, None, &version_line(&exe).await?) {
-        crate::qualification::Qualification::Available(profile) => profile,
-        crate::qualification::Qualification::Unavailable(reason) => return fail(Errc::Unsupported, reason),
-    };
-    if !profile.target.contains(&grant) { return fail(Errc::Unsupported, "target_access_unsupported"); }
+    let version = version_line(&exe).await.map_err(|error| omgui_util::error::err(
+        Errc::Unsupported, format!("target_access_unsupported: {error}")))?;
+    let version = version.trim_end_matches(['\r', '\n']).to_owned();
+    let support = crate::qualification::support(
+        crate::qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level));
+    let admitted = support.admit(grant, config.allow_unverified)
+        .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
+    if admitted != config.delegated_caveat {
+        return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
+    }
     let dir = config.private_dir.as_deref().filter(|dir| dir.is_absolute())
         .ok_or_else(|| omgui_util::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
     let mut builder = crate::platform::private_dir();
@@ -95,7 +134,7 @@ pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness:
         config.host_tools.clear();
         config.mcp_servers.clear();
     }
-    Ok(Some(profile))
+    Ok(())
 }
 
 fn unsafe_private_dir(dir: &Path) -> Result<()> {
@@ -157,10 +196,8 @@ mod tests {
     fn an_unprobed_os_target_has_no_levels_and_explains_why() {
         let probe = Probe::default();
         assert!(probe.levels().is_empty());
-        #[cfg(target_os = "linux")]
-        assert_eq!(probe.reason("codex"), None);
-        #[cfg(not(target_os = "linux"))]
-        assert!(probe.reason("codex").is_some_and(|reason| reason.contains("has not been qualified for delegated access")));
+        assert_eq!(probe.reason("codex", |_, _| None), None, "a probe-able OS is not refused before probing");
+        assert!(probe.support("codex", |_, _| None).0.iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })));
         assert!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.177.3").unavailable().is_some());
     }
 
@@ -176,7 +213,7 @@ mod tests {
         assert!(probe.availability(&exe, "codex").await.is_ready());
         let levels = probe.levels();
         assert_eq!(levels, crate::qualification::CODEX_TARGET);
-        assert!(prepare(&mut config, &exe, "codex").await.unwrap().is_some());
+        prepare(&mut config, &exe, "codex", |_, _| None).await.unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.env("ANTHROPIC_API_KEY", "fixture").env("OPENAI_API_KEY", "fixture").env("BASH_ENV", "fixture");
         isolate(&mut cmd, &config);
@@ -184,9 +221,9 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, private.as_os_str().as_encoded_bytes());
         exec::write_executable(&exe, "#!/bin/sh\necho 'codex-cli 0.178.0'\n").unwrap();
-        assert_eq!(prepare(&mut config, &exe, "codex").await.unwrap_err().code, Errc::Unsupported);
+        assert_eq!(prepare(&mut config, &exe, "codex", |_, _| None).await.unwrap_err().code, Errc::Unsupported);
         assert!(probe.availability(&exe, "codex").await.is_ready(), "ordinary sessions still work");
         assert!(probe.levels().is_empty());
-        assert_eq!(probe.reason("codex").as_deref(), Some("Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access"));
+        assert_eq!(probe.reason("codex", |_, _| None), None, "an unlisted valid version stays unverified, not unavailable");
     }
 }

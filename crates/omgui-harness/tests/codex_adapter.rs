@@ -1,5 +1,5 @@
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Adapter, Answer, Prompt, SessionConfig};
+use omgui_contracts_harness::{Adapter, Answer, LevelStatus, Prompt, SessionConfig};
 use omgui_contracts_account::{McpServerSpec, McpTransport};
 use omgui_core::{ElementKind, MemorySink, attr};
 use omgui_core_api::answer;
@@ -367,7 +367,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
         (AccessLevel::ReadOnly, "full", "on-request", "read-only", json!({"type":"readOnly","networkAccess":false})),
         (AccessLevel::Ask, "full", "untrusted", "workspace-write", json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true})),
         (AccessLevel::Full, "full", "never", "danger-full-access", json!({"type":"dangerFullAccess"})),
-        (AccessLevel::Full, "read-only", "on-request", "read-only", json!({"type":"readOnly","networkAccess":false})),
+        (AccessLevel::ReadOnly, "read-only", "on-request", "read-only", json!({"type":"readOnly","networkAccess":false})),
     ] {
         let cfg = SessionConfig {
             session_id: "delegated".into(), cwd: cwd.clone(), private_dir: Some(dir.join("private")),
@@ -400,6 +400,88 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
             assert_eq!(env["TMPDIR"], dir.join("private").to_str().unwrap());
             session.shutdown().await.unwrap();
         }
+    }
+    let cfg = SessionConfig {
+        session_id: "mismatch".into(), cwd: cwd.clone(), private_dir: Some(dir.join("private")),
+        approval_mode: Some("read-only".into()), delegated_access: Some(AccessLevel::Full),
+        ..Default::default()
+    };
+    let fake = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", "never", json!({"type":"dangerFullAccess"})), ""));
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();
+    assert_eq!(error.code, Errc::Unsupported, "a lower approval_mode preference must not substitute for the requested grant");
+    assert!(!fake.received().iter().any(|frame| frame["method"] == "thread/start"), "a mismatched grant must not open a thread");
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
+    let Some(dir) = isolated_codex_home("delegated_codex_edits_requires_opt_in_and_confirms_workspace_write") else { return };
+    let _candidate = codex_candidate();
+    let cwd = dir.join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    let workspace = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
+    let report = delegated_report(&cwd, "source", "on-request", workspace.clone());
+    let fake = qualified_fake(&dir, &scripted_open("thread/start", report.clone(), ""));
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    adapter.availability().await;
+    let support = adapter.delegation_support();
+    assert_eq!(support.status(AccessLevel::Edits), &LevelStatus::Unverified {
+        caveat: "Workspace shell commands can run without approval".into(),
+    });
+    assert_eq!(support.status(AccessLevel::ReadOnly), &LevelStatus::Verified);
+    let cfg = SessionConfig {
+        session_id: "edits".into(), cwd: cwd.clone(), private_dir: Some(dir.join("private")),
+        delegated_access: Some(AccessLevel::Edits), ..Default::default()
+    };
+    let error = adapter.start(cfg.clone(), Arc::new(MemorySink::new())).await.err().unwrap();
+    assert_eq!(error.code, Errc::Unsupported);
+    assert!(error.message.starts_with("target_access_unsupported"), "{error}");
+    assert!(fake.args().is_empty(), "an unadmitted Edits launch started the app-server");
+    let opt_in = SessionConfig {
+        allow_unverified: true, delegated_caveat: Some("Workspace shell commands can run without approval".into()), ..cfg.clone()
+    };
+    let session = adapter.start(opt_in.clone(), Arc::new(MemorySink::new())).await.unwrap();
+    let frames = fake.received();
+    let params = &frames.iter().find(|frame| frame["method"] == "thread/start").unwrap()["params"];
+    assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["sandbox"], "workspace-write");
+    assert_eq!(params["approvalsReviewer"], "user");
+    session.shutdown().await.unwrap();
+    // A changed caveat (or verified status) on resume must be rejected, not silently re-admitted.
+    let wrong = SessionConfig { delegated_caveat: Some("different".into()), ..opt_in.clone() };
+    let fake = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", "on-request", workspace.clone()), ""));
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    assert_eq!(adapter.start(wrong, Arc::new(MemorySink::new())).await.err().unwrap().code, Errc::Unsupported);
+    // Edits must confirm workspaceWrite, never dangerFullAccess.
+    let full = delegated_report(&cwd, "source", "on-request", json!({"type":"dangerFullAccess"}));
+    let fake = qualified_fake(&dir, &scripted_open("thread/start", full, ""));
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    assert_eq!(adapter.start(opt_in, Arc::new(MemorySink::new())).await.err().unwrap().code, Errc::Protocol);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn delegated_codex_unverified_and_malformed_versions_are_classified() {
+    let Some(dir) = isolated_codex_home("delegated_codex_unverified_and_malformed_versions_are_classified") else { return };
+    let _candidate = codex_candidate();
+    let fake = FakeProcess::install(&dir, "exit 1\n").unwrap();
+    std::fs::write(dir.join("version"), "codex-cli 0.178.0\n").unwrap();
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    adapter.availability().await;
+    let support = adapter.delegation_support();
+    for level in AccessLevel::ALL {
+        assert!(matches!(support.status(level), LevelStatus::Unverified { caveat } if !caveat.is_empty()), "{level:?}");
+    }
+    assert!(support.admit(AccessLevel::Edits, false).is_err());
+    assert_eq!(support.admit(AccessLevel::Edits, true).unwrap(), Some("Workspace shell commands can run without approval".into()));
+    assert!(adapter.delegation_access().is_empty(), "unlisted versions do not project as verified");
+    std::fs::write(dir.join("version"), "not a version\n").unwrap();
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    adapter.availability().await;
+    let support = adapter.delegation_support();
+    for level in AccessLevel::ALL {
+        assert!(matches!(support.status(level), LevelStatus::Unsupported { .. }), "{level:?}");
     }
 }
 

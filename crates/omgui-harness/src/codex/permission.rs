@@ -1,5 +1,5 @@
 use super::{HARNESS, str_at};
-use omgui_contracts_base::delegation::mode_access;
+use omgui_contracts_base::delegation::{AccessLevel, mode_access};
 use serde_json::Value as Json;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +18,17 @@ pub(super) const FULL: Preset = Preset { name: "full", policy: "never", sandbox:
 const PRESETS: &[Preset] = &[AUTO, READ_ONLY, ASK, FULL];
 
 pub const APPROVAL_MODES: &[&str] = &[AUTO.name, READ_ONLY.name, ASK.name, FULL.name];
+
+/// The native preset for a requested delegation level. Edits uses AUTO (`on-request`/`workspace-write`),
+/// whose shell commands run without approval; the caller receives that caveat at admission.
+pub(super) fn preset(access: AccessLevel) -> &'static Preset {
+    match access {
+        AccessLevel::ReadOnly => &READ_ONLY,
+        AccessLevel::Ask => &ASK,
+        AccessLevel::Edits => &AUTO,
+        AccessLevel::Full => &FULL,
+    }
+}
 
 pub(super) fn requested(mode: Option<&str>) -> Option<&'static Preset> {
     let mode = mode?;
