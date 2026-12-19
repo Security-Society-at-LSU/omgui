@@ -1,5 +1,6 @@
 use super::*;
 use omgui_bus_api::NodeKey;
+use omgui_contracts_harness::Capabilities;
 use omgui_harness::testing::ScriptedAdapter;
 
 #[test]
@@ -115,5 +116,54 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
         }
     });
     app.with_orchestration(|runtime| assert!(!runtime.state.interop.pending.contains_key("parent")));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_mcp_wrapper_call_starts_the_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    app.register_adapter(Arc::new(parent), &["always-ask"]);
+    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build())
+        .with_delegation_access(&[AccessLevel::ReadOnly]);
+    app.register_adapter(Arc::new(target), &[]);
+    app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
+    let writer = app.library().live("parent").unwrap().writer;
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [
+        (attr::TOOL, Value::from("call_mcp_tool")), (attr::STATUS, CallStatus::Running.into()),
+    ], "")).unwrap().node;
+    let args = json!({"task":"Say hello", "harness":"claude", "access":"read-only", "mode":"async"});
+    let wrapper = json!({"ServerName":"loa", "ToolName":"delegate", "Arguments":args});
+    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string())).unwrap();
+    let request: Delegate = serde_json::from_value(args).unwrap();
+    let (child, _, _) = app.delegate("parent", request).await.unwrap();
+    assert!(!child.is_empty());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    app.register_adapter(Arc::new(parent), &["always-ask"]);
+    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build())
+        .with_delegation_access(&[AccessLevel::ReadOnly]);
+    app.register_adapter(Arc::new(target), &[]);
+    app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
+    let writer = app.library().live("parent").unwrap().writer;
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [
+        (attr::TOOL, Value::from("call_mcp_tool")), (attr::STATUS, CallStatus::Running.into()),
+    ], "")).unwrap().node;
+    let args = json!({"task":"Say hello", "harness":"claude", "access":"read-only", "mode":"async"});
+    let wrapper = json!({"ServerName":"other", "ToolName":"delegate", "Arguments":args});
+    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string())).unwrap();
+    let request: Delegate = serde_json::from_value(args).unwrap();
+    assert!(matches!(app.delegate("parent", request).await, Err("parent_call_pending")));
     app.shutdown().await.unwrap();
 }

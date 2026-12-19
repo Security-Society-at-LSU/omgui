@@ -123,7 +123,7 @@ pub fn os_build() -> &'static str {
 pub fn sanitize_version_line(line: &str) -> String {
     let text = line.trim();
     let shape = !text.is_empty() && text.len() <= 80
-        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_' | b'+' | b'(' | b')'))
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'_' | b'+' | b'(' | b')' | b'/'))
         && text.split_whitespace().next().is_some_and(|token| token.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
         && text.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
     if shape { text.to_owned() } else { "unrecognized".into() }
@@ -142,6 +142,19 @@ pub async fn cli_version(exe: &Path) -> Option<String> {
     let output = omgui_util::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
     let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(sanitize_version_line(line))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_lines_with_a_package_prefix_are_kept() {
+        assert_eq!(sanitize_version_line("omp/19.5.0"), "omp/19.5.0");
+        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)"), "2.1.346 (Claude Code)");
+        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3"), "unrecognized");
+        assert_eq!(sanitize_version_line("no version here"), "unrecognized");
+    }
 }
 
 /// ACP agents' identity (Antigravity, OpenCode over ACP) comes from the `initialize` handshake's

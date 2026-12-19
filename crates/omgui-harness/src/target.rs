@@ -106,10 +106,26 @@ fn unsafe_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+const BASE_ENV: &[&str] = &[
+    "HOME", "USER", "PATH", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC",
+];
+/// Windows system locations that compilers and their linkers need to resolve SDK and build-tool
+/// paths (rustc infers the MSVC `link.exe` and Windows SDK from these).
+#[cfg(windows)]
+const WINDOWS_BASE_ENV: &[&str] = &[
+    "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+    "CommonProgramFiles", "CommonProgramFiles(x86)", "HOMEDRIVE", "HOMEPATH",
+];
+
 pub(crate) fn base_environment(cmd: &mut Command) {
     cmd.env_clear();
-    for key in ["HOME", "USER", "PATH", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-        "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"] {
+    #[cfg(windows)]
+    for key in BASE_ENV.iter().chain(WINDOWS_BASE_ENV) {
+        if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+    }
+    #[cfg(not(windows))]
+    for key in BASE_ENV {
         if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
     }
 }
@@ -125,6 +141,22 @@ pub(crate) fn isolate(cmd: &mut Command, config: &SessionConfig) {
 mod tests {
     use super::*;
     use crate::qualification::{Os, qualify_on};
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_environment_keeps_windows_toolchain_locations() {
+        let mut cmd = Command::new("cmd");
+        base_environment(&mut cmd);
+        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for key in ["SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+            "CommonProgramFiles", "CommonProgramFiles(x86)", "HOMEDRIVE", "HOMEPATH"] {
+            if std::env::var_os(key).is_some() {
+                assert!(env.contains_key(std::ffi::OsStr::new(key)), "{key} is retained");
+            }
+        }
+        assert!(env.contains_key(std::ffi::OsStr::new("SystemRoot")));
+        assert!(!env.contains_key(std::ffi::OsStr::new("OPENAI_API_KEY")));
+    }
 
     #[test]
     fn an_unprobed_os_target_has_no_levels_and_explains_why() {

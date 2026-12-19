@@ -309,16 +309,15 @@ fn app_approval(dom: &Dom, decision: &Node) -> bool {
     let parent = dom.get(decision.parent);
     let named = decision.int_attr(attr::CALL).and_then(|id| dom.get(NodeId(u64::try_from(id).ok()?)))
         .filter(|call| call.kind == ElementKind::Call && call.parent == decision.parent);
-    let Some(tool) = named.or(parent).filter(|call| call.kind == ElementKind::Call)
-        .and_then(|call| call.str_attr(attr::TOOL)) else { return false };
-    let tool = interop::interop_tool(tool);
-    if tool == Some("subagent") {
+    let Some(call) = named.or(parent).filter(|call| call.kind == ElementKind::Call) else { return false };
+    let Some(tool) = interop::call_tool_name(dom, call) else { return false };
+    if tool == "subagent" {
         return dom.root().and_then(|root| root.str_attr(attr::HARNESS))
             .is_some_and(omgui_contracts_base::tools::supports_session_subagent);
     }
-    matches!(tool, Some(
+    matches!(tool.as_str(),
         "delegate" | "task_cancel" | "task_answer" | "task_question" | "session_send" | "session_interrupt"
-        | "board_post" | "board_edit" | "board_reply" | "board_status" | "board_channel" | "jam_done" | "jam_graph_write" | "jam_incident"))
+        | "board_post" | "board_edit" | "board_reply" | "board_status" | "board_channel" | "jam_done" | "jam_graph_write" | "jam_incident")
 }
 
 fn allow_once(app: &mut Runtime, session: &str, binding: &std::sync::Arc<dyn omgui_contracts_harness::HarnessSession>, decision: NodeId) -> Effects {

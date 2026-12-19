@@ -1108,18 +1108,48 @@ fn launch_tool_name(name: &str) -> Option<&str> {
     name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa_")).or_else(|| interop_tool(name))
 }
 
+/// Antigravity/ACP wraps MCP calls in a `call_mcp_tool` call with `{ServerName, ToolName, Arguments}`.
+const MCP_WRAPPER_TOOL: &str = "call_mcp_tool";
+const LOA_MCP_SERVER: &str = "loa";
+
+fn mcp_wrapper(input: &str) -> Option<Json> {
+    let wrapper: Json = serde_json::from_str(input).ok()?;
+    (wrapper.get("ServerName")?.as_str()? == LOA_MCP_SERVER).then_some(wrapper)
+}
+
+/// Resolves a parent Call's LOA tool name, unwrapping the ACP `call_mcp_tool` wrapper only when it
+/// targets the LOA server.
+pub(crate) fn call_tool_name(dom: &Dom, call: &Node) -> Option<String> {
+    let tool = call.str_attr(attr::TOOL)?;
+    if tool == MCP_WRAPPER_TOOL {
+        let input = dom.children_of_kind(call.id, ElementKind::Input).next()?;
+        let wrapper = mcp_wrapper(&input.text)?;
+        return launch_tool_name(wrapper.get("ToolName")?.as_str()?).map(str::to_owned);
+    }
+    launch_tool_name(tool).map(str::to_owned)
+}
+
+fn call_payload(call: &Node, input: &Node) -> Option<Json> {
+    if call.str_attr(attr::TOOL) == Some(MCP_WRAPPER_TOOL) {
+        let wrapper = mcp_wrapper(&input.text)?;
+        return Some(wrapper.get("Arguments").cloned().unwrap_or(Json::Null));
+    }
+    serde_json::from_str(&input.text).ok()
+}
+
 fn call_node(dom: &Dom, args: &Delegate, tool: &str) -> Option<NodeId> {
     let expected = serde_json::to_value(args).ok()?;
     let mut calls = dom.iter().filter(|node| {
         node.kind == ElementKind::Call
-            && node.str_attr(attr::TOOL).and_then(launch_tool_name) == Some(tool)
+            && call_tool_name(dom, node).as_deref() == Some(tool)
             && node.str_attr(attr::STATUS) == Some(CallStatus::Running.as_str())
             && dom.children_of_kind(node.id, ElementKind::Job).next().is_none()
             && dom.children_of_kind(node.id, ElementKind::Input).any(|input| {
+                let Some(payload) = call_payload(node, input) else { return false };
                 let actual = if tool == "subagent" {
-                    serde_json::from_str::<Subagent>(&input.text).ok().map(|actual| actual.for_harness(args.harness.clone()))
+                    serde_json::from_value::<Subagent>(payload).ok().map(|actual| actual.for_harness(args.harness.clone()))
                 } else {
-                    serde_json::from_str::<Delegate>(&input.text).ok()
+                    serde_json::from_value::<Delegate>(payload).ok()
                 };
                 actual.and_then(|actual| serde_json::to_value(actual).ok()).as_ref() == Some(&expected)
             })
@@ -1131,7 +1161,7 @@ fn call_node(dom: &Dom, args: &Delegate, tool: &str) -> Option<NodeId> {
 
 fn prior_request(dom: &Dom, request_id: &str, tool: &str) -> Option<String> {
     let job = delegations(dom).find(|node| node.str_attr(attr::REQUEST_ID) == Some(request_id)
-        && dom.get(node.parent).and_then(|parent| parent.str_attr(attr::TOOL)).and_then(launch_tool_name) == Some(tool))?;
+        && dom.get(node.parent).and_then(|parent| call_tool_name(dom, parent)).as_deref() == Some(tool))?;
     job.str_attr(attr::SESSION).map(str::to_owned)
 }
 
