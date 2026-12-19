@@ -705,6 +705,10 @@ impl OmpAdapter {
                     let settings = settings.expect("writable settings were probed");
                     let (mode, policy) = writable_policy(&settings, access, &config)?;
                     options.args.extend(["--no-extensions".into(), "--no-lsp".into(), "--approval-mode".into(), mode.into()]);
+                    if access == AccessLevel::Edits {
+                        let guard = write_state_file(&self.config.state_dir, "edits-confinement.ts", include_str!("edits-confinement.ts"))?;
+                        options.args.extend(["--extension".into(), std::path::absolute(guard)?.into_os_string()]);
+                    }
                     Some(add_config(&mut options, &self.config.state_dir, &policy)?)
                 }
                 AccessLevel::Full => None,
