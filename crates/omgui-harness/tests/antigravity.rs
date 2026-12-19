@@ -973,7 +973,7 @@ async fn an_unverified_release_advertises_only_ask_until_a_candidate_qualifies_i
 
     let _candidate = qualification::install_candidate(Profile {
         harness: HARNESS, agent: None, os: Os::current(), versions: Versions::Exact("1.6.1"),
-        target: &AccessLevel::ALL, auto_approval: true, usage: false, evidence: "#1294 (test)",
+        target: &AccessLevel::ALL, caller: true, auto_approval: true, usage: false, evidence: "#1294 (test)",
     });
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeProcess::install(dir.path(), &modes_script("1.6.1", modes)).unwrap();

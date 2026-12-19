@@ -140,6 +140,7 @@ fn qualify(_: &Path, info: &Json) -> Option<crate::qualification::Qualification>
                 os: crate::qualification::Os::current(),
                 versions: crate::qualification::Versions::Range { min: verified_min(), below: (u64::MAX, u64::MAX, u64::MAX) },
                 target: ASK_ONLY,
+                caller: true,
                 auto_approval: false,
                 usage: false,
                 evidence: "#893 unverified agy: legacy Ask-only without session tools",

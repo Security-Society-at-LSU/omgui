@@ -295,7 +295,7 @@ const OPENCODE_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::As
 fn opencode_candidate() -> CandidateGuard {
     qualification::install_candidate(Profile {
         harness: "acp", agent: Some("opencode"), os: Os::current(), versions: Versions::Exact(OPENCODE_VERSION),
-        target: OPENCODE_TARGET, auto_approval: false, usage: false, evidence: "#1293 (test)",
+        target: OPENCODE_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1293 (test)",
     })
 }
 
