@@ -109,7 +109,7 @@ fn unsafe_private_dir(dir: &Path) -> Result<()> {
 pub(crate) fn base_environment(cmd: &mut Command) {
     cmd.env_clear();
     for key in ["HOME", "USER", "PATH", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-        "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"] {
+        "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "PATHEXT", "COMSPEC"] {
         if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
     }
 }
@@ -135,6 +135,23 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         assert!(probe.reason("codex").is_some_and(|reason| reason.contains("has not been qualified for delegated access")));
         assert!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.177.3").unavailable().is_some());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn isolated_children_keep_the_program_data_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SessionConfig { delegated_access: Some(AccessLevel::Full), private_dir: Some(dir.path().join("child")), ..Default::default() };
+        let mut cmd = Command::new("cmd");
+        base_environment(&mut cmd);
+        isolate(&mut cmd, &config);
+        let output = cmd.args(["/c", "set"]).output().await.unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(expected) = std::env::var_os("ProgramData") {
+            let expected = expected.to_string_lossy().to_ascii_lowercase();
+            assert!(stdout.to_ascii_lowercase().lines().any(|line| line.starts_with("programdata=") && line.contains(&expected)), "{stdout}");
+        }
     }
 
     #[cfg(target_os = "linux")]
