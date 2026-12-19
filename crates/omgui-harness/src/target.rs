@@ -105,7 +105,7 @@ fn unsafe_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn base_environment(cmd: &mut Command) {
+pub(crate) fn base_environment(cmd: &mut Command) {
     cmd.env_clear();
     for key in ["HOME", "USER", "PATH", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
         "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"] {

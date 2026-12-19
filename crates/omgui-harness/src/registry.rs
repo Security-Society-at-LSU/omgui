@@ -81,7 +81,10 @@ pub static HARNESSES: &[Harness] = &[
         program: crate::opencode::DEFAULT_URL,
         executable: "",
         traits: HarnessTraits { server_url: true, ..PLAIN },
-        build: |_, exe| Arc::new(crate::opencode::OpenCodeAdapter::with_executable(exe.unwrap_or_else(|| "opencode".into()))),
+        build: |_, exe| Arc::new(match exe {
+            Some(exe) => crate::opencode::OpenCodeAdapter::with_executable(exe),
+            None => crate::opencode::OpenCodeAdapter::new(crate::opencode::DEFAULT_URL),
+        }),
         account: |_| None,
     },
     #[cfg(feature = "acp")]

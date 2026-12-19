@@ -20,6 +20,7 @@ pub struct Profile {
     pub os: Os,
     pub versions: Versions,
     pub target: &'static [AccessLevel],
+    pub caller: bool,
     pub auto_approval: bool,
     pub usage: bool,
     pub evidence: &'static str,
@@ -48,11 +49,11 @@ pub const ALL: &[AccessLevel] = &AccessLevel::ALL;
 pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
 
 static SHIPPED: &[Profile] = &[
-    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact("2.1.346 (Claude Code)"), target: ALL, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
-    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact("codex-cli 0.177.3"), target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
-    Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
-    Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
-    Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
+    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact("2.1.346 (Claude Code)"), target: ALL, caller: false, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact("codex-cli 0.177.3"), target: CODEX_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: false, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: false, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: false, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
 ];
 
 const fn text_eq(a: &str, b: &str) -> bool {
@@ -242,7 +243,7 @@ mod tests {
     fn candidate_profiles_qualify_until_dropped() {
         let profile = || Profile {
             harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact("codex-cli 0.172.0"),
-            target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "test",
+            target: CODEX_TARGET, caller: false, auto_approval: false, usage: false, evidence: "test",
         };
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));
         {

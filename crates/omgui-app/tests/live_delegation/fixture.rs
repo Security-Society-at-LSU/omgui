@@ -93,6 +93,7 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop {
         os: Os::current(),
         versions: Versions::Exact(Box::leak(version.to_owned().into_boxed_str())),
         target: if case.harness == Harness::Codex { CODEX_LEVELS } else { ALL },
+        caller: false,
         auto_approval: antigravity,
         usage: antigravity,
         evidence: "#1294 live candidate",

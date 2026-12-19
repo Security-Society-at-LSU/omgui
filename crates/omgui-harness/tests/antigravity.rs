@@ -1004,7 +1004,7 @@ fn candidate_161() -> omgui_harness::qualification::CandidateGuard {
     use omgui_harness::qualification::{ALL, Os, Profile, Versions, install_candidate};
     install_candidate(Profile {
         harness: "antigravity", agent: None, os: Os::current(), versions: Versions::Exact("1.6.1"),
-        target: ALL, auto_approval: true, usage: true, evidence: "#893 (test)",
+        target: ALL, caller: false, auto_approval: true, usage: true, evidence: "#893 (test)",
     })
 }
 

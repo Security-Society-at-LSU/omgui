@@ -240,7 +240,7 @@ fn candidate_161() -> crate::qualification::CandidateGuard {
     crate::qualification::install_candidate(crate::qualification::Profile {
         harness: "antigravity", agent: None, os: crate::qualification::Os::current(),
         versions: crate::qualification::Versions::Exact("1.6.1"),
-        target: crate::qualification::ALL, auto_approval: true, usage: true, evidence: "#893 (test)",
+        target: crate::qualification::ALL, caller: false, auto_approval: true, usage: true, evidence: "#893 (test)",
     })
 }
 

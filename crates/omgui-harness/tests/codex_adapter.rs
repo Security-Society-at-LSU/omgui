@@ -337,7 +337,7 @@ fn codex_candidate() -> omgui_harness::qualification::CandidateGuard {
     use omgui_harness::qualification::{Os, Profile, Versions, CODEX_TARGET, install_candidate};
     install_candidate(Profile {
         harness: "codex", agent: None, os: Os::current(), versions: Versions::Exact("codex-cli 0.177.3"),
-        target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "#1147 (test)",
+        target: CODEX_TARGET, caller: false, auto_approval: false, usage: false, evidence: "#1147 (test)",
     })
 }
 
