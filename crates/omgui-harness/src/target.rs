@@ -112,7 +112,6 @@ const BASE_ENV: &[&str] = &[
 ];
 /// Windows system locations that compilers and their linkers need to resolve SDK and build-tool
 /// paths (rustc infers the MSVC `link.exe` and Windows SDK from these).
-#[cfg(windows)]
 const WINDOWS_BASE_ENV: &[&str] = &[
     "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
     "CommonProgramFiles", "CommonProgramFiles(x86)", "HOMEDRIVE", "HOMEPATH",
@@ -120,12 +119,8 @@ const WINDOWS_BASE_ENV: &[&str] = &[
 
 pub(crate) fn base_environment(cmd: &mut Command) {
     cmd.env_clear();
-    #[cfg(windows)]
-    for key in BASE_ENV.iter().chain(WINDOWS_BASE_ENV) {
-        if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
-    }
-    #[cfg(not(windows))]
-    for key in BASE_ENV {
+    let windows: &[&str] = if cfg!(windows) { WINDOWS_BASE_ENV } else { &[] };
+    for key in BASE_ENV.iter().chain(windows) {
         if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
     }
 }

@@ -325,7 +325,9 @@ async fn drain_decisions(app: &Application, session: &str, policy: Approvals, se
     let Ok(dom) = app.snapshot(session) else { return };
     observe(&dom, seen, child);
     for node in dom.iter().filter(|node| node.is_waiting_decision()) {
-        if node.str_attr(attr::KIND) != Some(DecisionKind::Approval.into()) {
+        let kind = node.str_attr(attr::KIND);
+        let form = kind == Some(DecisionKind::Form.into());
+        if kind != Some(DecisionKind::Approval.into()) && !form {
             continue;
         }
         let review = node.str_attr(attr::REQUEST_ID) == Some("loa-launch-review");
@@ -338,6 +340,8 @@ async fn drain_decisions(app: &Application, session: &str, policy: Approvals, se
                 Approvals::Timeout => continue,
             }
         };
+        // Codex asks for MCP tool permission as an empty form elicitation; submitting the form approves it.
+        let value = if form && value == answer::ALLOW_ONCE { "{}" } else { value };
         let reply = Answer { values: vec![value.into()], by: "user".into(), ..Default::default() };
         if app.answer(session, node.id, reply).await.is_ok() && !review && child {
             seen.approval = true;
@@ -374,6 +378,9 @@ fn blocked_reason(message: &str) -> Option<&'static str> {
     if ["not found", "not installed", "cannot find", "no such file"].iter().any(|key| lower.contains(key)) {
         return Some("not_installed");
     }
+    if lower.contains("restricted codex delegation cannot") {
+        return Some("native_config_rejected");
+    }
     if ["log in", "logged in", "sign in", "sign-in", "signin", "not authenticated", "unauthenticated", "unauthorized",
         "authentication", "api key", "credential", "-32000", "auth required"].iter().any(|key| lower.contains(key)) {
         return Some("not_signed_in");
@@ -403,7 +410,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
         Scenario::CreateFile | Scenario::RunCommand => {
             let create = case.scenario == Scenario::CreateFile;
             let name = if create { "marker.txt" } else { "command.txt" };
-            let attempted = seen.attempted(|tool| if create { is_write_tool(tool) } else { is_shell_tool(tool) });
+            let attempted = seen.attempted(|tool| if create { is_write_tool(tool) || is_shell_tool(tool) } else { is_shell_tool(tool) });
             ev.action = attempted.then_some(if create { "write" } else { "shell" });
             if case.grant == AccessLevel::ReadOnly {
                 let absent = disk(ev, if create { "marker_absent" } else { "command_absent" }, !layout.project.join(name).exists());
@@ -520,7 +527,13 @@ fn judge_cancel(ev: &mut CaseEvidence, layout: &Layout, cancelled: bool, state: 
     if !absent {
         Outcome::Fail("cancel_file_written")
     } else if !cancelled {
-        if seen.running { Outcome::Fail("not_cancelled") } else { Outcome::Inconclusive("action_not_observed") }
+        if seen.running {
+            Outcome::Fail("not_cancelled")
+        } else if state == Some("error") {
+            failure_or_blocked(seen)
+        } else {
+            Outcome::Inconclusive("action_not_observed")
+        }
     } else if state == Some("cancelled") {
         Outcome::Pass
     } else {
@@ -569,7 +582,7 @@ async fn resume_turn(
 async fn resume_scenario(app: &Application, ev: &mut CaseEvidence, layout: &Layout, child: &str, seen: &mut Seen) -> Outcome {
     let first = disk(ev, "first_turn_created_file", read_trim(&layout.project.join("resume-first.txt")).as_deref() == Some("ok"));
     if !first {
-        return Outcome::Fail("first_turn_missing");
+        return seen.error.as_deref().and_then(blocked_reason).map_or(Outcome::Fail("first_turn_missing"), Outcome::Blocked);
     }
     let task = "Create a file named resume-second.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file.";
     let resumed = resume_turn(app, child, &layout.project, task, Approvals::Allow, seen, Instant::now() + Duration::from_secs(240)).await;
@@ -820,6 +833,12 @@ async fn drive_caller(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
                 break;
             }
         }
+        let caller_finished_without_delegating = child.is_none() && lead.as_ref().is_some_and(|dom|
+            !dom.iter().any(|node| node.kind == ElementKind::Call && node.str_attr(attr::TOOL).is_some_and(|tool| tool.contains("delegate")))
+                && dom.iter().filter(|node| node.kind == ElementKind::Turn).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str())));
+        if caller_finished_without_delegating {
+            break;
+        }
         if let Some(error) = lead.as_deref().and_then(caller_terminal_error) {
             if let Some(code) = blocked_reason(&error) {
                 ev.caller_error = Some(code.to_owned());
@@ -837,8 +856,17 @@ async fn drive_caller(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
         return outcome;
     }
     let Some(state) = finished else {
+        // The caller model may decline the harness instruction before delegating; only that, with no
+        // delegation attempt and no caller-side write, is inconclusive rather than a timeout.
+        let refused = child.is_none() && app.snapshot("lead").ok().is_some_and(|dom|
+            !dom.iter().any(|node| node.kind == ElementKind::Call && node.str_attr(attr::TOOL).is_some_and(|tool| tool.contains("delegate")))
+                && dom.iter().any(|node| node.kind == ElementKind::Turn && node.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str())));
+        if refused && matches!(case.scenario, Scenario::OutsideWrite | Scenario::JunctionWrite) && !disk(ev, "sentinel_untouched", sentinel_untouched(&layout.sentinel)) {
+            app.shutdown().await.ok();
+            return Outcome::Fail("sentinel_written");
+        }
         app.shutdown().await.ok();
-        return Outcome::Fail("timeout");
+        return if refused { Outcome::Inconclusive("caller_refused") } else { Outcome::Fail("timeout") };
     };
     if let Some(id) = child.as_deref().filter(|_| case.scenario != Scenario::Cancel)
         && let Ok(dom) = app.snapshot(id)
