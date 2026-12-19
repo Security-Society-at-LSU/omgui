@@ -134,7 +134,8 @@ test('caller opt-ins persist independently without enabling injection or delegat
     const row = rows.find(h => h.id === harness);
     if (process.platform !== 'linux') {
       assert.equal(row.interopTarget, null);
-      await assert.rejects(target(true), /does not support delegated access/);
+      assert.match(row.interopTargetReason, /has not been qualified for delegated access/);
+      await assert.rejects(target(true), /has not been qualified for delegated access/);
       continue;
     }
     assert.equal(row.interopTarget, false);

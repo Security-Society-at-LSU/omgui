@@ -93,28 +93,40 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
         }
         return Ok(());
     }
-    let unverified = || omgui_util::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(VERIFIED_MIN)));
+    let minimum = verified_min();
+    let unverified = || omgui_util::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(minimum)));
     let Some(found) = version.and_then(parse_version) else { return Err(unverified()) };
-    if found < VERIFIED_MIN {
-        return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(VERIFIED_MIN)));
+    if found < minimum {
+        return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(minimum)));
     }
     Ok(())
 }
 
-pub(crate) const VERIFIED_MIN: (u64, u64, u64) = (1, 5, 25);
-pub(crate) const POLICY_MAX: (u64, u64, u64) = (1, 6, 0);
-pub(crate) const USAGE_MAX: (u64, u64, u64) = (1, 6, 0);
+fn verified_window() -> ((u64, u64, u64), (u64, u64, u64)) {
+    let profile = crate::qualification::shipped(crate::qualification::Os::current(), "antigravity", None)
+        .expect("Antigravity has a shipped qualification profile");
+    match profile.versions {
+        crate::qualification::Versions::Range { min, below } => (min, below),
+        crate::qualification::Versions::Exact(_) => ((0, 0, 0), (0, 0, 0)),
+    }
+}
 
-fn within(version: &str, ceiling: (u64, u64, u64)) -> bool {
-    parse_version(version).is_some_and(|found| (VERIFIED_MIN..ceiling).contains(&found))
+fn verified_min() -> (u64, u64, u64) {
+    verified_window().0
 }
 
 pub(crate) fn policy_verified(version: &str) -> bool {
-    within(version, POLICY_MAX)
+    match crate::qualification::qualify("antigravity", None, version) {
+        crate::qualification::Qualification::Available(profile) => profile.auto_approval,
+        crate::qualification::Qualification::Unavailable(_) => false,
+    }
 }
 
 pub(crate) fn usage_verified(version: &str) -> bool {
-    within(version, USAGE_MAX)
+    match crate::qualification::qualify("antigravity", None, version) {
+        crate::qualification::Qualification::Available(profile) => profile.usage,
+        crate::qualification::Qualification::Unavailable(_) => false,
+    }
 }
 
 fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
@@ -122,10 +134,11 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
 }
 
 pub(crate) fn verified_range() -> String {
-    format!("{} to below {}", version_text(VERIFIED_MIN), version_text(POLICY_MAX))
+    let (min, below) = verified_window();
+    format!("{} to below {}", version_text(min), version_text(below))
 }
 
-fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     let text = version.trim();
     let start = text.find(|c: char| c.is_ascii_digit())?;
     if !matches!(&text[..start], "" | "v" | "agy-" | "agy_" | "agy_acp_server_") {

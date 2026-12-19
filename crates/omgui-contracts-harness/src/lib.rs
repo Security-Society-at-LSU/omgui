@@ -378,6 +378,9 @@ pub trait Adapter: Send + Sync {
 
     fn interop_restriction(&self) -> Option<&'static str> { None }
 
+    /// Why delegation to this adapter is unavailable, when a probe or platform check has established it.
+    fn delegation_reason(&self) -> Option<String> { None }
+
     fn can_be_delegation_target(&self) -> bool {
         self.interop_restriction().is_none() && !self.delegation_access().is_empty()
     }

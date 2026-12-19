@@ -57,6 +57,7 @@ export interface PreferencesSettings {
   harnesses: {
     id: string; label: string; appRules: boolean | null;
     interopInject: boolean | null; interopTarget: boolean | null; interopRestriction: string | null;
+    interopTargetReason: string | null;
     interopCallerMode: boolean | null;
   }[];
 }

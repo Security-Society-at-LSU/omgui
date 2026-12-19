@@ -23,9 +23,6 @@ pub(crate) const PATH_OPENER: &str = if cfg!(target_os = "macos") { "open" } els
 #[cfg(any(feature = "claude", feature = "omp"))]
 pub(crate) const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
-#[cfg(any(feature = "claude", feature = "codex"))]
-pub(crate) const DELEGATION_SUPPORTED: bool = cfg!(target_os = "linux");
-
 #[cfg(any(feature = "claude", feature = "codex", feature = "omp"))]
 pub(crate) fn private_dir() -> std::fs::DirBuilder {
     #[cfg(unix)]

@@ -76,7 +76,11 @@ impl Adapter for CodexAdapter {
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
-        self.target.levels(delegated::LEVELS)
+        self.target.levels()
+    }
+
+    fn delegation_reason(&self) -> Option<String> {
+        self.target.reason(HARNESS)
     }
 
     fn launch_review(&self, cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
@@ -359,7 +363,7 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
 impl CodexSession {
     async fn open(adapter: &CodexAdapter, mut config: SessionConfig, sink: Arc<dyn PatchSink>, open: Open<'_>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch("Codex", &config)?;
-        crate::target::prepare(&mut config, &adapter.executable, HARNESS, delegated::LEVELS).await?;
+        crate::target::prepare(&mut config, &adapter.executable, HARNESS).await?;
         let policy = delegated::Policy::prepare(&mut config)?;
         let selected = policy.as_ref().map(|policy| policy.preset)
             .or_else(|| permission::requested(config.approval_mode.as_deref()));

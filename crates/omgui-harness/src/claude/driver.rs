@@ -108,7 +108,7 @@ impl ClaudeAdapter {
 
     async fn launch_with_retry(&self, mut config: SessionConfig, mapper: Mapper, resume: &[String], recovery: LaunchRecovery) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch(HARNESS, &config)?;
-        crate::target::prepare(&mut config, &self.executable, HARNESS, target::LEVELS).await?;
+        crate::target::prepare(&mut config, &self.executable, HARNESS).await?;
         if let Some(grant) = config.delegated_access { target::prepare(&mut config, grant)?; }
         mapper.restore_effort(&mut config);
         let retry_config = (config.delegated_access.is_none() && !config.mcp_servers.is_empty()).then(|| config.clone());
@@ -473,7 +473,9 @@ impl Adapter for ClaudeAdapter {
 
     fn can_be_delegation_target(&self) -> bool { !target::LEVELS.is_empty() }
 
-    fn delegation_access(&self) -> &'static [AccessLevel] { self.target.levels(target::LEVELS) }
+    fn delegation_access(&self) -> &'static [AccessLevel] { self.target.levels() }
+
+    fn delegation_reason(&self) -> Option<String> { self.target.reason(HARNESS) }
 
     fn launch_session_mode(&self, _projected: Option<SessionMode>) -> Option<SessionMode> { None }
 

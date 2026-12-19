@@ -666,7 +666,7 @@ function InteropControls({value, busy, save}: {
               value={harness.interopCallerMode} isDisabled={disabled} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
               onChange={checked => void save({kind: 'interopCallerMode', harness: harness.id, value: checked})} />}
             <Switch label={`Allow ${harness.label} as a delegation target`} value={harness.interopTarget === true}
-              description={harness.interopTarget === null ? 'Unavailable: enforcement of delegated access has not been verified.'
+              description={harness.interopTarget === null ? `Unavailable: ${harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}`
                 : harness.id === 'claude-code' || harness.id === 'codex'
                   ? 'Other sessions can use your CLI account and quota. Only verified CLI versions and access levels are available.'
                   : undefined}

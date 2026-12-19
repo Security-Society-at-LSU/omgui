@@ -25,11 +25,11 @@ use omgui_node_workspace::{blocking, operation_error, validate_session_id};
 const MAX_DOCUMENT: usize = 256 * 1024;
 const MAX_DOCUMENTS: usize = 1024;
 
-#[derive(Clone, Copy)]
-struct HarnessSupport { native_rules: bool, inject: bool, target: bool, restriction: Option<&'static str> }
+#[derive(Clone)]
+struct HarnessSupport { native_rules: bool, inject: bool, target: bool, restriction: Option<&'static str>, target_reason: Option<String> }
 
 impl HarnessSupport {
-    fn caller_mode(self, harness: &str) -> bool {
+    fn caller_mode(&self, harness: &str) -> bool {
         self.inject && matches!(harness, "antigravity" | "claude-code" | "codex")
     }
 }
@@ -37,11 +37,19 @@ impl HarnessSupport {
 fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let caps = adapter.capabilities();
     let restriction = adapter.interop_restriction();
+    let supported = adapter.can_be_delegation_target();
+    let target_reason = adapter.delegation_reason().or_else(|| {
+        if supported || restriction.is_some()
+            || !matches!(adapter.harness(), "claude-code" | "codex" | "antigravity") { return None; }
+        omgui_harness::qualification::qualify(adapter.harness(), None, "").unavailable().map(str::to_owned)
+    });
+    let target = supported && target_reason.is_none();
     HarnessSupport {
         native_rules: caps.has(Feature::AdvisorRules),
         inject: restriction.is_none() && (caps.host_tools || caps.mcp_servers),
-        target: adapter.can_be_delegation_target(),
+        target,
         restriction,
+        target_reason,
     }
 }
 
@@ -342,6 +350,7 @@ struct HarnessSetting {
     interop_caller_mode: Option<bool>,
     interop_target: Option<bool>,
     interop_restriction: Option<&'static str>,
+    interop_target_reason: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -376,7 +385,7 @@ fn load(store: &ConfigStore) -> Result<Config> {
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = HARNESSES.iter().map(|h| {
         let support = lease.app().and_then(|app| app.adapter(h.id))
-            .map_or_else(|| HARNESS_SUPPORT[h.id], |adapter| harness_support(adapter.as_ref()));
+            .map_or_else(|| HARNESS_SUPPORT[h.id].clone(), |adapter| harness_support(adapter.as_ref()));
         HarnessSetting {
             id: h.id, label: h.label,
             app_rules: (!support.native_rules).then(|| config.interop.hook(h.id, SessionHook::Rules)),
@@ -384,6 +393,7 @@ fn settings(lease: &Lease, config: &Config) -> Result<String> {
             interop_caller_mode: support.caller_mode(h.id).then(|| config.interop.follows_caller_mode(h.id)),
             interop_target: support.target.then(|| config.interop.allows(h.id, false)),
             interop_restriction: support.restriction,
+            interop_target_reason: support.target_reason.clone(),
         }
     }).collect();
     encode(Settings {
@@ -544,8 +554,9 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
             let field = if injection { "inject" } else { "target" };
             let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if !(if injection { support.inject } else { support.target }) {
-                return Err(Error::from_reason(support.restriction.unwrap_or(
-                    if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." })));
+                let fallback = support.restriction.or_else(|| if injection { None } else { support.target_reason.as_deref() }).unwrap_or(
+                    if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." });
+                return Err(Error::from_reason(fallback));
             }
             if config.interop.allows(&harness, injection) != enabled {
                 config.interop.allow(&harness, injection, enabled);

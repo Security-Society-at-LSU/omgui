@@ -1,0 +1,247 @@
+//! Evidence-backed delegation qualification registry: the single table every delegation gate reads.
+use omgui_contracts_base::delegation::AccessLevel;
+#[cfg(any(test, feature = "testing"))]
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os { Linux, Windows, Macos }
+
+impl Os {
+    pub const fn current() -> Os {
+        if cfg!(target_os = "windows") { Os::Windows } else if cfg!(target_os = "macos") { Os::Macos } else { Os::Linux }
+    }
+}
+
+/// One immutable, evidence-backed entry. Exact version line match unless a range is used (agy window).
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub harness: &'static str,
+    pub agent: Option<&'static str>,
+    pub os: Os,
+    pub versions: Versions,
+    pub target: &'static [AccessLevel],
+    pub auto_approval: bool,
+    pub usage: bool,
+    pub evidence: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Versions {
+    Exact(&'static str),
+    Range { min: (u64, u64, u64), below: (u64, u64, u64) },
+}
+
+#[derive(Clone, Debug)]
+pub enum Qualification {
+    Available(Profile),
+    Unavailable(String),
+}
+
+impl Qualification {
+    pub fn available(&self) -> Option<&Profile> { match self { Self::Available(profile) => Some(profile), Self::Unavailable(_) => None } }
+    pub fn unavailable(&self) -> Option<&str> { match self { Self::Unavailable(reason) => Some(reason), Self::Available(_) => None } }
+}
+
+pub const ALL: &[AccessLevel] = &AccessLevel::ALL;
+pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
+
+static SHIPPED: &[Profile] = &[
+    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact("2.1.346 (Claude Code)"), target: ALL, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact("codex-cli 0.177.3"), target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
+];
+
+const fn text_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() { return false; }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+const fn agent_eq(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) { (None, None) => true, (Some(a), Some(b)) => text_eq(a, b), _ => false }
+}
+
+fn display_harness(harness: &str) -> &str {
+    match harness {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "acp" => "ACP",
+        "opencode" => "OpenCode",
+        "omp" => "OMP",
+        other => other,
+    }
+}
+
+fn display_os(os: Os) -> &'static str {
+    match os { Os::Linux => "Linux", Os::Windows => "Windows", Os::Macos => "MacOS" }
+}
+
+/// The shipped profile for an exact `(os, harness, agent)` triple, ignoring version.
+pub const fn shipped(os: Os, harness: &str, agent: Option<&str>) -> Option<&'static Profile> {
+    let mut index = 0;
+    while index < SHIPPED.len() {
+        let profile = &SHIPPED[index];
+        if (profile.os as u8) == (os as u8) && text_eq(profile.harness, harness) && agent_eq(profile.agent, agent) {
+            return Some(profile);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The target access levels shipped for a harness on an OS (empty when the OS has no profile).
+pub const fn shipped_target(harness: &str, os: Os) -> &'static [AccessLevel] {
+    match shipped(os, harness, None) {
+        Some(profile) => profile.target,
+        None => &[],
+    }
+}
+
+/// Whether a harness has any profile (shipped or candidate) on an OS.
+pub fn supported(harness: &str, agent: Option<&str>) -> bool {
+    let os = Os::current();
+    shipped(os, harness, agent).is_some() || candidate(os, harness, agent).is_some()
+}
+
+pub fn qualify(harness: &str, agent: Option<&str>, version: &str) -> Qualification {
+    qualify_on(Os::current(), harness, agent, version)
+}
+
+pub fn qualify_on(os: Os, harness: &str, agent: Option<&str>, version: &str) -> Qualification {
+    let version = version.trim_end_matches(['\r', '\n']);
+    if let Some(profile) = candidate(os, harness, agent)
+        && matches_version(&profile.versions, version)
+    {
+        return Qualification::Available(profile);
+    }
+    if let Some(profile) = shipped(os, harness, agent)
+        && matches_version(&profile.versions, version)
+    {
+        return Qualification::Available(profile.clone());
+    }
+    let name = display_harness(harness);
+    let os = display_os(os);
+    Qualification::Unavailable(if version.is_empty() {
+        format!("{name} on {os} has not been qualified for delegated access")
+    } else {
+        format!("{name} {version} on {os} has not been qualified for delegated access")
+    })
+}
+
+fn matches_version(versions: &Versions, version: &str) -> bool {
+    match *versions {
+        Versions::Exact(line) => line == version,
+        Versions::Range { min, below } => parse_range_version(version).is_some_and(|found| found >= min && found < below),
+    }
+}
+
+#[cfg(feature = "acp")]
+fn parse_range_version(version: &str) -> Option<(u64, u64, u64)> {
+    crate::antigravity::parse_version(version)
+}
+
+#[cfg(not(feature = "acp"))]
+fn parse_range_version(_: &str) -> Option<(u64, u64, u64)> {
+    None
+}
+
+#[cfg(any(test, feature = "testing"))]
+static CANDIDATES: Mutex<Vec<(u64, Profile)>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "testing"))]
+static NEXT_CANDIDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(any(test, feature = "testing"))]
+fn candidate(os: Os, harness: &str, agent: Option<&str>) -> Option<Profile> {
+    CANDIDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
+        .rev().find(|(_, profile)| profile.os == os && profile.harness == harness && profile.agent == agent)
+        .map(|(_, profile)| profile.clone())
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn candidate(_: Os, _: &str, _: Option<&str>) -> Option<Profile> { None }
+
+/// Test/live-qualification only: register a candidate profile for the current process. The guard removes it on drop.
+#[cfg(any(test, feature = "testing"))]
+pub struct CandidateGuard(u64);
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for CandidateGuard {
+    fn drop(&mut self) {
+        CANDIDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(id, _)| *id != self.0);
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub fn install_candidate(profile: Profile) -> CandidateGuard {
+    let id = NEXT_CANDIDATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CANDIDATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((id, profile));
+    CandidateGuard(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_version_lines_only_match_after_trimming_crlf() {
+        for (harness, line) in [("claude-code", "2.1.346 (Claude Code)"), ("codex", "codex-cli 0.177.3")] {
+            assert!(matches!(qualify_on(Os::Linux, harness, None, &format!("{line}\r\n")), Qualification::Available(_)));
+            for malformed in ["".to_owned(), format!("{line}-beta"), format!("warning\n{line}"), format!("v{line}"), format!("{line}1")] {
+                assert!(matches!(qualify_on(Os::Linux, harness, None, &malformed), Qualification::Unavailable(reason) if !reason.is_empty()));
+            }
+        }
+        assert!(matches!(qualify_on(Os::Linux, "codex", None, "codex-cli 0.178.0"), Qualification::Unavailable(_)));
+        assert!(matches!(qualify_on(Os::Linux, "codex", None, "2.1.346 (Claude Code)"), Qualification::Unavailable(_)));
+        assert!(matches!(qualify_on(Os::Linux, "antigravity", None, "2.1.346 (Claude Code)"), Qualification::Unavailable(_)));
+    }
+
+    #[cfg(feature = "acp")]
+    #[test]
+    fn agy_range_boundaries() {
+        for (version, available) in [("1.5.24", false), ("1.5.25", true), ("1.5.99", true), ("1.6.0", false), ("not-a-version", false)] {
+            let qualification = qualify_on(Os::Windows, "antigravity", None, version);
+            assert_eq!(matches!(qualification, Qualification::Available(_)), available, "{version}");
+            if let Qualification::Available(profile) = qualification {
+                assert!(profile.auto_approval && profile.usage && profile.target == ALL, "{version}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_cli_profiles_are_linux_only() {
+        assert!(shipped_target("claude-code", Os::Windows).is_empty());
+        assert!(shipped_target("codex", Os::Windows).is_empty());
+        assert!(shipped_target("claude-code", Os::Macos).is_empty());
+        assert!(shipped_target("codex", Os::Macos).is_empty());
+        assert_eq!(shipped_target("claude-code", Os::Linux), ALL);
+        assert_eq!(shipped_target("codex", Os::Linux), CODEX_TARGET);
+        assert!(matches!(qualify_on(Os::Windows, "claude-code", None, "2.1.346 (Claude Code)"), Qualification::Unavailable(reason) if reason.contains("Windows")));
+        assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if reason.contains("Windows")));
+    }
+
+    #[test]
+    fn candidate_profiles_qualify_until_dropped() {
+        let profile = || Profile {
+            harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact("codex-cli 0.172.0"),
+            target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "test",
+        };
+        assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));
+        {
+            let _guard = install_candidate(profile());
+            let Qualification::Available(profile) = qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0\r\n") else { panic!("candidate must qualify") };
+            assert_eq!(profile.evidence, "test");
+            assert_eq!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.173.0").unavailable().as_deref(),
+                Some("Codex codex-cli 0.173.0 on Windows has not been qualified for delegated access"));
+        }
+        assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));
+        assert_eq!(qualify_on(Os::Linux, "codex", None, "codex-cli 0.177.3").unavailable(), None);
+    }
+}

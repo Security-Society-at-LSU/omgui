@@ -338,7 +338,7 @@ pub fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
             }) }
         }).read_only();
         let send = requests.clone();
-        let caps = ToolSpec::typed("interop_capabilities", "List available delegation targets, known models and grantable access.", move |ctx, _: NoArgs| {
+        let caps = ToolSpec::typed("interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", move |ctx, _: NoArgs| {
             let send = send.clone();
             async move {
                 let result = submit(send, ctx.session_id, Operation::Capabilities).await;
@@ -621,7 +621,10 @@ pub(crate) fn handle(app: &mut Runtime, request: Request, probe_targets: bool) -
                         "models": models,
                     }))
                 }).collect();
-                Ok((Reply::Capabilities(json!({"caller_access":access.as_str(),"targets":targets})), Effects::none()))
+                let unavailable: Vec<_> = app.unavailable_targets().into_iter().map(|(id, reason)| json!({
+                    "harness": id, "reason": reason,
+                })).collect();
+                Ok((Reply::Capabilities(json!({"caller_access":access.as_str(),"targets":targets,"unavailable":unavailable})), Effects::none()))
             }
             Operation::Delegate(args) => start(app, &request.session, args, "delegate", policy, access),
             Operation::Subagent(args) => {

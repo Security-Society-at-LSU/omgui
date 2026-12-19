@@ -142,6 +142,15 @@ impl Runtime<'_> {
                 .then_some((id.as_str(), target.models.as_slice(), adapter))
         })
     }
+    pub(super) fn unavailable_targets(&self) -> Vec<(&'static str, String)> {
+        let adapters = self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut unavailable: Vec<_> = adapters.iter()
+            .filter(|(_, row)| row.adapter.interop_restriction().is_none())
+            .filter_map(|(&id, row)| row.adapter.delegation_reason().map(|reason| (id, reason)))
+            .collect();
+        unavailable.sort_by_key(|(id, _)| *id);
+        unavailable
+    }
 
     pub fn needs_target_probe(&self, id: &str) -> bool {
         self.handle.adapter(id).is_some_and(|adapter| adapter.can_be_delegation_target()

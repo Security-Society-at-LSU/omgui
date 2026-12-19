@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use std::{fs, io::{ErrorKind, Read}, path::{Path, PathBuf}};
 use tokio::process::Command;
 
-pub(super) const LEVELS: &[AccessLevel] = if crate::platform::DELEGATION_SUPPORTED { &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full] } else { &[] };
+pub(super) const LEVELS: &[AccessLevel] = crate::qualification::shipped_target("codex", crate::qualification::Os::current());
 
 pub(super) fn launch_review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
     crate::launch_review::review(cwd, &[".codex/config.toml", ".codex/hooks.json"])

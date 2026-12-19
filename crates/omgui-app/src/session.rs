@@ -323,7 +323,10 @@ impl Application {
         }
         if adapter.delegation_access().is_empty() { adapter.availability().await; }
         if !adapter.delegation_access().contains(&grant) {
-            return fail(Errc::Unsupported, "target_access_unsupported");
+            return match adapter.delegation_reason() {
+                Some(reason) => fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                None => fail(Errc::Unsupported, "target_access_unsupported"),
+            };
         }
         Ok(())
     }

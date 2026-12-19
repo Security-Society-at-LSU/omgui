@@ -6,7 +6,7 @@ use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
 
-pub(super) const LEVELS: &[AccessLevel] = if crate::platform::DELEGATION_SUPPORTED { &AccessLevel::ALL } else { &[] };
+pub(super) const LEVELS: &[AccessLevel] = crate::qualification::shipped_target("claude-code", crate::qualification::Os::current());
 
 pub(super) fn review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
     crate::launch_review::review(cwd, &[".claude/settings.json", ".claude/settings.local.json", ".mcp.json"])
