@@ -391,7 +391,6 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
     for line in [
         "git grep -n -E '@[0-9a-f]{40}'",
         "git grep -n -F 'needle*'",
-        "git grep -e 'a|b' src",
         "git grep -e '@[0-9a-f]{40}'",
         "git grep -n -E '@[0-9a-f]{40}' -- src",
         "git grep 'it''s'",
@@ -415,6 +414,11 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
         "git grep 'x'; rm y",
         "git log '@{u}'",
         "git grep 'a\u{2018}b'",
+        "git grep -e 'a|b' src",
+        "git grep 'a&b'",
+        "git grep 'a^b'",
+        "git grep 'a%PATH%b'",
+        "git grep 'a!b'",
     ] {
         assert!(!approved(&command(&policy, line)), "{line}");
     }
