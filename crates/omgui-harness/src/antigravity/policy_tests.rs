@@ -392,6 +392,8 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
         "git grep -n -E '@[0-9a-f]{40}'",
         "git grep -n -F 'needle*'",
         "git grep -e 'a|b' src",
+        "git grep -e '@[0-9a-f]{40}'",
+        "git grep -n -E '@[0-9a-f]{40}' -- src",
         "git grep 'it''s'",
     ] {
         assert!(approved(&command(&policy, line)), "{line}");
@@ -399,6 +401,11 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
     for line in [
         "git grep -n -E \"@[0-9a-f]{40}\"",
         "git grep -n -E @[0-9a-f]{40}",
+        "git grep -n -E '@[0-9a-f]{40}' -- '*.rs'",
+        "git grep -f '@x'",
+        "git grep --max-depth '@x'",
+        "git grep 'a\"b'",
+        "git grep 'a\\'",
         "git grep -n '@[0-9a-f]{40}' src/../x",
         "git grep -n '@[0-9a-f]{40}' /src",
         "git grep foo '*.rs'",

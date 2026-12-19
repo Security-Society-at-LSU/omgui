@@ -185,7 +185,10 @@ impl Policy {
         if tokens.iter().any(|token| token.single_quoted && token.text.starts_with('-')) {
             return Decision::AskUser;
         }
-        let exempt = grep_pattern(&tokens, &executable).filter(|&index| tokens[index].single_quoted);
+        let exempt = match grep_pattern(&tokens, &executable) {
+            Ok(exempt) => exempt,
+            Err(()) => return Decision::AskUser,
+        };
         if tokens.iter().enumerate().any(|(index, token)| Some(index) != exempt && token.text.chars().any(breakout)) {
             return Decision::AskUser;
         }
@@ -220,20 +223,41 @@ fn breakout(c: char) -> bool {
     BREAKOUT_CHARS.contains(&c)
 }
 
-fn grep_pattern(tokens: &[Token], program: &str) -> Option<usize> {
+const GIT_GREP_SWITCHES: &[&str] = &[
+    "-n", "-i", "-w", "-F", "-E", "-P", "-l", "-c", "-I", "-h", "-H",
+    "--line-number", "--ignore-case", "--word-regexp", "--fixed-strings",
+    "--extended-regexp", "--perl-regexp", "--files-with-matches", "--count",
+];
+
+fn grep_pattern(tokens: &[Token], program: &str) -> Result<Option<usize>, ()> {
     if program != "git" || tokens.get(1).is_none_or(|token| token.text != "grep") {
-        return None;
+        return Ok(None);
     }
     let mut index = 2;
-    while index < tokens.len() {
-        match tokens[index].text.as_str() {
-            "-e" | "--regexp" => return (index + 1 < tokens.len()).then_some(index + 1),
-            "--" => return None,
-            text if text.starts_with('-') => index += 1,
-            _ => return Some(index),
-        }
+    while let Some(token) = tokens.get(index) {
+        let at = match token.text.as_str() {
+            "-e" => index + 1,
+            text if GIT_GREP_SWITCHES.contains(&text) => { index += 1; continue; }
+            text if text.starts_with('-') => return Ok(None),
+            _ => index,
+        };
+        let Some(pattern) = tokens.get(at) else { return Ok(None) };
+        return if grep_literal(pattern) {
+            Ok(Some(at))
+        } else if pattern.single_quoted {
+            Err(())
+        } else {
+            Ok(None)
+        };
     }
-    None
+    Ok(None)
+}
+
+fn grep_literal(token: &Token) -> bool {
+    token.single_quoted
+        && !token.text.is_empty()
+        && !token.text.starts_with('-')
+        && !token.text.chars().any(|c| matches!(c, '"' | '\\' | '`') || c < '\u{20}')
 }
 
 fn suspicious(tokens: &[Token], exempt: Option<usize>) -> bool {
