@@ -472,8 +472,16 @@ impl PluginDir {
     fn create(state_dir: &Path, servers: &[McpServerSpec]) -> Result<Self> {
         let parent = std::path::absolute(state_dir)?.join("mcp");
         let mut builder = crate::platform::private_dir();
-        builder.recursive(true).create(&parent)?;
-        builder.recursive(false);
+        #[cfg(windows)]
+        {
+            builder.recursive(true).migrate(true).create(&parent)?;
+            builder.recursive(false).migrate(false);
+        }
+        #[cfg(not(windows))]
+        {
+            builder.recursive(true).create(&parent)?;
+            builder.recursive(false);
+        }
         let root = loop {
             let root = parent.join(format!("omgui-{}", omgui_util::text::random_hex(4)));
             match builder.create(&root) {

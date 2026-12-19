@@ -310,7 +310,7 @@ fn isolated_codex_home(test: &str) -> Option<std::path::PathBuf> {
     cmd.args(["--exact", test, "--nocapture"])
         .env(HOME, &home).env("HOME", &home).env_remove("CODEX_HOME");
     #[cfg(windows)]
-    cmd.env("USERPROFILE", &home).env("ProgramData", home.join("program-data"));
+    cmd.env("USERPROFILE", &home).env("OMGUI_TEST_PROGRAM_DATA", home.join("program-data"));
     let output = cmd.output().unwrap();
     assert!(output.status.success(), "status: {}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     None
