@@ -312,7 +312,7 @@ fn isolated_codex_home(test: &str) -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     cmd.env("USERPROFILE", &home).env("ProgramData", home.join("program-data"));
     let output = cmd.output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success(), "status: {}\nstdout:\n{}\nstderr:\n{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     None
 }
 
@@ -333,9 +333,19 @@ fn qualified_fake(dir: &std::path::Path, transcript: &str) -> FakeProcess {
 }
 
 #[cfg(any(target_os = "linux", windows))]
+fn codex_candidate() -> omgui_harness::qualification::CandidateGuard {
+    use omgui_harness::qualification::{Os, Profile, Versions, CODEX_TARGET, install_candidate};
+    install_candidate(Profile {
+        harness: "codex", agent: None, os: Os::current(), versions: Versions::Exact("codex-cli 0.177.3"),
+        target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "#1147 (test)",
+    })
+}
+
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_codex_reapplies_the_grant_on_all_opens() {
     let Some(dir) = isolated_codex_home("delegated_codex_reapplies_the_grant_on_all_opens") else { return };
+    let _candidate = codex_candidate();
     let cwd = dir.join("work");
     std::fs::create_dir(&cwd).unwrap();
     for (grant, preference, policy, mode, sandbox) in [
@@ -382,6 +392,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
 #[tokio::test]
 async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift() {
     let Some(dir) = isolated_codex_home("delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift") else { return };
+    let _candidate = codex_candidate();
     let workspace = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
     let report = delegated_report(&dir, "source", "untrusted", workspace);
     let fake = qualified_fake(&dir, &scripted_open("thread/start", report, r#"< turn/start turn
@@ -417,6 +428,7 @@ async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift(
 #[tokio::test]
 async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
     let Some(dir) = isolated_codex_home("delegated_codex_does_not_open_with_extra_native_write_paths") else { return };
+    let _candidate = codex_candidate();
     let report = delegated_report(&dir, "source", "untrusted", json!({
         "type":"workspaceWrite","writableRoots":[dir.join("outside")],
         "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true,
@@ -436,6 +448,7 @@ async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
 #[tokio::test]
 async fn delegated_codex_refuses_unsafe_native_startup_settings() {
     let Some(dir) = isolated_codex_home("delegated_codex_refuses_unsafe_native_startup_settings") else { return };
+    let _candidate = codex_candidate();
     let native = dir.join(".codex");
     std::fs::create_dir(&native).unwrap();
     let fake = qualified_fake(&dir, "exit 1\n");
@@ -460,6 +473,7 @@ async fn delegated_codex_refuses_unsafe_native_startup_settings() {
 #[tokio::test]
 async fn delegated_codex_read_only_refuses_escalated_commands() {
     let Some(dir) = isolated_codex_home("delegated_codex_read_only_refuses_escalated_commands") else { return };
+    let _candidate = codex_candidate();
     let report = delegated_report(&dir, "source", "on-request", json!({"type":"readOnly","networkAccess":false}));
     let fake = qualified_fake(&dir, &scripted_open("thread/start", report, r#"< turn/start turn
 > {"id":{{turn}},"result":{"turn":{"id":"t"}}}

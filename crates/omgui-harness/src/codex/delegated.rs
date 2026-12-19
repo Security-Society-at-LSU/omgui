@@ -25,7 +25,7 @@ impl Policy {
         let Some(grant) = config.delegated_access else { return Ok(None) };
         let access = config.approval_mode.as_deref().filter(|name| permission::requested(Some(name)).is_some())
             .map(|name| mode_access(super::HARNESS, Some(name)))
-            .filter(|level| *level < grant && LEVELS.contains(level)).unwrap_or(grant);
+            .filter(|level| *level < grant && crate::qualification::target_levels(super::HARNESS, None).contains(level)).unwrap_or(grant);
         let preset = match access {
             AccessLevel::ReadOnly => &permission::READ_ONLY,
             AccessLevel::Ask => &permission::ASK,

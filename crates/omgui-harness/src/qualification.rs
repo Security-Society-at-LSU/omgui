@@ -107,6 +107,15 @@ pub const fn shipped_target(harness: &str, os: Os) -> &'static [AccessLevel] {
     }
 }
 
+/// The target access levels for a harness on the current OS, preferring an installed candidate profile.
+pub fn target_levels(harness: &str, agent: Option<&str>) -> &'static [AccessLevel] {
+    let os = Os::current();
+    match candidate(os, harness, agent) {
+        Some(profile) => profile.target,
+        None => shipped_target(harness, os),
+    }
+}
+
 /// Whether a harness has any profile (shipped or candidate) on an OS.
 pub fn supported(harness: &str, agent: Option<&str>) -> bool {
     let os = Os::current();
