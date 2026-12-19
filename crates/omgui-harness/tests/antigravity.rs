@@ -955,6 +955,7 @@ async fn a_release_newer_than_verified_refuses_edits_and_full_and_runs_ask_stric
 
 #[tokio::test]
 async fn an_unverified_release_advertises_only_ask_until_a_candidate_qualifies_it() {
+    let _lock = CANDIDATE_LOCK.lock().await;
     use omgui_harness::qualification::{self, Os, Profile, Versions};
     let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
     let dir = tempfile::tempdir().unwrap();
@@ -1174,7 +1175,7 @@ async fn malformed_or_unqualified_1_6_1_versions_fail_closed() {
         let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
         let config = SessionConfig { session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
         let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
-        assert!(error.message.contains("verified agy release"), "{error}");
+        assert!(error.message.contains("has not been qualified"), "{error}");
         assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
     }
     for version in ["1.6.1-beta", "1.06.1", ""] {
