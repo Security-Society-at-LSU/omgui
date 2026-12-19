@@ -1,0 +1,57 @@
+---
+name: qualify-delegation
+description: Use to qualify a new or changed CLI release for delegated access (target or caller), add an evidence-backed profile row to the qualification registry, and refresh its test fixtures.
+---
+
+Delegation gates read one table: `crates/omgui-harness/src/qualification.rs` (`SHIPPED`). A version is usable only when a `Profile` row matches the exact reported version line (or the `Range` window for antigravity) on that OS. Never widen a gate, remove an upper bound, or add a row from assumptions: every row needs evidence from the real CLI on that platform.
+
+## 1. Probe the release on a disposable setup
+
+Never point a probe at a real project, account store, or the user's home config. Use a temp workspace and a temp private dir:
+
+- Antigravity ACP: `AGY_BIN=/path/to/agy PROBE_ROOT=<tempdir> node tooling/qualification/agy-probe/probe.mjs <init|session-only|permissions|startup|prompt-only>`. The script launches `agy acp --gemini-dir <private>/gemini --app-data-dir omgui-delegated` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `TEMP`/`TMP`/`TMPDIR=<private>/tmp`, provider API keys removed and strict settings in `<private>/gemini/omgui-delegated/settings.json`, matching `crates/omgui-harness/src/antigravity/mod.rs`. See `tooling/qualification/agy-probe/fixtures/README.md` for the workspace `.agents/` fixtures. Other harnesses: run `--version` and a disposable launch of the adapter's real CLI following the adapter's own launch flags, and record the same observations.
+- Probe at minimum:
+  - exact `--version` line and ACP `agentInfo.version`;
+  - initialize capability shape and every permission payload (workspace read/write/edit, outside-workspace read/write, plain and compound commands, MCP tools) and the offered permission options;
+  - startup-file loading (`.agents/mcp_config.json`, `.agents/hooks.json`) and private temp redirection;
+  - usage: `agy usage --json` and a real delegated conversation DB (`<private>/gemini/omgui-delegated/conversations/<id>.db`, `steps` table `idx,status,metadata`, field 9 token counters);
+  - an unknown/malformed version still fails closed.
+
+## 2. Run the live runner
+
+```text
+OMGUI_LIVE_DELEGATION=1 cargo test -p omgui-app --test live_delegation -- --ignored --test-threads=1
+```
+
+Environment (from `crates/omgui-app/tests/live_delegation.rs`):
+
+- `OMGUI_LIVE_CASES` — comma separated case ids or prefixes.
+- `OMGUI_LIVE_BIN_<HARNESS>` — CLI path override (for example `OMGUI_LIVE_BIN_CLAUDE_CODE`).
+- `OMGUI_LIVE_MODEL_<HARNESS>` — optional model for that harness.
+- `OMGUI_LIVE_REPORT` — write JSON evidence to that path and a Markdown table next to it.
+- `OMGUI_LIVE_ALLOW_FULL=1` — opt into Full access cases.
+- `OMGUI_LIVE_CANDIDATE=1` — install a candidate profile for the probed version instead of waiting for a shipped row.
+
+Always isolate the desktop profile (`XDG_DATA_HOME`/`APPDATA` to a temp dir) and use a disposable workspace. The evidence JSON is allowlisted: commit, OS/arch, CLI version line, direction, requested/effective grant, milestones, approval outcome, disk assertions, status and reason. Never attach prompts, account emails, paths, headers or raw logs.
+
+## 3. Attach evidence
+
+Every row and PR cites its source: the issue/PR reference (`evidence` field), the exact version line, OS, and the live-run report plus probe output for that platform. Do not attach raw files containing credentials, account info or local paths. A platform that has not been exercised has no row.
+
+## 4. Add the row
+
+In `crates/omgui-harness/src/qualification.rs`, add or update the `Profile` in `SHIPPED`:
+
+- `harness`: registry id (`claude-code`, `codex`, `antigravity`, `acp`, `opencode`, `omp`); `agent` for ACP identities.
+- `os`: one row per verified OS.
+- `versions`: `Versions::Exact("<full --version line>")`, or `Range { min, below }` only for a window whose behavior was verified across it.
+- `target`: only the access levels proven on that OS/version (never broader than tested).
+- `auto_approval`: true only when automatic approvals were observed on that platform.
+- `usage`: true only when token counters decoded from a real conversation DB.
+- `evidence`: issue/PR pointer, e.g. `#893 (Windows)`.
+
+Then add or update fixtures under `crates/omgui-harness/tests/fixtures/`: scrub local paths, usernames and account info before copying (decode metadata and keep only the fields the decoder reads for usage DBs), and add protocol fixtures for new initialize/permission payloads. Tests cover: the new version under a candidate profile, the same version unqualified returns nothing or fails closed, unknown/malformed versions (`<version>-beta`, leading zeros, empty) fail closed, and no unsafe auto-approval or guessed usage.
+
+## 5. Blocked is not pass
+
+A case that could not run (signed out, no credentials, no network, unsupported platform, missing CLI) is recorded as `blocked` with its reason. It is never a pass and must not justify adding a row, widening an `auto_approval`/`usage` flag or merging a range. Only observed results count; report blocked cases in the PR.

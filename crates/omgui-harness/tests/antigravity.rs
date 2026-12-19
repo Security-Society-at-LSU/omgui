@@ -990,3 +990,148 @@ async fn a_permission_for_another_session_id_waits_for_the_user() {
     assert!(reply(&fake, "p1").is_none(), "a request for another session id must not be answered");
     session.shutdown().await.unwrap();
 }
+
+
+const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-acp.json");
+
+fn fixture_161() -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(FIXTURE_161).unwrap()).unwrap()
+}
+
+fn candidate_161() -> omgui_harness::qualification::CandidateGuard {
+    use omgui_harness::qualification::{ALL, Os, Profile, Versions, install_candidate};
+    install_candidate(Profile {
+        harness: "antigravity", agent: None, os: Os::current(), versions: Versions::Exact("1.6.1"),
+        target: ALL, auto_approval: true, usage: true, evidence: "#893 (test)",
+    })
+}
+
+fn replace_paths(value: &mut serde_json::Value, workspace: &Path, outside: &Path) {
+    match value {
+        serde_json::Value::String(text) => {
+            let ws = workspace.to_string_lossy();
+            let out = outside.to_string_lossy();
+            *text = text.replace("__WS__", &ws).replace("__OUT__", &out);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|item| replace_paths(item, workspace, outside)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|item| replace_paths(item, workspace, outside)),
+        _ => {}
+    }
+}
+
+fn acp_161_script(version: &str, access: AccessLevel, permission: Option<&serde_json::Value>) -> String {
+    let fixture = fixture_161();
+    let init = fixture["initialize"].to_string().replace("\"version\":\"1.6.1\"", &format!("\"version\":\"{version}\""));
+    let mut script = format!(
+        "< initialize init\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{init}}}},\"result\":{init}}}\n\
+         < session/new new\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{new}}}},\"result\":{}}}\n",
+        fixture["session"],
+    );
+    if access == AccessLevel::ReadOnly {
+        script.push_str(DEFAULT_MODE_ACK);
+    }
+    script.push_str("< session/prompt prompt\n");
+    if let Some(permission) = permission {
+        let params = json!({
+            "sessionId": "native-1",
+            "toolCall": permission,
+            "options": [{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}],
+        });
+        script.push_str(&format!("> {{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{params}}}\n< p1\n"));
+    }
+    script.push_str("> {\"jsonrpc\":\"2.0\",\"id\":{{prompt}},\"result\":{\"stopReason\":\"end_turn\"}}\n");
+    script
+}
+
+async fn run_161_case(version: &str, access: AccessLevel, workspace: &Path, permission: Option<&serde_json::Value>) -> (tempfile::TempDir, FakeProcess, Arc<WatchSink>, Box<dyn omgui_contracts_harness::HarnessSession>) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = acp_161_script(version, access, permission);
+    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+    let sink = Arc::new(WatchSink::default());
+    let config = SessionConfig { session_id: "child-1".into(), cwd: workspace.to_owned(), delegated_access: Some(access), private_dir: Some(dir.path().join("private")), ..Default::default() };
+    let session = adapter.start(config, sink.clone()).await.unwrap();
+    (dir, fake, sink, session)
+}
+
+async fn policy_outcome(version: &str, access: AccessLevel, workspace: &Path, call: &serde_json::Value) -> String {
+    let (_dir, fake, sink, session) = run_161_case(version, access, workspace, Some(call)).await;
+    session.send(omgui_contracts_harness::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+    let answered = || reply(&fake, "p1").and_then(|frame| frame["result"]["outcome"]["optionId"].as_str().map(str::to_owned));
+    let decision = || sink.inner.with_dom(waiting_decision).is_some() || answered().is_some();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !decision() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for the permission decision");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let outcome = answered().unwrap_or_else(|| "ask".into());
+    session.shutdown().await.unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn the_1_6_1_fixture_gets_the_same_policy_decisions_as_1_5_x() {
+    let fixture = fixture_161();
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("hello.txt"), "hello world\n").unwrap();
+    let entries: Vec<_> = fixture["permissions"].as_array().unwrap().iter().map(|entry| {
+        let mut call = entry["toolCall"].clone();
+        replace_paths(&mut call, workspace.path(), outside.path());
+        (entry["case"].as_str().unwrap().to_owned(), call)
+    }).collect();
+    let _guard = candidate_161();
+    for access in AccessLevel::ALL {
+        for (case, call) in &entries {
+            let old = policy_outcome("1.5.25", access, workspace.path(), call).await;
+            let new = policy_outcome("1.6.1", access, workspace.path(), call).await;
+            assert_eq!(new, old, "{access:?} {case}");
+            let allowed = matches!((access, case.as_str()),
+                (AccessLevel::ReadOnly, "read_inside")
+                | (AccessLevel::Edits, "read_inside" | "write_inside" | "edit_inside")
+                | (AccessLevel::Full, "read_inside" | "write_inside" | "edit_inside" | "command"));
+            if allowed { assert_eq!(new, "allow", "{access:?} {case}"); }
+            else { assert_ne!(new, "allow", "{access:?} {case} must not auto-approve"); }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_tools_are_never_auto_approved_at_any_access() {
+    let fixture = fixture_161();
+    let workspace = tempfile::tempdir().unwrap();
+    let mcp = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "mcp").unwrap()["toolCall"].clone();
+    let _guard = candidate_161();
+    for access in AccessLevel::ALL {
+        let outcome = policy_outcome("1.6.1", access, workspace.path(), &mcp).await;
+        assert_ne!(outcome, "allow", "{access:?} must never auto-approve an MCP tool");
+        assert_eq!(outcome, if access == AccessLevel::ReadOnly { "deny" } else { "ask" }, "{access:?}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_or_unqualified_1_6_1_versions_fail_closed() {
+    let fixture = fixture_161();
+    let workspace = tempfile::tempdir().unwrap();
+    let mcp = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "mcp").unwrap()["toolCall"].clone();
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let script = acp_161_script("1.6.1", AccessLevel::ReadOnly, None);
+        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+        let config = SessionConfig { session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+        assert!(error.message.contains("verified agy release"), "{error}");
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    }
+    for version in ["1.6.1-beta", "1.06.1", ""] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = acp_161_script(version, AccessLevel::Full, Some(&mcp));
+        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+        let config = SessionConfig { session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(AccessLevel::Full), private_dir: Some(dir.path().join("private")), ..Default::default() };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+        assert!(error.message.contains("Couldn't verify the agy version"), "{version:?}: {error}");
+        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    }
+}
