@@ -46,7 +46,7 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let target_restriction = adapter.interop_restriction();
     let caller_restriction = adapter.caller_restriction();
     let support = adapter.delegation_support();
-    let levels: Vec<_> = omgui_contracts_base::delegation::AccessLevel::ALL.into_iter().map(|level| match support.status(level) {
+    let levels: Vec<_> = support.levels().map(|(level, status)| match status {
         omgui_contracts_harness::LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
         omgui_contracts_harness::LevelStatus::Unverified { caveat } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
         omgui_contracts_harness::LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason.clone()) },
@@ -582,10 +582,11 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
             let field = if injection { "inject" } else { "target" };
             let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if enabled && !(if injection { support.inject } else { support.target }) {
-                let fallback = if injection { support.caller_restriction }
-                    .or(if injection { Some("This harness does not accept session tools.") } else { support.target_restriction })
-                    .or(if injection { None } else { support.target_reason.as_deref() })
-                    .unwrap_or(if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." });
+                let fallback = if injection {
+                    support.caller_restriction.unwrap_or("This harness does not accept session tools.")
+                } else {
+                    support.target_restriction.or(support.target_reason.as_deref()).unwrap_or("This harness does not support delegated access.")
+                };
                 return Err(Error::from_reason(fallback));
             }
             if config.interop.allows(&harness, injection) != enabled {

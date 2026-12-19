@@ -223,6 +223,11 @@ impl DelegationSupport {
         &self.0[index]
     }
 
+    /// Every level with its status, in `AccessLevel::ALL` order.
+    pub fn levels(&self) -> impl Iterator<Item = (AccessLevel, &LevelStatus)> {
+        AccessLevel::ALL.into_iter().zip(&self.0)
+    }
+
     /// Levels a user may select: Verified always; Unverified only when opt_in.
     pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
         AccessLevel::ALL.into_iter().filter(|&level| match self.status(level) {
