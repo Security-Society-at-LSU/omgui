@@ -300,21 +300,23 @@ async fn codex_refuses_unqualified_delegated_launches_before_spawn() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn isolated_codex_home(test: &str) -> Option<std::path::PathBuf> {
     const HOME: &str = "OMGUI_CODEX_ADAPTER_TEST_HOME";
     if let Some(home) = std::env::var_os(HOME) { return Some(home.into()); }
     let dir = tempfile::tempdir().unwrap();
-    let home = std::fs::canonicalize(dir.path()).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(HOME, &home).env("HOME", &home).env_remove("CODEX_HOME")
-        .output().unwrap();
+    let home = omgui_util::fs::canonicalize(dir.path()).unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture"])
+        .env(HOME, &home).env("HOME", &home).env_remove("CODEX_HOME");
+    #[cfg(windows)]
+    cmd.env("USERPROFILE", &home).env("ProgramData", home.join("program-data"));
+    let output = cmd.output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn delegated_report(cwd: &std::path::Path, id: &str, policy: &str, sandbox: Json) -> Json {
     json!({
         "approvalPolicy": policy, "approvalsReviewer": "user", "sandbox": sandbox,
@@ -323,14 +325,14 @@ fn delegated_report(cwd: &std::path::Path, id: &str, policy: &str, sandbox: Json
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn qualified_fake(dir: &std::path::Path, transcript: &str) -> FakeProcess {
     let fake = FakeProcess::install(dir, transcript).unwrap();
     std::fs::write(dir.join("version"), "codex-cli 0.177.3\n").unwrap();
     fake
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_codex_reapplies_the_grant_on_all_opens() {
     let Some(dir) = isolated_codex_home("delegated_codex_reapplies_the_grant_on_all_opens") else { return };
@@ -376,7 +378,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift() {
     let Some(dir) = isolated_codex_home("delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift") else { return };
@@ -411,7 +413,7 @@ async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift(
     assert_eq!(session.delegation_approval_mode(), None);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
     let Some(dir) = isolated_codex_home("delegated_codex_does_not_open_with_extra_native_write_paths") else { return };
@@ -430,7 +432,7 @@ async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
     assert!(sink.dom().root().is_none(), "an unconfirmed native policy exposed a session");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_codex_refuses_unsafe_native_startup_settings() {
     let Some(dir) = isolated_codex_home("delegated_codex_refuses_unsafe_native_startup_settings") else { return };
@@ -454,7 +456,7 @@ async fn delegated_codex_refuses_unsafe_native_startup_settings() {
     assert!(fake.args().is_empty(), "rejected native settings started the app-server");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn delegated_codex_read_only_refuses_escalated_commands() {
     let Some(dir) = isolated_codex_home("delegated_codex_read_only_refuses_escalated_commands") else { return };

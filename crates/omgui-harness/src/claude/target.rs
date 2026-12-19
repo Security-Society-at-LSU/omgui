@@ -21,15 +21,36 @@ pub(super) fn inherit(config: &mut SessionConfig, dom: &Dom) -> Result<()> {
 }
 
 pub(super) fn prepare(config: &mut SessionConfig, grant: AccessLevel) -> Result<()> {
+    #[cfg(not(windows))]
+    check_managed_settings(Path::new("/etc/claude-code"))?;
+    #[cfg(windows)]
+    {
+        use crate::platform::windows::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, program_files, registry_value_exists};
+        let Some(dir) = program_files().map(|base| base.join("ClaudeCode")) else {
+            return fail(Errc::Unsupported, "Cannot locate the Claude Code managed settings directory");
+        };
+        if crate::platform::windows::reparse_point(&dir) || crate::platform::windows::reparse_components(&dir) {
+            return fail(Errc::Unsupported, "Claude Code delegated launches do not support local managed settings");
+        }
+        check_managed_settings(&dir)?;
+        if registry_value_exists(HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\ClaudeCode", "Settings")?
+            || registry_value_exists(HKEY_CURRENT_USER, "SOFTWARE\\Policies\\ClaudeCode", "Settings")? {
+            return fail(Errc::Unsupported, "Claude Code delegated launches do not support local managed settings");
+        }
+    }
+    review(&config.cwd)?;
+    config.approval_mode = Some(mode(grant).into());
+    Ok(())
+}
+
+fn check_managed_settings(dir: &Path) -> Result<()> {
     for entry in ["managed-settings.json", "managed-settings.d", "managed-mcp.json"] {
-        match fs::symlink_metadata(Path::new("/etc/claude-code").join(entry)) {
+        match fs::symlink_metadata(dir.join(entry)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
             Ok(_) => return fail(Errc::Unsupported, "Claude Code delegated launches do not support local managed settings"),
         }
     }
-    review(&config.cwd)?;
-    config.approval_mode = Some(mode(grant).into());
     Ok(())
 }
 

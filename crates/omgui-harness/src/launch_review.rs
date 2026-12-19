@@ -13,6 +13,10 @@ pub(crate) fn review(cwd: &Path, project_files: &[&str]) -> Result<Vec<LaunchRev
 }
 
 pub(crate) fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, PathBuf, fs::Metadata) -> Result<()>) -> Result<()> {
+    #[cfg(windows)]
+    if crate::platform::windows::reparse_components(cwd) {
+        return Err(omgui_util::error::err(Errc::InvalidArgument, format!("{} isn't a plain folder; a delegated launch won't run a linked or special startup file", cwd.display())));
+    }
     let cwd = omgui_util::fs::canonicalize(cwd)?;
     for (level, ancestor) in cwd.ancestors().enumerate() {
         let mut checked_dir = None;
@@ -44,7 +48,15 @@ fn entry(path: &Path, directory: bool) -> Result<Option<fs::Metadata>> {
 }
 
 fn linked(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 const REVIEW_LIMIT: u64 = 64 * 1024;
@@ -113,5 +125,20 @@ mod tests {
         fs::remove_file(root.path().join(".claude")).unwrap();
         symlink(real.join("settings.json"), root.path().join(".mcp.json")).unwrap();
         assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_junctioned_settings_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("settings.json"), "{}").unwrap();
+        let link = root.path().join(".claude");
+        let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap();
+        assert!(status.success());
+        assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain folder"));
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&real).unwrap();
     }
 }
