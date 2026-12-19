@@ -6,10 +6,10 @@ pub use mapper::HARNESS;
 pub use native::OpenCodeNative;
 
 use crate::kit::NativeCodec;
-use crate::qualification::{Profile, Qualification, qualify};
+use crate::qualification::{Os, Profile, Qualification, qualify};
 use async_trait::async_trait;
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Adapter, Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, HarnessSession, ModelSelection, ModelSwitch, Prompt, SessionConfig, SessionState, refuse_sandbox_launch, unsupported};
+use omgui_contracts_harness::{Adapter, Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DelegationSupport, DeliveryError, Feature, HarnessModel, HarnessSession, LevelStatus, ModelSelection, ModelSwitch, Prompt, SessionConfig, SessionState, refuse_sandbox_launch, unsupported};
 use omgui_util::exec;
 use omgui_contracts_account::{McpServerSpec, McpTransport};
 use omgui_core::{Dom, DomWriter, PatchSink, SCHEMA_VERSION, SessionMode, attr};
@@ -31,6 +31,8 @@ use tokio::task::JoinHandle;
 pub const DEFAULT_URL: &str = "http://127.0.0.1:4096";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTRICTION: &str = "OpenCode shares MCP registrations by directory, not by session.";
+const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
+const EXTERNAL_UNSUPPORTED: &str = "requires an OMGUI-owned OpenCode server";
 const AUTHORIZATION: &str = "authorization";
 
 fn base64(text: &[u8]) -> String {
@@ -56,16 +58,17 @@ struct Client {
     base: String,
     directory: String,
     authorization: Option<String>,
+    owned: bool,
 }
 
 impl Client {
     fn new(base: &str, directory: &str) -> Self {
-        Client { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), directory: directory.to_owned(), authorization: None }
+        Client { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), directory: directory.to_owned(), authorization: None, owned: false }
     }
 
     fn with_password(base: &str, directory: &str, password: &str) -> Self {
         let credentials = base64(format!("opencode:{password}").as_bytes());
-        Client { authorization: Some(format!("Basic {credentials}")), ..Client::new(base, directory) }
+        Client { authorization: Some(format!("Basic {credentials}")), owned: true, ..Client::new(base, directory) }
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
@@ -94,6 +97,9 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
+        if self.owned {
+            return fail(Errc::Protocol, format!("{what}: HTTP {status}"));
+        }
         let body = resp.text().await.unwrap_or_default();
         let body: String = body.lines().filter(|line| {
             let lower = line.to_ascii_lowercase();
@@ -112,22 +118,30 @@ impl Client {
     }
 }
 
+#[derive(Clone, Default)]
+enum ProbeState {
+    #[default]
+    Unprobed,
+    Probed { version: String, profile: Option<Profile> },
+    Failed(String),
+}
+
 #[derive(Clone)]
 pub struct OpenCodeAdapter {
     base: String,
     executable: Option<PathBuf>,
-    qualification: Arc<Mutex<Option<Qualification>>>,
+    probe: Arc<Mutex<ProbeState>>,
 }
 
 impl OpenCodeAdapter {
     /// An adapter for an already-running OpenCode server. Interop sessions stay restricted.
     pub fn new(base: impl Into<String>) -> Self {
-        Self { base: base.into(), executable: None, qualification: Arc::default() }
+        Self { base: base.into(), executable: None, probe: Arc::default() }
     }
 
     /// An adapter that can run a private owned server for interop sessions, using `executable` (default `opencode`).
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
-        Self { base: DEFAULT_URL.to_owned(), executable: Some(executable.into()), qualification: Arc::default() }
+        Self { base: DEFAULT_URL.to_owned(), executable: Some(executable.into()), probe: Arc::default() }
     }
 
     pub fn with_base(mut self, base: impl Into<String>) -> Self {
@@ -135,54 +149,70 @@ impl OpenCodeAdapter {
         self
     }
 
-    fn cached(&self) -> Option<Qualification> {
-        self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    fn probe_state(&self) -> ProbeState {
+        self.probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn store_probe(&self, state: ProbeState) {
+        *self.probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
 
     fn qualified(&self) -> Option<Profile> {
-        match self.cached() {
-            Some(Qualification::Available(profile)) => Some(profile),
+        match self.probe_state() {
+            ProbeState::Probed { profile: Some(profile), .. } => Some(profile),
             _ => None,
         }
     }
 
-    /// Probe the owned CLI independently of the external server. Always updates the cache, including failures.
-    async fn probe_qualification(&self, executable: &Path) -> Result<(PathBuf, Qualification)> {
-        let exe = match exec::which(executable) {
-            Some(exe) => exe,
-            None => {
-                let reason = format!("`{}` not found", executable.display());
-                *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Qualification::Unavailable(reason.clone()));
-                return fail(Errc::NotFound, reason);
-            }
+    fn support_for(version: &str) -> DelegationSupport {
+        crate::qualification::support(Os::current(), HARNESS, None, Some(version), |_: AccessLevel| Some(CAVEAT.to_owned()))
+    }
+
+    /// Probe the owned CLI independently of any external server. Always updates the cache, including failures.
+    async fn probe_owned(&self, executable: &Path) -> Availability {
+        let Some(exe) = exec::which(executable) else {
+            let reason = format!("`{}` not found", executable.display());
+            self.store_probe(ProbeState::Failed(reason.clone()));
+            return Availability::unavailable(AvailabilityStatus::NotInstalled, reason);
         };
-        let line = match exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await {
-            Ok(line) => line,
+        match exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await {
+            Ok(line) => {
+                let profile = match qualify(HARNESS, None, &line) {
+                    Qualification::Available(profile) => Some(profile),
+                    Qualification::Unavailable(_) => None,
+                };
+                let version = line.trim_end_matches(['\r', '\n']).to_owned();
+                self.store_probe(ProbeState::Probed { version, profile });
+                Availability::ready(Some(exe), exec::parse_version(&line))
+            }
             Err(error) => {
                 let reason = format!("`{} --version` failed: {error}", exe.display());
-                *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Qualification::Unavailable(reason.clone()));
-                return fail(Errc::Io, reason);
+                self.store_probe(ProbeState::Failed(reason.clone()));
+                Availability { executable: Some(exe), ..Availability::unavailable(AvailabilityStatus::Failed, reason) }
             }
-        };
-        let qualification = qualify(HARNESS, None, &line);
-        *self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(qualification.clone());
-        Ok((exe, qualification))
+        }
     }
 
     async fn owned(&self, config: &SessionConfig) -> Result<owned::OwnedServer> {
         let Some(executable) = &self.executable else {
             return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
         };
-        let (exe, qualification) = self.probe_qualification(executable).await
-            .map_err(|error| omgui_util::error::err(Errc::Unsupported, format!("OpenCode is not available for interop sessions: {}", error.message)))?;
-        let profile = match qualification {
-            Qualification::Available(profile) => profile,
-            Qualification::Unavailable(reason) => return fail(Errc::Unsupported, reason),
+        let availability = self.probe_owned(executable).await;
+        let Some(exe) = availability.executable.filter(|_| availability.status == AvailabilityStatus::Ready) else {
+            let detail = availability.detail.unwrap_or_default();
+            return fail(Errc::Unsupported, format!("OpenCode is not available for interop sessions: {detail}"));
         };
-        if let Some(grant) = config.delegated_access
-            && !profile.target.contains(&grant)
-        {
-            return fail(Errc::Unsupported, "target_access_unsupported");
+        match config.delegated_access {
+            Some(grant) => {
+                let admitted = self.delegation_support().admit(grant, config.allow_unverified)
+                    .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
+                if admitted != config.delegated_caveat {
+                    return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
+                }
+            }
+            None => if !self.qualified().is_some_and(|profile| profile.caller) {
+                return fail(Errc::Unsupported, RESTRICTION);
+            },
         }
         owned::launch(config, &exe).await
     }
@@ -261,6 +291,9 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn availability(&self) -> Availability {
+        if let Some(executable) = &self.executable {
+            return self.probe_owned(executable).await;
+        }
         let directory = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
         let client = Client::new(&self.base, &directory);
         let base = &client.base;
@@ -296,31 +329,61 @@ impl Adapter for OpenCodeAdapter {
             .build()
     }
 
+    fn can_be_delegation_target(&self) -> bool {
+        if self.executable.is_none() || Os::current() == Os::Other {
+            return false;
+        }
+        match self.probe_state() {
+            ProbeState::Unprobed => true,
+            ProbeState::Failed(_) => false,
+            ProbeState::Probed { .. } => !self.delegation_support().allowed(true).is_empty(),
+        }
+    }
+
     fn delegation_access(&self) -> &'static [AccessLevel] {
         if self.executable.is_none() {
             return &[];
         }
-        match self.cached() {
-            Some(Qualification::Available(profile)) => profile.target,
+        match self.probe_state() {
+            ProbeState::Probed { profile: Some(profile), .. } => profile.target,
             _ => &[],
         }
     }
 
+    fn delegation_support(&self) -> DelegationSupport {
+        if self.executable.is_none() {
+            return DelegationSupport::unsupported(EXTERNAL_UNSUPPORTED);
+        }
+        match self.probe_state() {
+            ProbeState::Unprobed => DelegationSupport::unsupported("not probed"),
+            ProbeState::Failed(reason) => DelegationSupport::unsupported(&reason),
+            ProbeState::Probed { version, .. } => Self::support_for(&version),
+        }
+    }
+
     fn delegation_reason(&self) -> Option<String> {
-        self.executable.as_ref()?;
-        match self.cached() {
-            Some(Qualification::Available(_)) => None,
-            Some(Qualification::Unavailable(reason)) => Some(reason),
-            None if !crate::qualification::supported(HARNESS, None) => qualify(HARNESS, None, "").unavailable().map(str::to_owned),
-            None => None,
+        if self.executable.is_none() {
+            return Some(EXTERNAL_UNSUPPORTED.to_owned());
+        }
+        match self.probe_state() {
+            ProbeState::Unprobed if Os::current() == Os::Other => qualify(HARNESS, None, "").unavailable().map(str::to_owned),
+            ProbeState::Unprobed => None,
+            ProbeState::Failed(reason) => Some(reason),
+            ProbeState::Probed { version, .. } => {
+                let support = Self::support_for(&version);
+                let all_unsupported = support.0.iter().all(|status| matches!(status, LevelStatus::Unsupported { .. }));
+                all_unsupported.then(|| {
+                    support.0.into_iter().find_map(|status| match status {
+                        LevelStatus::Unsupported { reason } => Some(reason),
+                        _ => None,
+                    })
+                }).flatten()
+            }
         }
     }
 
     fn interop_restriction(&self) -> Option<&'static str> {
-        if self.qualified().is_none() {
-            return Some(RESTRICTION);
-        }
-        None
+        (self.executable.is_none() || matches!(self.probe_state(), ProbeState::Failed(_))).then_some(RESTRICTION)
     }
 
     fn caller_restriction(&self) -> Option<&'static str> {
@@ -336,7 +399,7 @@ impl Adapter for OpenCodeAdapter {
 
     async fn ensure_capabilities(&self) {
         if let Some(executable) = &self.executable {
-            let _ = self.probe_qualification(executable).await;
+            let _ = self.probe_owned(executable).await;
         }
     }
 
@@ -368,6 +431,9 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        if self.executable.is_some() {
+            return fail(Errc::Unsupported, "forking an owned OpenCode session is not supported");
+        }
         let mut mapper = resumed(dom)?;
         self.attach(config, sink, async move |client: &Client, w: &DomWriter, _: &SessionConfig| {
             let native: Json = client.json(Method::POST, &format!("/session/{}/fork", mapper.native_id()), Some(json!({}))).await?;
