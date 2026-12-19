@@ -7,6 +7,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
+#[cfg(test)]
 use omgui_util_api::error::{Errc, Result};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
@@ -14,15 +15,16 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, GetTokenInformation, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACL, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, InitializeSecurityDescriptor, IsWellKnownSid,
+    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION};
@@ -144,11 +146,11 @@ impl UserSid {
     }
 }
 
-fn user_acl(sid: &UserSid) -> io::Result<Acl> {
+fn user_acl(sid: &UserSid, inheritance: u32) -> io::Result<Acl> {
     let access = EXPLICIT_ACCESS_W {
         grfAccessPermissions: FILE_ALL_ACCESS,
         grfAccessMode: SET_ACCESS,
-        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: null_mut(),
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
@@ -219,7 +221,7 @@ impl PrivateDir {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "private directory path passes through a reparse point"));
         }
         let sid = UserSid::current()?;
-        let acl = user_acl(&sid)?;
+        let acl = user_acl(&sid, SUB_CONTAINERS_AND_OBJECTS_INHERIT)?;
         let mut descriptor = SECURITY_DESCRIPTOR::default();
         let desc: PSECURITY_DESCRIPTOR = (&raw mut descriptor).cast();
         let initialized = unsafe {
@@ -249,12 +251,16 @@ struct DirHandle(OwnedHandle);
 
 impl DirHandle {
     fn open(path: &Path) -> io::Result<Self> {
+        Self::open_access(path, READ_CONTROL | WRITE_DAC)
+    }
+
+    fn open_access(path: &Path, access: u32) -> io::Result<Self> {
         let wide = wide(path)?;
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                READ_CONTROL | WRITE_DAC,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -275,14 +281,14 @@ impl DirHandle {
         Ok(Self(handle))
     }
 
-    fn owner_and_dacl(&self) -> io::Result<(PSID, Sd)> {
+    fn security(&self, information: u32) -> io::Result<(PSID, Sd)> {
         let mut owner: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
         let result = unsafe {
             GetSecurityInfo(
                 self.0.as_raw_handle(),
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                information,
                 &mut owner,
                 null_mut(),
                 null_mut(),
@@ -294,6 +300,10 @@ impl DirHandle {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
         Ok((owner, Sd(descriptor)))
+    }
+
+    fn owner_and_dacl(&self) -> io::Result<(PSID, Sd)> {
+        self.security(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
     }
 
     fn replace_dacl(&self, acl: &Acl) -> io::Result<()> {
@@ -323,6 +333,52 @@ fn is_current_user(owner: PSID, sid: &UserSid) -> bool {
     !owner.is_null() && unsafe { EqualSid(owner, sid.ptr()) } != 0
 }
 
+struct TrustedInstallerSid(PSID);
+
+impl TrustedInstallerSid {
+    fn new() -> io::Result<Self> {
+        let mut sid: PSID = null_mut();
+        let created = unsafe {
+            AllocateAndInitializeSid(
+                &SECURITY_NT_AUTHORITY,
+                6,
+                80,
+                956008885,
+                3418522649,
+                1831038044,
+                1853292631,
+                2271478464,
+                0,
+                0,
+                &mut sid,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(sid))
+    }
+}
+
+impl Drop for TrustedInstallerSid {
+    fn drop(&mut self) {
+        unsafe { FreeSid(self.0) };
+    }
+}
+
+fn trusted_owner(owner: PSID, sid: &UserSid, trusted_installer: &TrustedInstallerSid) -> bool {
+    if owner.is_null() {
+        return false;
+    }
+    is_current_user(owner, sid)
+        || unsafe {
+            IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                || EqualSid(owner, trusted_installer.0) != 0
+        }
+}
+
+#[cfg(test)]
 pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
     verify_private_dir(path, false).map_err(|error| match error.kind() {
         io::ErrorKind::PermissionDenied => omgui_util::error::err(Errc::InvalidArgument, format!("Unsafe delegated session directory: {}", path.display())),
@@ -331,20 +387,24 @@ pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
 }
 
 fn verify_private_dir(path: &Path, migrate: bool) -> io::Result<()> {
-    if !path.is_absolute() || reparse_components(path) {
+    if !path.is_absolute() {
         return Err(denied("not a plain directory"));
     }
     let sid = UserSid::current()?;
+    let ancestors = verify_ancestors(path, &sid)?;
     let dir = DirHandle::open(path)?;
     let (owner, descriptor) = dir.owner_and_dacl()?;
     if !is_current_user(owner, &sid) {
         return Err(denied("not owned by the current user"));
     }
     match verify_dacl(&descriptor, &sid) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            drop(ancestors);
+            Ok(())
+        }
         Err(error) if migrate && error.kind() == io::ErrorKind::PermissionDenied => {
             drop(descriptor);
-            let acl = user_acl(&sid)?;
+            let acl = user_acl(&sid, SUB_CONTAINERS_AND_OBJECTS_INHERIT)?;
             dir.replace_dacl(&acl)?;
             let (owner, descriptor) = dir.owner_and_dacl()?;
             if !is_current_user(owner, &sid) {
@@ -354,6 +414,23 @@ fn verify_private_dir(path: &Path, migrate: bool) -> io::Result<()> {
         }
         Err(error) => Err(error),
     }
+}
+
+fn verify_ancestors(path: &Path, sid: &UserSid) -> io::Result<Vec<DirHandle>> {
+    let trusted_installer = TrustedInstallerSid::new()?;
+    let mut handles = Vec::new();
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let handle = DirHandle::open_access(ancestor, READ_CONTROL)?;
+        let (owner, _sd) = handle.security(OWNER_SECURITY_INFORMATION)?;
+        if !trusted_owner(owner, sid, &trusted_installer) {
+            return Err(denied("ancestor is not owned by a trusted principal"));
+        }
+        handles.push(handle);
+    }
+    Ok(handles)
 }
 
 fn verify_dacl(descriptor: &Sd, sid: &UserSid) -> io::Result<()> {
@@ -378,7 +455,6 @@ fn verify_dacl(descriptor: &Sd, sid: &UserSid) -> io::Result<()> {
     if count == 0 {
         return Err(denied("has an empty access control list"));
     }
-    let mut inheritable = false;
     for index in 0..count {
         let mut ace: *mut std::ffi::c_void = null_mut();
         if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
@@ -394,12 +470,9 @@ fn verify_dacl(descriptor: &Sd, sid: &UserSid) -> io::Result<()> {
             return Err(denied("grants access to another principal"));
         }
         let flags = unsafe { (*allowed).Header.AceFlags } as u32;
-        if flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != 0 {
-            inheritable = true;
+        if flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) {
+            return Err(denied("does not propagate access to both files and subdirectories"));
         }
-    }
-    if !inheritable {
-        return Err(denied("does not propagate access to new entries"));
     }
     Ok(())
 }
@@ -438,6 +511,27 @@ mod tests {
         let mut builder = PrivateDir::new();
         builder.recursive(true).migrate(true).create(&dir).unwrap();
         check_private_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn acl_missing_either_inherit_bit_is_rejected() {
+        for inheritance in [OBJECT_INHERIT_ACE, CONTAINER_INHERIT_ACE, 0] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("private");
+            PrivateDir::new().create(&dir).unwrap();
+            let sid = UserSid::current().unwrap();
+            let handle = DirHandle::open(&dir).unwrap();
+            handle.replace_dacl(&user_acl(&sid, inheritance).unwrap()).unwrap();
+            assert!(check_private_dir(&dir).is_err(), "inheritance flags {inheritance:#x} must be rejected");
+        }
+    }
+
+    #[test]
+    fn temp_dir_ancestors_are_trusted() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = UserSid::current().unwrap();
+        let handles = verify_ancestors(root.path(), &sid).unwrap();
+        assert!(!handles.is_empty(), "the temp directory has existing ancestors");
     }
 
     #[test]
