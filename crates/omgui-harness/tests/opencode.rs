@@ -188,6 +188,15 @@ def mode(name):
 if "--version" in sys.argv:
     print("1.19.6")
     sys.exit(0)
+if mode("bad_url"):
+    sys.stdout.write("opencode server listening on http://127.0.0.1:not-a-port SECRET-STDOUT\n")
+    sys.stdout.flush()
+    time.sleep(30)
+    sys.exit(0)
+if mode("exit_early"):
+    sys.stderr.write("SECRET-STDERR\n")
+    sys.stderr.flush()
+    sys.exit(1)
 def log(entry):
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
@@ -230,6 +239,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == "GET" and path == "/global/health":
             if mode("hang_health"):
                 time.sleep(30)
+            if mode("error_body"):
+                return self.reply(500, {"error": "password=" + password, "header": "Authorization: " + str(auth)})
             return self.reply(200, {"healthy": True, "version": "1.19.6"})
         if method == "GET" and path == "/config/providers":
             return self.reply(200, {"providers": []})
@@ -520,22 +531,95 @@ server.serve_forever()
 
     #[tokio::test]
     async fn external_url_sessions_remain_restricted_and_default_adapters_fail_closed() {
+        use omgui_contracts_harness::LevelStatus;
         let dir = tempfile::tempdir().unwrap();
         let external = OpenCodeAdapter::new("http://127.0.0.1:4096");
         assert_eq!(external.interop_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
         assert!(external.caller_restriction().is_some());
         assert!(external.delegation_access().is_empty());
         assert!(!external.can_be_delegation_target());
+        let support = external.delegation_support();
+        assert!(support.allowed(true).is_empty());
+        assert_eq!(support.status(AccessLevel::Full), &LevelStatus::Unsupported { reason: "requires an OMGUI-owned OpenCode server".into() });
         let missing = OpenCodeAdapter::with_executable(dir.path().join("not-installed"));
         missing.ensure_capabilities().await;
         assert!(missing.delegation_access().is_empty());
         assert!(missing.delegation_reason().is_some());
-        let unqualified = OpenCodeAdapter::with_executable(fake_cli_reporting(&dir.path().join("old"), "0.0.1-unqualified"));
-        unqualified.ensure_capabilities().await;
-        assert!(unqualified.interop_restriction().is_some(), "unqualified OpenCode stays restricted");
-        assert!(unqualified.caller_restriction().is_some());
-        assert!(!unqualified.can_be_delegation_target());
-        assert!(unqualified.delegation_reason().unwrap().contains("0.0.1-unqualified"));
+        assert!(!missing.can_be_delegation_target());
+        let malformed = OpenCodeAdapter::with_executable(fake_cli_reporting(&dir.path().join("old"), "not-a-version"));
+        malformed.ensure_capabilities().await;
+        assert_eq!(malformed.interop_restriction(), None);
+        assert!(malformed.caller_restriction().is_some());
+        assert!(!malformed.can_be_delegation_target());
+        assert!(malformed.delegation_support().allowed(true).is_empty());
+        assert!(malformed.delegation_reason().unwrap().contains("Could not identify the OpenCode version"));
+    }
+
+    #[tokio::test]
+    async fn delegation_support_reflects_profile_opt_in_and_unlisted_versions() {
+        use omgui_contracts_harness::LevelStatus;
+        const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _guard = candidate().await;
+            let adapter = OpenCodeAdapter::with_executable(fake_cli(dir.path()));
+            adapter.ensure_capabilities().await;
+            let support = adapter.delegation_support();
+            assert_eq!(support.allowed(false), ACCESS.to_vec());
+            assert_eq!(support.admit(AccessLevel::Full, false), Ok(None));
+        }
+        let _lock = CANDIDATE_LOCK.lock().await;
+        let adapter = OpenCodeAdapter::with_executable(fake_cli(dir.path()));
+        assert!(adapter.delegation_support().allowed(true).is_empty(), "unprobed owned OpenCode advertises nothing");
+        adapter.ensure_capabilities().await;
+        let support = adapter.delegation_support();
+        for level in AccessLevel::ALL {
+            assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: CAVEAT.into() }, "{level:?}");
+        }
+        assert!(support.allowed(false).is_empty());
+        assert_eq!(support.allowed(true), ACCESS.to_vec());
+        assert!(support.admit(AccessLevel::ReadOnly, false).is_err());
+        assert_eq!(support.admit(AccessLevel::ReadOnly, true), Ok(Some(CAVEAT.into())));
+        assert_eq!(adapter.interop_restriction(), None);
+        assert_eq!(adapter.delegation_reason(), None);
+        assert!(adapter.delegation_access().is_empty(), "default-off projection keeps unverified levels out");
+    }
+
+    #[tokio::test]
+    async fn unverified_owned_delegation_requires_opt_in_and_matching_caveat() {
+        let _lock = CANDIDATE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let mut config = private_config(dir.path(), "unverified", AccessLevel::ReadOnly);
+        let err = adapter.start(config.clone(), Arc::new(MemorySink::new())).await.err().unwrap();
+        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
+        assert!(err.message.contains("target_access_unsupported"), "{}", err.message);
+        assert!(!entries(dir.path()).iter().any(|e| e["event"] == "start"), "unadmitted launch spawns nothing");
+        config.allow_unverified = true;
+        config.delegated_caveat = Some("OpenCode's native permission config is not guaranteed to enforce the requested access.".into());
+        let session = adapter.start(config, Arc::new(MemorySink::new())).await.unwrap();
+        session.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_owned_target_is_discoverable_without_external_server() {
+        let _guard = candidate().await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let adapter = OpenCodeAdapter::with_executable(&exe).with_base(format!("http://{closed}"));
+        assert!(adapter.can_be_delegation_target(), "owned adapter is probeable before qualification");
+        assert_eq!(adapter.interop_restriction(), None);
+        assert!(adapter.delegation_support().allowed(true).is_empty(), "nothing advertised before the probe");
+        assert!(adapter.delegation_access().is_empty());
+        assert_eq!(adapter.delegation_reason(), None);
+        let availability = adapter.availability().await;
+        assert_eq!(availability.status, AvailabilityStatus::Ready, "{availability:?}");
+        assert_eq!(availability.executable.as_deref(), Some(exe.as_path()));
+        assert_eq!(availability.version.as_deref(), Some(VERSION));
+        assert_eq!(adapter.delegation_support().allowed(false), ACCESS.to_vec(), "probe verifies the candidate CLI");
+        assert!(adapter.can_be_delegation_target());
     }
 
     #[tokio::test]
@@ -549,6 +633,14 @@ server.serve_forever()
         assert!(adapter.can_be_delegation_target());
         assert_eq!(adapter.interop_restriction(), None);
         assert_eq!(adapter.caller_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
+        let config = SessionConfig {
+            session_id: "caller".into(), cwd: dir.path().into(), mcp_servers: mcp_loa(),
+            private_dir: Some(dir.path().join("private-caller")), ..SessionConfig::default()
+        };
+        let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
+        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
+        assert!(err.message.contains("shares MCP registrations"), "{}", err.message);
+        assert!(!entries(dir.path()).iter().any(|e| e["event"] == "start"), "target-only adapter never launches an owned caller");
     }
 
     #[tokio::test]
@@ -590,7 +682,8 @@ server.serve_forever()
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
         adapter.ensure_capabilities().await;
-        let config = private_config(dir.path(), "cancel", AccessLevel::Ask);
+        let mut config = private_config(dir.path(), "cancel", AccessLevel::Ask);
+        config.mcp_servers = mcp_loa();
         let private = config.private_dir.clone().unwrap();
         let session = adapter.start(config.clone(), Arc::new(MemorySink::new())).await.unwrap();
         assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["event"] == "listening")));
@@ -598,6 +691,8 @@ server.serve_forever()
         std::fs::write(dir.path().join("hang_revoke"), "").unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), session.shutdown()).await;
         drop(session);
+        assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["method"] == "DELETE" && e["path"] == "/mcp/loa")),
+            "cancelled shutdown reaches the stalled MCP revocation");
         assert!(wait_for(|| std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_err()), "cancelled shutdown still stops the server");
         assert!(wait_for(|| !private.join("opencode").join("tmp").exists()), "cancelled shutdown removes transient state");
         std::fs::remove_file(dir.path().join("hang_revoke")).unwrap();
@@ -606,6 +701,69 @@ server.serve_forever()
         let cancelled = tokio::time::timeout(std::time::Duration::from_millis(300), adapter.start(private_config(dir.path(), "cancel-start", AccessLevel::Ask), Arc::new(MemorySink::new()))).await;
         assert!(cancelled.is_err(), "start hangs at health");
         assert!(wait_for(|| !dir.path().join("private-cancel-start").join("opencode").join("tmp").exists()), "cancelled startup removes transient state");
+    }
+
+    #[tokio::test]
+    async fn owned_caller_persists_state_for_resume_and_rejects_fork() {
+        let _guard = candidate().await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let sink = Arc::new(MemorySink::new());
+        let config = SessionConfig {
+            session_id: "caller-resume".into(), cwd: dir.path().into(), mcp_servers: mcp_loa(),
+            private_dir: Some(dir.path().join("private-caller-resume")), ..SessionConfig::default()
+        };
+        let private = config.private_dir.clone().unwrap();
+        let session = adapter.start(config.clone(), sink.clone()).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["event"] == "listening")));
+        let dom = sink.dom();
+        session.shutdown().await.unwrap();
+        assert!(private.join("opencode").join("data").exists(), "owned caller history is kept across restarts");
+        let resumed = adapter.resume(config.clone(), &dom, sink.clone()).await.unwrap();
+        assert!(wait_for(|| entries(dir.path()).iter().filter(|e| e["event"] == "listening").count() == 2));
+        let log = entries(dir.path());
+        let second_start = log.iter().rposition(|e| e["event"] == "listening").unwrap();
+        assert!(log[second_start..].iter().any(|e| e["path"] == "/session/ses_1" && e["auth_ok"] == true), "owned caller resumes in its retained store");
+        resumed.shutdown().await.unwrap();
+        let err = adapter.fork(config, &dom, sink).await.err().unwrap();
+        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
+        assert!(err.message.contains("forking an owned OpenCode session is not supported"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn owned_startup_failures_are_content_free_and_clean_private_state() {
+        let _guard = candidate().await;
+        for (mode, expected) in [
+            ("bad_url", "OpenCode printed an unexpected server address"),
+            ("exit_early", "OpenCode exited before it was listening"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = fake_cli(dir.path());
+            let adapter = OpenCodeAdapter::with_executable(&exe);
+            std::fs::write(dir.path().join(mode), "").unwrap();
+            let config = private_config(dir.path(), mode, AccessLevel::ReadOnly);
+            let private = config.private_dir.clone().unwrap();
+            let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
+            assert_eq!(err.code, omgui_util_api::error::Errc::Io);
+            assert_eq!(err.message, expected);
+            for leaked in ["SECRET-STDOUT", "SECRET-STDERR", "not-a-port", "127.0.0.1"] {
+                assert!(!err.message.contains(leaked), "{mode}: {leaked} leaked in {}", err.message);
+            }
+            assert!(wait_for(|| !private.join("opencode").exists()), "{mode}: failed startup removes the private store");
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_response_errors_do_not_echo_server_text() {
+        let _guard = candidate().await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        std::fs::write(dir.path().join("error_body"), "").unwrap();
+        let err = adapter.start(private_config(dir.path(), "errbody", AccessLevel::ReadOnly), Arc::new(MemorySink::new())).await.err().unwrap();
+        assert_eq!(err.code, omgui_util_api::error::Errc::Protocol);
+        assert_eq!(err.message, "GET /global/health: HTTP 500 Internal Server Error", "owned errors omit the response body");
     }
 
     #[tokio::test]

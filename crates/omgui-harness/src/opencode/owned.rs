@@ -32,7 +32,7 @@ pub(super) struct OwnedServer {
 struct Guard {
     child: Mutex<Option<RpcChild>>,
     root: PathBuf,
-    persistent: bool,
+    persistent: AtomicBool,
     cleaned: AtomicBool,
 }
 
@@ -69,7 +69,7 @@ impl Guard {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
-        if self.persistent {
+        if self.persistent.load(Ordering::SeqCst) {
             for sub in TRANSIENT {
                 remove_path(&self.root.join(sub));
             }
@@ -166,17 +166,32 @@ fn permission_config(config: &SessionConfig) -> Json {
     json!({ "permission": policy })
 }
 
-fn private_root(config: &SessionConfig) -> Result<PathBuf> {
-    let root = match config.delegated_access {
-        Some(_) => {
-            let dir = config.private_dir.as_deref().filter(|dir| dir.is_absolute())
-                .ok_or_else(|| omgui_util::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
-            dir.join("opencode")
-        }
-        None => std::env::temp_dir().join(format!("omgui-opencode-{}", random_hex(8))),
+fn root_path(config: &SessionConfig) -> Result<PathBuf> {
+    let base = match config.private_dir.as_deref() {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(_) => return fail(Errc::InvalidArgument, "Owned OpenCode sessions require an absolute private directory"),
+        None if config.delegated_access.is_some() => return fail(Errc::InvalidArgument, "Delegated launch requires a private directory"),
+        None => omgui_util::fs::data_dir("omgui")
+            .ok_or_else(|| omgui_util::error::err(Errc::InvalidArgument, "OpenCode needs a data directory for session state"))?
+            .join("opencode-sessions").join(sanitize(&config.session_id)),
     };
+    Ok(base.join("opencode"))
+}
+
+fn private_root(config: &SessionConfig) -> Result<PathBuf> {
+    let root = root_path(config)?;
+    let base = root.parent().expect("root path has a parent").to_path_buf();
+    let mut builder = crate::platform::private_dir();
+    builder.recursive(true).create(&base)?;
+    #[cfg(windows)]
+    crate::platform::windows::check_private_dir(&base)?;
+    #[cfg(not(windows))]
+    if !std::fs::symlink_metadata(&base)?.is_dir() {
+        return fail(Errc::InvalidArgument, "Unsafe private directory");
+    }
+    builder.recursive(true).create(&root)?;
     for sub in SUBDIRS {
-        std::fs::create_dir_all(root.join(sub))?;
+        builder.recursive(true).create(&root.join(sub))?;
     }
     Ok(root)
 }
@@ -209,32 +224,35 @@ fn leaks(line: &[u8], secret: &str) -> bool {
         || (!secret.is_empty() && text.contains(&secret.to_ascii_lowercase()))
 }
 
-fn sanitized_tail(tail: &str) -> String {
-    tail.lines().filter(|line| !leaks(line.as_bytes(), "")).collect::<Vec<_>>().join("\n")
+/// Refuse a directory whose workspace or ancestor has OpenCode startup files. Shared with the ACP/OpenCode route.
+pub(crate) fn refuse_startup_files(cwd: &Path) -> Result<()> {
+    crate::launch_review::visit(cwd, STARTUP_FILES, |_, _, _| fail(
+        Errc::Unsupported,
+        "launch_review_required: this folder has OpenCode startup files; start a new delegation to review them",
+    ))
 }
 
 pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<OwnedServer> {
-    crate::launch_review::visit(&config.cwd, STARTUP_FILES, |_, _, _| fail(
-        Errc::Unsupported,
-        "launch_review_required: this folder has OpenCode startup files; start a new delegation to review them",
-    ))?;
+    refuse_startup_files(&config.cwd)?;
     let password = random_hex(32);
     let mut cmd = tokio::process::Command::new(omgui_util::exec::resolve(executable));
     cmd.no_window();
     cmd.current_dir(&config.cwd);
-    let root = configure_isolated(&mut cmd, config)?;
-    let persistent = config.delegated_access.is_some();
+    let root = root_path(config)?;
+    let existed = root.exists();
+    let guard = Guard { child: Mutex::new(None), root, persistent: AtomicBool::new(existed), cleaned: AtomicBool::new(false) };
+    configure_isolated(&mut cmd, config)?;
     cmd.env("OPENCODE_SERVER_USERNAME", "opencode")
         .env("OPENCODE_SERVER_PASSWORD", &password)
         .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
         .stdin(Stdio::null());
     let tracked = track_tokio(cmd, Owner::Session(config.session_id.clone()))
-        .map_err(|error| omgui_util::error::err(Errc::Io, format!("could not start OpenCode: {error}")))?;
+        .map_err(|_| omgui_util::error::err(Errc::Io, "could not start OpenCode"))?;
     let secret = password.clone();
-    let Piped { child, stdin, mut stdout, stderr } = crate::platform::process::spawn_filtered(tracked, move |line| !leaks(line, &secret))
-        .map_err(|error| omgui_util::error::err(Errc::Io, format!("could not start OpenCode: {error}")))?;
+    let Piped { child, stdin, mut stdout, stderr: _ } = crate::platform::process::spawn_filtered(tracked, move |line| !leaks(line, &secret))
+        .map_err(|_| omgui_util::error::err(Errc::Io, "could not start OpenCode"))?;
     drop(stdin);
-    let guard = Guard { child: Mutex::new(Some(child)), root, persistent, cleaned: AtomicBool::new(false) };
+    *guard.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
     let base = match tokio::time::timeout(START_TIMEOUT, async {
         let mut lines = BufReader::new(&mut stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -246,17 +264,15 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
     }).await {
         Ok(Some(url)) if valid_url(&url) => url,
         other => {
-            guard.teardown();
             let reason = match other {
-                Ok(Some(url)) => format!("OpenCode printed an unexpected server address `{url}`"),
-                Ok(None) => "OpenCode exited before it was listening".to_owned(),
-                Err(_) => "OpenCode did not start listening in time".to_owned(),
+                Ok(Some(_)) => "OpenCode printed an unexpected server address",
+                Ok(None) => "OpenCode exited before it was listening",
+                Err(_) => "OpenCode did not start listening in time",
             };
-            let tail = sanitized_tail(&stderr.joined());
-            let tail = if tail.trim().is_empty() { String::new() } else { format!(": {tail}") };
-            return fail(Errc::Io, format!("{reason}{tail}"));
+            return fail(Errc::Io, reason);
         }
     };
+    guard.persistent.store(true, Ordering::SeqCst);
     let client = Client::with_password(&base, &config.cwd.to_string_lossy(), &password);
     Ok(OwnedServer { client, guard, mcp: Mutex::new(Vec::new()) })
 }
