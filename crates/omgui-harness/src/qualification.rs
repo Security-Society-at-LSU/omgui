@@ -43,6 +43,8 @@ impl Qualification {
 }
 
 pub const ALL: &[AccessLevel] = &AccessLevel::ALL;
+/// No Edits: through Codex 0.179.0 no approval policy auto-approves workspace edits while still asking for
+/// in-workspace shell commands (`on-request` runs them unprompted; `granular` only gates escalation) (#1296).
 pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
 
 static SHIPPED: &[Profile] = &[

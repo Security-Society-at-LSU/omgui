@@ -268,6 +268,18 @@ impl Adapter for OpenCodeAdapter {
         }
     }
 
+    fn delegation_reason(&self) -> Option<String> {
+        if self.executable.is_none() {
+            return None;
+        }
+        match self.qualification.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            Some(Qualification::Available(_)) => None,
+            Some(Qualification::Unavailable(reason)) => Some(reason.clone()),
+            None if !crate::qualification::supported(HARNESS, None) => qualify(HARNESS, None, "").unavailable().map(str::to_owned),
+            None => None,
+        }
+    }
+
     fn interop_restriction(&self) -> Option<&'static str> {
         if self.executable.is_none() || self.qualified().is_none() {
             return Some(RESTRICTION);

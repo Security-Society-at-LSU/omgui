@@ -8,7 +8,7 @@ use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
 use omgui_bus_api::NodeKey;
 use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_harness::{Answer, Capabilities, Prompt, SessionConfig};
-use omgui_core::{CallStatus, Dom, Draft, ElementKind, TurnStatus, Value, attr};
+use omgui_core::{CallStatus, Dom, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::{answer, DecisionKind};
 use omgui_harness::registry::{find, HarnessEnv};
 use omgui_harness::testing::ScriptedAdapter;
@@ -59,11 +59,8 @@ pub async fn run(case: &Case) -> CaseEvidence {
         ev.blocked("version_probe_failed");
         return ev;
     }
-    let _candidate = if candidate {
-        ev.cli_version.as_deref().map(|line| install_candidate(case, line))
-    } else {
-        None
-    };
+    let version = ev.cli_version.clone();
+    let _candidate = if candidate { version.as_deref().map(|line| install_candidate(case, line)) } else { None };
     let outcome = if case.direction == Direction::Target {
         drive_target(case, &exe, &mut ev).await
     } else {
@@ -484,7 +481,7 @@ async fn drive_target(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
             Err(code) => break Err(code),
         }
     };
-    let (child, mut updates, _) = match started {
+    let (child, updates, _) = match started {
         Ok(value) => value,
         Err(code) => return Outcome::Blocked(blocked_code(code)),
     };
@@ -649,7 +646,7 @@ async fn drive_caller(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
             if let Some(state) = state {
                 ev.milestones.result_returned = !body.trim().is_empty() || state == "done";
                 let failure = (state == "error").then(|| classify(&body));
-                finished = Some((state, failure));
+                finished = Some((Some(state), failure));
                 break;
             }
         }

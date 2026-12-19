@@ -204,7 +204,7 @@ impl PrivateDir {
             }
             return check_private_dir_io(path);
         }
-        if reparse_components(missing.last().unwrap().as_path()) {
+        if reparse_components(missing.last().unwrap()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "private directory path passes through a reparse point"));
         }
         let sid = UserSid::current()?;

@@ -7,7 +7,7 @@ use omgui_app::{Application, delegation::{Delegate, Operation, Reply, task_job, 
 use omgui_bus_api::NodeKey;
 use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_base::tools::{CallCtx, call};
-use omgui_contracts_harness::{Answer, Capabilities, LaunchReviewFile, SessionConfig};
+use omgui_contracts_harness::{Adapter, Answer, Capabilities, LaunchReviewFile, SessionConfig};
 use omgui_core::{CallStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
@@ -543,7 +543,7 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     let registered = registry::find(harness).unwrap();
     let adapter = (registered.build)(&Default::default(), Some(directory.path().join("not-installed")));
     let external = omgui_harness::opencode::OpenCodeAdapter::new(omgui_harness::opencode::DEFAULT_URL);
-    assert!(external.interop_restriction().is_some(), "external-URL OpenCode stays restricted");
+    assert!(Adapter::interop_restriction(&external).is_some(), "external-URL OpenCode stays restricted");
     app.register_adapter(adapter, registered.traits.approval_modes);
     app.config().edit(|config| {
         config.interop.allow(harness, true, true);
