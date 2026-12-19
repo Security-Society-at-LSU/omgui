@@ -544,6 +544,7 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     let adapter = (registered.build)(&Default::default(), Some(directory.path().join("not-installed")));
     let external = omgui_harness::opencode::OpenCodeAdapter::new(omgui_harness::opencode::DEFAULT_URL);
     assert!(Adapter::interop_restriction(&external).is_some(), "external-URL OpenCode stays restricted");
+    assert!(Adapter::caller_restriction(&external).is_some(), "external-URL OpenCode cannot be a caller");
     app.register_adapter(adapter, registered.traits.approval_modes);
     app.config().edit(|config| {
         config.interop.allow(harness, true, true);
@@ -557,6 +558,41 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("target_interop_restricted")));
     let Some(Reply::Capabilities(capabilities)) = app.interop("parent", Operation::Capabilities).await else { panic!("no capability reply") };
     assert_eq!(capabilities["targets"], json!([]));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn target_only_opencode_candidate_admits_targets_but_restricts_caller_injection() {
+    use omgui_harness::{opencode::OpenCodeAdapter, qualification::{self, Os, Profile, Versions}, registry, testing::FakeProcess};
+
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path());
+    app.ensure_interop_host().await.unwrap();
+    start(&app, directory.path(), "parent").await;
+    let fake = FakeProcess::install(directory.path(), "").unwrap();
+    let _candidate = qualification::install_candidate(Profile {
+        harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact("19.0.0".into()),
+        target: &AccessLevel::ALL[..], caller: false, auto_approval: false, usage: false, evidence: "#1295 (test)",
+    });
+    let adapter = Arc::new(OpenCodeAdapter::with_executable(fake.executable().to_owned()).with_base("http://127.0.0.1:9"));
+    adapter.ensure_capabilities().await;
+    assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
+    assert!(adapter.can_be_delegation_target(), "a target-only candidate admits the target");
+    assert_eq!(Adapter::interop_restriction(adapter.as_ref()), None);
+    assert!(Adapter::caller_restriction(adapter.as_ref()).is_some(), "caller injection stays restricted");
+    app.register_adapter(adapter, registry::find("opencode").unwrap().traits.approval_modes);
+    app.config().edit(|config| {
+        config.interop.allow("opencode", true, true);
+        config.interop.allow("opencode", false, true);
+    }).unwrap();
+    assert!(!app.interop_injects("opencode"), "target-only OpenCode is not injected as a caller");
+    let mut config = SessionConfig { session_id: "opencode".into(), cwd: directory.path().into(), ..Default::default() };
+    app.prepare_interop("opencode", &mut config);
+    assert!(config.mcp_servers.is_empty(), "OpenCode must never receive the app bearer");
+    let args = json!({"harness":"opencode", "task":"Review the orchard", "access":"read-only"});
+    running_call(&app, "parent", "delegate", &args);
+    assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("target_unavailable")),
+        "the target passes the restriction gate and only fails at the unreachable probe");
     app.shutdown().await.unwrap();
 }
 

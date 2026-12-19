@@ -332,11 +332,24 @@ server.serve_forever()
         false
     }
 
-    fn candidate() -> qualification::CandidateGuard {
-        qualification::install_candidate(Profile {
+    static CANDIDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct CandidateGuard {
+        _profile: qualification::CandidateGuard,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    async fn candidate_for(caller: bool) -> CandidateGuard {
+        let lock = CANDIDATE_LOCK.lock().await;
+        let profile = qualification::install_candidate(Profile {
             harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact(VERSION.into()),
-            target: ACCESS, caller: true, auto_approval: false, usage: false, evidence: "#1295 (test)",
-        })
+            target: ACCESS, caller, auto_approval: false, usage: false, evidence: "#1295 (test)",
+        });
+        CandidateGuard { _profile: profile, _lock: lock }
+    }
+
+    async fn candidate() -> CandidateGuard {
+        candidate_for(true).await
     }
 
     fn private_config(dir: &Path, session: &str, access: AccessLevel) -> SessionConfig {
@@ -357,13 +370,14 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_session_spawns_isolated_authenticated_server_and_registers_loa_after_health() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
         adapter.ensure_capabilities().await;
         assert_eq!(adapter.delegation_access(), ACCESS);
         assert_eq!(adapter.interop_restriction(), None);
+        assert_eq!(adapter.caller_restriction(), None);
 
         let mut config = private_config(dir.path(), "child", AccessLevel::ReadOnly);
         config.mcp_servers = mcp_loa();
@@ -411,7 +425,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn concurrent_owned_sessions_in_one_directory_get_distinct_servers_and_credentials() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -431,7 +445,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn closing_an_owned_session_kills_its_server_and_removes_private_state() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -453,7 +467,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn resume_starts_a_fresh_server_with_fresh_credentials() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -483,7 +497,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn delegated_permission_asked_answers_without_always_below_full() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -509,6 +523,7 @@ server.serve_forever()
         let dir = tempfile::tempdir().unwrap();
         let external = OpenCodeAdapter::new("http://127.0.0.1:4096");
         assert_eq!(external.interop_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
+        assert!(external.caller_restriction().is_some());
         assert!(external.delegation_access().is_empty());
         assert!(!external.can_be_delegation_target());
         let missing = OpenCodeAdapter::with_executable(dir.path().join("not-installed"));
@@ -518,13 +533,27 @@ server.serve_forever()
         let unqualified = OpenCodeAdapter::with_executable(fake_cli_reporting(&dir.path().join("old"), "0.0.1-unqualified"));
         unqualified.ensure_capabilities().await;
         assert!(unqualified.interop_restriction().is_some(), "unqualified OpenCode stays restricted");
+        assert!(unqualified.caller_restriction().is_some());
         assert!(!unqualified.can_be_delegation_target());
         assert!(unqualified.delegation_reason().unwrap().contains("0.0.1-unqualified"));
     }
 
     #[tokio::test]
+    async fn target_only_candidate_allows_targets_but_restricts_caller() {
+        let _guard = candidate_for(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = fake_cli(dir.path());
+        let adapter = OpenCodeAdapter::with_executable(&exe);
+        adapter.ensure_capabilities().await;
+        assert_eq!(adapter.delegation_access(), ACCESS);
+        assert!(adapter.can_be_delegation_target());
+        assert_eq!(adapter.interop_restriction(), None);
+        assert_eq!(adapter.caller_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
+    }
+
+    #[tokio::test]
     async fn failed_probe_clears_cached_qualification_and_launch_uses_launch_time_probe() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -540,7 +569,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_launch_refuses_workspace_startup_files() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -556,7 +585,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn cancelled_shutdown_and_startup_still_reap_process_and_transient_state() {
-        let _guard = candidate();
+        let _guard = candidate().await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);

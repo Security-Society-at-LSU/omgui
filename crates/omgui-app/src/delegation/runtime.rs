@@ -415,7 +415,7 @@ impl Application {
     pub fn delegated_interop_tools(&self, harness: &str) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.delegated_tools(harness) }
 
     pub fn interop_injects(&self, harness: &str) -> bool {
-        self.adapter(harness).is_some_and(|adapter| adapter.interop_restriction().is_none())
+        self.adapter(harness).is_some_and(|adapter| adapter.caller_restriction().is_none())
             && self.config().load().is_ok_and(|config| config.interop.inject(harness))
     }
 
@@ -467,7 +467,7 @@ impl Application {
                 self.delegation_source_cwd(parent, access, &settings.interop));
         }
         if !settings.interop.inject(harness) || !(caps.host_tools || caps.mcp_servers)
-            || self.adapter(harness).is_none_or(|adapter| adapter.interop_restriction().is_some())
+            || self.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some())
         {
             return;
         }

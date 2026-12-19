@@ -144,9 +144,9 @@ pub async fn cli_version(exe: &Path) -> Option<String> {
     Some(sanitize_version_line(line))
 }
 
-/// Antigravity's identity comes from the ACP `initialize` handshake's `agentInfo.version`, the
-/// same source the adapter uses; `--version` is not part of its delegated identity.
-pub async fn antigravity_version(exe: &Path) -> Option<String> {
+/// ACP agents' identity (Antigravity, OpenCode over ACP) comes from the `initialize` handshake's
+/// `agentInfo.version`, the same source the adapters use; `--version` is not part of it.
+pub async fn acp_version(exe: &Path) -> Option<String> {
     let mut child = tokio::process::Command::new(exe)
         .arg("acp")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")

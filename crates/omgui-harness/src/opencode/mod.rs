@@ -317,6 +317,13 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn interop_restriction(&self) -> Option<&'static str> {
+        if self.qualified().is_none() {
+            return Some(RESTRICTION);
+        }
+        None
+    }
+
+    fn caller_restriction(&self) -> Option<&'static str> {
         if !self.qualified().is_some_and(|profile| profile.caller) {
             return Some(RESTRICTION);
         }

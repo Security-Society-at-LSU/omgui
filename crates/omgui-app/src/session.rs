@@ -356,7 +356,7 @@ impl Application {
         let inject = self.config().load()?.interop.inject(harness);
         if config.delegated_access.is_none() && inject { adapter.ensure_capabilities().await; }
         let caps = adapter.capabilities();
-        if inject && adapter.interop_restriction().is_none()
+        if inject && adapter.caller_restriction().is_none()
             && (caps.mcp_servers || config.delegated_access.is_none() && harness == "omp" && caps.has(Feature::McpPluginDirs))
         {
             self.ensure_interop_host().await?;

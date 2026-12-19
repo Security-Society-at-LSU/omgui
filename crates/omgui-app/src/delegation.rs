@@ -489,7 +489,7 @@ pub(crate) fn caller_access(app: &Runtime, id: &str, config: Option<&omgui_setti
     let session = app.sessions().get(id).ok_or("parent_not_active")?;
     let live = session.live_harness().filter(|live| live.harness() == harness).ok_or("parent_not_active")?;
     let policy = &config.filter(|config| config.interop.inject(harness)).ok_or("interop_disabled")?.interop;
-    if app.handle.adapter(harness).is_none_or(|adapter| adapter.interop_restriction().is_some()) {
+    if app.handle.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some()) {
         return Err("interop_disabled");
     }
     let mode = live_caller_mode(live.as_ref(), &caller, policy);

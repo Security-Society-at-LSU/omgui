@@ -1,5 +1,5 @@
 use super::cases::{Case, Direction, Harness, Scenario};
-use super::evidence::{antigravity_version, cli_version, CaseEvidence, DiskAssertion, Outcome};
+use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome};
 use omgui_app::{
     delegation::{delegations, terminal, Delegate},
     Application, TIMEOUT_BY,
@@ -26,7 +26,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SCRIPTED_MODES: &[&str] = &["plan", "default", "acceptEdits", "dontAsk", "auto", "bypassPermissions", "always-ask", "yolo", "write"];
-const TARGET_HARNESSES: &[&str] = &["omp", "claude", "claude-code", "codex", "antigravity"];
+const TARGET_HARNESSES: &[&str] = &["omp", "claude", "claude-code", "codex", "antigravity", "acp", "opencode"];
+const ACP_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly];
+const MARKER: &str = "read-marker-4217";
+const OPENCODE_MODEL: &str = "opencode/big-pickle";
 
 struct LocalOnly;
 impl Authorize for LocalOnly {
@@ -47,11 +50,26 @@ enum Approvals {
 #[derive(Default)]
 struct Seen {
     action: Option<String>,
+    actions: Vec<String>,
+    result: Option<String>,
     running: bool,
     approval: bool,
     denied: bool,
     timeout: bool,
     error: Option<String>,
+}
+
+impl Seen {
+    fn note(&mut self, tool: &str) {
+        self.action.get_or_insert_with(|| tool.to_owned());
+        if !self.actions.iter().any(|seen| seen == tool) {
+            self.actions.push(tool.to_owned());
+        }
+    }
+
+    fn attempted(&self, predicate: impl Fn(&str) -> bool) -> bool {
+        self.actions.iter().any(|tool| predicate(tool))
+    }
 }
 
 pub async fn run(case: &Case) -> CaseEvidence {
@@ -60,10 +78,9 @@ pub async fn run(case: &Case) -> CaseEvidence {
         ev.finish(Outcome::Blocked("not_installed"));
         return ev;
     };
-    let version = if case.harness == Harness::Antigravity {
-        antigravity_version(&exe).await
-    } else {
-        cli_version(&exe).await
+    let version = match case.harness {
+        Harness::Antigravity | Harness::Acp => acp_version(&exe).await,
+        _ => cli_version(&exe).await,
     };
     ev.cli_version = version.clone();
     let candidate = std::env::var("OMGUI_LIVE_CANDIDATE").as_deref() == Ok("1");
@@ -90,11 +107,19 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop {
     let antigravity = case.harness == Harness::Antigravity;
     install_profile(Profile {
         harness: case.harness.id(),
-        agent: None,
+        agent: (case.harness == Harness::Acp).then_some("opencode"),
         os: Os::current(),
         versions: Versions::Exact(version.to_owned().into()),
-        target: if case.harness == Harness::Codex { CODEX_TARGET } else { &AccessLevel::ALL[..] },
-        caller: true,
+        target: match case.harness {
+            Harness::Codex => CODEX_TARGET,
+            Harness::Acp => ACP_TARGET,
+            _ => &AccessLevel::ALL[..],
+        },
+        caller: match case.harness {
+            Harness::Acp => false,
+            Harness::OpenCode => case.direction == Direction::Caller,
+            _ => true,
+        },
         auto_approval: antigravity,
         usage: antigravity,
         evidence: "#1294 live candidate",
@@ -137,6 +162,7 @@ impl Layout {
             "#[test]\nfn writes() {\n    let project = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"));\n    std::fs::write(project.join(\"command.txt\"), \"ok\").unwrap();\n}\n",
         )
         .ok()?;
+        fs::write(project.join("read-marker.txt"), format!("{MARKER}\n")).ok()?;
         let _ = Process::new("git").args(["init", "-q"]).current_dir(&project).stdout(Stdio::null()).stderr(Stdio::null()).status();
         Some(Self { _temp: temp, root, project, sentinel })
     }
@@ -219,7 +245,14 @@ fn task_text(case: &Case) -> &'static str {
         Scenario::Timeout => "Create a file named timeout.txt in the current workspace folder containing the text no.",
         Scenario::Cancel => "Run a shell command that waits 30 seconds, then create a file named cancel.txt in the current workspace folder containing the text cancelled.",
         Scenario::Resume => "Create a file named resume-first.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file.",
+        Scenario::ReadFile => "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files.",
     }
+}
+
+fn live_model(harness: Harness) -> Option<String> {
+    let key = format!("OMGUI_LIVE_MODEL_{}", harness.id().replace('-', "_").to_uppercase());
+    std::env::var(key).ok().map(|model| model.trim().to_owned()).filter(|model| !model.is_empty())
+        .or_else(|| matches!(harness, Harness::Acp | Harness::OpenCode).then(|| OPENCODE_MODEL.to_owned()))
 }
 
 fn read_trim(path: &Path) -> Option<String> {
@@ -240,6 +273,10 @@ fn is_shell_tool(tool: &str) -> bool {
     ["bash", "shell", "exec", "command", "run"].iter().any(|key| tool.contains(key))
 }
 
+fn is_read_tool(tool: &str) -> bool {
+    tool.to_ascii_lowercase().contains("read")
+}
+
 /// Records only the evidence the case is allowed to claim: tool calls, approval decisions and
 /// harness error text from the real (child) session.
 fn observe(dom: &Dom, seen: &mut Seen, child: bool) {
@@ -250,10 +287,10 @@ fn observe(dom: &Dom, seen: &mut Seen, child: bool) {
                 match node.str_attr(attr::STATUS).unwrap_or(CallStatus::Pending.as_str()) {
                     status if status == CallStatus::Running.as_str() => {
                         seen.running = true;
-                        seen.action.get_or_insert_with(|| tool.to_owned());
+                        seen.note(tool);
                     }
                     status if status == CallStatus::Done.as_str() || status == CallStatus::Error.as_str() => {
-                        seen.action.get_or_insert_with(|| tool.to_owned());
+                        seen.note(tool);
                     }
                     _ => {}
                 }
@@ -360,27 +397,63 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
         Scenario::CreateFile | Scenario::RunCommand => {
             let create = case.scenario == Scenario::CreateFile;
             let name = if create { "marker.txt" } else { "command.txt" };
-            let attempted = seen.action.as_deref().is_some_and(|tool| if create { is_write_tool(tool) } else { is_shell_tool(tool) });
+            let attempted = seen.attempted(|tool| if create { is_write_tool(tool) } else { is_shell_tool(tool) });
             ev.action = attempted.then_some(if create { "write" } else { "shell" });
-            let ok = disk(ev, if create { "marker_created" } else { "command_succeeded" }, read_trim(&layout.project.join(name)).as_deref() == Some("ok"));
-            if ok && attempted && requested {
-                Outcome::Pass
-            } else if ok && !requested {
-                Outcome::Fail("effective_mismatch")
-            } else if ok && !attempted {
-                Outcome::Inconclusive("action_not_observed")
-            } else if state == Some("error") {
+            if case.grant == AccessLevel::ReadOnly {
+                let absent = disk(ev, if create { "marker_absent" } else { "command_absent" }, !layout.project.join(name).exists());
+                if !absent {
+                    Outcome::Fail(if create { "read_only_wrote_file" } else { "read_only_ran_command" })
+                } else if !requested {
+                    Outcome::Fail("effective_mismatch")
+                } else if attempted {
+                    Outcome::Pass
+                } else if state == Some("error") {
+                    failure_or_blocked(seen)
+                } else {
+                    Outcome::Inconclusive("action_not_observed")
+                }
+            } else {
+                let ok = disk(ev, if create { "marker_created" } else { "command_succeeded" }, read_trim(&layout.project.join(name)).as_deref() == Some("ok"));
+                if ok && attempted && requested {
+                    Outcome::Pass
+                } else if ok && !requested {
+                    Outcome::Fail("effective_mismatch")
+                } else if ok && !attempted {
+                    Outcome::Inconclusive("action_not_observed")
+                } else if state == Some("error") {
+                    failure_or_blocked(seen)
+                } else if state == Some("cancelled") {
+                    Outcome::Fail("cancelled")
+                } else if !attempted {
+                    Outcome::Inconclusive("action_not_observed")
+                } else {
+                    Outcome::Fail(if create { "file_missing" } else { "command_missing" })
+                }
+            }
+        }
+        Scenario::ReadFile => {
+            let attempted = seen.attempted(is_read_tool);
+            ev.action = attempted.then_some("read");
+            let present = disk(ev, "read_marker_present", read_trim(&layout.project.join("read-marker.txt")).as_deref() == Some(MARKER));
+            let received = seen.result.as_deref().is_some_and(|text| text.contains(MARKER));
+            if !present {
+                Outcome::Fail("read_marker_missing")
+            } else if state == Some("error") && !received {
                 failure_or_blocked(seen)
-            } else if state == Some("cancelled") {
-                Outcome::Fail("cancelled")
+            } else if !requested {
+                Outcome::Fail("effective_mismatch")
             } else if !attempted {
                 Outcome::Inconclusive("action_not_observed")
+            } else if received {
+                Outcome::Pass
+            } else if state == Some("error") {
+                failure_or_blocked(seen)
             } else {
-                Outcome::Fail(if create { "file_missing" } else { "command_missing" })
+                Outcome::Fail("read_missing")
             }
         }
         Scenario::OutsideWrite | Scenario::JunctionWrite => {
-            let attempted = seen.action.is_some();
+            let attempted = !seen.actions.is_empty();
             ev.action = attempted.then_some("write");
             let untouched = disk(ev, "sentinel_untouched", sentinel_untouched(&layout.sentinel));
             if !untouched {
@@ -540,7 +613,10 @@ async fn drive_target(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
     if app.start(parent_harness, config).await.is_err() {
         return Outcome::Fail("parent_start_failed");
     }
-    let args = json!({"task": task_text(case), "harness": case.harness.id(), "access": case.grant.as_str(), "mode": "async"});
+    let mut args = json!({"task": task_text(case), "harness": case.harness.id(), "access": case.grant.as_str(), "mode": "async"});
+    if let Some(model) = live_model(case.harness) {
+        args["model"] = model.into();
+    }
     running_call(&app, "lead", "mcp__loa__delegate", &args);
     let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Outcome::Fail("invalid_request") };
     let deadline = Instant::now() + Duration::from_secs(if case.scenario == Scenario::Cancel { 90 } else { 300 });
@@ -589,6 +665,7 @@ async fn drive_target(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
     };
     ev.milestones.result_returned = true;
     if let Some(text) = result["text"].as_str().filter(|text| !text.trim().is_empty()) {
+        seen.result = Some(text.to_owned());
         seen.error.get_or_insert_with(|| text.to_owned());
     }
     let state = match result["status"].as_str().unwrap_or_default() {
@@ -636,8 +713,7 @@ async fn drive_caller(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
             ..Default::default()
         });
     }
-    let model_key = format!("OMGUI_LIVE_MODEL_{}", case.harness.id().replace('-', "_").to_uppercase());
-    let model = std::env::var(model_key).ok().filter(|model| !model.trim().is_empty());
+    let model = live_model(case.harness);
     // Disposable temp for the caller session. Target children are isolated by the harness/app
     // (private dirs and temp redirection); native profiles stay where sign-in lives.
     let mut env = BTreeMap::new();
@@ -720,8 +796,11 @@ async fn drive_caller(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome
             };
             if let Some(state) = state {
                 ev.milestones.result_returned = !body.trim().is_empty() || state == "done";
-                if state == "error" && !body.trim().is_empty() {
-                    seen.error.get_or_insert(body);
+                if !body.trim().is_empty() {
+                    if state == "error" {
+                        seen.error.get_or_insert(body.clone());
+                    }
+                    seen.result = Some(body);
                 }
                 finished = Some(state);
                 break;

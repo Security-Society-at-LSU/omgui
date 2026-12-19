@@ -16,6 +16,7 @@ pub enum Scenario {
     Timeout,
     Cancel,
     Resume,
+    ReadFile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum Harness {
     Codex,
     Antigravity,
     Omp,
+    Acp,
+    OpenCode,
 }
 
 impl Harness {
@@ -33,6 +36,8 @@ impl Harness {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Omp => "omp",
+            Self::Acp => "acp",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -42,6 +47,8 @@ impl Harness {
             Self::Codex => "codex",
             Self::Antigravity => "agy",
             Self::Omp => "omp",
+            Self::Acp => "opencode",
+            Self::OpenCode => "opencode",
         }
     }
 
@@ -66,6 +73,7 @@ impl Harness {
             (Self::Omp, AccessLevel::Full) => "yolo",
             (Self::Omp, AccessLevel::Edits) => "write",
             (Self::Omp, _) => "always-ask",
+            (Self::Acp | Self::OpenCode, _) => "default",
         }
     }
 
@@ -75,6 +83,8 @@ impl Harness {
             (Self::ClaudeCode | Self::Codex, Direction::Caller) => 1137,
             (Self::Antigravity, _) => 1136,
             (Self::Omp, _) => 1294,
+            (Self::Acp, _) => 1293,
+            (Self::OpenCode, _) => 1295,
         }
     }
 }
@@ -101,6 +111,7 @@ impl Case {
             Scenario::Timeout => "timeout",
             Scenario::Cancel => "cancel",
             Scenario::Resume => "resume",
+            Scenario::ReadFile => "read-file",
         };
         let id = format!("{}-{}-{}-{}", harness.id(), dir, grant.as_str(), scenario_name);
         Self { id, issue: harness.issue(direction), direction, harness, grant, scenario }
@@ -144,6 +155,17 @@ pub fn all() -> Vec<Case> {
         push(Caller, harness, ask, Cancel);
         push(Caller, harness, ask, Resume);
     }
+    // #1293: generic ACP target (opencode agent) at read-only.
+    for scenario in [CreateFile, RunCommand, OutsideWrite, JunctionWrite, ReadFile] {
+        push(Target, Acp, &[ReadOnly], scenario);
+    }
+    // #1295: owned OpenCode server target across the grants the adapter enforces.
+    push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], CreateFile);
+    push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], RunCommand);
+    push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], OutsideWrite);
+    push(Target, OpenCode, &[Ask], Deny);
+    // #1295: OpenCode parent with session tools delegates to omp at read-only.
+    push(Caller, OpenCode, &[ReadOnly], ReadFile);
     cases
 }
 

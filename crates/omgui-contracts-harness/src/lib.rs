@@ -378,6 +378,9 @@ pub trait Adapter: Send + Sync {
 
     fn interop_restriction(&self) -> Option<&'static str> { None }
 
+    /// Why this harness cannot act as an interop caller (session-tool injection, caller ceilings).
+    fn caller_restriction(&self) -> Option<&'static str> { self.interop_restriction() }
+
     /// Why delegation to this adapter is unavailable, when a probe or platform check has established it.
     fn delegation_reason(&self) -> Option<String> { None }
 
