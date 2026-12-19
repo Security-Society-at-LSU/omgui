@@ -4,11 +4,14 @@ use omgui_contracts_base::delegation::AccessLevel;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Os { Linux, Windows, Macos }
+pub enum Os { Linux, Windows, Macos, Other }
 
 impl Os {
     pub const fn current() -> Os {
-        if cfg!(target_os = "windows") { Os::Windows } else if cfg!(target_os = "macos") { Os::Macos } else { Os::Linux }
+        if cfg!(target_os = "windows") { Os::Windows }
+        else if cfg!(target_os = "macos") { Os::Macos }
+        else if cfg!(target_os = "linux") { Os::Linux }
+        else { Os::Other }
     }
 }
 
@@ -20,6 +23,8 @@ pub struct Profile {
     pub os: Os,
     pub versions: Versions,
     pub target: &'static [AccessLevel],
+    /// Caller injection and native-mode ceilings are qualified separately from target grants.
+    pub caller: bool,
     pub auto_approval: bool,
     pub usage: bool,
     pub evidence: &'static str,
@@ -47,12 +52,14 @@ pub const ALL: &[AccessLevel] = &AccessLevel::ALL;
 /// in-workspace shell commands (`on-request` runs them unprompted; `granular` only gates escalation) (#1296).
 pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
 
+// caller is true for these rows because caller access was governed by interop settings and approval-mode
+// ceilings before the registry existed; keep that behaviour when a consumer gates caller injection.
 static SHIPPED: &[Profile] = &[
-    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact("2.1.346 (Claude Code)"), target: ALL, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
-    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact("codex-cli 0.177.3"), target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
-    Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
-    Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
-    Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
+    Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact("2.1.346 (Claude Code)"), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact("codex-cli 0.177.3"), target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
+    Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
 ];
 
 const fn text_eq(a: &str, b: &str) -> bool {
@@ -83,7 +90,7 @@ fn display_harness(harness: &str) -> &str {
 }
 
 fn display_os(os: Os) -> &'static str {
-    match os { Os::Linux => "Linux", Os::Windows => "Windows", Os::Macos => "MacOS" }
+    match os { Os::Linux => "Linux", Os::Windows => "Windows", Os::Macos => "MacOS", Os::Other => "an unrecognized OS" }
 }
 
 /// The shipped profile for an exact `(os, harness, agent)` triple, ignoring version.
@@ -97,23 +104,6 @@ pub const fn shipped(os: Os, harness: &str, agent: Option<&str>) -> Option<&'sta
         index += 1;
     }
     None
-}
-
-/// The target access levels shipped for a harness on an OS (empty when the OS has no profile).
-pub const fn shipped_target(harness: &str, os: Os) -> &'static [AccessLevel] {
-    match shipped(os, harness, None) {
-        Some(profile) => profile.target,
-        None => &[],
-    }
-}
-
-/// The target access levels for a harness on the current OS, preferring an installed candidate profile.
-pub fn target_levels(harness: &str, agent: Option<&str>) -> &'static [AccessLevel] {
-    let os = Os::current();
-    match candidate(os, harness, agent) {
-        Some(profile) => profile.target,
-        None => shipped_target(harness, os),
-    }
 }
 
 /// Whether a harness has any profile (shipped or candidate) on an OS.
@@ -228,21 +218,30 @@ mod tests {
 
     #[test]
     fn native_cli_profiles_are_linux_only() {
-        assert!(shipped_target("claude-code", Os::Windows).is_empty());
-        assert!(shipped_target("codex", Os::Windows).is_empty());
-        assert!(shipped_target("claude-code", Os::Macos).is_empty());
-        assert!(shipped_target("codex", Os::Macos).is_empty());
-        assert_eq!(shipped_target("claude-code", Os::Linux), ALL);
-        assert_eq!(shipped_target("codex", Os::Linux), CODEX_TARGET);
+        assert!(shipped(Os::Windows, "claude-code", None).is_none());
+        assert!(shipped(Os::Windows, "codex", None).is_none());
+        assert!(shipped(Os::Macos, "claude-code", None).is_none());
+        assert!(shipped(Os::Macos, "codex", None).is_none());
+        assert_eq!(shipped(Os::Linux, "claude-code", None).unwrap().target, ALL);
+        assert_eq!(shipped(Os::Linux, "codex", None).unwrap().target, CODEX_TARGET);
         assert!(matches!(qualify_on(Os::Windows, "claude-code", None, "2.1.346 (Claude Code)"), Qualification::Unavailable(reason) if reason.contains("Windows")));
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if reason.contains("Windows")));
+    }
+
+    #[test]
+    fn an_unknown_os_matches_no_profile() {
+        assert!(shipped(Os::Other, "antigravity", None).is_none());
+        assert!(shipped(Os::Other, "claude-code", None).is_none());
+        assert!(shipped(Os::Other, "codex", None).is_none());
+        assert!(matches!(qualify_on(Os::Other, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if !reason.contains("Linux")));
+        assert!(matches!(qualify_on(Os::Other, "antigravity", None, "1.5.25"), Qualification::Unavailable(_)));
     }
 
     #[test]
     fn candidate_profiles_qualify_until_dropped() {
         let profile = || Profile {
             harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact("codex-cli 0.172.0"),
-            target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "test",
+            target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "test",
         };
         assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.172.0"), Qualification::Unavailable(_)));
         {

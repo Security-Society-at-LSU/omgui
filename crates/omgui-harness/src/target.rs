@@ -38,8 +38,9 @@ impl Probe {
 
     pub(crate) async fn availability(&self, executable: &Path, harness: &str) -> Availability {
         let Some(exe) = exec::which(executable) else {
-            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ProbeState::Unprobed;
-            return Availability::unavailable(AvailabilityStatus::NotInstalled, format!("`{}` not found", executable.display()));
+            let reason = format!("`{}` not found", executable.display());
+            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ProbeState::Unqualified(reason.clone());
+            return Availability::unavailable(AvailabilityStatus::NotInstalled, reason);
         };
         let version = exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await;
         let state = match &version {
@@ -47,7 +48,7 @@ impl Probe {
                 crate::qualification::Qualification::Available(profile) => ProbeState::Qualified(profile),
                 crate::qualification::Qualification::Unavailable(reason) => ProbeState::Unqualified(reason),
             },
-            Err(_) => ProbeState::Unprobed,
+            Err(error) => ProbeState::Unqualified(error.to_string()),
         };
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
         match version {
@@ -68,8 +69,8 @@ async fn version_line(exe: &Path) -> Result<String> {
     String::from_utf8(output.stdout).map_err(|_| omgui_util::error::err(Errc::Parse, "Invalid CLI version output"))
 }
 
-pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str) -> Result<()> {
-    let Some(grant) = config.delegated_access else { return Ok(()) };
+pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str) -> Result<Option<crate::qualification::Profile>> {
+    let Some(grant) = config.delegated_access else { return Ok(None) };
     if !crate::qualification::supported(harness, None) {
         let reason = crate::qualification::qualify(harness, None, "").unavailable().map(str::to_owned);
         return fail(Errc::Unsupported, reason.unwrap_or_else(|| "target_access_unsupported".into()));
@@ -94,7 +95,7 @@ pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness:
         config.host_tools.clear();
         config.mcp_servers.clear();
     }
-    Ok(())
+    Ok(Some(profile))
 }
 
 fn unsafe_private_dir(dir: &Path) -> Result<()> {
@@ -147,8 +148,8 @@ mod tests {
         exec::write_executable(&exe, "#!/bin/sh\necho 'codex-cli 0.177.3'\n").unwrap();
         assert!(probe.availability(&exe, "codex").await.is_ready());
         let levels = probe.levels();
-        assert_eq!(levels, &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full]);
-        prepare(&mut config, &exe, "codex").await.unwrap();
+        assert_eq!(levels, crate::qualification::CODEX_TARGET);
+        assert!(prepare(&mut config, &exe, "codex").await.unwrap().is_some());
         let mut cmd = Command::new("/bin/sh");
         cmd.env("ANTHROPIC_API_KEY", "fixture").env("OPENAI_API_KEY", "fixture").env("BASH_ENV", "fixture");
         isolate(&mut cmd, &config);

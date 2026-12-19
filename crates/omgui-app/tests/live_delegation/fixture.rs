@@ -6,7 +6,6 @@ use omgui_app::{
 };
 use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
 use omgui_bus_api::NodeKey;
-use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_harness::{Answer, Capabilities, Prompt, SessionConfig};
 use omgui_core::{CallStatus, Dom, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::{answer, DecisionKind};
@@ -75,9 +74,7 @@ pub async fn run(case: &Case) -> CaseEvidence {
 }
 
 fn install_candidate(case: &Case, version: &str) -> impl Drop {
-    use omgui_harness::qualification::{install_candidate, Os, Profile, Versions};
-    const ALL: &[AccessLevel] = &AccessLevel::ALL;
-    const CODEX_LEVELS: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
+    use omgui_harness::qualification::{install_candidate, Os, Profile, Versions, ALL, CODEX_TARGET};
     let harness: &'static str = match case.harness {
         Harness::ClaudeCode => "claude-code",
         Harness::Codex => "codex",
@@ -92,7 +89,8 @@ fn install_candidate(case: &Case, version: &str) -> impl Drop {
         agent: None,
         os: Os::current(),
         versions: Versions::Exact(Box::leak(version.to_owned().into_boxed_str())),
-        target: if case.harness == Harness::Codex { CODEX_LEVELS } else { ALL },
+        target: if case.harness == Harness::Codex { CODEX_TARGET } else { ALL },
+        caller: !matches!(case.harness, Harness::OpenCode),
         auto_approval: antigravity,
         usage: antigravity,
         evidence: "#1294 live candidate",

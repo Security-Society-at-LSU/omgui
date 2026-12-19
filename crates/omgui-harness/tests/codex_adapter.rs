@@ -337,8 +337,23 @@ fn codex_candidate() -> omgui_harness::qualification::CandidateGuard {
     use omgui_harness::qualification::{Os, Profile, Versions, CODEX_TARGET, install_candidate};
     install_candidate(Profile {
         harness: "codex", agent: None, os: Os::current(), versions: Versions::Exact("codex-cli 0.177.3"),
-        target: CODEX_TARGET, auto_approval: false, usage: false, evidence: "#1147 (test)",
+        target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1147 (test)",
     })
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn a_candidate_profile_makes_codex_advertise_its_levels_after_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProcess::install(dir.path(), "exit 1\n").unwrap();
+    std::fs::write(dir.path().join("version"), "codex-cli 0.177.3\n").unwrap();
+    let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+    assert!(adapter.delegation_access().is_empty());
+    let _candidate = codex_candidate();
+    assert!(adapter.can_be_delegation_target(), "a candidate is eligible for probing");
+    assert!(adapter.delegation_access().is_empty(), "levels come from the probed profile");
+    assert!(adapter.availability().await.is_ready());
+    assert_eq!(adapter.delegation_access(), omgui_harness::qualification::CODEX_TARGET);
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -367,7 +382,7 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
             let fake = qualified_fake(&dir, &scripted_open(method, report, ""));
             let adapter = CodexAdapter::new("local").with_executable(fake.executable());
             adapter.availability().await;
-            assert_eq!(adapter.delegation_access(), &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full]);
+            assert_eq!(adapter.delegation_access(), omgui_harness::qualification::CODEX_TARGET);
             let session = match method {
                 "thread/start" => adapter.start(cfg.clone(), sink.clone()).await,
                 "thread/resume" => adapter.resume(cfg.clone(), &sink.dom(), sink.clone()).await,

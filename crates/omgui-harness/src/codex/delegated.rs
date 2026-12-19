@@ -7,8 +7,6 @@ use serde_json::{Value as Json, json};
 use std::{fs, io::{ErrorKind, Read}, path::{Path, PathBuf}};
 use tokio::process::Command;
 
-pub(super) const LEVELS: &[AccessLevel] = crate::qualification::shipped_target("codex", crate::qualification::Os::current());
-
 pub(super) fn launch_review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
     crate::launch_review::review(cwd, &[".codex/config.toml", ".codex/hooks.json"])
 }
@@ -21,11 +19,11 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub fn prepare(config: &mut SessionConfig) -> Result<Option<Self>> {
+    pub fn prepare(config: &mut SessionConfig, levels: &[AccessLevel]) -> Result<Option<Self>> {
         let Some(grant) = config.delegated_access else { return Ok(None) };
         let access = config.approval_mode.as_deref().filter(|name| permission::requested(Some(name)).is_some())
             .map(|name| mode_access(super::HARNESS, Some(name)))
-            .filter(|level| *level < grant && crate::qualification::target_levels(super::HARNESS, None).contains(level)).unwrap_or(grant);
+            .filter(|level| *level < grant && levels.contains(level)).unwrap_or(grant);
         let preset = match access {
             AccessLevel::ReadOnly => &permission::READ_ONLY,
             AccessLevel::Ask => &permission::ASK,
