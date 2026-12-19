@@ -72,7 +72,7 @@ impl Adapter for CodexAdapter {
     }
 
     fn can_be_delegation_target(&self) -> bool {
-        !delegated::LEVELS.is_empty()
+        crate::qualification::supported(HARNESS, None)
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
@@ -363,8 +363,8 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
 impl CodexSession {
     async fn open(adapter: &CodexAdapter, mut config: SessionConfig, sink: Arc<dyn PatchSink>, open: Open<'_>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch("Codex", &config)?;
-        crate::target::prepare(&mut config, &adapter.executable, HARNESS).await?;
-        let policy = delegated::Policy::prepare(&mut config)?;
+        let profile = crate::target::prepare(&mut config, &adapter.executable, HARNESS).await?;
+        let policy = delegated::Policy::prepare(&mut config, profile.as_ref().map_or(&[][..], |profile| profile.target))?;
         let selected = policy.as_ref().map(|policy| policy.preset)
             .or_else(|| permission::requested(config.approval_mode.as_deref()));
         let boot = async move {

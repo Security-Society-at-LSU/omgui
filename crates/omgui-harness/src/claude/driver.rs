@@ -471,7 +471,7 @@ impl Adapter for ClaudeAdapter {
         target::review(cwd)
     }
 
-    fn can_be_delegation_target(&self) -> bool { !target::LEVELS.is_empty() }
+    fn can_be_delegation_target(&self) -> bool { crate::qualification::supported(HARNESS, None) }
 
     fn delegation_access(&self) -> &'static [AccessLevel] { self.target.levels() }
 

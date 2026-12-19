@@ -138,15 +138,19 @@ impl Runtime<'_> {
     pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
         self.state.targets.iter().filter(|(_, target)| target.available).filter_map(|(id, target)| {
             let adapter = self.handle.adapter(id)?;
-            (target.is_current(&adapter) && adapter.can_be_delegation_target())
+            (target.is_current(&adapter) && adapter.can_be_delegation_target() && !adapter.delegation_access().is_empty())
                 .then_some((id.as_str(), target.models.as_slice(), adapter))
         })
     }
     pub(super) fn unavailable_targets(&self) -> Vec<(&'static str, String)> {
+        let policy = self.services.config.load().ok();
         let adapters = self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut unavailable: Vec<_> = adapters.iter()
-            .filter(|(_, row)| row.adapter.interop_restriction().is_none())
-            .filter_map(|(&id, row)| row.adapter.delegation_reason().map(|reason| (id, reason)))
+            .filter(|&(id, _)| policy.as_ref().is_none_or(|config| config.interop.target(id)))
+            .filter_map(|(&id, row)| {
+                let reason = row.adapter.delegation_reason().or_else(|| row.adapter.interop_restriction().map(str::to_owned))?;
+                Some((id, reason))
+            })
             .collect();
         unavailable.sort_by_key(|(id, _)| *id);
         unavailable
@@ -156,7 +160,6 @@ impl Runtime<'_> {
         self.handle.adapter(id).is_some_and(|adapter| adapter.can_be_delegation_target()
             && self.state.targets.get(id).is_none_or(|target| !target.is_current(&adapter)))
     }
-
     pub(super) fn has_unprobed_targets(&self, policy: &omgui_settings::app::InteropSettings) -> bool {
         self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
             .any(|(&id, row)| policy.target(id) && row.adapter.can_be_delegation_target()

@@ -6,8 +6,6 @@ use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path};
 
-pub(super) const LEVELS: &[AccessLevel] = crate::qualification::shipped_target("claude-code", crate::qualification::Os::current());
-
 pub(super) fn review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
     crate::launch_review::review(cwd, &[".claude/settings.json", ".claude/settings.local.json", ".mcp.json"])
 }
@@ -15,7 +13,7 @@ pub(super) fn review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
 pub(super) fn inherit(config: &mut SessionConfig, dom: &Dom) -> Result<()> {
     if let Some(saved) = dom.root().and_then(|root| root.attr(attr::DELEGATED_ACCESS)) {
         let ceiling = AccessLevel::parse(saved.as_str().unwrap_or_default())?;
-        config.delegated_access = Some(ceiling.for_child(config.delegated_access, LEVELS)?);
+        config.delegated_access = Some(ceiling.for_child(config.delegated_access, &AccessLevel::ALL)?);
     }
     Ok(())
 }

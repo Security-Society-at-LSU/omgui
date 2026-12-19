@@ -1913,6 +1913,15 @@ async fn unqualified_claude_delegations_never_start_a_process() {
 }
 
 #[cfg(target_os = "linux")]
+fn claude_candidate() -> omgui_harness::qualification::CandidateGuard {
+    use omgui_harness::qualification::{ALL, Os, Profile, Versions, install_candidate};
+    install_candidate(Profile {
+        harness: "claude-code", agent: None, os: Os::current(), versions: Versions::Exact("2.1.346 (Claude Code)"),
+        target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (test)",
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn delegated_fixture(files: &Files, level: AccessLevel) -> (ClaudeAdapter, SessionConfig) {
     let exe = files.dir.path().join("claude");
     omgui_util::exec::write_executable(&exe, include_str!("claude_delegated_cli.sh")).unwrap();
@@ -1932,6 +1941,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
         (AccessLevel::ReadOnly, "plan"), (AccessLevel::Ask, "manual"),
         (AccessLevel::Edits, "acceptEdits"), (AccessLevel::Full, "bypassPermissions"),
     ] {
+        let _candidate = claude_candidate();
         let files = Files::new();
         let (adapter, mut config) = delegated_fixture(&files, level);
         assert!(adapter.delegation_access().is_empty());
@@ -1977,6 +1987,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused() {
+    let _candidate = claude_candidate();
     let files = Files::new();
     let (adapter, config) = delegated_fixture(&files, AccessLevel::Edits);
     let sink = Arc::<WatchSink>::default();
@@ -1996,6 +2007,7 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
     }));
     session.shutdown().await.unwrap();
 
+    let _second = claude_candidate();
     let files = Files::new();
     let (adapter, config) = delegated_fixture(&files, AccessLevel::ReadOnly);
     let sink = Arc::<WatchSink>::default();
