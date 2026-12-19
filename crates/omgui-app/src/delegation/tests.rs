@@ -67,7 +67,7 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     app.with_orchestration(|runtime| {
         let mut launch = |id: &str| {
             let (_, delivery) = record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-                id, parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly,
+                id, parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly, caveat: None,
                 title: id, role: "", call: None, container: root, wait: None,
             }).unwrap();
             let _ = finish(runtime, id, JobStatus::Done, id.to_owned());
@@ -93,7 +93,7 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
         assert_eq!(*first.locked(), Delivery::Wake);
         let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"wait"})).unwrap();
         let (_, receipt) = record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-                id: "late", parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly,
+                id: "late", parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly, caveat: None,
                 title: "late", role: "", call: None, container: root, wait: None,
             }).unwrap();
         let _ = finish(runtime, "late", JobStatus::Done, "late".into());
@@ -166,4 +166,40 @@ async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
     let request: Delegate = serde_json::from_value(args).unwrap();
     assert!(matches!(app.delegate("parent", request).await, Err("parent_call_pending")));
     app.shutdown().await.unwrap();
+}
+
+
+#[test]
+fn exact_admission_never_rounds_down_explicit_grants() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use AccessLevel::*;
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into() }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
+    // Explicit Unverified is rejected when opt-in is off, never rounded down to ReadOnly.
+    assert_eq!(select_level(&support, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
+    // Opt-in admits Unverified with its caveat.
+    assert_eq!(select_level(&support, "codex", true, Some(Ask), Full).unwrap(), (Ask, Some("shell can run".into())));
+    // Unsupported explicit level is rejected exactly.
+    assert_eq!(select_level(&support, "codex", true, Some(Edits), Full).unwrap_err(), "target_access_unsupported");
+    // Escalation is denied.
+    assert_eq!(select_level(&support, "codex", true, Some(Full), Ask).unwrap_err(), "access_escalation_denied");
+    // Unspecified picks highest Verified at/below the ceiling, never an opt-in level.
+    assert_eq!(select_level(&support, "codex", true, None, Full).unwrap(), (Full, None));
+    assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (ReadOnly, None));
+    let unverified_only = DelegationSupport([LevelStatus::Unverified { caveat: "c".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }]);
+    assert_eq!(select_level(&unverified_only, "agy", false, None, Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&unverified_only, "agy", true, None, Full).unwrap(), (ReadOnly, Some("c".into())));
+}
+
+#[test]
+fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use AccessLevel::*;
+    let agy = DelegationSupport([LevelStatus::Unverified { caveat: "auto may execute".into() }, LevelStatus::Unverified { caveat: "auto may execute".into() }, LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() }]);
+    // Without opt-in only the Ask compatibility exception is admitted, marked Unverified.
+    assert_eq!(select_level(&agy, "antigravity", false, Some(Ask), Full).unwrap(), (Ask, Some("auto may execute".into())));
+    assert_eq!(select_level(&agy, "antigravity", false, Some(ReadOnly), Full).unwrap_err(), "target_access_unsupported");
+    // Other harnesses do not get the exception.
+    assert_eq!(select_level(&agy, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(selectable(&agy, "antigravity", false), vec![Ask]);
+    assert_eq!(selectable(&agy, "antigravity", true), vec![ReadOnly, Ask]);
 }

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Adapter, Answer, Availability, Capabilities, DeliveryError, HarnessModel, HarnessSession, LaunchReviewFile, ModelSelection, Prompt, QueueKind, SessionConfig, SessionState, SubagentTranscript, unsupported};
+use omgui_contracts_harness::{Adapter, Answer, DelegationSupport, Availability, Capabilities, DeliveryError, HarnessModel, HarnessSession, LaunchReviewFile, ModelSelection, Prompt, QueueKind, SessionConfig, SessionState, SubagentTranscript, unsupported};
 use omgui_contracts_base::tools::{ToolOutput, ToolRun, ToolSpec};
 use omgui_core::{DecisionStatus, Dom, DomWriter, Draft, ElementKind, PatchSink, Role, SessionMode, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
@@ -32,6 +32,7 @@ pub struct ScriptedAdapter {
     effort: bool,
     models: Vec<HarnessModel>,
     delegation_access: &'static [AccessLevel],
+    delegation_support: Option<DelegationSupport>,
     launch_review: Vec<LaunchReviewFile>,
     question: bool,
     prediction: Option<String>,
@@ -44,7 +45,7 @@ pub struct ScriptedAdapter {
 impl ScriptedAdapter {
     pub fn new(id: &'static str) -> Self {
         Self {
-            id, capabilities: Capabilities::builder().build(), effort: false, models: Vec::new(), delegation_access: &[],
+            id, capabilities: Capabilities::builder().build(), effort: false, models: Vec::new(), delegation_access: &[], delegation_support: None,
             launch_review: Vec::new(), question: false, prediction: None, hold: false, probed: Arc::default(),
             after_probe: None, seen: Arc::default(),
         }
@@ -73,6 +74,8 @@ impl ScriptedAdapter {
     }
 
     pub fn with_delegation_access(self, delegation_access: &'static [AccessLevel]) -> Self { Self { delegation_access, ..self } }
+
+    pub fn with_delegation_support(self, delegation_support: DelegationSupport) -> Self { Self { delegation_support: Some(delegation_support), ..self } }
 
     pub fn with_launch_review(self, launch_review: Vec<LaunchReviewFile>) -> Self { Self { launch_review, ..self } }
 
@@ -120,6 +123,20 @@ impl Adapter for ScriptedAdapter {
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] { self.delegation_access }
+
+    fn delegation_support(&self) -> DelegationSupport {
+        if let Some(support) = &self.delegation_support { return support.clone(); }
+        use omgui_contracts_harness::LevelStatus;
+        DelegationSupport(AccessLevel::ALL.map(|level| if self.delegation_access.contains(&level) {
+            LevelStatus::Verified
+        } else {
+            LevelStatus::Unsupported { reason: "not supported".into() }
+        }))
+    }
+
+    fn can_be_delegation_target(&self) -> bool {
+        self.interop_restriction().is_none() && (!self.delegation_access.is_empty() || !self.delegation_support().allowed(true).is_empty())
+    }
 
     fn launch_review(&self, _cwd: &std::path::Path) -> Result<Vec<LaunchReviewFile>> { Ok(self.launch_review.clone()) }
 

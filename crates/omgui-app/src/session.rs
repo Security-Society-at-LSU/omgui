@@ -313,22 +313,30 @@ impl Application {
         Ok(OpenSession { live, dom, recovery })
     }
 
-    async fn check_native_child(&self, reg: &RegisteredAdapter, grant: AccessLevel, cwd: &std::path::Path) -> Result<()> {
-        let adapter = &reg.adapter;
+    /// Probe an adapter that has not yet reported qualification (cold targets, cold resume).
+    async fn ensure_probed(&self, adapter: &dyn omgui_contracts_harness::Adapter) {
+        let support = adapter.delegation_support();
+        if support.allowed(true).is_empty() { adapter.availability().await; }
+    }
+
+    /// Exact admission of an explicit/saved grant using current settings. Returns the admitted
+    /// caveat (None when Verified).
+    async fn admit_delegated(&self, adapter: &Arc<dyn omgui_contracts_harness::Adapter>, requested: Option<AccessLevel>, cwd: &std::path::Path) -> Result<(AccessLevel, Option<String>)> {
         let harness = adapter.harness();
-        if !matches!(harness, "claude-code" | "codex") { return Ok(()); }
-        if !self.config().load()?.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
-        if !adapter.launch_review(cwd)?.is_empty() {
+        let config = self.config().load()?;
+        if !config.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
+        if matches!(harness, "claude-code" | "codex") && !adapter.launch_review(cwd)?.is_empty() {
             return fail(Errc::PermissionDenied, "launch_review_required: start a new delegation to review repository startup files");
         }
-        if adapter.delegation_access().is_empty() { adapter.availability().await; }
-        if !adapter.delegation_access().contains(&grant) {
-            return match adapter.delegation_reason() {
-                Some(reason) => fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
-                None => fail(Errc::Unsupported, "target_access_unsupported"),
-            };
-        }
-        Ok(())
+        self.ensure_probed(adapter.as_ref()).await;
+        let support = adapter.delegation_support();
+        let setting = config.interop.allow_unverified_levels(harness);
+        crate::delegation::select_level(&support, harness, setting, requested, AccessLevel::Full).map_err(|code| {
+            match adapter.delegation_reason() {
+                Some(reason) if code == "target_access_unsupported" => omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                _ => omgui_util::error::err(if code == "access_escalation_denied" { Errc::InvalidArgument } else { Errc::Unsupported }, code),
+            }
+        })
     }
 
     pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
@@ -394,8 +402,10 @@ impl Application {
         let id = config.session_id.clone();
         if let Some(access) = config.delegated_access {
             if let Some(reason) = reg.adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
-            self.check_native_child(&reg, access, &config.cwd).await?;
-            config.delegated_access = Some(access.for_child(None, reg.adapter.delegation_access())?);
+            let (admitted, caveat) = self.admit_delegated(&reg.adapter, Some(access), &config.cwd).await?;
+            config.delegated_access = Some(admitted);
+            config.allow_unverified = caveat.is_some();
+            config.delegated_caveat = caveat;
         }
         let app_plan = configure_plan(&reg, &mut config, None)?;
         self.launch_inner(&id, None, false, Some(app_plan), async {
@@ -416,9 +426,10 @@ impl Application {
             self.add_project_context(&mut config).await;
             let ordinary = self.stage_binding(harness, &mut config, app_plan).await?;
             let ceiling = config.delegated_access;
+            let caveat = config.delegated_caveat.clone();
             let sink = BindingSink::new(&writer);
             let running = reg.adapter.start(config, sink.clone()).await?;
-            let admission = persist_ceiling(self, &id, &writer, ceiling, creation.as_ref())
+            let admission = persist_ceiling(self, &id, &writer, ceiling, &caveat, creation.as_ref())
                 .and_then(|()| session_controls::record_launch_approval(&writer, saved_approval.as_ref()))
                 .and_then(|()| if app_plan { plan::begin(&writer.with_dom(Dom::clone), writer.as_ref()).map(drop) } else { Ok(()) });
             if let Err(error) = admission {
@@ -460,20 +471,27 @@ impl Application {
             let root = dom.root();
             let saved = root.and_then(|root| root.attr(attr::DELEGATED_ACCESS))
                 .map(|value| value.as_str().and_then(|text| AccessLevel::parse(text).ok()).unwrap_or(AccessLevel::ReadOnly));
+            let saved_caveat = root.and_then(|root| root.str_attr(attr::DELEGATED_ACCESS_CAVEAT)).map(str::to_owned);
             if let Some(grant) = requested_ceiling.or(saved) {
                 if saved.is_some_and(|ceiling| grant > ceiling) {
                     return fail(Errc::InvalidArgument, "access_escalation_denied");
                 }
                 let cwd = root.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
                     .map(std::path::Path::new).unwrap_or(&config.cwd);
-                self.check_native_child(&reg, grant, cwd).await?;
-                config.delegated_access = Some(grant.for_child(None, reg.adapter.delegation_access())?);
+                let (admitted, caveat) = self.admit_delegated(&reg.adapter, Some(grant), cwd).await?;
+                if caveat != saved_caveat {
+                    return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
+                }
+                config.delegated_access = Some(admitted);
+                config.allow_unverified = caveat.is_some();
+                config.delegated_caveat = caveat;
             }
             if config.delegated_access.is_some() && let Some(reason) = reg.adapter.interop_restriction() {
                 return fail(Errc::Unsupported, reason);
             }
             let ceiling = config.delegated_access;
-            persist_ceiling(self, id, &live.writer, ceiling, None)?;
+            let caveat = config.delegated_caveat.clone();
+            persist_ceiling(self, id, &live.writer, ceiling, &caveat, None)?;
             if live.writer.seq() != dom.seq() { dom = live.writer.with_dom(Dom::clone); }
             let pending_model = session_controls::apply_pending_model(&mut config, &dom);
             let mut config = self.session_config(&harness, config, Some(&dom));
@@ -1187,11 +1205,17 @@ fn verify_writer(app: &Application, id: &str, expected: Option<&Arc<SessionWrite
     Ok(())
 }
 
-fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, ceiling: Option<AccessLevel>, creation: Option<&Creating>) -> Result<()> {
+fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, ceiling: Option<AccessLevel>, caveat: &Option<String>, creation: Option<&Creating>) -> Result<()> {
     let Some(ceiling) = ceiling else { return Ok(()); };
-    let change = writer.with_dom(|dom| dom.root().map(|root| (root.id, root.str_attr(attr::DELEGATED_ACCESS) != Some(ceiling.as_str()))))
+    let change = writer.with_dom(|dom| dom.root().map(|root| (root.id, root.str_attr(attr::DELEGATED_ACCESS) != Some(ceiling.as_str()),
+        root.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned) != *caveat)))
         .ok_or_else(|| omgui_util::error::err(Errc::Corrupt, "delegated session has no journal root"))?;
     if change.1 { writer.commit(Draft::set(change.0, attr::DELEGATED_ACCESS, ceiling.as_str()))?; }
+    if change.2 {
+        let name = attr::DELEGATED_ACCESS_CAVEAT;
+        let draft = match caveat { Some(caveat) => Draft::set(change.0, name, caveat.as_str()), None => Draft::clear(change.0, name) };
+        writer.commit(draft)?;
+    }
     if let Some(creation) = creation { return creation.sync(); }
     let live = app.library().live(id).filter(|live| Arc::ptr_eq(&live.writer, writer)).ok_or_else(|| missing_binding(id))?;
     live.journal.sync()

@@ -61,7 +61,7 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
     for id in ["done", "busy"] {
         let job = app.try_orchestration(|runtime| {
             let _ = record_job(runtime, ParentJournal::Open(parent.clone()), JobRecord {
-                id, parent: "parent", graph: true, args: &args, access: AccessLevel::ReadOnly,
+                id, parent: "parent", graph: true, args: &args, access: AccessLevel::ReadOnly, caveat: None,
                 title: id, role: "", call: None, container: root, wait: None,
             }).unwrap();
             runtime.state.interop.live[id].job

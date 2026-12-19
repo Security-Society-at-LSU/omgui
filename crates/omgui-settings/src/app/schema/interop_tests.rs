@@ -47,3 +47,31 @@ fn claude_and_codex_can_inject_but_require_separate_target_and_caller_opt_ins() 
     }
     assert!(reloaded.interop.is_default());
 }
+
+#[test]
+fn unverified_opt_in_defaults_off_round_trips_and_omits_false() {
+    let defaults = Config::default().interop;
+    assert!(!defaults.allow_unverified_levels("codex"));
+    assert!(!defaults.allow_unverified_levels("antigravity"));
+    let saved = toml::to_string(&Config::default()).unwrap();
+    assert!(!saved.contains("allow_unverified_levels"), "{saved}");
+    let config: Config = toml::from_str("[interop.harness.codex]\nallow_unverified_levels = true\n").unwrap();
+    assert!(config.interop.allow_unverified_levels("codex"));
+    assert!(!config.interop.allow_unverified_levels("antigravity"));
+    let round_trip: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+    assert!(round_trip.interop.allow_unverified_levels("codex"));
+    let mut mutated = config.interop.clone();
+    mutated.allow_unverified("codex", false);
+    assert!(mutated.is_default(), "disabling removes the override");
+    let disabled = InteropSettings { enabled: false, ..config.interop.clone() };
+    assert!(disabled.allow_unverified_levels("codex"), "the setting is readable independently of the master switch");
+}
+
+#[test]
+fn opencode_and_acp_are_opt_in_by_default() {
+    let defaults = Config::default().interop;
+    for harness in ["opencode", "acp", "antigravity"] {
+        assert!(!defaults.inject(harness), "{harness} injection");
+        assert!(!defaults.target(harness), "{harness} target");
+    }
+}

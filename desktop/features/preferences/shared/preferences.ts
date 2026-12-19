@@ -57,7 +57,10 @@ export interface PreferencesSettings {
   harnesses: {
     id: string; label: string; appRules: boolean | null;
     interopInject: boolean | null; interopTarget: boolean | null; interopRestriction: string | null;
+    interopCallerRestriction: string | null;
     interopTargetReason: string | null;
+    interopAllowUnverified: boolean | null;
+    interopLevels: {level: string; status: 'verified' | 'unverified' | 'unsupported'; caveat?: string | null; reason?: string | null}[];
     interopCallerMode: boolean | null;
   }[];
 }
@@ -75,6 +78,7 @@ export type SettingEdit =
   | {kind: 'busyMessageMode'; value: BusySendMode}
   | {kind: 'interopEnabled'; value: boolean}
   | {kind: 'interopHarness'; harness: string; injection: boolean; value: boolean}
+  | {kind: 'interopUnverified'; harness: string; value: boolean}
   | {kind: 'interopCallerMode'; harness: string; value: boolean}
   | {kind: 'interopLimits'; value: InteropLimits}
   | {kind: 'appRules'; harness: string; value: boolean};
@@ -215,6 +219,11 @@ function settingEdit(raw: unknown): SettingEdit {
     case 'interopHarness':
       if (typeof injection === 'boolean' && typeof value === 'boolean') {
         return {kind, value, harness: identifier(harness), injection};
+      }
+      break;
+    case 'interopUnverified':
+      if (typeof value === 'boolean' && Object.keys(edit).length === 3) {
+        return {kind, value, harness: identifier(harness)};
       }
       break;
     case 'interopCallerMode':
