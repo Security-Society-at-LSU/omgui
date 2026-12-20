@@ -321,7 +321,7 @@ impl Application {
 
     /// Exact admission of an explicit/saved grant using current settings. Returns the admitted
     /// caveat (None when Verified).
-    async fn admit_delegated(&self, adapter: &Arc<dyn omgui_contracts_harness::Adapter>, requested: Option<AccessLevel>, cwd: &std::path::Path) -> Result<(AccessLevel, Option<String>)> {
+    async fn admit_delegated(&self, adapter: &Arc<dyn omgui_contracts_harness::Adapter>, access: AccessLevel, cwd: &std::path::Path) -> Result<Option<String>> {
         let harness = adapter.harness();
         let config = self.config().load()?;
         if !config.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
@@ -331,7 +331,7 @@ impl Application {
         self.ensure_probed(adapter.as_ref()).await;
         let support = adapter.delegation_support();
         let setting = config.interop.allow_unverified_levels(harness);
-        crate::delegation::select_level(&support, harness, setting, requested, AccessLevel::Full).map_err(|code| {
+        crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map(|(_, caveat)| caveat).map_err(|code| {
             match adapter.delegation_reason() {
                 Some(reason) if code == "target_access_unsupported" => omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
                 _ => omgui_util::error::err(if code == "access_escalation_denied" { Errc::InvalidArgument } else { Errc::Unsupported }, code),
@@ -402,8 +402,7 @@ impl Application {
         let id = config.session_id.clone();
         if let Some(access) = config.delegated_access {
             if let Some(reason) = reg.adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
-            let (admitted, caveat) = self.admit_delegated(&reg.adapter, Some(access), &config.cwd).await?;
-            config.delegated_access = Some(admitted);
+            let caveat = self.admit_delegated(&reg.adapter, access, &config.cwd).await?;
             config.allow_unverified = caveat.is_some();
             config.delegated_caveat = caveat;
         }
@@ -478,13 +477,11 @@ impl Application {
                 }
                 let cwd = root.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
                     .map(std::path::Path::new).unwrap_or(&config.cwd);
-                let (admitted, caveat) = self.admit_delegated(&reg.adapter, Some(grant), cwd).await?;
-                // Legacy antigravity Ask journals predate caveats; migrate only when the compatibility check still admits Ask.
-                let legacy_agy_ask = saved_caveat.is_none() && harness == "antigravity" && admitted == AccessLevel::Ask && caveat.is_some();
-                if caveat != saved_caveat && !legacy_agy_ask {
+                let caveat = self.admit_delegated(&reg.adapter, grant, cwd).await?;
+                if caveat != saved_caveat && !crate::delegation::legacy_agy_ask_caveat(&harness, grant, saved_caveat.as_deref(), caveat.as_deref()) {
                     return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
                 }
-                config.delegated_access = Some(admitted);
+                config.delegated_access = Some(grant);
                 config.allow_unverified = caveat.is_some();
                 config.delegated_caveat = caveat;
             }

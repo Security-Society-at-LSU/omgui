@@ -53,7 +53,7 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     }).collect();
     let has_unverified = levels.iter().any(|level| level.status == "unverified");
     // Target opt-in and availability are separate: a qualified adapter may still be disabled.
-    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || has_unverified || !support.allowed(true).is_empty());
+    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || !support.allowed(true).is_empty());
     let target_reason = adapter.delegation_reason();
     HarnessSupport {
         native_rules: caps.has(Feature::AdvisorRules),
@@ -420,10 +420,10 @@ fn settings(lease: &Lease, config: &Config) -> Result<String> {
             interop_target: (support.target || opted_in(false)).then(|| config.interop.allows(h.id, false)),
             interop_restriction: support.target_restriction,
             interop_caller_restriction: support.caller_restriction,
-            interop_target_reason: support.target_reason.clone(),
+            interop_target_reason: support.target_reason,
             interop_allow_unverified: (support.has_unverified || config.interop.allow_unverified_levels(h.id))
                 .then(|| config.interop.allow_unverified_levels(h.id)),
-            interop_levels: support.levels.clone(),
+            interop_levels: support.levels,
         }
     }).collect();
     encode(Settings {

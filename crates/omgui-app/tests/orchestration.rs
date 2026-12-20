@@ -1,6 +1,6 @@
 mod common;
 
-use common::{application, start, until};
+use common::{application, running_call, start, until};
 use std::{sync::Arc, time::Duration};
 
 use omgui_app::{Application, delegation::{Delegate, Operation, Reply, task_job, terminal}};
@@ -8,7 +8,7 @@ use omgui_bus_api::NodeKey;
 use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_base::tools::{CallCtx, call};
 use omgui_contracts_harness::{Adapter, Answer, Capabilities, LaunchReviewFile, SessionConfig};
-use omgui_core::{CallStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
+use omgui_core::{Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output};
@@ -26,11 +26,8 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     start(&app, directory.path(), "parent").await;
     start(&app, directory.path(), "stranger").await;
     let parent = app.library().live("parent").unwrap().writer;
-    let root = parent.with_dom(|dom| dom.root().unwrap().id);
-    let turn = parent.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = parent.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;
     let args = json!({"task":"Choose a color", "harness":"claude", "access":"read-only", "answer_by":"parent", "mode":"async"});
-    parent.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
+    running_call(&app, "parent", "mcp__loa__delegate", &args);
     let request: Delegate = serde_json::from_value(args).unwrap();
     let (child, mut updates, _) = app.delegate("parent", request).await.unwrap();
     let review = parent.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
@@ -53,14 +50,6 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     app.shutdown().await.unwrap();
 }
 
-fn running_call(app: &Application, session: &str, tool: &str, args: &serde_json::Value) -> omgui_core_api::NodeId {
-    let writer = app.library().live(session).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, CallStatus::Running.as_str())], "")).unwrap().node;
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
-    call
-}
 
 #[tokio::test]
 async fn native_callers_require_opt_in_and_cannot_grant_more_than_their_mode() {
@@ -1186,17 +1175,20 @@ async fn unverified_mapping_effective_rights_are_bounded_by_caller_ceiling() {
     app.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() {
+fn antigravity_ask_support() -> omgui_contracts_harness::DelegationSupport {
     use omgui_contracts_harness::{DelegationSupport, LevelStatus};
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
-    let agy = DelegationSupport([
+    DelegationSupport([
         LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::ReadOnly },
         LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::Ask },
         LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() },
-    ]);
-    let target = ScriptedAdapter::new("antigravity").with_delegation_support(agy)
+    ])
+}
+
+#[tokio::test]
+async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let target = ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())
         .capabilities(Capabilities::builder().host_tools().build());
     app.register_adapter(Arc::new(target.clone()), &[]);
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
@@ -1217,15 +1209,9 @@ async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() 
 
 #[tokio::test]
 async fn legacy_antigravity_ask_journal_resumes_and_records_its_caveat() {
-    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let agy = DelegationSupport([
-        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::ReadOnly },
-        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::Ask },
-        LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() },
-    ]);
-    app.register_adapter(Arc::new(ScriptedAdapter::new("antigravity").with_delegation_support(agy)), &[]);
+    app.register_adapter(Arc::new(ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())), &[]);
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
     let writer = app.library().create("legacy").unwrap().writer;
     let attrs = [
