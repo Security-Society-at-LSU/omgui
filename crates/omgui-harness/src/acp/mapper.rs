@@ -194,6 +194,7 @@ pub struct AcpMapper {
     pub(super) delegated: bool,
     pub(super) delegated_access: Option<AccessLevel>,
     pub(super) unverified: bool,
+    pub(super) required_mode: Option<String>,
     pub(super) policy: Policy,
     agy: bool,
 }
@@ -201,7 +202,7 @@ pub struct AcpMapper {
 impl AcpMapper {
     pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
         let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, delegated_access: None, unverified: false, policy: Policy::default(), agy: false }
+        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, delegated_access: None, unverified: false, required_mode: None, policy: Policy::default(), agy: false }
     }
 
     pub(crate) fn with_antigravity(mut self, config: &SessionConfig) -> Self {
