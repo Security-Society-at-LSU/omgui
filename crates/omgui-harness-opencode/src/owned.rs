@@ -181,7 +181,7 @@ fn private_root(config: &SessionConfig) -> Result<PathBuf> {
     verify_private_dir(&base, "Unsafe private directory")?;
     builder.recursive(true).create(&root)?;
     for sub in SUBDIRS {
-        builder.recursive(true).create(&root.join(sub))?;
+        builder.recursive(true).create(root.join(sub))?;
     }
     Ok(root)
 }

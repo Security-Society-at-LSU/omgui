@@ -325,7 +325,7 @@ fn test_configure(cmd: &mut tokio::process::Command, config: &SessionConfig) -> 
     let mut builder = private_dir();
     builder.recursive(true).create(&root)?;
     for sub in ["config", "data", "state", "cache", "tmp"] {
-        builder.recursive(true).create(&root.join(sub))?;
+        builder.recursive(true).create(root.join(sub))?;
     }
     let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
     let mut permission = serde_json::Map::new();

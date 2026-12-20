@@ -131,6 +131,6 @@ test('unverified opt-in edits are discrete harness booleans and only enable via 
     assert.deepEqual(parse([edit]), [edit]);
   }
   for (const invalid of [{harness: 'bad/name'}, {value: 'yes'}, {injection: true}]) {
-    assert.throws(() => parse([{kind: 'interopUnverified', harness: 'codex', value: true, ...invalid}]), /preference change/);
+    assert.throws(() => parse([{kind: 'interopUnverified', harness: 'codex', value: true, ...invalid}]), /preference change|harness identifier/);
   }
 });

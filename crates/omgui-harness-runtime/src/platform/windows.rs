@@ -208,7 +208,8 @@ impl PrivateDir {
         self
     }
 
-    pub fn create(&self, path: &Path) -> io::Result<()> {
+    pub fn create<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        let path = path.as_ref();
         if !path.is_absolute() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "private directory path is not absolute"));
         }
@@ -631,7 +632,7 @@ mod tests {
     fn temp_parent_writable_by_everyone_is_refused() {
         let root = temp_root();
         let parent = shared_parent(&root, FILE_DELETE_CHILD);
-        let error = PrivateDir::new().recursive(true).create(&parent.join("private")).unwrap_err();
+        let error = PrivateDir::new().recursive(true).create(parent.join("private")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "ancestor is mutable by another principal");
         assert!(verify_private_dir(&parent, false).is_err());
@@ -641,7 +642,7 @@ mod tests {
     fn temp_parent_where_everyone_may_only_add_subdirectories_is_accepted() {
         let root = temp_root();
         let parent = shared_parent(&root, FILE_ADD_SUBDIRECTORY);
-        PrivateDir::new().recursive(true).create(&parent.join("private")).unwrap();
+        PrivateDir::new().recursive(true).create(parent.join("private")).unwrap();
         verify_private_dir(&parent.join("private"), false).unwrap();
     }
 
