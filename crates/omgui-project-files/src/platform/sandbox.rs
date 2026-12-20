@@ -1,5 +1,6 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::io;
+use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 const PROFILE: &CStr = c"(version 1)
@@ -33,4 +34,32 @@ pub fn confine(root: &CStr) -> io::Result<()> {
         reason
     };
     Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+}
+
+pub fn close_inherited_descriptors() -> io::Result<()> {
+    for entry in open_descriptors()? {
+        if entry.proc_fd > 2 && unsafe { libc::close(entry.proc_fd) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn open_descriptors() -> io::Result<Vec<libc::proc_fdinfo>> {
+    let mut capacity = 64;
+    loop {
+        let mut entries = Vec::<libc::proc_fdinfo>::with_capacity(capacity);
+        let bytes = c_int::try_from(capacity * size_of::<libc::proc_fdinfo>())
+            .map_err(|_| io::Error::other("too many open descriptors to list"))?;
+        let filled = unsafe {
+            libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, entries.as_mut_ptr().cast(), bytes)
+        };
+        let Ok(filled @ 1..) = usize::try_from(filled) else { return Err(io::Error::last_os_error()) };
+        let listed = filled / size_of::<libc::proc_fdinfo>();
+        if listed < capacity {
+            unsafe { entries.set_len(listed) };
+            return Ok(entries);
+        }
+        capacity *= 2;
+    }
 }
