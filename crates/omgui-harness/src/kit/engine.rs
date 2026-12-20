@@ -262,26 +262,19 @@ impl<M: Send + 'static> Engine<M> {
         self.shared.with(f)
     }
 
-    /// Re-resolve the adapter's delegation qualification from this handshake's agent info.
-    pub fn record_qualification(&self, info: &Json) -> crate::qualification::Qualification {
+    /// Re-resolve the adapter's delegation qualification and per-level support from this handshake's agent info.
+    pub fn record_qualification(&self, info: &Json) -> (crate::qualification::Qualification, Option<DelegationSupport>) {
         let resolved = match self.shared.dialect.qualify {
             Some(qualify) => qualify(&self.shared.executable, info).unwrap_or_else(|| crate::qualification::Qualification::Unavailable("target_access_unsupported".into())),
             None => crate::qualification::Qualification::Unavailable("target_access_unsupported".into()),
         };
         *self.shared.qualification.locked() = Some(resolved.clone());
-        if let Some(support) = self.shared.dialect.support {
-            *self.shared.support.locked() = Some(support(&self.shared.executable, info));
-        }
-        resolved
-    }
-
-    /// The delegation support resolved from this handshake, when the dialect provides it.
-    pub fn record_support(&self, info: &Json) -> Option<DelegationSupport> {
-        self.shared.dialect.support.map(|support| {
+        let support = self.shared.dialect.support.map(|support| {
             let resolved = support(&self.shared.executable, info);
             *self.shared.support.locked() = Some(resolved.clone());
             resolved
-        })
+        });
+        (resolved, support)
     }
 
     pub fn feed(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<Vec<Json>>) -> Result<()> {
