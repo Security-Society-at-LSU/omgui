@@ -325,7 +325,7 @@ impl Application {
         let harness = adapter.harness();
         let config = self.config().load()?;
         if !config.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
-        if matches!(harness, "claude-code" | "codex") && !adapter.launch_review(cwd)?.is_empty() {
+        if matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty() {
             return fail(Errc::PermissionDenied, "launch_review_required: start a new delegation to review repository startup files");
         }
         self.ensure_probed(adapter.as_ref()).await;
@@ -479,7 +479,9 @@ impl Application {
                 let cwd = root.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
                     .map(std::path::Path::new).unwrap_or(&config.cwd);
                 let (admitted, caveat) = self.admit_delegated(&reg.adapter, Some(grant), cwd).await?;
-                if caveat != saved_caveat {
+                // Legacy antigravity Ask journals predate caveats; migrate only when the compatibility check still admits Ask.
+                let legacy_agy_ask = saved_caveat.is_none() && harness == "antigravity" && admitted == AccessLevel::Ask && caveat.is_some();
+                if caveat != saved_caveat && !legacy_agy_ask {
                     return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
                 }
                 config.delegated_access = Some(admitted);

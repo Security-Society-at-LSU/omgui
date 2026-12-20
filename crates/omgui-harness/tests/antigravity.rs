@@ -995,7 +995,7 @@ async fn an_unverified_release_is_unverified_per_level_until_a_candidate_qualifi
         } else {
             format!("Antigravity 1.6.1 on {os}: delegated enforcement not verified")
         };
-        assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: expected }, "{level:?}");
+        assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: expected, effective: level }, "{level:?}");
     }
     assert!(support.allowed(false).is_empty());
     assert_eq!(support.allowed(true), AccessLevel::ALL);

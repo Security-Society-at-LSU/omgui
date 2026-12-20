@@ -201,7 +201,7 @@ pub struct LspBroker {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LevelStatus {
     Verified,
-    Unverified { caveat: String },
+    Unverified { caveat: String, effective: AccessLevel },
     Unsupported { reason: String },
 }
 
@@ -237,11 +237,19 @@ impl DelegationSupport {
         }).collect()
     }
 
+    /// Effective rights ceiling for a level: Unverified mappings may grant more than the nominal level (e.g. Codex Edits uses AUTO).
+    pub fn effective(&self, level: AccessLevel) -> AccessLevel {
+        match self.status(level) {
+            LevelStatus::Unverified { effective, .. } => *effective,
+            _ => level,
+        }
+    }
+
     /// Exact admission (never rounds down): Ok(Some(caveat)) for Unverified+opt_in, Ok(None) for Verified, Err(reason) otherwise.
     pub fn admit(&self, level: AccessLevel, opt_in: bool) -> Result<Option<String>, String> {
         match self.status(level) {
             LevelStatus::Verified => Ok(None),
-            LevelStatus::Unverified { caveat } if opt_in => Ok(Some(caveat.clone())),
+            LevelStatus::Unverified { caveat, .. } if opt_in => Ok(Some(caveat.clone())),
             LevelStatus::Unverified { .. } => Err(format!("{} access is unverified; enable unverified access levels in Settings to allow it", level.as_str())),
             LevelStatus::Unsupported { reason } => Err(reason.clone()),
         }

@@ -165,7 +165,7 @@ impl OpenCodeAdapter {
     }
 
     fn support_for(version: &str) -> DelegationSupport {
-        crate::qualification::support(Os::current(), HARNESS, None, Some(version), |_: AccessLevel| Some(CAVEAT.to_owned()))
+        crate::qualification::support(Os::current(), HARNESS, None, Some(version), |level: AccessLevel| Some((CAVEAT.to_owned(), level)))
     }
 
     /// Probe the owned CLI independently of any external server. Always updates the cache, including failures.

@@ -77,12 +77,12 @@ fn qualify(program: &Path, info: &Json) -> Option<crate::qualification::Qualific
 }
 
 #[cfg(feature = "opencode")]
-fn native_caveat(agent: Option<&str>, _: AccessLevel) -> Option<String> {
-    (agent == Some("opencode")).then(|| crate::opencode::CAVEAT.to_owned())
+fn native_caveat(agent: Option<&str>, level: AccessLevel) -> Option<(String, AccessLevel)> {
+    (agent == Some("opencode")).then(|| (crate::opencode::CAVEAT.to_owned(), level))
 }
 
 #[cfg(not(feature = "opencode"))]
-fn native_caveat(_: Option<&str>, _: AccessLevel) -> Option<String> {
+fn native_caveat(_: Option<&str>, _: AccessLevel) -> Option<(String, AccessLevel)> {
     None
 }
 

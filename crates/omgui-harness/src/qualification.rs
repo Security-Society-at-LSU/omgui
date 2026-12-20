@@ -179,9 +179,9 @@ fn parsed_version(harness: &str, version: &str) -> bool {
     omgui_util::exec::parse_version(version).is_some()
 }
 
-/// Central builder: profile match => Verified for profile.target levels; `native(level)` returns Some(caveat) when the harness has an
-/// implementable native mapping without evidence => Unverified{caveat}; None => Unsupported{reason}.
-pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>, native: impl Fn(AccessLevel) -> Option<String>) -> DelegationSupport {
+/// Central builder: profile match => Verified for profile.target levels; `native(level)` returns Some((caveat, effective)) when the
+/// harness has an implementable native mapping without evidence => Unverified{caveat, effective}; None => Unsupported{reason}.
+pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>, native: impl Fn(AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
     let unsupported = |reason: String| DelegationSupport(AccessLevel::ALL.map(|_| LevelStatus::Unsupported { reason: reason.clone() }));
     if os == Os::Other {
         return unsupported(format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
@@ -200,7 +200,7 @@ pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>
             return LevelStatus::Verified;
         }
         match native(level) {
-            Some(caveat) => LevelStatus::Unverified { caveat },
+            Some((caveat, effective)) => LevelStatus::Unverified { caveat, effective },
             None => LevelStatus::Unsupported { reason: unlisted.clone() },
         }
     }))
@@ -300,15 +300,15 @@ mod support_tests {
     #[test]
     fn support_never_rounds_down_and_marks_native_mappings_unverified() {
         use omgui_contracts_base::delegation::AccessLevel::*;
-        let caveat = |level: AccessLevel| (level != Full).then(|| format!("{level:?} unverified"));
+        let caveat = |level: AccessLevel| (level != Full).then(|| (format!("{level:?} unverified"), level));
         let listed = support(Os::Linux, "codex", None, Some("codex-cli 0.177.3"), caveat);
         assert_eq!(listed.status(ReadOnly), &LevelStatus::Verified);
         assert_eq!(listed.status(Ask), &LevelStatus::Verified);
-        assert_eq!(listed.status(Edits), &LevelStatus::Unverified { caveat: "Edits unverified".into() }, "levels outside profile.target use the native mapping");
+        assert_eq!(listed.status(Edits), &LevelStatus::Unverified { caveat: "Edits unverified".into(), effective: Edits }, "levels outside profile.target use the native mapping");
         assert_eq!(listed.status(Full), &LevelStatus::Verified);
         // Unlisted valid version => Unverified where a native mapping exists, no rounding down.
         let unlisted = support(Os::Linux, "codex", None, Some("codex-cli 0.178.0"), caveat);
-        assert_eq!(unlisted.status(ReadOnly), &LevelStatus::Unverified { caveat: "ReadOnly unverified".into() });
+        assert_eq!(unlisted.status(ReadOnly), &LevelStatus::Unverified { caveat: "ReadOnly unverified".into(), effective: ReadOnly });
         assert!(!unlisted.admit(ReadOnly, false).unwrap_err().is_empty());
         assert_eq!(unlisted.admit(ReadOnly, true), Ok(Some("ReadOnly unverified".into())));
         assert_eq!(unlisted.status(Full), &LevelStatus::Unsupported { reason: "Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access".into() });
@@ -317,7 +317,7 @@ mod support_tests {
         assert_eq!(unlisted.allowed(true), vec![ReadOnly, Ask, Edits]);
         // Failed/malformed/unknown identities are Unsupported without consulting native coverage.
         for (version, os) in [(None, Os::Linux), (Some(""), Os::Linux), (Some("not a version"), Os::Linux), (Some("codex-cli 0.178.0"), Os::Other)] {
-            let result = support(os, "codex", None, version, |_| Some("caveat".into()));
+            let result = support(os, "codex", None, version, |level| Some(("caveat".into(), level)));
             assert_eq!(result.allowed(true), Vec::<AccessLevel>::new(), "{version:?} {os:?}");
             assert!(result.admit(ReadOnly, true).is_err());
         }

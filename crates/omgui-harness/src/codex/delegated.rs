@@ -103,10 +103,10 @@ impl Policy {
     }
 
     /// Native Codex mappings; Edits uses AUTO, whose workspace shell commands run without approval.
-    pub fn native(version: &str, access: AccessLevel) -> Option<String> {
+    pub fn native(version: &str, access: AccessLevel) -> Option<(String, AccessLevel)> {
         Some(match access {
-            AccessLevel::Edits => "Workspace shell commands can run without approval".to_owned(),
-            _ => format!("Codex {version} on {}: delegated enforcement not verified", crate::target::platform_name()),
+            AccessLevel::Edits => ("Workspace shell commands can run without approval".to_owned(), AccessLevel::Full),
+            _ => (format!("Codex {version} on {}: delegated enforcement not verified", crate::target::platform_name()), access),
         })
     }
 

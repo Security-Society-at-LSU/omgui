@@ -1924,6 +1924,7 @@ async fn claude_unverified_levels_require_opt_in_and_malformed_versions_are_unsu
     for level in AccessLevel::ALL {
         assert_eq!(support.status(level), &LevelStatus::Unverified {
             caveat: format!("Claude Code 2.2.0 (Claude Code) on {}: delegated enforcement not verified", if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "MacOS" } else { "Linux" }),
+            effective: level,
         }, "{level:?}");
     }
     assert!(adapter.delegation_access().is_empty());

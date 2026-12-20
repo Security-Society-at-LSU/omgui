@@ -427,7 +427,7 @@ async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
     adapter.availability().await;
     let support = adapter.delegation_support();
     assert_eq!(support.status(AccessLevel::Edits), &LevelStatus::Unverified {
-        caveat: "Workspace shell commands can run without approval".into(),
+        caveat: "Workspace shell commands can run without approval".into(), effective: AccessLevel::Full,
     });
     assert_eq!(support.status(AccessLevel::ReadOnly), &LevelStatus::Verified);
     let cfg = SessionConfig {
@@ -471,7 +471,7 @@ async fn delegated_codex_unverified_and_malformed_versions_are_classified() {
     adapter.availability().await;
     let support = adapter.delegation_support();
     for level in AccessLevel::ALL {
-        assert!(matches!(support.status(level), LevelStatus::Unverified { caveat } if !caveat.is_empty()), "{level:?}");
+        assert!(matches!(support.status(level), LevelStatus::Unverified { caveat, .. } if !caveat.is_empty()), "{level:?}");
     }
     assert!(support.admit(AccessLevel::Edits, false).is_err());
     assert_eq!(support.admit(AccessLevel::Edits, true).unwrap(), Some("Workspace shell commands can run without approval".into()));

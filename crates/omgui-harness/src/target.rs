@@ -44,7 +44,7 @@ impl Probe {
         }
     }
 
-    pub(crate) fn support(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<String>) -> DelegationSupport {
+    pub(crate) fn support(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
         match self.state() {
             ProbeState::Unprobed => DelegationSupport::unsupported("not probed"),
             ProbeState::Failed(reason) => DelegationSupport::unsupported(&reason),
@@ -54,7 +54,7 @@ impl Probe {
     }
 
     /// Why this harness cannot be delegated to, when known: a failed probe, a malformed version or an unrecognized OS.
-    pub(crate) fn reason(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<String>) -> Option<String> {
+    pub(crate) fn reason(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> Option<String> {
         match self.state() {
             ProbeState::Unprobed if !probeable() =>
                 crate::qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
@@ -107,7 +107,7 @@ async fn version_line(exe: &Path) -> Result<String> {
     String::from_utf8(output.stdout).map_err(|_| omgui_util::error::err(Errc::Parse, "Invalid CLI version output"))
 }
 
-pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<String>) -> Result<()> {
+pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> Result<()> {
     let Some(grant) = config.delegated_access else { return Ok(()) };
     let exe = exec::which(config.executable.as_deref().unwrap_or(default))
         .ok_or_else(|| omgui_util::error::err(Errc::NotFound, format!("{harness} executable not found")))?;

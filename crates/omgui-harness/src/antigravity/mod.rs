@@ -115,8 +115,8 @@ pub fn support(os: crate::qualification::Os, version: &str) -> DelegationSupport
     crate::qualification::support(os, HARNESS, None, Some(version), |level| {
         if !delegable { return None; }
         Some(match level {
-            AccessLevel::Full => format!("Antigravity {version} on {os_name}: native auto mode may run commands beyond OMGUI's allowlist; not verified"),
-            _ => format!("Antigravity {version} on {os_name}: delegated enforcement not verified"),
+            AccessLevel::Full => (format!("Antigravity {version} on {os_name}: native auto mode may run commands beyond OMGUI's allowlist; not verified"), AccessLevel::Full),
+            _ => (format!("Antigravity {version} on {os_name}: delegated enforcement not verified"), level),
         })
     })
 }

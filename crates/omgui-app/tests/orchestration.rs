@@ -522,10 +522,10 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
         "access": ["read-only", "ask"],
         "allow_unverified": false,
         "levels": [
-            {"level": "read-only", "status": "verified"},
-            {"level": "ask", "status": "verified"},
-            {"level": "edits", "status": "verified"},
-            {"level": "full", "status": "verified"},
+            {"level": "read-only", "status": "verified", "effective": "read-only"},
+            {"level": "ask", "status": "verified", "effective": "ask"},
+            {"level": "edits", "status": "verified", "effective": "edits"},
+            {"level": "full", "status": "verified", "effective": "full"},
         ],
         "models": [],
     }]));
@@ -1159,4 +1159,144 @@ outcomes = ['ok']
     assert!(app.binding(&root).is_none());
     assert!(app.snapshot(&root).is_ok());
     tokio::time::timeout(Duration::from_secs(4), app.shutdown()).await.expect("stop the fake OMP lead").unwrap();
+}
+
+#[tokio::test]
+async fn unverified_mapping_effective_rights_are_bounded_by_caller_ceiling() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    // Codex Edits uses AUTO (effective Full) and is Unverified.
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
+        LevelStatus::Unverified { caveat: "shell can run".into(), effective: AccessLevel::Full }, LevelStatus::Verified]);
+    app.register_adapter(Arc::new(ScriptedAdapter::new("codex").with_delegation_support(support)), &[]);
+    app.config().edit(|config| {
+        config.interop.allow("codex", false, true);
+        config.interop.allow_unverified("codex", true);
+    }).unwrap();
+    app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(),
+        approval_mode: Some("write".into()), ..Default::default() }).await.unwrap();
+    let Some(Reply::Capabilities(caps)) = app.interop("parent", Operation::Capabilities).await else { panic!("no capabilities") };
+    let target = caps["targets"].as_array().unwrap().iter().find(|target| target["harness"] == "codex").unwrap();
+    assert_eq!(target["access"], json!(["read-only", "ask"]), "Edits (effective full) is not offered to an Edits caller");
+    assert_eq!(target["levels"][2], json!({"level":"edits","status":"unverified","effective":"full","caveat":"shell can run"}));
+    let args = json!({"harness":"codex", "task":"Edit a file", "access":"edits"});
+    running_call(&app, "parent", "delegate", &args);
+    assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("access_escalation_denied")));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let agy = DelegationSupport([
+        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::ReadOnly },
+        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::Ask },
+        LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() },
+    ]);
+    let target = ScriptedAdapter::new("antigravity").with_delegation_support(agy)
+        .capabilities(Capabilities::builder().host_tools().build());
+    app.register_adapter(Arc::new(target.clone()), &[]);
+    app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
+    start(&app, dir.path(), "parent").await;
+    let args = json!({"harness":"antigravity", "task":"Inspect the orchard", "access":"ask"});
+    running_call(&app, "parent", "delegate", &args);
+    let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await
+        .expect("compatibility Ask admits without opt-in");
+    let result = tokio::time::timeout(Duration::from_secs(4), updates.wait_for(terminal)).await.unwrap().unwrap().clone();
+    assert_eq!(result["status"], "done", "{result}");
+    let seen = target.seen();
+    let launch = seen.configs.last().unwrap();
+    assert!(launch.allow_unverified, "interop preparation must not clear an admitted caveat's opt-in");
+    assert_eq!(launch.delegated_caveat.as_deref(), Some("auto may execute"));
+    assert!(launch.mcp_servers.is_empty() && launch.host_tools.is_empty(), "an admitted caveat strips session tools");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_antigravity_ask_journal_resumes_and_records_its_caveat() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let agy = DelegationSupport([
+        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::ReadOnly },
+        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::Ask },
+        LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() },
+    ]);
+    app.register_adapter(Arc::new(ScriptedAdapter::new("antigravity").with_delegation_support(agy)), &[]);
+    app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
+    let writer = app.library().create("legacy").unwrap().writer;
+    let attrs = [
+        (attr::ID, Value::from("legacy")), (attr::HARNESS, Value::from("antigravity")), (attr::NODE, Value::from(app.node())),
+        (attr::CWD, Value::from(dir.path().to_string_lossy().as_ref())), (attr::CREATED, Value::from(1_i64)),
+        (attr::DELEGATED_ACCESS, Value::from("ask")),
+    ];
+    writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
+    app.library().close("legacy").unwrap();
+    app.resume("legacy", SessionConfig::default()).await.unwrap();
+    let dom = app.snapshot("legacy").unwrap();
+    assert_eq!(dom.root().unwrap().str_attr(attr::DELEGATED_ACCESS_CAVEAT), Some("auto may execute"));
+    app.close("legacy", false).await.unwrap();
+    app.resume("legacy", SessionConfig::default()).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn opencode_startup_files_fail_without_an_approval_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let target = ScriptedAdapter::new("opencode").with_delegation_access(&[AccessLevel::ReadOnly])
+        .with_launch_review(vec![LaunchReviewFile { level: 0, path: "opencode.json".into(), content: "{}".into() }]);
+    app.register_adapter(Arc::new(target), &[]);
+    app.config().edit(|config| config.interop.allow("opencode", false, true)).unwrap();
+    start(&app, dir.path(), "parent").await;
+    let args = json!({"harness":"opencode", "task":"Inspect the orchard", "access":"read-only"});
+    running_call(&app, "parent", "delegate", &args);
+    assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("launch_review_required")));
+    let dom = app.snapshot("parent").unwrap();
+    assert!(!dom.iter().any(|node| node.is_waiting_approval()), "no approval card for a launch that refuses startup files");
+    app.shutdown().await.unwrap();
+}
+
+struct PathRestore(Option<std::ffi::OsString>);
+impl Drop for PathRestore {
+    fn drop(&mut self) {
+        // SAFETY: this test owns the process PATH override for its duration and restores it on drop.
+        unsafe { match self.0.take() { Some(value) => std::env::set_var("PATH", value), None => std::env::remove_var("PATH") } }
+    }
+}
+
+#[tokio::test]
+async fn app_registration_detects_path_opencode_as_an_owned_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    std::fs::write(bin.join("opencode.cmd"), "@echo off\r\nif \"%~1\"==\"--version\" echo 1.19.6\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = bin.join("opencode");
+        std::fs::write(&exe, "#!/bin/sh\necho 1.19.6\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let saved = std::env::var_os("PATH");
+    let mut path = std::ffi::OsString::from(&bin);
+    if let Some(saved) = &saved { path.push(";"); path.push(saved); }
+    // SAFETY: serialized by the test's own PATH guard; other tests keep the original PATH entries.
+    unsafe { std::env::set_var("PATH", &path) };
+    let _restore = PathRestore(saved);
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let app = Application::open_local(data, NodeKey([1; 32]), "test-node".into()).unwrap();
+    app.refresh_harnesses().unwrap();
+    let adapter = app.adapter("opencode").expect("opencode registered");
+    assert_eq!(adapter.interop_restriction(), None, "PATH-installed OpenCode is an owned adapter, not external-only");
+    assert_eq!(adapter.delegation_reason(), None);
+    assert!(adapter.can_be_delegation_target(), "owned OpenCode can become a delegation target");
+    adapter.ensure_capabilities().await;
+    assert!(!adapter.delegation_support().allowed(true).is_empty(), "the discovered CLI qualifies for unverified delegation");
+    app.shutdown().await.unwrap();
 }

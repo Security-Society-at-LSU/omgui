@@ -620,11 +620,12 @@ pub(crate) fn handle(app: &mut Runtime, request: Request, probe_targets: bool) -
                 let targets: Vec<_> = app.available_targets().filter(|(id, _, _)| policy.target(id)).filter_map(|(id, models, adapter)| {
                     let support = adapter.delegation_support();
                     let setting = policy.allow_unverified_levels(id);
-                    let levels: Vec<_> = selectable(&support, id, setting).into_iter().filter(|level| *level <= access).map(AccessLevel::as_str).collect();
+                    let levels: Vec<_> = selectable(&support, id, setting).into_iter()
+                        .filter(|&level| level <= access && support.effective(level) <= access).map(AccessLevel::as_str).collect();
                     let statuses: Vec<_> = AccessLevel::ALL.into_iter().map(|level| match support.status(level) {
-                        LevelStatus::Verified => json!({"level": level.as_str(), "status": "verified"}),
-                        LevelStatus::Unverified { caveat } => json!({"level": level.as_str(), "status": "unverified", "caveat": caveat}),
-                        LevelStatus::Unsupported { reason } => json!({"level": level.as_str(), "status": "unsupported", "reason": reason}),
+                        LevelStatus::Verified => json!({"level": level.as_str(), "status": "verified", "effective": level.as_str()}),
+                        LevelStatus::Unverified { caveat, effective } => json!({"level": level.as_str(), "status": "unverified", "effective": effective.as_str(), "caveat": caveat}),
+                        LevelStatus::Unsupported { reason } => json!({"level": level.as_str(), "status": "unsupported", "effective": level.as_str(), "reason": reason}),
                     }).collect();
                     (!levels.is_empty()).then(|| json!({
                         "harness": id, "access": levels, "allow_unverified": setting,
@@ -717,26 +718,20 @@ pub(crate) fn selectable(support: &DelegationSupport, harness: &str, setting: bo
 }
 
 /// Exact admission for an explicit or saved grant; an unspecified request picks the highest
-/// default-eligible (Verified) level at or below the caller ceiling, falling back to an opt-in level.
+/// default-eligible (Verified or compatibility Ask) level at or below the caller ceiling, regardless of opt-in.
+/// The caller ceiling also bounds effective rights (an Unverified mapping may grant more than its nominal level).
 pub(crate) fn select_level(support: &DelegationSupport, harness: &str, setting: bool, requested: Option<AccessLevel>, limit: AccessLevel)
     -> Result<(AccessLevel, Option<String>), &'static str>
 {
     if let Some(level) = requested {
-        if level > limit { return Err("access_escalation_denied"); }
+        if level > limit || support.effective(level) > limit { return Err("access_escalation_denied"); }
         let opt_in = opt_in_for(support, harness, level, setting);
         return support.admit(level, opt_in).map(|caveat| (level, caveat)).map_err(|_| "target_access_unsupported");
     }
-    if let Some(level) = AccessLevel::ALL.into_iter().filter(|&level| level <= limit && matches!(support.status(level), LevelStatus::Verified)).max() {
-        return Ok((level, None));
-    }
-    for level in AccessLevel::ALL.into_iter().rev().filter(|&level| level <= limit) {
-        if opt_in_for(support, harness, level, setting)
-            && let Ok(caveat) = support.admit(level, true)
-        {
-            return Ok((level, caveat));
-        }
-    }
-    Err("target_access_unsupported")
+    AccessLevel::ALL.into_iter().rev()
+        .filter(|&level| level <= limit && support.effective(level) <= limit)
+        .find_map(|level| support.admit(level, opt_in_for(support, harness, level, false)).ok().map(|caveat| (level, caveat)))
+        .ok_or("target_access_unsupported")
 }
 
 fn mark_board_join(app: &mut Runtime, parent: &str, args: &Delegate, id: &str) {
@@ -891,7 +886,9 @@ fn start_job(
         let root = dom.root().ok_or("parent_not_active")?;
         let limit = if graph { access_cap.min(run_source_access(app, parent_id, dom, root, native_mode.as_deref())) } else { access_cap };
         let (access, caveat) = select_level(&support, &args.harness, setting, requested, limit)?;
-        if let Some(saved) = &saved_caveat && *saved != caveat { return Err("target_access_unsupported"); }
+        let legacy_agy_ask = saved_caveat.as_ref().is_some_and(Option::is_none)
+            && args.harness == "antigravity" && access == AccessLevel::Ask && caveat.is_some();
+        if let Some(saved) = &saved_caveat && *saved != caveat && !legacy_agy_ask { return Err("target_access_unsupported"); }
         validate(args)?;
         let call = match launch {
             Launch::Resume(id, call) => {
@@ -954,6 +951,12 @@ fn start_job(
     let prompt = Prompt { text, by: if graph { "jam" } else { "delegate" }.into(), ..Default::default() };
     let review = child_launch_review(adapter.as_ref(), &config.cwd, access)?;
     let decision = (!review.is_empty()).then(|| launch_review::raise(app, &writer, parent_id, &args.harness, &review)).transpose()?;
+    if resume.is_some() && let Some(caveat) = caveat.as_deref()
+        && saved_caveat.as_ref().is_some_and(Option::is_none)
+        && let Some(job) = writer.with_dom(|dom| task_job(dom, &id).map(|job| job.id))
+    {
+        let _ = writer.commit(Draft::set(job, attr::DELEGATED_ACCESS_CAVEAT, caveat));
+    }
     let (job, updates, delivery) = if resume.is_some() {
         let child = app.state.interop.live.get_mut(&id).expect("a queued delegation owns its job");
         child.queued_delegate = false;
@@ -1281,7 +1284,9 @@ fn child_launch_review(adapter: &dyn omgui_contracts_harness::Adapter, cwd: &Pat
         omgui_harness::antigravity::check_read_only_startup(cwd).map_err(|_| "read_only_startup_files")?;
         return Ok(Vec::new());
     }
-    adapter.launch_review(cwd).map_err(|_| "launch_review_failed")
+    let files = adapter.launch_review(cwd).map_err(|_| "launch_review_failed")?;
+    if adapter.harness() == "opencode" && !files.is_empty() { return Err("launch_review_required"); }
+    Ok(files)
 }
 
 struct Spawn {

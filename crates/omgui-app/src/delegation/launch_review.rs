@@ -139,7 +139,9 @@ fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static 
     } else {
         caller_access(app, &pending.parent, Some(&config))?
     };
-    if pending.config.delegated_access.is_some_and(|grant| grant > access) { return Err("access_escalation_denied"); }
+    if pending.config.delegated_access.is_some_and(|grant| grant > access || pending.adapter.delegation_support().effective(grant) > access) {
+        return Err("access_escalation_denied");
+    }
     if policy.max_live == 0 || !graph && policy.max_children == 0 { return Err("too_many_children_disabled"); }
     check_capacity(app, &pending.parent, id, policy, graph)?;
     if pending.checkout.is_none() && !pending.adapter.launch_review(&pending.config.cwd)

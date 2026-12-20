@@ -173,7 +173,7 @@ async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
 fn exact_admission_never_rounds_down_explicit_grants() {
     use omgui_contracts_harness::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
-    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into() }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
     // Explicit Unverified is rejected when opt-in is off, never rounded down to ReadOnly.
     assert_eq!(select_level(&support, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
     // Opt-in admits Unverified with its caveat.
@@ -185,16 +185,53 @@ fn exact_admission_never_rounds_down_explicit_grants() {
     // Unspecified picks highest Verified at/below the ceiling, never an opt-in level.
     assert_eq!(select_level(&support, "codex", true, None, Full).unwrap(), (Full, None));
     assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (ReadOnly, None));
-    let unverified_only = DelegationSupport([LevelStatus::Unverified { caveat: "c".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }]);
+    let unverified_only = DelegationSupport([LevelStatus::Unverified { caveat: "c".into(), effective: ReadOnly }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }]);
     assert_eq!(select_level(&unverified_only, "agy", false, None, Full).unwrap_err(), "target_access_unsupported");
-    assert_eq!(select_level(&unverified_only, "agy", true, None, Full).unwrap(), (ReadOnly, Some("c".into())));
+    assert_eq!(select_level(&unverified_only, "agy", true, None, Full).unwrap_err(), "target_access_unsupported", "opt-in never widens an omitted grant");
+}
+
+#[test]
+fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use AccessLevel::*;
+    // Codex Edits uses AUTO, which runs workspace shell commands without approval: effective Full.
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
+        LevelStatus::Unverified { caveat: "shell".into(), effective: Full }, LevelStatus::Verified]);
+    assert_eq!(support.effective(Edits), Full);
+    assert_eq!(support.effective(Ask), Ask);
+    // An Edits-capped caller cannot admit Codex Edits even with opt-in.
+    assert_eq!(select_level(&support, "codex", true, Some(Edits), Edits).unwrap_err(), "access_escalation_denied");
+    assert_eq!(select_level(&support, "codex", false, Some(Edits), Edits).unwrap_err(), "access_escalation_denied");
+    // Omitted access at an Edits cap picks Ask, never the wider-effective Edits.
+    assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (Ask, None));
+    // Full caller authority admits the mapping.
+    assert_eq!(select_level(&support, "codex", true, Some(Edits), Full).unwrap(), (Edits, Some("shell".into())));
+}
+
+#[test]
+fn omitted_access_never_escalates_through_opt_in() {
+    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use AccessLevel::*;
+    // agy >= 1.5.25 unverified: ReadOnly/Ask/Edits/Full native mappings, Ask is the compatibility level.
+    let agy = DelegationSupport([
+        LevelStatus::Unverified { caveat: "c".into(), effective: ReadOnly },
+        LevelStatus::Unverified { caveat: "c".into(), effective: Ask },
+        LevelStatus::Unverified { caveat: "c".into(), effective: Edits },
+        LevelStatus::Unverified { caveat: "c".into(), effective: Full },
+    ]);
+    for setting in [false, true] {
+        assert_eq!(select_level(&agy, "antigravity", setting, None, Full).unwrap(), (Ask, Some("c".into())),
+            "omitted access picks compatibility Ask regardless of opt-in ({setting})");
+    }
+    assert_eq!(select_level(&agy, "antigravity", false, Some(Full), Full).unwrap_err(), "target_access_unsupported");
+    assert_eq!(select_level(&agy, "antigravity", true, Some(Full), Full).unwrap(), (Full, Some("c".into())));
 }
 
 #[test]
 fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
     use omgui_contracts_harness::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
-    let agy = DelegationSupport([LevelStatus::Unverified { caveat: "auto may execute".into() }, LevelStatus::Unverified { caveat: "auto may execute".into() }, LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() }]);
+    let agy = DelegationSupport([LevelStatus::Unverified { caveat: "auto may execute".into(), effective: ReadOnly }, LevelStatus::Unverified { caveat: "auto may execute".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() }]);
     // Without opt-in only the Ask compatibility exception is admitted, marked Unverified.
     assert_eq!(select_level(&agy, "antigravity", false, Some(Ask), Full).unwrap(), (Ask, Some("auto may execute".into())));
     assert_eq!(select_level(&agy, "antigravity", false, Some(ReadOnly), Full).unwrap_err(), "target_access_unsupported");

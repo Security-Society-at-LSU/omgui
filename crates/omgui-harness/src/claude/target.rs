@@ -19,8 +19,8 @@ pub(super) fn inherit(config: &mut SessionConfig, dom: &Dom) -> Result<()> {
 }
 
 /// Native Claude permission modes for the requested level; every restricted flag remains enforced by `settings`/`add_args`.
-pub(super) fn native(version: &str, _grant: AccessLevel) -> Option<String> {
-    Some(format!("Claude Code {version} on {}: delegated enforcement not verified", crate::target::platform_name()))
+pub(super) fn native(version: &str, grant: AccessLevel) -> Option<(String, AccessLevel)> {
+    Some((format!("Claude Code {version} on {}: delegated enforcement not verified", crate::target::platform_name()), grant))
 }
 
 pub(super) fn prepare(config: &mut SessionConfig, grant: AccessLevel) -> Result<()> {

@@ -574,7 +574,7 @@ server.serve_forever()
         adapter.ensure_capabilities().await;
         let support = adapter.delegation_support();
         for level in AccessLevel::ALL {
-            assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: CAVEAT.into() }, "{level:?}");
+            assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: CAVEAT.into(), effective: level }, "{level:?}");
         }
         assert!(support.allowed(false).is_empty());
         assert_eq!(support.allowed(true), ACCESS.to_vec());
