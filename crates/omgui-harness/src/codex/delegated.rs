@@ -4,7 +4,7 @@ use omgui_contracts_harness::{LaunchReviewFile, SessionConfig};
 use omgui_util::error::fail;
 use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value as Json, json};
-use std::{fs, io::{ErrorKind, Read}, path::{Path, PathBuf}};
+use std::{fs, io::Read, path::{Path, PathBuf}};
 use tokio::process::Command;
 
 pub(super) fn launch_review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
@@ -43,14 +43,9 @@ impl Policy {
                 let Some(home) = std::env::home_dir() else { return fail(Errc::InvalidArgument, "Cannot locate Codex sign-in directory") };
                 home.join(".codex")
             };
-            match fs::symlink_metadata(native_home.join("environments.toml")) {
-                Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation cannot use configured external environments"),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            crate::target::reject_existing(
+                native_home.join("environments.toml"), Errc::Rejected, "Restricted Codex delegation cannot use configured external environments")?;
             check_native_settings(&native_home)?;
-            config.host_tools.clear();
-            config.mcp_servers.clear();
         }
         Ok(Some(Self { preset, access, cwd: config.cwd.clone(), codex_home }))
     }
@@ -106,7 +101,7 @@ impl Policy {
     pub fn native(version: &str, access: AccessLevel) -> Option<(String, AccessLevel)> {
         Some(match access {
             AccessLevel::Edits => ("Workspace shell commands can run without approval".to_owned(), AccessLevel::Full),
-            _ => (format!("Codex {version} on {}: delegated enforcement not verified", crate::target::platform_name()), access),
+            _ => (crate::qualification::unverified_caveat(super::HARNESS, version), access),
         })
     }
 
@@ -147,7 +142,24 @@ impl Policy {
     }
 }
 
+fn reject_rules(rules: &Path, found: &'static str, unsafe_dir: &'static str) -> Result<()> {
+    match fs::symlink_metadata(rules) {
+        Ok(meta) if meta.is_dir() => {
+            for entry in fs::read_dir(rules)? {
+                if entry?.path().extension().is_some_and(|ext| ext == "rules") {
+                    return fail(Errc::Rejected, found);
+                }
+            }
+            Ok(())
+        }
+        Ok(_) => fail(Errc::Rejected, unsafe_dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn check_native_settings(home: &Path) -> Result<()> {
+    const SYSTEM_CONFIG: &str = "Restricted Codex delegation does not support system Codex configuration";
     let config = home.join("config.toml");
     let unsafe_config = || fail(Errc::Rejected, "Restricted Codex delegation cannot run with this native config.toml; use a Codex home configured only for native sign-in and preferences");
     match fs::symlink_metadata(&config) {
@@ -166,29 +178,13 @@ fn check_native_settings(home: &Path) -> Result<()> {
                 "suppress_unstable_features_warning" | "check_for_update_on_startup"
             )) { return unsafe_config(); }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let rules = home.join("rules");
-    match fs::symlink_metadata(&rules) {
-        Ok(meta) if meta.is_dir() => {
-            for entry in fs::read_dir(rules)? {
-                if entry?.path().extension().is_some_and(|ext| ext == "rules") {
-                    return fail(Errc::Rejected, "Restricted Codex delegation cannot load native exec-policy rules");
-                }
-            }
-        }
-        Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation cannot use an unsafe native rules directory"),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    reject_rules(&home.join("rules"), "Restricted Codex delegation cannot load native exec-policy rules", "Restricted Codex delegation cannot use an unsafe native rules directory")?;
     #[cfg(not(windows))]
     {
-        match fs::symlink_metadata("/etc/codex") {
-            Ok(_) => fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration"),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        crate::target::reject_existing("/etc/codex", Errc::Rejected, SYSTEM_CONFIG)
     }
     #[cfg(windows)]
     {
@@ -197,30 +193,14 @@ fn check_native_settings(home: &Path) -> Result<()> {
             return fail(Errc::Rejected, "Cannot locate the system Codex configuration directory");
         };
         if crate::platform::windows::reparse_point(&system_dir) || crate::platform::windows::reparse_components(&system_dir) {
-            return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration");
+            return fail(Errc::Rejected, SYSTEM_CONFIG);
         }
         for entry in ["config.toml", "requirements.toml"] {
-            match fs::symlink_metadata(system_dir.join(entry)) {
-                Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration"),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            crate::target::reject_existing(system_dir.join(entry), Errc::Rejected, SYSTEM_CONFIG)?;
         }
-        let rules = system_dir.join("rules");
-        match fs::symlink_metadata(&rules) {
-            Ok(meta) if meta.is_dir() => {
-                for entry in fs::read_dir(&rules)? {
-                    if entry?.path().extension().is_some_and(|ext| ext == "rules") {
-                        return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration");
-                    }
-                }
-            }
-            Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation cannot use an unsafe system rules directory"),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        reject_rules(&system_dir.join("rules"), SYSTEM_CONFIG, "Restricted Codex delegation cannot use an unsafe system rules directory")?;
         if registry_value_exists(HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\OpenAI\\Codex", "RequirementsPath")? {
-            return fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration");
+            return fail(Errc::Rejected, SYSTEM_CONFIG);
         }
         Ok(())
     }

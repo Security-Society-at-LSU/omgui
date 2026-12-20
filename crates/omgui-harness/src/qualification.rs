@@ -1,6 +1,7 @@
 //! Evidence-backed delegation qualification registry: the single table every delegation gate reads.
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+use omgui_contracts_harness::{DelegationSupport, LevelStatus, SessionConfig};
+use omgui_util_api::error::{Errc, Result};
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
 
@@ -63,21 +64,6 @@ static SHIPPED: &[Profile] = &[
     Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
 ];
 
-const fn text_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() { return false; }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] { return false; }
-        i += 1;
-    }
-    true
-}
-
-const fn agent_eq(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) { (None, None) => true, (Some(a), Some(b)) => text_eq(a, b), _ => false }
-}
-
 fn display_harness(harness: &str) -> &str {
     match harness {
         "claude-code" => "Claude Code",
@@ -95,39 +81,40 @@ pub(crate) fn display_os(os: Os) -> &'static str {
 }
 
 /// The shipped profile for an exact `(os, harness, agent)` triple, ignoring version.
-pub const fn shipped(os: Os, harness: &str, agent: Option<&str>) -> Option<&'static Profile> {
-    let mut index = 0;
-    while index < SHIPPED.len() {
-        let profile = &SHIPPED[index];
-        if (profile.os as u8) == (os as u8) && text_eq(profile.harness, harness) && agent_eq(profile.agent, agent) {
-            return Some(profile);
-        }
-        index += 1;
-    }
-    None
+pub fn shipped(os: Os, harness: &str, agent: Option<&str>) -> Option<&'static Profile> {
+    SHIPPED.iter().find(|profile| profile.os == os && profile.harness == harness && profile.agent == agent)
 }
 
-/// Whether a harness has any profile (shipped or candidate) on an OS.
-pub fn supported(harness: &str, agent: Option<&str>) -> bool {
-    let os = Os::current();
-    shipped(os, harness, agent).is_some() || candidate(os, harness, agent).is_some()
+/// The unverified native delegation caveat for `harness` on the current OS.
+pub(crate) fn unverified_caveat(harness: &str, version: &str) -> String {
+    format!("{} {version} on {}: delegated enforcement not verified", display_harness(harness), display_os(Os::current()))
+}
+
+/// Exact admission for a prepared launch: returns the admitted caveat and refuses a changed status.
+pub(crate) fn admit(support: &DelegationSupport, config: &SessionConfig, level: AccessLevel) -> Result<Option<String>> {
+    let caveat = support.admit(level, config.allow_unverified)
+        .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
+    if caveat != config.delegated_caveat {
+        return omgui_util::error::fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
+    }
+    Ok(caveat)
 }
 
 pub fn qualify(harness: &str, agent: Option<&str>, version: &str) -> Qualification {
     qualify_on(Os::current(), harness, agent, version)
 }
 
+/// Candidate-first, version-filtered profile match shared by `qualify_on` and `support`.
+fn matched_profile(os: Os, harness: &str, agent: Option<&str>, version: &str) -> Option<Profile> {
+    candidate(os, harness, agent)
+        .filter(|profile| matches_version(&profile.versions, version))
+        .or_else(|| shipped(os, harness, agent).filter(|profile| matches_version(&profile.versions, version)).cloned())
+}
+
 pub fn qualify_on(os: Os, harness: &str, agent: Option<&str>, version: &str) -> Qualification {
     let version = version.trim_end_matches(['\r', '\n']);
-    if let Some(profile) = candidate(os, harness, agent)
-        && matches_version(&profile.versions, version)
-    {
+    if let Some(profile) = matched_profile(os, harness, agent, version) {
         return Qualification::Available(profile);
-    }
-    if let Some(profile) = shipped(os, harness, agent)
-        && matches_version(&profile.versions, version)
-    {
-        return Qualification::Available(profile.clone());
     }
     let name = display_harness(harness);
     let os = display_os(os);
@@ -182,18 +169,16 @@ fn parsed_version(harness: &str, version: &str) -> bool {
 /// Central builder: profile match => Verified for profile.target levels; `native(level)` returns Some((caveat, effective)) when the
 /// harness has an implementable native mapping without evidence => Unverified{caveat, effective}; None => Unsupported{reason}.
 pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>, native: impl Fn(AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
-    let unsupported = |reason: String| DelegationSupport(AccessLevel::ALL.map(|_| LevelStatus::Unsupported { reason: reason.clone() }));
     if os == Os::Other {
-        return unsupported(format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
+        return DelegationSupport::unsupported(&format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
     }
     let Some(version) = version.map(|version| version.trim_end_matches(['\r', '\n'])).filter(|version| !version.is_empty()) else {
-        return unsupported(format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
+        return DelegationSupport::unsupported(&format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
     };
     if !parsed_version(harness, version) {
-        return unsupported(format!("Could not identify the {} version", display_harness(harness)));
+        return DelegationSupport::unsupported(&format!("Could not identify the {} version", display_harness(harness)));
     }
-    let profile = candidate(os, harness, agent).filter(|profile| matches_version(&profile.versions, version))
-        .or_else(|| shipped(os, harness, agent).filter(|profile| matches_version(&profile.versions, version)).cloned());
+    let profile = matched_profile(os, harness, agent, version);
     let unlisted = format!("{} {} on {} has not been qualified for delegated access", display_harness(harness), version, display_os(os));
     DelegationSupport(AccessLevel::ALL.map(|level| {
         if profile.as_ref().is_some_and(|profile| profile.target.contains(&level)) {

@@ -1,10 +1,10 @@
 mod platform;
 pub mod account_support;
 pub mod kit;
-#[cfg(any(feature = "acp", feature = "claude", feature = "codex"))]
+#[cfg(any(feature = "acp", feature = "claude", feature = "codex", feature = "opencode"))]
 mod launch_review;
 pub mod qualification;
-#[cfg(any(feature = "claude", feature = "codex"))]
+#[cfg(any(feature = "claude", feature = "codex", feature = "opencode"))]
 mod target;
 pub mod native;
 #[cfg(any(feature = "claude", feature = "codex", feature = "omp"))]

@@ -25,7 +25,7 @@ pub(crate) const PATH_OPENER: &str = if cfg!(target_os = "macos") { "open" } els
 #[cfg(any(feature = "claude", feature = "omp"))]
 pub(crate) const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
-#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp"), unix))]
+#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp", feature = "opencode"), unix))]
 pub(crate) fn private_dir() -> std::fs::DirBuilder {
     use std::os::unix::fs::DirBuilderExt;
     let mut builder = std::fs::DirBuilder::new();
@@ -33,12 +33,12 @@ pub(crate) fn private_dir() -> std::fs::DirBuilder {
     builder
 }
 
-#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp"), windows))]
+#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp", feature = "opencode"), windows))]
 pub(crate) fn private_dir() -> windows::PrivateDir {
     windows::PrivateDir::new()
 }
 
-#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp"), not(any(unix, windows))))]
+#[cfg(all(any(feature = "claude", feature = "codex", feature = "omp", feature = "opencode"), not(any(unix, windows))))]
 pub(crate) fn private_dir() -> std::fs::DirBuilder {
     std::fs::DirBuilder::new()
 }

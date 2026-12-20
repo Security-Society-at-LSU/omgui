@@ -4,7 +4,7 @@ use omgui_core::{Dom, attr};
 use omgui_util::error::fail;
 use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value, json};
-use std::{fs, io, path::Path};
+use std::path::Path;
 
 pub(super) fn review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
     crate::launch_review::review(cwd, &[".claude/settings.json", ".claude/settings.local.json", ".mcp.json"])
@@ -20,7 +20,7 @@ pub(super) fn inherit(config: &mut SessionConfig, dom: &Dom) -> Result<()> {
 
 /// Native Claude permission modes for the requested level; every restricted flag remains enforced by `settings`/`add_args`.
 pub(super) fn native(version: &str, grant: AccessLevel) -> Option<(String, AccessLevel)> {
-    Some((format!("Claude Code {version} on {}: delegated enforcement not verified", crate::target::platform_name()), grant))
+    Some((crate::qualification::unverified_caveat(crate::claude::HARNESS, version), grant))
 }
 
 pub(super) fn prepare(config: &mut SessionConfig, grant: AccessLevel) -> Result<()> {
@@ -48,11 +48,7 @@ pub(super) fn prepare(config: &mut SessionConfig, grant: AccessLevel) -> Result<
 
 fn check_managed_settings(dir: &Path) -> Result<()> {
     for entry in ["managed-settings.json", "managed-settings.d", "managed-mcp.json"] {
-        match fs::symlink_metadata(dir.join(entry)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => return fail(Errc::Unsupported, "Claude Code delegated launches do not support local managed settings"),
-        }
+        crate::target::reject_existing(dir.join(entry), Errc::Unsupported, "Claude Code delegated launches do not support local managed settings")?;
     }
     Ok(())
 }

@@ -254,6 +254,14 @@ impl DelegationSupport {
             LevelStatus::Unsupported { reason } => Err(reason.clone()),
         }
     }
+
+    /// The first reason when every level is unsupported.
+    pub fn reason(&self) -> Option<String> {
+        match self.0.first()? {
+            LevelStatus::Unsupported { reason } if self.0[1..].iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })) => Some(reason.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]

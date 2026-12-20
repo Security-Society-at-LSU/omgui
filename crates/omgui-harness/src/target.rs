@@ -1,5 +1,5 @@
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Availability, AvailabilityStatus, DelegationSupport, LevelStatus, SessionConfig};
+use omgui_contracts_harness::{Availability, AvailabilityStatus, DelegationSupport, SessionConfig};
 use omgui_util::{exec, workload};
 use omgui_util::error::fail;
 use omgui_util_api::error::{Errc, Result};
@@ -7,7 +7,7 @@ use std::{path::Path, sync::{Arc, Mutex}};
 use tokio::process::Command;
 
 #[derive(Clone, Debug, Default)]
-enum ProbeState {
+pub(crate) enum ProbeState {
     #[default]
     Unprobed,
     Probed { version: String, profile: Option<crate::qualification::Profile> },
@@ -22,17 +22,8 @@ pub(crate) fn probeable() -> bool {
     crate::qualification::Os::current() != crate::qualification::Os::Other
 }
 
-pub(crate) fn platform_name() -> &'static str {
-    match crate::qualification::Os::current() {
-        crate::qualification::Os::Linux => "Linux",
-        crate::qualification::Os::Windows => "Windows",
-        crate::qualification::Os::Macos => "MacOS",
-        crate::qualification::Os::Other => "an unrecognized OS",
-    }
-}
-
 impl Probe {
-    fn state(&self) -> ProbeState {
+    pub(crate) fn state(&self) -> ProbeState {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
@@ -60,38 +51,40 @@ impl Probe {
                 crate::qualification::qualify(harness, None, "").unavailable().map(str::to_owned),
             ProbeState::Unprobed => None,
             ProbeState::Failed(reason) => Some(reason),
-            ProbeState::Probed { version, .. } => {
-                let support = crate::qualification::support(
-                    crate::qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level));
-                support.0.iter().find_map(|status| match status {
-                    LevelStatus::Unsupported { reason } => Some(reason.clone()),
-                    _ => None,
-                }).filter(|_| support.0.iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })))
-            }
+            ProbeState::Probed { version, .. } => crate::qualification::support(
+                crate::qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level)).reason(),
         }
     }
 
     pub(crate) async fn availability(&self, executable: &Path, harness: &str) -> Availability {
+        self.probe(executable, harness, |_, error| error.to_string()).await
+    }
+
+    /// Probe `executable --version`, caching the result; `failure` formats the diagnostic for failed probes.
+    pub(crate) async fn probe(&self, executable: &Path, harness: &str, failure: impl Fn(&Path, &std::io::Error) -> String) -> Availability {
         let Some(exe) = exec::which(executable) else {
             let reason = format!("`{}` not found", executable.display());
             *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ProbeState::Failed(reason.clone());
             return Availability::unavailable(AvailabilityStatus::NotInstalled, reason);
         };
         let version = exec::probe_cli(&exe, &["--version"], Availability::PROBE_TIMEOUT).await;
-        let state = match &version {
+        let (state, failure_detail) = match &version {
             Ok(line) => {
                 let profile = match crate::qualification::qualify(harness, None, line) {
                     crate::qualification::Qualification::Available(profile) => Some(profile),
                     crate::qualification::Qualification::Unavailable(_) => None,
                 };
-                ProbeState::Probed { version: line.trim_end_matches(['\r', '\n']).to_owned(), profile }
+                (ProbeState::Probed { version: line.trim_end_matches(['\r', '\n']).to_owned(), profile }, None)
             }
-            Err(error) => ProbeState::Failed(error.to_string()),
+            Err(error) => {
+                let reason = failure(&exe, error);
+                (ProbeState::Failed(reason.clone()), Some(reason))
+            }
         };
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
         match version {
             Ok(line) => Availability::ready(Some(exe), exec::parse_version(&line)),
-            Err(error) => Availability { executable: Some(exe), ..Availability::unavailable(AvailabilityStatus::Failed, error.to_string()) },
+            Err(_) => Availability { executable: Some(exe), ..Availability::unavailable(AvailabilityStatus::Failed, failure_detail.unwrap_or_default()) },
         }
     }
 }
@@ -117,11 +110,7 @@ pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness:
     let version = version.trim_end_matches(['\r', '\n']).to_owned();
     let support = crate::qualification::support(
         crate::qualification::Os::current(), harness, None, Some(&version), |level| native(&version, level));
-    let admitted = support.admit(grant, config.allow_unverified)
-        .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
-    if admitted != config.delegated_caveat {
-        return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
-    }
+    crate::qualification::admit(&support, config, grant)?;
     let dir = config.private_dir.as_deref().filter(|dir| dir.is_absolute())
         .ok_or_else(|| omgui_util::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
     let mut builder = crate::platform::private_dir();
@@ -142,6 +131,15 @@ pub(crate) async fn prepare(config: &mut SessionConfig, default: &Path, harness:
 fn unsafe_private_dir(dir: &Path) -> Result<()> {
     if !std::fs::symlink_metadata(dir)?.is_dir() { return fail(Errc::InvalidArgument, "Unsafe delegated session directory"); }
     Ok(())
+}
+
+/// Refuse an existing path (file, directory or symlink); only `NotFound` is accepted.
+pub(crate) fn reject_existing(path: impl AsRef<Path>, code: Errc, message: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => fail(code, message),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 const BASE_ENV: &[&str] = &[
@@ -174,6 +172,7 @@ pub(crate) fn isolate(cmd: &mut Command, config: &SessionConfig) {
 mod tests {
     use super::*;
     use crate::qualification::{Os, qualify_on};
+    use omgui_contracts_harness::LevelStatus;
 
     #[cfg(windows)]
     #[test]

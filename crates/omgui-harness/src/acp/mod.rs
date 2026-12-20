@@ -121,7 +121,7 @@ pub(crate) fn check_launch(config: &SessionConfig, start: &Start<'_>) -> Result<
 
 fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
     check_launch(config, start)?;
-    let Some(access) = config.delegated_access else { return Ok(()) };
+    if config.delegated_access.is_none() { return Ok(()); }
     if config.executable.as_deref().and_then(crate::registry::acp_agent) != Some("opencode") {
         return fail(Errc::Unsupported, "target_access_unsupported: only the OpenCode ACP agent can run delegated sessions");
     }
@@ -129,12 +129,11 @@ fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> R
     {
         crate::opencode::owned::refuse_startup_files(&config.cwd)?;
         crate::opencode::owned::configure_isolated(command, config)?;
-        let _ = access;
         Ok(())
     }
     #[cfg(not(feature = "opencode"))]
     {
-        let _ = (command, access);
+        let _ = command;
         fail(Errc::Unsupported, "target_access_unsupported")
     }
 }
@@ -195,11 +194,7 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
             }
             let (verified, unverified) = match config.delegated_access {
                 Some(access) => {
-                    let caveat = support.admit(access, config.allow_unverified)
-                        .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
-                    if caveat != config.delegated_caveat {
-                        return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
-                    }
+                    let caveat = crate::qualification::admit(&support, config, access)?;
                     (caveat.is_none(), caveat.is_some())
                 }
                 None => (false, false),

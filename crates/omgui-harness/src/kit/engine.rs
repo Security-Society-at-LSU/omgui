@@ -428,11 +428,7 @@ impl<M: Send + 'static> EngineAdapter<M> {
         let dialect = self.dialect;
         if let Some(level) = config.delegated_access {
             if let Some(support) = self.support.locked().clone() {
-                let admitted = support.admit(level, config.allow_unverified)
-                    .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
-                if admitted != config.delegated_caveat {
-                    return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
-                }
+                crate::qualification::admit(&support, config, level)?;
             } else if dialect.qualify.is_some() && dialect.delegation_access.is_empty() {
                 if let Some(crate::qualification::Qualification::Unavailable(reason)) = self.qualification.locked().as_ref() {
                     return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
@@ -577,13 +573,7 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
 
     fn delegation_reason(&self) -> Option<String> {
         if let Some(support) = self.support.locked().clone() {
-            let all_unsupported = support.0.iter().all(|status| matches!(status, LevelStatus::Unsupported { .. }));
-            return all_unsupported.then(|| {
-                support.0.into_iter().find_map(|status| match status {
-                    LevelStatus::Unsupported { reason } => Some(reason),
-                    _ => None,
-                })
-            }).flatten();
+            return support.reason();
         }
         if self.dialect.support.is_some() {
             return None;

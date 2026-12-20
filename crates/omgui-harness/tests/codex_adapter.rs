@@ -345,8 +345,7 @@ fn codex_candidate() -> omgui_harness::qualification::CandidateGuard {
 #[tokio::test]
 async fn a_candidate_profile_makes_codex_advertise_its_levels_after_probe() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 1\n").unwrap();
-    std::fs::write(dir.path().join("version"), "codex-cli 0.177.3\n").unwrap();
+    let fake = qualified_fake(dir.path(), "exit 1\n");
     let adapter = CodexAdapter::new("local").with_executable(fake.executable());
     assert!(adapter.delegation_access().is_empty());
     let _candidate = codex_candidate();

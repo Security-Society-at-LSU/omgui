@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 #[cfg(test)]
-use omgui_util_api::error::{Errc, Result};
-#[cfg(test)]
 use windows_sys::Win32::Security::SECURITY_WORLD_SID_AUTHORITY;
 #[cfg(test)]
 use windows_sys::Win32::System::SystemServices::SECURITY_WORLD_RID;
@@ -110,21 +108,16 @@ pub(crate) fn registry_value_exists(hive: HKEY, subkey: &str, name: &str) -> io:
     }
 }
 
-struct Acl(*mut ACL);
+struct Local<T>(*mut T);
 
-impl Drop for Acl {
+impl<T> Drop for Local<T> {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0.cast::<std::ffi::c_void>()) };
     }
 }
 
-struct Sd(PSECURITY_DESCRIPTOR);
-
-impl Drop for Sd {
-    fn drop(&mut self) {
-        unsafe { LocalFree(self.0.cast::<std::ffi::c_void>()) };
-    }
-}
+type Acl = Local<ACL>;
+type Sd = Local<std::ffi::c_void>;
 
 struct UserSid(Vec<usize>);
 
@@ -170,7 +163,7 @@ fn user_acl(sid: &UserSid, inheritance: u32) -> io::Result<Acl> {
     if result != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    Ok(Acl(acl))
+    Ok(Local(acl))
 }
 
 pub(crate) struct PrivateDir {
@@ -209,7 +202,6 @@ impl PrivateDir {
                     break;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if !self.recursive && part != path { return Err(error); }
                     missing.push(part);
                     if !self.recursive { break; }
                     cursor = part.parent();
@@ -287,14 +279,14 @@ impl DirHandle {
         Ok(Self(handle))
     }
 
-    fn security(&self, information: u32) -> io::Result<(PSID, Sd)> {
+    fn owner_and_dacl(&self) -> io::Result<(PSID, Sd)> {
         let mut owner: PSID = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
         let result = unsafe {
             GetSecurityInfo(
                 self.0.as_raw_handle(),
                 SE_FILE_OBJECT,
-                information,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner,
                 null_mut(),
                 null_mut(),
@@ -305,11 +297,7 @@ impl DirHandle {
         if result != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(result as i32));
         }
-        Ok((owner, Sd(descriptor)))
-    }
-
-    fn owner_and_dacl(&self) -> io::Result<(PSID, Sd)> {
-        self.security(OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
+        Ok((owner, Local(descriptor)))
     }
 
     fn replace_dacl(&self, acl: &Acl) -> io::Result<()> {
@@ -382,14 +370,6 @@ fn trusted_owner(owner: PSID, sid: &UserSid, trusted_installer: &TrustedInstalle
                 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
                 || EqualSid(owner, trusted_installer.0) != 0
         }
-}
-
-#[cfg(test)]
-pub(crate) fn check_private_dir(path: &Path) -> Result<()> {
-    verify_private_dir(path, false).map_err(|error| match error.kind() {
-        io::ErrorKind::PermissionDenied => omgui_util::error::err(Errc::InvalidArgument, format!("Unsafe delegated session directory: {}", path.display())),
-        _ => error.into(),
-    })
 }
 
 fn verify_private_dir(path: &Path, migrate: bool) -> io::Result<()> {
@@ -555,7 +535,7 @@ mod tests {
         let dir = root.path().join("private").join("nested");
         let mut builder = PrivateDir::new();
         builder.recursive(true).create(&dir).unwrap();
-        check_private_dir(&dir).unwrap();
+        verify_private_dir(&dir, false).unwrap();
     }
 
     #[test]
@@ -563,10 +543,10 @@ mod tests {
         let root = temp_root();
         let dir = root.path().join("mcp");
         std::fs::create_dir(&dir).unwrap();
-        assert!(check_private_dir(&dir).is_err(), "an inherited ACL must not pass reuse validation");
+        assert!(verify_private_dir(&dir, false).is_err(), "an inherited ACL must not pass reuse validation");
         let mut builder = PrivateDir::new();
         builder.recursive(true).migrate(true).create(&dir).unwrap();
-        check_private_dir(&dir).unwrap();
+        verify_private_dir(&dir, false).unwrap();
     }
 
     #[test]
@@ -578,7 +558,7 @@ mod tests {
             let sid = UserSid::current().unwrap();
             let handle = DirHandle::open(&dir).unwrap();
             handle.replace_dacl(&user_acl(&sid, inheritance).unwrap()).unwrap();
-            assert!(check_private_dir(&dir).is_err(), "inheritance flags {inheritance:#x} must be rejected");
+            assert!(verify_private_dir(&dir, false).is_err(), "inheritance flags {inheritance:#x} must be rejected");
         }
     }
 
@@ -590,9 +570,7 @@ mod tests {
         assert!(!handles.is_empty(), "the temp directory has existing ancestors");
     }
 
-    #[test]
-    fn temp_parent_writable_by_everyone_is_refused() {
-        let root = temp_root();
+    fn shared_parent(root: &tempfile::TempDir, everyone_rights: u32) -> PathBuf {
         let parent = root.path().join("shared");
         std::fs::create_dir(&parent).unwrap();
         let sid = UserSid::current().unwrap();
@@ -609,78 +587,41 @@ mod tests {
             TrusteeType: TRUSTEE_IS_USER,
             ptstrName: name.cast(),
         };
+        let entry = |rights: u32, trustee: TRUSTEE_W| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: rights,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: trustee,
+        };
         let entries = [
-            EXPLICIT_ACCESS_W {
-                grfAccessPermissions: FILE_ALL_ACCESS,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                Trustee: trustee(sid.ptr().cast()),
-            },
-            EXPLICIT_ACCESS_W {
-                grfAccessPermissions: FILE_DELETE_CHILD,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                Trustee: trustee(everyone.cast()),
-            },
+            entry(FILE_ALL_ACCESS, trustee(sid.ptr().cast())),
+            entry(everyone_rights, trustee(everyone.cast())),
         ];
         let mut acl = null_mut();
         assert_eq!(unsafe { SetEntriesInAclW(2, entries.as_ptr(), null(), &mut acl) }, ERROR_SUCCESS);
-        let acl = Acl(acl);
+        let acl = Local(acl);
         unsafe { FreeSid(everyone) };
         let handle = DirHandle::open(&parent).unwrap();
         handle.replace_dacl(&acl).unwrap();
+        parent
+    }
+
+    #[test]
+    fn temp_parent_writable_by_everyone_is_refused() {
+        let root = temp_root();
+        let parent = shared_parent(&root, FILE_DELETE_CHILD);
         let error = PrivateDir::new().recursive(true).create(&parent.join("private")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "ancestor is mutable by another principal");
-        assert!(check_private_dir(&parent).is_err());
+        assert!(verify_private_dir(&parent, false).is_err());
     }
 
     #[test]
     fn temp_parent_where_everyone_may_only_add_subdirectories_is_accepted() {
         let root = temp_root();
-        let parent = root.path().join("shared");
-        std::fs::create_dir(&parent).unwrap();
-        let sid = UserSid::current().unwrap();
-        let mut everyone: PSID = null_mut();
-        assert!(
-            unsafe {
-                AllocateAndInitializeSid(&SECURITY_WORLD_SID_AUTHORITY, 1, SECURITY_WORLD_RID as u32, 0, 0, 0, 0, 0, 0, 0, &mut everyone)
-            } != 0
-        );
-        let entries = [
-            EXPLICIT_ACCESS_W {
-                grfAccessPermissions: FILE_ALL_ACCESS,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: null_mut(),
-                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_USER,
-                    ptstrName: sid.ptr().cast(),
-                },
-            },
-            EXPLICIT_ACCESS_W {
-                grfAccessPermissions: FILE_ADD_SUBDIRECTORY,
-                grfAccessMode: SET_ACCESS,
-                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                Trustee: TRUSTEE_W {
-                    pMultipleTrustee: null_mut(),
-                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    TrusteeType: TRUSTEE_IS_USER,
-                    ptstrName: everyone.cast(),
-                },
-            },
-        ];
-        let mut acl = null_mut();
-        assert_eq!(unsafe { SetEntriesInAclW(2, entries.as_ptr(), null(), &mut acl) }, ERROR_SUCCESS);
-        let acl = Acl(acl);
-        unsafe { FreeSid(everyone) };
-        let handle = DirHandle::open(&parent).unwrap();
-        handle.replace_dacl(&acl).unwrap();
+        let parent = shared_parent(&root, FILE_ADD_SUBDIRECTORY);
         PrivateDir::new().recursive(true).create(&parent.join("private")).unwrap();
-        check_private_dir(&parent.join("private")).unwrap();
+        verify_private_dir(&parent.join("private"), false).unwrap();
     }
 
     #[test]
@@ -693,7 +634,7 @@ mod tests {
         assert!(status.success());
         let mut builder = PrivateDir::new();
         assert!(builder.recursive(true).migrate(true).create(&link).is_err());
-        assert!(check_private_dir(&link).is_err());
+        assert!(verify_private_dir(&link, false).is_err());
         std::fs::remove_dir(&link).unwrap();
     }
 }
