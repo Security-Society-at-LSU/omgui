@@ -906,13 +906,9 @@ fn caller_done(dom: &Dom) -> bool {
     dom.iter().filter(|node| node.kind == ElementKind::Turn).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
 }
 
-/// Text prefix of the app-injected wake message carrying a delegated child's terminal result.
-const WAKE_PREFIX: &str = "Delegated task result from the app.";
-
-/// The caller receives the child result only when the matching delegate call, or a later
-/// task_status/task_wait call for the same child, has a Result node carrying the child's terminal
-/// status and output, or a caller-session wake message injected after the delegate call carries
-/// the same child id, terminal status and output.
+/// The caller received the child result when the matching delegate call, or a later task_status/task_wait
+/// call for the same child, has a Result carrying the child's terminal status and output, or when the app
+/// acknowledged the job after delivering its result to the caller (status read or wake notice).
 fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str) -> bool {
     let expected = if state == "error" { "failed" } else { state };
     if !matches!(state, "done" | "error" | "cancelled") { return false; }
@@ -939,16 +935,7 @@ fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str
         };
         relevant && dom.children_of_kind(call.id, ElementKind::Result).next().is_some_and(|result| matches_payload(&result.text))
     });
-    if delivered { return true; }
-    let delegate_at = dom.iter().filter(|node| node.kind == ElementKind::Call && is_delegate_name(&call_name(dom, node)))
-        .map(|call| call.created).min();
-    dom.iter().any(|message| {
-        message.kind == ElementKind::Message
-            && message.str_attr(attr::ROLE) == Some("user")
-            && message.str_attr(attr::STATUS) == Some(MessageStatus::Done.as_str())
-            && delegate_at.is_none_or(|at| message.created >= at)
-            && message.text.strip_prefix(WAKE_PREFIX).and_then(|rest| rest.split_once("\n\n")).is_some_and(|(_, payload)| matches_payload(payload))
-    })
+    delivered || delegations(dom).any(|job| job.str_attr(attr::SESSION) == Some(child) && job.bool_attr(attr::RESULT_ACKNOWLEDGED) == Some(true))
 }
 
 fn caller_terminal_failure(dom: &Dom, ev: &mut CaseEvidence) -> Option<Outcome> {
