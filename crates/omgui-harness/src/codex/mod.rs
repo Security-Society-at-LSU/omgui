@@ -377,6 +377,11 @@ impl CodexSession {
                 crate::target::isolate(&mut command, &config);
                 policy.configure(&mut command);
             }
+            // Codex 0.179 on Windows resolves workspace-write to readOnly unless a sandbox backend is selected.
+            #[cfg(windows)]
+            if policy.is_none() && selected.unwrap_or(&permission::AUTO).sandbox == "workspace-write" {
+                command.args(["-c", "windows.sandbox=\"unelevated\""]);
+            }
             command.args(mcp_overrides(&config)).args(["app-server", "--listen", "stdio://"]);
             if policy.as_ref().is_some_and(delegated::Policy::restricted) {
                 command.arg("--strict-config");

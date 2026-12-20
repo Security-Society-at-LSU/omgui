@@ -29,6 +29,7 @@ Environment (from `crates/omgui-app/tests/live_delegation.rs`):
 - `OMGUI_LIVE_BIN_<HARNESS>` — CLI path override (for example `OMGUI_LIVE_BIN_CLAUDE_CODE`).
 - `OMGUI_LIVE_MODEL_<HARNESS>` — optional model for that harness.
 - `OMGUI_LIVE_REPORT` — write JSON evidence to that path and a Markdown table next to it.
+- `OMGUI_LIVE_ROOT` — parent of each case's disposable folder (default: the system temp directory). On Windows it must sit outside the user profile (whose startup files would otherwise trigger the launch review) under a directory with a protected ACL, for example `C:\omgui-live`.
 - `OMGUI_LIVE_ALLOW_FULL=1` — opt into Full access cases.
 - `OMGUI_LIVE_CANDIDATE=1` — install a candidate profile for the probed version instead of waiting for a shipped row.
 

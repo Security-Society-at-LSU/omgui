@@ -619,6 +619,27 @@ async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_ses
     }
 }
 
+#[tokio::test]
+async fn workspace_write_caller_selects_windows_sandbox_on_windows() {
+    for (selection, policy, sandbox, kind) in [
+        ("read-only", "on-request", "read-only", "readOnly"),
+        ("ask", "untrusted", "workspace-write", "workspaceWrite"),
+        ("auto", "on-request", "workspace-write", "workspaceWrite"),
+        ("full", "never", "danger-full-access", "dangerFullAccess"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let report = json!({"approvalPolicy": policy, "sandbox": {"type":kind}, "approvalsReviewer":"user"});
+        let fake = FakeProcess::install(dir.path(), &scripted_open("thread/start", report, "")).unwrap();
+        let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+        let cfg = SessionConfig { session_id: "caller-sandbox".into(), cwd: dir.path().into(), approval_mode: Some(selection.into()), ..Default::default() };
+        let session = adapter.start(cfg, Arc::new(MemorySink::new())).await.unwrap();
+        let args = fake.args();
+        let expected = cfg!(windows) && sandbox == "workspace-write";
+        assert_eq!(args.iter().any(|arg| arg == "windows.sandbox=\"unelevated\""), expected, "{selection}: {args:?}");
+        session.shutdown().await.unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_silent_codex_times_out_during_startup() {

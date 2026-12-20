@@ -62,7 +62,6 @@ impl Policy {
         }
         cmd.args(["-c", "features.hooks=false"]);
         if !self.restricted() { return; }
-        // Codex 0.179 on Windows resolves workspace-write to readOnly unless a sandbox backend is selected.
         #[cfg(windows)]
         cmd.args(["-c", "windows.sandbox=\"unelevated\""]);
         for setting in [

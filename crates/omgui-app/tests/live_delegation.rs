@@ -14,6 +14,10 @@
 //! - `OMGUI_LIVE_BIN_<HARNESS>` overrides a CLI path (for example `OMGUI_LIVE_BIN_CLAUDE_CODE`).
 //! - `OMGUI_LIVE_MODEL_<HARNESS>` optionally selects a model for that harness.
 //! - `OMGUI_LIVE_REPORT` writes JSON evidence to that path and a Markdown table next to it.
+//! - `OMGUI_LIVE_ROOT` sets the parent of each case's disposable folder (default: the system temp
+//!   directory). On Windows it must be outside the user profile, whose startup files would trigger
+//!   the launch review, and must sit under a directory with a protected ACL so the delegated
+//!   private-directory ancestry check accepts it.
 //! - `OMGUI_LIVE_ALLOW_FULL=1` opts into Full access cases.
 //! - `OMGUI_LIVE_CANDIDATE=1` installs a candidate qualification profile for the probed version.
 //!
