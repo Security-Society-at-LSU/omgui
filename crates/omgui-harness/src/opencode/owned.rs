@@ -21,6 +21,7 @@ const LISTENING: &str = "opencode server listening on ";
 const SUBDIRS: [&str; 5] = ["config", "data", "state", "cache", "tmp"];
 const TRANSIENT: [&str; 3] = ["tmp", "cache", "state"];
 pub(crate) const STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
+pub(crate) const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
 
 /// A per-session `opencode serve` process with its own credentials and private state.
 pub(super) struct OwnedServer {
@@ -270,6 +271,15 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
             return fail(Errc::Io, reason);
         }
     };
+    let unauthenticated = reqwest::Client::new()
+        .get(format!("{base}/global/health"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map(|response| response.status());
+    if !matches!(unauthenticated, Ok(reqwest::StatusCode::UNAUTHORIZED)) {
+        return fail(Errc::Protocol, "the owned OpenCode server did not require authentication");
+    }
     guard.persistent.store(true, Ordering::SeqCst);
     let client = Client::with_password(&base, &config.cwd.to_string_lossy(), &password);
     Ok(OwnedServer { client, guard, mcp: Mutex::new(Vec::new()) })

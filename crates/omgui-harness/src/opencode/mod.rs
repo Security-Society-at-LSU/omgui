@@ -28,6 +28,15 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+/// Whether an OpenCode identity enforces the startup isolation the owned launcher relies on.
+/// Malformed identities are left to qualification, which reports them.
+fn isolation_available(version: &str) -> bool {
+    let Some(parsed) = exec::parse_version(version).and_then(|parsed| semver::Version::parse(&parsed).ok()) else {
+        return true;
+    };
+    parsed.pre.is_empty() && (parsed.major, parsed.minor, parsed.patch) >= owned::MIN_ISOLATION_VERSION
+}
+
 pub const DEFAULT_URL: &str = "http://127.0.0.1:4096";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTRICTION: &str = "OpenCode shares MCP registrations by directory, not by session.";
@@ -157,15 +166,18 @@ impl OpenCodeAdapter {
         *self.probe.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = state;
     }
 
-    fn qualified(&self) -> Option<Profile> {
-        match self.probe_state() {
-            ProbeState::Probed { profile: Some(profile), .. } => Some(profile),
-            _ => None,
+    fn support_for(version: &str) -> DelegationSupport {
+        if !isolation_available(version) {
+            let (major, minor, patch) = owned::MIN_ISOLATION_VERSION;
+            return DelegationSupport::unsupported(&format!(
+                "OpenCode {version} startup isolation not available; version {major}.{minor}.{patch} or newer is required"
+            ));
         }
+        crate::qualification::support(Os::current(), HARNESS, None, Some(version), |_: AccessLevel| Some(CAVEAT.to_owned()))
     }
 
-    fn support_for(version: &str) -> DelegationSupport {
-        crate::qualification::support(Os::current(), HARNESS, None, Some(version), |_: AccessLevel| Some(CAVEAT.to_owned()))
+    fn owned_caller_qualified(&self) -> bool {
+        matches!(self.probe_state(), ProbeState::Probed { version, profile: Some(profile) } if profile.caller && isolation_available(&version))
     }
 
     /// Probe the owned CLI independently of any external server. Always updates the cache, including failures.
@@ -210,7 +222,7 @@ impl OpenCodeAdapter {
                     return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
                 }
             }
-            None => if !self.qualified().is_some_and(|profile| profile.caller) {
+            None => if !self.owned_caller_qualified() {
                 return fail(Errc::Unsupported, RESTRICTION);
             },
         }
@@ -244,6 +256,10 @@ impl OpenCodeAdapter {
             Err(error) => { if let Some(server) = &server { server.kill_now(); } return Err(error); }
         };
         if let Some(server) = &server {
+            if let Err(error) = DomWriter::new(&*sink).set(mapper.root(), mapper::X_OWNED, "true") {
+                server.kill_now();
+                return Err(error);
+            }
             if let Err(error) = register_mcp(&server.client, &config.mcp_servers).await {
                 server.kill_now();
                 return Err(error);
@@ -345,7 +361,7 @@ impl Adapter for OpenCodeAdapter {
             return &[];
         }
         match self.probe_state() {
-            ProbeState::Probed { profile: Some(profile), .. } => profile.target,
+            ProbeState::Probed { version, profile: Some(profile) } if isolation_available(&version) => profile.target,
             _ => &[],
         }
     }
@@ -387,7 +403,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn caller_restriction(&self) -> Option<&'static str> {
-        if !self.qualified().is_some_and(|profile| profile.caller) {
+        if !self.owned_caller_qualified() {
             return Some(RESTRICTION);
         }
         None
@@ -430,8 +446,15 @@ impl Adapter for OpenCodeAdapter {
         .await
     }
 
+    fn prepare_fork(&self, dom: &Dom) -> Result<Vec<omgui_core::Draft>> {
+        if dom.root().is_some_and(|root| root.attr(mapper::X_OWNED).is_some()) {
+            return fail(Errc::Unsupported, "forking an owned OpenCode session is not supported");
+        }
+        Ok(Vec::new())
+    }
+
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        if self.executable.is_some() {
+        if dom.root().is_some_and(|root| root.attr(mapper::X_OWNED).is_some()) {
             return fail(Errc::Unsupported, "forking an owned OpenCode session is not supported");
         }
         let mut mapper = resumed(dom)?;
