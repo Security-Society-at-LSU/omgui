@@ -9,7 +9,7 @@ use crate::kit::{Cmd, Dialect, Engine, Frame, Fut, JsonRpc2, Out, Probe, RpcErro
 use host::Host;
 use omgui_contracts_account::McpTransport;
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, HarnessSession, ModelSwitch, Prompt, SessionConfig, unsupported};
+use omgui_contracts_harness::{Capabilities, ContextDelivery, DelegationSupport, DeliveryError, Feature, HarnessModel, HarnessSession, ModelSwitch, Prompt, SessionConfig, unsupported};
 use omgui_core::{Dom, DomWriter, SCHEMA_VERSION, attr};
 use omgui_core_api::DecisionKind;
 use omgui_util::error::fail;
@@ -42,6 +42,7 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     new_mapper: |root, config| {
         let mut mapper = AcpMapper::new(root, config.model.clone(), Host::new(&config.cwd)?);
         mapper.delegated = config.delegated_access.is_some();
+        mapper.delegated_access = config.delegated_access;
         mapper.policy = Policy::before_setup(config);
         Ok(mapper)
     },
@@ -51,6 +52,7 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     probe: Probe::Handshake,
     delegation_access: &[],
     qualify: Some(qualify),
+    support: Some(support_info),
     launch_review: |_| Ok(Vec::new()),
 };
 
@@ -67,9 +69,6 @@ fn caps(m: Option<&AcpMapper>) -> Capabilities {
     caps
 }
 
-/// OpenCode loads plugins named by the workspace config even with project config disabled.
-const OPENCODE_STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
-
 /// Resolve the agent from the executable that was launched and the version this handshake reports.
 fn qualify(program: &Path, info: &Json) -> Option<crate::qualification::Qualification> {
     let agent = crate::registry::acp_agent(program);
@@ -77,16 +76,22 @@ fn qualify(program: &Path, info: &Json) -> Option<crate::qualification::Qualific
     Some(crate::qualification::qualify(HARNESS, agent, version))
 }
 
-/// OpenCode loads plugins named by the workspace config even in pure mode, so delegation refuses startup files.
-fn check_opencode_startup(cwd: &Path, read_only: bool) -> Result<()> {
-    for name in OPENCODE_STARTUP_FILES {
-        match std::fs::symlink_metadata(cwd.join(name)) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ if read_only => return fail(Errc::Unsupported, "read_only_startup_files: OpenCode loads repository config and plugins without asking"),
-            _ => return fail(Errc::Unsupported, "launch_review_required: this folder has OpenCode startup files; remove them before delegating"),
-        }
-    }
-    Ok(())
+#[cfg(feature = "opencode")]
+fn native_caveat(agent: Option<&str>, _: AccessLevel) -> Option<String> {
+    (agent == Some("opencode")).then(|| crate::opencode::CAVEAT.to_owned())
+}
+
+#[cfg(not(feature = "opencode"))]
+fn native_caveat(_: Option<&str>, _: AccessLevel) -> Option<String> {
+    None
+}
+
+/// Per-level delegation support for the launched ACP executable and reported version.
+/// Only OpenCode has a native per-level mapping; other agents are unsupported.
+fn support_info(program: &Path, info: &Json) -> DelegationSupport {
+    let agent = crate::registry::acp_agent(program);
+    let version = info["version"].as_str();
+    crate::qualification::support(crate::qualification::Os::current(), HARNESS, agent, version, |level| native_caveat(agent, level))
 }
 
 fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
@@ -96,10 +101,11 @@ fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> R
         _ => {
             let Some(access) = config.delegated_access else { return Ok(()) };
             if config.executable.as_deref().and_then(crate::registry::acp_agent) != Some("opencode") { return Ok(()); }
-            check_opencode_startup(&config.cwd, access == AccessLevel::ReadOnly)?;
             #[cfg(feature = "opencode")]
             {
+                crate::opencode::owned::refuse_startup_files(&config.cwd)?;
                 crate::opencode::owned::configure_isolated(command, config)?;
+                let _ = access;
                 Ok(())
             }
             #[cfg(not(feature = "opencode"))]
@@ -160,31 +166,40 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 });
             }
             let info = &init["agentInfo"];
+            let support = e.record_support(info).unwrap_or_else(|| DelegationSupport::unsupported("not supported"));
             let qualified = e.record_qualification(info);
             if agy {
                 antigravity::check_version(info["version"].as_str(), config.delegated_access.is_some())?;
             }
-            let profile = match config.delegated_access {
-                Some(access) => match qualified {
-                    crate::qualification::Qualification::Available(profile) if profile.target.contains(&access) => Some(profile),
-                    crate::qualification::Qualification::Available(_) => {
-                        return match if agy { antigravity::qualification_reason(info["version"].as_str()) } else { None } {
-                            Some(reason) => fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
-                            None => fail(Errc::Unsupported, "target_access_unsupported"),
-                        };
+            let (verified, unverified) = match config.delegated_access {
+                Some(access) => {
+                    let caveat = support.admit(access, config.allow_unverified)
+                        .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
+                    if caveat != config.delegated_caveat {
+                        return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
                     }
-                    crate::qualification::Qualification::Unavailable(reason) => return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
-                },
-                None => None,
+                    (caveat.is_none(), caveat.is_some())
+                }
+                None => (false, false),
             };
-            if !agy && profile.is_some() {
+            if unverified {
+                e.with(|m, _| {
+                    m.unverified = true;
+                    Ok(())
+                })?;
+            }
+            let profile = match qualified {
+                crate::qualification::Qualification::Available(profile) => Some(profile),
+                crate::qualification::Qualification::Unavailable(_) => None,
+            };
+            // Arm OMGUI's automatic approvals only for a verified profile with observed auto-approval evidence.
+            let policy_armed = config.delegated_access.is_some() && verified && profile.as_ref().is_some_and(|profile| profile.auto_approval);
+            if policy_armed && !agy {
                 e.with(|m, _| {
                     m.policy = Policy::for_config(config);
                     Ok(())
                 })?;
             }
-            let verified_policy = agy && profile.as_ref().is_some_and(|profile| profile.auto_approval);
-            let legacy_ask = agy && profile.as_ref().is_some_and(|profile| profile.target == antigravity::ASK_ONLY && !profile.auto_approval);
             if agy {
                 e.with(|m, _| {
                     if let Some(usage) = &mut m.usage {
@@ -205,7 +220,8 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 Ok(m.host.root().to_string_lossy().into_owned())
             })?;
             let delegated = config.delegated_access.is_some();
-            let servers = if delegated && (read_only || !agy) { Vec::new() } else { mcp_servers(config, &agent, !legacy_ask)? };
+            // Session tools are only injected into a verified Antigravity delegation outside Read-only.
+            let servers = if delegated && (read_only || !agy || !verified) { Vec::new() } else { mcp_servers(config, &agent, true)? };
             if read_only && agy { antigravity::check_read_only_startup(&config.cwd)?; }
             let mut params = json!({ "cwd": cwd, "mcpServers": servers });
             let (offered, native) = match start.native() {
@@ -228,16 +244,22 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                     (created, Some(id))
                 }
             };
-            adopt(&e, config, &offered).await.map_err(|error| omgui_util::error::err(error.code, format!("Could not start {label} (config): {}", error.message)))?;
-            if verified_policy {
-                e.with(|m, _| {
-                    if m.mode_id() == Some(ASK_MODE) && m.native.is_some() {
-                        m.policy = Policy::for_config(config);
-                    } else if read_only {
-                        return fail(Errc::Unsupported, "target_access_unsupported: could not establish default mode for a read-only Antigravity session");
+            adopt(&e, config, &offered, unverified).await.map_err(|error| omgui_util::error::err(error.code, format!("Could not start {label} (config): {}", error.message)))?;
+            if agy && let Some(access) = config.delegated_access {
+                // Every delegated Antigravity session must start in the requested native mode and stay there.
+                let wanted = antigravity_target_mode(access, unverified);
+                if e.with(|m, _| Ok(m.mode_id() == Some(wanted)))? {
+                    if policy_armed {
+                        e.with(|m, _| {
+                            m.policy = Policy::for_config(config);
+                            Ok(())
+                        })?;
                     }
-                    Ok(())
-                })?;
+                } else if read_only {
+                    return fail(Errc::Unsupported, "target_access_unsupported: could not establish default mode for a read-only Antigravity session");
+                } else {
+                    return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not establish {wanted} mode for delegated access"));
+                }
             }
             Ok(native)
         };
@@ -248,7 +270,20 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
     })
 }
 
-async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json) -> Result<()> {
+/// Native mode for a delegated Antigravity access level. Verified releases always use default mode
+/// with OMGUI's policy; unverified releases map to the closest native mode.
+fn antigravity_target_mode(access: AccessLevel, unverified: bool) -> &'static str {
+    if !unverified {
+        return ASK_MODE;
+    }
+    match access {
+        AccessLevel::ReadOnly | AccessLevel::Ask => ASK_MODE,
+        AccessLevel::Edits => "accept-edits",
+        AccessLevel::Full => "auto",
+    }
+}
+
+async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, unverified: bool) -> Result<()> {
     let (models, modes) = (&offered["models"], &offered["modes"]);
     if let Some(current) = models["currentModelId"].as_str() {
         let wanted = config.model.as_deref().filter(|wanted| *wanted != current);
@@ -272,7 +307,9 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json) ->
     }
     let delegated = config.delegated_access.is_some();
     let agy = e.harness() == antigravity::HARNESS;
-    let Some(current) = modes["currentModeId"].as_str() else { return if delegated && agy { ask_unsupported(&[]) } else { Ok(()) } };
+    let Some(current) = modes["currentModeId"].as_str() else {
+        return if delegated && agy { e.with(|_, _| mode_unsupported(&[], config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified)) } else { Ok(()) };
+    };
     let approval = config.approval_mode.as_deref().filter(|mode| {
         !delegated && e.harness() == antigravity::HARNESS && antigravity::APPROVAL_MODES.contains(mode)
     });
@@ -282,7 +319,8 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json) ->
         m.initial_mode = Some(current.to_owned());
         m.mode_changed(w, current)?;
         if delegated && agy {
-            return Ok((Some(m.modes.iter().any(|mode| mode == ASK_MODE).then(|| ASK_MODE.to_owned())), m.policy.is_read_only()));
+            let wanted = antigravity_target_mode(config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified);
+            return Ok((Some(m.modes.iter().any(|mode| mode == wanted).then(|| wanted.to_owned())), m.policy.is_read_only() && !unverified));
         }
         if delegated {
             return Ok((None, false));
@@ -296,7 +334,7 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json) ->
         Ok((config.mode.map(|mode| m.native_mode(mode)), false))
     })?;
     match target {
-        Some(None) if delegated && agy => e.with(|m, _| ask_unsupported(&m.modes)),
+        Some(None) if delegated && agy => e.with(|m, _| mode_unsupported(&m.modes, config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified)),
         Some(None) if delegated => Ok(()),
         Some(None) => Err(unsupported(HARNESS, "the configured mode")),
         Some(Some(target)) if explicit || target != current => switch_mode(e, &target).await,
@@ -306,6 +344,7 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json) ->
 
 async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
     let agy = e.harness() == antigravity::HARNESS;
+    let unverified = e.with(|m, _| Ok(agy && m.unverified))?;
     let updates = e.with(|m, _| {
         if agy && m.policy.is_read_only() && target != ASK_MODE {
             return fail(Errc::Unsupported, "read-only Antigravity cannot run outside default mode");
@@ -317,6 +356,10 @@ async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
         if agy && m.policy.is_read_only() && m.mode_updates != updates && m.mode_id() != Some(target) {
             return fail(Errc::Unsupported, "Antigravity did not stay in default mode for read-only delegation");
         }
+        // Unverified releases must confirm the switched mode with a fresh current_mode_update.
+        if unverified && (m.mode_updates == updates || m.mode_id() != Some(target)) {
+            return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not confirm the `{target}` mode for delegated access"));
+        }
         m.clamp_caller_mode(Some(target));
         m.mode_changed(w, target)
     })
@@ -326,9 +369,10 @@ fn client_action_refused(method: &str) -> bool {
     method == "fs/write_text_file" || method.starts_with("terminal/")
 }
 
-fn ask_unsupported(modes: &[String]) -> Result<()> {
+fn mode_unsupported(modes: &[String], access: AccessLevel, unverified: bool) -> Result<()> {
     let offered = if modes.is_empty() { "none".to_owned() } else { modes.join(", ") };
-    fail(Errc::Unsupported, format!("target_access_unsupported: the agent offers no ask-first `{ASK_MODE}` mode (it offers {offered})"))
+    let wanted = antigravity_target_mode(access, unverified);
+    fail(Errc::Unsupported, format!("target_access_unsupported: the agent offers no `{wanted}` mode for delegated {} access (it offers {offered})", access.as_str()))
 }
 
 async fn switch(e: &Engine<AcpMapper>, what: &str, id: &str) -> Result<Json> {

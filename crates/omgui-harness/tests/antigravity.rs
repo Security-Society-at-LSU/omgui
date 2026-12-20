@@ -121,18 +121,24 @@ async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
     use omgui_contracts_account::{McpServerSpec, McpTransport};
 
     let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
-    for (version, access, allowed) in [
-        ("1.5.29", AccessLevel::Full, Some(true)),
-        ("1.5.29", AccessLevel::ReadOnly, Some(false)),
-        ("1.6.0", AccessLevel::Ask, Some(false)),
-        ("1.6.0", AccessLevel::Edits, None),
-        ("1.6.0", AccessLevel::Full, None),
+    for (version, access, allow_unverified, allowed) in [
+        ("1.5.29", AccessLevel::Full, false, Some(true)),
+        ("1.5.29", AccessLevel::ReadOnly, false, Some(false)),
+        ("1.6.0", AccessLevel::Ask, true, Some(false)),
+        ("1.6.0", AccessLevel::Edits, false, None),
+        ("1.6.0", AccessLevel::Full, false, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &modes_script(version, modes)).unwrap();
+        let script = modes_script(version, modes).replace("< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n", DEFAULT_MODE_ACK);
+        let fake = FakeProcess::install(dir.path(), &script).unwrap();
         let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
         let mut config = delegated_config(dir.path(), &dir.path().join("private"));
         config.delegated_access = Some(access);
+        config.allow_unverified = allow_unverified;
+        if allow_unverified {
+            let _ = adapter.availability().await;
+            config.delegated_caveat = adapter.delegation_support().admit(access, true).unwrap();
+        }
         config.mcp_servers.push(McpServerSpec {
             name: "loa".into(),
             transport: McpTransport::Http {
@@ -141,9 +147,9 @@ async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
             },
         });
         let Some(allowed) = allowed else {
-            let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release refuses Edits and Full");
+            let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release refuses Edits and Full without opt-in");
             assert_eq!(error.code, Errc::Unsupported, "{version} {access:?}");
-            assert!(error.message.contains("target_access_unsupported") && error.message.contains(version) && error.message.contains("has not been qualified"), "{}", error.message);
+            assert!(error.message.contains("target_access_unsupported") && error.message.contains("unverified"), "{}", error.message);
             assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{version} {access:?}");
             continue;
         };
@@ -777,7 +783,7 @@ async fn answer_allow(session: &dyn omgui_contracts_harness::HarnessSession, sin
     session.answer(decision, answer).await.unwrap();
 }
 
-const DEFAULT_MODE_ACK: &str = "< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n";
+const DEFAULT_MODE_ACK: &str = "< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-1\",\"update\":{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"default\"}}}\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n";
 
 #[tokio::test]
 async fn read_only_approves_workspace_reads_and_denies_mutations_without_prompting() {
@@ -846,21 +852,30 @@ async fn read_only_refuses_unverified_versions_conflicting_modes_and_startup_fil
     let fake = FakeProcess::install(dir.path(), &policy_script("1.6.0", "read_file", "read", &json!({}))).unwrap();
     let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
     let error = adapter.start(config.clone(), Arc::new(WatchSink::default())).await.err().unwrap();
-    assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.6.0") && error.message.contains("has not been qualified"), "{error}");
+    assert!(error.message.contains("target_access_unsupported") && error.message.contains("unverified"), "{error}");
     assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    let mut opt_in = config.clone();
+    opt_in.allow_unverified = true;
+    opt_in.delegated_caveat = Some(antigravity::support(omgui_harness::qualification::Os::current(), "1.6.0").admit(AccessLevel::ReadOnly, true).unwrap().unwrap());
+    let session = adapter.start(opt_in.clone(), Arc::new(WatchSink::default())).await.unwrap();
+    session.shutdown().await.unwrap();
 
     let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"auto"}]}"#;
     let change = r#"< session/set_mode mode
 > {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}
 > {"jsonrpc":"2.0","id":{{mode}},"result":{}}
 "#;
-    FakeProcess::install(dir.path(), &modes_script("1.5.25", modes).replace(DEFAULT_MODE_ACK, change)).unwrap();
-    let error = adapter.start(config.clone(), Arc::new(WatchSink::default())).await.err().unwrap();
+    let verified = SessionConfig { delegated_access: Some(AccessLevel::ReadOnly), ..delegated_config(dir.path(), &dir.path().join("private")) };
+    let plain = "< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n";
+    let fake = FakeProcess::install(dir.path(), &modes_script("1.5.25", modes).replace(plain, change)).unwrap();
+    let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+    assert!(adapter.availability().await.is_ready());
+    let error = adapter.start(verified.clone(), Arc::new(WatchSink::default())).await.err().unwrap();
     assert!(error.message.contains("default mode for read-only delegation"), "{error}");
 
     std::fs::create_dir(dir.path().join(".agents")).unwrap();
     std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+    let error = adapter.start(verified, Arc::new(WatchSink::default())).await.err().unwrap();
     assert!(error.message.starts_with("read_only_startup_files"), "{error}");
 }
 
@@ -932,21 +947,28 @@ async fn full_asks_about_an_mcp_tool() {
 }
 
 #[tokio::test]
-async fn a_release_newer_than_verified_refuses_edits_and_full_and_runs_ask_strictly() {
+async fn a_release_newer_than_verified_refuses_edits_and_full_without_opt_in_and_runs_ask_strictly() {
     let dir = tempfile::tempdir().unwrap();
     let inside = dir.path().join("inside.txt");
-    for access in [AccessLevel::Edits, AccessLevel::Full] {
+    for access in [AccessLevel::ReadOnly, AccessLevel::Edits, AccessLevel::Full] {
         let fake = FakeProcess::install(dir.path(), &policy_script("1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" }))).unwrap();
         let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
         let config = SessionConfig { session_id: "child-1".into(), cwd: dir.path().to_owned(), delegated_access: Some(access), private_dir: Some(dir.path().join("private")), ..Default::default() };
         let sink = Arc::new(WatchSink::default());
-        let error = adapter.start(config, sink.clone()).await.err().expect("an unverified release is refused instead of downgraded");
+        let error = adapter.start(config, sink.clone()).await.err().expect("an unverified release needs opt-in");
         assert_eq!(error.code, Errc::Unsupported);
-        assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.6.0") && error.message.contains("has not been qualified"), "{}", error.message);
+        assert!(error.message.contains("target_access_unsupported") && error.message.contains("unverified"), "{}", error.message);
         assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "no session is created");
         assert!(sink.inner.with_dom(|dom| dom.iter().all(|node| !(node.kind == K::Ext && node.str_attr(attr::TYPE) == Some("notice")))));
     }
-    let (fake, sink, session) = policy_session(dir.path(), AccessLevel::Ask, "1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" })).await;
+    // Unverified Ask is admitted with the opt-in (the app grants it without the setting as compatibility).
+    let caveat = antigravity::support(omgui_harness::qualification::Os::current(), "1.6.0").admit(AccessLevel::Ask, true).unwrap();
+    let script = policy_script("1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" }));
+    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+    let sink = Arc::new(WatchSink::default());
+    let config = SessionConfig { session_id: "child-1".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::Ask), allow_unverified: true, delegated_caveat: caveat, private_dir: Some(dir.path().join("private")), ..Default::default() };
+    let session = adapter.start(config, sink.clone()).await.unwrap();
     session.send(omgui_contracts_harness::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
     sink.until("the permission", |dom| waiting_decision(dom).is_some()).await;
     assert!(reply(&fake, "p1").is_none(), "an unverified release asks even for a workspace write");
@@ -954,7 +976,8 @@ async fn a_release_newer_than_verified_refuses_edits_and_full_and_runs_ask_stric
 }
 
 #[tokio::test]
-async fn an_unverified_release_advertises_only_ask_until_a_candidate_qualifies_it() {
+async fn an_unverified_release_is_unverified_per_level_until_a_candidate_qualifies_it() {
+    use omgui_contracts_harness::LevelStatus;
     let _lock = CANDIDATE_LOCK.lock().await;
     use omgui_harness::qualification::{self, Os, Profile, Versions};
     let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
@@ -962,13 +985,25 @@ async fn an_unverified_release_advertises_only_ask_until_a_candidate_qualifies_i
     let fake = FakeProcess::install(dir.path(), &modes_script("1.6.1", modes)).unwrap();
     let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
     assert!(adapter.availability().await.is_ready());
-    assert_eq!(adapter.delegation_access(), &[AccessLevel::Ask], "an unverified release advertises only the legacy Ask level");
+    assert!(adapter.delegation_access().is_empty(), "an unverified release does not project as verified");
     assert!(adapter.can_be_delegation_target());
-    for access in [AccessLevel::ReadOnly, AccessLevel::Edits, AccessLevel::Full] {
+    let support = adapter.delegation_support();
+    let os = if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "MacOS" } else if cfg!(target_os = "linux") { "Linux" } else { "an unrecognized OS" };
+    for level in AccessLevel::ALL {
+        let expected = if level == AccessLevel::Full {
+            format!("Antigravity 1.6.1 on {os}: native auto mode may run commands beyond OMGUI's allowlist; not verified")
+        } else {
+            format!("Antigravity 1.6.1 on {os}: delegated enforcement not verified")
+        };
+        assert_eq!(support.status(level), &LevelStatus::Unverified { caveat: expected }, "{level:?}");
+    }
+    assert!(support.allowed(false).is_empty());
+    assert_eq!(support.allowed(true), AccessLevel::ALL);
+    for access in AccessLevel::ALL {
         let config = SessionConfig { delegated_access: Some(access), ..delegated_config(dir.path(), &dir.path().join("private")) };
-        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release handles only Ask");
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release needs opt-in");
         assert_eq!(error.code, Errc::Unsupported);
-        assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.6.1") && error.message.contains("has not been qualified"), "{}", error.message);
+        assert!(error.message.contains("target_access_unsupported") && error.message.contains("enable unverified access levels"), "{}", error.message);
         assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{access:?}");
     }
 
@@ -1105,6 +1140,115 @@ async fn run_161_case(version: &str, access: AccessLevel, workspace: &Path, perm
     (dir, fake, sink, session)
 }
 
+/// Unverified agy 1.6.1 uses the native per-level mode only with opt-in, confirms it, and never arms OMGUI policy.
+#[tokio::test]
+async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_without_omgui_policy() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let fixture = fixture_161();
+    let workspace = tempfile::tempdir().unwrap();
+    let inside = workspace.path().join("hello.txt");
+    std::fs::write(&inside, "hello world\n").unwrap();
+    let mcp_call = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "write_inside").unwrap()["toolCall"].clone();
+    let support = antigravity::support(omgui_harness::qualification::Os::current(), "1.6.1");
+    for (access, wanted_mode) in [
+        (AccessLevel::ReadOnly, "default"),
+        (AccessLevel::Ask, "default"),
+        (AccessLevel::Edits, "accept-edits"),
+        (AccessLevel::Full, "auto"),
+    ] {
+        let caveat = support.admit(access, true).unwrap();
+        let switch = format!(
+            "< session/set_mode mode\n> {{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"native-1\",\"update\":{{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"{wanted_mode}\"}}}}}}\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{mode}}}},\"result\":{{}}}}\n"
+        );
+        let mut script = acp_161_script("1.6.1", access, Some(&mcp_call));
+        // Unverified ReadOnly/Ask already start in default mode; only Edits/Full switch.
+        script = script.replace(DEFAULT_MODE_ACK, "");
+        if wanted_mode != "default" {
+            script = script.replace("< session/prompt prompt\n", &format!("{switch}< session/prompt prompt\n"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+        let sink = Arc::new(WatchSink::default());
+        let mut config = SessionConfig {
+            session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(access),
+            allow_unverified: true, delegated_caveat: caveat, private_dir: Some(dir.path().join("private")), ..Default::default()
+        };
+        config.mcp_servers.push(omgui_contracts_account::McpServerSpec {
+            name: "loa".into(),
+            transport: omgui_contracts_account::McpTransport::Http {
+                url: "http://127.0.0.1:32123/loa".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
+            },
+        });
+        let session = adapter.start(config, sink.clone()).await.unwrap();
+        let sent = fake.received();
+        let set_mode = sent.iter().find(|frame| frame["method"] == "session/set_mode").and_then(|frame| frame["params"]["modeId"].as_str());
+        assert_eq!(set_mode, (wanted_mode != "default").then_some(wanted_mode), "{access:?}");
+        let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
+        assert_eq!(new["params"]["mcpServers"], json!([]), "unverified sessions never receive session tools: {access:?}");
+        session.send(omgui_contracts_harness::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+        sink.until("the permission", |dom| waiting_decision(dom).is_some() || reply(&fake, "p1").is_some()).await;
+        session.shutdown().await.unwrap();
+    }
+}
+
+/// An unverified mode that is offered but not confirmed is refused at startup.
+#[tokio::test]
+async fn unverified_agy_1_6_1_requires_confirmation_of_the_native_mode() {
+    let _lock = CANDIDATE_LOCK.lock().await;
+    let workspace = tempfile::tempdir().unwrap();
+    let fixture = fixture_161();
+    let call = fixture["permissions"].as_array().unwrap().iter().find(|entry| entry["case"] == "edit_inside").unwrap()["toolCall"].clone();
+    let support = antigravity::support(omgui_harness::qualification::Os::current(), "1.6.1");
+    for (access, wanted_mode) in [(AccessLevel::Edits, "accept-edits"), (AccessLevel::Full, "auto")] {
+        let mut script = acp_161_script("1.6.1", access, Some(&call));
+        // The agent accepts set_mode but sends no current_mode_update.
+        script = script.replace("< session/prompt prompt\n", "< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n< session/prompt prompt\n");
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeProcess::install(dir.path(), &script).unwrap();
+        let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+        let config = SessionConfig {
+            session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(access),
+            allow_unverified: true, delegated_caveat: support.admit(access, true).unwrap(),
+            private_dir: Some(dir.path().join("private")), ..Default::default()
+        };
+        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unconfirmed mode must be refused");
+        assert_eq!(error.code, Errc::Unsupported, "{access:?}");
+        assert!(error.message.contains(wanted_mode) || error.message.contains("confirm"), "{}", error.message);
+    }
+}
+
+/// Verified agy 1.5.x keeps default mode + OMGUI policy and receives session tools for Edits/Full.
+#[tokio::test]
+async fn verified_agy_1_5_x_keeps_default_mode_and_omgui_policy() {
+    let workspace = tempfile::tempdir().unwrap();
+    let inside = workspace.path().join("hello.txt");
+    std::fs::write(&inside, "hello world\n").unwrap();
+    for access in [AccessLevel::Edits, AccessLevel::Full] {
+        let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"accept-edits"},{"id":"auto"}]}"#;
+        let mut script = modes_script("1.5.29", modes);
+        script = script.replace("< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n", "");
+        let fake = FakeProcess::install(workspace.path(), &script).unwrap();
+        let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+        let mut config = delegated_config(workspace.path(), &workspace.path().join("private"));
+        config.delegated_access = Some(access);
+        config.mcp_servers.push(omgui_contracts_account::McpServerSpec {
+            name: "loa".into(),
+            transport: omgui_contracts_account::McpTransport::Http {
+                url: "http://127.0.0.1:32123/loa".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
+            },
+        });
+        let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
+        let sent = fake.received();
+        assert!(sent.iter().all(|frame| frame["method"] != "session/set_mode"), "verified sessions already start in default mode");
+        let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
+        assert!(new["params"]["mcpServers"].as_array().unwrap().iter().any(|server| server["name"] == "loa"), "{access:?}");
+        session.shutdown().await.unwrap();
+    }
+}
+
 async fn policy_outcome(version: &str, access: AccessLevel, workspace: &Path, call: &serde_json::Value) -> String {
     let (_dir, fake, sink, session) = run_161_case(version, access, workspace, Some(call)).await;
     session.send(omgui_contracts_harness::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
@@ -1175,7 +1319,7 @@ async fn malformed_or_unqualified_1_6_1_versions_fail_closed() {
         let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
         let config = SessionConfig { session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
         let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
-        assert!(error.message.contains("has not been qualified"), "{error}");
+        assert!(error.message.contains("unverified") && error.message.contains("enable unverified access levels"), "{error}");
         assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
     }
     for version in ["1.6.1-beta", "1.06.1", ""] {

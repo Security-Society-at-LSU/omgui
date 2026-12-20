@@ -2,7 +2,7 @@ use super::ledger::{TurnLedger, insert_root};
 use super::rpc::{self, Framing, Inbound, RpcError, StdioRpc, Writer};
 use async_trait::async_trait;
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Adapter, Answer, Availability, AvailabilityStatus, Capabilities, DeliveryError, HarnessModel, HarnessSession, LaunchReviewFile, ModelSelection, Prompt, SessionConfig, SessionState, refuse_sandbox_launch, unsupported};
+use omgui_contracts_harness::{Adapter, Answer, Availability, AvailabilityStatus, Capabilities, DelegationSupport, DeliveryError, HarnessModel, HarnessSession, LaunchReviewFile, LevelStatus, ModelSelection, Prompt, SessionConfig, SessionState, refuse_sandbox_launch, unsupported};
 use omgui_core::{Dom, DomWriter, ElementKind, MemorySink, PatchSink, SessionMode, attr};
 use omgui_core_api::NodeId;
 use omgui_util::LockExt;
@@ -69,6 +69,8 @@ pub enum Probe {
 
 /// A handshake-based adapter resolves its delegation qualification from the launched executable and `initialize` agent info.
 pub type Qualify = fn(&Path, &Json) -> Option<crate::qualification::Qualification>;
+/// Per-level delegation support resolved from the same handshake identity.
+pub type Support = fn(&Path, &Json) -> DelegationSupport;
 
 #[async_trait]
 pub trait LaunchGuard: Send + Sync + 'static {
@@ -101,6 +103,7 @@ pub struct Dialect<M: 'static> {
     pub probe: Probe,
     pub delegation_access: &'static [AccessLevel],
     pub qualify: Option<Qualify>,
+    pub support: Option<Support>,
     pub launch_review: fn(&Path) -> Result<Vec<LaunchReviewFile>>,
 }
 
@@ -113,6 +116,7 @@ struct Shared<M: 'static> {
     closing: AtomicBool,
     guard: Option<Arc<dyn LaunchGuard>>,
     qualification: Arc<Mutex<Option<crate::qualification::Qualification>>>,
+    support: Arc<Mutex<Option<DelegationSupport>>>,
     executable: PathBuf,
 }
 
@@ -265,7 +269,19 @@ impl<M: Send + 'static> Engine<M> {
             None => crate::qualification::Qualification::Unavailable("target_access_unsupported".into()),
         };
         *self.shared.qualification.locked() = Some(resolved.clone());
+        if let Some(support) = self.shared.dialect.support {
+            *self.shared.support.locked() = Some(support(&self.shared.executable, info));
+        }
         resolved
+    }
+
+    /// The delegation support resolved from this handshake, when the dialect provides it.
+    pub fn record_support(&self, info: &Json) -> Option<DelegationSupport> {
+        self.shared.dialect.support.map(|support| {
+            let resolved = support(&self.shared.executable, info);
+            *self.shared.support.locked() = Some(resolved.clone());
+            resolved
+        })
     }
 
     pub fn feed(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<Vec<Json>>) -> Result<()> {
@@ -380,11 +396,12 @@ pub struct EngineAdapter<M: 'static> {
     learned: Mutex<Option<Capabilities>>,
     guard: Option<Arc<dyn LaunchGuard>>,
     qualification: Arc<Mutex<Option<crate::qualification::Qualification>>>,
+    support: Arc<Mutex<Option<DelegationSupport>>>,
 }
 
 impl<M: Send + 'static> EngineAdapter<M> {
     pub fn new(dialect: &'static Dialect<M>, program: impl Into<PathBuf>) -> Self {
-        Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None, qualification: Arc::default() }
+        Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None, qualification: Arc::default(), support: Arc::default() }
     }
 
     pub fn with_guard(mut self, guard: Arc<dyn LaunchGuard>) -> Self {
@@ -409,12 +426,20 @@ impl<M: Send + 'static> EngineAdapter<M> {
 
     async fn open(&self, config: &SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
         let dialect = self.dialect;
-        if dialect.qualify.is_some() && dialect.delegation_access.is_empty() {
-            if config.delegated_access.is_some() && let Some(crate::qualification::Qualification::Unavailable(reason)) = self.qualification.locked().as_ref() {
-                return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
+        if let Some(level) = config.delegated_access {
+            if let Some(support) = self.support.locked().clone() {
+                let admitted = support.admit(level, config.allow_unverified)
+                    .map_err(|reason| omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
+                if admitted != config.delegated_caveat {
+                    return fail(Errc::Unsupported, "target_access_unsupported: delegated access status changed");
+                }
+            } else if dialect.qualify.is_some() && dialect.delegation_access.is_empty() {
+                if let Some(crate::qualification::Qualification::Unavailable(reason)) = self.qualification.locked().as_ref() {
+                    return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
+                }
+            } else if !dialect.delegation_access.contains(&level) {
+                return fail(Errc::Unsupported, self.delegation_refusal());
             }
-        } else if config.delegated_access.is_some_and(|level| !dialect.delegation_access.contains(&level)) {
-            return fail(Errc::Unsupported, self.delegation_refusal());
         }
         let mut effective = config.clone();
         if effective.executable.is_none() { effective.executable = Some(self.program.clone()); }
@@ -438,7 +463,7 @@ impl<M: Send + 'static> EngineAdapter<M> {
         let executable = effective.executable.clone().unwrap_or_else(|| self.program.clone());
         let (link, shared) = StdioRpc::spawn_bound(cmd, dialect.framing, |writer| Arc::new(Shared {
             dialect, mapper: Mutex::new(mapper), sink, state, writer, closing: AtomicBool::new(false), guard,
-            qualification: self.qualification.clone(), executable,
+            qualification: self.qualification.clone(), support: self.support.clone(), executable,
         })).map_err(|error| super::rpc::startup_error(dialect.harness, "spawn", error))?;
         let engine = Engine { shared, link: Arc::new(link) };
         match (dialect.setup)(engine.clone(), &effective, start).await {
@@ -523,13 +548,46 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
     }
 
     fn can_be_delegation_target(&self) -> bool {
+        if let Some(support) = self.support.locked().clone() {
+            return self.interop_restriction().is_none() && !support.allowed(true).is_empty();
+        }
+        if self.dialect.support.is_some() {
+            return true;
+        }
         if self.dialect.qualify.is_some() && self.dialect.delegation_access.is_empty() && self.qualification.locked().is_none() {
             return true;
         }
         self.interop_restriction().is_none() && !self.delegation_access().is_empty()
     }
 
+    fn delegation_support(&self) -> DelegationSupport {
+        if let Some(support) = self.support.locked().clone() {
+            return support;
+        }
+        if self.dialect.support.is_some() {
+            return DelegationSupport::unsupported("not probed");
+        }
+        let levels = self.delegation_access();
+        DelegationSupport(AccessLevel::ALL.map(|level| if levels.contains(&level) {
+            LevelStatus::Verified
+        } else {
+            LevelStatus::Unsupported { reason: "not supported".into() }
+        }))
+    }
+
     fn delegation_reason(&self) -> Option<String> {
+        if let Some(support) = self.support.locked().clone() {
+            let all_unsupported = support.0.iter().all(|status| matches!(status, LevelStatus::Unsupported { .. }));
+            return all_unsupported.then(|| {
+                support.0.into_iter().find_map(|status| match status {
+                    LevelStatus::Unsupported { reason } => Some(reason),
+                    _ => None,
+                })
+            }).flatten();
+        }
+        if self.dialect.support.is_some() {
+            return None;
+        }
         match self.qualification.locked().as_ref() {
             Some(crate::qualification::Qualification::Unavailable(reason)) => Some(reason.clone()),
             Some(crate::qualification::Qualification::Available(_)) => None,

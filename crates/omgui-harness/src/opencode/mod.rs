@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 pub const DEFAULT_URL: &str = "http://127.0.0.1:4096";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTRICTION: &str = "OpenCode shares MCP registrations by directory, not by session.";
-const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
+pub(crate) const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
 const EXTERNAL_UNSUPPORTED: &str = "requires an OMGUI-owned OpenCode server";
 const AUTHORIZATION: &str = "authorization";
 

@@ -90,7 +90,7 @@ fn display_harness(harness: &str) -> &str {
     }
 }
 
-fn display_os(os: Os) -> &'static str {
+pub(crate) fn display_os(os: Os) -> &'static str {
     match os { Os::Linux => "Linux", Os::Windows => "Windows", Os::Macos => "MacOS", Os::Other => "an unrecognized OS" }
 }
 

@@ -3,7 +3,7 @@ use super::host::Host;
 use crate::antigravity::policy::{Decision, Policy, PolicyRequest};
 use crate::antigravity::usage::Recorder;
 use crate::kit::TurnLedger;
-use omgui_contracts_base::delegation::mode_access;
+use omgui_contracts_base::delegation::{AccessLevel, mode_access};
 use omgui_contracts_harness::{Answer, Prompt, SessionConfig};
 use omgui_core::schema::TEXT;
 use omgui_core::{
@@ -192,6 +192,8 @@ pub struct AcpMapper {
     scratch: Option<Scratch>,
     pub(super) usage: Option<Recorder>,
     pub(super) delegated: bool,
+    pub(super) delegated_access: Option<AccessLevel>,
+    pub(super) unverified: bool,
     pub(super) policy: Policy,
     agy: bool,
 }
@@ -199,7 +201,7 @@ pub struct AcpMapper {
 impl AcpMapper {
     pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
         let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, policy: Policy::default(), agy: false }
+        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, delegated_access: None, unverified: false, policy: Policy::default(), agy: false }
     }
 
     pub(crate) fn with_antigravity(mut self, config: &SessionConfig) -> Self {
@@ -564,7 +566,9 @@ impl AcpMapper {
             Err(e) => return Ok(vec![json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": crate::kit::jsonrpc::INVALID_PARAMS, "message": e.to_string() } })]),
         };
         let read_only = self.policy.is_read_only();
-        if read_only { request.options.retain(|option| option.kind != OptionKind::AllowAlways); }
+        if self.delegated && self.delegated_access != Some(AccessLevel::Full) {
+            request.options.retain(|option| option.kind != OptionKind::AllowAlways);
+        }
         let ours = self.native.as_deref().is_some_and(|native| request.session_id.as_deref() == Some(native));
         let established = !self.agy || self.mode_id() == Some(super::ASK_MODE);
         let decision = if ours && (!read_only || established) {

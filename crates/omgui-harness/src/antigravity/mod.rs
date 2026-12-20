@@ -3,7 +3,7 @@ use crate::acp::{self, AcpMapper};
 use crate::kit::{Dialect, Inbound, Probe, RpcError, Start, StdioRpc};
 use async_trait::async_trait;
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Availability, LaunchReviewFile, SessionConfig, unsupported};
+use omgui_contracts_harness::{Availability, DelegationSupport, LaunchReviewFile, SessionConfig, unsupported};
 use omgui_contracts_account::{CommandSpec, HarnessAccount, LoginKind, LoginStrategy, ModelSettings, SignInMethod, SignInState};
 use omgui_util::error::fail;
 use omgui_util_api::error::{Errc, Error, Result};
@@ -27,8 +27,6 @@ pub const HARNESS: &str = "antigravity";
 pub const EXECUTABLE: &str = "agy";
 pub const APPROVAL_MODES: &[&str] = &["default", "accept-edits", "auto"];
 pub(crate) const AUTH_REQUIRED: &str = "-32000";
-/// Unverified agy releases at or above the shipped floor keep a legacy Ask-only path without session tools.
-pub(crate) const ASK_ONLY: &[AccessLevel] = &[AccessLevel::Ask];
 
 pub static DIALECT: Dialect<AcpMapper> = Dialect {
     harness: HARNESS,
@@ -37,6 +35,7 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     probe: Probe::Handshake,
     delegation_access: &[],
     qualify: Some(qualify),
+    support: Some(support_info),
     launch_review,
     new_mapper: |root, config| Ok((acp::DIALECT.new_mapper)(root, config)?.with_antigravity(config)),
     resume_mapper: |dom, config| Ok((acp::DIALECT.resume_mapper)(dom, config)?.with_antigravity(config)),
@@ -96,26 +95,34 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
         }
         return Ok(());
     }
-    let minimum = verified_min();
-    let unverified = || omgui_util::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(minimum)));
+    let unverified = || omgui_util::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(DELEGATED_MIN)));
     let Some(found) = version.and_then(parse_version) else { return Err(unverified()) };
-    if found < minimum {
-        return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(minimum)));
+    if found < DELEGATED_MIN {
+        return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(DELEGATED_MIN)));
     }
     Ok(())
 }
 
-fn verified_window() -> ((u64, u64, u64), (u64, u64, u64)) {
-    let profile = crate::qualification::shipped(crate::qualification::Os::current(), "antigravity", None)
-        .expect("Antigravity has a shipped qualification profile");
-    match &profile.versions {
-        crate::qualification::Versions::Range { min, below } => (*min, *below),
-        crate::qualification::Versions::Exact(_) => ((0, 0, 0), (0, 0, 0)),
-    }
+/// Lowest agy release that can be delegated to, verified or not.
+const DELEGATED_MIN: (u64, u64, u64) = (1, 5, 25);
+
+/// Per-level support for an agy version: profile match is Verified; versions at or above the
+/// delegated floor are Unverified native mappings; versions below it are Unsupported.
+pub fn support(os: crate::qualification::Os, version: &str) -> DelegationSupport {
+    let version = version.trim();
+    let delegable = parse_version(version).is_some_and(|found| found >= DELEGATED_MIN);
+    let os_name = crate::qualification::display_os(os);
+    crate::qualification::support(os, HARNESS, None, Some(version), |level| {
+        if !delegable { return None; }
+        Some(match level {
+            AccessLevel::Full => format!("Antigravity {version} on {os_name}: native auto mode may run commands beyond OMGUI's allowlist; not verified"),
+            _ => format!("Antigravity {version} on {os_name}: delegated enforcement not verified"),
+        })
+    })
 }
 
-fn verified_min() -> (u64, u64, u64) {
-    verified_window().0
+fn support_info(_: &Path, info: &Json) -> DelegationSupport {
+    support(crate::qualification::Os::current(), info["version"].as_str().unwrap_or_default())
 }
 
 pub(crate) fn usage_verified(version: &str) -> bool {
@@ -129,30 +136,8 @@ fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
-
 fn qualify(_: &Path, info: &Json) -> Option<crate::qualification::Qualification> {
-    let version = info["version"].as_str().unwrap_or_default();
-    match crate::qualification::qualify(HARNESS, None, version) {
-        crate::qualification::Qualification::Unavailable(_) if parse_version(version).is_some_and(|found| found >= verified_min()) => {
-            Some(crate::qualification::Qualification::Available(crate::qualification::Profile {
-                harness: HARNESS,
-                agent: None,
-                os: crate::qualification::Os::current(),
-                versions: crate::qualification::Versions::Range { min: verified_min(), below: (u64::MAX, u64::MAX, u64::MAX) },
-                target: ASK_ONLY,
-                caller: true,
-                auto_approval: false,
-                usage: false,
-                evidence: "#893 unverified agy: legacy Ask-only without session tools",
-            }))
-        }
-        qualified => Some(qualified),
-    }
-}
-
-/// The registry's explanation for why a version is not qualified for the requested grant.
-pub(crate) fn qualification_reason(version: Option<&str>) -> Option<String> {
-    crate::qualification::qualify(HARNESS, None, version.unwrap_or_default()).unavailable().map(str::to_owned)
+    Some(crate::qualification::qualify(HARNESS, None, info["version"].as_str().unwrap_or_default()))
 }
 
 pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {

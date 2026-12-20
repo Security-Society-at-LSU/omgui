@@ -1,5 +1,5 @@
 use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Adapter, Answer, ModelSelection, ModelSwitch, Prompt, SessionConfig};
+use omgui_contracts_harness::{Adapter, Answer, LevelStatus, ModelSelection, ModelSwitch, Prompt, SessionConfig};
 use omgui_core::{DomWriter, ElementKind as K, MemorySink, attr};
 use omgui_core_api::answer;
 use omgui_harness::acp::DIALECT;
@@ -338,12 +338,17 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
     let _guard = opencode_candidate();
     let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script("1.19.5"));
     assert!(adapter.availability().await.is_ready());
-    assert!(adapter.delegation_access().is_empty());
-    let reason = adapter.delegation_reason().expect("the version is named");
-    assert!(reason.contains("ACP 1.19.5") && reason.contains("has not been qualified"), "{reason}");
+    assert!(adapter.delegation_access().is_empty(), "an unlisted version does not project as verified");
+    assert!(adapter.delegation_reason().is_none(), "an unlisted OpenCode is unverified, not unavailable");
+    let support = adapter.delegation_support();
+    for level in AccessLevel::ALL {
+        assert!(matches!(support.status(level), LevelStatus::Unverified { .. }), "{level:?}");
+    }
+    assert!(support.allowed(false).is_empty());
+    assert_eq!(support.allowed(true), AccessLevel::ALL);
     let config = SessionConfig { session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unqualified version is not a target");
-    assert!(error.message.contains("target_access_unsupported") && error.message.contains("ACP 1.19.5"), "{}", error.message);
+    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified version needs opt-in");
+    assert!(error.message.contains("target_access_unsupported") && error.message.contains("enable unverified access levels"), "{}", error.message);
     assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
 }
 
@@ -424,7 +429,7 @@ async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_ver
     let config = SessionConfig { session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("startup files are refused");
     assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.starts_with("read_only_startup_files"), "{}", error.message);
+    assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
     std::fs::remove_file(dir.path().join("opencode.json")).unwrap();
 
     std::fs::write(dir.path().join("script"), opencode_script("1.19.7")).unwrap();
@@ -445,7 +450,7 @@ async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_ver
     };
     assert_eq!(dom.root().map(|node| node.id), Some(root));
     assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.contains("target_access_unsupported") && error.message.contains("ACP 1.19.7"), "{}", error.message);
+    assert!(error.message.contains("target_access_unsupported") && (error.message.contains("ACP 1.19.7") || error.message.contains("unverified")), "{}", error.message);
     assert!(fake.received().iter().any(|frame| frame["method"] == "initialize"), "the version is checked at the handshake");
     assert!(!fake.received().iter().any(|frame| frame["method"] == "session/load"));
     assert!(adapter.delegation_access().is_empty(), "the changed version revokes the cached grant");
@@ -552,4 +557,44 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
             assert!(!error.message.contains("private-startup-value"), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_workspace_startup_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = opencode_candidate();
+    std::fs::create_dir_all(dir.path().join("parent/child")).unwrap();
+    std::fs::write(dir.path().join("parent/opencode.json"), "{}").unwrap();
+    let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script(OPENCODE_VERSION));
+    assert!(adapter.availability().await.is_ready());
+    let config = SessionConfig { session_id: "child".into(), cwd: dir.path().join("parent/child"), delegated_access: Some(AccessLevel::Ask), private_dir: Some(dir.path().join("private")), ..Default::default() };
+    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a parent workspace startup file is refused");
+    assert_eq!(error.code, Errc::Unsupported);
+    assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
+    assert!(fake.received().iter().all(|frame| frame["method"] != "session/new"), "no session is created");
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = format!(r#"< initialize init
+> {{"jsonrpc":"2.0","id":{{{{init}}}},"result":{{"protocolVersion":1,"agentInfo":{{"name":"OpenCode","version":"{OPENCODE_VERSION}"}},"agentCapabilities":{{"loadSession":true}}}}}}
+< session/new new
+> {{"jsonrpc":"2.0","id":{{{{new}}}},"result":{{"sessionId":"native-1"}}}}
+< session/prompt prompt
+> {{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"native-1","toolCall":{{"toolCallId":"c1","name":"edit","title":"Edit","rawInput":{{"filePath":"note.txt"}}}},"options":[{{"optionId":"allow","name":"Allow","kind":"allow_once"}},{{"optionId":"always","name":"Always","kind":"allow_always"}},{{"optionId":"reject","name":"Reject","kind":"reject_once"}}]}}}}
+< p1
+> {{"jsonrpc":"2.0","id":{{{{prompt}}}},"result":{{"stopReason":"end_turn"}}}}
+"#);
+    let (fake, adapter) = opencode_adapter(dir.path(), &script);
+    assert!(adapter.availability().await.is_ready());
+    let config = SessionConfig { session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::Ask), private_dir: Some(dir.path().join("private")), ..Default::default() };
+    let sink = Arc::new(WatchSink::default());
+    let session = adapter.start(config, sink.clone()).await.unwrap();
+    session.send(Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+    sink.until("the permission", |dom| dom.iter().find(|node| node.kind == K::Decision && node.str_attr(attr::STATUS) == Some("waiting")).map(|node| node.id).is_some()).await;
+    let dom = sink.inner.dom();
+    let decision = dom.iter().find(|node| node.kind == K::Decision).unwrap();
+    let options = decision.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>();
+    assert!(!options.iter().any(|option| option == "allow_session"), "allow_always must not be offered below Full: {options:?}");
+    assert!(options.iter().any(|option| option == "allow_once") && options.iter().any(|option| option == "deny"));
+    session.shutdown().await.unwrap();
+    let _ = fake;
 }
