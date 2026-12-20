@@ -91,29 +91,51 @@ fn native_caveat(_: Option<&str>, _: AccessLevel) -> Option<String> {
 fn support_info(program: &Path, info: &Json) -> DelegationSupport {
     let agent = crate::registry::acp_agent(program);
     let version = info["version"].as_str();
+    #[cfg(feature = "opencode")]
+    if agent == Some("opencode") && !isolation_capable(version.unwrap_or_default()) {
+        let (major, minor, patch) = crate::opencode::owned::MIN_ISOLATION_VERSION;
+        return DelegationSupport::unsupported(&format!(
+            "OpenCode {} cannot isolate delegated sessions; release version {major}.{minor}.{patch} or newer is required", version.unwrap_or_default()
+        ));
+    }
     crate::qualification::support(crate::qualification::Os::current(), HARNESS, agent, version, |level| native_caveat(agent, level))
 }
 
-fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
+/// Whether an OpenCode identity is a release at or above the isolation floor. Malformed identities are left to qualification.
+#[cfg(feature = "opencode")]
+fn isolation_capable(version: &str) -> bool {
+    let Some(found) = omgui_util::exec::parse_version(version).and_then(|parsed| semver::Version::parse(&parsed).ok()) else {
+        return true;
+    };
+    found.pre.is_empty() && (found.major, found.minor, found.patch) >= crate::opencode::owned::MIN_ISOLATION_VERSION
+}
+
+/// Launch checks shared by generic ACP and the Antigravity dialect.
+pub(crate) fn check_launch(config: &SessionConfig, start: &Start<'_>) -> Result<()> {
     match start {
         _ if !config.host_tools.is_empty() => Err(unsupported(HARNESS, "host tools")),
         Start::Fork(_) => Err(unsupported(HARNESS, "fork")),
-        _ => {
-            let Some(access) = config.delegated_access else { return Ok(()) };
-            if config.executable.as_deref().and_then(crate::registry::acp_agent) != Some("opencode") { return Ok(()); }
-            #[cfg(feature = "opencode")]
-            {
-                crate::opencode::owned::refuse_startup_files(&config.cwd)?;
-                crate::opencode::owned::configure_isolated(command, config)?;
-                let _ = access;
-                Ok(())
-            }
-            #[cfg(not(feature = "opencode"))]
-            {
-                let _ = (command, access);
-                fail(Errc::Unsupported, "target_access_unsupported")
-            }
-        }
+        _ => Ok(()),
+    }
+}
+
+fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
+    check_launch(config, start)?;
+    let Some(access) = config.delegated_access else { return Ok(()) };
+    if config.executable.as_deref().and_then(crate::registry::acp_agent) != Some("opencode") {
+        return fail(Errc::Unsupported, "target_access_unsupported: only the OpenCode ACP agent can run delegated sessions");
+    }
+    #[cfg(feature = "opencode")]
+    {
+        crate::opencode::owned::refuse_startup_files(&config.cwd)?;
+        crate::opencode::owned::configure_isolated(command, config)?;
+        let _ = access;
+        Ok(())
+    }
+    #[cfg(not(feature = "opencode"))]
+    {
+        let _ = (command, access);
+        fail(Errc::Unsupported, "target_access_unsupported")
     }
 }
 
@@ -255,6 +277,10 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                             Ok(())
                         })?;
                     }
+                    e.with(|m, _| {
+                        m.required_mode = Some(wanted.to_owned());
+                        Ok(())
+                    })?;
                 } else if read_only {
                     return fail(Errc::Unsupported, "target_access_unsupported: could not establish default mode for a read-only Antigravity session");
                 } else {
@@ -458,9 +484,10 @@ fn offered_models(offered: &Json) -> Vec<HarnessModel> {
 fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Vec<Out>> {
     let frames = match frame {
         Frame::Note("session/update", params) => {
-            let was_default = m.mode_id() == Some(ASK_MODE);
+            let before = m.mode_id().map(str::to_owned);
             m.session_update(w, params)?;
-            if m.policy.is_read_only() && was_default && m.mode_id() != Some(ASK_MODE) { m.interrupt(w)? } else { Vec::new() }
+            let drifted = m.required_mode.as_deref().is_some_and(|required| m.mode_id() != Some(required));
+            if drifted && before.as_deref() != m.mode_id() { m.interrupt(w)? } else { Vec::new() }
         }
         Frame::Note(..) => Vec::new(),
         Frame::Request(id, "session/request_permission", params) => m.permission(w, id.clone(), params)?,
@@ -485,6 +512,9 @@ fn prompt(e: Engine<AcpMapper>, prompt: Prompt) -> Fut<'static, (), DeliveryErro
         let sent = e.with(|m, w| {
             if agy && m.policy.is_read_only() && m.mode_id() != Some(ASK_MODE) {
                 return fail(Errc::Unsupported, "read-only Antigravity cannot run outside default mode");
+            }
+            if let Some(required) = m.required_mode.as_deref() && m.mode_id() != Some(required) {
+                return fail(Errc::Unsupported, format!("Antigravity is not in its required `{required}` mode for delegated access"));
             }
             m.prompt(w, id.to_string(), &prompt)?;
             let params = json!({ "sessionId": m.native(), "prompt": prompt_blocks(&prompt) });

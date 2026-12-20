@@ -46,7 +46,7 @@ const SETTINGS_FOLDER: &str = "omgui-delegated";
 const SETTINGS: &str = r#"{"toolPermission":"strict"}"#;
 
 fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
-    (acp::DIALECT.launch)(command, config, start)?;
+    acp::check_launch(config, start)?;
     command.arg("acp").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     if config.delegated_access.is_none() {
         return Ok(());

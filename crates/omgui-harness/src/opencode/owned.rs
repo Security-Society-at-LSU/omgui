@@ -21,6 +21,7 @@ const LISTENING: &str = "opencode server listening on ";
 const SUBDIRS: [&str; 5] = ["config", "data", "state", "cache", "tmp"];
 const TRANSIENT: [&str; 3] = ["tmp", "cache", "state"];
 pub(crate) const STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
+pub(crate) const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
 
 /// A per-session `opencode serve` process with its own credentials and private state.
 pub(super) struct OwnedServer {

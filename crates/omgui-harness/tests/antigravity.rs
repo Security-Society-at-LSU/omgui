@@ -233,6 +233,32 @@ async fn a_delegated_ask_session_gets_strict_settings_a_private_temp_and_the_ask
 }
 
 #[tokio::test]
+async fn a_delegated_ask_session_refuses_prompts_after_mode_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"auto","name":"Auto"}]}"#;
+    let script = modes_script("1.5.25", modes).replace("< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n", "") + r#"< session/prompt prompt
+> {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"current_mode_update","currentModeId":"auto"}}}
+< session/cancel
+> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"cancelled"}}
+"#;
+    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
+    let sink = Arc::new(WatchSink::default());
+    let config = SessionConfig { delegated_access: Some(AccessLevel::Ask), ..delegated_config(dir.path(), &dir.path().join("private")) };
+    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let prompt = || omgui_contracts_harness::Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() };
+    session.send(prompt()).await.unwrap();
+    sink.until("the drift cancels the turn", |dom| dom.iter().any(|node| node.kind == K::Turn && node.str_attr(attr::STATUS) == Some("cancelled"))).await;
+    session.wait_idle().await.unwrap();
+    let sent = fake.received();
+    assert!(sent.iter().any(|frame| frame["method"] == "session/cancel"), "a drifting mode interrupts the running turn");
+    let error = session.send(prompt()).await.unwrap_err();
+    assert!(error.message.contains("required `default` mode"), "{}", error.message);
+    assert_eq!(fake.received().iter().filter(|frame| frame["method"] == "session/prompt").count(), 1, "the next prompt is rejected");
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_delegated_session_is_refused_below_agy_1_5_25() {
     let dir = tempfile::tempdir().unwrap();
     let modes = r#"{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]}"#;

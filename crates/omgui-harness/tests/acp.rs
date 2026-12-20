@@ -335,8 +335,23 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
     assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
 
     let dir = tempfile::tempdir().unwrap();
-    let _guard = opencode_candidate();
     let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script("1.19.5"));
+    assert!(adapter.availability().await.is_ready());
+    assert!(adapter.delegation_access().is_empty(), "an old version does not project as verified");
+    assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("1.19.6")), "OpenCode below the isolation floor is unsupported");
+    let support = adapter.delegation_support();
+    for level in AccessLevel::ALL {
+        assert!(matches!(support.status(level), LevelStatus::Unsupported { .. }), "{level:?}");
+    }
+    assert!(support.allowed(false).is_empty() && support.allowed(true).is_empty());
+    let config = SessionConfig { session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), allow_unverified: true, private_dir: Some(dir.path().join("private")), ..Default::default() };
+    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a version without startup isolation is unsupported");
+    assert!(error.message.contains("target_access_unsupported") && error.message.contains("1.19.6"), "{}", error.message);
+    assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "no session is created for an unsupported OpenCode version");
+
+    let _guard = opencode_candidate();
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, adapter) = opencode_adapter(dir.path(), &opencode_script("1.19.7"));
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.delegation_access().is_empty(), "an unlisted version does not project as verified");
     assert!(adapter.delegation_reason().is_none(), "an unlisted OpenCode is unverified, not unavailable");
@@ -416,6 +431,24 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
     assert_eq!(decision.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [answer::DENY]);
     assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "from disk");
     session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = opencode_script(OPENCODE_VERSION);
+    let fake = FakeProcess::install(dir.path(), &script).unwrap();
+    let exe = dir.path().join(format!("gemini{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(fake.executable(), &exe).is_err() {
+        std::fs::copy(fake.executable(), &exe).unwrap();
+    }
+    let harness = omgui_harness::registry::find("acp").unwrap();
+    let adapter = (harness.build)(&Default::default(), Some(exe));
+    let config = SessionConfig { session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::ReadOnly), private_dir: Some(dir.path().join("private")), ..Default::default() };
+    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a delegated non-OpenCode ACP executable is refused");
+    assert_eq!(error.code, Errc::Unsupported);
+    assert!(error.message.contains("only the OpenCode ACP agent"), "{}", error.message);
+    assert!(fake.args().is_empty() && fake.received().is_empty(), "the delegated executable is never spawned");
 }
 
 #[tokio::test]
