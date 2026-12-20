@@ -4,8 +4,8 @@ import {once} from 'node:events';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
 import {extname, join} from 'node:path';
 import type {SessionChangesMessage} from '../../../app/shared/ipc';
-import type {WebServerState} from '../shared/webAccess';
-import {decodeWire, encodeWire} from '../shared/webWire';
+import type {WebServerState} from '../shared/api';
+import {decodeWire, encodeWire} from '../shared/wiring';
 
 export interface WebNative {
   webStart(dataDir: string, port: number, token: string): Promise<string>;
@@ -231,6 +231,7 @@ export class WebServer {
       const file = path === '/' ? '/index.html' : path;
       const mime = contentTypes.get(extname(file));
       if (!mime || !/^\/(?:[\w.-]+\/)*[\w.-]+$/.test(file) || file.includes('..')) return res.writeHead(404).end();
+      if (file === '/tile-host.worker.js') res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-eval'; frame-ancestors 'none'");
       const bytes = await readFile(join(this.assets, file)).catch(() => null);
       if (!bytes) return res.writeHead(404).end();
       return res.writeHead(200, {'Content-Type': mime}).end(bytes);

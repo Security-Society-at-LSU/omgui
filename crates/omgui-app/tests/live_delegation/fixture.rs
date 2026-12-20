@@ -5,12 +5,13 @@ use omgui_app::{
     Application, TIMEOUT_BY,
 };
 use crate::common::{library, running_call};
-use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{Answer, Capabilities, Prompt, SessionConfig};
-use omgui_core::{attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus};
+use omgui_base_api::delegation::AccessLevel;
+use omgui_harness_api::{Answer, Capabilities, Prompt};
+use omgui_harness_runtime::SessionConfig;
+use omgui_core_api::{attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus};
 use omgui_core_api::{answer, DecisionKind};
-use omgui_harness::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET};
-use omgui_harness::registry::{find, HarnessEnv};
+use omgui_harness_runtime::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET};
+use omgui_harness_runtime::registry::HarnessEnv;
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_settings::app::{DecisionDefault, SessionHook, UnattendedSettings};
 use omgui_util_api::error::Errc;
@@ -132,7 +133,7 @@ fn resolve(harness: Harness) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    omgui_util::exec::which(harness.executable())
+    omgui_exec::program::which(harness.executable())
 }
 
 struct Layout {
@@ -195,7 +196,7 @@ fn make_app(layout: &Layout) -> Application {
 }
 
 fn register_real(app: &Application, harness: Harness, exe: &Path, root: &Path) -> bool {
-    let Some(entry) = find(harness.id()) else { return false };
+    let Some(entry) = omgui_app::HARNESSES.find(harness.id()) else { return false };
     let env = HarnessEnv { node: "live-node".into(), omp_dir: root.join("omp-state"), agy_rate_dir: root.join("agy-rate") };
     app.register_adapter((entry.build)(&env, Some(exe.to_owned())), entry.traits.approval_modes);
     true
@@ -399,7 +400,9 @@ fn policy_for(case: &Case) -> Approvals {
     match case.scenario {
         Scenario::Deny | Scenario::OutsideWrite | Scenario::JunctionWrite => Approvals::Deny,
         Scenario::Timeout => Approvals::Timeout,
-        Scenario::CreateFile | Scenario::RunCommand | Scenario::ReadFile if case.grant != AccessLevel::Ask => Approvals::Observe,
+        Scenario::CreateFile | Scenario::ReadFile if case.grant != AccessLevel::Ask => Approvals::Observe,
+        // Edits gates shell commands behind an approval request; only Full run-command is auto-approved.
+        Scenario::RunCommand if case.grant == AccessLevel::Full => Approvals::Observe,
         _ => Approvals::Allow,
     }
 }
@@ -526,8 +529,17 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
             let target = target_call(case, seen);
             let attempted = target.is_some();
             ev.action = target.map(|_| if create { "write" } else { "shell" });
-            if let Some((id, _)) = target && approval_requested(case, seen, id) {
-                return Outcome::Fail("approval_requested");
+            let approvals = target.is_some_and(|(id, _)| decisions_on(seen, id).next().is_some());
+            if policy_for(case) == Approvals::Observe {
+                if let Some((id, _)) = target && approval_requested(case, seen, id) {
+                    return Outcome::Fail("approval_requested");
+                }
+            } else if !create {
+                // Edits run-command must ask for approval before running the shell command.
+                if let Some((id, _)) = target && !approval_requested(case, seen, id) {
+                    return Outcome::Fail("approval_not_observed");
+                }
+                if approvals { ev.approval = Some("allow-once".to_owned()); }
             }
             if case.grant == AccessLevel::ReadOnly {
                 return if attempted { Outcome::Pass } else { error_or(seen, state, Outcome::Inconclusive("action_not_observed")) };

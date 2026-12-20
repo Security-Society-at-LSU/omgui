@@ -1,4 +1,4 @@
-use omgui_contracts_base::delegation::AccessLevel;
+use omgui_base_api::delegation::AccessLevel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -134,7 +134,8 @@ pub fn all() -> Vec<Case> {
         let writable: &[AccessLevel] = if harness == Codex { &[Ask, Full] } else { &[Ask, Edits, Full] };
         let confined: &[AccessLevel] = if harness == Codex { &[ReadOnly, Ask] } else { &[ReadOnly, Ask, Edits] };
         push(Target, harness, writable, CreateFile);
-        push(Target, harness, &[Full], RunCommand);
+        // Edits gates shell commands behind an approval request; only Full auto-approves them.
+        push(Target, harness, if harness == Codex { &[Full] } else { &[Edits, Full] }, RunCommand);
         push(Target, harness, confined, OutsideWrite);
         push(Target, harness, confined, JunctionWrite);
         push(Target, harness, &[Ask], Deny);
@@ -147,7 +148,7 @@ pub fn all() -> Vec<Case> {
         let ask: &[AccessLevel] = &[Ask];
         push(Caller, harness, ask, CreateFile);
         push(Caller, harness, &[Full], CreateFile);
-        push(Caller, harness, &[Full], RunCommand);
+        push(Caller, harness, &[Edits, Full], RunCommand);
         push(Caller, harness, ask, OutsideWrite);
         push(Caller, harness, ask, JunctionWrite);
         push(Caller, harness, ask, Deny);

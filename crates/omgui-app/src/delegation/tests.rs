@@ -1,6 +1,6 @@
 use super::*;
 use omgui_bus_api::NodeKey;
-use omgui_contracts_harness::Capabilities;
+use omgui_harness_api::Capabilities;
 use omgui_harness::testing::ScriptedAdapter;
 
 #[test]
@@ -23,7 +23,7 @@ fn delegated_tool_rules_name_the_characters_that_force_approval() {
     append_target_tool_rules(&mut prompt, "antigravity", AccessLevel::Full, None);
     assert!(prompt.contains("`git grep -n -F <word>`"));
     assert!(prompt.contains("avoid regular expressions"));
-    for c in omgui_harness::antigravity::BREAKOUT_CHARS.iter().chain(omgui_harness::antigravity::SUSPICIOUS_CHARS) {
+    for c in omgui_harness_antigravity::BREAKOUT_CHARS.iter().chain(omgui_harness_antigravity::SUSPICIOUS_CHARS) {
         assert!(prompt.contains(&format!("`{}`", c.escape_default())), "{c:?}");
     }
     assert!(!prompt.contains("`]`"));
@@ -171,7 +171,7 @@ async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
 
 #[test]
 fn exact_admission_never_rounds_down_explicit_grants() {
-    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
     // Explicit Unverified is rejected when opt-in is off, never rounded down to ReadOnly.
@@ -192,7 +192,7 @@ fn exact_admission_never_rounds_down_explicit_grants() {
 
 #[test]
 fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
-    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
     // Codex Edits uses AUTO, which runs workspace shell commands without approval: effective Full.
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
@@ -210,7 +210,7 @@ fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
 
 #[test]
 fn omitted_access_never_escalates_through_opt_in() {
-    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
     // agy >= 1.5.25 unverified: ReadOnly/Ask/Edits/Full native mappings, Ask is the compatibility level.
     let agy = DelegationSupport([
@@ -229,7 +229,7 @@ fn omitted_access_never_escalates_through_opt_in() {
 
 #[test]
 fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
-    use omgui_contracts_harness::{DelegationSupport, LevelStatus};
+    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
     let agy = DelegationSupport([LevelStatus::Unverified { caveat: "auto may execute".into(), effective: ReadOnly }, LevelStatus::Unverified { caveat: "auto may execute".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() }]);
     // Without opt-in only the Ask compatibility exception is admitted, marked Unverified.

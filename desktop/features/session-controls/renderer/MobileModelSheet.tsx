@@ -1,4 +1,4 @@
-import {useSlots} from '../../../app/shared/slots';
+import {useSlots} from './slots';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {useId, useState} from 'react';
@@ -10,11 +10,12 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {ComposerIcon} from '../../../ui/ComposerIcons';
+import {InputIcon} from '../../../ui/InputIcons';
 import {modelMark} from './ModelMarks';
 import type {ModelPickerOptionPlan} from './modelIdentity';
 
 interface MobileModelSheetProps {
+  isDefaultOpen: boolean;
   modelLabel: string | null;
   effortLabel: string | null;
   models: readonly ModelPickerOptionPlan[];
@@ -31,6 +32,7 @@ interface MobileModelSheetProps {
 }
 
 export function MobileModelSheet({
+  isDefaultOpen,
   modelLabel,
   effortLabel,
   models,
@@ -46,7 +48,7 @@ export function MobileModelSheet({
   isEffortDisabled,
 }: MobileModelSheetProps) {
   const {SheetTitle} = useSlots();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(isDefaultOpen);
   const [query, setQuery] = useState('');
   const modelHeadingId = useId();
   const effortHeadingId = useId();
@@ -77,8 +79,8 @@ export function MobileModelSheet({
           className="session-control-trigger mobile-model-trigger"
           aria-haspopup="dialog"
           aria-expanded={open}
-          icon={<ComposerIcon name="model" />}
-          endContent={<ComposerIcon name="down" />}
+          icon={<InputIcon name="model" />}
+          endContent={<InputIcon name="down" />}
           onClick={() => setOpen(true)}
         >
           {modelLabel}
@@ -92,8 +94,8 @@ export function MobileModelSheet({
           className="session-control-trigger mobile-model-trigger"
           aria-haspopup="dialog"
           aria-expanded={open}
-          icon={<ComposerIcon name="effort" />}
-          endContent={<ComposerIcon name="down" />}
+          icon={<InputIcon name="effort" />}
+          endContent={<InputIcon name="down" />}
           onClick={() => setOpen(true)}
         >
           {effortLabel}

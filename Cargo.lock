@@ -37,14 +37,14 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if 1.0.5",
- "const-random",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -72,6 +72,12 @@ checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
  "alloc-no-stdlib",
 ]
+
+[[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "android_system_properties"
@@ -499,6 +505,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -551,6 +572,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "borrow-or-share"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -576,6 +603,12 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "bytecount"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "bytemuck"
@@ -634,15 +667,6 @@ dependencies = [
  "quick-xml 0.42.0",
  "serde",
  "zip",
-]
-
-[[package]]
-name = "castaway"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
-dependencies = [
- "rustversion",
 ]
 
 [[package]]
@@ -910,19 +934,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "compact_str"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
-dependencies = [
- "castaway",
- "cfg-if 1.0.5",
- "itoa",
- "static_assertions",
- "zmij",
-]
-
-[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -942,25 +953,6 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
-
-[[package]]
-name = "const-random"
-version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d38d4bb3e79c716fd0330d8da84171b0135e59e01076e99f22b75a64c56e952c"
-dependencies = [
- "const-random-macro",
-]
-
-[[package]]
-name = "const-random-macro"
-version = "0.1.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
-dependencies = [
- "getrandom 0.4.3",
- "tiny-keccak",
-]
 
 [[package]]
 name = "constant_time_eq"
@@ -1340,6 +1332,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "email_address"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "embedded-io"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1465,6 +1466,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fancy-regex"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fast-float2"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1559,6 +1571,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
+name = "fluent-uri"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e"
+dependencies = [
+ "borrow-or-share",
+ "ref-cast",
+ "serde",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1609,6 +1632,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fraction"
+version = "0.15.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e076045bb43dac435333ed5f04caf35c7463631d0dae2deb2638d94dd0a5b872"
+dependencies = [
+ "lazy_static",
+ "num",
 ]
 
 [[package]]
@@ -1765,9 +1798,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if 1.0.5",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1812,7 +1847,7 @@ checksum = "9f1218dedd5348c1b166ec3b8b3cbca49d2f527bd43b3fa072ea5123c523ed3f"
 dependencies = [
  "bytemuck",
  "foldhash",
- "hashbrown",
+ "hashbrown 0.17.1",
  "log",
  "peniko",
  "png 0.18.1",
@@ -1854,6 +1889,17 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash",
+]
+
+[[package]]
+name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
@@ -1867,7 +1913,7 @@ version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -2298,7 +2344,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown",
+ "hashbrown 0.17.1",
  "serde",
  "serde_core",
 ]
@@ -2485,6 +2531,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d6d80e6d70e7911a29f3cf3f44f452df85d06f73572b494ca99a2cad3fcf8f4"
 
 [[package]]
+name = "jsonschema"
+version = "0.37.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73c9ffb2b5c56d58030e1b532d8e8389da94590515f118cf35b5cb68e4764a7e"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "data-encoding",
+ "email_address",
+ "fancy-regex",
+ "fraction",
+ "getrandom 0.3.4",
+ "idna",
+ "itoa",
+ "num-cmp",
+ "num-traits",
+ "percent-encoding",
+ "referencing",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "unicode-general-category",
+ "uuid-simd",
+]
+
+[[package]]
 name = "keyring"
 version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2527,6 +2600,12 @@ dependencies = [
  "polycool",
  "smallvec",
 ]
+
+[[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
@@ -2880,6 +2959,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-cmp"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63335b2e2c34fae2fb0aa2cecfd9f0832a1e24b3b32ecec612c3426d46dc8aaa"
+
+[[package]]
 name = "num-complex"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2934,6 +3019,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "omgui-account-api"
+version = "0.1.0"
+dependencies = [
+ "omgui-util-api",
+ "serde",
+]
+
+[[package]]
+name = "omgui-acp"
+version = "0.1.0"
+dependencies = [
+ "omgui-account-api",
+ "omgui-base-api",
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-engine",
+ "omgui-exec",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-journal",
+ "omgui-rpc",
+ "omgui-util-api",
+ "omgui-workload",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "omgui-api-lint"
 version = "0.1.0"
 dependencies = [
@@ -2950,26 +3068,50 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "jsonschema",
+ "omgui-account-api",
+ "omgui-acp",
+ "omgui-base-api",
  "omgui-bus",
  "omgui-bus-api",
- "omgui-contracts-base",
- "omgui-contracts-harness",
+ "omgui-codec",
  "omgui-core",
  "omgui-core-api",
+ "omgui-engine",
+ "omgui-exec",
+ "omgui-ext-api",
+ "omgui-fs",
  "omgui-harness",
- "omgui-jam",
+ "omgui-harness-antigravity",
+ "omgui-harness-api",
+ "omgui-harness-claude",
+ "omgui-harness-codex",
+ "omgui-harness-omp",
+ "omgui-harness-omp2",
+ "omgui-harness-opencode",
+ "omgui-harness-runtime",
+ "omgui-id",
+ "omgui-journal",
  "omgui-mcp",
+ "omgui-model-config",
+ "omgui-models",
  "omgui-p2p",
  "omgui-projects",
  "omgui-remote",
+ "omgui-rpc",
  "omgui-session",
+ "omgui-session-view",
  "omgui-settings",
  "omgui-settings-api",
+ "omgui-task",
+ "omgui-tools",
+ "omgui-tools-api",
  "omgui-trust",
  "omgui-updater",
- "omgui-util",
  "omgui-util-api",
+ "omgui-workload",
  "process-wrap",
+ "rmcp",
  "schemars",
  "serde",
  "serde_json",
@@ -2984,21 +3126,95 @@ dependencies = [
 name = "omgui-app-node"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
+ "ctor",
+ "futures",
+ "image",
+ "mermaid-rs-renderer",
+ "napi",
  "napi-build",
+ "napi-derive",
+ "omgui-account-api",
+ "omgui-app",
+ "omgui-base-api",
+ "omgui-bus",
+ "omgui-bus-api",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-ext-api",
+ "omgui-fs",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-id",
+ "omgui-jam",
+ "omgui-journal",
+ "omgui-mcp",
+ "omgui-model-config",
+ "omgui-models",
+ "omgui-napi",
  "omgui-node-accounts",
  "omgui-node-files",
- "omgui-node-mermaid",
  "omgui-node-peers",
- "omgui-node-profiles",
- "omgui-node-runtime",
  "omgui-node-sessions",
  "omgui-node-settings",
  "omgui-node-surfaces",
- "omgui-node-theme",
- "omgui-node-tools",
- "omgui-node-transcript",
- "omgui-node-updates",
- "omgui-node-workspace",
+ "omgui-p2p",
+ "omgui-plugins",
+ "omgui-projects",
+ "omgui-remote",
+ "omgui-sandbox",
+ "omgui-session",
+ "omgui-session-view",
+ "omgui-settings",
+ "omgui-settings-api",
+ "omgui-surfaces",
+ "omgui-task",
+ "omgui-theme",
+ "omgui-tools-api",
+ "omgui-trust",
+ "omgui-updater",
+ "omgui-util-api",
+ "roxmltree",
+ "rustix",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "omgui-backend"
+version = "0.1.0"
+dependencies = [
+ "omgui-account-api",
+ "omgui-base-api",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-rpc",
+ "omgui-util-api",
+ "omgui-workload",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+]
+
+[[package]]
+name = "omgui-base-api"
+version = "0.1.0"
+dependencies = [
+ "omgui-core-api",
+ "omgui-util-api",
+ "serde",
 ]
 
 [[package]]
@@ -3009,7 +3225,7 @@ dependencies = [
  "omgui-bus-api",
  "omgui-core",
  "omgui-core-api",
- "omgui-util",
+ "omgui-fs",
  "omgui-util-api",
  "prost",
  "tempfile",
@@ -3020,22 +3236,10 @@ dependencies = [
 [[package]]
 name = "omgui-bus-api"
 version = "0.1.0"
-
-[[package]]
-name = "omgui-button-script"
-version = "0.1.0"
 dependencies = [
- "omgui-settings",
- "omgui-settings-api",
- "omgui-util",
- "process-wrap",
- "rhai",
+ "omgui-core-api",
+ "omgui-util-api",
  "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "toml",
 ]
 
 [[package]]
@@ -3068,7 +3272,7 @@ dependencies = [
  "generic-array",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
- "hashbrown",
+ "hashbrown 0.17.1",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -3132,42 +3336,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "omgui-contracts-account"
+name = "omgui-codec"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "omgui-util-api",
- "tokio",
-]
-
-[[package]]
-name = "omgui-contracts-base"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "futures",
+ "base64 0.23.1",
  "omgui-core-api",
+ "omgui-harness-api",
+ "omgui-journal",
  "omgui-util-api",
- "schemars",
- "serde",
  "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "omgui-contracts-harness"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-core",
- "omgui-core-api",
- "omgui-util-api",
- "serde",
- "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -3177,15 +3355,66 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "omgui-core-api",
+ "omgui-journal",
  "omgui-util-api",
- "serde",
 ]
 
 [[package]]
 name = "omgui-core-api"
 version = "0.1.0"
 dependencies = [
+ "omgui-util-api",
  "serde",
+]
+
+[[package]]
+name = "omgui-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "omgui-base-api",
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-rpc",
+ "omgui-util-api",
+ "omgui-workload",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "omgui-exec"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "omgui-util-api",
+ "omgui-workload",
+ "process-wrap",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "omgui-ext-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "omgui-fs"
+version = "0.1.0"
+dependencies = [
+ "omgui-util-api",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3193,63 +3422,286 @@ name = "omgui-harness"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "axum",
- "base64 0.23.1",
- "futures",
- "jsonc-parser",
- "libc",
- "omgui-bus",
- "omgui-bus-api",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-contracts-harness",
+ "omgui-base-api",
+ "omgui-codec",
  "omgui-core",
  "omgui-core-api",
- "omgui-harness",
- "omgui-models",
- "omgui-session",
- "omgui-settings",
- "omgui-util",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-journal",
+ "omgui-session-view",
+ "omgui-tools-api",
  "omgui-util-api",
- "process-wrap",
  "proptest",
- "quick-xml 0.42.0",
- "regex",
- "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "omgui-harness-antigravity"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "omgui-account-api",
+ "omgui-acp",
+ "omgui-backend",
+ "omgui-base-api",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-engine",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-rpc",
+ "omgui-time",
+ "omgui-util-api",
+ "omgui-workload",
  "rusqlite",
- "semver",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "omgui-harness-api"
+version = "0.1.0"
+dependencies = [
+ "omgui-base-api",
+ "omgui-core-api",
+ "omgui-util-api",
+ "serde",
+]
+
+[[package]]
+name = "omgui-harness-claude"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "futures",
+ "libc",
+ "omgui-account-api",
+ "omgui-backend",
+ "omgui-base-api",
+ "omgui-bus",
+ "omgui-bus-api",
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-journal",
+ "omgui-rpc",
+ "omgui-session",
+ "omgui-time",
+ "omgui-tools",
+ "omgui-tools-api",
+ "omgui-util-api",
+ "omgui-workload",
+ "proptest",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
- "toml_edit",
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "omgui-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "omgui-account-api",
+ "omgui-backend",
+ "omgui-base-api",
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-journal",
+ "omgui-rpc",
+ "omgui-session-view",
+ "omgui-time",
+ "omgui-tools",
+ "omgui-tools-api",
+ "omgui-util-api",
+ "omgui-workload",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml_edit",
+ "tracing",
+]
+
+[[package]]
+name = "omgui-harness-omp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "futures",
+ "libc",
+ "omgui-account-api",
+ "omgui-backend",
+ "omgui-base-api",
+ "omgui-bus",
+ "omgui-bus-api",
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-id",
+ "omgui-journal",
+ "omgui-rpc",
+ "omgui-session",
+ "omgui-settings-api",
+ "omgui-task",
+ "omgui-time",
+ "omgui-tools",
+ "omgui-tools-api",
+ "omgui-util-api",
+ "omgui-workload",
+ "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "omgui-harness-omp2"
+version = "0.1.0"
+dependencies = [
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-engine",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-journal",
+ "omgui-rpc",
+ "omgui-settings-api",
+ "omgui-util-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "omgui-harness-opencode"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "futures",
+ "omgui-account-api",
+ "omgui-backend",
+ "omgui-base-api",
+ "omgui-codec",
+ "omgui-core",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-harness",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-id",
+ "omgui-journal",
+ "omgui-rpc",
+ "omgui-settings-api",
+ "omgui-util-api",
+ "omgui-workload",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "omgui-harness-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "omgui-account-api",
+ "omgui-base-api",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-harness-api",
+ "omgui-tools-api",
+ "omgui-util-api",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "omgui-id"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "omgui-bus-api",
+ "omgui-util-api",
 ]
 
 [[package]]
 name = "omgui-jam"
 version = "0.1.0"
 dependencies = [
+ "omgui-base-api",
  "omgui-bus",
  "omgui-bus-api",
- "omgui-contracts-base",
- "omgui-core",
  "omgui-core-api",
- "omgui-settings",
+ "omgui-exec",
+ "omgui-ext-api",
+ "omgui-fs",
+ "omgui-harness-api",
  "omgui-settings-api",
- "omgui-util",
  "omgui-util-api",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "toml",
  "toml_edit",
+ "tracing",
  "zip",
+]
+
+[[package]]
+name = "omgui-journal"
+version = "0.1.0"
+dependencies = [
+ "omgui-core-api",
+ "omgui-harness-api",
+ "omgui-util-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3265,12 +3717,20 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libtest-mimic",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-harness",
+ "omgui-account-api",
+ "omgui-base-api",
+ "omgui-core-api",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-id",
  "omgui-settings",
- "omgui-util",
+ "omgui-settings-api",
+ "omgui-task",
+ "omgui-tls",
+ "omgui-tools",
+ "omgui-tools-api",
  "omgui-util-api",
+ "omgui-workload",
  "process-wrap",
  "reqwest",
  "rmcp",
@@ -3288,19 +3748,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "omgui-model-config"
+version = "0.1.0"
+dependencies = [
+ "omgui-account-api",
+ "omgui-fs",
+ "omgui-settings-api",
+ "omgui-util-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "yaml-rust2",
+]
+
+[[package]]
 name = "omgui-models"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "futures",
- "omgui-contracts-account",
- "omgui-settings",
- "omgui-util",
+ "omgui-account-api",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-model-config",
+ "omgui-settings-api",
  "omgui-util-api",
+ "omgui-workload",
  "serde_json",
  "tempfile",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "omgui-napi"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "napi",
+ "napi-derive",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3310,9 +3801,12 @@ dependencies = [
  "data-encoding",
  "futures",
  "libc",
+ "omgui-bus-api",
+ "omgui-exec",
+ "omgui-id",
  "omgui-trust",
- "omgui-util",
  "omgui-util-api",
+ "omgui-workload",
  "process-wrap",
  "serde",
  "serde_json",
@@ -3324,13 +3818,17 @@ dependencies = [
 name = "omgui-node-accounts"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "napi",
  "napi-derive",
- "omgui-harness",
+ "omgui-account-api",
+ "omgui-app-node",
+ "omgui-harness-api",
+ "omgui-id",
  "omgui-models",
- "omgui-node-workspace",
- "omgui-settings",
- "omgui-util",
+ "omgui-napi",
+ "omgui-settings-api",
+ "omgui-time",
  "omgui-util-api",
  "serde",
  "serde_json",
@@ -3344,23 +3842,11 @@ version = "0.1.0"
 dependencies = [
  "napi",
  "napi-derive",
- "omgui-node-workspace",
+ "omgui-napi",
  "omgui-project-files",
  "rustix",
  "serde_json",
  "tempfile",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "omgui-node-mermaid"
-version = "0.1.0"
-dependencies = [
- "mermaid-rs-renderer",
- "napi",
- "napi-derive",
- "roxmltree",
  "tokio",
 ]
 
@@ -3369,79 +3855,18 @@ name = "omgui-node-peers"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "bytes",
- "napi",
- "napi-derive",
- "omgui-app",
- "omgui-contracts-harness",
- "omgui-core",
- "omgui-core-api",
- "omgui-node-runtime",
- "omgui-node-tools",
- "omgui-node-transcript",
- "omgui-node-workspace",
- "omgui-p2p",
- "omgui-remote",
- "omgui-settings",
- "omgui-settings-api",
- "omgui-trust",
- "omgui-updater",
- "omgui-util",
- "omgui-util-api",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "omgui-node-profiles"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "napi",
- "napi-derive",
- "omgui-app",
- "omgui-bus",
- "omgui-bus-api",
- "omgui-button-script",
- "omgui-contracts-harness",
- "omgui-core",
- "omgui-core-api",
- "omgui-node-runtime",
- "omgui-node-settings",
- "omgui-node-workspace",
- "omgui-projects",
- "omgui-session",
- "omgui-settings",
- "omgui-tile-runtime",
- "omgui-trust",
- "omgui-util",
- "omgui-util-api",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "omgui-node-runtime"
-version = "0.1.0"
-dependencies = [
- "async-trait",
  "futures",
  "napi",
  "napi-derive",
- "omgui-app",
- "omgui-bus",
+ "omgui-app-node",
  "omgui-bus-api",
- "omgui-core",
  "omgui-core-api",
- "omgui-node-workspace",
+ "omgui-exec",
+ "omgui-harness-api",
+ "omgui-napi",
  "omgui-p2p",
- "omgui-trust",
- "omgui-util",
+ "omgui-settings-api",
+ "omgui-util-api",
  "serde",
  "serde_json",
  "tempfile",
@@ -3452,30 +3877,25 @@ dependencies = [
 name = "omgui-node-sessions"
 version = "0.1.0"
 dependencies = [
- "futures",
- "image",
+ "async-trait",
  "napi",
  "napi-derive",
- "omgui-app",
- "omgui-contracts-harness",
+ "omgui-app-node",
+ "omgui-bus",
  "omgui-core",
  "omgui-core-api",
+ "omgui-fs",
  "omgui-harness",
- "omgui-node-accounts",
- "omgui-node-runtime",
- "omgui-node-settings",
- "omgui-node-surfaces",
- "omgui-node-tools",
- "omgui-node-transcript",
- "omgui-node-updates",
- "omgui-node-workspace",
- "omgui-projects",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-id",
+ "omgui-journal",
+ "omgui-napi",
  "omgui-session",
- "omgui-settings",
- "omgui-trust",
- "omgui-util",
+ "omgui-session-view",
  "omgui-util-api",
- "roxmltree",
+ "omgui-workload",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -3486,27 +3906,13 @@ dependencies = [
 name = "omgui-node-settings"
 version = "0.1.0"
 dependencies = [
- "napi",
- "napi-derive",
- "omgui-contracts-harness",
- "omgui-core",
- "omgui-harness",
- "omgui-mcp",
- "omgui-models",
- "omgui-node-accounts",
- "omgui-node-runtime",
- "omgui-node-workspace",
- "omgui-projects",
+ "omgui-ext-api",
  "omgui-settings",
  "omgui-settings-api",
- "omgui-trust",
- "omgui-util",
- "omgui-util-api",
  "serde",
  "serde_json",
- "sha2 0.11.1",
+ "sha2",
  "tempfile",
- "tokio",
  "toml_edit",
 ]
 
@@ -3516,166 +3922,46 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures",
  "image",
  "napi",
  "napi-derive",
- "omgui-app",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-contracts-harness",
- "omgui-core",
+ "omgui-account-api",
+ "omgui-app-node",
+ "omgui-base-api",
  "omgui-core-api",
- "omgui-mcp",
- "omgui-node-files",
- "omgui-node-runtime",
- "omgui-node-settings",
- "omgui-node-tools",
- "omgui-node-workspace",
- "omgui-settings",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-napi",
  "omgui-surfaces",
- "omgui-trust",
- "omgui-util",
- "omgui-util-api",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "omgui-node-theme"
-version = "0.1.0"
-dependencies = [
- "napi",
- "napi-derive",
- "omgui-node-workspace",
- "omgui-theme",
- "serde_json",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "omgui-node-tools"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "napi",
- "napi-derive",
- "omgui-app",
- "omgui-bus",
- "omgui-bus-api",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-contracts-harness",
- "omgui-core",
- "omgui-core-api",
- "omgui-harness",
- "omgui-mcp",
- "omgui-node-runtime",
- "omgui-node-settings",
- "omgui-node-workspace",
- "omgui-p2p",
- "omgui-projects",
- "omgui-remote",
- "omgui-sandbox",
- "omgui-session",
- "omgui-settings",
- "omgui-settings-api",
- "omgui-trust",
- "omgui-util",
  "omgui-util-api",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
- "toml_edit",
-]
-
-[[package]]
-name = "omgui-node-transcript"
-version = "0.1.0"
-dependencies = [
- "napi",
- "napi-derive",
- "omgui-app",
- "omgui-contracts-harness",
- "omgui-core",
- "omgui-core-api",
- "omgui-harness",
- "omgui-node-files",
- "omgui-node-runtime",
- "omgui-node-workspace",
- "omgui-session",
- "omgui-trust",
- "omgui-util",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "omgui-node-updates"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "napi",
- "napi-derive",
- "omgui-app",
- "omgui-contracts-harness",
- "omgui-harness",
- "omgui-node-runtime",
- "omgui-node-workspace",
- "omgui-settings",
- "omgui-updater",
- "omgui-util",
- "omgui-util-api",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "omgui-node-workspace"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "napi",
- "napi-derive",
- "omgui-settings",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
- "toml_edit",
 ]
 
 [[package]]
 name = "omgui-p2p"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "data-encoding",
  "futures",
  "omgui-bus",
  "omgui-bus-api",
- "omgui-contracts-harness",
  "omgui-core",
  "omgui-core-api",
- "omgui-harness",
+ "omgui-exec",
+ "omgui-harness-api",
+ "omgui-id",
+ "omgui-journal",
  "omgui-net",
  "omgui-session",
  "omgui-settings-api",
+ "omgui-task",
  "omgui-trust",
- "omgui-util",
  "omgui-util-api",
  "prost",
  "rusqlite",
@@ -3686,6 +3972,26 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "omgui-plugins"
+version = "0.1.0"
+dependencies = [
+ "jsonc-parser",
+ "libc",
+ "omgui-backend",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-rpc",
+ "omgui-util-api",
+ "omgui-workload",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -3703,16 +4009,17 @@ dependencies = [
 name = "omgui-projects"
 version = "0.1.0"
 dependencies = [
+ "omgui-base-api",
  "omgui-bus",
  "omgui-bus-api",
- "omgui-contracts-base",
- "omgui-contracts-harness",
- "omgui-core",
  "omgui-core-api",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-journal",
  "omgui-session",
- "omgui-settings",
- "omgui-settings-api",
- "omgui-util",
+ "omgui-task",
+ "omgui-tools",
+ "omgui-tools-api",
  "omgui-util-api",
  "schemars",
  "serde",
@@ -3726,23 +4033,51 @@ dependencies = [
 name = "omgui-remote"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
- "omgui-contracts-account",
- "omgui-contracts-base",
+ "omgui-account-api",
+ "omgui-bus-api",
  "omgui-core-api",
+ "omgui-exec",
+ "omgui-id",
  "omgui-mcp",
  "omgui-net",
  "omgui-settings-api",
+ "omgui-ssh",
+ "omgui-task",
+ "omgui-tools",
+ "omgui-tools-api",
  "omgui-trust",
- "omgui-util",
  "omgui-util-api",
+ "omgui-workload",
  "rusqlite",
  "schemars",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "omgui-rpc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "omgui-exec",
+ "omgui-harness-api",
+ "omgui-util-api",
+ "omgui-workload",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3752,14 +4087,18 @@ dependencies = [
  "async-trait",
  "omgui-bus",
  "omgui-bus-api",
- "omgui-contracts-base",
- "omgui-contracts-harness",
- "omgui-core",
  "omgui-core-api",
+ "omgui-exec",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-id",
  "omgui-settings",
  "omgui-settings-api",
- "omgui-util",
+ "omgui-ssh",
+ "omgui-tools",
+ "omgui-tools-api",
  "omgui-util-api",
+ "omgui-workload",
  "postcard",
  "schemars",
  "serde",
@@ -3776,8 +4115,9 @@ name = "omgui-sandbox-stub"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "omgui-exec",
  "omgui-sandbox",
- "omgui-util",
+ "omgui-util-api",
  "process-wrap",
 ]
 
@@ -3787,14 +4127,16 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "omgui-base-api",
  "omgui-bus",
  "omgui-bus-api",
- "omgui-contracts-base",
- "omgui-contracts-harness",
  "omgui-core",
  "omgui-core-api",
- "omgui-settings",
- "omgui-util",
+ "omgui-harness-api",
+ "omgui-harness-runtime",
+ "omgui-journal",
+ "omgui-session-view",
+ "omgui-settings-api",
  "omgui-util-api",
  "serde",
  "serde_json",
@@ -3804,23 +4146,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "omgui-session-view"
+version = "0.1.0"
+dependencies = [
+ "omgui-core-api",
+ "omgui-journal",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "omgui-settings"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "omgui-contracts-account",
+ "omgui-account-api",
  "omgui-core-api",
+ "omgui-fs",
  "omgui-settings-api",
- "omgui-util",
  "omgui-util-api",
  "serde",
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
  "tempfile",
- "tokio",
  "toml",
- "yaml-rust2",
  "zip",
 ]
 
@@ -3828,7 +4177,18 @@ dependencies = [
 name = "omgui-settings-api"
 version = "0.1.0"
 dependencies = [
+ "omgui-account-api",
+ "omgui-util-api",
  "serde",
+]
+
+[[package]]
+name = "omgui-ssh"
+version = "0.1.0"
+dependencies = [
+ "omgui-exec",
+ "omgui-util-api",
+ "tempfile",
 ]
 
 [[package]]
@@ -3848,18 +4208,21 @@ dependencies = [
  "hayro",
  "image",
  "jpeg-decoder",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-contracts-harness",
- "omgui-core",
+ "omgui-account-api",
+ "omgui-base-api",
  "omgui-core-api",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-harness-runtime",
  "omgui-mcp",
- "omgui-util",
+ "omgui-task",
+ "omgui-tools",
+ "omgui-tools-api",
  "omgui-util-api",
+ "omgui-workload",
  "proptest",
  "quick-xml 0.42.0",
  "resvg",
- "rmcp",
  "rust_xlsxwriter",
  "schemars",
  "serde",
@@ -3873,14 +4236,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "omgui-task"
+version = "0.1.0"
+dependencies = [
+ "omgui-util-api",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "omgui-theme"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fontdb",
  "image",
+ "omgui-exec",
+ "omgui-fs",
  "omgui-settings",
- "omgui-util",
+ "omgui-settings-api",
  "omgui-util-api",
  "resvg",
  "roxmltree",
@@ -3894,11 +4268,42 @@ dependencies = [
 ]
 
 [[package]]
-name = "omgui-tile-runtime"
+name = "omgui-time"
 version = "0.1.0"
 dependencies = [
- "rhai",
+ "time",
+]
+
+[[package]]
+name = "omgui-tls"
+version = "0.1.0"
+dependencies = [
+ "omgui-util-api",
+ "rustls",
+ "webpki-roots",
+]
+
+[[package]]
+name = "omgui-tools"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "omgui-tools-api",
+ "omgui-util-api",
+ "schemars",
  "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "omgui-tools-api"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "omgui-account-api",
+ "omgui-base-api",
+ "omgui-util-api",
  "serde_json",
 ]
 
@@ -3914,7 +4319,8 @@ dependencies = [
  "keyring",
  "omgui-bus-api",
  "omgui-core-api",
- "omgui-util",
+ "omgui-fs",
+ "omgui-id",
  "omgui-util-api",
  "proptest",
  "rusqlite",
@@ -3935,12 +4341,16 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
- "omgui-contracts-account",
- "omgui-contracts-base",
- "omgui-contracts-harness",
+ "omgui-account-api",
+ "omgui-base-api",
  "omgui-core",
- "omgui-harness",
- "omgui-util",
+ "omgui-exec",
+ "omgui-fs",
+ "omgui-harness-api",
+ "omgui-harness-claude",
+ "omgui-harness-runtime",
+ "omgui-task",
+ "omgui-tls",
  "omgui-util-api",
  "reqwest",
  "semver",
@@ -3958,29 +4368,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "omgui-util"
-version = "0.1.0"
-dependencies = [
- "dunce",
- "getrandom 0.3.4",
- "omgui-util-api",
- "process-wrap",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "time",
- "tokio",
- "webpki-roots",
- "windows",
-]
-
-[[package]]
 name = "omgui-util-api"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "omgui-workload"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "omgui-util-api",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows",
 ]
 
 [[package]]
@@ -4013,6 +4419,12 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "outref"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "owned_ttf_parser"
@@ -4663,6 +5075,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "referencing"
+version = "0.37.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4283168a506f0dcbdce31c9f9cce3129c924da4c6bca46e46707fcb746d2d70c"
+dependencies = [
+ "ahash",
+ "fluent-uri",
+ "getrandom 0.3.4",
+ "hashbrown 0.16.1",
+ "parking_lot",
+ "percent-encoding",
+ "serde_json",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4765,35 +5192,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 dependencies = [
  "bytemuck",
-]
-
-[[package]]
-name = "rhai"
-version = "1.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3925b784c0bee6542637e425ed7511a63257bf11b7ecf51ffd845e2d24d9163"
-dependencies = [
- "ahash",
- "bitflags 2.13.2",
- "compact_str",
- "num-traits",
- "once_cell",
- "rhai_codegen",
- "smallvec",
- "smartstring",
- "thin-vec",
- "web-time",
-]
-
-[[package]]
-name = "rhai_codegen"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d9661edb4a4b8145b017582d634c5eb88ff1a5284a5aa701f83a28f0657a826"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -5521,17 +5919,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
-name = "smartstring"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
-dependencies = [
- "autocfg",
- "static_assertions",
- "version_check",
-]
-
-[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5589,12 +5976,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strict-num"
@@ -5694,12 +6075,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thin-vec"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
-
-[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5781,15 +6156,6 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
-]
-
-[[package]]
-name = "tiny-keccak"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
-dependencies = [
- "crunchy",
 ]
 
 [[package]]
@@ -6269,6 +6635,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "uuid-simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b082222b4f6619906941c17eb2297fff4c2fb96cb60164170522942a200bd8"
+dependencies = [
+ "outref",
+ "vsimd",
+]
+
+[[package]]
 name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6298,7 +6674,7 @@ checksum = "ed1fec424fbba6acf6cbc78bb526447eb77590d95f40419d598870fe37535212"
 dependencies = [
  "bytemuck",
  "glifo",
- "hashbrown",
+ "hashbrown 0.17.1",
  "png 0.18.1",
  "vello_common",
 ]
@@ -6308,6 +6684,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vsimd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "walkdir"

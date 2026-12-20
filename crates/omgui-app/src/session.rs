@@ -5,17 +5,17 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use futures::future::{BoxFuture, Shared};
 use omgui_bus::{Changes, SessionWriter};
-use omgui_contracts_base::delegation::AccessLevel;
-use omgui_contracts_harness::{BtwRecord, DeliveryError, Feature, HarnessSession, Prompt, SessionConfig, SessionEvent, SessionState};
-use omgui_core::{Dom, DomWriter, Draft, ElementKind, Op, Patch, PatchSink, SessionMode, TextUpdate, TurnStatus, attr};
+use omgui_base_api::delegation::AccessLevel;
+use omgui_harness_api::{BtwRecord, DeliveryError, Feature, Prompt, SessionEvent, SessionState};
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_core_api::writer::DomWriter;
+use omgui_core_api::{Dom, Draft, ElementKind, Op, Patch, PatchSink, SessionMode, TextUpdate, TurnStatus, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::answer;
 use omgui_session::{library::{Closing, Creating, Live}, plan, rewind};
-use omgui_util::LockExt;
-use omgui_util::error::fail;
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::LockExt;
+use omgui_util_api::error::{Errc, Error, Result, fail};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
 use tokio::task::AbortHandle;
 
@@ -27,10 +27,11 @@ use crate::turn_policy::TurnPolicy;
 use crate::{AppEvent, Application, RegisteredAdapter};
 
 mod prompt_queue;
-pub use prompt_queue::{PromptDelivery, PromptMode, QueuedDelivery};
+use omgui_session::workspace::PromptDelivery;
+use omgui_harness_api::workspace::{PromptMode, QueuedDelivery};
 use prompt_queue::PromptQueue;
 
-pub type Retirement = Shared<BoxFuture<'static, Result<()>>>;
+use omgui_session::services::Retirement;
 
 struct Retiring {
     shutdown: Retirement,
@@ -50,6 +51,10 @@ impl BindingSink {
 }
 
 impl PatchSink for BindingSink {
+    fn commit(&self, draft: Draft) -> Result<Patch> {
+        self.commit_at(draft, omgui_util_api::time::now_ms())
+    }
+
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let _admission = if matches!(draft, Draft::Insert { kind: ElementKind::Turn | ElementKind::Decision, .. }) {
             let retired = self.retired.locked();
@@ -72,7 +77,7 @@ struct ManagedLaunch {
 #[derive(Default)]
 pub(super) struct Sessions {
     pub(super) slots: HashMap<String, Arc<Slot>>,
-    pub(super) model_catalogs: HashMap<String, Vec<session_controls::ModelChoice>>,
+    pub(super) model_catalogs: HashMap<String, Vec<omgui_harness_api::workspace::ModelChoice>>,
     stopping: bool,
 }
 
@@ -273,7 +278,7 @@ impl Application {
     pub fn snapshot(&self, id: &str) -> Result<Arc<Dom>> { self.library().load(id) }
 
     pub(super) fn require_adapter(&self, harness: &str) -> Result<RegisteredAdapter> {
-        self.registered(harness).ok_or_else(|| omgui_util::error::err(Errc::Unsupported, format!("Harness {harness} isn't available here")))
+        self.registered(harness).ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("Harness {harness} isn't available here")))
     }
 
     pub fn open_session(&self, id: &str) -> Result<OpenSession> {
@@ -296,7 +301,7 @@ impl Application {
                 None => live.writer.with_dom(Dom::clone),
             };
             if fresh && matches!(&recovery, Ok(None | Some(rewind::Recovery::Completed { .. } | rewind::Recovery::DeliveryUncertain { .. }))) {
-                omgui_harness::kit::ledger::cancel_stale(&dom, &DomWriter::new(&*live.writer))?;
+                omgui_codec::ledger::cancel_stale(&dom, &DomWriter::new(&*live.writer))?;
                 self.cancel_stale_host_prompts(id, &live.writer)?;
                 if dom.seq() != live.writer.seq() { dom = live.writer.with_dom(Dom::clone); }
             }
@@ -314,14 +319,14 @@ impl Application {
     }
 
     /// Probe an adapter that has not yet reported qualification (cold targets, cold resume).
-    async fn ensure_probed(&self, adapter: &dyn omgui_contracts_harness::Adapter) {
+    async fn ensure_probed(&self, adapter: &dyn Adapter) {
         let support = adapter.delegation_support();
         if support.allowed(true).is_empty() { adapter.availability().await; }
     }
 
     /// Exact admission of an explicit/saved grant using current settings. Returns the admitted
     /// caveat (None when Verified).
-    async fn admit_delegated(&self, adapter: &Arc<dyn omgui_contracts_harness::Adapter>, access: AccessLevel, cwd: &std::path::Path) -> Result<Option<String>> {
+    async fn admit_delegated(&self, adapter: &Arc<dyn Adapter>, access: AccessLevel, cwd: &std::path::Path) -> Result<Option<String>> {
         let harness = adapter.harness();
         let config = self.config().load()?;
         if !config.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
@@ -333,8 +338,8 @@ impl Application {
         let setting = config.interop.allow_unverified_levels(harness);
         crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map(|(_, caveat)| caveat).map_err(|code| {
             match adapter.delegation_reason() {
-                Some(reason) if code == "target_access_unsupported" => omgui_util::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
-                _ => omgui_util::error::err(if code == "access_escalation_denied" { Errc::InvalidArgument } else { Errc::Unsupported }, code),
+                Some(reason) if code == "target_access_unsupported" => omgui_util_api::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                _ => omgui_util_api::error::err(if code == "access_escalation_denied" { Errc::InvalidArgument } else { Errc::Unsupported }, code),
             }
         })
     }
@@ -463,7 +468,7 @@ impl Application {
                 (live, dom)
             };
             let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).map(str::to_owned)
-                .ok_or_else(|| omgui_util::error::err(Errc::NotFound, "session has no recorded harness"))?;
+                .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness"))?;
             let reg = self.require_adapter(&harness)?;
             config.session_id = id.to_owned();
             let requested_ceiling = config.delegated_access;
@@ -588,7 +593,7 @@ impl Application {
 
     pub fn bind(&self, id: &str, running: Arc<dyn HarnessSession>) -> Result<()> {
         let slot = self.slot(id)?;
-        let _lane = slot.lane.try_write().map_err(|_| omgui_util::error::err(Errc::Busy, "the session is changing bindings"))?;
+        let _lane = slot.lane.try_write().map_err(|_| omgui_util_api::error::err(Errc::Busy, "the session is changing bindings"))?;
         self.bind_slot(id, &slot, running, None, None)
     }
 
@@ -611,7 +616,7 @@ impl Application {
                 (self.library().publish(creation)?, order)
             }
             None => {
-                let live = self.library().live(id).ok_or_else(|| omgui_util::error::err(Errc::Closed, "the local session journal isn't open"))?;
+                let live = self.library().live(id).ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the local session journal isn't open"))?;
                 (live.writer, live.reviews)
             }
         };
@@ -796,7 +801,7 @@ impl Application {
         let (running, live) = self.running_journal(id, &slot).map_err(Rejected)?;
         check_binding(&running, expected).map_err(Rejected)?;
         if writer.is_some_and(|expected| !Arc::ptr_eq(expected, &live.writer)) {
-            return Err(Rejected(omgui_util::error::err(Errc::Conflict, "the selected journal was replaced")));
+            return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "the selected journal was replaced")));
         }
         self.dispatch_prompt(id, &running, &live, prompt, target).await
     }
@@ -828,7 +833,7 @@ impl Application {
         use std::ops::ControlFlow;
         let shell = matches!(target, PromptTarget::Prepared(Some(_)));
         let plan = self.check_send_plan(running.as_ref(), live, shell).map_err(Rejected)?;
-        let reserve = || self.reserve_delegated_turn(id).map_err(|reason| Rejected(omgui_util::error::err(Errc::Busy, reason)));
+        let reserve = || self.reserve_delegated_turn(id).map_err(|reason| Rejected(omgui_util_api::error::err(Errc::Busy, reason)));
         let shell = match target {
             PromptTarget::Prepared(shell) => shell,
             PromptTarget::Steer(binding, turn) => {
@@ -923,7 +928,7 @@ impl Application {
         let busy = executes && binding_busy(slot, &running);
         let restricted = running.plan_only();
         let (app_plan, answer) = live.writer.with_dom(|dom| -> Result<_> {
-            let node = dom.get(decision).filter(|n| waiting(n)).ok_or_else(|| omgui_util::error::err(Errc::Conflict, "the decision is no longer waiting"))?;
+            let node = dom.get(decision).filter(|n| waiting(n)).ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "the decision is no longer waiting"))?;
             let planning = self.registered(running.harness()).is_some_and(|reg| app_plan_active(&reg, dom));
             let review = plan::is_app_plan(dom, decision);
             if planning && review {
@@ -951,7 +956,7 @@ impl Application {
             return self.finish_plan(id, slot, (&running, &live), decision, &answer.by, verdict).await;
         }
         if let Some(result) = self.answer_delegation_card(id, decision, &answer) {
-            return result.map_err(|error| omgui_util::error::err(Errc::Rejected, error));
+            return result.map_err(|error| omgui_util_api::error::err(Errc::Rejected, error));
         }
         running.answer(decision, answer).await
     }
@@ -1112,7 +1117,7 @@ impl Application {
 
     pub(super) fn running_journal(&self, id: &str, slot: &Slot) -> Result<(Arc<dyn HarnessSession>, Live)> {
         let running = slot.binding().ok_or_else(|| {
-            slot.disconnect_reason().map_or_else(|| missing_binding(id), |reason| omgui_util::error::err(Errc::Closed, reason))
+            slot.disconnect_reason().map_or_else(|| missing_binding(id), |reason| omgui_util_api::error::err(Errc::Closed, reason))
         })?;
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         if let Some(reason) = live.writer.with_dom(rewind::recovery_block)? { return fail(Errc::Busy, reason); }
@@ -1125,7 +1130,7 @@ pub(super) fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<
     Ok(())
 }
 
-fn missing_binding(id: &str) -> Error { omgui_util::error::err(Errc::Closed, format!("Session {id} isn't running")) }
+fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")) }
 
 fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected: Option<NodeId>) -> Result<NodeId> {
     let state = running.state();
@@ -1146,7 +1151,7 @@ fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected:
     })
 }
 
-fn waiting(node: &omgui_core::Node) -> bool { node.is_waiting_decision() }
+fn waiting(node: &omgui_core_api::Node) -> bool { node.is_waiting_decision() }
 
 fn plan_transition_ready(dom: &Dom, exclude: Option<NodeId>, busy: bool) -> Result<()> {
     let other_waiting = dom.waiting_decisions().any(|node| Some(node.id) != exclude && !plan::is_app_plan(dom, node.id));
@@ -1162,7 +1167,7 @@ fn binding_busy(slot: &Slot, running: &Arc<dyn HarnessSession>) -> bool {
 
 fn answer_lock(slot: &Slot, running: &Arc<dyn HarnessSession>) -> Result<Arc<AsyncMutex<()>>> {
     slot.state.locked().bound.as_ref().filter(|b| Arc::ptr_eq(&b.running, running)).map(|b| b.answer.clone())
-        .ok_or_else(|| omgui_util::error::err(Errc::Closed, "the selected binding was retired"))
+        .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the selected binding was retired"))
 }
 
 pub(super) fn recovery_block(recovery: Option<&rewind::Recovery>) -> Option<&'static str> {
@@ -1208,7 +1213,7 @@ fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, cei
     let Some(ceiling) = ceiling else { return Ok(()); };
     let change = writer.with_dom(|dom| dom.root().map(|root| (root.id, root.str_attr(attr::DELEGATED_ACCESS) != Some(ceiling.as_str()),
         root.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned) != *caveat)))
-        .ok_or_else(|| omgui_util::error::err(Errc::Corrupt, "delegated session has no journal root"))?;
+        .ok_or_else(|| omgui_util_api::error::err(Errc::Corrupt, "delegated session has no journal root"))?;
     if change.1 { writer.commit(Draft::set(change.0, attr::DELEGATED_ACCESS, ceiling.as_str()))?; }
     if change.2 {
         let name = attr::DELEGATED_ACCESS_CAVEAT;

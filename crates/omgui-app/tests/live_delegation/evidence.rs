@@ -142,7 +142,7 @@ pub fn sanitize_agent_version(version: &str) -> String {
 }
 
 pub async fn cli_version(exe: &Path, harness: Harness) -> Option<String> {
-    let output = omgui_util::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
+    let output = omgui_exec::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
     let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(sanitize_version_line(line, harness))
 }

@@ -1,12 +1,13 @@
-import {useSlots} from '../../../app/shared/slots';
+import {client} from './client';
+import {useSlots} from './slots';
+import {preview, workerHost} from './workerHost';
 import {Button} from '@astryxdesign/core/Button';
 import {Stack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef} from '../shared/api';
-import type {UserTileInstance} from '../../tiling/shared/api';
+import {MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef, type UserTileInstance} from '../shared/api';
 import {fitsTileEventBudget} from '../shared/tileEvent';
 import './userTile.css';
 
@@ -30,10 +31,15 @@ const maxQueuedEvents = 64;
 const ready = Promise.resolve(true);
 const inFlight = new Map<UserTileInstance, Promise<boolean>>();
 
-function startRunner(instance: UserTileInstance, session: string | null, revision: string, publish: (view: LiveView) => void,
+function startRunner(instance: UserTileInstance, session: string | null, activeSession: string | null,
+  definition: UserTileDef, publish: (view: LiveView) => void,
   reportBackpressure: (full: boolean) => void): Runner {
+  const {source, sessionRead, revision} = definition;
+  const initialize = {protocol: 1 as const, manifest: definition.manifest,
+    grants: definition.extension?.granted ?? [], settings: {}};
   const queue: TileEvent[] = [];
   let accepted = 0;
+  let subscribed = false;
   let timer: number | undefined;
   let busy = false;
   let disposed = false;
@@ -45,10 +51,20 @@ function startRunner(instance: UserTileInstance, session: string | null, revisio
     const request = (inFlight.get(instance) ?? ready).then(async () => {
       if (disposed) return false;
       try {
-        const node = await window.omgui.runUserTile(instance, session, event, revision);
+        const state = await client().userTileState(instance, revision, session);
+        if (disposed) return false;
+        const {node, persist} = await workerHost.render({instance, source, sessionRead, event, revision, initialize, ...state}, undefined, {
+          session: activeSession,
+          active: () => !disposed,
+          subscribed: () => { subscribed = true; },
+          rpc: frame => client().userTileRpc(instance, revision, frame),
+          execute: (target, cmd) => client().userTileAction(instance, revision, target, cmd),
+        });
+        if (persist !== undefined) await client().persistUserTile(instance, revision, JSON.stringify(persist));
         if (!disposed) publish({node, acknowledged});
         return true;
       } catch (error) {
+        workerHost.release(instance);
         if (!disposed) publish({error: error instanceof Error ? error.message : String(error)});
         return false;
       }
@@ -65,7 +81,7 @@ function startRunner(instance: UserTileInstance, session: string | null, revisio
       }
       const next = queue.shift();
       if (next) run(next);
-      else if (session !== null) timer = window.setTimeout(() => run(null), refreshMs);
+      else if (session !== null || subscribed) timer = window.setTimeout(() => run(null), refreshMs);
     });
   }
 
@@ -89,6 +105,7 @@ function startRunner(instance: UserTileInstance, session: string | null, revisio
     },
     dispose() {
       disposed = true;
+      workerHost.release(instance);
       window.clearTimeout(timer);
       queue.length = 0;
     },
@@ -287,16 +304,23 @@ export function UserTileBody({definition, instance, session, revision}: {
   session: string | null;
   revision?: number;
 }) {
+  if (definition.outdated) return <p role="status">Outdated tile: open in editor</p>;
+  if (definition.extension && !definition.extension.enabled) return <p role="status">This tile is disabled. Review its permissions in Extensions.</p>;
+  return <ActiveTile {...{definition, instance, session, revision}} />;
+}
+
+function ActiveTile({definition, instance, session, revision}: Parameters<typeof UserTileBody>[0]) {
   const selected = definition.granted && definition.sessionRead ? session : null;
   const refreshRevision = selected === null ? undefined : revision;
-  const scope = useMemo(() => ({instance, selected, revision: definition.revision}),
-    [instance, selected, definition.revision, definition.granted, refreshRevision]);
+  const target = definition.manifest.permissions.some(cap => cap === 'exec.gated' || cap === 'sessions.send') ? session : null;
+  const scope = useMemo(() => ({instance, selected, target, revision: definition.revision}),
+    [instance, selected, target, definition.revision, definition.granted, definition.extension?.granted.join(','), refreshRevision]);
   const runner = useRef<Runner | null>(null);
   const [result, setResult] = useState<{scope: typeof scope; view: LiveView} | null>(null);
   const [backpressure, setBackpressure] = useState<typeof scope | null>(null);
 
   useLayoutEffect(() => {
-    const active = startRunner(scope.instance, scope.selected, scope.revision, view => setResult({scope, view}),
+    const active = startRunner(scope.instance, scope.selected, scope.target, definition, view => setResult({scope, view}),
       full => setBackpressure(full ? scope : null));
     runner.current = active;
     return () => {
@@ -340,7 +364,7 @@ export function UserTilePreview({source, sessionRead}: {source: string; sessionR
         if (disposed) return;
         let view: View;
         try {
-          view = {node: await window.omgui.userTilePreview(draft.source, draft.sessionRead)};
+          view = {node: await preview(draft.source, draft.sessionRead)};
         } catch (error) {
           view = {error: error instanceof Error ? error.message : String(error)};
         }
@@ -357,7 +381,7 @@ export function UserTilePreview({source, sessionRead}: {source: string; sessionR
   return <VStack as="section" aria-label="Live preview" className="user-tile-preview" gap={2} padding={3}>
     <h3>Live preview</h3>
     <p>Shows the draft’s initial view without session data or interactive controls.</p>
-    {!available ? <p>Enter Rhai source within the size limit to see a preview.</p>
+    {!available ? <p>Enter TypeScript or JavaScript source within the size limit to see a preview.</p>
       : !view ? <p role="status">Updating preview…</p>
       : 'error' in view ? <p className="user-tile-error" role="alert">Could not preview tile: {view.error}</p>
       : <VStack className="user-tile-body" gap={2} padding={3}><TileView node={view.node} /></VStack>}

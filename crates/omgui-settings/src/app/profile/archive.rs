@@ -1,28 +1,27 @@
-use crate::app::schema::ThemeRef;
+use omgui_settings_api::theme::ThemeRef;
 use super::{Origin, PROFILE_FILE, Profile, ProfileStore, slug_from_name, walk_files};
 use crate::app::invalid;
-use omgui_util::error::{Context, fail};
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: usize = 500;
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
-const SCRIPT_EXT: &str = "rhai";
+const SCRIPT_EXTENSIONS: &[&str] = &["ts", "js", "rhai"];
 const FONT_EXTS: &[&str] = &["ttf", "otf", "ttc"];
 const THEME_EXT: &str = "toml";
 const BUILTIN_THEMES: &[&str] = &[ThemeRef::SYSTEM, "dark", "light", ThemeRef::AURORA_GLASS];
 
 fn zip_error(e: zip::result::ZipError) -> Error {
     match e {
-        zip::result::ZipError::Io(err) => omgui_util::error::err(Errc::Io, format!("zip: {err}")),
-        other => omgui_util::error::err(Errc::Corrupt, format!("zip: {other}")),
+        zip::result::ZipError::Io(err) => omgui_util_api::error::err(Errc::Io, format!("zip: {err}")),
+        other => omgui_util_api::error::err(Errc::Corrupt, format!("zip: {other}")),
     }
 }
 
 fn io_error(e: std::io::Error) -> Error {
-    omgui_util::error::err(Errc::Io, format!("zip: {e}"))
+    omgui_util_api::error::err(Errc::Io, format!("zip: {e}"))
 }
 
 fn plain_component(s: &str) -> bool {
@@ -34,7 +33,7 @@ fn plain_component(s: &str) -> bool {
         && !s.ends_with('.')
         && !s.ends_with(' ')
         && s.chars().all(|c| !c.is_control())
-        && !super::RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+        && !omgui_settings_api::theme::reserved_device_name(stem)
 }
 
 fn entry_rel(name: &str) -> Result<Option<PathBuf>> {
@@ -125,10 +124,10 @@ impl Bundle {
     }
 
     fn profile_files(&mut self, root: &Path, prefix: &str, kind: &str, extensions: &[&str],
-        mut included: impl FnMut(PathBuf, PathBuf)) -> Result<()>
+        include: impl Fn(&Path) -> bool, mut included: impl FnMut(PathBuf, PathBuf)) -> Result<()>
     {
         let root = root.join(prefix);
-        for rel in collect(&root, extensions) {
+        for rel in collect(&root, extensions).into_iter().filter(|rel| include(rel)) {
             let path = root.join(&rel);
             if self.read(&path, kind, &rel, format_args!("`{}`", rel.display())) {
                 self.write(format!("{prefix}/{}", zip_path(&rel)))?;
@@ -155,19 +154,15 @@ pub(super) fn export(store: &ProfileStore, slug: &str, profile: &Profile, dest: 
     };
     bundle.write(PROFILE_FILE.to_owned())?;
     let mut scripts = HashSet::new();
-    bundle.profile_files(&dir, "scripts", "Script", &[SCRIPT_EXT], |rel, _| { scripts.insert(rel); })?;
+    let tiles: HashSet<_> = profile.tiles.iter().map(|tile| tile.file.as_path()).collect();
+    bundle.profile_files(&dir, "scripts", "Script", SCRIPT_EXTENSIONS, |rel| tiles.contains(rel), |rel, _| { scripts.insert(rel); })?;
     let theme_id = profile.appearance.theme.0.as_str();
     let custom = !BUILTIN_THEMES.contains(&theme_id);
     let mut fonts = HashMap::new();
-    bundle.profile_files(&dir, "fonts", "Font", FONT_EXTS, |rel, path| {
+    bundle.profile_files(&dir, "fonts", "Font", FONT_EXTS, |_| true, |rel, path| {
         if custom { fonts.insert(zip_path(&rel).to_ascii_lowercase(), path); }
     })?;
 
-    for button in &profile.buttons {
-        if let Some(file) = &button.file && !scripts.contains(file) {
-            bundle.notices.push(format!("Script `{}` referenced by button `{}` is not bundled", file.display(), button.id));
-        }
-    }
     for tile in &profile.tiles {
         if !scripts.contains(&tile.file) {
             bundle.notices.push(format!("Script `{}` referenced by tile `{}` is not bundled", tile.file.display(), tile.id));
@@ -182,7 +177,7 @@ pub(super) fn export(store: &ProfileStore, slug: &str, profile: &Profile, dest: 
     }
     let out = bundle.zip.finish().map_err(zip_error)?;
     out.as_file().sync_all().with_context(|| dest.display())?;
-    out.persist(dest).map_err(|e| omgui_util::error::err(Errc::Io, format!("can't write {}: {}", dest.display(), e.error)))?;
+    out.persist(dest).map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't write {}: {}", dest.display(), e.error)))?;
     Ok(bundle.notices)
 }
 
@@ -334,8 +329,8 @@ fn install_theme_exclusive(dir: &Path, id: &str, slug: &str, bytes: &[u8]) -> Re
             continue;
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| dir.display())?;
-        tmp.write_all(bytes).map_err(|e| omgui_util::error::err(Errc::Io, format!("can't write {}: {e}", candidate.display())))?;
-        tmp.as_file().sync_all().map_err(|e| omgui_util::error::err(Errc::Io, format!("can't write {}: {e}", candidate.display())))?;
+        tmp.write_all(bytes).map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't write {}: {e}", candidate.display())))?;
+        tmp.as_file().sync_all().map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't write {}: {e}", candidate.display())))?;
         match tmp.persist_noclobber(&candidate) {
             Ok(_) => return Ok(installed()),
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -442,7 +437,7 @@ fn classify(rel: &Path) -> Kind {
         return Kind::Profile;
     }
     if let Ok(rest) = rel.strip_prefix("scripts") {
-        return if ext_is(rest, SCRIPT_EXT) { Kind::Asset } else { Kind::Ignored };
+        return if SCRIPT_EXTENSIONS.iter().any(|ext| ext_is(rest, ext)) { Kind::Asset } else { Kind::Ignored };
     }
     if let Ok(rest) = rel.strip_prefix("fonts") {
         return if FONT_EXTS.iter().any(|ext| ext_is(rest, ext)) { Kind::Asset } else { Kind::Ignored };
@@ -520,7 +515,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
                 kind => {
                     let mut bytes = Vec::new();
                     entry.by_ref().take(remaining + 1).read_to_end(&mut bytes)
-                        .map_err(|e| omgui_util::error::err(Errc::Io, format!("can't read archive entry `{name}`: {e}")))?;
+                        .map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't read archive entry `{name}`: {e}")))?;
                     if bytes.len() as u64 > remaining {
                         return fail(Errc::Rejected, format!("the uncompressed archive exceeds the {} MiB limit", MAX_BYTES / (1024 * 1024)));
                     }
@@ -547,7 +542,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
             None => !matches!(name.split('/').next(), Some("scripts" | "fonts" | "themes")),
         };
         let n = io::copy(&mut entry.by_ref().take(remaining + 1), &mut io::sink())
-            .map_err(|e| omgui_util::error::err(Errc::Io, format!("can't read archive entry `{name}`: {e}")))?;
+            .map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't read archive entry `{name}`: {e}")))?;
         if n > remaining {
             return fail(Errc::Rejected, format!("the uncompressed archive exceeds the {} MiB limit", MAX_BYTES / (1024 * 1024)));
         }
@@ -571,7 +566,16 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
     let Some(bytes) = profile_bytes else {
         return fail(Errc::Parse, "the archive has no profile.toml entry");
     };
-    let (mut profile, skipped_controls) = ProfileStore::decode(&bytes)?;
+    let mut budget = MAX_BYTES as usize;
+    let (mut profile, skipped_controls) = ProfileStore::decode_with(&bytes, |file| {
+        let path = Path::new("scripts").join(file);
+        let (_, bytes) = assets.iter().find(|(rel, _)| *rel == path)?;
+        if bytes.len() > 64 * 1024 { return None; }
+        budget = budget.checked_sub(bytes.len())?;
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    })?;
+    let tiles: HashSet<_> = profile.tiles.iter().map(|tile| tile.file.as_path()).collect();
+    assets.retain(|(rel, _)| rel.strip_prefix("scripts").map_or(true, |file| tiles.contains(file)));
     notices.extend(skipped_controls);
     profile.origin = Origin::Imported;
     let slug = store.free_slug(&slug_from_name(&profile.name));
@@ -634,7 +638,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
             write_new(&path, &bytes).with_context(|| path.display())?;
         }
         if retargeted {
-            file.sync_all().and_then(|()| omgui_util::fs::sync_dir(staging)).with_context(|| staging.display())?;
+            file.sync_all().and_then(|()| omgui_fs::sync_dir(staging)).with_context(|| staging.display())?;
         }
         Ok(())
     })?;
