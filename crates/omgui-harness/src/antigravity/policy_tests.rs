@@ -419,6 +419,8 @@ fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
         "git grep 'a^b'",
         "git grep 'a%PATH%b'",
         "git grep 'a!b'",
+        "git grep 'x -Opager'",
+        "git grep 'a b'",
     ] {
         assert!(!approved(&command(&policy, line)), "{line}");
     }

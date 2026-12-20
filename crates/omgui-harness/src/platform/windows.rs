@@ -9,23 +9,29 @@ use std::ptr::{null, null_mut};
 
 #[cfg(test)]
 use omgui_util_api::error::{Errc, Result};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree};
+#[cfg(test)]
+use windows_sys::Win32::Security::SECURITY_WORLD_SID_AUTHORITY;
+#[cfg(test)]
+use windows_sys::Win32::System::SystemServices::SECURITY_WORLD_RID;
+#[cfg(test)]
+use windows_sys::Win32::Storage::FileSystem::FILE_ADD_SUBDIRECTORY;
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GENERIC_ALL, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID,
     TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, AllocateAndInitializeSid, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, FreeSid, GetAce,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, InitializeSecurityDescriptor, IsWellKnownSid,
-    OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE, InitializeSecurityDescriptor,
+    IsWellKnownSid, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_NT_AUTHORITY, SE_DACL_PROTECTED, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinBuiltinAdministratorsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+    OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -424,13 +430,56 @@ fn verify_ancestors(path: &Path, sid: &UserSid) -> io::Result<Vec<DirHandle>> {
             continue;
         }
         let handle = DirHandle::open_access(ancestor, READ_CONTROL)?;
-        let (owner, _sd) = handle.security(OWNER_SECURITY_INFORMATION)?;
+        let (owner, descriptor) = handle.owner_and_dacl()?;
         if !trusted_owner(owner, sid, &trusted_installer) {
             return Err(denied("ancestor is not owned by a trusted principal"));
         }
+        verify_ancestor_dacl(&descriptor, sid, &trusted_installer)?;
         handles.push(handle);
     }
     Ok(handles)
+}
+
+// An existing path component is only displaced by deleting, renaming or re-ACLing it; creating entries cannot displace it.
+const DISPLACE_RIGHTS: u32 = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+
+fn trusted_principal(ace_sid: PSID, sid: &UserSid, trusted_installer: &TrustedInstallerSid) -> bool {
+    trusted_owner(ace_sid, sid, trusted_installer) || unsafe { IsWellKnownSid(ace_sid, WinCreatorOwnerSid) != 0 }
+}
+
+fn verify_ancestor_dacl(descriptor: &Sd, sid: &UserSid, trusted_installer: &TrustedInstallerSid) -> io::Result<()> {
+    let mut present: i32 = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut defaulted: i32 = 0;
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 || dacl.is_null() {
+        return Err(denied("ancestor has no access control list"));
+    }
+    let count = unsafe { (*dacl).AceCount } as u32;
+    for index in 0..count {
+        let mut ace: *mut std::ffi::c_void = null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+        if u32::from(unsafe { (*allowed).Header.AceType }) != ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        let flags = unsafe { (*allowed).Header.AceFlags } as u32;
+        if flags & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        if unsafe { (*allowed).Mask } & DISPLACE_RIGHTS == 0 {
+            continue;
+        }
+        let ace_sid = unsafe { (&raw mut (*allowed).SidStart).cast::<std::ffi::c_void>() };
+        if !trusted_principal(ace_sid, sid, trusted_installer) {
+            return Err(denied("ancestor is mutable by another principal"));
+        }
+    }
+    Ok(())
 }
 
 fn verify_dacl(descriptor: &Sd, sid: &UserSid) -> io::Result<()> {
@@ -493,9 +542,16 @@ fn wide_str(text: &str) -> Vec<u16> {
 mod tests {
     use super::*;
 
+    fn temp_root() -> tempfile::TempDir {
+        match std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()).map(PathBuf::from) {
+            Some(base) if base.is_dir() => tempfile::tempdir_in(base).unwrap(),
+            _ => tempfile::tempdir().unwrap(),
+        }
+    }
+
     #[test]
     fn fresh_private_dir_passes_validation() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temp_root();
         let dir = root.path().join("private").join("nested");
         let mut builder = PrivateDir::new();
         builder.recursive(true).create(&dir).unwrap();
@@ -504,7 +560,7 @@ mod tests {
 
     #[test]
     fn existing_inherited_acl_directory_is_migrated() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temp_root();
         let dir = root.path().join("mcp");
         std::fs::create_dir(&dir).unwrap();
         assert!(check_private_dir(&dir).is_err(), "an inherited ACL must not pass reuse validation");
@@ -516,7 +572,7 @@ mod tests {
     #[test]
     fn acl_missing_either_inherit_bit_is_rejected() {
         for inheritance in [OBJECT_INHERIT_ACE, CONTAINER_INHERIT_ACE, 0] {
-            let root = tempfile::tempdir().unwrap();
+            let root = temp_root();
             let dir = root.path().join("private");
             PrivateDir::new().create(&dir).unwrap();
             let sid = UserSid::current().unwrap();
@@ -528,15 +584,108 @@ mod tests {
 
     #[test]
     fn temp_dir_ancestors_are_trusted() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temp_root();
         let sid = UserSid::current().unwrap();
         let handles = verify_ancestors(root.path(), &sid).unwrap();
         assert!(!handles.is_empty(), "the temp directory has existing ancestors");
     }
 
     #[test]
+    fn temp_parent_writable_by_everyone_is_refused() {
+        let root = temp_root();
+        let parent = root.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        let sid = UserSid::current().unwrap();
+        let mut everyone: PSID = null_mut();
+        assert!(
+            unsafe {
+                AllocateAndInitializeSid(&SECURITY_WORLD_SID_AUTHORITY, 1, SECURITY_WORLD_RID as u32, 0, 0, 0, 0, 0, 0, 0, &mut everyone)
+            } != 0
+        );
+        let trustee = |name: *mut std::ffi::c_void| TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: name.cast(),
+        };
+        let entries = [
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_ALL_ACCESS,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: trustee(sid.ptr().cast()),
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_DELETE_CHILD,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: trustee(everyone.cast()),
+            },
+        ];
+        let mut acl = null_mut();
+        assert_eq!(unsafe { SetEntriesInAclW(2, entries.as_ptr(), null(), &mut acl) }, ERROR_SUCCESS);
+        let acl = Acl(acl);
+        unsafe { FreeSid(everyone) };
+        let handle = DirHandle::open(&parent).unwrap();
+        handle.replace_dacl(&acl).unwrap();
+        let error = PrivateDir::new().recursive(true).create(&parent.join("private")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "ancestor is mutable by another principal");
+        assert!(check_private_dir(&parent).is_err());
+    }
+
+    #[test]
+    fn temp_parent_where_everyone_may_only_add_subdirectories_is_accepted() {
+        let root = temp_root();
+        let parent = root.path().join("shared");
+        std::fs::create_dir(&parent).unwrap();
+        let sid = UserSid::current().unwrap();
+        let mut everyone: PSID = null_mut();
+        assert!(
+            unsafe {
+                AllocateAndInitializeSid(&SECURITY_WORLD_SID_AUTHORITY, 1, SECURITY_WORLD_RID as u32, 0, 0, 0, 0, 0, 0, 0, &mut everyone)
+            } != 0
+        );
+        let entries = [
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_ALL_ACCESS,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_USER,
+                    ptstrName: sid.ptr().cast(),
+                },
+            },
+            EXPLICIT_ACCESS_W {
+                grfAccessPermissions: FILE_ADD_SUBDIRECTORY,
+                grfAccessMode: SET_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_USER,
+                    ptstrName: everyone.cast(),
+                },
+            },
+        ];
+        let mut acl = null_mut();
+        assert_eq!(unsafe { SetEntriesInAclW(2, entries.as_ptr(), null(), &mut acl) }, ERROR_SUCCESS);
+        let acl = Acl(acl);
+        unsafe { FreeSid(everyone) };
+        let handle = DirHandle::open(&parent).unwrap();
+        handle.replace_dacl(&acl).unwrap();
+        PrivateDir::new().recursive(true).create(&parent.join("private")).unwrap();
+        check_private_dir(&parent.join("private")).unwrap();
+    }
+
+    #[test]
     fn junction_is_rejected() {
-        let root = tempfile::tempdir().unwrap();
+        let root = temp_root();
         let real = root.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = root.path().join("link");
