@@ -24,6 +24,7 @@ use omgui_core::schema::native_attr::OPENCODE_REVERT as X_REVERT;
 const X_REASONING_TOKENS: &str = "x-reasoning-tokens";
 pub(super) const EXT_MESSAGE: &str = "message";
 pub(super) const X_FILE: &str = "x-omgui-host-opencode-file";
+pub(super) const X_OWNED: &str = "x-omgui-host-opencode-owned";
 pub(super) const EXT_PART: &str = "part";
 
 const TEXT_FIELDS: &[&str] = &["/id", "/sessionID", "/messageID", "/type", "/text"];
