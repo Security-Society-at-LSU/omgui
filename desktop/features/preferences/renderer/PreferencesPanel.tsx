@@ -656,7 +656,9 @@ function InteropControls({value, busy, save}: {
       {value.harnesses.map(harness => (
         <VStack key={harness.id} gap={1} className="preferences-switch-row">
           <Text as="p" type="label">{harness.label}</Text>
-          {harness.interopRestriction && harness.interopCallerRestriction ? <Text as="p" type="supporting">{harness.interopRestriction}</Text> : <>
+          {harness.interopRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopRestriction}</Text>}
+          {harness.interopCallerRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopCallerRestriction}</Text>}
+          <>
             {harness.interopInject !== null ? <Switch label={`Inject session tools for ${harness.label}`} value={harness.interopInject === true}
               description={harness.interopCallerRestriction ?? undefined}
               isDisabled={disabled || harness.interopInject === null} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
