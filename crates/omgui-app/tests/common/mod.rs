@@ -1,7 +1,6 @@
 mod fixture;
 
-#[allow(unused_imports)] // shared by orchestration and the live-delegation runner
-pub use fixture::{LocalOnly, application, library, running_call, try_running_call, until};
+pub use fixture::{application, until};
 use omgui_app::Application;
 use omgui_harness_runtime::SessionConfig;
 use std::path::Path;

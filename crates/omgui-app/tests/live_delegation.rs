@@ -25,8 +25,6 @@
 //! grant, milestones, approval outcome, disk assertions, status and reason. Prompts, paths,
 //! ids, headers and raw logs are never recorded.
 
-#[allow(dead_code)] // each test binary includes the shared fixtures it needs
-mod common;
 #[path = "live_delegation/cases.rs"]
 mod cases;
 #[path = "live_delegation/evidence.rs"]

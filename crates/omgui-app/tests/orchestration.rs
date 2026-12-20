@@ -1,6 +1,6 @@
 mod common;
 
-use common::{application, running_call, start, until};
+use common::{application, start, until};
 use std::{sync::Arc, time::Duration};
 
 use omgui_app::{Application, delegation::{Delegate, Operation, Reply, task_job, terminal}};
@@ -10,12 +10,21 @@ use omgui_tools_api::CallCtx;
 use omgui_tools::call;
 use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile};
 use omgui_harness_runtime::{Adapter, SessionConfig};
-use omgui_core_api::{Draft, ElementKind, PatchSink, Value, attr};
+use omgui_core_api::{CallStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output};
 use omgui_util_api::error::Errc;
 use serde_json::json;
+
+fn running_call(app: &Application, session: &str, tool: &str, args: &serde_json::Value) -> omgui_core_api::NodeId {
+    let writer = app.library().live(session).unwrap().writer;
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, CallStatus::Running.as_str())], "")).unwrap().node;
+    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
+    call
+}
 
 #[tokio::test]
 async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_question() {
