@@ -1,7 +1,39 @@
 use omgui_harness_runtime::SessionConfig;
+use omgui_util_api::error::{Errc, Result};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+
+pub(super) fn check_managed_settings() -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        check_managed_settings_in(Path::new("/etc/claude-code"))
+    }
+    #[cfg(windows)]
+    {
+        use omgui_harness_runtime::platform::windows::{Hive, program_files, registry_value_exists};
+        use omgui_util_api::error::fail;
+        let Some(dir) = program_files().map(|base| base.join("ClaudeCode")) else {
+            return fail(Errc::Unsupported, "Cannot locate the Claude Code managed settings directory");
+        };
+        if omgui_harness_runtime::platform::windows::reparse_point(&dir) || omgui_harness_runtime::platform::windows::reparse_components(&dir) {
+            return fail(Errc::Unsupported, "Claude Code delegated launches do not support local managed settings");
+        }
+        check_managed_settings_in(&dir)?;
+        if registry_value_exists(Hive::LocalMachine, "SOFTWARE\\Policies\\ClaudeCode", "Settings")?
+            || registry_value_exists(Hive::CurrentUser, "SOFTWARE\\Policies\\ClaudeCode", "Settings")? {
+            return fail(Errc::Unsupported, "Claude Code delegated launches do not support local managed settings");
+        }
+        Ok(())
+    }
+}
+
+fn check_managed_settings_in(dir: &Path) -> Result<()> {
+    for entry in ["managed-settings.json", "managed-settings.d", "managed-mcp.json"] {
+        omgui_backend::target::reject_existing(dir.join(entry), Errc::Unsupported, "Claude Code delegated launches do not support local managed settings")?;
+    }
+    Ok(())
+}
 
 pub(crate) fn project_path(path: &Path) -> &Path {
     #[cfg(windows)]

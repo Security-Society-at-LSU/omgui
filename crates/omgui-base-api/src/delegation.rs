@@ -30,8 +30,6 @@ impl AccessLevel {
         }
     }
 
-    /// Exact admission for an explicit grant; an unspecified request selects the highest supported
-    /// level at or below the caller ceiling. Explicit and saved grants are never rounded down.
     pub fn for_child(self, requested: Option<Self>, supported: &[Self]) -> Result<Self> {
         let Some(limit) = requested else {
             return supported.iter().copied().filter(|level| *level <= self).max()

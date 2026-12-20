@@ -53,7 +53,6 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
         LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason.clone()) },
     }).collect();
     let has_unverified = levels.iter().any(|level| level.status == "unverified");
-    // Target opt-in and availability are separate: a qualified adapter may still be disabled.
     let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || !support.allowed(true).is_empty());
     let target_reason = adapter.delegation_reason();
     HarnessSupport {
@@ -375,7 +374,6 @@ struct HarnessSetting {
     interop_target_reason: Option<String>,
     interop_allow_unverified: Option<bool>,
     interop_levels: Vec<LevelBadge>,
-    // `interop_target` is the opt-in state; `interop_target_reason` explains why it is unavailable.
 }
 
 #[derive(Deserialize, Serialize)]
@@ -410,7 +408,6 @@ fn load(store: &ConfigStore) -> Result<Config> {
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = omgui_app::HARNESSES.entries.iter().map(|h| {
         let support = support_for(lease, h.id).expect("registered harness");
-        // Persisted-on opt-ins stay visible and switchable off even when the harness is unavailable.
         let opted_in = |injection| config.interop.harness.get(h.id)
             .is_some_and(|policy| if injection { policy.inject } else { policy.target } == Some(true));
         HarnessSetting {

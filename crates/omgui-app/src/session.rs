@@ -318,14 +318,11 @@ impl Application {
         Ok(OpenSession { live, dom, recovery })
     }
 
-    /// Probe an adapter that has not yet reported qualification (cold targets, cold resume).
     async fn ensure_probed(&self, adapter: &dyn Adapter) {
         let support = adapter.delegation_support();
         if support.allowed(true).is_empty() { adapter.availability().await; }
     }
 
-    /// Exact admission of an explicit/saved grant using current settings. Returns the admitted
-    /// caveat (None when Verified).
     async fn admit_delegated(&self, adapter: &Arc<dyn Adapter>, access: AccessLevel, cwd: &std::path::Path) -> Result<Option<String>> {
         let harness = adapter.harness();
         let config = self.config().load()?;

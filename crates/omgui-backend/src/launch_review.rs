@@ -13,8 +13,7 @@ pub fn review(cwd: &Path, project_files: &[&str]) -> Result<Vec<LaunchReviewFile
 }
 
 pub fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, PathBuf, fs::Metadata) -> Result<()>) -> Result<()> {
-    #[cfg(windows)]
-    if omgui_harness_runtime::platform::windows::reparse_components(cwd) {
+    if crate::platform::reparse_components(cwd) {
         return Err(omgui_util_api::error::err(Errc::InvalidArgument, format!("{} isn't a plain folder; a delegated launch won't run a linked or special startup file", cwd.display())));
     }
     let cwd = omgui_exec::paths::canonicalize(cwd)?;
@@ -40,24 +39,13 @@ pub fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, Pa
 
 fn entry(path: &Path, directory: bool) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !linked(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
+        Ok(meta) if !crate::platform::is_linked(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
         Ok(_) => Err(omgui_util_api::error::err(Errc::InvalidArgument, format!("{} isn't a plain {}; a delegated launch won't run a linked or special startup file", path.display(), if directory { "folder" } else { "file" }))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(omgui_util_api::error::err(Errc::Io, format!("{}: {err}", path.display()))),
     }
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
 
 const REVIEW_LIMIT: u64 = 64 * 1024;
 

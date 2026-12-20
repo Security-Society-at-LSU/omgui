@@ -70,18 +70,12 @@ pub enum Probe {
     Handshake,
 }
 
-/// A handshake-based adapter resolves its delegation qualification from the launched executable and `initialize` agent info.
 pub type Qualify = fn(&Path, &Json) -> Option<qualification::Qualification>;
-/// Per-level delegation support resolved from the same handshake identity.
 pub type Support = fn(&Path, &Json) -> DelegationSupport;
 
-/// Per-agent delegated launch hooks for adapters that attach them at construction (generic ACP agents).
 pub trait DelegationHooks: Send + Sync {
-    /// Delegation qualification for the launched program and handshake agent info.
     fn qualify(&self, program: &Path, info: &Json) -> qualification::Qualification;
-    /// Per-level delegation support for the launched program and handshake agent info.
     fn support(&self, program: &Path, info: &Json) -> DelegationSupport;
-    /// Refuse or prepare a delegated launch before it spawns.
     fn launch(&self, program: &Path, command: &mut Command, config: &SessionConfig) -> Result<()>;
 }
 
@@ -268,7 +262,6 @@ impl<M: Send + 'static> Engine<M> {
         self.shared.with(f)
     }
 
-    /// Re-resolve the adapter's delegation qualification and per-level support from this handshake's agent info.
     pub fn record_qualification(&self, info: &Json) -> (qualification::Qualification, Option<DelegationSupport>) {
         let resolved = match (self.shared.hooks, self.shared.dialect.qualify) {
             (Some(hooks), _) => hooks.qualify(&self.shared.executable, info),

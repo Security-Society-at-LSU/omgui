@@ -31,26 +31,18 @@ const PROTOCOL_VERSION: u64 = 1;
 const ASK_MODE: &str = "default";
 const ACP_AGENTS: [&str; 2] = ["opencode", "gemini"];
 
-/// The known ACP agent a launched executable belongs to, from its filename.
 pub fn acp_agent(program: &Path) -> Option<&'static str> {
     let name = program.file_stem()?.to_str()?;
     ACP_AGENTS.into_iter().find(|agent| agent.eq_ignore_ascii_case(name))
 }
 
-/// Native delegated launch hooks for a non-Antigravity ACP agent (wired by the app to the harness crate that owns it).
 #[derive(Clone, Copy)]
 pub struct DelegatedAgent {
-    /// Agent identifier returned by [`acp_agent`] for this executable name (for example `"opencode"`).
     pub agent: &'static str,
-    /// Unverified caveat for this agent's native permission configuration.
     pub caveat: &'static str,
-    /// Lowest release that enforces the startup isolation performed by [`DelegatedAgent::configure`].
     pub min_isolation: (u64, u64, u64),
-    /// Whether a reported version enforces that startup isolation (malformed versions are left to qualification).
     pub isolation_available: fn(&str) -> bool,
-    /// Refuse a workspace or ancestor that has this agent's startup files.
     pub refuse_startup: fn(&Path) -> Result<()>,
-    /// Confine the child's state, environment and permission configuration.
     pub configure: fn(&mut Command, &SessionConfig) -> Result<()>,
 }
 
@@ -125,12 +117,10 @@ fn caps(m: Option<&AcpMapper>) -> Capabilities {
     caps
 }
 
-/// Resolve the agent from the executable that was launched and the version this handshake reports.
 fn qualify(program: &Path, info: &Json) -> Option<qualification::Qualification> {
     Some(qualification::qualify(HARNESS, acp_agent(program), info["version"].as_str().unwrap_or_default()))
 }
 
-/// Launch checks shared by generic ACP and the Antigravity dialect.
 pub fn check_launch(config: &SessionConfig, start: &Start<'_>) -> Result<()> {
     match start {
         _ if !config.host_tools.is_empty() => Err(unsupported(HARNESS, "host tools")),
@@ -227,7 +217,6 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
             })?;
             let delegated = config.delegated_access.is_some();
             let agy = e.harness() == ANTIGRAVITY;
-            // Session tools are only injected into a verified Antigravity delegation outside Read-only.
             let servers = if delegated && (read_only || !agy || !verified) { Vec::new() } else { mcp_servers(config, &agent, true)? };
             if read_only && let Some(profile) = profile { (profile.check_read_only)(&config.cwd)?; }
             let mut params = json!({ "cwd": cwd, "mcpServers": servers });
@@ -253,7 +242,6 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
             };
             adopt(&e, config, &offered, profile.map_or(&[], |agent| agent.approval_modes)).await.map_err(|error| omgui_util_api::error::err(error.code, format!("Could not start {label} (config): {}", error.message)))?;
             if agy && let Some(access) = config.delegated_access {
-                // Every delegated Antigravity session must start in the requested native mode and stay there.
                 let wanted = antigravity_target_mode(access, unverified);
                 if e.with(|m, _| Ok(m.mode_id() == Some(wanted)))? {
                     e.with(|m, _| {
@@ -280,8 +268,6 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
     })
 }
 
-/// Native mode for a delegated Antigravity access level. Verified releases always use default mode
-/// with OMGUI's policy; unverified releases map to the closest native mode.
 fn antigravity_target_mode(access: AccessLevel, unverified: bool) -> &'static str {
     if !unverified {
         return ASK_MODE;
@@ -366,7 +352,6 @@ async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
         if m.read_only && m.mode_updates != updates && m.mode_id() != Some(target) {
             return fail(Errc::Unsupported, format!("{} did not stay in default mode for read-only delegation", m.label()));
         }
-        // Unverified releases must confirm the switched mode with a fresh current_mode_update.
         if unverified && (m.mode_updates == updates || m.mode_id() != Some(target)) {
             return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not confirm the `{target}` mode for delegated access"));
         }

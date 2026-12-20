@@ -477,26 +477,7 @@ struct PluginDir { root: PathBuf }
 
 impl PluginDir {
     fn create(state_dir: &Path, servers: &[McpServerSpec]) -> Result<Self> {
-        let parent = std::path::absolute(state_dir)?.join("mcp");
-        let mut builder = omgui_harness_runtime::platform::private_dir();
-        #[cfg(windows)]
-        {
-            builder.recursive(true).migrate(true).create(&parent)?;
-            builder.recursive(false).migrate(false);
-        }
-        #[cfg(not(windows))]
-        {
-            builder.recursive(true).create(&parent)?;
-            builder.recursive(false);
-        }
-        let root = loop {
-            let root = parent.join(format!("omgui-{}", omgui_id::random_hex(4)));
-            match builder.create(&root) {
-                Ok(()) => break root,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        };
+        let root = crate::platform::create_plugin_root(state_dir)?;
         let dir = Self { root };
         if servers.is_empty() { return Ok(dir); }
         let mut entries = serde_json::Map::new();

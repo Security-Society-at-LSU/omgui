@@ -688,7 +688,7 @@ function InteropControls({value, busy, save}: {
               description="Unverified levels use a native mapping that live evidence has not confirmed. Disabling is always allowed."
               value={harness.interopAllowUnverified} isDisabled={busy} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
               onChange={checked => void save({kind: 'interopUnverified', harness: harness.id, value: checked})} />}
-          </>}
+          </>
         </VStack>
       ))}
     </VStack>

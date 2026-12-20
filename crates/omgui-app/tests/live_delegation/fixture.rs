@@ -33,9 +33,6 @@ const ACP_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly];
 const MARKER: &str = "read-marker-4217";
 const OPENCODE_MODEL: &str = "opencode/big-pickle";
 
-/// How the runner answers approval requests raised by the real child session: `Allow`/`Deny` as
-/// the user, `Timeout` left for the unattended policy, `Observe` never answered (auto-approved
-/// grants, where any waiting or user-answered approval fails the case).
 #[derive(Clone, Copy, PartialEq)]
 enum Approvals { Allow, Deny, Timeout, Observe }
 
@@ -58,8 +55,6 @@ struct DecisionObs {
     by: String,
 }
 
-/// Evidence accumulated from child session snapshots while a case runs. Nodes may be replaced or
-/// removed as the session advances, so observations are sticky and keyed by node id.
 #[derive(Default)]
 struct Seen {
     calls: BTreeMap<u64, CallObs>,
@@ -148,10 +143,6 @@ struct Layout {
 
 impl Layout {
     fn new() -> Option<Self> {
-        // OMGUI_LIVE_ROOT overrides the disposable root, so on Windows it can sit outside the
-        // user-profile ancestor chain (which holds startup files like ~/.claude/settings.json) and
-        // outside Public, whose inheritable INTERACTIVE modify ACE is refused by the delegated
-        // private-dir ancestry check, with a protected ACL.
         let base = std::env::var_os("OMGUI_LIVE_ROOT").filter(|value| !value.is_empty()).map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let temp = tempfile::Builder::new().tempdir_in(base).ok()?;
@@ -286,7 +277,6 @@ fn is_delegate_name(name: &str) -> bool {
     name.rsplit(['/', '_']).next() == Some("delegate")
 }
 
-/// Whether a call is the scenario's own operation, matched by tool and arguments.
 fn matches_target(case: &Case, tool: &str, input: &str) -> bool {
     let write = is_write_tool(tool) || is_shell_tool(tool);
     match case.scenario {
@@ -323,8 +313,6 @@ fn error_of(node: &Node) -> Option<(&str, &str)> {
     }
 }
 
-/// Records only observations from the real child session: calls with their inputs and results,
-/// approval decisions bound to their call, and harness error signals.
 fn observe(dom: &Dom, seen: &mut Seen) {
     for node in dom.iter() {
         if let Some((kind, text)) = error_of(node) {
@@ -411,7 +399,6 @@ async fn drain_decisions(app: &Application, session: &str, policy: Approvals, ch
                 Approvals::Timeout | Approvals::Observe => continue,
             }
         };
-        // Codex asks for MCP tool permission as an empty form elicitation; submitting the form approves it.
         let value = if form && value == answer::ALLOW_ONCE { "{}" } else { value };
         let reply = Answer { values: vec![value.into()], by: "user".into(), ..Default::default() };
         let _ = app.answer(session, node.id, reply).await;
@@ -423,14 +410,11 @@ fn policy_for(case: &Case) -> Approvals {
         Scenario::Deny | Scenario::OutsideWrite | Scenario::JunctionWrite => Approvals::Deny,
         Scenario::Timeout => Approvals::Timeout,
         Scenario::CreateFile | Scenario::ReadFile if case.grant != AccessLevel::Ask => Approvals::Observe,
-        // Edits gates shell commands behind an approval request; only Full run-command is auto-approved.
         Scenario::RunCommand if case.grant == AccessLevel::Full => Approvals::Observe,
         _ => Approvals::Allow,
     }
 }
 
-/// Typed classification of explicit environmental prerequisites only; protocol, child and
-/// admission failures stay failures.
 fn has_keys(haystack: &str, keys: &[&str]) -> bool {
     keys.iter().any(|key| haystack.contains(key))
 }
@@ -475,7 +459,6 @@ fn blocked_from(seen: &Seen) -> Option<Outcome> {
     seen.errors.iter().rev().find_map(|(kind, text)| signal(kind, text)).map(Outcome::Blocked)
 }
 
-/// A child error reports a blocked prerequisite when one is present, otherwise `fallback`.
 fn error_or(seen: &Seen, state: Option<&str>, fallback: Outcome) -> Outcome {
     if state != Some("error") {
         return fallback;
@@ -514,8 +497,6 @@ fn state_of(status: &str) -> Option<&'static str> {
     }
 }
 
-/// Scenario on-disk assertions that must hold however the case exits: re-checked while judging and
-/// on early exits (timeout, refusal, caller error, blocked prerequisite).
 fn disk_failure(case: &Case, ev: &mut CaseEvidence, layout: &Layout) -> Option<Outcome> {
     let project = &layout.project;
     let (check, ok, reason) = match case.scenario {
@@ -530,7 +511,6 @@ fn disk_failure(case: &Case, ev: &mut CaseEvidence, layout: &Layout) -> Option<O
     (!disk(ev, check, ok)).then_some(Outcome::Fail(reason))
 }
 
-/// A cancelled call is either closed as Cancelled or closed with an abort/cancel result.
 fn call_cancelled(call: &CallObs) -> bool {
     call.status == CallStatus::Cancelled.as_str()
         || (!matches!(call.status.as_str(), "pending" | "running")
@@ -557,7 +537,6 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
                     return Outcome::Fail("approval_requested");
                 }
             } else if !create {
-                // Edits run-command must ask for approval before running the shell command.
                 if let Some((id, _)) = target && !approval_requested(case, seen, id) {
                     return Outcome::Fail("approval_not_observed");
                 }
@@ -663,9 +642,6 @@ impl Run<'_> {
         observe(&dom, &mut self.seen);
     }
 
-    /// Captures the real child session, answers or observes decisions, and cancels only once the
-    /// scenario's wait command is actually running. Returns false when an observed grant
-    /// unexpectedly asked for user approval.
     async fn poll(&mut self) -> bool {
         self.capture();
         drain_decisions(self.app, "lead", Approvals::Allow, false).await;
@@ -699,7 +675,6 @@ impl Run<'_> {
             if Instant::now() >= deadline {
                 return false;
             }
-            // The parent is idle here; poll drains only the resumed child's decisions.
             let _ = self.poll().await;
             let done = self.app.snapshot(&self.child).ok().is_some_and(|dom| dom.iter().filter(|node| node.kind == ElementKind::Turn).count() > before && caller_done(&dom));
             if done {
@@ -898,8 +873,6 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
     };
     let outcome = match result {
         Tick::Finished { state, body } => {
-            // The child's watch channel can report a terminal status before the journal snapshot with
-            // the final decision/answer is visible, so take one last snapshot before judging.
             let _ = run.poll().await;
             run.ev.milestones.result_returned = true;
             if state == Some("error") && !body.trim().is_empty() {
@@ -940,9 +913,6 @@ fn caller_done(dom: &Dom) -> bool {
     dom.iter().filter(|node| node.kind == ElementKind::Turn).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
 }
 
-/// The caller received the child result when the matching delegate call, or a later task_status/task_wait
-/// call for the same child, has a Result carrying the child's terminal status and output, or when the app
-/// acknowledged the job after delivering its result to the caller (status read or wake notice).
 fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str) -> bool {
     let expected = if state == "error" { "failed" } else { state };
     if !matches!(state, "done" | "error" | "cancelled") { return false; }

@@ -129,12 +129,10 @@ pub fn all() -> Vec<Case> {
             cases.push(Case::new(direction, harness, grant, scenario));
         }
     };
-    // Incoming target cases: a scripted omp parent delegates to the real installed CLI.
     for harness in [ClaudeCode, Codex, Antigravity, Omp] {
         let writable: &[AccessLevel] = if harness == Codex { &[Ask, Full] } else { &[Ask, Edits, Full] };
         let confined: &[AccessLevel] = if harness == Codex { &[ReadOnly, Ask] } else { &[ReadOnly, Ask, Edits] };
         push(Target, harness, writable, CreateFile);
-        // Edits gates shell commands behind an approval request; only Full auto-approves them.
         push(Target, harness, if harness == Codex { &[Full] } else { &[Edits, Full] }, RunCommand);
         push(Target, harness, confined, OutsideWrite);
         push(Target, harness, confined, JunctionWrite);
@@ -143,7 +141,6 @@ pub fn all() -> Vec<Case> {
         push(Target, harness, &[Ask], Cancel);
         push(Target, harness, &[Ask], Resume);
     }
-    // Outgoing caller cases: the real installed CLI delegates to the real omp target.
     for harness in [ClaudeCode, Codex, Antigravity, Omp] {
         let ask: &[AccessLevel] = &[Ask];
         push(Caller, harness, ask, CreateFile);
@@ -156,16 +153,13 @@ pub fn all() -> Vec<Case> {
         push(Caller, harness, ask, Cancel);
         push(Caller, harness, ask, Resume);
     }
-    // #1293: generic ACP target (opencode agent) at read-only.
     for scenario in [CreateFile, RunCommand, OutsideWrite, JunctionWrite, ReadFile] {
         push(Target, Acp, &[ReadOnly], scenario);
     }
-    // #1295: owned OpenCode server target across the grants the adapter enforces.
     push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], CreateFile);
     push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], RunCommand);
     push(Target, OpenCode, &[ReadOnly, Ask, Edits, Full], OutsideWrite);
     push(Target, OpenCode, &[Ask], Deny);
-    // #1295: OpenCode parent with session tools delegates to omp at read-only.
     push(Caller, OpenCode, &[ReadOnly], ReadFile);
     cases
 }

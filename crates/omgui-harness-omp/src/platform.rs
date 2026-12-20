@@ -43,6 +43,29 @@ pub(crate) fn bridge_path<'a>(command: &'a Path, dir: &Path) -> std::io::Result<
     Ok(Cow::Owned(alias))
 }
 
+pub(crate) fn create_plugin_root(state_dir: &Path) -> std::io::Result<PathBuf> {
+    let parent = std::path::absolute(state_dir)?.join("mcp");
+    let mut builder = omgui_harness_runtime::platform::private_dir();
+    #[cfg(windows)]
+    {
+        builder.recursive(true).migrate(true).create(&parent)?;
+        builder.recursive(false).migrate(false);
+    }
+    #[cfg(not(windows))]
+    {
+        builder.recursive(true).create(&parent)?;
+        builder.recursive(false);
+    }
+    loop {
+        let root = parent.join(format!("omgui-{}", omgui_id::random_hex(4)));
+        match builder.create(&root) {
+            Ok(()) => return Ok(root),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn compatible(output: &[u8]) -> bool {
     std::str::from_utf8(output).is_ok_and(|version| version.trim() == "omp/19.4.4")
 }

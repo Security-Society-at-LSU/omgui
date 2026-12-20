@@ -442,7 +442,6 @@ fn verify_ancestors(path: &Path, sid: &UserSid) -> io::Result<Vec<DirHandle>> {
     Ok(handles)
 }
 
-// An existing path component is only displaced by deleting, renaming or re-ACLing it; creating entries cannot displace it.
 const DISPLACE_RIGHTS: u32 = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
 
 fn trusted_principal(ace_sid: PSID, sid: &UserSid, trusted_installer: &TrustedInstallerSid) -> bool {

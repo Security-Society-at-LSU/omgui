@@ -3,7 +3,7 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_exec::paths::data_dir;
 use omgui_exec::program::resolve;
 use omgui_harness_runtime::SessionConfig;
-use omgui_harness_runtime::platform::{base_environment, private_dir};
+use omgui_harness_runtime::platform::{base_environment, private_dir, verify_private_dir};
 use omgui_rpc::proc::{Piped, RpcChild, spawn_piped_filtered};
 use omgui_util_api::error::{Errc, Result, err, fail};
 use omgui_workload::process::NoWindow;
@@ -25,7 +25,6 @@ const TRANSIENT: [&str; 3] = ["tmp", "cache", "state"];
 pub(crate) const STARTUP_FILES: &[&str] = &["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
 pub const MIN_ISOLATION_VERSION: (u64, u64, u64) = (1, 19, 6);
 
-/// A per-session `opencode serve` process with its own credentials and private state.
 pub(super) struct OwnedServer {
     pub(super) client: Client,
     guard: Guard,
@@ -178,11 +177,8 @@ fn private_root(config: &SessionConfig) -> Result<PathBuf> {
     let root = root_path(config)?;
     let base = root.parent().expect("root path has a parent").to_path_buf();
     let mut builder = private_dir();
-    builder.recursive(true).create(&base)?; // Windows `PrivateDir::create` verifies owner, DACL and ancestry.
-    #[cfg(not(windows))]
-    if !std::fs::symlink_metadata(&base)?.is_dir() {
-        return fail(Errc::InvalidArgument, "Unsafe private directory");
-    }
+    builder.recursive(true).create(&base)?;
+    verify_private_dir(&base, "Unsafe private directory")?;
     builder.recursive(true).create(&root)?;
     for sub in SUBDIRS {
         builder.recursive(true).create(&root.join(sub))?;
@@ -194,7 +190,6 @@ fn valid_url(url: &str) -> bool {
     url.strip_prefix("http://127.0.0.1:").is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Give a child OpenCode process private state folders and the permission config for its delegated access.
 pub fn configure_isolated(cmd: &mut tokio::process::Command, config: &SessionConfig) -> Result<PathBuf> {
     let root = private_root(config)?;
     let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
@@ -218,7 +213,6 @@ fn leaks(line: &[u8], secret: &str) -> bool {
         || (!secret.is_empty() && text.contains(&secret.to_ascii_lowercase()))
 }
 
-/// Refuse a directory whose workspace or ancestor has OpenCode startup files. Shared with the ACP/OpenCode route.
 pub fn refuse_startup_files(cwd: &Path) -> Result<()> {
     omgui_backend::launch_review::visit(cwd, STARTUP_FILES, |_, _, _| fail(
         Errc::Unsupported,

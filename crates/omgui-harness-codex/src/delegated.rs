@@ -5,6 +5,7 @@ use omgui_harness_runtime::delegation::mode_access;
 use omgui_harness_runtime::qualification;
 use omgui_harness_api::LaunchReviewFile;
 use omgui_util_api::error::{Errc, Result, fail};
+use super::platform::reject_rules;
 use serde_json::{Value as Json, json};
 use std::{fs, io::Read, path::{Path, PathBuf}};
 use tokio::process::Command;
@@ -63,8 +64,7 @@ impl Policy {
         }
         cmd.args(["-c", "features.hooks=false"]);
         if !self.restricted() { return; }
-        #[cfg(windows)]
-        cmd.args(["-c", "windows.sandbox=\"unelevated\""]);
+        super::platform::unelevated_sandbox(cmd);
         for setting in [
             "sandbox_workspace_write={writable_roots=[],network_access=false,exclude_tmpdir_env_var=true,exclude_slash_tmp=true}",
             "allow_login_shell=false",
@@ -100,7 +100,6 @@ impl Policy {
             }
     }
 
-    /// Native Codex mappings; Edits uses AUTO, whose workspace shell commands run without approval.
     pub fn native(version: &str, access: AccessLevel) -> Option<(String, AccessLevel)> {
         Some(match access {
             AccessLevel::Edits => ("Workspace shell commands can run without approval".to_owned(), AccessLevel::Full),
@@ -145,24 +144,7 @@ impl Policy {
     }
 }
 
-fn reject_rules(rules: &Path, found: &'static str, unsafe_dir: &'static str) -> Result<()> {
-    match fs::symlink_metadata(rules) {
-        Ok(meta) if meta.is_dir() => {
-            for entry in fs::read_dir(rules)? {
-                if entry?.path().extension().is_some_and(|ext| ext == "rules") {
-                    return fail(Errc::Rejected, found);
-                }
-            }
-            Ok(())
-        }
-        Ok(_) => fail(Errc::Rejected, unsafe_dir),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
 
-/// Codex itself writes `[projects.'<path>'] trust_level = "trusted"` into `config.toml` after any use.
-/// Allow that table only when every entry contains nothing but `trust_level`; anything else is rejected.
 fn trust_only(item: &toml_edit::Item) -> bool {
     let Some(projects) = item.as_table() else { return false };
     projects.iter().all(|(_, entry)| {
@@ -174,7 +156,6 @@ fn trust_only(item: &toml_edit::Item) -> bool {
 }
 
 fn check_native_settings(home: &Path) -> Result<()> {
-    const SYSTEM_CONFIG: &str = "Restricted Codex delegation does not support system Codex configuration";
     let config = home.join("config.toml");
     let unsafe_config = || fail(Errc::Rejected, "Restricted Codex delegation cannot run with this native config.toml; use a Codex home configured only for native sign-in and preferences");
     match fs::symlink_metadata(&config) {
@@ -197,28 +178,7 @@ fn check_native_settings(home: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     reject_rules(&home.join("rules"), "Restricted Codex delegation cannot load native exec-policy rules", "Restricted Codex delegation cannot use an unsafe native rules directory")?;
-    #[cfg(not(windows))]
-    {
-        omgui_backend::target::reject_existing("/etc/codex", Errc::Rejected, SYSTEM_CONFIG)
-    }
-    #[cfg(windows)]
-    {
-        use omgui_harness_runtime::platform::windows::{Hive, program_data, registry_value_exists};
-        let Some(system_dir) = program_data().map(|base| base.join("OpenAI").join("Codex")) else {
-            return fail(Errc::Rejected, "Cannot locate the system Codex configuration directory");
-        };
-        if omgui_harness_runtime::platform::windows::reparse_point(&system_dir) || omgui_harness_runtime::platform::windows::reparse_components(&system_dir) {
-            return fail(Errc::Rejected, SYSTEM_CONFIG);
-        }
-        for entry in ["config.toml", "requirements.toml"] {
-            omgui_backend::target::reject_existing(system_dir.join(entry), Errc::Rejected, SYSTEM_CONFIG)?;
-        }
-        reject_rules(&system_dir.join("rules"), SYSTEM_CONFIG, "Restricted Codex delegation cannot use an unsafe system rules directory")?;
-        if registry_value_exists(Hive::LocalMachine, "SOFTWARE\\Policies\\OpenAI\\Codex", "RequirementsPath")? {
-            return fail(Errc::Rejected, SYSTEM_CONFIG);
-        }
-        Ok(())
-    }
+    super::platform::check_system_config()
 }
 
 #[cfg(test)]
@@ -230,13 +190,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let config = home.join("config.toml");
-        // Codex itself writes this after any use; restricted delegation must still be accepted.
         std::fs::write(&config, "model = \"gpt-5\"\n[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\n").unwrap();
         assert!(check_native_settings(home).is_ok(), "trust_level-only projects table is accepted");
-        // Any other key inside a project entry is still rejected.
         std::fs::write(&config, "[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\napproval_policy = \"never\"\n").unwrap();
         assert!(check_native_settings(home).is_err(), "a project entry with any extra key is rejected");
-        // A trust_level entry that is not a table, or a projects value that is not a table, is rejected.
         std::fs::write(&config, "projects = [\"trusted\"]\n").unwrap();
         assert!(check_native_settings(home).is_err());
         std::fs::write(&config, "[projects]\n\x27/work\x27 = \"trusted\"\n").unwrap();

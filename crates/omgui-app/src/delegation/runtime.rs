@@ -169,8 +169,6 @@ impl Runtime<'_> {
     pub fn notify(&self, text: impl Into<String>) { self.handle.orchestration_notice(text); }
 }
 
-/// An adapter that can be probed for delegated targets before qualification: it has no hard
-/// interop restriction and either declares some support or is still probe-able on this platform.
 pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
     adapter.delegation_support().allowed(true).is_empty() && adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
         || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty())
@@ -417,7 +415,6 @@ impl Application {
             if !config.disabled_tools.contains(&name) { config.disabled_tools.push(name); }
         }
         if let Some(access) = config.delegated_access {
-            // Unverified sessions and restricted native grants never receive session tools.
             if config.delegated_caveat.is_some() || matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
                 self.forget_interop_caller(&config.session_id);
                 config.mcp_servers.clear();
@@ -704,7 +701,6 @@ impl Application {
                 .map(|(&id, row)| (id, row.adapter.clone())).collect::<Vec<_>>()
         };
         let availability = futures::future::join_all(candidates.into_iter().map(|(id, adapter)| async move {
-            // Probe the CLI/qualification independently of an external server's health.
             adapter.ensure_capabilities().await;
             let availability = adapter.availability().await;
             (id, adapter, availability)

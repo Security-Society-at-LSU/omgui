@@ -1,4 +1,3 @@
-//! Evidence-backed delegation qualification registry: the single table every delegation gate reads.
 use crate::{DelegationSupport, LevelStatus, SessionConfig};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_util_api::error::{Errc, Result};
@@ -9,15 +8,11 @@ use std::sync::Mutex;
 pub enum Os { Linux, Windows, Macos, Other }
 
 impl Os {
-    pub const fn current() -> Os {
-        if cfg!(target_os = "windows") { Os::Windows }
-        else if cfg!(target_os = "macos") { Os::Macos }
-        else if cfg!(target_os = "linux") { Os::Linux }
-        else { Os::Other }
+    pub fn current() -> Os {
+        crate::platform::current_os()
     }
 }
 
-/// One immutable, evidence-backed entry. Exact version line match unless a range is used (agy window).
 #[derive(Clone, Debug)]
 pub struct Profile {
     pub harness: &'static str,
@@ -25,7 +20,6 @@ pub struct Profile {
     pub os: Os,
     pub versions: Versions,
     pub target: &'static [AccessLevel],
-    /// Caller injection and native-mode ceilings are qualified separately from target grants.
     pub caller: bool,
     pub auto_approval: bool,
     pub usage: bool,
@@ -50,19 +44,14 @@ impl Qualification {
 }
 
 pub const ALL: &[AccessLevel] = &AccessLevel::ALL;
-/// No Edits: through Codex 0.179.0 no approval policy auto-approves workspace edits while still asking for
-/// in-workspace shell commands (`on-request` runs them unprompted; `granular` only gates escalation) (#1296).
 pub const CODEX_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full];
 
-// caller is true for these rows because caller access was governed by interop settings and approval-mode
-// ceilings before the registry existed; keep that behaviour when a consumer gates caller injection.
 static SHIPPED: &[Profile] = &[
     Profile { harness: "claude-code", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.346 (Claude Code)")), target: ALL, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
     Profile { harness: "codex", agent: None, os: Os::Linux, versions: Versions::Exact(std::borrow::Cow::Borrowed("codex-cli 0.177.3")), target: CODEX_TARGET, caller: true, auto_approval: false, usage: false, evidence: "#1147 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Linux, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Linux)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Macos, versions: Versions::Range { min: (1, 5, 25), below: (1, 6, 0) }, target: ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (MacOS)" },
-    // Windows rows list only levels with passing live enforcement evidence (#1294 live run 5); other levels stay unverified.
     Profile { harness: "claude-code", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("2.1.353 (Claude Code)")), target: WINDOWS_ASK_FULL, caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
     Profile { harness: "codex", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("codex-cli 0.179.0")), target: &[AccessLevel::Full], caller: true, auto_approval: false, usage: false, evidence: "#1292 (Windows)" },
     Profile { harness: "antigravity", agent: None, os: Os::Windows, versions: Versions::Exact(std::borrow::Cow::Borrowed("1.6.1")), target: &[AccessLevel::Edits, AccessLevel::Full], caller: true, auto_approval: true, usage: true, evidence: "#893/#1136 (Windows)" },
@@ -85,17 +74,14 @@ pub fn display_os(os: Os) -> &'static str {
     match os { Os::Linux => "Linux", Os::Windows => "Windows", Os::Macos => "MacOS", Os::Other => "an unrecognized OS" }
 }
 
-/// Shipped profiles for an exact `(os, harness, agent)` triple, any version.
 pub fn shipped(os: Os, harness: &str, agent: Option<&str>) -> impl Iterator<Item = &'static Profile> {
     SHIPPED.iter().filter(move |profile| profile.os == os && profile.harness == harness && profile.agent == agent)
 }
 
-/// The unverified native delegation caveat for `harness` on the current OS.
 pub fn unverified_caveat(harness: &str, version: &str) -> String {
     format!("{} {version} on {}: delegated enforcement not verified", display_harness(harness), display_os(Os::current()))
 }
 
-/// Exact admission for a prepared launch: returns the admitted caveat and refuses a changed status.
 pub fn admit(support: &DelegationSupport, config: &SessionConfig, level: AccessLevel) -> Result<Option<String>> {
     let caveat = support.admit(level, config.allow_unverified)
         .map_err(|reason| omgui_util_api::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")))?;
@@ -109,7 +95,6 @@ pub fn qualify(harness: &str, agent: Option<&str>, version: &str) -> Qualificati
     qualify_on(Os::current(), harness, agent, version)
 }
 
-/// Candidate-first, version-filtered profile match shared by `qualify_on` and `support`.
 fn matched_profile(os: Os, harness: &str, agent: Option<&str>, version: &str) -> Option<Profile> {
     candidate(os, harness, agent)
         .filter(|profile| matches_version(&profile.versions, version))
@@ -156,7 +141,6 @@ fn candidate(os: Os, harness: &str, agent: Option<&str>) -> Option<Profile> {
 #[cfg(not(any(test, feature = "testing")))]
 fn candidate(_: Os, _: &str, _: Option<&str>) -> Option<Profile> { None }
 
-/// Whether a version line is a well-formed identity for `harness`.
 fn parsed_version(harness: &str, version: &str) -> bool {
     if harness == "antigravity" {
         return parse_version(version).is_some();
@@ -164,7 +148,6 @@ fn parsed_version(harness: &str, version: &str) -> bool {
     omgui_exec::exec::parse_version(version).is_some()
 }
 
-/// Strict version parser shared with Antigravity's qualifying range (agy prefixes and +build metadata).
 pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     let text = version.trim();
     let start = text.find(|c: char| c.is_ascii_digit())?;
@@ -184,8 +167,6 @@ fn range_number(text: &str) -> Option<(u64, &str)> {
     Some((text[..end].parse().ok()?, &text[end..]))
 }
 
-/// Central builder: profile match => Verified for profile.target levels; `native(level)` returns Some((caveat, effective)) when the
-/// harness has an implementable native mapping without evidence => Unverified{caveat, effective}; None => Unsupported{reason}.
 pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>, native: impl Fn(AccessLevel) -> Option<(String, AccessLevel)>) -> DelegationSupport {
     if os == Os::Other {
         return DelegationSupport::unsupported(&format!("{} on {} has not been qualified for delegated access", display_harness(harness), display_os(os)));
@@ -209,7 +190,6 @@ pub fn support(os: Os, harness: &str, agent: Option<&str>, version: Option<&str>
     }))
 }
 
-/// Test/live-qualification only: register a candidate profile for the current process. The guard removes it on drop.
 #[cfg(any(test, feature = "testing"))]
 pub struct CandidateGuard(u64);
 
@@ -312,7 +292,6 @@ mod support_tests {
         assert_eq!(listed.status(Ask), &LevelStatus::Verified);
         assert_eq!(listed.status(Edits), &LevelStatus::Unverified { caveat: "Edits unverified".into(), effective: Edits }, "levels outside profile.target use the native mapping");
         assert_eq!(listed.status(Full), &LevelStatus::Verified);
-        // Unlisted valid version => Unverified where a native mapping exists, no rounding down.
         let unlisted = support(Os::Linux, "codex", None, Some("codex-cli 0.178.0"), caveat);
         assert_eq!(unlisted.status(ReadOnly), &LevelStatus::Unverified { caveat: "ReadOnly unverified".into(), effective: ReadOnly });
         assert!(!unlisted.admit(ReadOnly, false).unwrap_err().is_empty());
@@ -321,7 +300,6 @@ mod support_tests {
         assert_eq!(unlisted.admit(Full, true).unwrap_err(), "Codex codex-cli 0.178.0 on Linux has not been qualified for delegated access");
         assert_eq!(unlisted.allowed(false), Vec::<AccessLevel>::new());
         assert_eq!(unlisted.allowed(true), vec![ReadOnly, Ask, Edits]);
-        // Failed/malformed/unknown identities are Unsupported without consulting native coverage.
         for (version, os) in [(None, Os::Linux), (Some(""), Os::Linux), (Some("not a version"), Os::Linux), (Some("codex-cli 0.178.0"), Os::Other)] {
             let result = support(os, "codex", None, version, |level| Some(("caveat".into(), level)));
             assert_eq!(result.allowed(true), Vec::<AccessLevel>::new(), "{version:?} {os:?}");

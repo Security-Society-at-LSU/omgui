@@ -318,7 +318,6 @@ fn test_refuse_startup(cwd: &std::path::Path) -> omgui_util_api::error::Result<(
     Ok(())
 }
 
-/// Mirrors the isolation contract `omgui_harness_opencode::configure_isolated` provides (the app wires the real one).
 fn test_configure(cmd: &mut tokio::process::Command, config: &SessionConfig) -> omgui_util_api::error::Result<()> {
     use omgui_harness_runtime::platform::{base_environment, private_dir};
     let private = config.private_dir.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;

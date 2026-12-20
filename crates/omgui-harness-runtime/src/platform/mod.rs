@@ -1,4 +1,3 @@
-//! Private-directory creation and Windows ACL/ancestry/reparse helpers shared by every harness crate.
 
 #[cfg(windows)]
 pub mod windows;
@@ -25,8 +24,6 @@ const BASE_ENV: &[&str] = &[
     "HOME", "USER", "PATH", "LANG", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC",
 ];
-/// Windows system locations that compilers and their linkers need to resolve SDK and build-tool
-/// paths (rustc infers the MSVC `link.exe` and Windows SDK from these).
 const WINDOWS_BASE_ENV: &[&str] = &[
     "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
     "CommonProgramFiles", "CommonProgramFiles(x86)", "HOMEDRIVE", "HOMEPATH",
@@ -38,4 +35,25 @@ pub fn base_environment(cmd: &mut tokio::process::Command) {
     for key in BASE_ENV.iter().chain(windows) {
         if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
     }
+}
+
+pub fn current_os() -> crate::qualification::Os {
+    #[cfg(windows)]
+    { crate::qualification::Os::Windows }
+    #[cfg(target_os = "macos")]
+    { crate::qualification::Os::Macos }
+    #[cfg(target_os = "linux")]
+    { crate::qualification::Os::Linux }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    { crate::qualification::Os::Other }
+}
+
+pub fn verify_private_dir(path: &std::path::Path, message: &str) -> omgui_util_api::error::Result<()> {
+    #[cfg(not(windows))]
+    if !std::fs::symlink_metadata(path)?.is_dir() {
+        return Err(omgui_util_api::error::err(omgui_util_api::error::Errc::InvalidArgument, message));
+    }
+    #[cfg(windows)]
+    let _ = (path, message);
+    Ok(())
 }

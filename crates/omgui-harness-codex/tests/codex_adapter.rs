@@ -450,12 +450,10 @@ async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
     assert_eq!(params["sandbox"], "workspace-write");
     assert_eq!(params["approvalsReviewer"], "user");
     session.shutdown().await.unwrap();
-    // A changed caveat (or verified status) on resume must be rejected, not silently re-admitted.
     let wrong = SessionConfig { delegated_caveat: Some("different".into()), ..opt_in.clone() };
     let fake = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", "on-request", workspace.clone()), ""));
     let adapter = CodexAdapter::new("local").with_executable(fake.executable());
     assert_eq!(adapter.start(wrong, Arc::new(MemorySink::new())).await.err().unwrap().code, Errc::Unsupported);
-    // Edits must confirm workspaceWrite, never dangerFullAccess.
     let full = delegated_report(&cwd, "source", "on-request", json!({"type":"dangerFullAccess"}));
     let fake = qualified_fake(&dir, &scripted_open("thread/start", full, ""));
     let adapter = CodexAdapter::new("local").with_executable(fake.executable());

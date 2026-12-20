@@ -31,8 +31,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// Whether an OpenCode identity enforces the startup isolation the owned launcher relies on.
-/// Malformed identities are left to qualification, which reports them.
 pub fn isolation_available(version: &str) -> bool {
     let Some(parsed) = exec::parse_version(version) else { return true };
     if parsed.contains('-') { return false; }
@@ -139,12 +137,10 @@ pub struct OpenCodeAdapter {
 }
 
 impl OpenCodeAdapter {
-    /// An adapter for an already-running OpenCode server. Interop sessions stay restricted.
     pub fn new(base: impl Into<String>) -> Self {
         Self { base: base.into(), executable: None, probe: Probe::default() }
     }
 
-    /// An adapter that can run a private owned server for interop sessions, using `executable` (default `opencode`).
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self { base: DEFAULT_URL.to_owned(), executable: Some(executable.into()), probe: Probe::default() }
     }
@@ -163,7 +159,6 @@ impl OpenCodeAdapter {
         matches!(self.probe.state(), ProbeState::Probed { version, profile: Some(profile) } if profile.caller && isolation_available(&version))
     }
 
-    /// Probe the owned CLI independently of any external server. Always updates the cache, including failures.
     async fn probe_owned(&self, executable: &Path) -> Availability {
         self.probe.probe(executable, HARNESS, |exe, error| format!("`{} --version` failed: {error}", exe.display())).await
     }
@@ -370,7 +365,6 @@ impl Adapter for OpenCodeAdapter {
         if !config.host_tools.is_empty() || !config.disabled_tools.is_empty() {
             return Err(unsupported(HARNESS, "host tools or disabled tools"));
         }
-        // Owned servers register MCP again after health in `attach_with`; external servers register here.
         let external = self.executable.is_none();
         self.attach(config, sink, async move |client: &Client, w: &DomWriter, start: &SessionConfig| {
             let native = client.json(Method::POST, "/session", Some(json!({}))).await?;

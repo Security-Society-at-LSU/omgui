@@ -3,9 +3,6 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
-// Edits delegation auto-approves write-tier tools. OMP's approval mode treats every file write
-// as a workspace write, so this guard resolves each target (including links and junctions) and
-// blocks anything that does not land inside the session workspace.
 
 const WRITE_TOOLS: Record<string, true> = {
 	write: true, edit: true, apply_patch: true, ast_edit: true, delete: true, str_replace: true,

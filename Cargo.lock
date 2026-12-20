@@ -3622,7 +3622,6 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
- "omgui-harness",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-id",

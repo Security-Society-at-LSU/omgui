@@ -17,7 +17,6 @@ pub enum ProbeState {
 #[derive(Clone, Debug, Default)]
 pub struct Probe(Arc<Mutex<ProbeState>>);
 
-/// Whether the current OS has native delegation mappings (unlisted versions remain probe-able as Unverified).
 pub fn probeable() -> bool {
     qualification::Os::current() != qualification::Os::Other
 }
@@ -27,7 +26,6 @@ impl Probe {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// Legacy default-off projection: only verified profile levels.
     pub fn levels(&self) -> &'static [AccessLevel] {
         match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             ProbeState::Probed { profile: Some(profile), .. } => profile.target,
@@ -44,7 +42,6 @@ impl Probe {
         }
     }
 
-    /// Why this harness cannot be delegated to, when known: a failed probe, a malformed version or an unrecognized OS.
     pub fn reason(&self, harness: &str, native: impl Fn(&str, AccessLevel) -> Option<(String, AccessLevel)>) -> Option<String> {
         match self.state() {
             ProbeState::Unprobed if !probeable() =>
@@ -60,7 +57,6 @@ impl Probe {
         self.probe(executable, harness, |_, error| error.to_string()).await
     }
 
-    /// Probe `executable --version`, caching the result; `failure` formats the diagnostic for failed probes.
     pub async fn probe(&self, executable: &Path, harness: &str, failure: impl Fn(&Path, &std::io::Error) -> String) -> Availability {
         let Some(exe) = omgui_exec::program::which(executable) else {
             let reason = format!("`{}` not found", executable.display());
@@ -115,8 +111,7 @@ pub async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, 
         .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "Delegated launch requires a private directory"))?;
     let mut builder = platform::private_dir();
     builder.recursive(true).create(dir)?;
-    #[cfg(not(windows))]
-    unsafe_private_dir(dir)?;
+    crate::platform::verify_private_dir(dir)?;
     config.executable = Some(exe);
     config.env.clear();
     if grant != AccessLevel::Full {
@@ -127,13 +122,7 @@ pub async fn prepare(config: &mut SessionConfig, default: &Path, harness: &str, 
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn unsafe_private_dir(dir: &Path) -> Result<()> {
-    if !std::fs::symlink_metadata(dir)?.is_dir() { return fail(Errc::InvalidArgument, "Unsafe delegated session directory"); }
-    Ok(())
-}
 
-/// Refuse an existing path (file, directory or symlink); only `NotFound` is accepted.
 pub fn reject_existing(path: impl AsRef<Path>, code: Errc, message: &str) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => fail(code, message),
@@ -202,6 +191,7 @@ mod tests {
         assert_eq!(prepare(&mut config, &exe, "codex", |_, _| None).await.unwrap_err().code, Errc::Unsupported);
         assert!(probe.availability(&exe, "codex").await.is_ready(), "ordinary sessions still work");
         assert!(probe.levels().is_empty());
-        assert_eq!(probe.reason("codex", |_, _| None), None, "an unlisted valid version stays unverified, not unavailable");
+        let unverified = |version: &str, level| Some((qualification::unverified_caveat("codex", version), level));
+        assert_eq!(probe.reason("codex", unverified), None, "an unlisted valid version stays unverified, not unavailable");
     }
 }

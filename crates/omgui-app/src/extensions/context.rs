@@ -97,7 +97,6 @@ pub(super) fn app_approval(dom: &Dom, decision: &Node, entry: &Installed) -> boo
     let named = decision.int_attr(attr::CALL).and_then(|id| dom.get(NodeId(u64::try_from(id).ok()?)))
         .filter(|call| call.kind == ElementKind::Call && call.parent == decision.parent);
     let Some(call) = named.or(parent).filter(|call| call.kind == ElementKind::Call) else { return false };
-    // Encoded ACP `call_mcp_tool` requests can be re-payloaded between decisions; keep them user-only.
     if call.str_attr(attr::TOOL) == Some("call_mcp_tool") { return false; }
     let Some(tool) = delegation::call_tool_name(dom, call) else { return false };
     if tool == "subagent" {

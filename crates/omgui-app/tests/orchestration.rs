@@ -292,7 +292,18 @@ esac
 
     assert_eq!(capabilities().await["targets"], json!([]));
     std::fs::write(dir.path().join("probe-ready"), "").unwrap();
-    assert_eq!(capabilities().await["targets"], json!([{"harness":"omp", "access":["read-only"], "models":[]}]));
+    assert_eq!(capabilities().await["targets"], json!([{
+        "harness": "omp",
+        "access": ["read-only"],
+        "allow_unverified": false,
+        "levels": [
+            {"level": "read-only", "status": "verified", "effective": "read-only"},
+            {"level": "ask", "status": "unsupported", "effective": "ask", "reason": "not supported"},
+            {"level": "edits", "status": "unsupported", "effective": "edits", "reason": "not supported"},
+            {"level": "full", "status": "unsupported", "effective": "full", "reason": "not supported"},
+        ],
+        "models": [],
+    }]));
     app.shutdown().await.unwrap();
 }
 
@@ -647,7 +658,6 @@ async fn unverified_mapping_effective_rights_are_bounded_by_caller_ceiling() {
     use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    // Codex Edits uses AUTO (effective Full) and is Unverified.
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
         LevelStatus::Unverified { caveat: "shell can run".into(), effective: AccessLevel::Full }, LevelStatus::Verified]);
     app.register_adapter(Arc::new(ScriptedAdapter::new("codex").with_delegation_support(support)), &[]);
@@ -741,7 +751,6 @@ async fn opencode_startup_files_fail_without_an_approval_card() {
 struct PathRestore(Option<std::ffi::OsString>);
 impl Drop for PathRestore {
     fn drop(&mut self) {
-        // SAFETY: this test owns the process PATH override for its duration and restores it on drop.
         unsafe { match self.0.take() { Some(value) => std::env::set_var("PATH", value), None => std::env::remove_var("PATH") } }
     }
 }
@@ -761,9 +770,9 @@ async fn app_registration_detects_path_opencode_as_an_owned_target() {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let saved = std::env::var_os("PATH");
-    let mut path = std::ffi::OsString::from(&bin);
-    if let Some(saved) = &saved { path.push(";"); path.push(saved); }
-    // SAFETY: serialized by the test's own PATH guard; other tests keep the original PATH entries.
+    let mut dirs = vec![bin.clone()];
+    if let Some(saved) = &saved { dirs.extend(std::env::split_paths(saved)); }
+    let path = std::env::join_paths(dirs).unwrap();
     unsafe { std::env::set_var("PATH", &path) };
     let _restore = PathRestore(saved);
     let data = dir.path().join("data");

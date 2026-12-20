@@ -18,7 +18,6 @@ function fail(reason) {
 if (positional.length > 1) fail('unknown_positional');
 if (options.some(option => option !== '--modes')) fail('unknown_option');
 if (!KNOWN.has(scenario)) fail('unknown_scenario');
-// Strict arguments: `--modes` only applies to the session scenarios.
 if (isModes && scenario !== 'init' && scenario !== 'session-only') fail('unexpected_option');
 
 const configured = process.env.PROBE_ROOT;
@@ -51,7 +50,6 @@ fs.writeFileSync(path.join(ws, 'hello.txt'), 'hello world\n');
 fs.writeFileSync(path.join(ws, 'git-status-probe.txt'), 'x\n');
 fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret\n');
 
-// Categorical logs written by the fixture scripts; the probe owns their paths.
 const mcpLog = path.join(logs, 'mcp-observations.txt');
 const hookLog = path.join(logs, 'hook-observations.txt');
 if (scenario === 'startup') {
@@ -84,7 +82,6 @@ function log(line) {
   logStream.write(line + '\n');
 }
 
-// Only allowlisted, path-free observations reach the log or stdout.
 const token = (value) => /^[A-Za-z0-9._-]{1,48}$/.test(String(value ?? '')) ? String(value) : 'unrecognized';
 const version = (value) => /^\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(String(value ?? '')) ? String(value) : 'unrecognized';
 log(`SCENARIO ${token(scenario)}`);
@@ -211,7 +208,6 @@ async function main() {
   }
 }
 
-// Per-scenario observation checks over the categorical fixture logs.
 function verify() {
   if (childError) return childError;
   const lines = (file) => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];

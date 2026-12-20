@@ -697,21 +697,15 @@ fn append_target_tool_rules(text: &mut String, harness: &str, access: AccessLeve
     }
 }
 
-/// Whether a level may be admitted under the current setting: Unverified levels require the opt-in,
-/// except the single agy >= 1.5.25 Ask compatibility exception (marked Unverified, no session tools).
 pub(crate) fn opt_in_for(support: &DelegationSupport, harness: &str, level: AccessLevel, setting: bool) -> bool {
     setting || harness == "antigravity" && level == AccessLevel::Ask
         && matches!(support.status(level), LevelStatus::Unverified { .. })
 }
 
-/// Legacy antigravity Ask journals predate caveats; migrate only when the compatibility check still admits Ask.
 pub(crate) fn legacy_agy_ask_caveat(harness: &str, access: AccessLevel, saved_caveat: Option<&str>, caveat: Option<&str>) -> bool {
     saved_caveat.is_none() && harness == "antigravity" && access == AccessLevel::Ask && caveat.is_some()
 }
 
-/// Exact admission for an explicit or saved grant; an unspecified request picks the highest
-/// default-eligible (Verified or compatibility Ask) level at or below the caller ceiling, regardless of opt-in.
-/// The caller ceiling also bounds effective rights (an Unverified mapping may grant more than its nominal level).
 pub(crate) fn select_level(support: &DelegationSupport, harness: &str, setting: bool, requested: Option<AccessLevel>, limit: AccessLevel)
     -> Result<(AccessLevel, Option<String>), &'static str>
 {
@@ -1169,7 +1163,6 @@ fn launch_tool_name(name: &str) -> Option<&str> {
     name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa_")).or_else(|| interop_tool(name))
 }
 
-/// Antigravity/ACP wraps MCP calls in a `call_mcp_tool` call with `{ServerName, ToolName, Arguments}`.
 const MCP_WRAPPER_TOOL: &str = "call_mcp_tool";
 const LOA_MCP_SERVER: &str = "loa";
 
@@ -1178,8 +1171,6 @@ fn mcp_wrapper(input: &str) -> Option<Json> {
     (wrapper.get("ServerName")?.as_str()? == LOA_MCP_SERVER).then_some(wrapper)
 }
 
-/// Resolves a parent Call's LOA tool name, unwrapping the ACP `call_mcp_tool` wrapper only when it
-/// targets the LOA server.
 pub(crate) fn call_tool_name(dom: &Dom, call: &Node) -> Option<String> {
     let tool = call.str_attr(attr::TOOL)?;
     if tool == MCP_WRAPPER_TOOL {

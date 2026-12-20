@@ -95,12 +95,10 @@ impl DelegationSupport {
         &self.0[index]
     }
 
-    /// Every level with its status, in `AccessLevel::ALL` order.
     pub fn levels(&self) -> impl Iterator<Item = (AccessLevel, &LevelStatus)> {
         AccessLevel::ALL.into_iter().zip(&self.0)
     }
 
-    /// Levels a user may select: Verified always; Unverified only when opt_in.
     pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
         AccessLevel::ALL.into_iter().filter(|&level| match self.status(level) {
             LevelStatus::Verified => true,
@@ -109,7 +107,6 @@ impl DelegationSupport {
         }).collect()
     }
 
-    /// Effective rights ceiling for a level: Unverified mappings may grant more than the nominal level (e.g. Codex Edits uses AUTO).
     pub fn effective(&self, level: AccessLevel) -> AccessLevel {
         match self.status(level) {
             LevelStatus::Unverified { effective, .. } => *effective,
@@ -117,7 +114,6 @@ impl DelegationSupport {
         }
     }
 
-    /// Exact admission (never rounds down): Ok(Some(caveat)) for Unverified+opt_in, Ok(None) for Verified, Err(reason) otherwise.
     pub fn admit(&self, level: AccessLevel, opt_in: bool) -> Result<Option<String>, String> {
         match self.status(level) {
             LevelStatus::Verified => Ok(None),
@@ -127,7 +123,6 @@ impl DelegationSupport {
         }
     }
 
-    /// The first reason when every level is unsupported.
     pub fn reason(&self) -> Option<String> {
         match self.0.first()? {
             LevelStatus::Unsupported { reason } if self.0[1..].iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })) => Some(reason.clone()),
@@ -148,9 +143,7 @@ pub struct SessionConfig {
     pub mode: Option<SessionMode>,
     pub approval_mode: Option<String>,
     pub delegated_access: Option<AccessLevel>,
-    /// App-derived from settings; never from delegate args.
     pub allow_unverified: bool,
-    /// The admitted caveat (None when Verified).
     pub delegated_caveat: Option<String>,
     pub delegated_commands: Option<Vec<String>>,
     pub delegation_source_cwd: Option<PathBuf>,
@@ -206,7 +199,6 @@ pub trait Adapter: Send + Sync {
 
     fn delegation_access(&self) -> &'static [AccessLevel] { &[] }
 
-    /// Per-level delegation support derived from the qualification registry or probe evidence.
     fn delegation_support(&self) -> DelegationSupport {
         let levels = self.delegation_access();
         DelegationSupport(AccessLevel::ALL.map(|level| if levels.contains(&level) {
@@ -218,10 +210,8 @@ pub trait Adapter: Send + Sync {
 
     fn interop_restriction(&self) -> Option<&'static str> { None }
 
-    /// Why this harness cannot act as an interop caller (session-tool injection, caller ceilings).
     fn caller_restriction(&self) -> Option<&'static str> { self.interop_restriction() }
 
-    /// Why delegation to this adapter is unavailable, when a probe or platform check has established it.
     fn delegation_reason(&self) -> Option<String> { None }
 
     fn can_be_delegation_target(&self) -> bool {

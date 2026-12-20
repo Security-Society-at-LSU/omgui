@@ -992,7 +992,6 @@ async fn a_release_newer_than_verified_refuses_edits_and_full_without_opt_in_and
         assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "no session is created");
         assert!(sink.inner.with_dom(|dom| dom.iter().all(|node| !(node.kind == K::Ext && node.str_attr(attr::TYPE) == Some("notice")))));
     }
-    // Unverified Ask is admitted with the opt-in (the app grants it without the setting as compatibility).
     let caveat = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.0").admit(AccessLevel::Ask, true).unwrap();
     let script = policy_script("1.6.0", "write_file", "edit", &json!({ "Path": inside, "Content": "hi" }));
     let fake = FakeProcess::install(dir.path(), &script).unwrap();
@@ -1171,7 +1170,6 @@ async fn run_161_case(version: &str, access: AccessLevel, workspace: &Path, perm
     (dir, fake, sink, session)
 }
 
-/// Unverified agy 1.6.1 uses the native per-level mode only with opt-in, confirms it, and never arms OMGUI policy.
 #[tokio::test]
 async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_without_omgui_policy() {
     let _lock = CANDIDATE_LOCK.lock().await;
@@ -1192,7 +1190,6 @@ async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_with
             "< session/set_mode mode\n> {{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"native-1\",\"update\":{{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"{wanted_mode}\"}}}}}}\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{mode}}}},\"result\":{{}}}}\n"
         );
         let mut script = acp_161_script("1.6.2", access, Some(&mcp_call));
-        // Unverified ReadOnly/Ask already start in default mode; only Edits/Full switch.
         script = script.replace(DEFAULT_MODE_ACK, "");
         if wanted_mode != "default" {
             script = script.replace("< session/prompt prompt\n", &format!("{switch}< session/prompt prompt\n"));
@@ -1218,7 +1215,6 @@ async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_with
     }
 }
 
-/// An unverified mode that is offered but not confirmed is refused at startup.
 #[tokio::test]
 async fn unverified_agy_1_6_1_requires_confirmation_of_the_native_mode() {
     let _lock = CANDIDATE_LOCK.lock().await;
@@ -1228,7 +1224,6 @@ async fn unverified_agy_1_6_1_requires_confirmation_of_the_native_mode() {
     let support = antigravity::support(omgui_harness_runtime::qualification::Os::current(), "1.6.2");
     for (access, wanted_mode) in [(AccessLevel::Edits, "accept-edits"), (AccessLevel::Full, "auto")] {
         let mut script = acp_161_script("1.6.2", access, Some(&call));
-        // The agent accepts set_mode but sends no current_mode_update.
         script = script.replace("< session/prompt prompt\n", "< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n< session/prompt prompt\n");
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeProcess::install(dir.path(), &script).unwrap();
@@ -1244,7 +1239,6 @@ async fn unverified_agy_1_6_1_requires_confirmation_of_the_native_mode() {
     }
 }
 
-/// Verified agy 1.5.x keeps default mode + OMGUI policy and receives session tools for Edits/Full.
 #[tokio::test]
 async fn verified_agy_1_5_x_keeps_default_mode_and_omgui_policy() {
     let workspace = tempfile::tempdir().unwrap();

@@ -41,7 +41,6 @@ pub fn spawn_piped(cmd: Command) -> Result<Piped, RpcError> {
     spawn_filtered(cmd.into(), |_| true)
 }
 
-/// Spawn a tracked command with filtered stderr (lines where `keep_stderr` returns false are dropped).
 pub fn spawn_piped_filtered(cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
     spawn_filtered(cmd, keep_stderr)
 }

@@ -29,7 +29,6 @@ omgui-core-api.workspace = true
 
 [dev-dependencies]
 omgui-core.workspace = true
-omgui-harness = { workspace = true, features = ["testing"] }
 omgui-harness-runtime = { workspace = true, features = ["testing"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 futures.workspace = true

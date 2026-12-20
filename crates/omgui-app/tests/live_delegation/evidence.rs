@@ -118,8 +118,6 @@ pub fn os_build() -> &'static str {
     OS.as_str()
 }
 
-/// Strict per-CLI allowlist for a `--version` line before it is published: only the CLI's own
-/// `X.Y.Z` shape is accepted; anything else is reported as `unrecognized`.
 pub fn sanitize_version_line(line: &str, harness: Harness) -> String {
     let text = line.trim();
     let (prefix, suffix) = match harness {
@@ -135,7 +133,6 @@ pub fn sanitize_version_line(line: &str, harness: Harness) -> String {
     }
 }
 
-/// Strict pattern for the ACP `agentInfo.version` value (for example `1.6.1`).
 pub fn sanitize_agent_version(version: &str) -> String {
     let text = version.trim();
     if version_shape(text, "", "") { text.to_owned() } else { "unrecognized".into() }
@@ -171,9 +168,6 @@ mod tests {
     }
 }
 
-/// ACP agents' identity (Antigravity, OpenCode over ACP) comes from the `initialize` handshake's
-/// `agentInfo.version`, the same source the adapters use; `--version` is not part of it.
-/// Uses the harness's native sign-in location, like every other case.
 pub async fn acp_version(exe: &Path) -> Option<String> {
     let mut child = tokio::process::Command::new(exe)
         .arg("acp")
@@ -216,8 +210,6 @@ impl Report {
         self.rows.push(row);
     }
 
-    /// Writes the report (JSON + Markdown) first, then fails when the selection was empty, the
-    /// report could not be written, or any row failed.
     pub fn finish(self, selected: usize) -> Result<(), String> {
         let mut io_error = None;
         let table = self.markdown();

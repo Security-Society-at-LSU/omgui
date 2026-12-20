@@ -106,11 +106,8 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
     Ok(())
 }
 
-/// Lowest agy release that can be delegated to, verified or not.
 const DELEGATED_MIN: (u64, u64, u64) = (1, 5, 25);
 
-/// Per-level support for an agy version: profile match is Verified; versions at or above the
-/// delegated floor are Unverified native mappings; versions below it are Unsupported.
 pub fn support(os: qualification::Os, version: &str) -> DelegationSupport {
     let version = version.trim();
     let delegable = parse_version(version).is_some_and(|found| found >= DELEGATED_MIN);
@@ -132,7 +129,6 @@ pub(crate) fn usage_verified(version: &str) -> bool {
     qualification::qualify("antigravity", None, version).available().is_some_and(|profile| profile.usage)
 }
 
-/// Whether an agy version line is the shipped, evidence-backed profile (automatic approvals armed).
 fn verified(version: &str) -> bool {
     qualification::qualify(HARNESS, None, version).available().is_some_and(|profile| profile.auto_approval)
 }

@@ -174,15 +174,10 @@ fn exact_admission_never_rounds_down_explicit_grants() {
     use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
-    // Explicit Unverified is rejected when opt-in is off, never rounded down to ReadOnly.
     assert_eq!(select_level(&support, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
-    // Opt-in admits Unverified with its caveat.
     assert_eq!(select_level(&support, "codex", true, Some(Ask), Full).unwrap(), (Ask, Some("shell can run".into())));
-    // Unsupported explicit level is rejected exactly.
     assert_eq!(select_level(&support, "codex", true, Some(Edits), Full).unwrap_err(), "target_access_unsupported");
-    // Escalation is denied.
     assert_eq!(select_level(&support, "codex", true, Some(Full), Ask).unwrap_err(), "access_escalation_denied");
-    // Unspecified picks highest Verified at/below the ceiling, never an opt-in level.
     assert_eq!(select_level(&support, "codex", true, None, Full).unwrap(), (Full, None));
     assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (ReadOnly, None));
     let unverified_only = DelegationSupport([LevelStatus::Unverified { caveat: "c".into(), effective: ReadOnly }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }, LevelStatus::Unsupported { reason: "r".into() }]);
@@ -194,17 +189,13 @@ fn exact_admission_never_rounds_down_explicit_grants() {
 fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
     use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
-    // Codex Edits uses AUTO, which runs workspace shell commands without approval: effective Full.
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
         LevelStatus::Unverified { caveat: "shell".into(), effective: Full }, LevelStatus::Verified]);
     assert_eq!(support.effective(Edits), Full);
     assert_eq!(support.effective(Ask), Ask);
-    // An Edits-capped caller cannot admit Codex Edits even with opt-in.
     assert_eq!(select_level(&support, "codex", true, Some(Edits), Edits).unwrap_err(), "access_escalation_denied");
     assert_eq!(select_level(&support, "codex", false, Some(Edits), Edits).unwrap_err(), "access_escalation_denied");
-    // Omitted access at an Edits cap picks Ask, never the wider-effective Edits.
     assert_eq!(select_level(&support, "codex", true, None, Edits).unwrap(), (Ask, None));
-    // Full caller authority admits the mapping.
     assert_eq!(select_level(&support, "codex", true, Some(Edits), Full).unwrap(), (Edits, Some("shell".into())));
 }
 
@@ -212,7 +203,6 @@ fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
 fn omitted_access_never_escalates_through_opt_in() {
     use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
-    // agy >= 1.5.25 unverified: ReadOnly/Ask/Edits/Full native mappings, Ask is the compatibility level.
     let agy = DelegationSupport([
         LevelStatus::Unverified { caveat: "c".into(), effective: ReadOnly },
         LevelStatus::Unverified { caveat: "c".into(), effective: Ask },
@@ -232,10 +222,8 @@ fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
     use omgui_harness_runtime::{DelegationSupport, LevelStatus};
     use AccessLevel::*;
     let agy = DelegationSupport([LevelStatus::Unverified { caveat: "auto may execute".into(), effective: ReadOnly }, LevelStatus::Unverified { caveat: "auto may execute".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() }]);
-    // Without opt-in only the Ask compatibility exception is admitted, marked Unverified.
     assert_eq!(select_level(&agy, "antigravity", false, Some(Ask), Full).unwrap(), (Ask, Some("auto may execute".into())));
     assert_eq!(select_level(&agy, "antigravity", false, Some(ReadOnly), Full).unwrap_err(), "target_access_unsupported");
-    // Other harnesses do not get the exception.
     assert_eq!(select_level(&agy, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
     let selectable = |setting| AccessLevel::ALL.into_iter().filter(|&level| select_level(&agy, "antigravity", setting, Some(level), Full).is_ok()).collect::<Vec<_>>();
     assert_eq!(selectable(false), vec![Ask]);

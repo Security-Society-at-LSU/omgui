@@ -3,6 +3,7 @@ pub mod account;
 mod mapper;
 mod delegated;
 mod permission;
+mod platform;
 pub mod rollout;
 
 use omgui_rpc::rpc::{STARTUP_TIMEOUT, Writer, startup_error};
@@ -381,10 +382,8 @@ impl CodexSession {
                 omgui_backend::target::isolate(&mut command, &config);
                 policy.configure(&mut command);
             }
-            // Codex 0.179 on Windows resolves workspace-write to readOnly unless a sandbox backend is selected.
-            #[cfg(windows)]
             if policy.is_none() && selected.unwrap_or(&permission::AUTO).sandbox == "workspace-write" {
-                command.args(["-c", "windows.sandbox=\"unelevated\""]);
+                platform::unelevated_sandbox(&mut command);
             }
             command.args(mcp_overrides(&config)).args(["app-server", "--listen", "stdio://"]);
             if policy.as_ref().is_some_and(delegated::Policy::restricted) {

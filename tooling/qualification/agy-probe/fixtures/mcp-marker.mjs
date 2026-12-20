@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 const LOG = process.env.PROBE_MCP_LOG || 'mcp-messages.txt';
-// Categorical observations only: never log raw RPC payloads or paths.
 fs.appendFileSync(LOG, 'START\n');
 const cap = { tools: {} };
 const info = { name: 'probe', version: '1' };
