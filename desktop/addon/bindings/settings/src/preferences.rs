@@ -48,7 +48,7 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let support = adapter.delegation_support();
     let levels: Vec<_> = support.levels().map(|(level, status)| match status {
         omgui_contracts_harness::LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
-        omgui_contracts_harness::LevelStatus::Unverified { caveat } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
+        omgui_contracts_harness::LevelStatus::Unverified { caveat, .. } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
         omgui_contracts_harness::LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason.clone()) },
     }).collect();
     let has_unverified = levels.iter().any(|level| level.status == "unverified");
@@ -409,12 +409,15 @@ fn load(store: &ConfigStore) -> Result<Config> {
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = HARNESSES.iter().map(|h| {
         let support = support_for(lease, h.id).expect("registered harness");
+        // Persisted-on opt-ins stay visible and switchable off even when the harness is unavailable.
+        let opted_in = |injection| config.interop.harness.get(h.id)
+            .is_some_and(|policy| if injection { policy.inject } else { policy.target } == Some(true));
         HarnessSetting {
             id: h.id, label: h.label,
             app_rules: (!support.native_rules).then(|| config.interop.hook(h.id, SessionHook::Rules)),
-            interop_inject: support.inject.then(|| config.interop.allows(h.id, true)),
+            interop_inject: (support.inject || opted_in(true)).then(|| config.interop.allows(h.id, true)),
             interop_caller_mode: support.caller_mode(h.id).then(|| config.interop.follows_caller_mode(h.id)),
-            interop_target: support.target.then(|| config.interop.allows(h.id, false)),
+            interop_target: (support.target || opted_in(false)).then(|| config.interop.allows(h.id, false)),
             interop_restriction: support.target_restriction,
             interop_caller_restriction: support.caller_restriction,
             interop_target_reason: support.target_reason.clone(),
@@ -987,6 +990,31 @@ mod tests {
             set_project_pinned(dir.into(), name.clone(), false).await.unwrap();
             assert!(list_project_pins(dir.into()).await.unwrap().is_empty());
             assert_eq!(list_session_pins(dir.into()).await.unwrap(), [name]);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn saved_opt_ins_remain_visible_and_clearable_after_the_probe_fails() {
+        use omgui_contracts_harness::Adapter;
+        use omgui_harness::opencode::OpenCodeAdapter;
+        with_workspace(async |dir| {
+            let config = Path::new(dir).join("config.toml");
+            fs::write(&config, format!("version = {CURRENT_VERSION}\n[interop.harness.opencode]\ntarget = true\nallow_unverified_levels = true\n")).unwrap();
+            let app = omgui_node_runtime::test_host::install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            let adapter = std::sync::Arc::new(OpenCodeAdapter::with_executable(Path::new(dir).join("missing-opencode")));
+            adapter.ensure_capabilities().await;
+            app.register_adapter(adapter, &[]);
+            let row = |settings: serde_json::Value| settings["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == "opencode").cloned().unwrap();
+            let settings = response(preferences_settings(dir.into()).await);
+            let opencode = row(settings);
+            assert!(opencode["interopRestriction"].is_string());
+            assert_eq!(opencode["interopTarget"], true);
+            assert_eq!(opencode["interopAllowUnverified"], true);
+            let edit = |change: serde_json::Value| preferences_edit_setting(dir.into(), change.to_string());
+            let after = response(edit(json!({"kind": "interopUnverified", "harness": "opencode", "value": false})).await);
+            assert!(row(after)["interopAllowUnverified"].is_null());
+            let after = response(edit(json!({"kind": "interopHarness", "harness": "opencode", "injection": false, "value": false})).await);
+            assert!(row(after)["interopTarget"].is_null());
         }).await;
     }
 
