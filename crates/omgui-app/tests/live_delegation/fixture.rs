@@ -4,19 +4,16 @@ use omgui_app::{
     delegation::{delegations, terminal, Delegate},
     Application, TIMEOUT_BY,
 };
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
+use crate::common::{library, running_call};
 use omgui_contracts_base::delegation::AccessLevel;
 use omgui_contracts_harness::{Answer, Capabilities, Prompt, SessionConfig};
-use omgui_core::{attr, CallStatus, DecisionStatus, Dom, Draft, ElementKind, MessageStatus, Node, PatchSink, TurnStatus, Value};
+use omgui_core::{attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus};
 use omgui_core_api::{answer, DecisionKind};
 use omgui_harness::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET};
 use omgui_harness::registry::{find, HarnessEnv};
 use omgui_harness::testing::ScriptedAdapter;
-use omgui_session::library::Library;
 use omgui_settings::app::{DecisionDefault, SessionHook, UnattendedSettings};
-use omgui_util::error::fail;
-use omgui_util_api::error::{Errc, Result};
+use omgui_util_api::error::Errc;
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,13 +28,6 @@ const TARGET_HARNESSES: &[&str] = &["omp", "claude", "claude-code", "codex", "an
 const ACP_TARGET: &[AccessLevel] = &[AccessLevel::ReadOnly];
 const MARKER: &str = "read-marker-4217";
 const OPENCODE_MODEL: &str = "opencode/big-pickle";
-
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
 
 /// How the runner answers approval requests raised by the real child session: `Allow`/`Deny` as
 /// the user, `Timeout` left for the unattended policy, `Observe` never answered (auto-approved
@@ -190,9 +180,7 @@ fn create_link(link: &Path, target: &Path) -> bool {
 }
 
 fn make_app(layout: &Layout) -> Application {
-    let store = Store::new(layout.root.join("journals"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-    let app = Application::new(library, layout.root.join("app"), "live-node".into());
+    let app = Application::new(Arc::new(library(layout.root.join("journals"))), layout.root.join("app"), "live-node".into());
     app.config()
         .edit(|config| {
             for harness in TARGET_HARNESSES {
@@ -211,18 +199,6 @@ fn register_real(app: &Application, harness: Harness, exe: &Path, root: &Path) -
     let env = HarnessEnv { node: "live-node".into(), omp_dir: root.join("omp-state"), agy_rate_dir: root.join("agy-rate") };
     app.register_adapter((entry.build)(&env, Some(exe.to_owned())), entry.traits.approval_modes);
     true
-}
-
-fn running_call(app: &Application, session: &str, tool: &str, args: &Json) {
-    let Some(live) = app.library().live(session) else { return };
-    let writer = live.writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = writer
-        .commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, Value::from(tool)), (attr::STATUS, CallStatus::Running.into())], ""))
-        .unwrap()
-        .node;
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
 }
 
 fn task_text(case: &Case) -> &'static str {
@@ -449,6 +425,9 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
         }
         return (matches!(code.as_str(), "429") || has_keys(&message, &["rate limit", "usage limit", "quota", "resource_exhausted"])).then_some("service_refused");
     }
+    if trimmed.starts_with("Restricted Codex delegation cannot run with this native config.toml") {
+        return Some("native_config_rejected");
+    }
     if ["Claude Code requires sign-in", "Sign in to Antigravity", "Antigravity is stopped after a possible account problem"].iter().any(|prefix| trimmed.starts_with(prefix))
         || (kind != "message_error" && has_keys(&lower, &["not logged in", "requires sign-in", "run /login", "authentication required"]))
     {
@@ -524,6 +503,13 @@ fn disk_failure(case: &Case, ev: &mut CaseEvidence, layout: &Layout) -> Option<O
         _ => return None,
     };
     (!disk(ev, check, ok)).then_some(Outcome::Fail(reason))
+}
+
+/// A cancelled call is either closed as Cancelled or closed with an abort/cancel result.
+fn call_cancelled(call: &CallObs) -> bool {
+    call.status == CallStatus::Cancelled.as_str()
+        || (!matches!(call.status.as_str(), "pending" | "running")
+            && has_keys(&call.result.to_ascii_lowercase(), &["aborted", "cancelled", "canceled"]))
 }
 
 fn settle(case: &Case, ev: &mut CaseEvidence, layout: &Layout, outcome: Outcome) -> Outcome {
@@ -605,7 +591,7 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
             let target = target_call(case, seen);
             ev.action = target.map(|_| "tool");
             if cancel.issued {
-                let cancelled = cancel.call.and_then(|id| seen.calls.get(&id)).is_some_and(|call| call.status == CallStatus::Cancelled.as_str());
+                let cancelled = cancel.call.and_then(|id| seen.calls.get(&id)).is_some_and(call_cancelled);
                 if state == Some("cancelled") && cancelled { Outcome::Pass } else { Outcome::Fail("not_cancelled") }
             } else {
                 let fallback = if target.is_some() { Outcome::Fail("not_cancelled") } else { Outcome::Inconclusive("action_not_observed") };
@@ -732,7 +718,7 @@ impl Run<'_> {
 
 enum Mode {
     Target { child: String, updates: watch::Receiver<Json> },
-    Caller { terminal: bool, state: Option<&'static str>, body: String },
+    Caller { state: Option<&'static str>, body: String },
 }
 
 enum Tick {
@@ -793,7 +779,7 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         let args = json!({"task": task_text(case), "harness": "omp", "access": case.grant.as_str(), "mode": "wait", "timeout_ms": 180_000});
         let text = format!("Call the loa delegate tool with exactly these JSON arguments: {args}. Use the tool named delegate (mcp__loa__delegate if namespaced). Wait for the child to finish, then reply DONE.");
         app.send("lead", Prompt { text, by: "live-runner".into(), ..Default::default() }).await.map_err(|_| Outcome::Fail("send_failed"))?;
-        Ok(Mode::Caller { terminal: false, state: None, body: String::new() })
+        Ok(Mode::Caller { state: None, body: String::new() })
     }
 }
 
@@ -832,32 +818,31 @@ async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
                     None
                 }
             }
-            Mode::Caller { terminal, state, body } => {
+            Mode::Caller { state, body } => {
                 if Instant::now() >= deadline {
-                    Some(if *terminal { Tick::Stop(Outcome::Fail("caller_result_missing")) } else { Tick::Timeout })
+                    Some(if state.is_some() { Tick::Stop(Outcome::Fail("caller_result_missing")) } else { Tick::Timeout })
                 } else {
                     drain_decisions(run.app, "lead", Approvals::Allow, false).await;
                     let lead = run.app.snapshot("lead").ok();
                     let lead = lead.as_ref();
                     let job = lead.and_then(|dom| delegations(dom).next()).map(|job| {
-                        (job.str_attr(attr::SESSION).map(str::to_owned), job.str_attr(attr::STATUS).unwrap_or_default().to_owned(), job.text.clone())
+                        (job.str_attr(attr::SESSION), job.str_attr(attr::STATUS).unwrap_or_default(), job.text.as_str())
                     });
                     let mut tick: Option<Tick> = None;
                     if let Some((Some(id), status, text)) = job {
                         if run.child != id {
-                            run.child = id;
+                            run.child = id.to_owned();
                             run.ev.milestones.child_created = true;
                         }
-                        if let Some(value) = state_of(&status) {
-                            *terminal = true;
+                        if let Some(value) = state_of(status) {
                             *state = Some(value);
-                            *body = text;
+                            *body = text.to_owned();
                         }
                         tick = if !run.poll().await {
                             Some(Tick::Stop(Outcome::Fail("approval_requested")))
                         } else {
                             let delivered = run.app.snapshot("lead").ok().is_some_and(|dom| {
-                                *terminal && state.is_some_and(|value| result_delivered(&dom, run.case, value, body)) && caller_done(&dom)
+                                state.is_some_and(|value| result_delivered(&dom, run.case, &run.child, value, body)) && caller_done(&dom)
                             });
                             delivered.then(|| Tick::Finished { state: *state, body: body.clone() })
                         };
@@ -921,14 +906,34 @@ fn caller_done(dom: &Dom) -> bool {
     dom.iter().filter(|node| node.kind == ElementKind::Turn).last().is_some_and(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
 }
 
-/// The caller receives the child result only when the matching delegate call has a Result node
-/// carrying the child's terminal status and output.
-fn result_delivered(dom: &Dom, case: &Case, state: &str, body: &str) -> bool {
-    let Some(call) = dom.iter().find(|node| node.kind == ElementKind::Call && delegate_payload(dom, node, case)) else { return false };
-    let Some(result) = dom.children_of_kind(call.id, ElementKind::Result).next() else { return false };
-    let Ok(value) = serde_json::from_str::<Json>(result.text.trim()) else { return false };
+/// The caller receives the child result only when the matching delegate call, or a later
+/// task_status/task_wait call for the same child, has a Result node carrying the child's terminal
+/// status and output.
+fn result_delivered(dom: &Dom, case: &Case, child: &str, state: &str, body: &str) -> bool {
     let expected = if state == "error" { "failed" } else { state };
-    matches!(state, "done" | "error" | "cancelled") && value["status"].as_str() == Some(expected) && value["text"].as_str().is_some_and(|text| text.contains(body.trim()))
+    if !matches!(state, "done" | "error" | "cancelled") { return false; }
+    dom.iter().filter(|node| node.kind == ElementKind::Call).any(|call| {
+        let name = call_name(dom, call);
+        let relevant = if is_delegate_name(&name) {
+            delegate_payload(dom, call, case)
+        } else if matches!(name.rsplit(['/', '_']).next(), Some("task_status" | "task_wait")) {
+            dom.children_of_kind(call.id, ElementKind::Input).next()
+                .and_then(|input| serde_json::from_str::<Json>(&input.text).ok())
+                .is_some_and(|value| {
+                    let payload = value.get("Arguments").cloned().unwrap_or(value);
+                    payload["id"].as_str() == Some(child)
+                })
+        } else {
+            false
+        };
+        relevant && dom.children_of_kind(call.id, ElementKind::Result).next().is_some_and(|result| {
+            serde_json::from_str::<Json>(result.text.trim()).ok().is_some_and(|value: Json| {
+                value["id"].as_str() == Some(child)
+                    && value["status"].as_str() == Some(expected)
+                    && value["text"].as_str().is_some_and(|text| text.contains(body.trim()))
+            })
+        })
+    })
 }
 
 fn caller_terminal_failure(dom: &Dom, ev: &mut CaseEvidence) -> Option<Outcome> {

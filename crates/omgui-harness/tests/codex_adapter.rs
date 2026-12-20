@@ -590,6 +590,35 @@ async fn delegated_codex_read_only_refuses_escalated_commands() {
     session.shutdown().await.unwrap();
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_sessions() {
+    let Some(dir) = isolated_codex_home("delegated_codex_selects_windows_sandbox_only_for_restricted_windows_sessions") else { return };
+    let _candidate = codex_candidate();
+    let cwd = dir.join("work");
+    std::fs::create_dir(&cwd).unwrap();
+    let workspace = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
+    for (grant, policy, sandbox) in [
+        (AccessLevel::ReadOnly, "on-request", json!({"type":"readOnly","networkAccess":false})),
+        (AccessLevel::Ask, "untrusted", workspace),
+        (AccessLevel::Full, "never", json!({"type":"dangerFullAccess"})),
+    ] {
+        let fake = qualified_fake(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", policy, sandbox), ""));
+        let cfg = SessionConfig {
+            session_id: "windows-sandbox".into(), cwd: cwd.clone(), private_dir: Some(dir.join("private")),
+            delegated_access: Some(grant), ..Default::default()
+        };
+        let adapter = CodexAdapter::new("local").with_executable(fake.executable());
+        adapter.availability().await;
+        let session = adapter.start(cfg, Arc::new(MemorySink::new())).await.unwrap();
+        let args = fake.args();
+        let expected = cfg!(windows) && grant != AccessLevel::Full;
+        assert_eq!(args.iter().any(|arg| arg == "windows.sandbox=\"unelevated\""), expected, "{grant:?}: {args:?}");
+        assert!(!args.iter().any(|arg| arg == "approval_policy=\"untrusted\""), "{grant:?}: {args:?}");
+        session.shutdown().await.unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_silent_codex_times_out_during_startup() {
