@@ -517,7 +517,18 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
     app.prepare_interop(HARNESS, &mut config);
     assert!(config.mcp_servers.is_empty());
     let Some(Reply::Capabilities(caps)) = app.interop("parent", Operation::Capabilities).await else { panic!("no capabilities") };
-    assert_eq!(caps["targets"], json!([{"harness":HARNESS,"access":["read-only","ask"],"models":[]}]));
+    assert_eq!(caps["targets"], json!([{
+        "harness": HARNESS,
+        "access": ["read-only", "ask"],
+        "allow_unverified": false,
+        "levels": [
+            {"level": "read-only", "status": "verified"},
+            {"level": "ask", "status": "verified"},
+            {"level": "edits", "status": "verified"},
+            {"level": "full", "status": "verified"},
+        ],
+        "models": [],
+    }]));
     std::fs::create_dir(dir.path().join(".agents")).unwrap();
     std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
     assert!(matches!(delegate().await, Err("read_only_startup_files")));
@@ -591,8 +602,10 @@ async fn target_only_opencode_candidate_admits_targets_but_restricts_caller_inje
     assert!(config.mcp_servers.is_empty(), "OpenCode must never receive the app bearer");
     let args = json!({"harness":"opencode", "task":"Review the orchard", "access":"read-only"});
     running_call(&app, "parent", "delegate", &args);
-    assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("target_unavailable")),
-        "the target passes the restriction gate and only fails at the unreachable probe");
+    let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await
+        .expect("the target-only candidate passes the restriction gate and is admitted");
+    let result = tokio::time::timeout(Duration::from_secs(4), updates.wait_for(terminal)).await.unwrap().unwrap().clone();
+    assert_eq!(result["status"], "failed", "the fake CLI cannot serve the admitted target: {result}");
     app.shutdown().await.unwrap();
 }
 

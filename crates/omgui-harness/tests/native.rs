@@ -2,8 +2,22 @@ use omgui_harness::native;
 use omgui_harness::testing::round_trip;
 use std::path::Path;
 
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        // SAFETY: native.rs tests restore the process env before returning; other binaries are separate processes.
+        unsafe { for (name, value) in self.0.drain(..) { match value { Some(value) => std::env::set_var(name, value), None => std::env::remove_var(name) } } }
+    }
+}
+
 #[test]
 fn native_sessions_are_found_and_recognized() {
+    let _env = EnvRestore(["CLAUDE_CONFIG_DIR", "CODEX_HOME"].into_iter().map(|name| {
+        let saved = std::env::var_os(name);
+        // SAFETY: the test sets these overrides for discovery and restores them on drop.
+        unsafe { std::env::remove_var(name) };
+        (name, saved)
+    }).collect());
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let cases: &[(&str, &str, Option<&str>)] = &[

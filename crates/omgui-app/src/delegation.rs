@@ -713,7 +713,7 @@ pub(crate) fn opt_in_for(support: &DelegationSupport, harness: &str, level: Acce
 
 /// Selectable levels for a harness under the current setting (exact, never rounded down).
 pub(crate) fn selectable(support: &DelegationSupport, harness: &str, setting: bool) -> Vec<AccessLevel> {
-    AccessLevel::ALL.into_iter().filter(|&level| opt_in_for(support, harness, level, setting) && support.admit(level, true).is_ok()).collect()
+    AccessLevel::ALL.into_iter().filter(|&level| support.admit(level, opt_in_for(support, harness, level, setting)).is_ok()).collect()
 }
 
 /// Exact admission for an explicit or saved grant; an unspecified request picks the highest
