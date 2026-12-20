@@ -458,25 +458,18 @@ impl Application {
         let Ok(settings) = self.config().load() else { return; };
         let project = settings.project_tools(config.project.as_deref().unwrap_or_default());
         let delegated = config.delegated_access.is_some();
-        if delegated && let Some(access) = config.delegated_access {
+        if let Some(access) = config.delegated_access {
             let support = self.adapter(harness).map(|adapter| adapter.delegation_support());
             let setting = settings.interop.allow_unverified_levels(harness);
             config.allow_unverified = support.as_ref().is_some_and(|support|
-                support.admit(access, super::opt_in_for(support, harness, access, setting)).is_ok_and(|caveat| caveat.is_some()));
+                super::select_level(support, harness, setting, Some(access), AccessLevel::Full).is_ok_and(|(_, caveat)| caveat.is_some()));
         }
         for name in if delegated { project.disabled_tools.clone().into_iter().collect() } else { omgui_mcp::session_disabled_tools(&project) } {
             if !config.disabled_tools.contains(&name) { config.disabled_tools.push(name); }
         }
         if let Some(access) = config.delegated_access {
-            // Unverified sessions never receive session tools.
-            if config.delegated_caveat.is_some() {
-                self.forget_interop_caller(&config.session_id);
-                config.mcp_servers.clear();
-                config.host_tools.clear();
-                config.allowed_tools.clear();
-                return;
-            }
-            if matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
+            // Unverified sessions and restricted native grants never receive session tools.
+            if config.delegated_caveat.is_some() || matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
                 self.forget_interop_caller(&config.session_id);
                 config.mcp_servers.clear();
                 config.host_tools.clear();

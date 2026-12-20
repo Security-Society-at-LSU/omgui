@@ -237,6 +237,7 @@ fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
     assert_eq!(select_level(&agy, "antigravity", false, Some(ReadOnly), Full).unwrap_err(), "target_access_unsupported");
     // Other harnesses do not get the exception.
     assert_eq!(select_level(&agy, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
-    assert_eq!(selectable(&agy, "antigravity", false), vec![Ask]);
-    assert_eq!(selectable(&agy, "antigravity", true), vec![ReadOnly, Ask]);
+    let selectable = |setting| AccessLevel::ALL.into_iter().filter(|&level| select_level(&agy, "antigravity", setting, Some(level), Full).is_ok()).collect::<Vec<_>>();
+    assert_eq!(selectable(false), vec![Ask]);
+    assert_eq!(selectable(true), vec![ReadOnly, Ask]);
 }

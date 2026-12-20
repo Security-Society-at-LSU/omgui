@@ -620,8 +620,8 @@ pub(crate) fn handle(app: &mut Runtime, request: Request, probe_targets: bool) -
                 let targets: Vec<_> = app.available_targets().filter(|(id, _, _)| policy.target(id)).filter_map(|(id, models, adapter)| {
                     let support = adapter.delegation_support();
                     let setting = policy.allow_unverified_levels(id);
-                    let levels: Vec<_> = selectable(&support, id, setting).into_iter()
-                        .filter(|&level| level <= access && support.effective(level) <= access).map(AccessLevel::as_str).collect();
+                    let levels: Vec<_> = AccessLevel::ALL.into_iter()
+                        .filter(|&level| select_level(&support, id, setting, Some(level), access).is_ok()).map(AccessLevel::as_str).collect();
                     let statuses: Vec<_> = AccessLevel::ALL.into_iter().map(|level| match support.status(level) {
                         LevelStatus::Verified => json!({"level": level.as_str(), "status": "verified", "effective": level.as_str()}),
                         LevelStatus::Unverified { caveat, effective } => json!({"level": level.as_str(), "status": "unverified", "effective": effective.as_str(), "caveat": caveat}),
@@ -712,9 +712,10 @@ pub(crate) fn opt_in_for(support: &DelegationSupport, harness: &str, level: Acce
         && matches!(support.status(level), LevelStatus::Unverified { .. })
 }
 
-/// Selectable levels for a harness under the current setting (exact, never rounded down).
-pub(crate) fn selectable(support: &DelegationSupport, harness: &str, setting: bool) -> Vec<AccessLevel> {
-    AccessLevel::ALL.into_iter().filter(|&level| support.admit(level, opt_in_for(support, harness, level, setting)).is_ok()).collect()
+
+/// Legacy antigravity Ask journals predate caveats; migrate only when the compatibility check still admits Ask.
+pub(crate) fn legacy_agy_ask_caveat(harness: &str, access: AccessLevel, saved_caveat: Option<&str>, caveat: Option<&str>) -> bool {
+    saved_caveat.is_none() && harness == "antigravity" && access == AccessLevel::Ask && caveat.is_some()
 }
 
 /// Exact admission for an explicit or saved grant; an unspecified request picks the highest
@@ -872,23 +873,22 @@ fn start_job(
     };
     let support = adapter.delegation_support();
     let setting = policy.allow_unverified_levels(&args.harness);
-    let saved_caveat: Option<Option<String>> = resume.and_then(|(id, _)| writer.with_dom(|dom|
-        Some(task_job(dom, id).map(|job| job.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned)))).unwrap_or(None));
-    let requested = if let Some((id, _)) = resume {
-        let granted = writer.with_dom(|dom| AccessLevel::parse(task_job(dom, id)?.str_attr(attr::DELEGATED_ACCESS)?).ok())
-            .ok_or("task_not_found")?;
-        Some(granted)
+    let saved: Option<(AccessLevel, Option<String>, NodeId)> = resume.and_then(|(id, _)| writer.with_dom(|dom|
+        task_job(dom, id).and_then(|job| Some((AccessLevel::parse(job.str_attr(attr::DELEGATED_ACCESS)?).ok()?,
+            job.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned), job.id)))));
+    let requested = if resume.is_some() {
+        Some(saved.as_ref().ok_or("task_not_found")?.0)
     } else {
         requested
     };
+    let saved_caveat = saved.as_ref().map(|saved| &saved.1);
     let native_mode = graph.then(|| run_native_mode(app, parent_id, policy)).flatten();
     let (access, caveat, call, container, cwd, project, usage_parent) = writer.read(|dom| -> Result<_, &'static str> {
         let root = dom.root().ok_or("parent_not_active")?;
         let limit = if graph { access_cap.min(run_source_access(app, parent_id, dom, root, native_mode.as_deref())) } else { access_cap };
         let (access, caveat) = select_level(&support, &args.harness, setting, requested, limit)?;
-        let legacy_agy_ask = saved_caveat.as_ref().is_some_and(Option::is_none)
-            && args.harness == "antigravity" && access == AccessLevel::Ask && caveat.is_some();
-        if let Some(saved) = &saved_caveat && *saved != caveat && !legacy_agy_ask { return Err("target_access_unsupported"); }
+        if let Some(saved) = saved_caveat && *saved != caveat
+            && !legacy_agy_ask_caveat(&args.harness, access, saved.as_deref(), caveat.as_deref()) { return Err("target_access_unsupported"); }
         validate(args)?;
         let call = match launch {
             Launch::Resume(id, call) => {
@@ -951,11 +951,8 @@ fn start_job(
     let prompt = Prompt { text, by: if graph { "jam" } else { "delegate" }.into(), ..Default::default() };
     let review = child_launch_review(adapter.as_ref(), &config.cwd, access)?;
     let decision = (!review.is_empty()).then(|| launch_review::raise(app, &writer, parent_id, &args.harness, &review)).transpose()?;
-    if resume.is_some() && let Some(caveat) = caveat.as_deref()
-        && saved_caveat.as_ref().is_some_and(Option::is_none)
-        && let Some(job) = writer.with_dom(|dom| task_job(dom, &id).map(|job| job.id))
-    {
-        let _ = writer.commit(Draft::set(job, attr::DELEGATED_ACCESS_CAVEAT, caveat));
+    if let Some(caveat) = caveat.as_deref() && let Some((_, None, job)) = &saved {
+        let _ = writer.commit(Draft::set(*job, attr::DELEGATED_ACCESS_CAVEAT, caveat));
     }
     let (job, updates, delivery) = if resume.is_some() {
         let child = app.state.interop.live.get_mut(&id).expect("a queued delegation owns its job");

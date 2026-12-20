@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SCENARIOS = new Set(['init', 'session-only', 'permissions', 'startup', 'startup-clean', 'prompt-only']);
 const argv = process.argv.slice(2);
 const options = argv.filter(arg => arg.startsWith('-'));
 const positional = argv.filter(arg => !arg.startsWith('-'));
