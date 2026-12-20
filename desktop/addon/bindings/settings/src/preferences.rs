@@ -48,7 +48,7 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let support = adapter.delegation_support();
     let levels: Vec<_> = support.levels().map(|(level, status)| match status {
         omgui_contracts_harness::LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
-        omgui_contracts_harness::LevelStatus::Unverified { caveat } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
+        omgui_contracts_harness::LevelStatus::Unverified { caveat, .. } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
         omgui_contracts_harness::LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason.clone()) },
     }).collect();
     let has_unverified = levels.iter().any(|level| level.status == "unverified");
