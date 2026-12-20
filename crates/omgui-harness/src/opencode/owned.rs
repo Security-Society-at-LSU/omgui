@@ -126,22 +126,13 @@ fn permission_config(config: &SessionConfig) -> Json {
                 policy.insert(key.into(), json!("deny"));
             }
         }
-        Some(AccessLevel::Ask) | None => {
+        Some(AccessLevel::Ask) | Some(AccessLevel::Edits) | None => {
+            let edits = grant == Some(AccessLevel::Edits);
             policy.insert("*".into(), json!("deny"));
             for key in ["read", "glob", "grep", "list", "todowrite"] {
                 policy.insert(key.into(), json!("allow"));
             }
-            for key in ["edit", "bash", "webfetch", "websearch", "mcp_*"] {
-                policy.insert(key.into(), json!("ask"));
-            }
-            policy.insert("external_directory".into(), json!("deny"));
-            policy.insert("task".into(), json!("deny"));
-        }
-        Some(AccessLevel::Edits) => {
-            policy.insert("*".into(), json!("deny"));
-            for key in ["read", "glob", "grep", "list", "todowrite", "edit"] {
-                policy.insert(key.into(), json!("allow"));
-            }
+            policy.insert("edit".into(), json!(if edits { "allow" } else { "ask" }));
             for key in ["bash", "webfetch", "websearch", "mcp_*"] {
                 policy.insert(key.into(), json!("ask"));
             }

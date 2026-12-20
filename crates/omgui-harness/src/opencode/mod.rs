@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 /// Whether an OpenCode identity enforces the startup isolation the owned launcher relies on.
 /// Malformed identities are left to qualification, which reports them.
-fn isolation_available(version: &str) -> bool {
+pub(crate) fn isolation_available(version: &str) -> bool {
     let Some(parsed) = exec::parse_version(version).and_then(|parsed| semver::Version::parse(&parsed).ok()) else {
         return true;
     };

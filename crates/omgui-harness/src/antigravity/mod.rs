@@ -126,10 +126,7 @@ fn support_info(_: &Path, info: &Json) -> DelegationSupport {
 }
 
 pub(crate) fn usage_verified(version: &str) -> bool {
-    match crate::qualification::qualify("antigravity", None, version) {
-        crate::qualification::Qualification::Available(profile) => profile.usage,
-        crate::qualification::Qualification::Unavailable(_) => false,
-    }
+    crate::qualification::qualify("antigravity", None, version).available().is_some_and(|profile| profile.usage)
 }
 
 fn version_text((major, minor, patch): (u64, u64, u64)) -> String {

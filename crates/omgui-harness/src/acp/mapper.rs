@@ -191,7 +191,6 @@ pub struct AcpMapper {
     pub(super) host: Arc<Host>,
     scratch: Option<Scratch>,
     pub(super) usage: Option<Recorder>,
-    pub(super) delegated: bool,
     pub(super) delegated_access: Option<AccessLevel>,
     pub(super) unverified: bool,
     pub(super) required_mode: Option<String>,
@@ -202,11 +201,11 @@ pub struct AcpMapper {
 impl AcpMapper {
     pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
         let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated: false, delegated_access: None, unverified: false, required_mode: None, policy: Policy::default(), agy: false }
+        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, usage: None, delegated_access: None, unverified: false, required_mode: None, policy: Policy::default(), agy: false }
     }
 
     pub(crate) fn with_antigravity(mut self, config: &SessionConfig) -> Self {
-        self.scratch = config.private_dir.as_ref().filter(|_| self.delegated).map(|dir| Scratch(dir.join("tmp")));
+        self.scratch = config.private_dir.as_ref().filter(|_| self.delegated_access.is_some()).map(|dir| Scratch(dir.join("tmp")));
         self.usage = Recorder::for_config(config);
         self.agy = true;
         self
@@ -567,7 +566,7 @@ impl AcpMapper {
             Err(e) => return Ok(vec![json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": crate::kit::jsonrpc::INVALID_PARAMS, "message": e.to_string() } })]),
         };
         let read_only = self.policy.is_read_only();
-        if self.delegated && self.delegated_access != Some(AccessLevel::Full) {
+        if self.delegated_access.is_some_and(|grant| grant != AccessLevel::Full) {
             request.options.retain(|option| option.kind != OptionKind::AllowAlways);
         }
         let ours = self.native.as_deref().is_some_and(|native| request.session_id.as_deref() == Some(native));

@@ -41,7 +41,6 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     quit: None,
     new_mapper: |root, config| {
         let mut mapper = AcpMapper::new(root, config.model.clone(), Host::new(&config.cwd)?);
-        mapper.delegated = config.delegated_access.is_some();
         mapper.delegated_access = config.delegated_access;
         mapper.policy = Policy::before_setup(config);
         Ok(mapper)
@@ -92,22 +91,13 @@ fn support_info(program: &Path, info: &Json) -> DelegationSupport {
     let agent = crate::registry::acp_agent(program);
     let version = info["version"].as_str();
     #[cfg(feature = "opencode")]
-    if agent == Some("opencode") && !isolation_capable(version.unwrap_or_default()) {
+    if agent == Some("opencode") && !crate::opencode::isolation_available(version.unwrap_or_default()) {
         let (major, minor, patch) = crate::opencode::owned::MIN_ISOLATION_VERSION;
         return DelegationSupport::unsupported(&format!(
             "OpenCode {} cannot isolate delegated sessions; release version {major}.{minor}.{patch} or newer is required", version.unwrap_or_default()
         ));
     }
     crate::qualification::support(crate::qualification::Os::current(), HARNESS, agent, version, |level| native_caveat(agent, level))
-}
-
-/// Whether an OpenCode identity is a release at or above the isolation floor. Malformed identities are left to qualification.
-#[cfg(feature = "opencode")]
-fn isolation_capable(version: &str) -> bool {
-    let Some(found) = omgui_util::exec::parse_version(version).and_then(|parsed| semver::Version::parse(&parsed).ok()) else {
-        return true;
-    };
-    found.pre.is_empty() && (found.major, found.minor, found.patch) >= crate::opencode::owned::MIN_ISOLATION_VERSION
 }
 
 /// Launch checks shared by generic ACP and the Antigravity dialect.
@@ -187,8 +177,8 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 });
             }
             let info = &init["agentInfo"];
-            let support = e.record_support(info).unwrap_or_else(|| DelegationSupport::unsupported("not supported"));
-            let qualified = e.record_qualification(info);
+            let (qualified, support) = e.record_qualification(info);
+            let support = support.unwrap_or_else(|| DelegationSupport::unsupported("not supported"));
             if agy {
                 antigravity::check_version(info["version"].as_str(), config.delegated_access.is_some())?;
             }
@@ -205,10 +195,7 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                     Ok(())
                 })?;
             }
-            let profile = match qualified {
-                crate::qualification::Qualification::Available(profile) => Some(profile),
-                crate::qualification::Qualification::Unavailable(_) => None,
-            };
+            let profile = qualified.available();
             // Arm OMGUI's automatic approvals only for a verified profile with observed auto-approval evidence.
             let policy_armed = config.delegated_access.is_some() && verified && profile.as_ref().is_some_and(|profile| profile.auto_approval);
             if policy_armed && !agy {
@@ -356,7 +343,6 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, un
     })?;
     match target {
         Some(None) if delegated && agy => e.with(|m, _| mode_unsupported(&m.modes, config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified)),
-        Some(None) if delegated => Ok(()),
         Some(None) => Err(unsupported(HARNESS, "the configured mode")),
         Some(Some(target)) if explicit || target != current => switch_mode(e, &target).await,
         _ => Ok(()),
@@ -487,7 +473,7 @@ fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Vec<Out>
         Frame::Note(..) => Vec::new(),
         Frame::Request(id, "session/request_permission", params) => m.permission(w, id.clone(), params)?,
         Frame::Request(id, method, params) => {
-            if m.delegated && (client_action_refused(method) || (m.policy.is_read_only() && method == "fs/read_text_file")) {
+            if m.delegated_access.is_some() && (client_action_refused(method) || (m.policy.is_read_only() && method == "fs/read_text_file")) {
                 let refused = RpcError::Command { command: "request".into(), message: format!("`{method}` is not available to a delegated session"), code: Some(METHOD_NOT_FOUND.to_string()), data: None };
                 return Ok(vec![Out::Frame(DIALECT.framing.response(id.clone(), method, Err(refused)))]);
             }
@@ -547,7 +533,7 @@ fn command(e: Engine<AcpMapper>, cmd: Cmd) -> Fut<'static, Json> {
                 }
             }
             Cmd::SetMode(mode) => {
-                if e.harness() == HARNESS && e.with(|m, _| Ok(m.delegated))? {
+                if e.harness() == HARNESS && e.with(|m, _| Ok(m.delegated_access.is_some()))? {
                     return Err(unsupported(HARNESS, "set_mode"));
                 }
                 let (target, current) = e.with(|m, _| Ok((m.native_mode(mode), m.mode_id().map(str::to_owned))))?;

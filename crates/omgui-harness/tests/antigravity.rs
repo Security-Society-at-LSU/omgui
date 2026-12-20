@@ -116,10 +116,18 @@ fn modes_script(version: &str, modes: &str) -> String {
     DELEGATED_SCRIPT.replace("VERSION", version).replace("MODES", modes)
 }
 
+fn loa_server() -> omgui_contracts_account::McpServerSpec {
+    omgui_contracts_account::McpServerSpec {
+        name: "loa".into(),
+        transport: omgui_contracts_account::McpTransport::Http {
+            url: "http://127.0.0.1:32123/loa".into(),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
+        },
+    }
+}
+
 #[tokio::test]
 async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
-    use omgui_contracts_account::{McpServerSpec, McpTransport};
-
     let modes = r#"{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"}]}"#;
     for (version, access, allow_unverified, allowed) in [
         ("1.5.29", AccessLevel::Full, false, Some(true)),
@@ -139,13 +147,7 @@ async fn a_downgraded_child_cannot_redelegate_the_original_grant() {
             let _ = adapter.availability().await;
             config.delegated_caveat = adapter.delegation_support().admit(access, true).unwrap();
         }
-        config.mcp_servers.push(McpServerSpec {
-            name: "loa".into(),
-            transport: McpTransport::Http {
-                url: "http://127.0.0.1:32123/loa".into(),
-                headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
-            },
-        });
+        config.mcp_servers.push(loa_server());
         let Some(allowed) = allowed else {
             let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unverified release refuses Edits and Full without opt-in");
             assert_eq!(error.code, Errc::Unsupported, "{version} {access:?}");
@@ -1104,7 +1106,7 @@ async fn a_permission_for_another_session_id_waits_for_the_user() {
 
 const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-acp.json");
 
-static CANDIDATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static CANDIDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn fixture_161() -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(FIXTURE_161).unwrap()).unwrap()
@@ -1200,13 +1202,7 @@ async fn unverified_agy_1_6_1_levels_use_offered_and_confirmed_native_modes_with
             session_id: "child-1".into(), cwd: workspace.path().to_owned(), delegated_access: Some(access),
             allow_unverified: true, delegated_caveat: caveat, private_dir: Some(dir.path().join("private")), ..Default::default()
         };
-        config.mcp_servers.push(omgui_contracts_account::McpServerSpec {
-            name: "loa".into(),
-            transport: omgui_contracts_account::McpTransport::Http {
-                url: "http://127.0.0.1:32123/loa".into(),
-                headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
-            },
-        });
+        config.mcp_servers.push(loa_server());
         let session = adapter.start(config, sink.clone()).await.unwrap();
         let sent = fake.received();
         let set_mode = sent.iter().find(|frame| frame["method"] == "session/set_mode").and_then(|frame| frame["params"]["modeId"].as_str());
@@ -1259,13 +1255,7 @@ async fn verified_agy_1_5_x_keeps_default_mode_and_omgui_policy() {
         let adapter = (registry::find(HARNESS).unwrap().build)(&Default::default(), Some(fake.executable().to_owned()));
         let mut config = delegated_config(workspace.path(), &workspace.path().join("private"));
         config.delegated_access = Some(access);
-        config.mcp_servers.push(omgui_contracts_account::McpServerSpec {
-            name: "loa".into(),
-            transport: omgui_contracts_account::McpTransport::Http {
-                url: "http://127.0.0.1:32123/loa".into(),
-                headers: BTreeMap::from([("Authorization".into(), "Bearer fixture".into())]),
-            },
-        });
+        config.mcp_servers.push(loa_server());
         let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
         let sent = fake.received();
         assert!(sent.iter().all(|frame| frame["method"] != "session/set_mode"), "verified sessions already start in default mode");
