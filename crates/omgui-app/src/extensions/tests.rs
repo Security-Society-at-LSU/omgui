@@ -93,6 +93,37 @@ fn aliases_collide_at_registration_and_commands_only_match_at_the_start() {
 }
 
 #[test]
+fn wrapped_acp_mcp_calls_are_never_auto_approved() {
+    use omgui_core::DomEdit;
+    use omgui_core_api::{ElementKind, Value, DecisionKind, DecisionStatus, attr};
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    install(&app, manifest("sample"), Arc::default()).unwrap();
+    let entry = app.try_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap().unwrap();
+    let mut dom = Dom::new();
+    let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+        (attr::ID, Value::from("mine")), (attr::TITLE, "Title".into()), (attr::NODE, "node".into()),
+        (attr::HARNESS, "omp".into()), (attr::CREATED, 1_i64.into()),
+    ], ""), 1).unwrap();
+    let turn = dom.commit(Draft::insert(root.node, ElementKind::Turn, [(attr::STATUS, "running")], ""), 1).unwrap();
+    let approval = |dom: &mut Dom, call: omgui_core_api::NodeId, tool: &str| {
+        let wrapper = json!({"ServerName": "loa", "ToolName": tool, "Arguments": {"task": "t", "harness": "claude", "access": "read-only"}});
+        dom.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string()), 1).unwrap();
+        dom.commit(Draft::insert(call, ElementKind::Decision, [
+            (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, Value::from(DecisionStatus::Waiting)),
+        ], ""), 1).unwrap().node
+    };
+    let wrapped = dom.commit(Draft::insert(turn.node, ElementKind::Call, [(attr::TOOL, "call_mcp_tool"), (attr::STATUS, "running")], ""), 1).unwrap().node;
+    let decision = approval(&mut dom, wrapped, "delegate");
+    assert!(!context::app_approval(&dom, dom.get(decision).unwrap(), &entry), "wrapped ACP MCP calls must stay user-only");
+    let direct = dom.commit(Draft::insert(turn.node, ElementKind::Call, [(attr::TOOL, "delegate"), (attr::STATUS, "running")], ""), 1).unwrap().node;
+    let decision = dom.commit(Draft::insert(direct, ElementKind::Decision, [
+        (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, Value::from(DecisionStatus::Waiting)),
+    ], ""), 1).unwrap().node;
+    assert!(context::app_approval(&dom, dom.get(decision).unwrap(), &entry), "direct delegate approvals remain auto-approvable");
+}
+
+#[test]
 fn an_exec_grant_and_a_claimed_review_are_not_a_gesture() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());

@@ -371,12 +371,56 @@ fn powershell_forms_ask() {
     let policy = pinned(AccessLevel::Full, None);
     for line in [
         "cargo test @args",
+        "cargo test 'a@b'",
+        "git log '@{u}'",
+        "git log 'a\nb'",
         "cargo test # comment",
         "cargo test '‘quoted’'",
         "cargo test –flag",
         "cargo test -EncodedCommand ZQBjAGgAbwA=",
         "cargo test -enc ZQBjAGgAbwA=",
         "cargo test -Path:C:\\x",
+    ] {
+        assert!(!approved(&command(&policy, line)), "{line}");
+    }
+}
+
+#[test]
+fn single_quoted_git_grep_patterns_approve_but_everything_else_asks() {
+    let policy = pinned(AccessLevel::Full, None);
+    for line in [
+        "git grep -n -E '@[0-9a-f]{40}'",
+        "git grep -n -F 'needle*'",
+        "git grep -e '@[0-9a-f]{40}'",
+        "git grep -n -E '@[0-9a-f]{40}' -- src",
+        "git grep 'it''s'",
+    ] {
+        assert!(approved(&command(&policy, line)), "{line}");
+    }
+    for line in [
+        "git grep -n -E \"@[0-9a-f]{40}\"",
+        "git grep -n -E @[0-9a-f]{40}",
+        "git grep -n -E '@[0-9a-f]{40}' -- '*.rs'",
+        "git grep -f '@x'",
+        "git grep --max-depth '@x'",
+        "git grep 'a\"b'",
+        "git grep 'a\\'",
+        "git grep -n '@[0-9a-f]{40}' src/../x",
+        "git grep -n '@[0-9a-f]{40}' /src",
+        "git grep foo '*.rs'",
+        "git grep foo 'a?b'",
+        "git grep '-o' x",
+        "git grep 'x' ; rm y",
+        "git grep 'x'; rm y",
+        "git log '@{u}'",
+        "git grep 'a\u{2018}b'",
+        "git grep -e 'a|b' src",
+        "git grep 'a&b'",
+        "git grep 'a^b'",
+        "git grep 'a%PATH%b'",
+        "git grep 'a!b'",
+        "git grep 'x -Opager'",
+        "git grep 'a b'",
     ] {
         assert!(!approved(&command(&policy, line)), "{line}");
     }

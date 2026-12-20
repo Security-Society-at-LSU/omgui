@@ -32,5 +32,7 @@ omgui-session-view.workspace = true
 omgui-core.workspace = true
 omgui-backend = { workspace = true, features = ["testing"] }
 omgui-harness = { workspace = true, features = ["testing"] }
+omgui-harness-runtime = { workspace = true, features = ["testing"] }
+omgui-exec = { workspace = true, features = ["paths"] }
 tempfile.workspace = true
 proptest.workspace = true

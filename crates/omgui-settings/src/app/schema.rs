@@ -270,7 +270,7 @@ impl Default for InteropSettings {
 
 fn interop_enabled_by_default(harness: &str, injection: bool) -> bool {
     match harness {
-        "antigravity" => false,
+        "antigravity" | "opencode" | "acp" => false,
         "claude-code" | "codex" => injection,
         _ => true,
     }
@@ -314,6 +314,16 @@ impl InteropSettings {
         self.harness.get(harness).and_then(|policy| policy.commands.clone())
     }
 
+    pub fn allow_unverified_levels(&self, harness: &str) -> bool {
+        self.harness.get(harness).is_some_and(|policy| policy.allow_unverified_levels)
+    }
+
+    pub fn allow_unverified(&mut self, harness: &str, enabled: bool) {
+        let policy = self.harness.entry(harness.to_owned()).or_default();
+        policy.allow_unverified_levels = enabled;
+        if *policy == InteropHarness::default() { self.harness.remove(harness); }
+    }
+
     pub fn allows(&self, harness: &str, injection: bool) -> bool {
         let set = self.harness.get(harness).and_then(|policy| if injection { policy.inject } else { policy.target });
         set.unwrap_or_else(|| interop_enabled_by_default(harness, injection))
@@ -348,6 +358,8 @@ pub struct InteropHarness {
     pub advisor: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unverified_levels: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

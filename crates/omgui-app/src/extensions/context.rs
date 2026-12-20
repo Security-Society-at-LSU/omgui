@@ -91,20 +91,20 @@ pub(super) fn card(app: &Runtime, owner: &str, session: &str, request: &str, car
     Ok(json!(patch.node.0))
 }
 
-fn app_approval(dom: &Dom, decision: &Node, entry: &Installed) -> bool {
+pub(super) fn app_approval(dom: &Dom, decision: &Node, entry: &Installed) -> bool {
     if !decision.is_waiting_approval() { return false; }
     let parent = dom.get(decision.parent);
     let named = decision.int_attr(attr::CALL).and_then(|id| dom.get(NodeId(u64::try_from(id).ok()?)))
         .filter(|call| call.kind == ElementKind::Call && call.parent == decision.parent);
-    let Some(tool) = named.or(parent).filter(|call| call.kind == ElementKind::Call)
-        .and_then(|call| call.str_attr(attr::TOOL)) else { return false };
-    let tool = delegation::interop_tool(tool);
-    if tool == Some("subagent") {
+    let Some(call) = named.or(parent).filter(|call| call.kind == ElementKind::Call) else { return false };
+    if call.str_attr(attr::TOOL) == Some("call_mcp_tool") { return false; }
+    let Some(tool) = delegation::call_tool_name(dom, call) else { return false };
+    if tool == "subagent" {
         return dom.root().and_then(|root| root.str_attr(attr::HARNESS))
             .is_some_and(omgui_tools::supports_session_subagent);
     }
-    tool.is_some_and(|name| entry.manifest.contributes.tools.iter().any(|spec| spec.name == name)) || matches!(tool, Some(
-        "delegate" | "task_cancel" | "task_answer" | "task_question" | "session_send" | "session_interrupt"))
+    entry.manifest.contributes.tools.iter().any(|spec| spec.name == tool) || matches!(tool.as_str(),
+        "delegate" | "task_cancel" | "task_answer" | "task_question" | "session_send" | "session_interrupt")
 }
 
 pub(super) fn allow(app: &Runtime, entry: &Installed, session: &str, decision: u64) -> RpcResult {

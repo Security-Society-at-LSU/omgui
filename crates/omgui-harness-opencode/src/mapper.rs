@@ -1,5 +1,6 @@
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_codec::ledger::{EndEvent, TurnLedger};
+use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::writer::DomWriter;
@@ -23,6 +24,7 @@ use omgui_core_api::schema::native_attr::OPENCODE_REVERT as X_REVERT;
 const X_REASONING_TOKENS: &str = "x-reasoning-tokens";
 pub(super) const EXT_MESSAGE: &str = "message";
 pub(super) const X_FILE: &str = "x-omgui-host-opencode-file";
+pub const X_OWNED: &str = "x-omgui-host-opencode-owned";
 pub(super) const EXT_PART: &str = "part";
 
 const TEXT_FIELDS: &[&str] = &["/id", "/sessionID", "/messageID", "/type", "/text"];
@@ -276,6 +278,7 @@ pub struct Mapper {
     todos: Vec<TrackedTodo>,
     children: HashMap<String, Child>,
     model: Option<String>,
+    delegated: Option<AccessLevel>,
 }
 
 struct TrackedTodo {
@@ -354,7 +357,7 @@ impl Mapper {
     fn new(root: NodeId, model: Option<String>, native_id: String, session_oc: String, title: Option<String>, revert: Option<String>) -> Self {
         let (turns, messages, parts, calls, children) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let (current, turn_seq, decisions, todos, ledger) = (TurnState::default(), Vec::new(), BTreeMap::new(), Vec::new(), TurnLedger::new(root));
-        Mapper { root, native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, decisions, todos, children, model }
+        Mapper { root, native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, decisions, todos, children, model, delegated: None }
     }
 
     pub fn start(w: &DomWriter, config: &SessionConfig, native: Json) -> Result<Self> {
@@ -371,8 +374,11 @@ impl Mapper {
         let optional = optional.into_iter().chain([(attr::EFFORT, config.effort.clone()), (attr::TITLE, title.clone()), (attr::NATIVE_ID, native), (X_OC, oc), (X_REVERT, revert.clone())]);
         attrs.extend(optional.filter_map(|(k, v)| Some((k, Value::Str(v?)))));
         attrs.extend(config.mode.map(|mode| (attr::MODE, mode.into())));
+        attrs.extend(config.delegated_access.map(|grant| (attr::DELEGATED_ACCESS, grant.as_str().into())));
         let root = w.at(created).insert(omgui_core_api::DOCUMENT, K::Session, attrs, "")?;
-        Ok(Self::new(root, config.model.clone(), native_id, session_oc, title, revert))
+        let mut mapper = Self::new(root, config.model.clone(), native_id, session_oc, title, revert);
+        mapper.delegated = config.delegated_access;
+        Ok(mapper)
     }
 
     pub fn root(&self) -> NodeId {
@@ -904,7 +910,8 @@ impl Mapper {
         let title = if request.patterns.is_empty() { request.permission.clone() } else { format!("{}: {}", request.permission, request.patterns.join(", ")) };
         let body = ["/command", "/diff", "/filepath"].iter().find_map(|p| str_at(&request.metadata, p)).map_or_else(|| request.patterns.join("\n"), str::to_owned);
         let oc = json!({ "permission": request.permission, "patterns": request.patterns, "always": request.always, "metadata": request.metadata });
-        let session = (!request.always.is_empty()).then_some(answer::ALLOW_SESSION);
+        let allow_session = !request.always.is_empty() && self.delegated.is_none_or(|grant| grant == AccessLevel::Full);
+        let session = allow_session.then_some(answer::ALLOW_SESSION);
         let options = Value::List([Some(answer::ALLOW_ONCE), session, Some(answer::DENY)].into_iter().flatten().map(Into::into).collect());
         let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, options), (X_OC, oc.to_string().into())];
         let spec = DecisionSpec { attrs, text: &body, kind: RequestKind::Permission };
@@ -933,7 +940,8 @@ impl Mapper {
         let RequestKind::Question { index, count } = pending.kind else {
             let reply = match answer.values.first().map(String::as_str) {
                 Some(answer::ALLOW_ONCE) => "once",
-                Some(answer::ALLOW_SESSION) => "always",
+                Some(answer::ALLOW_SESSION) if self.delegated.is_none_or(|grant| grant == AccessLevel::Full) => "always",
+                Some(answer::ALLOW_SESSION) => return fail(Errc::InvalidArgument, "allow_session is not available for this delegated session"),
                 Some(answer::DENY) => "reject",
                 other => return fail(Errc::InvalidArgument, format!("an approval takes allow_once, allow_session or deny, not {other:?}")),
             };
@@ -1017,6 +1025,7 @@ impl Mapper {
         let Some(root) = dom.root() else { return fail(Errc::Parse, "the session DOM is empty") };
         let s = |a: &str| root.str_attr(a).map(str::to_owned);
         let mut m = Mapper::new(root.id, s(attr::MODEL), s(attr::NATIVE_ID).unwrap_or_default(), s(X_OC).unwrap_or_default(), s(attr::TITLE), s(X_REVERT));
+        m.delegated = root.str_attr(attr::DELEGATED_ACCESS).and_then(|access| AccessLevel::parse(access).ok());
         m.ledger = TurnLedger::from_dom(dom);
         for child in dom.children(root.id) {
             match child.kind {

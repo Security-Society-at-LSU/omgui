@@ -121,7 +121,7 @@ impl Runtime<'_> {
     pub(super) fn target_adapter(&self, id: &str) -> Result<Arc<dyn Adapter>, &'static str> {
         let adapter = self.handle.adapter(id).ok_or("target_unavailable")?;
         if adapter.interop_restriction().is_some() { return Err("target_interop_restricted"); }
-        if !adapter.can_be_delegation_target() { return Err("target_access_unsupported"); }
+        if !probe_eligible(adapter.as_ref()) { return Err("target_access_unsupported"); }
         self.state.targets.get(id).filter(|target| target.available && target.is_current(&adapter))
             .map(|_| adapter).ok_or("target_unavailable")
     }
@@ -135,19 +135,31 @@ impl Runtime<'_> {
     pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
         self.state.targets.iter().filter(|(_, target)| target.available).filter_map(|(id, target)| {
             let adapter = self.handle.adapter(id)?;
-            (target.is_current(&adapter) && adapter.can_be_delegation_target())
+            (target.is_current(&adapter) && target.available && probe_eligible(adapter.as_ref()))
                 .then_some((id.as_str(), target.models.as_slice(), adapter))
         })
     }
-
-    pub fn needs_target_probe(&self, id: &str) -> bool {
-        self.handle.adapter(id).is_some_and(|adapter| adapter.can_be_delegation_target()
-            && self.state.targets.get(id).is_none_or(|target| !target.is_current(&adapter)))
+    pub(super) fn unavailable_targets(&self) -> Vec<(&'static str, String)> {
+        let policy = self.services.config.load().ok();
+        let adapters = self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut unavailable: Vec<_> = adapters.iter()
+            .filter(|&(id, _)| policy.as_ref().is_none_or(|config| config.interop.target(id)))
+            .filter_map(|(&id, row)| {
+                let reason = row.adapter.delegation_reason().or_else(|| row.adapter.interop_restriction().map(str::to_owned))?;
+                Some((id, reason))
+            })
+            .collect();
+        unavailable.sort_by_key(|(id, _)| *id);
+        unavailable
     }
 
+    pub fn needs_target_probe(&self, id: &str) -> bool {
+        self.handle.adapter(id).is_some_and(|adapter| probe_eligible(adapter.as_ref())
+            && self.state.targets.get(id).is_none_or(|target| !target.is_current(&adapter)))
+    }
     pub(super) fn has_unprobed_targets(&self, policy: &omgui_settings::app::InteropSettings) -> bool {
         self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
-            .any(|(&id, row)| policy.target(id) && row.adapter.can_be_delegation_target()
+            .any(|(&id, row)| policy.target(id) && probe_eligible(row.adapter.as_ref())
                 && self.state.targets.get(id).is_none_or(|target| !target.is_current(&row.adapter)))
     }
     pub(super) fn configured_access(&self, id: &str) -> Option<String> {
@@ -155,6 +167,11 @@ impl Runtime<'_> {
     }
     pub fn launch(&self, effects: Effects) { effects.launch(self.handle); }
     pub fn notify(&self, text: impl Into<String>) { self.handle.orchestration_notice(text); }
+}
+
+pub(super) fn probe_eligible(adapter: &dyn Adapter) -> bool {
+    adapter.delegation_support().allowed(true).is_empty() && adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
+        || adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty())
 }
 
 fn canonical_tool(name: &str) -> &str {
@@ -352,7 +369,7 @@ impl Application {
     pub fn delegated_interop_tools(&self, harness: &str) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.delegated_tools(harness) }
 
     pub fn interop_injects(&self, harness: &str) -> bool {
-        self.adapter(harness).is_some_and(|adapter| adapter.interop_restriction().is_none())
+        self.adapter(harness).is_some_and(|adapter| adapter.caller_restriction().is_none())
             && self.config().load().is_ok_and(|config| config.interop.inject(harness))
     }
 
@@ -388,11 +405,17 @@ impl Application {
         let Ok(settings) = self.config().load() else { return; };
         let project = settings.project_tools(config.project.as_deref().unwrap_or_default());
         let delegated = config.delegated_access.is_some();
+        if let Some(access) = config.delegated_access {
+            let support = self.adapter(harness).map(|adapter| adapter.delegation_support());
+            let setting = settings.interop.allow_unverified_levels(harness);
+            config.allow_unverified = support.as_ref().is_some_and(|support|
+                super::select_level(support, harness, setting, Some(access), AccessLevel::Full).is_ok_and(|(_, caveat)| caveat.is_some()));
+        }
         for name in if delegated { project.disabled_tools.clone().into_iter().collect() } else { omgui_mcp::session_disabled_tools(&project) } {
             if !config.disabled_tools.contains(&name) { config.disabled_tools.push(name); }
         }
         if let Some(access) = config.delegated_access {
-            if matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
+            if config.delegated_caveat.is_some() || matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
                 self.forget_interop_caller(&config.session_id);
                 config.mcp_servers.clear();
                 config.host_tools.clear();
@@ -404,7 +427,7 @@ impl Application {
                 self.delegation_source_cwd(parent, access, &settings.interop));
         }
         if !settings.interop.inject(harness) || !(caps.host_tools || caps.mcp_servers)
-            || self.adapter(harness).is_none_or(|adapter| adapter.interop_restriction().is_some())
+            || self.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some())
         {
             return;
         }
@@ -673,11 +696,12 @@ impl Application {
             let state = self.0.orchestration.state.locked();
             let adapters = self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             adapters.iter().filter(|(id, row)| target.is_none_or(|target| target == **id)
-                && config.interop.target(id) && row.adapter.can_be_delegation_target()
+                && config.interop.target(id) && probe_eligible(row.adapter.as_ref())
                 && state.targets.get(**id).is_none_or(|target| !target.is_current(&row.adapter)))
                 .map(|(&id, row)| (id, row.adapter.clone())).collect::<Vec<_>>()
         };
         let availability = futures::future::join_all(candidates.into_iter().map(|(id, adapter)| async move {
+            adapter.ensure_capabilities().await;
             let availability = adapter.availability().await;
             (id, adapter, availability)
         })).await;
@@ -686,13 +710,17 @@ impl Application {
         for (id, adapter, availability) in availability {
             if self.adapter(id).is_none_or(|current| !Arc::ptr_eq(&current, &adapter)) { continue; }
             if state.targets.get(id).is_some_and(|target| target.is_current(&adapter)) { continue; }
-            if availability.status == AvailabilityStatus::Unknown {
+            let configured = self.config().load().ok().and_then(|mut config| config.harness.executables.remove(id));
+            let cli_probed = adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
+                && adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || !adapter.delegation_support().allowed(true).is_empty());
+            if availability.status == AvailabilityStatus::Unknown && !cli_probed {
                 complete = false;
                 continue;
             }
             state.targets.insert(id.to_owned(), TargetInfo {
                 label: id.to_owned(),
-                available: availability.is_ready(), executable: availability.executable,
+                available: availability.is_ready() || cli_probed,
+                executable: availability.executable.or(configured),
                 models: Vec::new(), adapter: Arc::downgrade(&adapter),
             });
         }

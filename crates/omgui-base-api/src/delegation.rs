@@ -31,12 +31,18 @@ impl AccessLevel {
     }
 
     pub fn for_child(self, requested: Option<Self>, supported: &[Self]) -> Result<Self> {
-        let limit = requested.unwrap_or(self);
+        let Some(limit) = requested else {
+            return supported.iter().copied().filter(|level| *level <= self).max()
+                .ok_or_else(|| Error { code: Errc::Unsupported, message: "target_access_unsupported".into() });
+        };
         if limit > self {
             return Err(Error { code: Errc::InvalidArgument, message: "access_escalation_denied".into() });
         }
-        supported.iter().copied().filter(|level| *level <= limit).max()
-            .ok_or_else(|| Error { code: Errc::Unsupported, message: "target_access_unsupported".into() })
+        if supported.contains(&limit) {
+            Ok(limit)
+        } else {
+            Err(Error { code: Errc::Unsupported, message: "target_access_unsupported".into() })
+        }
     }
 
     pub fn can_cancel(self, subtree: impl IntoIterator<Item = Self>) -> bool {

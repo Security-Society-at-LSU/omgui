@@ -70,6 +70,15 @@ export function registerPreferences(handle: DesktopHandle, native: PreferencesNa
   handle(requests.preferencesTools, async () => nativeJson<ConfiguredTools>(await native.preferencesTools(dataDir)));
   handle(requests.preferencesSettings, async () => nativeJson<PreferencesSettings>(await native.preferencesSettings(dataDir)));
   handle(requests.preferencesEditSetting, async (window, change) => {
+    if (change.kind === 'interopUnverified' && change.value) {
+      const answer = await prompt(window, () => dialog.showMessageBox(window, {
+        type: 'warning', title: 'Allow unverified access levels?',
+        message: 'Unverified levels use native mappings that live evidence has not confirmed.',
+        detail: 'Enabling this lets other sessions grant those levels to this harness. Native enforcement remains unverified, not guaranteed. You can turn it off at any time.',
+        buttons: ['Cancel', 'Allow unverified levels'], defaultId: 0, cancelId: 0, noLink: true,
+      }));
+      if (answer?.response !== 1) return null;
+    }
     if (change.kind === 'interopHarness' && !change.injection && change.value &&
         (change.harness === 'claude-code' || change.harness === 'codex')) {
       const label = change.harness === 'claude-code' ? 'Claude Code' : 'Codex';

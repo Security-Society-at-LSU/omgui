@@ -3,6 +3,7 @@ pub mod account;
 mod mapper;
 mod delegated;
 mod permission;
+mod platform;
 pub mod rollout;
 
 use omgui_rpc::rpc::{STARTUP_TIMEOUT, Writer, startup_error};
@@ -76,11 +77,19 @@ impl Adapter for CodexAdapter {
     }
 
     fn can_be_delegation_target(&self) -> bool {
-        !delegated::LEVELS.is_empty()
+        omgui_backend::target::probeable()
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
-        self.target.levels(delegated::LEVELS)
+        self.target.levels()
+    }
+
+    fn delegation_support(&self) -> omgui_harness_runtime::DelegationSupport {
+        self.target.support(HARNESS, delegated::Policy::native)
+    }
+
+    fn delegation_reason(&self) -> Option<String> {
+        self.target.reason(HARNESS, delegated::Policy::native)
     }
 
     fn launch_review(&self, cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
@@ -88,7 +97,7 @@ impl Adapter for CodexAdapter {
     }
 
     async fn availability(&self) -> omgui_harness_api::Availability {
-        self.target.availability(&self.executable, VERIFIED_VERSION).await
+        self.target.availability(&self.executable, HARNESS).await
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -363,7 +372,7 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
 impl CodexSession {
     async fn open(adapter: &CodexAdapter, mut config: SessionConfig, sink: Arc<dyn PatchSink>, open: Open<'_>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch("Codex", &config)?;
-        omgui_backend::target::prepare(&mut config, &adapter.executable, HARNESS, VERIFIED_VERSION, delegated::LEVELS).await?;
+        omgui_backend::target::prepare(&mut config, &adapter.executable, HARNESS, delegated::Policy::native).await?;
         let policy = delegated::Policy::prepare(&mut config)?;
         let selected = policy.as_ref().map(|policy| policy.preset)
             .or_else(|| permission::requested(config.approval_mode.as_deref()));
@@ -372,6 +381,9 @@ impl CodexSession {
             if let Some(policy) = &policy {
                 omgui_backend::target::isolate(&mut command, &config);
                 policy.configure(&mut command);
+            }
+            if policy.is_none() && selected.unwrap_or(&permission::AUTO).sandbox == "workspace-write" {
+                platform::unelevated_sandbox(&mut command);
             }
             command.args(mcp_overrides(&config)).args(["app-server", "--listen", "stdio://"]);
             if policy.as_ref().is_some_and(delegated::Policy::restricted) {
@@ -635,4 +647,3 @@ pub const BACKEND: omgui_harness_runtime::registry::Harness = omgui_harness_runt
     },
 };
 
-const VERIFIED_VERSION: &str = "codex-cli 0.177.3";

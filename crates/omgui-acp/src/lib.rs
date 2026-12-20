@@ -12,7 +12,7 @@ use host::Host;
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, ModelSwitch, Prompt, unsupported};
-use omgui_harness_runtime::{HarnessSession, SessionConfig};
+use omgui_harness_runtime::{DelegationSupport, HarnessSession, SessionConfig, qualification};
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{Dom, SCHEMA_VERSION, attr};
 use omgui_core_api::DecisionKind;
@@ -26,8 +26,53 @@ use std::path::Path;
 use tokio::process::Command;
 
 pub const HARNESS: &str = "acp";
+const ANTIGRAVITY: &str = "antigravity";
 const PROTOCOL_VERSION: u64 = 1;
 const ASK_MODE: &str = "default";
+const ACP_AGENTS: [&str; 2] = ["opencode", "gemini"];
+
+pub fn acp_agent(program: &Path) -> Option<&'static str> {
+    let name = program.file_stem()?.to_str()?;
+    ACP_AGENTS.into_iter().find(|agent| agent.eq_ignore_ascii_case(name))
+}
+
+#[derive(Clone, Copy)]
+pub struct DelegatedAgent {
+    pub agent: &'static str,
+    pub caveat: &'static str,
+    pub min_isolation: (u64, u64, u64),
+    pub isolation_available: fn(&str) -> bool,
+    pub refuse_startup: fn(&Path) -> Result<()>,
+    pub configure: fn(&mut Command, &SessionConfig) -> Result<()>,
+}
+
+impl omgui_engine::DelegationHooks for DelegatedAgent {
+    fn qualify(&self, program: &Path, info: &Json) -> qualification::Qualification {
+        qualification::qualify(HARNESS, acp_agent(program), info["version"].as_str().unwrap_or_default())
+    }
+
+    fn support(&self, program: &Path, info: &Json) -> DelegationSupport {
+        let agent = acp_agent(program);
+        let version = info["version"].as_str();
+        if agent == Some(self.agent) && !(self.isolation_available)(version.unwrap_or_default()) {
+            let (major, minor, patch) = self.min_isolation;
+            return DelegationSupport::unsupported(&format!(
+                "OpenCode {} cannot isolate delegated sessions; release version {major}.{minor}.{patch} or newer is required", version.unwrap_or_default()
+            ));
+        }
+        qualification::support(qualification::Os::current(), HARNESS, agent, version, |level| {
+            (agent == Some(self.agent)).then(|| (self.caveat.to_owned(), level))
+        })
+    }
+
+    fn launch(&self, program: &Path, command: &mut Command, config: &SessionConfig) -> Result<()> {
+        if acp_agent(program) != Some(self.agent) {
+            return fail(Errc::Unsupported, "target_access_unsupported: only the OpenCode ACP agent can run delegated sessions");
+        }
+        (self.refuse_startup)(&config.cwd)?;
+        (self.configure)(command, config)
+    }
+}
 
 pub static DIALECT: Dialect<AcpMapper> = Dialect {
     harness: HARNESS,
@@ -46,6 +91,7 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
         let mut mapper = AcpMapper::new(root, config.model.clone(), Host::new(&config.cwd)?);
         mapper.delegated = config.delegated_access.is_some();
         mapper.read_only = config.delegated_access == Some(AccessLevel::ReadOnly);
+        mapper.delegated_access = config.delegated_access;
         Ok(mapper)
     },
     resume_mapper,
@@ -53,6 +99,8 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     export: None,
     probe: Probe::Handshake,
     delegation_access: &[],
+    qualify: Some(qualify),
+    support: None,
     launch_review: |_| Ok(Vec::new()),
 };
 
@@ -69,12 +117,20 @@ fn caps(m: Option<&AcpMapper>) -> Capabilities {
     caps
 }
 
-fn launch(_: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
+fn qualify(program: &Path, info: &Json) -> Option<qualification::Qualification> {
+    Some(qualification::qualify(HARNESS, acp_agent(program), info["version"].as_str().unwrap_or_default()))
+}
+
+pub fn check_launch(config: &SessionConfig, start: &Start<'_>) -> Result<()> {
     match start {
         _ if !config.host_tools.is_empty() => Err(unsupported(HARNESS, "host tools")),
         Start::Fork(_) => Err(unsupported(HARNESS, "fork")),
         _ => Ok(()),
     }
+}
+
+fn launch(_: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
+    check_launch(config, start)
 }
 
 fn resume_mapper(dom: &Dom, config: &SessionConfig) -> Result<AcpMapper> {
@@ -125,15 +181,29 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 });
             }
             let info = &init["agentInfo"];
-            let downgraded = e.with(|m, w| {
+            let (qualified, support) = e.record_qualification(info);
+            e.with(|m, w| {
                 if let Some(agent) = &mut m.agent
                     && let Some(notice) = agent.initialize(config, info["version"].as_str())?
                 {
                     w.ext(m.root(), HARNESS, "notice", &notice)?;
-                    return Ok(true);
                 }
-                Ok(false)
+                Ok(())
             })?;
+            let (verified, unverified) = match config.delegated_access {
+                Some(access) => {
+                    let support = support.unwrap_or_else(|| DelegationSupport::unsupported(qualified.unavailable().unwrap_or("not supported")));
+                    let caveat = qualification::admit(&support, config, access)?;
+                    (caveat.is_none(), caveat.is_some())
+                }
+                None => (false, false),
+            };
+            if unverified {
+                e.with(|m, _| {
+                    m.unverified = true;
+                    Ok(())
+                })?;
+            }
             let name = info["name"].as_str().map(|name| info["version"].as_str().map_or_else(|| name.to_owned(), |version| format!("{name} {version}")));
             if let Start::Probe = start {
                 return Ok(Some(name.unwrap_or_else(|| "ACP agent".to_owned())));
@@ -145,7 +215,9 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 }
                 Ok(m.host.root().to_string_lossy().into_owned())
             })?;
-            let servers = if read_only { Vec::new() } else { mcp_servers(config, &agent, !downgraded)? };
+            let delegated = config.delegated_access.is_some();
+            let agy = e.harness() == ANTIGRAVITY;
+            let servers = if delegated && (read_only || !agy || !verified) { Vec::new() } else { mcp_servers(config, &agent, true)? };
             if read_only && let Some(profile) = profile { (profile.check_read_only)(&config.cwd)?; }
             let mut params = json!({ "cwd": cwd, "mcpServers": servers });
             let (offered, native) = match start.native() {
@@ -169,6 +241,19 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
                 }
             };
             adopt(&e, config, &offered, profile.map_or(&[], |agent| agent.approval_modes)).await.map_err(|error| omgui_util_api::error::err(error.code, format!("Could not start {label} (config): {}", error.message)))?;
+            if agy && let Some(access) = config.delegated_access {
+                let wanted = antigravity_target_mode(access, unverified);
+                if e.with(|m, _| Ok(m.mode_id() == Some(wanted)))? {
+                    e.with(|m, _| {
+                        m.required_mode = Some(wanted.to_owned());
+                        Ok(())
+                    })?;
+                } else if read_only {
+                    return fail(Errc::Unsupported, "target_access_unsupported: could not establish default mode for a read-only Antigravity session");
+                } else {
+                    return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not establish {wanted} mode for delegated access"));
+                }
+            }
             e.with(|m, _| {
                 let default_mode = m.mode_id() == Some(ASK_MODE) && m.native.is_some();
                 if let Some(agent) = &mut m.agent { agent.ready(config, default_mode)?; }
@@ -181,6 +266,17 @@ fn setup<'a>(e: Engine<AcpMapper>, config: &'a SessionConfig, start: &'a Start<'
             Err(_) => Err(startup_error(label, "startup", RpcError::StartTimeout(STARTUP_TIMEOUT))),
         }
     })
+}
+
+fn antigravity_target_mode(access: AccessLevel, unverified: bool) -> &'static str {
+    if !unverified {
+        return ASK_MODE;
+    }
+    match access {
+        AccessLevel::ReadOnly | AccessLevel::Ask => ASK_MODE,
+        AccessLevel::Edits => "accept-edits",
+        AccessLevel::Full => "auto",
+    }
 }
 
 async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, approval_modes: &[&str]) -> Result<()> {
@@ -206,7 +302,11 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, ap
         }
     }
     let delegated = config.delegated_access.is_some();
-    let Some(current) = modes["currentModeId"].as_str() else { return if delegated { ask_unsupported(&[]) } else { Ok(()) } };
+    let agy = e.harness() == ANTIGRAVITY;
+    let unverified = e.with(|m, _| Ok(m.unverified))?;
+    let Some(current) = modes["currentModeId"].as_str() else {
+        return if delegated && agy { e.with(|_, _| mode_unsupported(&[], config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified)) } else { Ok(()) };
+    };
     let approval = config.approval_mode.as_deref().filter(|mode| {
         !delegated && approval_modes.contains(mode)
     });
@@ -215,8 +315,12 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, ap
         m.modes = available.collect();
         m.initial_mode = Some(current.to_owned());
         m.mode_changed(w, current)?;
+        if delegated && agy {
+            let wanted = antigravity_target_mode(config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified);
+            return Ok((Some(m.modes.iter().any(|mode| mode == wanted).then(|| wanted.to_owned())), m.read_only && !unverified));
+        }
         if delegated {
-            return Ok((Some(m.modes.iter().any(|mode| mode == ASK_MODE).then(|| ASK_MODE.to_owned())), m.read_only));
+            return Ok((None, false));
         }
         if config.mode != Some(omgui_core_api::SessionMode::Plan)
             && let Some(approval) = approval.filter(|mode| m.modes.iter().any(|offered| offered == mode))
@@ -227,7 +331,7 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, ap
         Ok((config.mode.map(|mode| m.native_mode(mode)), false))
     })?;
     match target {
-        Some(None) if delegated => e.with(|m, _| ask_unsupported(&m.modes)),
+        Some(None) if delegated && agy => e.with(|m, _| mode_unsupported(&m.modes, config.delegated_access.unwrap_or(AccessLevel::ReadOnly), unverified)),
         Some(None) => Err(unsupported(HARNESS, "the configured mode")),
         Some(Some(target)) if explicit || target != current => switch_mode(e, &target).await,
         _ => Ok(()),
@@ -235,6 +339,8 @@ async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, ap
 }
 
 async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
+    let agy = e.harness() == ANTIGRAVITY;
+    let unverified = e.with(|m, _| Ok(agy && m.unverified))?;
     let updates = e.with(|m, _| {
         if m.read_only && target != ASK_MODE {
             return fail(Errc::Unsupported, format!("read-only {} cannot run outside default mode", m.label()));
@@ -246,6 +352,9 @@ async fn switch_mode(e: &Engine<AcpMapper>, target: &str) -> Result<()> {
         if m.read_only && m.mode_updates != updates && m.mode_id() != Some(target) {
             return fail(Errc::Unsupported, format!("{} did not stay in default mode for read-only delegation", m.label()));
         }
+        if unverified && (m.mode_updates == updates || m.mode_id() != Some(target)) {
+            return fail(Errc::Unsupported, format!("target_access_unsupported: Antigravity did not confirm the `{target}` mode for delegated access"));
+        }
         m.clamp_caller_mode(Some(target));
         m.mode_changed(w, target)
     })
@@ -255,9 +364,10 @@ fn client_action_refused(method: &str) -> bool {
     method == "fs/write_text_file" || method.starts_with("terminal/")
 }
 
-fn ask_unsupported(modes: &[String]) -> Result<()> {
+fn mode_unsupported(modes: &[String], access: AccessLevel, unverified: bool) -> Result<()> {
     let offered = if modes.is_empty() { "none".to_owned() } else { modes.join(", ") };
-    fail(Errc::Unsupported, format!("target_access_unsupported: the agent offers no ask-first `{ASK_MODE}` mode (it offers {offered})"))
+    let wanted = antigravity_target_mode(access, unverified);
+    fail(Errc::Unsupported, format!("target_access_unsupported: the agent offers no `{wanted}` mode for delegated {} access (it offers {offered})", access.as_str()))
 }
 
 async fn switch(e: &Engine<AcpMapper>, what: &str, id: &str) -> Result<Json> {
@@ -343,9 +453,11 @@ fn offered_models(offered: &Json) -> Vec<HarnessModel> {
 fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Vec<Out>> {
     let frames = match frame {
         Frame::Note("session/update", params) => {
-            let was_default = m.mode_id() == Some(ASK_MODE);
+            let before = m.mode_id().map(str::to_owned);
             m.session_update(w, params)?;
-            if m.read_only && was_default && m.mode_id() != Some(ASK_MODE) { m.interrupt(w)? } else { Vec::new() }
+            let drifted = m.required_mode.as_deref().is_some_and(|required| m.mode_id() != Some(required));
+            let left_default = m.required_mode.is_none() && m.read_only && before.as_deref() == Some(ASK_MODE) && m.mode_id() != Some(ASK_MODE);
+            if (drifted && before.as_deref() != m.mode_id()) || left_default { m.interrupt(w)? } else { Vec::new() }
         }
         Frame::Note(..) => Vec::new(),
         Frame::Request(id, "session/request_permission", params) => m.permission(w, id.clone(), params)?,
@@ -367,8 +479,11 @@ fn prompt(e: Engine<AcpMapper>, prompt: Prompt) -> Fut<'static, (), DeliveryErro
     Box::pin(async move {
         let id = e.next_id();
         let sent = e.with(|m, w| {
-            if m.read_only && m.mode_id() != Some(ASK_MODE) {
+            if m.read_only && m.mode_id().is_some_and(|mode| mode != ASK_MODE) {
                 return fail(Errc::Unsupported, format!("read-only {} cannot run outside default mode", m.label()));
+            }
+            if let Some(required) = m.required_mode.as_deref() && m.mode_id() != Some(required) {
+                return fail(Errc::Unsupported, format!("Antigravity is not in its required `{required}` mode for delegated access"));
             }
             m.prompt(w, id.to_string(), &prompt)?;
             let params = json!({ "sessionId": m.native(), "prompt": prompt_blocks(&prompt) });
@@ -406,6 +521,9 @@ fn command(e: Engine<AcpMapper>, cmd: Cmd) -> Fut<'static, Json> {
                 }
             }
             Cmd::SetMode(mode) => {
+                if e.harness() == HARNESS && e.with(|m, _| Ok(m.delegated))? {
+                    return Err(unsupported(HARNESS, "set_mode"));
+                }
                 let (target, current) = e.with(|m, _| Ok((m.native_mode(mode), m.mode_id().map(str::to_owned))))?;
                 let target = target.ok_or_else(|| unsupported(HARNESS, "set_mode"))?;
                 if current.as_deref() != Some(target.as_str()) {

@@ -1328,6 +1328,28 @@ async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
     assert_eq!(frames.iter().find(|frame| frame["id"] == "write-approval").unwrap()["value"], "Deny");
 }
 
+#[tokio::test]
+async fn omp_edits_confinement_blocks_writes_resolving_outside_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, fake) = delegated_fake(dir.path(), &session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false));
+    for (level, guarded) in [(AccessLevel::Ask, false), (AccessLevel::Edits, true)] {
+        let config = SessionConfig {
+            session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(level),
+            delegation_source_cwd: Some(dir.path().to_owned()), ..Default::default()
+        };
+        let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
+        session.shutdown().await.unwrap();
+        let args = fake.args();
+        assert!(args.iter().any(|arg| arg == "--no-extensions"), "{level:?} must disable discovered extensions");
+        let extensions: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--extension").map(|pair| std::path::PathBuf::from(&pair[1])).collect();
+        assert_eq!(extensions.len(), usize::from(guarded), "{level:?}: {args:?}");
+        if let Some(path) = extensions.first() {
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("tool_call") && text.contains("realpathSync") && text.contains("outside"));
+        }
+    }
+}
+
 const REWIND_TREE: &str = r#"[{"entry":{"id":"e1","parentId":null,"type":"message","message":{"role":"user","content":"target"}},"children":[]}]"#;
 
 fn rewind_tree(leaf: Value) -> String {

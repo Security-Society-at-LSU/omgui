@@ -4,17 +4,27 @@ use common::{application, start, until};
 use std::{sync::Arc, time::Duration};
 
 use omgui_app::{Application, delegation::{Delegate, Operation, Reply, task_job, terminal}};
+use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::CallCtx;
 use omgui_tools::call;
 use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile};
-use omgui_harness_runtime::SessionConfig;
+use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::{CallStatus, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output};
 use omgui_util_api::error::Errc;
 use serde_json::json;
+
+fn running_call(app: &Application, session: &str, tool: &str, args: &serde_json::Value) -> omgui_core_api::NodeId {
+    let writer = app.library().live(session).unwrap().writer;
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, CallStatus::Running.as_str())], "")).unwrap().node;
+    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
+    call
+}
 
 #[tokio::test]
 async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_question() {
@@ -27,11 +37,8 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     start(&app, directory.path(), "parent").await;
     start(&app, directory.path(), "stranger").await;
     let parent = app.library().live("parent").unwrap().writer;
-    let root = parent.with_dom(|dom| dom.root().unwrap().id);
-    let turn = parent.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = parent.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;
     let args = json!({"task":"Choose a color", "harness":"claude", "access":"read-only", "answer_by":"parent", "mode":"async"});
-    parent.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
+    running_call(&app, "parent", "mcp__loa__delegate", &args);
     let request: Delegate = serde_json::from_value(args).unwrap();
     let (child, mut updates, _) = app.delegate("parent", request).await.unwrap();
     let review = parent.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
@@ -52,15 +59,6 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     assert_eq!(question.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), ["Blue"]);
     assert_eq!(child_dom.root().unwrap().str_attr(attr::PARENT_SESSION), Some("parent"));
     app.shutdown().await.unwrap();
-}
-
-fn running_call(app: &Application, session: &str, tool: &str, args: &serde_json::Value) -> omgui_core_api::NodeId {
-    let writer = app.library().live(session).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, CallStatus::Running.as_str())], "")).unwrap().node;
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
-    call
 }
 
 #[tokio::test]
@@ -294,7 +292,18 @@ esac
 
     assert_eq!(capabilities().await["targets"], json!([]));
     std::fs::write(dir.path().join("probe-ready"), "").unwrap();
-    assert_eq!(capabilities().await["targets"], json!([{"harness":"omp", "access":["read-only"], "models":[]}]));
+    assert_eq!(capabilities().await["targets"], json!([{
+        "harness": "omp",
+        "access": ["read-only"],
+        "allow_unverified": false,
+        "levels": [
+            {"level": "read-only", "status": "verified", "effective": "read-only"},
+            {"level": "ask", "status": "unsupported", "effective": "ask", "reason": "not supported"},
+            {"level": "edits", "status": "unsupported", "effective": "edits", "reason": "not supported"},
+            {"level": "full", "status": "unsupported", "effective": "full", "reason": "not supported"},
+        ],
+        "models": [],
+    }]));
     app.shutdown().await.unwrap();
 }
 
@@ -519,7 +528,18 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
     app.prepare_interop(HARNESS, &mut config);
     assert!(config.mcp_servers.is_empty());
     let Some(Reply::Capabilities(caps)) = app.interop("parent", Operation::Capabilities).await else { panic!("no capabilities") };
-    assert_eq!(caps["targets"], json!([{"harness":HARNESS,"access":["read-only","ask"],"models":[]}]));
+    assert_eq!(caps["targets"], json!([{
+        "harness": HARNESS,
+        "access": ["read-only", "ask"],
+        "allow_unverified": false,
+        "levels": [
+            {"level": "read-only", "status": "verified", "effective": "read-only"},
+            {"level": "ask", "status": "verified", "effective": "ask"},
+            {"level": "edits", "status": "verified", "effective": "edits"},
+            {"level": "full", "status": "verified", "effective": "full"},
+        ],
+        "models": [],
+    }]));
     std::fs::create_dir(dir.path().join(".agents")).unwrap();
     std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
     assert!(matches!(delegate().await, Err("read_only_startup_files")));
@@ -543,6 +563,9 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     let harness = "opencode";
     let registered = omgui_app::HARNESSES.find(harness).unwrap();
     let adapter = (registered.build)(&Default::default(), Some(directory.path().join("not-installed")));
+    let external = omgui_harness_opencode::OpenCodeAdapter::new(omgui_harness_opencode::DEFAULT_URL);
+    assert!(Adapter::interop_restriction(&external).is_some(), "external-URL OpenCode stays restricted");
+    assert!(Adapter::caller_restriction(&external).is_some(), "external-URL OpenCode cannot be a caller");
     app.register_adapter(adapter, registered.traits.approval_modes);
     app.config().edit(|config| {
         config.interop.allow(harness, true, true);
@@ -556,6 +579,45 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("target_interop_restricted")));
     let Some(Reply::Capabilities(capabilities)) = app.interop("parent", Operation::Capabilities).await else { panic!("no capability reply") };
     assert_eq!(capabilities["targets"], json!([]));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn target_only_opencode_candidate_admits_targets_but_restricts_caller_injection() {
+    use omgui_harness::testing::FakeProcess;
+    use omgui_harness_opencode::OpenCodeAdapter;
+    use omgui_harness_runtime::qualification::{self, Os, Profile, Versions};
+
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path());
+    app.ensure_interop_host().await.unwrap();
+    start(&app, directory.path(), "parent").await;
+    let fake = FakeProcess::install(directory.path(), "").unwrap();
+    let _candidate = qualification::install_candidate(Profile {
+        harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact("19.0.0".into()),
+        target: &AccessLevel::ALL[..], caller: false, auto_approval: false, usage: false, evidence: "#1295 (test)",
+    });
+    let adapter = Arc::new(OpenCodeAdapter::with_executable(fake.executable().to_owned()).with_base("http://127.0.0.1:9"));
+    adapter.ensure_capabilities().await;
+    assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
+    assert!(adapter.can_be_delegation_target(), "a target-only candidate admits the target");
+    assert_eq!(Adapter::interop_restriction(adapter.as_ref()), None);
+    assert!(Adapter::caller_restriction(adapter.as_ref()).is_some(), "caller injection stays restricted");
+    app.register_adapter(adapter, omgui_app::HARNESSES.find("opencode").unwrap().traits.approval_modes);
+    app.config().edit(|config| {
+        config.interop.allow("opencode", true, true);
+        config.interop.allow("opencode", false, true);
+    }).unwrap();
+    assert!(!app.interop_injects("opencode"), "target-only OpenCode is not injected as a caller");
+    let mut config = SessionConfig { session_id: "opencode".into(), cwd: directory.path().into(), ..Default::default() };
+    app.prepare_interop("opencode", &mut config);
+    assert!(config.mcp_servers.is_empty(), "OpenCode must never receive the app bearer");
+    let args = json!({"harness":"opencode", "task":"Review the orchard", "access":"read-only"});
+    running_call(&app, "parent", "delegate", &args);
+    let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await
+        .expect("the target-only candidate passes the restriction gate and is admitted");
+    let result = tokio::time::timeout(Duration::from_secs(4), updates.wait_for(terminal)).await.unwrap().unwrap().clone();
+    assert_eq!(result["status"], "failed", "the fake CLI cannot serve the admitted target: {result}");
     app.shutdown().await.unwrap();
 }
 
@@ -586,5 +648,142 @@ async fn subagent_host_tools_require_a_registered_non_omp_caller_and_matching_ca
     let parent = app.snapshot("parent").unwrap();
     assert_eq!(task_job(&parent, id).unwrap().parent, anchor);
     assert!(parent.children_of_kind(wrong, ElementKind::Job).next().is_none());
+    app.shutdown().await.unwrap();
+}
+
+
+
+#[tokio::test]
+async fn unverified_mapping_effective_rights_are_bounded_by_caller_ceiling() {
+    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
+        LevelStatus::Unverified { caveat: "shell can run".into(), effective: AccessLevel::Full }, LevelStatus::Verified]);
+    app.register_adapter(Arc::new(ScriptedAdapter::new("codex").with_delegation_support(support)), &[]);
+    app.config().edit(|config| {
+        config.interop.allow("codex", false, true);
+        config.interop.allow_unverified("codex", true);
+    }).unwrap();
+    app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(),
+        approval_mode: Some("write".into()), ..Default::default() }).await.unwrap();
+    let Some(Reply::Capabilities(caps)) = app.interop("parent", Operation::Capabilities).await else { panic!("no capabilities") };
+    let target = caps["targets"].as_array().unwrap().iter().find(|target| target["harness"] == "codex").unwrap();
+    assert_eq!(target["access"], json!(["read-only", "ask"]), "Edits (effective full) is not offered to an Edits caller");
+    assert_eq!(target["levels"][2], json!({"level":"edits","status":"unverified","effective":"full","caveat":"shell can run"}));
+    let args = json!({"harness":"codex", "task":"Edit a file", "access":"edits"});
+    running_call(&app, "parent", "delegate", &args);
+    assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("access_escalation_denied")));
+    app.shutdown().await.unwrap();
+}
+
+fn antigravity_ask_support() -> omgui_harness_runtime::DelegationSupport {
+    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
+    DelegationSupport([
+        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::ReadOnly },
+        LevelStatus::Unverified { caveat: "auto may execute".into(), effective: AccessLevel::Ask },
+        LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() },
+    ])
+}
+
+#[tokio::test]
+async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let target = ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())
+        .capabilities(Capabilities::builder().host_tools().build());
+    app.register_adapter(Arc::new(target.clone()), &[]);
+    app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
+    start(&app, dir.path(), "parent").await;
+    let args = json!({"harness":"antigravity", "task":"Inspect the orchard", "access":"ask"});
+    running_call(&app, "parent", "delegate", &args);
+    let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await
+        .expect("compatibility Ask admits without opt-in");
+    let result = tokio::time::timeout(Duration::from_secs(4), updates.wait_for(terminal)).await.unwrap().unwrap().clone();
+    assert_eq!(result["status"], "done", "{result}");
+    let seen = target.seen();
+    let launch = seen.configs.last().unwrap();
+    assert!(launch.allow_unverified, "interop preparation must not clear an admitted caveat's opt-in");
+    assert_eq!(launch.delegated_caveat.as_deref(), Some("auto may execute"));
+    assert!(launch.mcp_servers.is_empty() && launch.host_tools.is_empty(), "an admitted caveat strips session tools");
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_antigravity_ask_journal_resumes_and_records_its_caveat() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    app.register_adapter(Arc::new(ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())), &[]);
+    app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
+    let writer = app.library().create("legacy").unwrap().writer;
+    let attrs = [
+        (attr::ID, Value::from("legacy")), (attr::HARNESS, Value::from("antigravity")), (attr::NODE, Value::from(app.node())),
+        (attr::CWD, Value::from(dir.path().to_string_lossy().as_ref())), (attr::CREATED, Value::from(1_i64)),
+        (attr::DELEGATED_ACCESS, Value::from("ask")),
+    ];
+    writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
+    app.library().close("legacy").unwrap();
+    app.resume("legacy", SessionConfig::default()).await.unwrap();
+    let dom = app.snapshot("legacy").unwrap();
+    assert_eq!(dom.root().unwrap().str_attr(attr::DELEGATED_ACCESS_CAVEAT), Some("auto may execute"));
+    app.close("legacy", false).await.unwrap();
+    app.resume("legacy", SessionConfig::default()).await.unwrap();
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn opencode_startup_files_fail_without_an_approval_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let target = ScriptedAdapter::new("opencode").with_delegation_access(&[AccessLevel::ReadOnly])
+        .with_launch_review(vec![LaunchReviewFile { level: 0, path: "opencode.json".into(), content: "{}".into() }]);
+    app.register_adapter(Arc::new(target), &[]);
+    app.config().edit(|config| config.interop.allow("opencode", false, true)).unwrap();
+    start(&app, dir.path(), "parent").await;
+    let args = json!({"harness":"opencode", "task":"Inspect the orchard", "access":"read-only"});
+    running_call(&app, "parent", "delegate", &args);
+    assert!(matches!(app.delegate("parent", serde_json::from_value(args).unwrap()).await, Err("launch_review_required")));
+    let dom = app.snapshot("parent").unwrap();
+    assert!(!dom.iter().any(|node| node.is_waiting_approval()), "no approval card for a launch that refuses startup files");
+    app.shutdown().await.unwrap();
+}
+
+struct PathRestore(Option<std::ffi::OsString>);
+impl Drop for PathRestore {
+    fn drop(&mut self) {
+        unsafe { match self.0.take() { Some(value) => std::env::set_var("PATH", value), None => std::env::remove_var("PATH") } }
+    }
+}
+
+#[tokio::test]
+async fn app_registration_detects_path_opencode_as_an_owned_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(windows)]
+    std::fs::write(bin.join("opencode.cmd"), "@echo off\r\nif \"%~1\"==\"--version\" echo 1.19.6\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = bin.join("opencode");
+        std::fs::write(&exe, "#!/bin/sh\necho 1.19.6\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let saved = std::env::var_os("PATH");
+    let mut dirs = vec![bin.clone()];
+    if let Some(saved) = &saved { dirs.extend(std::env::split_paths(saved)); }
+    let path = std::env::join_paths(dirs).unwrap();
+    unsafe { std::env::set_var("PATH", &path) };
+    let _restore = PathRestore(saved);
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let app = Application::open_local(data, NodeKey([1; 32]), "test-node".into()).unwrap();
+    app.refresh_harnesses().unwrap();
+    let adapter = app.adapter("opencode").expect("opencode registered");
+    assert_eq!(adapter.interop_restriction(), None, "PATH-installed OpenCode is an owned adapter, not external-only");
+    assert_eq!(adapter.delegation_reason(), None);
+    assert!(adapter.can_be_delegation_target(), "owned OpenCode can become a delegation target");
+    adapter.ensure_capabilities().await;
+    assert!(!adapter.delegation_support().allowed(true).is_empty(), "the discovered CLI qualifies for unverified delegation");
     app.shutdown().await.unwrap();
 }

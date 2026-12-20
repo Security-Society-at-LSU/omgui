@@ -1,4 +1,6 @@
 pub mod delegation;
+pub mod platform;
+pub mod qualification;
 pub mod registry;
 
 use async_trait::async_trait;
@@ -68,6 +70,67 @@ pub struct McpAppPermission {
     pub arguments: serde_json::Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LevelStatus {
+    Verified,
+    Unverified { caveat: String, effective: AccessLevel },
+    Unsupported { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationSupport(pub [LevelStatus; 4]);
+
+impl DelegationSupport {
+    pub fn unsupported(reason: &str) -> Self {
+        Self(std::array::from_fn(|_| LevelStatus::Unsupported { reason: reason.to_owned() }))
+    }
+
+    pub fn status(&self, level: AccessLevel) -> &LevelStatus {
+        let index = match level {
+            AccessLevel::ReadOnly => 0,
+            AccessLevel::Ask => 1,
+            AccessLevel::Edits => 2,
+            AccessLevel::Full => 3,
+        };
+        &self.0[index]
+    }
+
+    pub fn levels(&self) -> impl Iterator<Item = (AccessLevel, &LevelStatus)> {
+        AccessLevel::ALL.into_iter().zip(&self.0)
+    }
+
+    pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
+        AccessLevel::ALL.into_iter().filter(|&level| match self.status(level) {
+            LevelStatus::Verified => true,
+            LevelStatus::Unverified { .. } => opt_in,
+            LevelStatus::Unsupported { .. } => false,
+        }).collect()
+    }
+
+    pub fn effective(&self, level: AccessLevel) -> AccessLevel {
+        match self.status(level) {
+            LevelStatus::Unverified { effective, .. } => *effective,
+            _ => level,
+        }
+    }
+
+    pub fn admit(&self, level: AccessLevel, opt_in: bool) -> Result<Option<String>, String> {
+        match self.status(level) {
+            LevelStatus::Verified => Ok(None),
+            LevelStatus::Unverified { caveat, .. } if opt_in => Ok(Some(caveat.clone())),
+            LevelStatus::Unverified { .. } => Err(format!("{} access is unverified; enable unverified access levels in Settings to allow it", level.as_str())),
+            LevelStatus::Unsupported { reason } => Err(reason.clone()),
+        }
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        match self.0.first()? {
+            LevelStatus::Unsupported { reason } if self.0[1..].iter().all(|status| matches!(status, LevelStatus::Unsupported { .. })) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct SessionConfig {
     pub session_id: String,
@@ -80,6 +143,8 @@ pub struct SessionConfig {
     pub mode: Option<SessionMode>,
     pub approval_mode: Option<String>,
     pub delegated_access: Option<AccessLevel>,
+    pub allow_unverified: bool,
+    pub delegated_caveat: Option<String>,
     pub delegated_commands: Option<Vec<String>>,
     pub delegation_source_cwd: Option<PathBuf>,
     pub private_dir: Option<PathBuf>,
@@ -134,10 +199,24 @@ pub trait Adapter: Send + Sync {
 
     fn delegation_access(&self) -> &'static [AccessLevel] { &[] }
 
+    fn delegation_support(&self) -> DelegationSupport {
+        let levels = self.delegation_access();
+        DelegationSupport(AccessLevel::ALL.map(|level| if levels.contains(&level) {
+            LevelStatus::Verified
+        } else {
+            LevelStatus::Unsupported { reason: "not supported".into() }
+        }))
+    }
+
     fn interop_restriction(&self) -> Option<&'static str> { None }
 
+    fn caller_restriction(&self) -> Option<&'static str> { self.interop_restriction() }
+
+    fn delegation_reason(&self) -> Option<String> { None }
+
     fn can_be_delegation_target(&self) -> bool {
-        self.interop_restriction().is_none() && !self.delegation_access().is_empty()
+        self.interop_restriction().is_none()
+            && (!self.delegation_access().is_empty() || !self.delegation_support().allowed(true).is_empty())
     }
 
     fn launch_review(&self, _cwd: &Path) -> Result<Vec<LaunchReviewFile>> { Ok(Vec::new()) }

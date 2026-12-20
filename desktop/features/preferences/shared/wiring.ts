@@ -136,6 +136,11 @@ function settingEdit(raw: unknown): SettingEdit {
         return {kind, value, harness: identifier(harness), injection};
       }
       break;
+    case 'interopUnverified':
+      if (typeof value === 'boolean' && Object.keys(edit).length === 3) {
+        return {kind, value, harness: identifier(harness)};
+      }
+      break;
     case 'interopCallerMode':
       if ((harness === 'antigravity' || harness === 'claude-code' || harness === 'codex') &&
           typeof value === 'boolean' && Object.keys(edit).length === 3) {

@@ -659,23 +659,36 @@ function InteropControls({value, busy, save}: {
       {value.harnesses.map(harness => (
         <VStack key={harness.id} gap={1} className="preferences-switch-row">
           <Text as="p" type="label">{harness.label}</Text>
-          {harness.interopRestriction ? <Text as="p" type="supporting">{harness.interopRestriction}</Text> : <>
-            <Switch label={`Inject session tools for ${harness.label}`} value={harness.interopInject === true}
-              description={harness.interopInject === null ? 'This harness does not accept app session tools.' : undefined}
+          {harness.interopRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopRestriction}</Text>}
+          {harness.interopCallerRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopCallerRestriction}</Text>}
+          <>
+            {harness.interopInject !== null ? <Switch label={`Inject session tools for ${harness.label}`} value={harness.interopInject === true}
+              description={harness.interopCallerRestriction ?? undefined}
               isDisabled={disabled || harness.interopInject === null} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
               onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: true, value: checked})} />
+              : <Text as="p" type="supporting">{harness.interopCallerRestriction ?? 'This harness does not accept app session tools.'}</Text>}
             {harness.interopCallerMode !== null && <Switch label={`Use ${harness.label} permissions for delegation`}
               description={`When off, delegation is read-only. When on, ${harness.label} can start other sessions with up to Full access, allowing them to edit files and run commands without asking.`}
               value={harness.interopCallerMode} isDisabled={disabled} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
               onChange={checked => void save({kind: 'interopCallerMode', harness: harness.id, value: checked})} />}
-            <Switch label={`Allow ${harness.label} as a delegation target`} value={harness.interopTarget === true}
-              description={harness.interopTarget === null ? 'Unavailable: enforcement of delegated access has not been verified.'
+            {harness.interopTarget !== null || harness.interopTargetReason ? <Switch label={`Allow ${harness.label} as a delegation target`} value={harness.interopTarget === true}
+              description={harness.interopTarget === null ? `Unavailable: ${harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}`
                 : harness.id === 'claude-code' || harness.id === 'codex'
-                  ? 'Other sessions can use your CLI account and quota. Only verified CLI versions and access levels are available.'
+                  ? 'Other sessions can use your CLI account and quota. Verified levels are enforced; unverified levels need opt-in.'
                   : undefined}
               isDisabled={disabled || harness.interopTarget === null} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
               onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: false, value: checked})} />
-          </>}
+              : <Text as="p" type="supporting">Unavailable: {harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}</Text>}
+            {harness.interopLevels.length > 0 && <VStack gap={1}>
+              {harness.interopLevels.map(level => <Text key={level.level} as="p" type="supporting">
+                {level.level}: {level.status === 'verified' ? 'Verified' : level.status === 'unverified' ? `Unverified — ${level.caveat ?? 'not verified by live evidence'}` : `Unsupported — ${level.reason ?? 'not supported'}`}
+              </Text>)}
+            </VStack>}
+            {harness.interopAllowUnverified !== null && <Switch label={`Allow unverified access levels for ${harness.label}`}
+              description="Unverified levels use a native mapping that live evidence has not confirmed. Disabling is always allowed."
+              value={harness.interopAllowUnverified} isDisabled={busy} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
+              onChange={checked => void save({kind: 'interopUnverified', harness: harness.id, value: checked})} />}
+          </>
         </VStack>
       ))}
     </VStack>

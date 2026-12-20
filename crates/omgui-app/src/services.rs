@@ -33,6 +33,12 @@ impl Application {
         {
             settings.executables.insert(acp.to_owned(), program);
         }
+        let opencode = omgui_harness_opencode::HARNESS;
+        if !settings.executables.contains_key(opencode)
+            && let Some(program) = omgui_exec::program::which("opencode")
+        {
+            settings.executables.insert(opencode.to_owned(), program);
+        }
         if registered.as_ref() != Some(&settings.executables) {
             let env = HarnessEnv {
                 node: self.node().to_owned(),

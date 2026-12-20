@@ -21,6 +21,12 @@ fn delegated_access_obeys_request_target_and_caller() {
                 let selected = caller.for_child(requested, &target);
                 if limit > caller {
                     assert_eq!(selected.unwrap_err().message, "access_escalation_denied");
+                } else if requested.is_some() {
+                    if (mask & (1 << levels.iter().position(|level| *level == limit).unwrap())) != 0 {
+                        assert_eq!(selected.unwrap(), limit, "explicit grants are exact and never rounded down");
+                    } else {
+                        assert_eq!(selected.unwrap_err().message, "target_access_unsupported");
+                    }
                 } else {
                     let highest = (0..=caller_index).rev()
                         .find(|index| levels[*index] <= limit && (mask & (1 << index)) != 0);

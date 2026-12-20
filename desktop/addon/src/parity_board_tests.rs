@@ -477,3 +477,54 @@ async fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones()
     assert_eq!(boards.load("third").unwrap().permissions.as_deref(), Some("tools"));
     reopened.shutdown().await.unwrap();
 }
+
+struct WrappedApproval(ScriptedAdapter);
+struct WrappedCall(Arc<dyn PatchSink>);
+
+impl PatchSink for WrappedCall {
+    fn commit(&self, draft: Draft) -> Result<Patch> {
+        self.commit_at(draft, omgui_util_api::time::now_ms())
+    }
+
+    fn commit_at(&self, mut draft: Draft, ts: i64) -> Result<Patch> {
+        if let Draft::Insert { parent, kind: ElementKind::Decision, .. } = &mut draft {
+            let call = self.0.commit_at(Draft::insert(*parent, ElementKind::Call, [
+                (attr::TOOL, "call_mcp_tool"), (attr::STATUS, "running"),
+            ], ""), ts)?.node;
+            self.0.commit_at(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")],
+                r#"{"ServerName":"loa","ToolName":"delegate","Arguments":{"task":"x","harness":"omp"}}"#), ts)?;
+            *parent = call;
+        }
+        self.0.commit_at(draft, ts)
+    }
+    fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
+        self.0.reconcile_text_at(node, update, ts)
+    }
+}
+
+#[async_trait::async_trait]
+impl Adapter for WrappedApproval {
+    fn harness(&self) -> &'static str { self.0.harness() }
+    fn capabilities(&self) -> Capabilities { Adapter::capabilities(&self.0) }
+    async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        self.0.start(config, Arc::new(WrappedCall(sink))).await
+    }
+    async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        self.0.resume(config, dom, Arc::new(WrappedCall(sink))).await
+    }
+}
+
+#[tokio::test]
+async fn jam_permissions_never_auto_approve_wrapped_acp_tool_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    add_omp(&app, WrappedApproval(adapter));
+    session(&app, LEAD, "jammin").await;
+    permissions(&app, LEAD, "tools");
+    raise_approval(&app).await;
+    expect_waiting(&app).await;
+    permissions(&app, LEAD, "full");
+    assert_eq!(writer(&app, LEAD).with_dom(approval_status), Some(DecisionStatus::Waiting));
+    app.shutdown().await.unwrap();
+}

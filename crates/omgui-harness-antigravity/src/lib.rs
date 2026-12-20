@@ -5,7 +5,7 @@ use omgui_rpc::rpc::{Inbound, RpcError, StdioRpc};
 use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Availability, LaunchReviewFile, unsupported};
-use omgui_harness_runtime::SessionConfig;
+use omgui_harness_runtime::{DelegationSupport, SessionConfig, qualification};
 use omgui_account_api::{CommandSpec, LoginKind, ModelSettings, SignInMethod, SignInState};
 use omgui_account_api::ports::{AccountFuture, HarnessAccount};
 use omgui_harness_runtime::registry::Login;
@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 pub mod policy;
+pub use policy::{BREAKOUT_CHARS, SUSPICIOUS_CHARS, append_delegated_tool_rules};
 mod rate;
 pub mod usage;
 
@@ -35,7 +36,9 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     launch,
     approval_mode: |m, ceiling| if ceiling { m.caller_mode().map(str::to_owned) } else { m.mode_id().map(str::to_owned) },
     probe: Probe::Handshake,
-    delegation_access: &AccessLevel::ALL,
+    delegation_access: &[],
+    qualify: Some(qualify),
+    support: Some(support_info),
     launch_review,
     new_mapper: |root, config| Ok((acp::DIALECT.new_mapper)(root, config)?.with_agent(config, Session::start(config))),
     resume_mapper: |dom, config| Ok((acp::DIALECT.resume_mapper)(dom, config)?.with_agent(config, Session::start(config))),
@@ -46,7 +49,7 @@ const SETTINGS_FOLDER: &str = "omgui-delegated";
 const SETTINGS: &str = r#"{"toolPermission":"strict"}"#;
 
 fn launch(command: &mut Command, config: &SessionConfig, start: &Start<'_>) -> Result<()> {
-    (acp::DIALECT.launch)(command, config, start)?;
+    acp::check_launch(config, start)?;
     command.arg("acp").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
     if config.delegated_access.is_none() {
         return Ok(());
@@ -95,39 +98,50 @@ pub(crate) fn check_version(version: Option<&str>, delegated: bool) -> Result<()
         }
         return Ok(());
     }
-    let unverified = || omgui_util_api::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(VERIFIED_MIN)));
+    let unverified = || omgui_util_api::error::err(Errc::Unsupported, format!("Couldn't verify the agy version; delegating tasks to Antigravity needs agy {} or newer", version_text(DELEGATED_MIN)));
     let Some(found) = version.and_then(parse_version) else { return Err(unverified()) };
-    if found < VERIFIED_MIN {
-        return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(VERIFIED_MIN)));
+    if found < DELEGATED_MIN {
+        return fail(Errc::Unsupported, format!("Update agy to {} or newer to delegate tasks to Antigravity", version_text(DELEGATED_MIN)));
     }
     Ok(())
 }
 
-pub(crate) const VERIFIED_MIN: (u64, u64, u64) = (1, 5, 25);
-pub(crate) const POLICY_MAX: (u64, u64, u64) = (1, 6, 0);
-pub(crate) const USAGE_MAX: (u64, u64, u64) = (1, 6, 0);
+const DELEGATED_MIN: (u64, u64, u64) = (1, 5, 25);
 
-fn within(version: &str, ceiling: (u64, u64, u64)) -> bool {
-    parse_version(version).is_some_and(|found| (VERIFIED_MIN..ceiling).contains(&found))
+pub fn support(os: qualification::Os, version: &str) -> DelegationSupport {
+    let version = version.trim();
+    let delegable = parse_version(version).is_some_and(|found| found >= DELEGATED_MIN);
+    let os_name = qualification::display_os(os);
+    qualification::support(os, HARNESS, None, Some(version), |level| {
+        if !delegable { return None; }
+        Some(match level {
+            AccessLevel::Full => (format!("Antigravity {version} on {os_name}: native auto mode may run commands beyond OMGUI's allowlist; not verified"), AccessLevel::Full),
+            _ => (format!("Antigravity {version} on {os_name}: delegated enforcement not verified"), level),
+        })
+    })
 }
 
-pub(crate) fn policy_verified(version: &str) -> bool {
-    within(version, POLICY_MAX)
+fn support_info(_: &Path, info: &Json) -> DelegationSupport {
+    support(qualification::Os::current(), info["version"].as_str().unwrap_or_default())
 }
 
 pub(crate) fn usage_verified(version: &str) -> bool {
-    within(version, USAGE_MAX)
+    qualification::qualify("antigravity", None, version).available().is_some_and(|profile| profile.usage)
+}
+
+fn verified(version: &str) -> bool {
+    qualification::qualify(HARNESS, None, version).available().is_some_and(|profile| profile.auto_approval)
 }
 
 fn version_text((major, minor, patch): (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
-pub(crate) fn verified_range() -> String {
-    format!("{} to below {}", version_text(VERIFIED_MIN), version_text(POLICY_MAX))
+fn qualify(_: &Path, info: &Json) -> Option<qualification::Qualification> {
+    Some(qualification::qualify(HARNESS, None, info["version"].as_str().unwrap_or_default()))
 }
 
-fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     let text = version.trim();
     let start = text.find(|c: char| c.is_ascii_digit())?;
     if !matches!(&text[..start], "" | "v" | "agy-" | "agy_" | "agy_acp_server_") {
@@ -175,7 +189,7 @@ mod version_tests {
             (Some("2.0.0"), true, false),
         ] {
             assert_eq!(check_version(version, true).is_ok(), delegated, "{version:?}");
-            assert_eq!(version.is_some_and(policy_verified), automatic, "{version:?}");
+            assert_eq!(version.is_some_and(verified), automatic, "{version:?}");
             assert_eq!(version.is_some_and(usage_verified), automatic, "{version:?}");
         }
     }
@@ -188,7 +202,7 @@ mod version_tests {
             "1.6.0-rc.1", "1.6.0-beta.1",
         ] {
             assert!(check_version(Some(version), true).is_err(), "{version}");
-            assert!(!policy_verified(version) && !usage_verified(version), "{version}");
+            assert!(!verified(version) && !usage_verified(version), "{version}");
         }
     }
 }
@@ -334,13 +348,9 @@ impl Agent for Session {
     fn initialize(&mut self, config: &SessionConfig, version: Option<&str>) -> Result<Option<String>> {
         let delegated = config.delegated_access.is_some();
         check_version(version, delegated)?;
-        self.verified = delegated && version.is_some_and(policy_verified);
-        if config.delegated_access == Some(AccessLevel::ReadOnly) && !self.verified {
-            return fail(Errc::Unsupported, format!("target_access_unsupported: read-only Antigravity needs a verified agy release ({})", verified_range()));
-        }
+        self.verified = delegated && version.is_some_and(verified);
         if let Some(usage) = &mut self.usage { usage.set_version(version); }
-        let downgraded = config.delegated_access.is_some_and(|access| access >= AccessLevel::Edits) && !self.verified;
-        Ok(downgraded.then(|| format!("agy {} isn't verified for automatic approvals. Edits and Full use Ask without app session tools; Read-only delegation is unavailable.", version.unwrap_or_default())))
+        Ok(None)
     }
 
     fn ready(&mut self, config: &SessionConfig, default_mode: bool) -> Result<()> {

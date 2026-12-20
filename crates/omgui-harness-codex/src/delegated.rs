@@ -1,15 +1,14 @@
 use super::{permission::{self, Preset}, str_at};
 use omgui_base_api::delegation::AccessLevel;
-use omgui_harness_runtime::delegation::mode_access;
-use omgui_harness_api::LaunchReviewFile;
 use omgui_harness_runtime::SessionConfig;
+use omgui_harness_runtime::delegation::mode_access;
+use omgui_harness_runtime::qualification;
+use omgui_harness_api::LaunchReviewFile;
 use omgui_util_api::error::{Errc, Result, fail};
+use super::platform::reject_rules;
 use serde_json::{Value as Json, json};
-use std::{fs, io::{ErrorKind, Read}, path::{Path, PathBuf}};
+use std::{fs, io::Read, path::{Path, PathBuf}};
 use tokio::process::Command;
-
-pub(super) const LEVELS: &[AccessLevel] = if omgui_rpc::platform::DELEGATION_SUPPORTED { &[AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full] } else { &[] };
-
 pub(super) fn launch_review(cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
     omgui_backend::launch_review::review(cwd, &[".codex/config.toml", ".codex/hooks.json"])
 }
@@ -23,16 +22,13 @@ pub(super) struct Policy {
 
 impl Policy {
     pub fn prepare(config: &mut SessionConfig) -> Result<Option<Self>> {
-        let Some(grant) = config.delegated_access else { return Ok(None) };
-        let access = config.approval_mode.as_deref().filter(|name| permission::requested(Some(name)).is_some())
-            .map(|name| mode_access(super::HARNESS, Some(name)))
-            .filter(|level| *level < grant && LEVELS.contains(level)).unwrap_or(grant);
-        let preset = match access {
-            AccessLevel::ReadOnly => &permission::READ_ONLY,
-            AccessLevel::Ask => &permission::ASK,
-            AccessLevel::Full => &permission::FULL,
-            AccessLevel::Edits => return fail(Errc::Unsupported, "target_access_unsupported"),
-        };
+        let Some(access) = config.delegated_access else { return Ok(None) };
+        if let Some(name) = config.approval_mode.as_deref().filter(|name| permission::requested(Some(name)).is_some())
+            && mode_access(super::HARNESS, Some(name)) < access
+        {
+            return fail(Errc::Unsupported, "target_access_unsupported");
+        }
+        let preset = permission::preset(access);
         config.cwd = omgui_exec::paths::canonicalize(&config.cwd)?;
         if config.cwd.to_str().is_none() {
             return fail(Errc::InvalidArgument, "Delegated Codex requires a UTF-8 workspace path");
@@ -49,14 +45,9 @@ impl Policy {
                 let Some(home) = std::env::home_dir() else { return fail(Errc::InvalidArgument, "Cannot locate Codex sign-in directory") };
                 home.join(".codex")
             };
-            match fs::symlink_metadata(native_home.join("environments.toml")) {
-                Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation cannot use configured external environments"),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            omgui_backend::target::reject_existing(
+                native_home.join("environments.toml"), Errc::Rejected, "Restricted Codex delegation cannot use configured external environments")?;
             check_native_settings(&native_home)?;
-            config.host_tools.clear();
-            config.mcp_servers.clear();
         }
         Ok(Some(Self { preset, access, cwd: config.cwd.clone(), codex_home }))
     }
@@ -73,6 +64,7 @@ impl Policy {
         }
         cmd.args(["-c", "features.hooks=false"]);
         if !self.restricted() { return; }
+        super::platform::unelevated_sandbox(cmd);
         for setting in [
             "sandbox_workspace_write={writable_roots=[],network_access=false,exclude_tmpdir_env_var=true,exclude_slash_tmp=true}",
             "allow_login_shell=false",
@@ -96,15 +88,23 @@ impl Policy {
     }
 
     fn confirmed(&self, settings: &Json, sandbox: &Json) -> bool {
+        let workspace = json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true});
         str_at(settings, "approvalPolicy") == Some(self.preset.policy)
             && str_at(settings, "approvalsReviewer") == Some("user")
             && str_at(settings, "cwd").map(Path::new) == Some(self.cwd.as_path())
             && settings.get("activePermissionProfile").is_none_or(Json::is_null)
             && *sandbox == match self.access {
                 AccessLevel::ReadOnly => json!({"type": "readOnly", "networkAccess": false}),
-                AccessLevel::Ask => json!({"type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true}),
-                _ => json!({"type": "dangerFullAccess"}),
+                AccessLevel::Ask | AccessLevel::Edits => workspace,
+                AccessLevel::Full => json!({"type": "dangerFullAccess"}),
             }
+    }
+
+    pub fn native(version: &str, access: AccessLevel) -> Option<(String, AccessLevel)> {
+        Some(match access {
+            AccessLevel::Edits => ("Workspace shell commands can run without approval".to_owned(), AccessLevel::Full),
+            _ => (qualification::unverified_caveat(super::HARNESS, version), access),
+        })
     }
 
     fn single_workspace(&self, value: &Json) -> bool {
@@ -144,6 +144,17 @@ impl Policy {
     }
 }
 
+
+fn trust_only(item: &toml_edit::Item) -> bool {
+    let Some(projects) = item.as_table() else { return false };
+    projects.iter().all(|(_, entry)| {
+        entry.as_table().is_some_and(|table| {
+            let mut keys = table.iter().map(|(key, _)| key);
+            keys.next() == Some("trust_level") && keys.next().is_none()
+        })
+    })
+}
+
 fn check_native_settings(home: &Path) -> Result<()> {
     let config = home.join("config.toml");
     let unsafe_config = || fail(Errc::Rejected, "Restricted Codex delegation cannot run with this native config.toml; use a Codex home configured only for native sign-in and preferences");
@@ -155,33 +166,37 @@ fn check_native_settings(home: &Path) -> Result<()> {
             fs::File::open(&config)?.take(LIMIT + 1).read_to_string(&mut contents)?;
             if contents.len() as u64 > LIMIT { return unsafe_config(); }
             let Ok(document) = contents.parse::<toml_edit::DocumentMut>() else { return unsafe_config() };
-            if !document.iter().all(|(key, _)| matches!(key,
+            if !document.iter().all(|(key, item)| matches!(key,
                 "model" | "model_reasoning_effort" | "model_reasoning_summary" | "model_verbosity" |
                 "cli_auth_credentials_store" | "forced_chatgpt_workspace_id" | "forced_login_method" |
                 "approval_policy" | "approvals_reviewer" | "sandbox_mode" | "sandbox_workspace_write" |
                 "personality" | "service_tier" | "tui" | "notice" | "history" |
                 "suppress_unstable_features_warning" | "check_for_update_on_startup"
-            )) { return unsafe_config(); }
+            ) || (key == "projects" && trust_only(item))) { return unsafe_config(); }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let rules = home.join("rules");
-    match fs::symlink_metadata(&rules) {
-        Ok(meta) if meta.is_dir() => {
-            for entry in fs::read_dir(rules)? {
-                if entry?.path().extension().is_some_and(|ext| ext == "rules") {
-                    return fail(Errc::Rejected, "Restricted Codex delegation cannot load native exec-policy rules");
-                }
-            }
-        }
-        Ok(_) => return fail(Errc::Rejected, "Restricted Codex delegation cannot use an unsafe native rules directory"),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    match fs::symlink_metadata("/etc/codex") {
-        Ok(_) => fail(Errc::Rejected, "Restricted Codex delegation does not support system Codex configuration"),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+    reject_rules(&home.join("rules"), "Restricted Codex delegation cannot load native exec-policy rules", "Restricted Codex delegation cannot use an unsafe native rules directory")?;
+    super::platform::check_system_config()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_table_is_allowed_only_when_it_holds_nothing_but_trust_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = home.join("config.toml");
+        std::fs::write(&config, "model = \"gpt-5\"\n[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\n").unwrap();
+        assert!(check_native_settings(home).is_ok(), "trust_level-only projects table is accepted");
+        std::fs::write(&config, "[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\napproval_policy = \"never\"\n").unwrap();
+        assert!(check_native_settings(home).is_err(), "a project entry with any extra key is rejected");
+        std::fs::write(&config, "projects = [\"trusted\"]\n").unwrap();
+        assert!(check_native_settings(home).is_err());
+        std::fs::write(&config, "[projects]\n\x27/work\x27 = \"trusted\"\n").unwrap();
+        assert!(check_native_settings(home).is_err());
     }
 }

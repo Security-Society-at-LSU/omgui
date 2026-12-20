@@ -111,7 +111,7 @@ impl ClaudeAdapter {
 
     async fn launch_with_retry(&self, mut config: SessionConfig, mapper: Mapper, resume: &[String], recovery: LaunchRecovery) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch(HARNESS, &config)?;
-        omgui_backend::target::prepare(&mut config, &self.executable, HARNESS, VERIFIED_VERSION, target::LEVELS).await?;
+        omgui_backend::target::prepare(&mut config, &self.executable, HARNESS, target::native).await?;
         if let Some(grant) = config.delegated_access { target::prepare(&mut config, grant)?; }
         mapper.restore_effort(&mut config);
         let retry_config = (config.delegated_access.is_none() && !config.mcp_servers.is_empty()).then(|| config.clone());
@@ -474,9 +474,13 @@ impl Adapter for ClaudeAdapter {
         target::review(cwd)
     }
 
-    fn can_be_delegation_target(&self) -> bool { !target::LEVELS.is_empty() }
+    fn can_be_delegation_target(&self) -> bool { omgui_backend::target::probeable() }
 
-    fn delegation_access(&self) -> &'static [AccessLevel] { self.target.levels(target::LEVELS) }
+    fn delegation_access(&self) -> &'static [AccessLevel] { self.target.levels() }
+
+    fn delegation_support(&self) -> omgui_harness_runtime::DelegationSupport { self.target.support(HARNESS, target::native) }
+
+    fn delegation_reason(&self) -> Option<String> { self.target.reason(HARNESS, target::native) }
 
     fn launch_session_mode(&self, _projected: Option<SessionMode>) -> Option<SessionMode> { None }
 
@@ -485,7 +489,7 @@ impl Adapter for ClaudeAdapter {
     }
 
     async fn availability(&self) -> Availability {
-        self.target.availability(&self.executable, VERIFIED_VERSION).await
+        self.target.availability(&self.executable, HARNESS).await
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1940,4 +1944,3 @@ mod tests;
 #[path = "driver_startup_tests.rs"]
 mod startup_tests;
 
-const VERIFIED_VERSION: &str = "2.1.346 (Claude Code)";

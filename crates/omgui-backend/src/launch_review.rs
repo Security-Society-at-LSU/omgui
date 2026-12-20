@@ -13,6 +13,9 @@ pub fn review(cwd: &Path, project_files: &[&str]) -> Result<Vec<LaunchReviewFile
 }
 
 pub fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, PathBuf, fs::Metadata) -> Result<()>) -> Result<()> {
+    if crate::platform::reparse_components(cwd) {
+        return Err(omgui_util_api::error::err(Errc::InvalidArgument, format!("{} isn't a plain folder; a delegated launch won't run a linked or special startup file", cwd.display())));
+    }
     let cwd = omgui_exec::paths::canonicalize(cwd)?;
     for (level, ancestor) in cwd.ancestors().enumerate() {
         let mut checked_dir = None;
@@ -36,16 +39,13 @@ pub fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, Pa
 
 fn entry(path: &Path, directory: bool) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !linked(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
+        Ok(meta) if !crate::platform::is_linked(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
         Ok(_) => Err(omgui_util_api::error::err(Errc::InvalidArgument, format!("{} isn't a plain {}; a delegated launch won't run a linked or special startup file", path.display(), if directory { "folder" } else { "file" }))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(omgui_util_api::error::err(Errc::Io, format!("{}: {err}", path.display()))),
     }
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
 
 const REVIEW_LIMIT: u64 = 64 * 1024;
 
@@ -113,5 +113,20 @@ mod tests {
         fs::remove_file(root.path().join(".claude")).unwrap();
         symlink(real.join("settings.json"), root.path().join(".mcp.json")).unwrap();
         assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain file"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_junctioned_settings_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("settings.json"), "{}").unwrap();
+        let link = root.path().join(".claude");
+        let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap();
+        assert!(status.success());
+        assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain folder"));
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&real).unwrap();
     }
 }

@@ -24,8 +24,8 @@ use std::time::Duration;
 use omgui_bus::{SessionId, SessionWriter};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::delegation::mode_access;
+use omgui_harness_runtime::{DelegationSupport, LevelStatus, SessionConfig};
 use omgui_harness_api::{Feature, LaunchReviewFile, Prompt, UsageParent, same_launch_review};
-use omgui_harness_runtime::SessionConfig;
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_tools::supports_session_subagent;
 pub use omgui_tools::interop_tool;
@@ -344,7 +344,7 @@ fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
             }) }
         }).read_only();
         let send = requests.clone();
-        let caps = omgui_tools::typed("interop_capabilities", "List available delegation targets, known models and grantable access.", move |ctx, _: NoArgs| {
+        let caps = omgui_tools::typed("interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", move |ctx, _: NoArgs| {
             let send = send.clone();
             async move {
                 let result = submit(send, ctx.session_id, Operation::Capabilities).await;
@@ -500,7 +500,7 @@ pub(crate) fn caller_access(app: &Runtime, id: &str, config: Option<&omgui_setti
     let session = app.sessions().get(id).ok_or("parent_not_active")?;
     let live = session.live_harness().filter(|live| live.harness() == harness).ok_or("parent_not_active")?;
     let policy = &config.filter(|config| config.interop.inject(harness)).ok_or("interop_disabled")?.interop;
-    if app.handle.adapter(harness).is_none_or(|adapter| adapter.interop_restriction().is_some()) {
+    if app.handle.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some()) {
         return Err("interop_disabled");
     }
     let mode = live_caller_mode(live.as_ref(), &caller, policy);
@@ -619,9 +619,12 @@ pub(crate) fn handle(app: &mut Runtime, request: Request, probe_targets: bool) -
                     Some("antigravity" | "claude-code" | "codex") => live_mode,
                     _ => live_mode.or(caller.approval_mode),
                 };
+                let delegated_caveat = app.sessions().get(&request.session)
+                    .and_then(|session| session.with_journal(|dom| dom.root().and_then(|root| root.str_attr(attr::DELEGATED_ACCESS_CAVEAT)).map(str::to_owned)));
                 Ok((Reply::Info(Ok(json!({
                     "session": caller.session_id, "harness": caller.harness, "approval_mode": approval_mode,
                     "parent": caller.parent, "caller_access": access.as_str(),
+                    "delegated_caveat": delegated_caveat,
                 }))), Effects::none()))
             }
             Operation::Capabilities => Ok((Reply::Capabilities(targets(app, policy, access)), Effects::none())),
@@ -694,12 +697,50 @@ fn append_target_tool_rules(text: &mut String, harness: &str, access: AccessLeve
     }
 }
 
+pub(crate) fn opt_in_for(support: &DelegationSupport, harness: &str, level: AccessLevel, setting: bool) -> bool {
+    setting || harness == "antigravity" && level == AccessLevel::Ask
+        && matches!(support.status(level), LevelStatus::Unverified { .. })
+}
+
+pub(crate) fn legacy_agy_ask_caveat(harness: &str, access: AccessLevel, saved_caveat: Option<&str>, caveat: Option<&str>) -> bool {
+    saved_caveat.is_none() && harness == "antigravity" && access == AccessLevel::Ask && caveat.is_some()
+}
+
+pub(crate) fn select_level(support: &DelegationSupport, harness: &str, setting: bool, requested: Option<AccessLevel>, limit: AccessLevel)
+    -> Result<(AccessLevel, Option<String>), &'static str>
+{
+    if let Some(level) = requested {
+        if level > limit || support.effective(level) > limit { return Err("access_escalation_denied"); }
+        let opt_in = opt_in_for(support, harness, level, setting);
+        return support.admit(level, opt_in).map(|caveat| (level, caveat)).map_err(|_| "target_access_unsupported");
+    }
+    AccessLevel::ALL.into_iter().rev()
+        .filter(|&level| level <= limit && support.effective(level) <= limit)
+        .find_map(|level| support.admit(level, opt_in_for(support, harness, level, false)).ok().map(|caveat| (level, caveat)))
+        .ok_or("target_access_unsupported")
+}
+
 pub(crate) fn targets(app: &Runtime, policy: &InteropSettings, access: AccessLevel) -> Json {
     let targets: Vec<_> = app.available_targets().filter(|(id, _, _)| policy.target(id)).filter_map(|(id, models, adapter)| {
-        let levels: Vec<_> = adapter.delegation_access().iter().copied().filter(|level| *level <= access).map(AccessLevel::as_str).collect();
-        (!levels.is_empty()).then(|| json!({"harness": id, "access": levels, "models": models}))
+        let support = adapter.delegation_support();
+        let setting = policy.allow_unverified_levels(id);
+        let levels: Vec<_> = AccessLevel::ALL.into_iter()
+            .filter(|&level| select_level(&support, id, setting, Some(level), access).is_ok()).map(AccessLevel::as_str).collect();
+        let statuses: Vec<_> = AccessLevel::ALL.into_iter().map(|level| match support.status(level) {
+            LevelStatus::Verified => json!({"level": level.as_str(), "status": "verified", "effective": level.as_str()}),
+            LevelStatus::Unverified { caveat, effective } => json!({"level": level.as_str(), "status": "unverified", "effective": effective.as_str(), "caveat": caveat}),
+            LevelStatus::Unsupported { reason } => json!({"level": level.as_str(), "status": "unsupported", "effective": level.as_str(), "reason": reason}),
+        }).collect();
+        (!levels.is_empty()).then(|| json!({
+            "harness": id, "access": levels, "allow_unverified": setting,
+            "levels": statuses,
+            "models": models,
+        }))
     }).collect();
-    json!({"caller_access":access.as_str(),"targets":targets})
+    let unavailable: Vec<_> = app.unavailable_targets().into_iter().map(|(id, reason)| json!({
+        "harness": id, "reason": reason,
+    })).collect();
+    json!({"caller_access":access.as_str(),"targets":targets,"unavailable":unavailable})
 }
 
 pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_api::Spawn) -> Result<String, String> {
@@ -834,22 +875,24 @@ fn start_job(
         }
         None => graph.then_some(AccessLevel::ReadOnly),
     };
-    let requested = if let Some((id, _)) = resume {
-        let granted = writer.with_dom(|dom| AccessLevel::parse(task_job(dom, id)?.str_attr(attr::DELEGATED_ACCESS)?).ok())
-            .ok_or("task_not_found")?;
-        Some(granted)
+    let support = adapter.delegation_support();
+    let setting = policy.allow_unverified_levels(&args.harness);
+    let saved: Option<(AccessLevel, Option<String>, NodeId)> = resume.and_then(|(id, _)| writer.with_dom(|dom|
+        task_job(dom, id).and_then(|job| Some((AccessLevel::parse(job.str_attr(attr::DELEGATED_ACCESS)?).ok()?,
+            job.str_attr(attr::DELEGATED_ACCESS_CAVEAT).map(str::to_owned), job.id)))));
+    let requested = if resume.is_some() {
+        Some(saved.as_ref().ok_or("task_not_found")?.0)
     } else {
         requested
     };
+    let saved_caveat = saved.as_ref().map(|saved| &saved.1);
     let native_mode = graph.then(|| run_native_mode(app, parent_id, policy)).flatten();
-    let (access, call, container, cwd, project, usage_parent) = writer.read(|dom| -> Result<_, &'static str> {
+    let (access, caveat, call, container, cwd, project, usage_parent) = writer.read(|dom| -> Result<_, &'static str> {
         let root = dom.root().ok_or("parent_not_active")?;
         let limit = if graph { access_cap.min(run_source_access(app, parent_id, dom, root, native_mode.as_deref())) } else { access_cap };
-        let access = limit.for_child(requested, adapter.delegation_access()).map_err(|error|
-            if error.message == "access_escalation_denied" { "access_escalation_denied" } else { "target_access_unsupported" })?;
-        if matches!(args.harness.as_str(), "claude-code" | "codex") && requested.is_some_and(|level| level != access) {
-            return Err("target_access_unsupported");
-        }
+        let (access, caveat) = select_level(&support, &args.harness, setting, requested, limit)?;
+        if let Some(saved) = saved_caveat && *saved != caveat
+            && !legacy_agy_ask_caveat(&args.harness, access, saved.as_deref(), caveat.as_deref()) { return Err("target_access_unsupported"); }
         validate(args)?;
         let call = match launch {
             Launch::Resume(id, call) => {
@@ -866,7 +909,7 @@ fn start_job(
             session_id: session_id.to_owned(),
             session_file: root.str_attr(native_attr::OMP_SESSION_FILE).filter(|file| !file.is_empty()).map(PathBuf::from),
         });
-        Ok((access, call, call.unwrap_or(root.id), PathBuf::from(cwd), root.str_attr(attr::PROJECT).map(str::to_owned), usage_parent))
+        Ok((access, caveat, call, call.unwrap_or(root.id), PathBuf::from(cwd), root.str_attr(attr::PROJECT).map(str::to_owned), usage_parent))
     }).map_err(|_| "parent_not_active")??;
     if !cwd.is_absolute() || !cwd.is_dir() { return Err("parent_cwd_unavailable"); }
     if policy.max_live == 0 || !graph && policy.max_children == 0 { return Err("too_many_children_disabled"); }
@@ -881,7 +924,7 @@ fn start_job(
     }
     let role = args.role.as_deref().unwrap_or("general");
     let title = args.title.as_deref().map(str::trim).filter(|title| !title.is_empty()).unwrap_or(role);
-    let record = JobRecord { id: &id, parent: parent_id, graph, args, access, title, role, call, container, wait };
+    let record = JobRecord { id: &id, parent: parent_id, graph, args, access, caveat: caveat.as_deref(), title, role, call, container, wait };
     if wait.is_some() {
         if app.state.admission.delegate_queue_full() { return Err("launch_queue_full"); }
         if args.cwd.as_deref().is_some_and(|dir| dir.trim().is_empty() || !Path::new(dir).is_absolute()) { return Err("invalid_cwd"); }
@@ -899,6 +942,7 @@ fn start_job(
         private_dir: Some(app.handle.data_dir().join("delegated-harness").join(&id)),
         executable: app.target_executable(&args.harness),
         model: args.model.clone(), effort: args.effort.clone(), delegated_access: Some(access), named: true,
+        allow_unverified: opt_in_for(&support, &args.harness, access, setting), delegated_caveat: caveat.clone(),
         delegated_commands: policy.commands(&args.harness), usage_parent,
         ..Default::default()
     };
@@ -912,6 +956,9 @@ fn start_job(
     let prompt = Prompt { text, by: origin.unwrap_or("delegate").into(), ..Default::default() };
     let review = child_launch_review(adapter.as_ref(), &config.cwd, access)?;
     let decision = (!review.is_empty()).then(|| launch_review::raise(app, &writer, parent_id, &args.harness, &review)).transpose()?;
+    if let Some(caveat) = caveat.as_deref() && let Some((_, None, job)) = &saved {
+        let _ = writer.commit(Draft::set(*job, attr::DELEGATED_ACCESS_CAVEAT, caveat));
+    }
     let (job, updates, delivery) = if resume.is_some() {
         let child = app.state.interop.live.get_mut(&id).expect("a queued delegation owns its job");
         child.queued_delegate = false;
@@ -941,6 +988,7 @@ struct JobRecord<'a> {
     graph: bool,
     args: &'a Delegate,
     access: AccessLevel,
+    caveat: Option<&'a str>,
     title: &'a str,
     role: &'a str,
     call: Option<NodeId>,
@@ -949,10 +997,11 @@ struct JobRecord<'a> {
 }
 
 fn record_job(app: &mut Runtime, writer: ParentJournal, record: JobRecord<'_>) -> Result<Observation, &'static str> {
-    let JobRecord { id, parent, graph, args, access, title, role, call, container, wait } = record;
+    let JobRecord { id, parent, graph, args, access, caveat, title, role, call, container, wait } = record;
     let mut attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()),
         (attr::ID, Value::from(id)), (attr::SESSION, id.into()), (attr::DELEGATED_ACCESS, access.as_str().into()),
         (attr::TITLE, title.into()), (attr::AGENT, role.into()), (attr::STARTED, now_ms().into()), (attr::HARNESS, args.harness.as_str().into())];
+    attrs.extend(caveat.map(|caveat| (attr::DELEGATED_ACCESS_CAVEAT, caveat.into())));
     attrs.extend(args.model.as_deref().map(|model| (attr::MODEL, model.into())));
     attrs.extend(call.map(|call| (attr::CALL, call.into())));
     attrs.extend(args.request_id.as_deref().map(|value| (attr::REQUEST_ID, value.into())));
@@ -1114,18 +1163,45 @@ fn launch_tool_name(name: &str) -> Option<&str> {
     name.strip_prefix("loa/").or_else(|| name.strip_prefix("loa_")).or_else(|| interop_tool(name))
 }
 
+const MCP_WRAPPER_TOOL: &str = "call_mcp_tool";
+const LOA_MCP_SERVER: &str = "loa";
+
+fn mcp_wrapper(input: &str) -> Option<Json> {
+    let wrapper: Json = serde_json::from_str(input).ok()?;
+    (wrapper.get("ServerName")?.as_str()? == LOA_MCP_SERVER).then_some(wrapper)
+}
+
+pub(crate) fn call_tool_name(dom: &Dom, call: &Node) -> Option<String> {
+    let tool = call.str_attr(attr::TOOL)?;
+    if tool == MCP_WRAPPER_TOOL {
+        let input = dom.children_of_kind(call.id, ElementKind::Input).next()?;
+        let wrapper = mcp_wrapper(&input.text)?;
+        return launch_tool_name(wrapper.get("ToolName")?.as_str()?).map(str::to_owned);
+    }
+    launch_tool_name(tool).map(str::to_owned)
+}
+
+fn call_payload(call: &Node, input: &Node) -> Option<Json> {
+    if call.str_attr(attr::TOOL) == Some(MCP_WRAPPER_TOOL) {
+        let wrapper = mcp_wrapper(&input.text)?;
+        return Some(wrapper.get("Arguments").cloned().unwrap_or(Json::Null));
+    }
+    serde_json::from_str(&input.text).ok()
+}
+
 fn call_node(dom: &Dom, args: &Delegate, tool: &str) -> Option<NodeId> {
     let expected = serde_json::to_value(args).ok()?;
     let mut calls = dom.iter().filter(|node| {
         node.kind == ElementKind::Call
-            && node.str_attr(attr::TOOL).and_then(launch_tool_name) == Some(tool)
+            && call_tool_name(dom, node).as_deref() == Some(tool)
             && node.str_attr(attr::STATUS) == Some(CallStatus::Running.as_str())
             && dom.children_of_kind(node.id, ElementKind::Job).next().is_none()
             && dom.children_of_kind(node.id, ElementKind::Input).any(|input| {
+                let Some(payload) = call_payload(node, input) else { return false };
                 let actual = if tool == "subagent" {
-                    serde_json::from_str::<Subagent>(&input.text).ok().map(|actual| actual.for_harness(args.harness.clone()))
+                    serde_json::from_value::<Subagent>(payload).ok().map(|actual| actual.for_harness(args.harness.clone()))
                 } else {
-                    serde_json::from_str::<Delegate>(&input.text).ok()
+                    serde_json::from_value::<Delegate>(payload).ok()
                 };
                 actual.and_then(|actual| serde_json::to_value(actual).ok()).as_ref() == Some(&expected)
             })
@@ -1137,7 +1213,7 @@ fn call_node(dom: &Dom, args: &Delegate, tool: &str) -> Option<NodeId> {
 
 fn prior_request(dom: &Dom, request_id: &str, tool: &str) -> Option<String> {
     let job = delegations(dom).find(|node| node.str_attr(attr::REQUEST_ID) == Some(request_id)
-        && dom.get(node.parent).and_then(|parent| parent.str_attr(attr::TOOL)).and_then(launch_tool_name) == Some(tool))?;
+        && dom.get(node.parent).and_then(|parent| call_tool_name(dom, parent)).as_deref() == Some(tool))?;
     job.str_attr(attr::SESSION).map(str::to_owned)
 }
 
@@ -1207,7 +1283,9 @@ fn child_launch_review(adapter: &dyn omgui_harness_runtime::Adapter, cwd: &Path,
         omgui_harness_antigravity::check_read_only_startup(cwd).map_err(|_| "read_only_startup_files")?;
         return Ok(Vec::new());
     }
-    adapter.launch_review(cwd).map_err(|_| "launch_review_failed")
+    let files = adapter.launch_review(cwd).map_err(|_| "launch_review_failed")?;
+    if adapter.harness() == "opencode" && !files.is_empty() { return Err("launch_review_required"); }
+    Ok(files)
 }
 
 struct Spawn {
@@ -1243,8 +1321,9 @@ async fn start_child(handle: &crate::Application, spawn: Spawn) -> Result<Arc<dy
     let library = handle.library();
     let creation = library.stage(&config.session_id).map_err(|error| error.to_string())?;
     handle.stage_turn_hooks(adapter.harness(), &mut config);
+    let caveat = config.delegated_caveat.clone();
     let harness = adapter.start(config, creation.writer.clone()).await.map_err(|error| error.to_string())?;
-    let publish = record_lineage(&creation.writer, &parent, call, &title, access)
+    let publish = record_lineage_with(&creation.writer, &parent, call, &title, access, caveat.as_deref())
         .and_then(|()| library.publish(creation).map_err(|error| error.to_string()));
     if let Err(error) = publish {
         let _ = harness.shutdown().await;
@@ -1255,10 +1334,17 @@ async fn start_child(handle: &crate::Application, spawn: Spawn) -> Result<Arc<dy
 }
 
 pub fn record_lineage(writer: &SessionWriter, parent: &str, call: NodeId, title: &str, access: AccessLevel) -> Result<(), String> {
+    record_lineage_with(writer, parent, call, title, access, None)
+}
+
+fn record_lineage_with(writer: &SessionWriter, parent: &str, call: NodeId, title: &str, access: AccessLevel, caveat: Option<&str>) -> Result<(), String> {
     let root = writer.with_dom(|dom| dom.root().map(|root| root.id)).ok_or("child_journal_unavailable")?;
     for (name, value) in [(attr::PARENT_SESSION, Value::from(parent)), (attr::PARENT_CALL, call.into()),
         (attr::TITLE, title.into()), (attr::DELEGATED_ACCESS, access.as_str().into())] {
         writer.commit(Draft::set(root, name, value)).map_err(|error| error.to_string())?;
+    }
+    if let Some(caveat) = caveat {
+        writer.commit(Draft::set(root, attr::DELEGATED_ACCESS_CAVEAT, caveat)).map_err(|error| error.to_string())?;
     }
     Ok(())
 }

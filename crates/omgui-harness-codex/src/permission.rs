@@ -1,4 +1,5 @@
 use super::{HARNESS, str_at};
+use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::delegation::mode_access;
 use serde_json::Value as Json;
 use std::path::Path;
@@ -18,6 +19,15 @@ pub(super) const FULL: Preset = Preset { name: "full", policy: "never", sandbox:
 const PRESETS: &[Preset] = &[AUTO, READ_ONLY, ASK, FULL];
 
 pub const APPROVAL_MODES: &[&str] = &[AUTO.name, READ_ONLY.name, ASK.name, FULL.name];
+
+pub(super) fn preset(access: AccessLevel) -> &'static Preset {
+    match access {
+        AccessLevel::ReadOnly => &READ_ONLY,
+        AccessLevel::Ask => &ASK,
+        AccessLevel::Edits => &AUTO,
+        AccessLevel::Full => &FULL,
+    }
+}
 
 pub(super) fn requested(mode: Option<&str>) -> Option<&'static Preset> {
     let mode = mode?;

@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.5.25-cache.db");
+const FIXTURE_161: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.1-cache.db");
 const CONVERSATION: &str = "54f831b2-c638-4fd8-9257-fcbd71252257";
 
 fn keys(bytes: &[u8]) -> Vec<(u64, u8)> {
@@ -233,6 +234,70 @@ fn every_verified_patch_reads_the_fixture_identically() {
             Some(expected) => assert_eq!(&calls(dir.path()), expected, "{version} must decode like 1.5.25"),
         }
     }
+}
+
+fn candidate_161() -> omgui_harness_runtime::qualification::CandidateGuard {
+    use omgui_harness_runtime::qualification;
+    qualification::install_candidate(qualification::Profile {
+        harness: "antigravity", agent: None, os: qualification::Os::current(),
+        versions: qualification::Versions::Exact("1.6.2".into()),
+        target: qualification::ALL, caller: true, auto_approval: true, usage: true, evidence: "#893 (test)",
+    })
+}
+
+#[test]
+fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let conversations = dir.path().join("conversations");
+    std::fs::create_dir_all(&conversations).unwrap();
+    std::fs::create_dir_all(dir.path().join("agent").join("tokenmunchers")).unwrap();
+    std::fs::copy(FIXTURE_161, conversations.join(format!("{CONVERSATION}.db"))).unwrap();
+    let recorder = || Recorder::at(conversations.clone(), dir.path().join("usage-cursor.json"), Some(dir.path().join("agent")), None);
+    let mut unqualified = recorder();
+    unqualified.set_version(Some("1.6.2"));
+    unqualified.turn_end(Some(CONVERSATION), Some("gemini-helium-high"));
+    unqualified.flush();
+    assert!(lines(dir.path()).is_empty(), "an unqualified version reports nothing");
+    drop(unqualified);
+
+    let _guard = candidate_161();
+    let mut qualified = recorder();
+    qualified.set_version(Some("1.6.2"));
+    qualified.turn_end(Some(CONVERSATION), Some("gemini-helium-high"));
+    qualified.flush();
+    let written = lines(dir.path());
+    assert_eq!(written.len(), 7);
+    let expected = [
+        (1, 11620, 629, 0),
+        (3, 2998, 331, 9283),
+        (6, 2460, 106, 10232),
+        (8, 2186, 100, 10643),
+        (10, 2172, 58, 10780),
+        (12, 2156, 88, 10903),
+        (14, 2173, 512, 11010),
+    ];
+    for (line, (idx, input, output, cache_read)) in written.iter().zip(expected) {
+        assert_eq!(line["id"], format!("{CONVERSATION}:{idx}"));
+        assert_eq!((line["input_tokens"].as_u64(), line["output_tokens"].as_u64(), line["cache_read_tokens"].as_u64()), (Some(input), Some(output), Some(cache_read)));
+    }
+    qualified.turn_end(Some(CONVERSATION), Some("gemini-helium-high"));
+    qualified.flush();
+    assert_eq!(lines(dir.path()).len(), 7, "a second turn must not report the same steps again");
+}
+
+#[test]
+fn live_usage_parses_the_1_6_1_response_shape() {
+    let fixture = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t55%\t2026-12-22T13:56:07Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-19T09:13:46Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini Helium, Gemini Hydrogen","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"...","window":"weekly","remaining_fraction":0.5468730330467224,"reset_time":"2026-12-22T13:56:07Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"...","window":"5h","remaining_fraction":1,"reset_time":"2026-12-19T09:13:46Z"}]}]}}}"#;
+    let parsed = parse_live(fixture).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].label, "Gemini Models · 7d");
+    assert_eq!(parsed[0].window, "7d");
+    assert!((parsed[0].fraction - (1.0 - 0.5468730330467224) as f32).abs() < 1e-6);
+    assert_eq!(parsed[0].resets_at, Some(1_797_947_767_000));
+    assert_eq!(parsed[1].label, "Gemini Models · 5h");
+    assert_eq!(parsed[1].window, "5h");
+    assert_eq!(parsed[1].fraction, 0.0);
+    assert_eq!(parsed[1].resets_at, Some(1_797_671_626_000));
 }
 
 #[test]

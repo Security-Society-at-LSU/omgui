@@ -41,6 +41,10 @@ pub fn spawn_piped(cmd: Command) -> Result<Piped, RpcError> {
     spawn_filtered(cmd.into(), |_| true)
 }
 
+pub fn spawn_piped_filtered(cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
+    spawn_filtered(cmd, keep_stderr)
+}
+
 pub use crate::platform::process::RpcChild;
 pub(super) use crate::platform::process::spawn_filtered;
 

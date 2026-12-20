@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_harness_runtime::Adapter;
+use omgui_harness_runtime::{Adapter, LevelStatus};
 use omgui_harness_api::Feature;
 use omgui_settings::app::{BrowserCapture, BusySendMode, CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN, CHAT_TEXT_SIZE_STEP,
         CURRENT_VERSION, ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource, Config, ConfigStore, SessionHook, valid_chat_text_size};
@@ -26,28 +26,55 @@ use omgui_napi::{blocking, operation_error, validate_session_id};
 const MAX_DOCUMENT: usize = 256 * 1024;
 const MAX_DOCUMENTS: usize = 1024;
 
-#[derive(Clone, Copy)]
-struct HarnessSupport { native_rules: bool, inject: bool, target: bool, restriction: Option<&'static str> }
+#[derive(Clone)]
+struct HarnessSupport {
+    native_rules: bool, inject: bool, target: bool,
+    caller_restriction: Option<&'static str>, target_restriction: Option<&'static str>,
+    target_reason: Option<String>, levels: Vec<LevelBadge>, has_unverified: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct LevelBadge { level: &'static str, status: &'static str, caveat: Option<String>, reason: Option<String> }
 
 impl HarnessSupport {
-    fn caller_mode(self, harness: &str) -> bool {
+    fn caller_mode(&self, harness: &str) -> bool {
         self.inject && matches!(harness, "antigravity" | "claude-code" | "codex")
     }
 }
 
 fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let caps = adapter.capabilities();
-    let restriction = adapter.interop_restriction();
+    let target_restriction = adapter.interop_restriction();
+    let caller_restriction = adapter.caller_restriction();
+    let support = adapter.delegation_support();
+    let levels: Vec<_> = support.levels().map(|(level, status)| match status {
+        LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
+        LevelStatus::Unverified { caveat, .. } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat.clone()), reason: None },
+        LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason.clone()) },
+    }).collect();
+    let has_unverified = levels.iter().any(|level| level.status == "unverified");
+    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || !support.allowed(true).is_empty());
+    let target_reason = adapter.delegation_reason();
     HarnessSupport {
         native_rules: caps.has(Feature::AdvisorRules),
-        inject: restriction.is_none() && (caps.host_tools || caps.mcp_servers),
-        target: adapter.can_be_delegation_target(),
-        restriction,
+        inject: caller_restriction.is_none() && (caps.host_tools || caps.mcp_servers),
+        target,
+        caller_restriction,
+        target_restriction,
+        target_reason,
+        levels,
+        has_unverified,
     }
 }
 
 static HARNESS_SUPPORT: LazyLock<BTreeMap<&'static str, HarnessSupport>> = LazyLock::new(|| omgui_app::HARNESSES.entries.iter()
     .map(|h| (h.id, harness_support((h.build)(&Default::default(), None).as_ref()))).collect());
+
+fn support_for(lease: &Lease, harness: &str) -> Option<HarnessSupport> {
+    let entry = omgui_app::HARNESSES.find(harness)?;
+    Some(lease.app().and_then(|app| app.adapter(harness))
+        .map_or_else(|| HARNESS_SUPPORT[entry.id].clone(), |adapter| harness_support(adapter.as_ref())))
+}
 type Io<T> = io::Result<T>;
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -343,6 +370,10 @@ struct HarnessSetting {
     interop_caller_mode: Option<bool>,
     interop_target: Option<bool>,
     interop_restriction: Option<&'static str>,
+    interop_caller_restriction: Option<&'static str>,
+    interop_target_reason: Option<String>,
+    interop_allow_unverified: Option<bool>,
+    interop_levels: Vec<LevelBadge>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -376,15 +407,21 @@ fn load(store: &ConfigStore) -> Result<Config> {
 
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = omgui_app::HARNESSES.entries.iter().map(|h| {
-        let support = lease.app().and_then(|app| app.adapter(h.id))
-            .map_or_else(|| HARNESS_SUPPORT[h.id], |adapter| harness_support(adapter.as_ref()));
+        let support = support_for(lease, h.id).expect("registered harness");
+        let opted_in = |injection| config.interop.harness.get(h.id)
+            .is_some_and(|policy| if injection { policy.inject } else { policy.target } == Some(true));
         HarnessSetting {
             id: h.id, label: h.label,
             app_rules: (!support.native_rules).then(|| config.interop.hook(h.id, SessionHook::Rules)),
-            interop_inject: support.inject.then(|| config.interop.allows(h.id, true)),
+            interop_inject: (support.inject || opted_in(true)).then(|| config.interop.allows(h.id, true)),
             interop_caller_mode: support.caller_mode(h.id).then(|| config.interop.follows_caller_mode(h.id)),
-            interop_target: support.target.then(|| config.interop.allows(h.id, false)),
-            interop_restriction: support.restriction,
+            interop_target: (support.target || opted_in(false)).then(|| config.interop.allows(h.id, false)),
+            interop_restriction: support.target_restriction,
+            interop_caller_restriction: support.caller_restriction,
+            interop_target_reason: support.target_reason,
+            interop_allow_unverified: (support.has_unverified || config.interop.allow_unverified_levels(h.id))
+                .then(|| config.interop.allow_unverified_levels(h.id)),
+            interop_levels: support.levels,
         }
     }).collect();
     encode(Settings {
@@ -435,6 +472,7 @@ enum Setting {
     BusyMessageMode { value: BusySendMode },
     InteropEnabled { value: bool },
     InteropHarness { harness: String, injection: bool, value: bool },
+    InteropUnverified { harness: String, value: bool },
     InteropCallerMode { harness: String, value: bool },
     InteropLimits { value: Limits<String> },
     AppRules { harness: String, value: bool },
@@ -469,7 +507,7 @@ fn set_key(doc: &mut dyn TableLike, keys: &[&str], new: Option<Item>) -> Result<
     Ok(())
 }
 
-fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
+fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSupport>, setting: Setting) -> Result<Config> {
     let mut snapshot = Snapshot::load(store.path()).map_err(|e| operation_error("Read app config", e))?;
     let mut config = load(store)?;
     let mut edit = |keys: &[&str], item| -> Result<()> {
@@ -543,10 +581,14 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
         }
         Setting::InteropHarness { harness, injection, value: enabled } => {
             let field = if injection { "inject" } else { "target" };
-            let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
-            if !(if injection { support.inject } else { support.target }) {
-                return Err(Error::from_reason(support.restriction.unwrap_or(
-                    if injection { "This harness does not accept session tools." } else { "This harness does not support delegated access." })));
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            if enabled && !(if injection { support.inject } else { support.target }) {
+                let fallback = if injection {
+                    support.caller_restriction.unwrap_or("This harness does not accept session tools.")
+                } else {
+                    support.target_restriction.or(support.target_reason.as_deref()).unwrap_or("This harness does not support delegated access.")
+                };
+                return Err(Error::from_reason(fallback));
             }
             if config.interop.allows(&harness, injection) != enabled {
                 config.interop.allow(&harness, injection, enabled);
@@ -555,10 +597,21 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
                 edit(&["interop", "harness", &harness, field], flag.map(value))?;
             }
         }
+        Setting::InteropUnverified { harness, value: enabled } => {
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            if enabled && !support.has_unverified {
+                return Err(Error::from_reason("This harness has no unverified access levels to allow."));
+            }
+            if config.interop.allow_unverified_levels(&harness) != enabled {
+                config.interop.allow_unverified(&harness, enabled);
+                let flag = config.interop.harness.get(&harness).map(|policy| policy.allow_unverified_levels);
+                edit(&["interop", "harness", &harness, "allow_unverified_levels"], flag.and_then(|flag| flag.then(|| value(true))))?;
+            }
+        }
         Setting::InteropCallerMode { harness, value: enabled } => {
-            let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if !support.caller_mode(&harness) {
-                return Err(Error::from_reason(support.restriction.unwrap_or("This harness does not support caller mode settings.")));
+                return Err(Error::from_reason(support.caller_restriction.unwrap_or("This harness does not support caller mode settings.")));
             }
             if config.interop.follows_caller_mode(&harness) != enabled {
                 config.interop.follow_caller_mode(&harness, enabled);
@@ -587,7 +640,7 @@ fn edit_setting(store: &ConfigStore, setting: Setting) -> Result<Config> {
             config.interop.max_live = live;
         }
         Setting::AppRules { harness, value: enabled } => {
-            let support = HARNESS_SUPPORT.get(harness.as_str()).ok_or_else(|| Error::from_reason("Unknown harness"))?;
+            let support = support(&harness).ok_or_else(|| Error::from_reason("Unknown harness"))?;
             if support.native_rules {
                 return Err(Error::from_reason("This harness reads rules natively"));
             }
@@ -632,7 +685,7 @@ pub fn with_config_edit<T>(edit: impl FnOnce() -> Result<T>) -> Result<T> {
 
 pub fn set_harness_default(data_dir: &Path, id: &str) -> Result<()> {
     let _edit = omgui_napi::config_edit();
-    edit_setting(&store(data_dir)?, Setting::DefaultHarness { value: id.to_owned() })?;
+    edit_setting(&store(data_dir)?, &|harness| HARNESS_SUPPORT.get(harness).cloned(), Setting::DefaultHarness { value: id.to_owned() })?;
     Ok(())
 }
 
@@ -684,7 +737,7 @@ pub(crate) async fn preferences_edit_setting(data_dir: String, input: String) ->
     let change = decode(&input)?;
     blocking(move || {
         let _edit = omgui_napi::config_edit();
-        let config = edit_setting(&store(lease.data_dir())?, change)?;
+        let config = edit_setting(&store(lease.data_dir())?, &|harness| support_for(&lease, harness), change)?;
         settings(&lease, &config)
     }).await
 }
@@ -935,6 +988,31 @@ mod tests {
             set_project_pinned(dir.into(), name.clone(), false).await.unwrap();
             assert!(list_project_pins(dir.into()).await.unwrap().is_empty());
             assert_eq!(list_session_pins(dir.into()).await.unwrap(), [name]);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn saved_opt_ins_remain_visible_and_clearable_after_the_probe_fails() {
+        use crate::runtime::test_host::install_local;
+        use omgui_harness::testing::ScriptedAdapter;
+        use omgui_harness_runtime::DelegationSupport;
+        with_workspace(async |dir| {
+            let config = Path::new(dir).join("config.toml");
+            fs::write(&config, format!("version = {CURRENT_VERSION}\n[interop.harness.opencode]\ntarget = true\nallow_unverified_levels = true\n")).unwrap();
+            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            let adapter = std::sync::Arc::new(ScriptedAdapter::new("opencode")
+                .with_delegation_support(DelegationSupport::unsupported("not installed")));
+            app.register_adapter(adapter, &[]);
+            let row = |settings: serde_json::Value| settings["harnesses"].as_array().unwrap().iter().find(|h| h["id"] == "opencode").cloned().unwrap();
+            let settings = response(preferences_settings(dir.into()).await);
+            let opencode = row(settings);
+            assert_eq!(opencode["interopTarget"], true);
+            assert_eq!(opencode["interopAllowUnverified"], true);
+            let edit = |change: serde_json::Value| preferences_edit_setting(dir.into(), change.to_string());
+            let after = response(edit(json!({"kind": "interopUnverified", "harness": "opencode", "value": false})).await);
+            assert!(row(after)["interopAllowUnverified"].is_null());
+            let after = response(edit(json!({"kind": "interopHarness", "harness": "opencode", "injection": false, "value": false})).await);
+            assert!(row(after)["interopTarget"].is_null());
         }).await;
     }
 

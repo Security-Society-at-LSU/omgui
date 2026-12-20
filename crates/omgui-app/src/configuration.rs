@@ -20,6 +20,9 @@ impl Application {
         if let Some(access) = read(attr::DELEGATED_ACCESS) {
             let recorded = AccessLevel::parse(access).unwrap_or(AccessLevel::ReadOnly);
             config.delegated_access = Some(config.delegated_access.map_or(recorded, |requested| requested.min(recorded)));
+            if let Some(caveat) = read(attr::DELEGATED_ACCESS_CAVEAT) {
+                config.delegated_caveat = Some(caveat.to_owned());
+            }
             config.model = config.model.or_else(|| read(attr::MODEL).map(str::to_owned));
             config.effort = config.effort.or_else(|| read(attr::EFFORT).map(str::to_owned));
             config.named = true;
@@ -47,6 +50,7 @@ impl Application {
         if delegated {
             config.approval_mode = None;
             config.approval_selection = None;
+            config.allow_unverified = config.delegated_caveat.is_some() || self.config().load().is_ok_and(|saved| saved.interop.allow_unverified_levels(harness));
             if config.private_dir.is_none() { config.private_dir = Some(self.delegated_harness_dir(&config.session_id)); }
         } else {
             if config.mode.is_none() {

@@ -3,6 +3,7 @@ use super::host::Host;
 use crate::agent::{Agent, Decision, PolicyRequest};
 use omgui_codec::ledger::TurnLedger;
 use omgui_harness_runtime::delegation::mode_access;
+use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::schema::TEXT;
@@ -165,12 +166,15 @@ pub struct AcpMapper {
     pub(super) agent: Option<Box<dyn Agent>>,
     pub(super) delegated: bool,
     pub(super) read_only: bool,
+    pub(super) delegated_access: Option<AccessLevel>,
+    pub(super) unverified: bool,
+    pub(super) required_mode: Option<String>,
 }
 
 impl AcpMapper {
     pub(super) fn new(root: NodeId, model: Option<String>, host: Host) -> Self {
         let (ledger, turn, decisions, host) = (TurnLedger::new(root), Turn::default(), HashMap::new(), Arc::new(host));
-        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, agent: None, delegated: false, read_only: false }
+        Self { ledger, turn, model, native: None, mode_id: None, mode_updates: 0, caller_mode: None, modes: Vec::new(), initial_mode: None, models: None, config_options: Json::Null, todos: Vec::new(), decisions, replay: false, host, scratch: None, agent: None, delegated: false, read_only: false, delegated_access: None, unverified: false, required_mode: None }
     }
 
     pub fn with_agent(mut self, config: &SessionConfig, agent: Box<dyn Agent>) -> Self {
@@ -541,9 +545,14 @@ impl AcpMapper {
             Err(e) => return Ok(vec![json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": omgui_rpc::jsonrpc::INVALID_PARAMS, "message": e.to_string() } })]),
         };
         let read_only = self.read_only;
-        if read_only { request.options.retain(|option| option.kind != OptionKind::AllowAlways); }
+        if self.delegated_access.is_some_and(|grant| grant != AccessLevel::Full) {
+            request.options.retain(|option| option.kind != OptionKind::AllowAlways);
+        }
         let ours = self.native.as_deref().is_some_and(|native| request.session_id.as_deref() == Some(native));
-        let decision = self.agent.as_ref().map_or(Decision::AskUser, |agent| {
+        let fallback = if read_only {
+            Decision::Deny { rule: "read-only-session", reason: "read-only requests need an established session in default mode" }
+        } else { Decision::AskUser };
+        let decision = self.agent.as_ref().map_or(fallback, |agent| {
             let verified = ours && (!read_only || self.mode_id() == Some(super::ASK_MODE));
             let request = PolicyRequest {
                 name: request.tool_call.name.as_deref(),
@@ -579,7 +588,7 @@ impl AcpMapper {
         if let Some((value, rule, reason, option)) = auto {
             let action = if value == answer::DENY { "Auto-denied" } else { "Auto-approved" };
             attrs.push((attr::ANSWER, Value::List(vec![value.into()])));
-            attrs.push((attr::BY, self.agent.as_ref().expect("only agent policy can auto-answer").profile().policy_name.into()));
+            attrs.push((attr::BY, self.agent.as_ref().map_or("delegation-policy", |agent| agent.profile().policy_name).into()));
             attrs.push((attr::REASON, format!("{action}: {reason} (rule: {rule})").into()));
             attrs.push((attr::ENDED, w.now().into()));
             attrs.extend(option.map(|option| (X_OPTION, option.option_id.as_str().into())));

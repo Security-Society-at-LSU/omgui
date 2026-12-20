@@ -167,7 +167,7 @@ impl State {
         let steps = match steps(&turn.db, after) {
             Ok(steps) => steps,
             Err(()) => {
-                self.warn(&turn.conversation, "its conversation database doesn't look like agy 1.5.25's, so its usage isn't reported");
+                self.warn(&turn.conversation, "its conversation database isn't in the expected agy format, so its usage isn't reported");
                 return;
             }
         };
@@ -200,7 +200,7 @@ impl State {
                     cursor = step.idx;
                 }
                 Some(Err(())) => {
-                    self.warn(&turn.conversation, "its conversation database doesn't look like agy 1.5.25's, so its usage isn't reported");
+                    self.warn(&turn.conversation, "its conversation database isn't in the expected agy format, so its usage isn't reported");
                     self.persist(&turn.conversation, after, cursor);
                     return;
                 }
