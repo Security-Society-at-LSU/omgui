@@ -257,6 +257,7 @@ fn grep_literal(token: &Token) -> bool {
     token.single_quoted
         && !token.text.is_empty()
         && !token.text.starts_with('-')
+        && !token.text.chars().any(char::is_whitespace)
         && !token.text.chars().any(|c| matches!(c, '"' | '\\' | '`' | '&' | '|' | '<' | '>' | '^' | '%' | '!') || c < '\u{20}')
 }
 
