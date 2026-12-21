@@ -15,7 +15,7 @@ use omgui_projects::FileSettingsStore;
 use omgui_settings::app::{
     ActionKind, Axis, Bar, Button, ButtonAction, ButtonCondition, Config, ConfigStore, HiddenStack, Layout, Origin, Place, Profile, ProfileStore, Tile, WindowTab,
 };
-use omgui_settings_api::theme::{valid_control_id, valid_slug};
+use omgui_settings_api::theme::valid_control_id;
 use omgui_util_api::error::Errc;
 use serde::{Deserialize, Serialize};
 
@@ -159,7 +159,7 @@ fn invalid_arg(message: impl Into<String>) -> Error {
 }
 
 fn check_slug(slug: &str) -> Result<()> {
-    if slug.len() <= MAX_CONTROL_ID && valid_slug(slug) {
+    if ProfileStore::valid_profile_slug(slug) {
         Ok(())
     } else {
         Err(invalid_arg("Invalid profile slug"))
@@ -354,11 +354,16 @@ fn ensure_profile_for_edit(store: &ProfileStore, data_dir: &Path, config: &Confi
 fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
     let config = load_config(data_dir)?;
     let active_slug = config.profile.clone();
+    if active_slug.len() > ProfileStore::MAX_SLUG_LEN {
+        return Err(invalid_arg(format!(
+            "Active profile ID exceeds {} characters. Set profile = \"default\" in {} and refresh profiles to see recovery instructions.",
+            ProfileStore::MAX_SLUG_LEN, ConfigStore::in_dir(data_dir).path().display()
+        )));
+    }
     check_slug(&active_slug)?;
     let store = ProfileStore::new(data_dir.join("profiles"));
-    let mut rows = store.list();
+    let (mut rows, mut notices) = store.list_with_warnings();
 
-    let mut notices = Vec::new();
     let (active, active_error) = match load_profile_or_seed(&store, data_dir, &config, &active_slug) {
         Ok((profile, warnings, exists)) => {
             if !exists && !rows.iter().any(|(slug, _)| slug == &active_slug) {
@@ -1316,6 +1321,49 @@ mod tests {
             let switched = response(profiles_switch(dir.into(), "working".into()).await);
             assert_eq!(switched["active"]["slug"], "working");
             assert_eq!(store.load("default").unwrap().layout, profile.layout);
+        }).await;
+    }
+
+    #[test]
+    fn overlong_active_profile_reports_how_to_recover_without_changing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::in_dir(dir.path());
+        let legacy = "a".repeat(129);
+        store.edit(|config| config.profile = legacy.clone()).unwrap();
+        let error = snapshot_locked(dir.path()).err().unwrap();
+        assert!(error.reason.contains("config.toml") && error.reason.contains("default"));
+        assert_eq!(ConfigStore::in_dir(dir.path()).load().unwrap().profile, legacy);
+    }
+
+    #[tokio::test]
+    async fn long_profile_names_round_trip_and_legacy_folders_can_be_recovered() {
+        with_workspace(async |dir| {
+            let store = ProfileStore::new(Path::new(dir).join("profiles"));
+            let name = "A".repeat(129);
+            let legacy = name.to_ascii_lowercase();
+            fs::create_dir_all(store.dir(&legacy)).unwrap();
+            let original = "name = 'Legacy'\n";
+            fs::write(store.path(&legacy), original).unwrap();
+
+            let request = json!({"name": name, "sourceSlug": "default", "chatFirstPreview": false});
+            let created = response(profiles_create(dir.into(), request.to_string()).await);
+            let slug = created["createdSlug"].as_str().unwrap();
+            assert_eq!(slug, "a".repeat(128));
+            let snapshot = response(profiles_snapshot(dir.into()).await);
+            assert_eq!(snapshot, created["snapshot"]);
+            assert_eq!(snapshot["activeSlug"], "default");
+            assert_eq!(snapshot["profiles"].as_array().unwrap().len(), 2);
+            assert_eq!(snapshot["profiles"][0]["slug"], slug);
+            assert_eq!(snapshot["profiles"][0]["name"], name);
+            let notice = snapshot["notices"][0].as_str().unwrap();
+            assert!(notice.contains("Rename") && notice.contains(&legacy));
+            assert_eq!(fs::read_to_string(store.path(&legacy)).unwrap(), original);
+
+            fs::rename(store.dir(&legacy), store.dir("work-1")).unwrap();
+            let switched = response(profiles_switch(dir.into(), "work-1".into()).await);
+            assert_eq!(switched["active"]["name"], "Legacy");
+            assert_eq!(switched["notices"], json!([]));
+            assert_eq!(store.load(slug).unwrap().name, name);
         }).await;
     }
 
