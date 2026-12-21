@@ -197,18 +197,19 @@ struct NoticeMessage<'a> {
     message: Cow<'a, str>,
 }
 
-fn notice(node: &Node) -> Option<(&'static str, Option<String>)> {
-    let label = match (node.str_attr(attr::HARNESS)?, node.str_attr(attr::TYPE)?) {
-        ("codex" | "claude-code" | "acp" | "opencode" | "omp2", "error") => return Some(("Session error", metadata(&node.text))),
-        ("omp", "prompt_error") => "Session error",
-        ("omp", "notice") => "Session notice",
-        _ => return None,
-    };
-    let raw = if node.text.is_empty() { node.str_attr(attr::RAW) } else { Some(node.text.as_str()) };
-    let detail = raw.filter(|raw| raw.len() <= MAX_NOTICE_BYTES)
-        .and_then(|raw| serde_json::from_str::<NoticeMessage<'_>>(raw).ok())
-        .and_then(|notice| metadata(&notice.message));
-    Some((label, detail))
+fn notice_kind(node: &Node) -> Option<&str> {
+    let kind = node.str_attr(attr::TYPE)?;
+    matches!((node.str_attr(attr::HARNESS)?, kind),
+        ("codex" | "claude-code" | "acp" | "opencode" | "omp2", "error")
+        | ("omp", "prompt_error" | "notice")).then_some(kind)
+}
+
+fn notice_detail(node: &Node, kind: &str) -> Option<String> {
+    if kind == "error" { return metadata(&node.text); }
+    let raw = if node.text.is_empty() { node.str_attr(attr::RAW)? } else { &node.text };
+    if raw.len() > MAX_NOTICE_BYTES { return None; }
+    let notice: NoticeMessage<'_> = serde_json::from_str(raw).ok()?;
+    metadata(&notice.message)
 }
 
 fn nesting(dom: &Dom, node: &Node, chat: &mut Option<NodeId>) -> (Option<String>, Vec<String>) {
@@ -307,7 +308,9 @@ impl<'a> Projection<'a> {
                 (RowKind::Decision, label, node.str_attr(attr::TITLE).and_then(metadata), None)
             }
             E::Ext => {
-                let (label, detail) = notice(node)?;
+                let kind = notice_kind(node)?;
+                let label = if kind == "notice" { "Session notice" } else { "Session error" };
+                let detail = notice_detail(node, kind);
                 let chat = detail.as_ref().map(|_| node.id);
                 (RowKind::Error, label, detail, chat)
             }
@@ -449,7 +452,7 @@ pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUp
         if matches!(node.kind, E::Job | E::Decision) && matches!(change, Change::Link(_))
             || node.kind == E::Message && identity
         {
-            for notice in dom.descendants(id).skip(1).filter(|n| n.kind == E::Ext && Notice::of(n).is_some()) {
+            for notice in dom.descendants(id).skip(1).filter(|n| n.kind == E::Ext && notice_kind(n).is_some()) {
                 changed.entry(notice.id).or_default();
             }
         }
