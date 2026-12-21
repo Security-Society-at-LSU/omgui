@@ -78,10 +78,8 @@ fn check_dev_edges(edges: BTreeMap<String, &Path>, problems: &mut Problems) -> s
         }
         exceptions.insert(edge);
     }
-    for (edge, manifest) in edges {
-        if !exceptions.contains(edge.as_str()) {
-            problems.report(manifest, 1, format!("forbidden dev-edge: {edge}"));
-        }
+    for (edge, manifest) in edges.into_iter().filter(|(edge, _)| !exceptions.contains(edge.as_str())) {
+        problems.report(manifest, 1, format!("forbidden dev-edge: {edge}"));
     }
     Ok(())
 }
@@ -125,20 +123,17 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             {
                 consumers.entry(to).or_default().insert(owner);
             }
-            let policy = rule(source, target);
-            if dep.kind.as_deref() == Some("dev") {
-                if policy == Rule::Private {
-                    problems.report(manifest, 1, format!("forbidden private dev-edge: {from} -> {to}"));
-                } else if policy != Rule::Allowed || target == Root {
+            let dev = dep.kind.as_deref() == Some("dev");
+            if !dev && source != Contract {
+                edges.insert((from, to), manifest);
+            }
+            match (dev, rule(source, target)) {
+                (true, Rule::Private) => problems.report(manifest, 1, format!("forbidden private dev-edge: {from} -> {to}")),
+                (_, Rule::Allowed) if !dev || target != Root => {}
+                (true, _) => {
                     dev_edges.insert(format!("{from} -> {to}"), manifest);
                 }
-            } else {
-                if policy != Rule::Allowed {
-                    problems.report(manifest, 1, format!("forbidden boundary edge: {from} -> {to}"));
-                }
-                if source != Contract {
-                    edges.insert((from, to), manifest);
-                }
+                (false, _) => problems.report(manifest, 1, format!("forbidden boundary edge: {from} -> {to}")),
             }
         }
     }
@@ -153,11 +148,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut allowed = BTreeSet::new();
     let mut previous: Option<&str> = None;
     let raw = std::fs::read_to_string(&path)?;
-    for (index, line) in raw.lines().enumerate() {
-        let entry = line.trim();
-        if entry.is_empty() {
-            continue;
-        }
+    for (index, entry) in raw.lines().map(str::trim).enumerate().filter(|(_, entry)| !entry.is_empty()) {
         let Some(edge @ (from, to)) = entry.split_once(" -> ") else {
             problems.report(&path, index + 1, format!("invalid implementation edge entry: {entry}"));
             continue;
@@ -180,11 +171,9 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         println!("{from} -> {to}");
     }
-    if problems.messages.is_empty() {
-        return Ok(ExitCode::SUCCESS);
-    }
+    let status = if problems.messages.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     for (path, line, message) in problems.messages {
         eprintln!("{}:{line}: {message}", path.display());
     }
-    Ok(ExitCode::FAILURE)
+    Ok(status)
 }

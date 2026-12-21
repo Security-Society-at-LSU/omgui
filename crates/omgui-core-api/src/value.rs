@@ -2,18 +2,11 @@ use crate::NodeId;
 use crate::patch::Attrs;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Value {
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Str(String),
-    Bytes(Vec<u8>),
-    List(Vec<Value>),
-}
-
 macro_rules! variants {
     ($($variant:ident($ty:ty) => $as:ident -> $out:ty, |$v:ident| $get:expr;)*) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        pub enum Value { $($variant($ty)),* }
+
         #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
         pub enum ValueType { $($variant),* }
 

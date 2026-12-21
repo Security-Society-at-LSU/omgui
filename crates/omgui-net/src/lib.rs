@@ -79,7 +79,7 @@ impl Drop for ClientInner {
 }
 
 fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
-    if let Some(name) = frame["event"].as_str().map(str::to_owned) {
+    if let Some(Value::String(name)) = frame.get_mut("event").map(Value::take) {
         let _ = client.events.send(Event { name, data: frame["data"].take() });
     } else if let Some(method) = frame.get("method") {
         let method = method.as_str().unwrap_or_default().to_owned();
@@ -194,10 +194,7 @@ impl NetdClient {
                 handle_frame(inner, frame);
             }
             if let Some(inner) = weak.upgrade() {
-                let pending = std::mem::take(&mut *inner.pending.locked());
-                for tx in pending.into_values() {
-                    let _ = tx.send(fail(Errc::Closed, "control channel closed"));
-                }
+                let _pending = std::mem::take(&mut *inner.pending.locked());
             }
         });
         Ok(client)
@@ -210,7 +207,7 @@ impl NetdClient {
         let pending = scopeguard::guard(id, |id| { self.inner.pending.locked().remove(&id); });
         write_frame(self.inner.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
             .with_context(|| format!("calling {method}"))?;
-        let response = rx.await.map_err(|_| err(Errc::Closed, format!("control channel closed while calling {method}")))?;
+        let response = rx.await.map_err(|_| err(Errc::Closed, "control channel closed"))?;
         scopeguard::ScopeGuard::into_inner(pending);
         serde_json::from_value(response?).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }

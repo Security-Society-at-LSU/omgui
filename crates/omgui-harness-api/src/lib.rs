@@ -77,7 +77,7 @@ pub enum QueueKind {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct BtwTurn {
     pub question: String,
     pub answer: String,
@@ -262,7 +262,7 @@ pub struct TokenUsage {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct SessionStats {
     pub tokens: TokenUsage,
     pub cost: f64,

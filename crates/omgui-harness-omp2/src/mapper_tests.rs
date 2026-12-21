@@ -48,6 +48,9 @@ fn nested_todos_move_and_disappear_as_a_group_among_session_children() {
     assert_eq!(order, [9, 8, 5, 4]);
     assert_eq!(patch(json!([["mv", 7, 1, 3]])), [5, 9, 8, 4]);
     assert_eq!(patch(json!([["rm", 7]])), [5, 4]);
+    let invalid = json!({"kind": "patch@1", "data": {"ops": [["mv", 1, 3, null]]}});
+    assert!(mapper.input(&w, serde_json::from_value(invalid).unwrap()).is_err());
+    assert_eq!(sink.dom().children(root).count(), 2);
 }
 
 #[test]

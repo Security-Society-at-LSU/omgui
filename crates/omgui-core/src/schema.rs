@@ -39,15 +39,12 @@ fn validate_attr(spec: &ElementSpec, name: &str, value: Option<&Value>) -> Resul
         None if spec.open || name.starts_with(EXTENSION_PREFIX) => return Ok(()),
         None => return fail(Errc::InvalidArgument, format!("<{kind}> has no attribute `{name}`")),
     };
-    let Some(value) = value else {
-        return if attr.required { required(kind, name) } else { Ok(()) };
-    };
-    let got = value.value_type();
-    if got != attr.ty {
-        return fail(Errc::InvalidArgument, format!("<{kind} {name}> expects {:?}, got {got:?}", attr.ty));
-    }
     match value {
-        Value::Str(text) if !attr.values.is_empty() && !attr.values.contains(&text.as_str()) => {
+        None if attr.required => required(kind, name),
+        Some(value) if value.value_type() != attr.ty => {
+            fail(Errc::InvalidArgument, format!("<{kind} {name}> expects {:?}, got {:?}", attr.ty, value.value_type()))
+        }
+        Some(Value::Str(text)) if !attr.values.is_empty() && !attr.values.contains(&text.as_str()) => {
             fail(Errc::InvalidArgument, format!("<{kind} {name}> doesn't allow `{text}`"))
         }
         _ => Ok(()),

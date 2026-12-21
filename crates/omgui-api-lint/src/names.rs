@@ -46,12 +46,7 @@ impl Names {
 
     fn collect(&mut self, prefix: &str, tree: &UseTree) {
         let (name, alias) = match tree {
-            UseTree::Group(group) => {
-                for tree in &group.items {
-                    self.collect(prefix, tree);
-                }
-                return;
-            }
+            UseTree::Group(group) => return group.items.iter().for_each(|item| self.collect(prefix, item)),
             UseTree::Path(path) => return self.collect(&format!("{prefix}{}::", path.ident), &path.tree),
             UseTree::Name(name) => (&name.ident, &name.ident),
             UseTree::Rename(rename) => (&rename.ident, &rename.rename),
@@ -63,22 +58,18 @@ impl Names {
     }
 
     pub fn unknown_path(&self, path: &Path, roots: &HashSet<String>) -> Option<String> {
-        let mut segments = path.segments.iter().map(|segment| segment.ident.to_string());
-        let first = segments.next()?;
-        let head = match self.imports.get(&first) {
-            _ if path.leading_colon.is_some() => &first,
-            _ if self.local.contains(&first) => return None,
-            import => import.unwrap_or(&first),
-        };
-        let root = match head.split_once("::") {
-            Some((root, _)) if self.local.contains(root) => return None,
-            Some((root, _)) => root,
-            None if path.segments.len() == 1 => return None,
-            None => head.as_str(),
-        };
-        if roots.contains(root) || matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc") {
-            return None;
+        let mut segments: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if path.leading_colon.is_none() {
+            let first = segments.first_mut()?;
+            if self.local.contains(first) { return None; }
+            if let Some(import) = self.imports.get(first) {
+                first.clone_from(import);
+            }
         }
-        Some(std::iter::once(head.clone()).chain(segments).collect::<Vec<_>>().join("::"))
+        let name = segments.join("::");
+        let (root, _) = name.split_once("::")?;
+        let local = segments[0].contains("::") && self.local.contains(root);
+        let builtin = matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc");
+        (!local && !builtin && !roots.contains(root)).then_some(name)
     }
 }

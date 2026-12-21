@@ -1,9 +1,7 @@
 mod history;
 mod inventory;
 
-use std::fmt;
-use std::path::Path;
-use std::time::Duration;
+use std::{fmt, path::Path, time::Duration};
 
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
@@ -24,10 +22,9 @@ impl ResetTarget {
     }
 
     fn from_credential(provider: &str, credential: &Value) -> Option<Self> {
-        if let Some(id) = credential.as_str().filter(|id| !id.is_empty()) {
-            Some(Self(format!("{provider}/{id}")))
-        } else {
-            credential.as_i64().map(|id| Self(format!("{provider}/{id}")))
+        match credential.as_str() {
+            Some(id) => (!id.is_empty()).then(|| Self(format!("{provider}/{id}"))),
+            None => credential.as_i64().map(|id| Self(format!("{provider}/{id}"))),
         }
     }
 
@@ -50,6 +47,10 @@ pub struct Limit {
     pub resets_at: Option<i64>,
     pub reported_at: Option<i64>,
     pub stale: bool,
+}
+
+fn limit(label: Option<&str>, window: &str, fraction: Option<f32>, reset: &Value, reported_at: Option<i64>) -> Limit {
+    Limit { label: label.unwrap_or("Limit").into(), window: window.into(), fraction, resets_at: reset.as_i64(), reported_at, stale: false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,11 +76,12 @@ pub struct Account {
 
 impl Account {
     pub fn new(source: AccountSource, limits: Vec<Limit>) -> Self {
-        Self::identified(source, limits, account_identity(None, []))
+        Self::identified(source, limits, None, [])
     }
 
-    fn identified(source: AccountSource, limits: Vec<Limit>, (label, email): (String, Option<Email>)) -> Self {
-        Self { label, email, source, reset_target: None, reset_reported_at: None, limits, resets: (0, 0) }
+    fn identified<'a>(source: AccountSource, limits: Vec<Limit>, email: Option<&str>, names: impl IntoIterator<Item = &'a str>) -> Self {
+        let label = email.map(mask_email).unwrap_or_else(|| names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").into());
+        Self { label, email: email.map(|s| Email(s.into())), source, reset_target: None, reset_reported_at: None, limits, resets: (0, 0) }
     }
 }
 
@@ -98,66 +100,66 @@ pub struct Usage {
     pub report_error: Option<String>,
 }
 
+impl Usage {
+    fn add(&mut self, id: &str, service: Option<String>, account: Account) {
+        if let Some(p) = self.providers.iter_mut().find(|p| p.id == id) {
+            p.accounts.push(account);
+        } else {
+            let name = service.filter(|s| display_text(s).is_some()).unwrap_or_else(|| provider_name(id));
+            self.providers.push(Provider { id: id.into(), name, accounts: vec![account], capacity: None });
+        }
+    }
+}
+
 pub fn parse(json: &str) -> Result<Usage, String> {
     let root = decode(json)?;
     if !root["reports"].is_array() && !root["accountsWithoutUsage"].is_array() {
         return Err("omp did not return a usage report.".to_owned());
     }
-    let generated_at = root["generatedAt"].as_i64().unwrap_or_default();
-    let mut providers = Vec::new();
-    let reports = root["reports"].as_array().into_iter().flatten().map(|r| (r, AccountSource::Report));
-    let signed_in = root["accountsWithoutUsage"].as_array().into_iter().flatten().map(|r| (r, AccountSource::SignedIn));
-    for (report, source) in reports.chain(signed_in) {
-        let id = report["provider"].as_str().and_then(display_text).unwrap_or("unknown");
-        let meta = if source == AccountSource::Report { &report["metadata"] } else { report };
-        let mut account = Account::identified(source, Vec::new(), report_identity(meta));
-        account.reset_target = ResetTarget::from_credential(id, &meta["credentialId"]);
-        if source == AccountSource::Report {
-            let reported_at = report["fetchedAt"].as_i64().filter(|&at| at > 0);
-            account.reset_reported_at = if report.get("fetchedAt").is_some() { reported_at } else { (generated_at > 0).then_some(generated_at) };
-            let credits = &report["resetCredits"];
-            account.resets = (credits["availableCount"].as_u64().unwrap_or(0), credits["redeemableCount"].as_u64().unwrap_or(0));
-            account.limits = report["limits"].as_array().into_iter().flatten().map(|l| {
-                let window = l["window"]["id"].as_str().and_then(display_text);
-                let label = l["label"].as_str().and_then(display_text).or(window).unwrap_or("Limit");
-                Limit { label: label.into(), window: window.unwrap_or_default().into(), fraction: used_fraction(&l["amount"]),
-                    resets_at: l["window"]["resetsAt"].as_i64(), reported_at, stale: false }
-            }).collect();
-        }
-        provider_entry(&mut providers, id, None).accounts.push(account);
+    let mut usage = Usage { generated_at: root["generatedAt"].as_i64().unwrap_or_default(), ..Usage::default() };
+    for report in rows(&root["reports"]) {
+        let id = text(&report["provider"]).unwrap_or("unknown");
+        let reported_at = timestamp(&report["fetchedAt"]);
+        let limits = rows(&report["limits"]).map(|l| {
+            let window = text(&l["window"]["id"]);
+            limit(text(&l["label"]).or(window), window.unwrap_or_default(), used_fraction(&l["amount"]), &l["window"]["resetsAt"], reported_at)
+        }).collect();
+        let mut account = report_account(id, &report["metadata"], AccountSource::Report, limits);
+        account.reset_reported_at = timestamp(report.get("fetchedAt").unwrap_or(&root["generatedAt"]));
+        let credits = &report["resetCredits"];
+        account.resets = (credits["availableCount"].as_u64().unwrap_or(0), credits["redeemableCount"].as_u64().unwrap_or(0));
+        usage.add(id, None, account);
     }
-    for p in &mut providers {
-        let Some(windows) = root["capacity"].get(&p.id).and_then(Value::as_array) else { continue };
-        let parts: Vec<String> = windows.iter().filter_map(|w| {
+    for meta in rows(&root["accountsWithoutUsage"]) {
+        let id = text(&meta["provider"]).unwrap_or("unknown");
+        usage.add(id, None, report_account(id, meta, AccountSource::SignedIn, Vec::new()));
+    }
+    for p in &mut usage.providers {
+        let parts: Vec<String> = rows(&root["capacity"][&p.id]).filter_map(|w| {
             let accounts = w["accounts"].as_f64().filter(|n| *n > 0.0)?;
             let used = w["usedAccounts"].as_f64()? / accounts;
-            let meter = w["meter"].as_str().and_then(display_text).map(|m| format!(" {m}")).unwrap_or_default();
-            let window = w["window"].as_str().and_then(display_text).unwrap_or("");
+            let meter = text(&w["meter"]).map(|m| format!(" {m}")).unwrap_or_default();
+            let window = text(&w["window"]).unwrap_or("");
             Some(format!("{window}{meter} {:.0}% used", used * 100.0))
         }).collect();
         p.capacity = (!parts.is_empty()).then(|| parts.join(" · "));
     }
-    Ok(Usage { generated_at, providers, report_error: None })
+    Ok(usage)
 }
 
 fn decode(json: &str) -> Result<Value, String> {
     serde_json::from_str(json).map_err(|error| format!("omp usage printed invalid JSON at line {}, column {}.", error.line(), error.column()))
 }
 
-fn provider_entry<'a>(providers: &'a mut Vec<Provider>, id: &str, service: Option<String>) -> &'a mut Provider {
-    let index = providers.iter().position(|p| p.id == id).unwrap_or_else(|| {
-        let name = service.filter(|s| display_text(s).is_some()).unwrap_or_else(|| provider_name(id));
-        providers.push(Provider { id: id.into(), name, accounts: Vec::new(), capacity: None });
-        providers.len() - 1
-    });
-    &mut providers[index]
-}
+fn rows(v: &Value) -> impl Iterator<Item = &Value> { v.as_array().into_iter().flatten() }
+fn timestamp(v: &Value) -> Option<i64> { v.as_i64().filter(|&at| at > 0) }
+fn text(v: &Value) -> Option<&str> { display_text(v.as_str()?) }
 
 fn display_text(value: &str) -> Option<&str> {
     Some(value.trim()).filter(|text| !text.is_empty() && !text.contains('@') && !text.chars().any(char::is_control))
 }
 
-fn report_identity(meta: &Value) -> (String, Option<Email>) {
+fn report_account(id: &str, meta: &Value, source: AccountSource, limits: Vec<Limit>) -> Account {
     let display = meta["displayName"].as_str();
     let email = meta["email"].as_str().and_then(email_in).or_else(|| display.and_then(email_in));
     let names = [meta["orgName"].as_str(), display].into_iter().flatten().filter(|name| {
@@ -165,14 +167,7 @@ fn report_identity(meta: &Value) -> (String, Option<Email>) {
             .iter().filter_map(|key| meta[*key].as_str()).map(str::trim)
             .any(|secret| !secret.is_empty() && name.contains(secret))
     });
-    account_identity(email, names)
-}
-
-fn account_identity<'a>(email: Option<&str>, names: impl IntoIterator<Item = &'a str>) -> (String, Option<Email>) {
-    if let Some(email) = email {
-        return (mask_email(email), Some(Email(email.to_owned())));
-    }
-    (names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").to_owned(), None)
+    Account { reset_target: ResetTarget::from_credential(id, &meta["credentialId"]), ..Account::identified(source, limits, email, names) }
 }
 
 fn safe_account_name(value: &str) -> Option<&str> {
@@ -201,16 +196,13 @@ fn only<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
 }
 
 fn email_in(value: &str) -> Option<&str> {
-    let addresses = value.split(|c: char| c.is_whitespace()
-        || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | ',' | ';' | ':' | '=' | '·' | '—' | '–' | '|' | '，' | '；'))
-        .map(|part| part.trim_end_matches('.'))
-        .filter(|part| {
-            let Some((local, domain)) = part.split_once('@') else { return false };
-            let non_ascii = |c: char| !c.is_ascii() && !c.is_whitespace() && !c.is_control();
-            !local.is_empty() && local.chars().all(|c| c.is_ascii_alphanumeric() || non_ascii(c) || ".!#$%&'*+-/=?^_`{}~".contains(c))
-                && domain.split('.').all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || non_ascii(c)))
-        });
-    only(addresses)
+    let address_char = |c: char| c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace() && !c.is_control());
+    let parts = value.split(|c: char| c.is_whitespace() || "<>()[]\",;:=·—–|，；".contains(c));
+    only(parts.map(|part| part.trim_end_matches('.')).filter(|part| {
+        let Some((local, domain)) = part.split_once('@') else { return false };
+        !local.is_empty() && local.chars().all(|c| address_char(c) || ".!#$%&'*+-/=?^_`{}~".contains(c))
+            && domain.split('.').all(|word| !word.is_empty() && word.chars().all(|c| c == '-' || address_char(c)))
+    }))
 }
 
 fn mask_email(email: &str) -> String {
@@ -254,8 +246,7 @@ async fn omp(program: &Path, args: &[String], failure: &str) -> Result<String, S
 }
 
 pub async fn fetch_live(program: &Path) -> Result<Usage, String> {
-    let json = omp(program, &["usage".into(), "--json".into()], "Could not read usage from omp.").await?;
-    parse(&json)
+    parse(&omp(program, &["usage".into(), "--json".into()], "Could not read usage from omp.").await?)
 }
 
 pub async fn redeem_reset(program: &Path, target: &ResetTarget) -> Result<(), String> {

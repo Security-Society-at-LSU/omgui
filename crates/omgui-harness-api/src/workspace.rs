@@ -23,7 +23,6 @@ pub enum QueuedDelivery { Sent, Withdrawn }
 pub enum PromptMode { Steer { turn: Option<NodeId> }, Queue }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct BtwSnapshot {
     pub available: bool,
     pub bound: bool,
@@ -33,7 +32,6 @@ pub struct BtwSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct RewindResult {
     pub status: String,
     pub draft: Option<String>,
@@ -55,7 +53,7 @@ pub enum Selection {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct LaunchChoices {
     pub model: Option<String>,
     pub role: Option<String>,

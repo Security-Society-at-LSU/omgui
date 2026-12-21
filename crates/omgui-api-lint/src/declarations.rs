@@ -1,11 +1,10 @@
 use crate::{Package, Problems, names::Names};
 use proc_macro2::Span;
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, Item, Lit, Meta, TraitItem, Visibility};
+use syn::{Expr, ExprLit, Item, Lit, TraitItem, Visibility};
 
 pub fn check(package: &Package, problems: &mut Problems) {
     let roots = package.dependencies.iter().filter(|dep| dep.kind.is_none())
@@ -41,7 +40,7 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn file(&mut self, path: &Path, directory: &Path) {
-        let source = match fs::read_to_string(path) {
+        let source = match std::fs::read_to_string(path) {
             Ok(source) => source,
             Err(error) => return self.problems.report(path, 1, error.to_string()),
         };
@@ -62,15 +61,11 @@ impl Checker<'_> {
                 self.generics.clear();
                 continue;
             };
-            if let Some(token) = module.unsafety {
-                self.reject(token.span, "unsafe is forbidden");
-            }
-            let name = module.ident.to_string();
-            let child = directory.join(name.trim_start_matches("r#"));
+            self.check_unsafe(module.unsafety, "unsafe is forbidden");
+            let child = directory.join(module.ident.to_string().trim_start_matches("r#"));
             let custom = module.attrs.iter().find_map(|attr| {
-                let Meta::NameValue(value) = &attr.meta else { return None };
-                let Expr::Lit(expr) = &value.value else { return None };
-                let Lit::Str(path) = &expr.lit else { return None };
+                let value = attr.meta.require_name_value().ok()?;
+                let Expr::Lit(ExprLit { lit: Lit::Str(path), .. }) = &value.value else { return None };
                 value.path.is_ident("path").then(|| attr_dir.join(path.value()))
             });
             if let Some((_, items)) = &module.content {
@@ -78,10 +73,9 @@ impl Checker<'_> {
                 self.module(items, dir, dir);
             } else if let Some(path) = custom {
                 self.file(&path, path.parent().unwrap());
-            } else if child.with_extension("rs").exists() {
-                self.file(&child.with_extension("rs"), &child);
             } else {
-                self.file(&child.join("mod.rs"), &child);
+                let path = child.with_extension("rs");
+                self.file(&if path.exists() { path } else { child.join("mod.rs") }, &child);
             }
         }
         self.scopes.pop();
@@ -91,18 +85,23 @@ impl Checker<'_> {
         self.problems.report(self.sources.last().unwrap(), span.start().line, message);
     }
 
+    fn check_unsafe(&mut self, token: Option<syn::token::Unsafe>, message: &str) {
+        if let Some(token) = token {
+            self.reject(token.span, message);
+        }
+    }
+
     fn check_path(&mut self, path: &syn::Path) {
         let root = &path.segments[0].ident;
-        if !self.generics.contains(root)
-            && let Some(name) = self.scopes.last().unwrap().unknown_path(path, &self.roots)
-        {
+        if self.generics.contains(root) { return; }
+        if let Some(name) = self.scopes.last().unwrap().unknown_path(path, &self.roots) {
             self.reject(root.span(), format!("type path {name} is outside this crate and its declared dependencies"));
         }
     }
 }
 
-impl<'ast> Visit<'ast> for Checker<'_> {
-    fn visit_item(&mut self, item: &'ast Item) {
+impl Visit<'_> for Checker<'_> {
+    fn visit_item(&mut self, item: &Item) {
         let message = match item {
             Item::Trait(t) if t.unsafety.is_some() => "unsafe traits are forbidden",
             Item::Use(i) if !matches!(i.vis, Visibility::Public(_)) => return,
@@ -120,49 +119,45 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         self.reject(item.span(), message);
     }
 
-    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+    fn visit_trait_item(&mut self, item: &TraitItem) {
         match item {
             TraitItem::Fn(_) | TraitItem::Const(_) | TraitItem::Type(_) => visit::visit_trait_item(self, item),
             _ => self.reject(item.span(), "only trait declarations are allowed"),
         }
     }
 
-    fn visit_generics(&mut self, generics: &'ast syn::Generics) {
+    fn visit_generics(&mut self, generics: &syn::Generics) {
         self.generics.extend(generics.type_params().map(|p| p.ident.clone()));
         visit::visit_generics(self, generics);
     }
 
-    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
+    fn visit_type_path(&mut self, ty: &syn::TypePath) {
         if ty.qself.as_ref().is_none_or(|q| q.position > 0) {
             self.check_path(&ty.path);
         }
         visit::visit_type_path(self, ty);
     }
 
-    fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
+    fn visit_trait_bound(&mut self, bound: &syn::TraitBound) {
         self.check_path(&bound.path);
         visit::visit_trait_bound(self, bound);
     }
 
-    fn visit_signature(&mut self, sig: &'ast syn::Signature) {
-        if let Some(token) = sig.unsafety {
-            self.reject(token.span, "unsafe functions and methods are forbidden");
-        }
+    fn visit_signature(&mut self, sig: &syn::Signature) {
+        self.check_unsafe(sig.unsafety, "unsafe functions and methods are forbidden");
         visit::visit_signature(self, sig);
     }
 
-    fn visit_abi(&mut self, abi: &'ast syn::Abi) {
+    fn visit_abi(&mut self, abi: &syn::Abi) {
         self.reject(abi.span(), "extern ABI is forbidden");
     }
 
-    fn visit_type_bare_fn(&mut self, ty: &'ast syn::TypeBareFn) {
-        if let Some(token) = ty.unsafety {
-            self.reject(token.span, "unsafe function types are forbidden");
-        }
+    fn visit_type_bare_fn(&mut self, ty: &syn::TypeBareFn) {
+        self.check_unsafe(ty.unsafety, "unsafe function types are forbidden");
         visit::visit_type_bare_fn(self, ty);
     }
 
-    fn visit_expr_unsafe(&mut self, expr: &'ast syn::ExprUnsafe) {
+    fn visit_expr_unsafe(&mut self, expr: &syn::ExprUnsafe) {
         self.reject(expr.span(), "unsafe blocks are forbidden");
     }
 }

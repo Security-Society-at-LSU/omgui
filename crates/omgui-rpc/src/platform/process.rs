@@ -4,10 +4,8 @@ use crate::rpc::RpcError;
 use omgui_exec::exec::{StderrTail, retry_busy};
 use std::io;
 use std::process::ExitStatus;
-#[cfg(unix)]
-use std::process::Stdio;
-#[cfg(unix)]
-use tokio::process::{Child, Command};
+#[cfg(not(windows))]
+use tokio::process::Child;
 
 #[cfg(target_os = "linux")]
 #[path = "oomd_linux.rs"]
@@ -16,24 +14,19 @@ mod oomd;
 const STDERR_LINES: usize = 64;
 
 pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
-    let program = cmd.command_mut().as_std().get_program().to_string_lossy().into_owned();
-    let error = |err: io::Error| match err.kind() {
-        io::ErrorKind::NotFound => RpcError::NotFound(program),
-        _ => RpcError::Io(err),
-    };
     #[cfg(unix)]
     let guardian = group_guardian(cmd.command_mut())?;
     #[cfg(target_os = "linux")]
     let launched = oomd::now();
-    #[cfg(not(windows))]
-    let inner = proc::spawn(&mut cmd).map_err(error)?;
+    proc::pipe_stdio(cmd.command_mut());
     #[cfg(windows)]
-    let inner = {
-        proc::pipe_stdio(cmd.command_mut());
-        let mut cmd = cmd.wrapped();
-        omgui_workload::process::job_tree(&mut cmd);
-        retry_busy(|| cmd.spawn()).map_err(error)?
-    };
+    let mut cmd = cmd.wrapped();
+    #[cfg(windows)]
+    omgui_workload::process::job_tree(&mut cmd);
+    let inner = retry_busy(|| cmd.spawn()).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => RpcError::NotFound(cmd.command_mut().as_std().get_program().to_string_lossy().into_owned()),
+        _ => RpcError::Io(err),
+    })?;
     let mut child = RpcChild {
         #[cfg(target_os = "linux")]
         workload: inner.id().and_then(|pid| oomd::Workload::capture(pid, launched)),
@@ -63,25 +56,25 @@ pub struct RpcChild {
 }
 
 impl RpcChild {
+    #[cfg(windows)]
+    fn leader(&mut self) -> &mut dyn process_wrap::tokio::ChildWrapper { self.inner.inner_mut() }
+
+    #[cfg(not(windows))]
+    fn leader(&mut self) -> &mut Child { &mut self.inner }
+
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(not(windows))]
-        {
-            let status = self.inner.wait().await?;
-            #[cfg(target_os = "linux")]
-            if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
-                && let Some(workload) = &mut self.workload {
-                workload.killed();
-            }
-            #[cfg(unix)]
-            let _ = self.guardian.wait().await;
-            Ok(status)
-        }
+        let status = self.leader().wait().await;
         #[cfg(windows)]
-        {
-            let status = self.inner.inner_mut().wait().await;
-            let _ = self.inner.start_kill();
-            status
+        let _ = self.inner.start_kill();
+        let status = status?;
+        #[cfg(target_os = "linux")]
+        if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
+            && let Some(workload) = &mut self.workload {
+            workload.killed();
         }
+        #[cfg(unix)]
+        let _ = self.guardian.wait().await;
+        Ok(status)
     }
 
     pub fn stop(&mut self) {
@@ -89,11 +82,7 @@ impl RpcChild {
     }
 
     pub(crate) fn stop_for(&mut self, cause: ExitCause) {
-        #[cfg(windows)]
-        let status = self.inner.inner_mut().try_wait();
-        #[cfg(not(windows))]
-        let status = self.inner.try_wait();
-        if matches!(status, Ok(Some(_))) { return; }
+        if let Ok(Some(_)) = self.leader().try_wait() { return; }
         self.stop.get_or_insert(cause);
         #[cfg(unix)]
         drop(self.guardian.stdin.take());
@@ -115,8 +104,9 @@ impl RpcChild {
 }
 
 #[cfg(unix)]
-fn group_guardian(child: &mut Command) -> io::Result<Child> {
-    let mut command = Command::new("/bin/sh");
+fn group_guardian(child: &mut tokio::process::Command) -> io::Result<Child> {
+    use std::process::Stdio;
+    let mut command = tokio::process::Command::new("/bin/sh");
     command.args(["-c", "read -r owner; kill -KILL 0"])
         .env_clear().current_dir("/").process_group(0)
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());

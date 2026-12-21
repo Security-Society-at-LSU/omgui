@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::{DecisionKind, DecisionStatus, Dom, Draft, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, Value, answer, attr, writer::DomWriter};
 use omgui_harness_api::*;
-use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, LevelStatus, SessionConfig};
+use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig};
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_util_api::{LockExt, error::{Errc, Result, err, fail}, time::now_ms};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
@@ -93,12 +93,7 @@ impl Adapter for ScriptedAdapter {
     fn delegation_access(&self) -> &'static [AccessLevel] { self.delegation_access }
 
     fn delegation_support(&self) -> DelegationSupport {
-        if let Some(support) = &self.delegation_support { return support.clone(); }
-        DelegationSupport(AccessLevel::ALL.map(|level| if self.delegation_access.contains(&level) {
-            LevelStatus::Verified
-        } else {
-            LevelStatus::Unsupported { reason: "not supported".into() }
-        }))
+        self.delegation_support.clone().unwrap_or_else(|| DelegationSupport::from_levels(self.delegation_access))
     }
 
     fn launch_review(&self, _cwd: &std::path::Path) -> Result<Vec<LaunchReviewFile>> { Ok(self.launch_review.clone()) }

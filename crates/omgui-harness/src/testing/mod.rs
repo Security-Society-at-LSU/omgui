@@ -28,11 +28,7 @@ impl PatchSink for WatchSink {
 impl WatchSink {
     pub async fn until(&self, what: &str, done: impl Fn(&Dom) -> bool) {
         let mut seq = self.seq.subscribe();
-        let wait = async {
-            while !self.inner.with_dom(&done) {
-                seq.changed().await.expect("the sender lives in self");
-            }
-        };
+        let wait = seq.wait_for(|_| self.inner.with_dom(&done));
         if tokio::time::timeout(Duration::from_secs(20), wait).await.is_err() {
             panic!("timed out waiting for {what}:\n{}", self.inner.with_dom(omgui_core::xml::to_string));
         }

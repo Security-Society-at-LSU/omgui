@@ -39,10 +39,8 @@ pub enum RpcError {
 
 impl RpcError {
     pub fn code(&self) -> Option<&str> {
-        match self {
-            RpcError::Command { code, .. } => code.as_deref(),
-            _ => None,
-        }
+        let Self::Command { code, .. } = self else { return None };
+        code.as_deref()
     }
 
     pub fn errc(&self) -> Errc {
@@ -71,17 +69,16 @@ impl From<RpcError> for Error {
 
 fn exit_reason(status: Option<&ExitStatus>, stream_failure: Option<&str>, cause: ExitCause) -> String {
     let detail = match cause {
-        ExitCause::Other => "the harness exited",
+        ExitCause::Other => stream_failure.unwrap_or("the harness exited"),
         ExitCause::AppShutdown => "OMGUI requested harness shutdown",
         ExitCause::StreamCleanup => "OMGUI stopped the harness after an RPC stream failure",
         ExitCause::UnknownKill => "the harness received SIGKILL from an unknown source",
         ExitCause::KernelOomInGroup => "the harness received SIGKILL from an unknown source; the kernel recorded an OOM kill in this workload since launch",
         ExitCause::SystemdOomd => "systemd-oomd killed this workload under memory pressure (SIGKILL)",
     };
-    let text = match (stream_failure, cause) {
-        (Some(failure), ExitCause::Other) => failure,
-        (Some(failure), _) => &format!("{detail}: {failure}"),
-        (None, _) => detail,
+    let text = match stream_failure {
+        Some(failure) if cause != ExitCause::Other => &format!("{detail}: {failure}"),
+        _ => detail,
     };
     match status {
         Some(status) => format!("{text} ({status})"),
@@ -94,10 +91,8 @@ pub fn startup_error(harness: &str, stage: &str, error: RpcError) -> Error {
     let detail = match &error {
         RpcError::NotFound(_) => "the executable was not found".to_owned(),
         RpcError::Io(io) => format!("i/o failed ({:?})", io.kind()),
-        RpcError::Exited { status, stream_failure: None, cause: ExitCause::Other, .. } => match status {
-            Some(status) => format!("it exited ({status})"),
-            None => "it exited".to_owned(),
-        },
+        RpcError::Exited { status, stream_failure: None, cause: ExitCause::Other, .. } =>
+            status.map_or_else(|| "it exited".to_owned(), |s| format!("it exited ({s})")),
         RpcError::Exited { status, stream_failure, cause, .. } => exit_reason(status.as_ref(), stream_failure.as_deref(), *cause),
         RpcError::Version { offered, min, max } => format!("it offers RPC protocol versions {offered:?} but this client supports {min}..={max}"),
         RpcError::StartTimeout(timeout) => format!("it did not answer within {timeout:?}"),
@@ -201,27 +196,11 @@ impl Exit {
 }
 
 #[derive(Default)]
-enum ExitState {
-    #[default]
-    Running,
-    Draining,
-    Exited(Arc<Exit>),
-}
-
-impl ExitState {
-    fn error(&self) -> RpcError {
-        match self {
-            Self::Exited(exit) => exit.error(),
-            _ => RpcError::Closed,
-        }
-    }
-}
-
-#[derive(Default)]
 struct State {
     pending: HashMap<String, Option<oneshot::Sender<Result<Json>>>>,
     tasks: HashMap<Json, AbortHandle>,
-    exit: ExitState,
+    exit: Option<Arc<Exit>>,
+    draining: bool,
 }
 
 struct Core<F> {
@@ -260,14 +239,14 @@ impl<F: Framing> Core<F> {
         let (tx, rx) = oneshot::channel();
         let send = {
             let mut state = self.state.locked();
-            if let ExitState::Exited(exit) = &state.exit {
+            if let Some(exit) = &state.exit {
                 return Err(exit.error());
             }
             let std::collections::hash_map::Entry::Vacant(slot) = state.pending.entry(key.clone()) else {
                 return Err(RpcError::Protocol("duplicate outgoing request ID".to_owned()));
             };
             slot.insert(Some(tx));
-            matches!(state.exit, ExitState::Running)
+            !state.draining
         };
         let pending = scopeguard::guard(Arc::downgrade(self), move |core| {
             if let Some(core) = core.upgrade() {
@@ -276,9 +255,10 @@ impl<F: Framing> Core<F> {
         });
         if send {
             let line = self.encode(&self.framing.request(&id, method, params), true)?;
-            self.enqueue(line, || match &self.state.locked().exit {
-                ExitState::Draining => Ok(()),
-                exit => Err(exit.error()),
+            self.enqueue(line, || match &*self.state.locked() {
+                State { exit: Some(exit), .. } => Err(exit.error()),
+                State { draining: true, .. } => Ok(()),
+                _ => Err(RpcError::Closed),
             })?;
         }
         Ok(async move {
@@ -289,7 +269,7 @@ impl<F: Framing> Core<F> {
     }
 
     fn gone(&self) -> RpcError {
-        self.state.locked().exit.error()
+        self.state.locked().exit.as_deref().map_or(RpcError::Closed, Exit::error)
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -363,7 +343,7 @@ impl<F: Framing> Core<F> {
     fn exited(&self, exit: &Arc<Exit>) {
         {
             let mut state = self.state.locked();
-            state.exit = ExitState::Exited(exit.clone());
+            state.exit = Some(exit.clone());
             for tx in state.pending.drain().filter_map(|(_, tx)| tx) {
                 let _ = tx.send(Err(exit.error()));
             }
@@ -396,7 +376,7 @@ async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
 ) -> Arc<Exit> {
     let (status, stream_failure, cause) = wait_with_writer(writer, async {
         let outcome = status.await;
-        core.state.locked().exit = ExitState::Draining;
+        core.state.locked().draining = true;
         outcome
     }).await;
     let (stderr, cause) = tokio::join!(stderr, cause);
@@ -406,22 +386,6 @@ async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
 }
 
 const STREAM_EXIT_GRACE: Duration = Duration::from_millis(150);
-
-async fn reap_broken_stream(
-    child: &mut proc::RpcChild, kill: &mut watch::Receiver<()>, failure: &mut Option<String>,
-) -> (std::io::Result<ExitStatus>, bool) {
-    let cause = tokio::select! {
-        biased;
-        _ = kill.changed() => ExitCause::AppShutdown,
-        status = child.wait() => return (status, true),
-        () = tokio::time::sleep(STREAM_EXIT_GRACE) => ExitCause::StreamCleanup,
-    };
-    if cause == ExitCause::StreamCleanup && failure.is_none() {
-        *failure = Some("the harness output stream closed".into());
-    }
-    child.stop_for(cause);
-    (child.wait().await, false)
-}
 
 impl<F: Framing> StdioRpc<F> {
     pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>) -> Result<Self> {
@@ -458,7 +422,7 @@ impl<F: Framing> StdioRpc<F> {
             let writer = async move {
                 while let Some(line) = lines.recv().await {
                     if let Err(error) = async { stdin.write_all(&line).await?; stdin.flush().await }.await {
-                        state.locked().exit = ExitState::Draining;
+                        state.locked().draining = true;
                         let _ = stdin_failed.send(format!("writing to the harness input failed ({:?})", error.kind()));
                         return;
                     }
@@ -479,35 +443,42 @@ impl<F: Framing> StdioRpc<F> {
                 };
                 tokio::pin!(read);
                 let mut failure = None;
-                let (status, drain) = tokio::select! {
+                let mut read_done = false;
+                let broken_stream = async {
+                    failure = tokio::select! {
+                        biased;
+                        Ok(error) = stdin_failure => Some(error),
+                        error = &mut read => {
+                            read_done = true;
+                            error
+                        }
+                    };
+                    tokio::time::sleep(STREAM_EXIT_GRACE).await;
+                    failure.get_or_insert_with(|| "the harness output stream closed".into());
+                };
+                let status = tokio::select! {
                     biased;
                     _ = kill_rx.changed() => {
                         child.stop();
-                        (child.wait().await, false)
+                        child.wait().await
                     }
-                    status = child.wait() => (status, true),
-                    Ok(error) = stdin_failure => {
-                        failure = Some(error);
-                        reap_broken_stream(&mut child, &mut kill_rx, &mut failure).await
-                    }
-                    error = &mut read => {
-                        failure = error;
-                        (reap_broken_stream(&mut child, &mut kill_rx, &mut failure).await.0, false)
-                    }
-                };
-                if drain {
-                    tokio::select! {
-                        biased;
-                        _ = kill_rx.changed() => {}
-                        result = tokio::time::timeout(STREAM_EXIT_GRACE, &mut read) => {
-                            if let Ok(error) = result { failure = failure.or(error); }
+                    status = child.wait() => {
+                        if !read_done {
+                            tokio::select! {
+                                biased;
+                                _ = kill_rx.changed() => {}
+                                result = tokio::time::timeout(STREAM_EXIT_GRACE, &mut read) => failure = failure.or(result.ok().flatten()),
+                            }
                         }
+                        status
                     }
-                }
-                let (status, failure) = match status {
-                    Ok(status) => (Some(status), failure),
-                    Err(error) => (None, failure.or_else(|| Some(format!("waiting for the harness process failed ({:?})", error.kind())))),
-                };
+                    () = broken_stream => {
+                        child.stop_for(ExitCause::StreamCleanup);
+                        child.wait().await
+                    }
+                }.inspect_err(|error| {
+                    failure.get_or_insert_with(|| format!("waiting for the harness process failed ({:?})", error.kind()));
+                }).ok();
                 let closing = core.out.locked().is_none();
                 (status, failure, child.cause(status, closing))
             };
@@ -551,12 +522,12 @@ impl<F: Framing> StdioRpc<F> {
     }
 
     pub fn has_exited(&self) -> bool {
-        matches!(self.core.state.locked().exit, ExitState::Exited(_))
+        self.core.state.locked().exit.is_some()
     }
 
     pub fn disconnect_reason(&self) -> Option<String> {
         let state = self.core.state.locked();
-        let ExitState::Exited(exit) = &state.exit else { return None };
+        let exit = state.exit.as_ref()?;
         Some(exit_reason(exit.status.as_ref(), exit.stream_failure.as_deref(), exit.cause))
     }
 
@@ -575,10 +546,7 @@ impl<F: Framing> StdioRpc<F> {
             self.kill();
             self.kill.closed().await;
         }
-        match &self.core.state.locked().exit {
-            ExitState::Exited(exit) => exit.status,
-            _ => None,
-        }
+        self.core.state.locked().exit.as_ref()?.status
     }
 }
 

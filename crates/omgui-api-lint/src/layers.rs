@@ -53,14 +53,12 @@ pub(super) fn rule(from: Layer<'_>, to: Layer<'_>) -> Rule {
     use Layer::*;
     use Rule::*;
     match (from, to) {
-        (_, Unknown) => Forbidden,
-        (Root, _) => Allowed,
+        (Root, target) if target != Unknown => Allowed,
         (Domain(owner) | Driver(owner) | Binding(owner) | Internal(owner), Internal(target)) if owner == target => Allowed,
         (_, Internal(_)) => Private,
         (Unknown, _) => Forbidden,
         (_, Contract) => Allowed,
-        (Contract, _) => Forbidden,
-        (_, Primitive) => Allowed,
+        (_, Primitive) if from != Contract => Allowed,
         (Domain("providers") | Driver(_) | Internal("providers"), Driver(_)) => Private,
         (Domain("providers"), Domain("providers")) => Forbidden,
         (Domain(owner) | Binding(owner), Domain(target)) if owner == target => Allowed,

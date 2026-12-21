@@ -25,7 +25,7 @@ impl LoginStrategy<mpsc::Receiver<LoginControl>, mpsc::Sender<LoginUpdate>> for 
                         for update in lines.push(chunk.as_deref().unwrap_or("\n")) {
                             if updates.send(update).await.is_err() { return; }
                         }
-                        if chunk.is_none() { break lines.exit(child.wait().await); }
+                        if chunk.is_none() { break child.wait().await.map(|status| lines.exit(status)); }
                     }
                     Some(control) = controls.recv() => match control {
                         LoginControl::SubmitInput(text) => {
@@ -33,14 +33,11 @@ impl LoginStrategy<mpsc::Receiver<LoginControl>, mpsc::Sender<LoginUpdate>> for 
                             let line = format!("{}\n", text.trim_end_matches(['\r', '\n']));
                             if pipe.write_all(line.as_bytes()).await.is_err() || pipe.flush().await.is_err() { child.stdin = None; }
                         }
-                        LoginControl::Cancel => break match child.kill().await {
-                            Ok(()) => LoginUpdate::Cancelled,
-                            Err(err) => LoginUpdate::Failed(err.to_string()),
-                        },
+                        LoginControl::Cancel => break child.kill().await.map(|()| LoginUpdate::Cancelled),
                     }
                 }
             };
-            let _ = updates.send(update).await;
+            let _ = updates.send(update.unwrap_or_else(|err| LoginUpdate::Failed(err.to_string()))).await;
         })
     }
 }
@@ -83,15 +80,14 @@ impl LoginOutput {
         updates
     }
 
-    fn exit(self, status: std::io::Result<std::process::ExitStatus>) -> LoginUpdate {
-        match status.map(|status| status.code()) {
-            Ok(Some(0)) => LoginUpdate::Succeeded { account: None },
-            Ok(Some(code)) => LoginUpdate::Failed(match self.last {
+    fn exit(self, status: std::process::ExitStatus) -> LoginUpdate {
+        match status.code() {
+            Some(0) => LoginUpdate::Succeeded { account: None },
+            Some(code) => LoginUpdate::Failed(match self.last {
                 Some(line) => format!("login exited with code {code}: {line}"),
                 None => format!("login exited with code {code}"),
             }),
-            Ok(None) => LoginUpdate::Failed("login was stopped".to_owned()),
-            Err(err) => LoginUpdate::Failed(err.to_string()),
+            None => LoginUpdate::Failed("login was stopped".to_owned()),
         }
     }
 }

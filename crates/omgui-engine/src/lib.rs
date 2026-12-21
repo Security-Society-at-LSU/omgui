@@ -5,7 +5,7 @@ use omgui_core::MemorySink;
 use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, attr, writer::DomWriter};
 use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_harness_runtime::qualification::{self, Qualification};
-use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, LevelStatus, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
+use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
 use omgui_rpc::rpc::{self, Framing, Inbound, RpcError, StdioRpc, Writer};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, err, fail};
@@ -157,14 +157,18 @@ impl<M: Send + 'static> Shared<M> {
                 (Out::Answer(_), None) => fail(Errc::Internal, "an answer outside a request"),
             }));
         let Err(error) = result else { return };
-        if !matches!(error.code, Errc::Parse | Errc::Protocol) {
-            return report(Err(error), self.dialect.harness);
-        }
+        let kind = match error.code {
+            Errc::Parse => "unparsed",
+            Errc::Protocol => "untranslated",
+            _ => return report(Err(error), self.dialect.harness),
+        };
         let answered = request.map_or(Ok(()), |(id, method)| {
             let refusal = self.dialect.framing.response(id.clone(), method, Err(RpcError::Protocol(error.message.clone())));
             self.writer.send(&refusal).map_err(Error::from)
         });
-        report(answered.and(self.keep(raw, &error)), self.dialect.harness);
+        let attrs = [(attr::HARNESS, self.dialect.harness), (attr::TYPE, kind), ("x-error", error.message.as_str())];
+        let kept = self.with(|m, w| w.insert((self.dialect.ledger)(m).session, ElementKind::Ext, attrs, raw.to_string()).map(drop));
+        report(answered.and(kept), self.dialect.harness);
     }
 
     fn answer(&self, id: Json, method: String, reply: Reply) {
@@ -175,13 +179,6 @@ impl<M: Send + 'static> Shared<M> {
                 tracing::warn!(%error, method, "couldn't answer the harness");
             }
         });
-    }
-
-    fn keep(&self, frame: &Json, error: &Error) -> Result<()> {
-        let kind = if error.code == Errc::Parse { "unparsed" } else { "untranslated" };
-        let attrs = [(attr::HARNESS, self.dialect.harness), (attr::TYPE, kind), ("x-error", error.message.as_str())];
-        let ledger = self.dialect.ledger;
-        self.with(|m, w| w.insert(ledger(m).session, ElementKind::Ext, attrs, frame.to_string()).map(drop))
     }
 
     fn close(&self) {
@@ -262,13 +259,10 @@ impl<M: Send + 'static> Engine<M> {
     pub fn record_qualification(&self, info: &Json) -> (Qualification, Option<DelegationSupport>) {
         let Shared { dialect, executable, hooks, delegation, .. } = &*self.shared;
         let (qualification, support) = match hooks {
-            Some(hooks) => (hooks.qualify(executable, info), Some(hooks.support(executable, info))),
-            None => {
-                let qualification = dialect.qualify.and_then(|f| f(executable, info))
-                    .unwrap_or_else(|| Qualification::Unavailable("target_access_unsupported".into()));
-                (qualification, dialect.support.map(|f| f(executable, info)))
-            }
+            Some(hooks) => (Some(hooks.qualify(executable, info)), Some(hooks.support(executable, info))),
+            None => (dialect.qualify.and_then(|f| f(executable, info)), dialect.support.map(|f| f(executable, info))),
         };
+        let qualification = qualification.unwrap_or_else(|| Qualification::Unavailable("target_access_unsupported".into()));
         *delegation.locked() = Delegation { qualification: Some(qualification.clone()), support: support.clone() };
         (qualification, support)
     }
@@ -539,12 +533,7 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
         if self.probes_support() {
             return DelegationSupport::unsupported("not probed");
         }
-        let levels = self.delegation_access();
-        DelegationSupport(AccessLevel::ALL.map(|level| if levels.contains(&level) {
-            LevelStatus::Verified
-        } else {
-            LevelStatus::Unsupported { reason: "not supported".into() }
-        }))
+        DelegationSupport::from_levels(self.delegation_access())
     }
 
     fn delegation_reason(&self) -> Option<String> {

@@ -1,19 +1,17 @@
-use std::path::Path;
-
 use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_project_files::{inspect, search};
 
 #[napi]
 async fn project_files(root: String, segments: Vec<String>, read: bool) -> Result<String> {
-    tokio::task::spawn_blocking(move || inspect(Path::new(&root), &segments, read)).await
+    tokio::task::spawn_blocking(move || inspect(root.as_ref(), &segments, read)).await
         .map_err(|_| Error::from_reason("Could not inspect project files"))?
         .ok_or_else(|| Error::from_reason("Invalid project file path"))
 }
 
 #[napi]
 async fn search_project_files(root: String, query: String) -> Result<String> {
-    tokio::task::spawn_blocking(move || search(Path::new(&root), &query)).await
+    tokio::task::spawn_blocking(move || search(root.as_ref(), &query)).await
         .map_err(|_| Error::from_reason("Could not search project files"))?
         .ok_or_else(|| Error::from_reason("Invalid project file search query"))
 }

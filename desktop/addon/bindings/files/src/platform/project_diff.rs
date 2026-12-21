@@ -105,33 +105,29 @@ impl DiffProjectRoot {
 
 #[napi]
 pub fn open_diff_project_root(root: String) -> Result<DiffProjectRoot> {
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        let root = Root::open(root.as_ref())
-            .map_err(|error| Error::from_reason(format!("Could not open the project without redirects: {error}")))?;
-        Ok(DiffProjectRoot { root: Some(root) })
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let _ = root;
-        Err(Error::from_reason("Project diff is only supported on Linux and Windows."))
+    cfg_select! {
+        any(target_os = "linux", windows) => Root::open(root.as_ref())
+            .map(|root| DiffProjectRoot { root: Some(root) })
+            .map_err(|error| Error::from_reason(format!("Could not open the project without redirects: {error}"))),
+        _ => {
+            let _ = root;
+            Err(Error::from_reason("Project diff is only supported on Linux and Windows."))
+        }
     }
 }
 
 #[napi]
 pub fn link_diff_project_file(fd: i32, target: String) -> Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        match linkat(CWD, format!("/proc/self/fd/{fd}"), CWD, target, AtFlags::SYMLINK_FOLLOW) {
+    cfg_select! {
+        target_os = "linux" => match linkat(CWD, format!("/proc/self/fd/{fd}"), CWD, target, AtFlags::SYMLINK_FOLLOW) {
             Ok(()) => Ok(true),
             Err(rustix::io::Errno::XDEV | rustix::io::Errno::PERM | rustix::io::Errno::OPNOTSUPP) => Ok(false),
             Err(error) => Err(Error::from_reason(format!("Could not create the Git diff snapshot: {error}"))),
+        },
+        _ => {
+            let _ = (fd, target);
+            Err(Error::from_reason("Project diff is only supported on Linux."))
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (fd, target);
-        Err(Error::from_reason("Project diff is only supported on Linux."))
     }
 }
 

@@ -46,10 +46,9 @@ impl DomEdit for Dom {
                 }
                 stack.push(*child);
             }
-            let activity = activity_of(node, dom.root);
-            update_activity(&mut dom, parent, activity, Change::Restore);
+            update_activity(activity_of(node, dom.root), Change::Restore, &mut dom);
         }
-        if let Some(lost) = dom.nodes.keys().find(|id| !seen.contains(id)) {
+        if seen.len() != dom.len() && let Some(lost) = dom.nodes.keys().find(|id| !seen.contains(id)) {
             return corrupt(format!("node {lost} can't be reached from the root"));
         }
         if next_id <= max {
@@ -90,7 +89,7 @@ impl DomEdit for Dom {
                 let node = Node { id, kind, parent, children: Vec::new(), attrs, text, created: patch.ts };
                 let activity = activity_of(&node, self.root);
                 self.nodes.insert(id, node);
-                update_activity(self, id, activity, Change::Add);
+                update_activity(activity, Change::Add, self);
                 self.last_id = id.0;
             }
             Op::Set { name, value } => {
@@ -105,8 +104,8 @@ impl DomEdit for Dom {
                 if let Some(previous) = previous {
                     let current = activity_of(node, self.root);
                     if current != previous {
-                        update_activity(self, id, previous, Change::Remove);
-                        update_activity(self, id, current, Change::Add);
+                        update_activity(previous, Change::Remove, self);
+                        update_activity(current, Change::Add, self);
                     }
                 }
             }
@@ -116,8 +115,7 @@ impl DomEdit for Dom {
                 let doomed: Vec<NodeId> = self.descendants(id).map(|n| n.id).collect();
                 for gone in doomed {
                     let node = self.nodes.remove(&gone).expect("descendant");
-                    let activity = activity_of(&node, self.root);
-                    update_activity(self, gone, activity, Change::Remove);
+                    update_activity(activity_of(&node, self.root), Change::Remove, self);
                 }
                 match self.nodes.get_mut(&parent) {
                     Some(node) => node.children.retain(|c| *c != id),
@@ -160,23 +158,23 @@ impl DomEdit for Dom {
     }
 }
 
+#[derive(PartialEq)]
+enum Activity { Idle, OpenTurn, RunningShell, Waiting(NodeId) }
+
 fn activity_of(node: &Node, root: Option<NodeId>) -> Activity {
     match node.kind {
         ElementKind::Turn if node.is_open_turn() => Activity::OpenTurn,
-        ElementKind::Decision if node.is_waiting_decision() => Activity::Waiting,
+        ElementKind::Decision if node.is_waiting_decision() => Activity::Waiting(node.id),
         ElementKind::Job if Some(node.parent) == root
             && node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str())
             && node.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str()) => Activity::RunningShell,
-        _ => Activity::None,
+        _ => Activity::Idle,
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Activity { None, OpenTurn, RunningShell, Waiting }
-
 enum Change { Restore, Add, Remove }
 
-fn update_activity(dom: &mut Dom, id: NodeId, activity: Activity, change: Change) {
+fn update_activity(activity: Activity, change: Change, dom: &mut Dom) {
     let count = |n: &mut usize| match change {
         Change::Remove => *n -= 1,
         _ => *n += 1,
@@ -184,7 +182,7 @@ fn update_activity(dom: &mut Dom, id: NodeId, activity: Activity, change: Change
     match activity {
         Activity::OpenTurn => count(&mut dom.activity.open_turns),
         Activity::RunningShell => count(&mut dom.activity.running_shells),
-        Activity::Waiting => match change {
+        Activity::Waiting(id) => match change {
             Change::Remove => dom.activity.waiting.retain(|&other| other != id),
             Change::Add if !dom.activity.waiting.is_empty() && dom.root().and_then(|root| root.children.last()) != Some(&id) => {
                 let index = dom.iter().take_while(|node| node.id != id).filter(|node| node.is_waiting_decision()).count();
@@ -192,6 +190,6 @@ fn update_activity(dom: &mut Dom, id: NodeId, activity: Activity, change: Change
             }
             _ => dom.activity.waiting.push(id),
         },
-        Activity::None => {}
+        Activity::Idle => {}
     }
 }

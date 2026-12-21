@@ -144,10 +144,8 @@ async fn workspace(data_dir: String, create: bool) -> Result<Option<(PathBuf, Sl
 
 fn canonical_dir(path: &Path) -> io::Result<PathBuf> {
     match path.canonicalize() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return Err(error); };
-            Ok(canonical_dir(parent)?.join(name))
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            && let (Some(parent), Some(name)) = (path.parent(), path.file_name()) => Ok(canonical_dir(parent)?.join(name)),
         result => result,
     }
 }
