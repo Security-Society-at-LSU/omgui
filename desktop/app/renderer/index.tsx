@@ -477,8 +477,11 @@ function WorkspaceContent() {
   }, [loadPins, loadProjects, reloadFolder, sessionChanges]);
   const [fileViews, setFileView, resetFileViews] = useTileViews<FileView>();
   function openFiles(view: FileView) {
-    setFileView('files', view);
-    workbench.current?.openTile('files');
+    const bench = workbench.current;
+    if (!bench) return;
+    const instance = bench.instanceFor('files');
+    setFileView(instance, view);
+    bench.openTile(instance);
   }
   const applyProfileLayout = useCallback((layout: ProfileLayout) => {
     resetFileViews();
@@ -730,8 +733,11 @@ function WorkspaceContent() {
   };
   const [pluginsRequest, setPluginsRequest] = useState<{project: string}>();
   function openSessionTab(tab: SessionTab) {
-    setSessionTab('session', tab);
-    workbench.current?.openTile('session');
+    const bench = workbench.current;
+    if (!bench) return;
+    const instance = bench.instanceFor('session');
+    setSessionTab(instance, tab);
+    bench.openTile(instance);
   }
   const [peerRequest, setPeerRequest] = useState<{manage: boolean}>();
   function openPeers(manage: boolean) {
