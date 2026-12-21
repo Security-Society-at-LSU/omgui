@@ -48,11 +48,7 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
     let mut traversal_limited = false;
     let mut results_limited = false;
 
-    while let Some(segments) = pending.pop_front() {
-        if remaining == 0 {
-            traversal_limited = true;
-            break;
-        }
+    while remaining > 0 && let Some(segments) = pending.pop_front() {
         let listing = match root.list(&segments, &mut remaining) {
             Ok(listing) => listing,
             Err(_) if segments.is_empty() => return to_json(&SearchResult::Unavailable),
@@ -62,12 +58,12 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
             }
         };
         traversal_limited |= listing.truncated;
-        let mut prefix = segments.join("/");
-        if !prefix.is_empty() {
-            prefix.push('/');
-        }
+        let mut path = segments.join("/");
+        if !path.is_empty() { path.push('/'); }
+        let prefix_len = path.len();
         for Entry { name, kind } in listing.entries {
-            let path = format!("{prefix}{name}");
+            path.truncate(prefix_len);
+            path.push_str(&name);
             if kind == EntryKind::Directory && skip_directory(&name, &path, scope) {
                 continue;
             }
@@ -83,17 +79,22 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
                 child.push(name);
                 pending.push_back(child);
             } else if let Some(rank) = rank(&path, &query) {
-                matches.push((rank, path));
-                if matches.len() > MAX_SEARCH_RESULTS {
-                    results_limited = true;
-                    matches.pop();
+                if matches.len() < MAX_SEARCH_RESULTS {
+                    matches.push((rank, path.clone()));
+                    continue;
+                }
+                results_limited = true;
+                let mut worst = matches.peek_mut().expect("full search heap");
+                if (rank, &path) < (worst.0, &worst.1) {
+                    worst.0 = rank;
+                    worst.1.clone_from(&path);
                 }
             }
         }
     }
 
     let paths = matches.into_sorted_vec().into_iter().map(|(_, path)| path).collect();
-    to_json(&if traversal_limited {
+    to_json(&if traversal_limited || !pending.is_empty() {
         SearchResult::Partial { paths, limit: SearchLimit::Traversal }
     } else if results_limited {
         SearchResult::Partial { paths, limit: SearchLimit::Results }

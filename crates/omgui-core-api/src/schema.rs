@@ -21,7 +21,7 @@ macro_rules! schema {
             pub enum $enum_name { $(#[serde(rename = $text)] $variant),+ }
 
             omgui_util_api::str_enum!(@traits $enum_name { $($variant => $text),+ });
-            schema!(@value $enum_name);
+            value_from!($enum_name, |v| Value::from(v.as_str()));
         )*
 
         pub mod attr { $(pub const $attr: &str = $attr_name;)* }
@@ -30,7 +30,7 @@ macro_rules! schema {
         pub enum ElementKind { $($kind),* }
 
         omgui_util_api::str_enum!(@names ElementKind { $($kind => $tag),* });
-        schema!(@value ElementKind);
+        value_from!(ElementKind, |v| Value::from(v.as_str()));
         impl ElementKind {
             pub fn spec(self) -> &'static ElementSpec {
                 match self {$(
@@ -47,11 +47,6 @@ macro_rules! schema {
                     },
                 )*}
             }
-        }
-    };
-    (@value $name:ident) => {
-        impl From<$name> for Value {
-            fn from(v: $name) -> Self { Self::from(v.as_str()) }
         }
     };
     (@open) => { false };

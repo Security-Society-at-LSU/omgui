@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use crate::program::{is_path_var, resolve, resolve_in};
 use omgui_workload::process::NoWindow;
-use omgui_util_api::error::{Errc, Result};
+use omgui_util_api::error::{Errc, Result, err};
 
 pub fn retry_busy<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for attempt in 0..11 {
@@ -87,14 +87,14 @@ pub async fn probe_cli(exe: &Path, args: &[&str], timeout: Duration) -> io::Resu
         Ok(Ok(out)) if !out.status.success() => {
             Err(io::Error::other(format!("`{shown} {}` failed ({}): {}", args.join(" "), out.status, first_stderr(&out.stderr))))
         }
-        Ok(Ok(out)) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(Ok(out)) => Ok(String::from_utf8_lossy_owned(out.stdout)),
     }
 }
 
 pub async fn run_checked(cmd: impl Into<omgui_workload::Tracked>) -> Result<String> {
     let out = output(&mut cmd.into()).await?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    out.status.success().then_some(stdout).ok_or_else(|| omgui_util_api::error::err(Errc::Io, format!("{}: {}", out.status, first_stderr(&out.stderr))))
+    out.status.success().then(|| String::from_utf8_lossy_owned(out.stdout))
+        .ok_or_else(|| err(Errc::Io, format!("{}: {}", out.status, first_stderr(&out.stderr))))
 }
 
 pub async fn output(cmd: &mut omgui_workload::Tracked) -> io::Result<std::process::Output> {

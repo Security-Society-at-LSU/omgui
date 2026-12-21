@@ -2,7 +2,7 @@ mod declarations;
 mod layers;
 mod names;
 
-use layers::{Rule, classified, rule};
+use layers::{Layer::*, Rule, layer, rule};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -36,22 +36,19 @@ struct Target {
     src_path: PathBuf,
 }
 
-fn api(name: &str) -> bool {
-    name.starts_with("omgui-") && name.ends_with("-api")
-}
-
 impl Package {
-    fn check_api(&self, members: &BTreeSet<&str>, problems: &mut Problems) {
+    fn check_api(&self, members: &BTreeMap<&str, layers::Layer<'_>>, problems: &mut Problems) {
         let manifest = &self.manifest_path;
         let from = self.name.as_str();
         for dep in &self.dependencies {
             let to = dep.name.as_str();
+            let target = members.get(to).copied();
             let allowed = match (dep.kind.as_deref(), to) {
-                (Some("dev"), _) => from != "omgui-util-api" && (api(to) || !members.contains(to)),
+                (Some("dev"), _) => from != "omgui-util-api" && matches!(target, None | Some(Contract)),
                 (None, "serde") => dep.features.iter().all(|feature| feature == "derive"),
                 (None, "serde_json") => matches!(from, "omgui-util-api" | "omgui-tools-api" | "omgui-ext-api"),
                 (None, "bytes") => from == "omgui-tools-api",
-                (None, _) => from != "omgui-util-api" && api(to) && members.contains(to),
+                (None, _) => from != "omgui-util-api" && target == Some(Contract),
                 _ => false,
             };
             if !allowed {
@@ -126,26 +123,34 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
     let workspace: Workspace = serde_json::from_slice(&output.stdout)?;
     let mut problems = Problems { root: workspace.workspace_root, messages: BTreeSet::new() };
-    let members: BTreeSet<_> = workspace.packages.iter().map(|pkg| pkg.name.as_str()).collect();
+    let members: BTreeMap<_, _> = workspace.packages.iter().map(|pkg| (pkg.name.as_str(), layer(&pkg.name))).collect();
     let mut edges = BTreeMap::new();
     let mut dev_edges = BTreeMap::new();
-    layers::check_primitives(&workspace.packages, &mut problems);
+    let mut consumers = BTreeMap::<_, BTreeSet<_>>::new();
     for pkg in &workspace.packages {
         let from = pkg.name.as_str();
         let manifest = pkg.manifest_path.as_path();
-        if !classified(from, manifest.strip_prefix(&problems.root)?) {
+        let source = members[from];
+        let binding = manifest.strip_prefix(&problems.root)?.starts_with("desktop/addon/bindings") || from.starts_with("omgui-node-");
+        if source == Unknown || binding && !matches!(source, Binding(_)) {
             problems.report(manifest, 1, format!("unclassified workspace package: {from}"));
         }
-        if api(from) {
+        if source == Contract {
             pkg.check_api(&members, &mut problems);
         }
         for dep in &pkg.dependencies {
             let to = dep.name.as_str();
-            if from == to || !members.contains(to) || api(to) { continue; }
+            let Some(&target) = members.get(to) else { continue };
+            if from == to || target == Contract { continue; }
+            if dep.kind.is_none() && target == Primitive
+                && let Domain(owner) | Driver(owner) | Binding(owner) | Internal(owner) = source
+            {
+                consumers.entry(to).or_default().insert(owner);
+            }
             let edge = format!("{from} -> {to}");
-            match (dep.kind.as_deref(), rule(from, to)) {
+            match (dep.kind.as_deref(), rule(source, target)) {
                 (Some("dev"), Rule::Private) => problems.report(manifest, 1, format!("forbidden private dev-edge: {edge}")),
-                (Some("dev"), Rule::Allowed) if !layers::root(to) => continue,
+                (Some("dev"), Rule::Allowed) if target != Root => continue,
                 (Some("dev"), _) => {
                     dev_edges.insert(edge, manifest);
                 }
@@ -153,11 +158,17 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     if policy != Rule::Allowed {
                         problems.report(manifest, 1, format!("forbidden boundary edge: {edge}"));
                     }
-                    if !api(from) {
+                    if source != Contract {
                         edges.insert(edge, manifest);
                     }
                 }
             }
+        }
+    }
+    for pkg in &workspace.packages {
+        let name = pkg.name.as_str();
+        if members[name] == Primitive && consumers.get(name).is_none_or(|owners| owners.len() < 2) {
+            problems.report(&pkg.manifest_path, 1, format!("{name}: primitive needs normal consumers in at least two domains"));
         }
     }
     check_dev_edges(dev_edges, &mut problems)?;
@@ -174,7 +185,7 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
             problems.report(&path, index + 1, format!("invalid implementation edge entry: {entry}"));
             continue;
         };
-        if rule(from, to) != Rule::Allowed {
+        if rule(layer(from), layer(to)) != Rule::Allowed {
             problems.report(&path, index + 1, format!("forbidden boundary edge: {entry}"));
         }
         if previous.replace(entry).is_some_and(|prev| entry <= prev) {

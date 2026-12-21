@@ -1,28 +1,28 @@
-use super::api;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Layer<'a> {
+pub(super) enum Layer<'a> {
+    Unknown,
     Contract,
     Primitive,
     Internal(&'a str),
+    Driver(&'a str),
     Domain(&'a str),
     Binding(&'a str),
     Root,
 }
 
-fn layer(name: &str) -> Option<Layer<'_>> {
+pub(super) fn layer(name: &str) -> Layer<'_> {
     use Layer::*;
-    if api(name) {
-        return Some(Contract);
-    }
-    Some(match name.strip_prefix("omgui-")? {
+    let Some(suffix) = name.strip_prefix("omgui-") else { return Unknown };
+    match suffix {
+        _ if name.ends_with("-api") => Contract,
         "app" | "app-node" => Root,
         "fs" | "exec" | "workload" | "id" | "task" | "time" | "tls" | "ssh" | "net"
         | "core" | "bus" | "journal" | "tools" | "harness-runtime" | "napi" => Primitive,
         "acp" | "backend" | "codec" | "engine" | "rpc" => Internal("providers"),
 
-        "plugins" | "harness" | "harness-antigravity" | "harness-claude" | "harness-codex"
-        | "harness-omp" | "harness-omp2" | "harness-opencode" => Domain("providers"),
+        "plugins" | "harness" => Domain("providers"),
+        "harness-antigravity" | "harness-claude" | "harness-codex"
+        | "harness-omp" | "harness-omp2" | "harness-opencode" => Driver("providers"),
         "api-lint" => Domain("lint"),
         "ci-features" => Domain("ci"),
         "model-config" => Domain("models"),
@@ -38,35 +38,7 @@ fn layer(name: &str) -> Option<Layer<'_>> {
         "node-sessions" => Binding("session"),
         "node-settings" => Binding("settings"),
         "node-surfaces" => Binding("surfaces"),
-        _ => return None,
-    })
-}
-
-pub(super) fn classified(name: &str, manifest: &std::path::Path) -> bool {
-    let Some(owner) = layer(name) else { return false };
-    if manifest.starts_with("desktop/addon/bindings") || name.starts_with("omgui-node-") {
-        return matches!(owner, Layer::Binding(_));
-    }
-    true
-}
-
-pub(super) fn root(name: &str) -> bool { matches!(layer(name), Some(Layer::Root)) }
-
-pub(super) fn check_primitives(packages: &[super::Package], problems: &mut super::Problems) {
-    use Layer::*;
-    let mut consumers = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
-    for package in packages {
-        let Some(Domain(owner) | Binding(owner) | Internal(owner)) = layer(&package.name) else { continue };
-        for dep in &package.dependencies {
-            if dep.kind.is_none() && layer(&dep.name) == Some(Primitive) {
-                consumers.entry(dep.name.as_str()).or_default().insert(owner);
-            }
-        }
-    }
-    for package in packages {
-        if layer(&package.name) == Some(Primitive) && consumers.get(package.name.as_str()).is_none_or(|owners| owners.len() < 2) {
-            problems.report(&package.manifest_path, 1, format!("{}: primitive needs normal consumers in at least two domains", package.name));
-        }
+        _ => Unknown,
     }
 }
 
@@ -77,25 +49,21 @@ pub(super) enum Rule {
     Private,
 }
 
-pub(super) fn rule(from: &str, to: &str) -> Rule {
+pub(super) fn rule(from: Layer<'_>, to: Layer<'_>) -> Rule {
     use Layer::*;
     use Rule::*;
-    if (from.starts_with("omgui-node-") && matches!(to, "omgui-app" | "omgui-harness"))
-        || (from.starts_with("omgui-harness-") && to == "omgui-harness") {
-        return Forbidden;
-    }
-    match (layer(from), layer(to)) {
-        (Some(Root), Some(_)) => Allowed,
-        (Some(Domain(owner) | Binding(owner) | Internal(owner)), Some(Internal(target))) if owner == target => Allowed,
-        (_, Some(Internal(_))) => Private,
-        (None, _) | (_, None) => Forbidden,
-        (_, Some(Contract)) => Allowed,
-        (Some(Contract), _) => Forbidden,
-        (_, Some(Primitive)) => Allowed,
-        (Some(Domain("providers") | Internal("providers")), Some(Domain("providers"))) => {
-            if to.starts_with("omgui-harness-") { Private } else { Forbidden }
-        }
-        (Some(Domain(owner) | Binding(owner)), Some(Domain(target))) if owner == target => Allowed,
+    match (from, to) {
+        (_, Unknown) => Forbidden,
+        (Root, _) => Allowed,
+        (Domain(owner) | Driver(owner) | Binding(owner) | Internal(owner), Internal(target)) if owner == target => Allowed,
+        (_, Internal(_)) => Private,
+        (Unknown, _) => Forbidden,
+        (_, Contract) => Allowed,
+        (Contract, _) => Forbidden,
+        (_, Primitive) => Allowed,
+        (Domain("providers") | Driver(_) | Internal("providers"), Driver(_)) => Private,
+        (Domain("providers"), Domain("providers")) => Forbidden,
+        (Domain(owner) | Binding(owner), Domain(target)) if owner == target => Allowed,
         _ => Forbidden,
     }
 }

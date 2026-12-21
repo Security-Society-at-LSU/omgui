@@ -195,8 +195,13 @@ fn safe_account_name(value: &str) -> Option<&str> {
     has_word.then_some(name)
 }
 
+fn only<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
 fn email_in(value: &str) -> Option<&str> {
-    let mut addresses = value.split(|c: char| c.is_whitespace()
+    let addresses = value.split(|c: char| c.is_whitespace()
         || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | ',' | ';' | ':' | '=' | '·' | '—' | '–' | '|' | '，' | '；'))
         .map(|part| part.trim_end_matches('.'))
         .filter(|part| {
@@ -205,8 +210,7 @@ fn email_in(value: &str) -> Option<&str> {
             !local.is_empty() && local.chars().all(|c| c.is_ascii_alphanumeric() || non_ascii(c) || ".!#$%&'*+-/=?^_`{}~".contains(c))
                 && domain.split('.').all(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || non_ascii(c)))
         });
-    let email = addresses.next()?;
-    addresses.next().is_none().then_some(email)
+    only(addresses)
 }
 
 fn mask_email(email: &str) -> String {
@@ -228,13 +232,11 @@ fn valid_fraction(value: f64) -> Option<f32> {
 }
 
 fn used_fraction(amount: &Value) -> Option<f32> {
-    valid_fraction(amount["usedFraction"].as_f64()
-        .or_else(|| {
-            let limit = amount["limit"].as_f64().filter(|limit| *limit > 0.0)?;
-            Some(amount["used"].as_f64()? / limit)
-        })
-        .or_else(|| match amount["unit"].as_str() { Some("percent") => amount["used"].as_f64().map(|used| used / 100.0), _ => None })
-        .or_else(|| amount["remainingFraction"].as_f64().filter(|remaining| (0.0..=1.0).contains(remaining)).map(|remaining| 1.0 - remaining))?)
+    let limit = amount["limit"].as_f64().filter(|n| *n > 0.0)
+        .or_else(|| (amount["unit"] == "percent").then_some(100.0));
+    let used = amount["usedFraction"].as_f64().or_else(|| Some(amount["used"].as_f64()? / limit?));
+    let remaining = amount["remainingFraction"].as_f64().filter(|n| (0.0..=1.0).contains(n));
+    valid_fraction(used.or_else(|| remaining.map(|n| 1.0 - n))?)
 }
 
 fn provider_name(id: &str) -> String {

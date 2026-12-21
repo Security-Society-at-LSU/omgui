@@ -1,3 +1,11 @@
+macro_rules! value_from {
+    ($ty:ty, |$input:ident| $value:expr) => {
+        impl From<$ty> for $crate::Value {
+            fn from($input: $ty) -> Self { $value }
+        }
+    };
+}
+
 pub mod dom;
 pub mod patch;
 pub mod projects;
@@ -41,9 +49,7 @@ macro_rules! attribute_kind {
             fn from(kind: $name) -> Self { match kind { $($name::$variant => $text),+ } }
         }
 
-        impl From<$name> for Value {
-            fn from(kind: $name) -> Self { Self::from(<&str>::from(kind)) }
-        }
+        value_from!($name, |kind| Value::from(<&str>::from(kind)));
     };
 }
 

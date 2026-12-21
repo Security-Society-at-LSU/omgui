@@ -89,5 +89,8 @@ mod tests {
         assert_eq!(limited["limit"], "results");
         assert_eq!(limited["paths"].as_array().unwrap().len(), MAX_SEARCH_RESULTS);
         assert_eq!(limited["paths"][0], "src/Main");
+        let mut expected = vec!["src/Main".to_owned()];
+        expected.extend((0..MAX_SEARCH_RESULTS - 1).map(|i| format!("main-{i:02}")));
+        assert_eq!(limited["paths"], json!(expected));
     }
 }

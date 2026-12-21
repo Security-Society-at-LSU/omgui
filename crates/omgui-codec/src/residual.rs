@@ -14,12 +14,9 @@ pub fn join_parts<'p>(parts: impl IntoIterator<Item = &'p str>, separator: &str)
 
 pub fn split_parts<'t>(mut text: &'t str, separator: &str, lengths: &[Value]) -> Option<Vec<&'t str>> {
     let mut pieces = Vec::with_capacity(lengths.len());
-    for length in lengths {
-        if !pieces.is_empty() {
-            text = text.strip_prefix(separator)?;
-        }
-        let length = usize::try_from(length.as_int()?).ok()?;
-        let (piece, tail) = text.split_at_checked(length)?;
+    for (i, length) in lengths.iter().enumerate() {
+        let rest = if i == 0 { text } else { text.strip_prefix(separator)? };
+        let (piece, tail) = rest.split_at_checked(length.as_int()?.try_into().ok()?)?;
         pieces.push(piece);
         text = tail;
     }

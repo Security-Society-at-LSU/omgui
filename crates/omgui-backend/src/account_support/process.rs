@@ -1,4 +1,5 @@
 use omgui_account_api::CommandSpec;
+use omgui_exec::exec;
 use omgui_util_api::error::{Context, Result};
 use tokio::process::Child;
 
@@ -10,21 +11,20 @@ pub struct ProcessOutput {
 }
 
 pub fn command(spec: &CommandSpec) -> tokio::process::Command {
-    omgui_exec::exec::command(&spec.program, &spec.args, &spec.env, spec.current_dir.as_deref())
+    exec::command(&spec.program, &spec.args, &spec.env, spec.current_dir.as_deref())
 }
 
 pub async fn output(spec: &CommandSpec) -> Result<ProcessOutput> {
-    let context = || format!("running {}", spec.program_name());
-    let mut command = omgui_exec::exec::track_job(command(spec), format!("{} account command", spec.program_name())).with_context(context)?;
-    let out = omgui_exec::exec::output(&mut command).await.with_context(context)?;
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
-    Ok(ProcessOutput { code: out.status.code(), stdout: text(out.stdout), stderr: text(out.stderr) })
+    let context = || format!("running {}", spec.program.display());
+    let mut command = exec::track_job(command(spec), format!("{} account command", spec.program.display())).with_context(context)?;
+    let out = exec::output(&mut command).await.with_context(context)?;
+    Ok(ProcessOutput { code: out.status.code(), stdout: String::from_utf8_lossy_owned(out.stdout), stderr: String::from_utf8_lossy_owned(out.stderr) })
 }
 
 pub fn spawn(spec: &CommandSpec) -> Result<Child> {
-    let context = || format!("starting {}", spec.program_name());
-    let mut command = omgui_exec::exec::track_job(command(spec), format!("{} sign-in", spec.program_name())).with_context(context)?;
-    omgui_rpc::proc::spawn(&mut command).with_context(context)
+    exec::track_job(command(spec), format!("{} sign-in", spec.program.display()))
+        .and_then(|mut command| omgui_rpc::proc::spawn(&mut command))
+        .with_context(|| format!("starting {}", spec.program.display()))
 }
 
 #[cfg(test)]

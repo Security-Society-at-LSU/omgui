@@ -104,7 +104,7 @@ impl ConfigDoc for TomlDoc {
                 .ok_or_else(|| not_a(&self.what, parent, "a table"))?;
         }
         if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
-            let decor = existing.decor().clone();
+            let decor = std::mem::take(existing.decor_mut());
             *existing = toml_edit::Value::from(text);
             *existing.decor_mut() = decor;
         } else {

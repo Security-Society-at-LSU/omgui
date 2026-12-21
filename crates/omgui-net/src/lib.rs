@@ -3,7 +3,7 @@ pub use platform::pipe;
 
 use futures::future::BoxFuture;
 use omgui_bus_api::{NodeKey, trust::TlsVerifySigner};
-use omgui_util_api::error::{Errc, Result, err, fail};
+use omgui_util_api::error::{Context, Errc, Result, err, fail};
 use omgui_util_api::{LockExt, RwLockExt};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -213,10 +213,8 @@ impl NetdClient {
         let (tx, rx) = oneshot::channel();
         self.inner.pending.locked().insert(id, tx);
         write_frame(self.inner.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
-            .map_err(|e| {
-                self.inner.pending.locked().remove(&id);
-                err(e.code, format!("calling {method}: {e}"))
-            })?;
+            .inspect_err(|_| { self.inner.pending.locked().remove(&id); })
+            .with_context(|| format!("calling {method}"))?;
         let value = rx.await.map_err(|_| err(Errc::Closed, format!("control channel closed while calling {method}")))??;
         serde_json::from_value(value).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }

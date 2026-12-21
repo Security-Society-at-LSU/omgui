@@ -3,7 +3,7 @@ use syn::{Item, Path, UseTree};
 
 #[derive(Default)]
 pub struct Names {
-    pub local: HashSet<String>,
+    local: HashSet<String>,
     imports: HashMap<String, String>,
 }
 
@@ -30,6 +30,20 @@ impl Names {
         names
     }
 
+    pub fn local_export(scopes: &[Self], tree: &UseTree) -> bool {
+        let Some((scope, parents)) = scopes.split_last() else { return false };
+        match tree {
+            UseTree::Group(group) => group.items.iter().all(|item| Self::local_export(scopes, item)),
+            UseTree::Path(path) if path.ident == "crate" => Self::local_export(&scopes[..1], &path.tree),
+            UseTree::Path(path) if path.ident == "self" => Self::local_export(scopes, &path.tree),
+            UseTree::Path(path) if path.ident == "super" => Self::local_export(parents, &path.tree),
+            UseTree::Path(path) => scope.local.contains(&path.ident.to_string()),
+            UseTree::Name(name) => scope.local.contains(&name.ident.to_string()),
+            UseTree::Rename(rename) => scope.local.contains(&rename.ident.to_string()),
+            UseTree::Glob(_) => true,
+        }
+    }
+
     fn collect(&mut self, prefix: &str, tree: &UseTree) {
         let (name, alias) = match tree {
             UseTree::Group(group) => {
@@ -52,13 +66,12 @@ impl Names {
         let mut segments = path.segments.iter().map(|segment| segment.ident.to_string());
         let first = segments.next()?;
         let head = match self.imports.get(&first) {
-            _ if path.leading_colon.is_some() => first,
+            _ if path.leading_colon.is_some() => &first,
             _ if self.local.contains(&first) => return None,
-            Some(import) if import.split_once("::").is_some_and(|(root, _)| self.local.contains(root)) => return None,
-            Some(import) => import.clone(),
-            None => first,
+            import => import.unwrap_or(&first),
         };
         let root = match head.split_once("::") {
+            Some((root, _)) if self.local.contains(root) => return None,
             Some((root, _)) => root,
             None if path.segments.len() == 1 => return None,
             None => head.as_str(),
@@ -66,6 +79,6 @@ impl Names {
         if roots.contains(root) || matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc") {
             return None;
         }
-        Some(std::iter::once(head).chain(segments).collect::<Vec<_>>().join("::"))
+        Some(std::iter::once(head.clone()).chain(segments).collect::<Vec<_>>().join("::"))
     }
 }

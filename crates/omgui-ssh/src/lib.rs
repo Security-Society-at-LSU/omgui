@@ -35,9 +35,9 @@ fn includes(base: &Path, word: &str) -> Vec<PathBuf> {
         for dir in std::mem::take(&mut paths) {
             let Ok(entries) = dir.read_dir() else { continue };
             let names = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
-            let mut matches: Vec<_> = names.filter(|n| !n.starts_with('.') && wildcard_match(&part, n)).collect();
-            matches.sort();
-            paths.extend(matches.into_iter().map(|n| dir.join(n)));
+            let start = paths.len();
+            paths.extend(names.filter(|n| !n.starts_with('.') && wildcard_match(&part, n)).map(|n| dir.join(n)));
+            paths[start..].sort_unstable();
         }
     }
     paths.retain(|p| p.is_file());

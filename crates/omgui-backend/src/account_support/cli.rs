@@ -103,9 +103,8 @@ impl LoginOutput {
 
 fn first_url(text: &str) -> Option<&str> {
     let start = text.find("https://").or_else(|| text.find("http://"))?;
-    let rest = &text[start..];
-    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')).unwrap_or(rest.len());
-    Some(rest[..end].trim_end_matches(['.', ',', ';']))
+    let url = text[start..].split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')).next()?;
+    Some(url.trim_end_matches(['.', ',', ';']))
 }
 
 fn clean(text: &str) -> String {

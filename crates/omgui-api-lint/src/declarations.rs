@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, Item, Lit, Meta, TraitItem, UseTree, Visibility};
+use syn::{Expr, Item, Lit, Meta, TraitItem, Visibility};
 
 pub fn check(package: &Package, path: &Path, problems: &mut Problems) {
     let roots = package.dependencies.iter().filter(|dep| dep.kind.is_none())
@@ -82,19 +82,6 @@ impl Checker<'_> {
             self.reject(root.span(), format!("type path {name} is outside this crate and its declared dependencies"));
         }
     }
-
-    fn local(&self, tree: &UseTree, scope: usize) -> bool {
-        match tree {
-            UseTree::Group(group) => group.items.iter().all(|item| self.local(item, scope)),
-            UseTree::Path(path) if path.ident == "crate" => self.local(&path.tree, 0),
-            UseTree::Path(path) if path.ident == "self" => self.local(&path.tree, scope),
-            UseTree::Path(path) if path.ident == "super" => scope > 0 && self.local(&path.tree, scope - 1),
-            UseTree::Path(path) => self.scopes[scope].local.contains(&path.ident.to_string()),
-            UseTree::Name(name) => self.scopes[scope].local.contains(&name.ident.to_string()),
-            UseTree::Rename(rename) => self.scopes[scope].local.contains(&rename.ident.to_string()),
-            UseTree::Glob(_) => true,
-        }
-    }
 }
 
 impl<'ast> Visit<'ast> for Checker<'_> {
@@ -102,7 +89,7 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         let message = match item {
             Item::Trait(t) if t.unsafety.is_some() => "unsafe traits are forbidden",
             Item::Use(i) if !matches!(i.vis, Visibility::Public(_)) => return,
-            Item::Use(i) if i.leading_colon.is_none() && self.local(&i.tree, self.scopes.len() - 1) => return,
+            Item::Use(i) if i.leading_colon.is_none() && Names::local_export(&self.scopes, &i.tree) => return,
             Item::Use(_) => "pub use must re-export a declaration from this crate",
             Item::Impl(block) if block.unsafety.is_some() => "unsafe impls are forbidden",
             Item::Struct(_) | Item::Enum(_) | Item::Type(_) | Item::Const(_)

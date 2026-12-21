@@ -3,7 +3,7 @@ pub mod platform;
 pub mod test_host;
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,8 +59,7 @@ impl State {
     pub fn resource<T: Resource + Default>(&self) -> Arc<T> {
         let mut resources = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = resources.entry((T::order(), TypeId::of::<T>())).or_insert_with(|| Arc::new(T::default()));
-        let value: Arc<dyn Any + Send + Sync> = slot.clone();
-        value.downcast().expect("resource keyed by its type")
+        Arc::downcast(slot.clone()).expect("resource keyed by its type")
     }
 }
 
@@ -135,11 +134,10 @@ async fn workspace(data_dir: String, create: bool) -> Result<Option<(PathBuf, Sl
         }
         let path = canonical_dir(path).map_err(|error| operation_error("Resolve workspace data directory", error))?;
         let mut workspaces = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = match workspaces.entry(path.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) if create => entry.insert(RwLock::new(Some(State::default())).into()),
-            Entry::Vacant(_) => return Ok(None),
-        };
+        if !create {
+            return Ok(workspaces.get(&path).map(|slot| (path, slot.clone())));
+        }
+        let slot = workspaces.entry(path.clone()).or_insert_with(|| RwLock::new(Some(State::default())).into());
         Ok(Some((path, slot.clone())))
     }).await
 }

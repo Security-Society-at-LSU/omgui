@@ -100,11 +100,11 @@ pub struct SettingsDocuments {
 
 impl SettingsDocuments {
     pub fn read(files: &OmpFiles) -> Result<Self, ValidationError> {
-        let err = |location: &str, error: Error| ValidationError { location: location.into(), message: error.to_string() };
+        let err = |location: &'static str| move |error: Error| ValidationError { location: location.into(), message: error.message };
         let stamp = SettingsStamp::of(files);
-        let config = OmpConfig::load(&files.config()).map_err(|e| err("config.yml", e))?;
-        let models = ModelsYml::load(&files.models()).map_err(|e| err("models.yml", e))?;
-        let role_error = |e| err("Model settings", e);
+        let config = OmpConfig::load(&files.config()).map_err(err("config.yml"))?;
+        let models = ModelsYml::load(&files.models()).map_err(err("models.yml"))?;
+        let role_error = err("Model settings");
         for assignment in config.model_roles().map_err(role_error)? {
             config.fallback_chain(&assignment.role).map_err(role_error)?;
         }
@@ -415,7 +415,7 @@ impl Backend {
     pub async fn settings_stamp(&self) -> Option<SettingsStamp> { self.files().await.ok().map(|files| SettingsStamp::of(&files)) }
 
     pub async fn save_settings(&self, loaded: SettingsLoad, settings: ModelSettings) -> Result<SettingsLoad, Vec<ValidationError>> {
-        let err = |location: &str, message: String| vec![ValidationError { location: location.into(), message }];
+        let err = |location: &'static str| move |error: Error| vec![ValidationError { location: location.into(), message: error.message }];
         let SettingsDocuments { mut config, mut models, .. } = loaded.documents;
         let edited = settings::apply_settings(&mut config, &mut models, &loaded.settings, &settings)?;
         let harness_edits: Vec<_> = settings.harnesses.iter().filter_map(|after| {
@@ -428,21 +428,21 @@ impl Backend {
         }).collect();
         if !errors.is_empty() { return Err(errors); }
         if edited.config {
-            config.validate(self.0.parts.validator.as_ref()).await.map_err(|e| err("config.yml", e.to_string()))?;
+            config.validate(self.0.parts.validator.as_ref()).await.map_err(err("config.yml"))?;
         }
         if edited.models {
-            models.validate(self.0.parts.validator.as_ref()).await.map_err(|e| err("models.yml", e.to_string()))?;
+            models.validate(self.0.parts.validator.as_ref()).await.map_err(err("models.yml"))?;
         }
         if edited.config {
-            config.save().map_err(|e| err("config.yml", e.to_string()))?;
+            config.save().map_err(err("config.yml"))?;
         }
         if edited.models {
-            models.save().map_err(|e| err("models.yml", e.to_string()))?;
+            models.save().map_err(err("models.yml"))?;
         }
         for (harness, before, after) in harness_edits {
-            write_harness_model(harness, before, after).map_err(|e| err(harness.name(), e.to_string()))?;
+            write_harness_model(harness, before, after).map_err(err(harness.name()))?;
         }
-        let files = self.files().await.map_err(|e| err("Model settings", e.to_string()))?;
+        let files = self.files().await.map_err(err("Model settings"))?;
         let documents = SettingsDocuments::read(&files).map_err(|e| vec![e])?;
         if edited.models && documents.models.text() == models.text() {
             let mut current = self.0.catalog_stamp.lock().await;
