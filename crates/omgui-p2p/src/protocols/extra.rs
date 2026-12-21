@@ -1,5 +1,5 @@
 use crate::node::Node;
-use crate::transport::Stream;
+use crate::transport::{Connection, Stream};
 use crate::wire::{self, Ack, Body, Envelope, Frame};
 use crate::{NodeId, refused};
 use futures::future::BoxFuture;

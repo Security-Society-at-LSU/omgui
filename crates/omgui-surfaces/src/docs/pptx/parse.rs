@@ -769,7 +769,9 @@ impl<'b> Loader<'b> {
                 return Ok(None);
             };
             self.notice(format!("OLE object {name} ({prog}) is shown as its preview picture"));
-            return Ok(Some(ElementKind::Picture(self.picture(s, pic, &[], raw))));
+            return Ok(Some(self.shape(s, pic, ShapeContext {
+                sources: [None, None], placeholder: None, map, raw, group_fill: &Fill::default(),
+            })));
         }
         let uri = data.attr("uri").unwrap_or("unknown");
         self.notice(format!("{name}: graphic {uri} is not drawn"));

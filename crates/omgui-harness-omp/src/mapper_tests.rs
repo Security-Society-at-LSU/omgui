@@ -262,54 +262,52 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     assert_eq!((d_unlinked.tool, d_unlinked.target), (None, None));
 }
 
-fn approval_checks() -> impl FnMut(&str, &str, &[&str], &str, Option<(&str, &str)>) {
-    let (sink, mut mapper) = setup();
-    move |id, title, labels, once, grant| {
-        let node = select(&mut mapper, &sink, id, title, labels);
-        let mut choices = vec![(answer::ALLOW_ONCE, once)];
-        if let Some((_, label)) = grant {
-            choices.push((answer::ALLOW_SESSION, label));
-        }
-        choices.push((answer::DENY, "Deny"));
-        sink.with_dom(|dom| {
-            let card = dom.get(node).unwrap();
-            let options = card.attr(attr::OPTIONS).unwrap().str_items().collect::<Vec<_>>();
-            assert_eq!(options, choices.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "{id}");
-            assert_eq!(card.str_attr(attr::SESSION_SCOPE), grant.map(|(scope, _)| scope), "{id}");
-        });
-        for (key, label) in choices {
-            let answer = Answer { values: vec![key.into()], ..Answer::default() };
-            let reply = mapper.reply(node, &answer).unwrap();
-            assert_eq!(reply.response, UiResponse::Value { id: id.into(), value: label.into() }, "{id}: {key}");
-        }
+fn check_approval(state: &mut (MemorySink, Mapper), id: &str, title: &str, labels: &[&str], once: &str, grant: Option<(&str, &str)>) {
+    let (sink, mapper) = state;
+    let node = select(mapper, sink, id, title, labels);
+    let mut choices = vec![(answer::ALLOW_ONCE, once)];
+    if let Some((_, label)) = grant {
+        choices.push((answer::ALLOW_SESSION, label));
+    }
+    choices.push((answer::DENY, "Deny"));
+    sink.with_dom(|dom| {
+        let card = dom.get(node).unwrap();
+        let options = card.attr(attr::OPTIONS).unwrap().str_items().collect::<Vec<_>>();
+        assert_eq!(options, choices.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "{id}");
+        assert_eq!(card.str_attr(attr::SESSION_SCOPE), grant.map(|(scope, _)| scope), "{id}");
+    });
+    for (key, label) in choices {
+        let answer = Answer { values: vec![key.into()], ..Answer::default() };
+        let reply = mapper.reply(node, &answer).unwrap();
+        assert_eq!(reply.response, UiResponse::Value { id: id.into(), value: label.into() }, "{id}: {key}");
     }
 }
 
 #[test]
 fn cached_file_approvals_offer_a_remembered_session_choice() {
-    let mut check = approval_checks();
+    let mut state = setup();
     let read = "Allow tool: read\nPath: /workspace/proj";
-    check("cached", read, &[
+    check_approval(&mut state, "cached", read, &[
         "Approve Directory: /workspace/proj", "Always Approve Directory: /workspace/proj",
         "Approve File", "Always Approve File", "Approve Once", "Deny",
     ], "Approve Once", Some(("file", "Approve File")));
-    check("folder", read, &[
+    check_approval(&mut state, "folder", read, &[
         "Approve Directory: /workspace/proj", "Always Approve Directory: /workspace/proj", "Approve Once", "Deny",
     ], "Approve Once", Some(("directory: /workspace/proj", "Approve Directory: /workspace/proj")));
-    check("tool", "Allow tool: bash\nCommand: pwd", &["Approve Once", "Approve bash for this session", "Deny"],
+    check_approval(&mut state, "tool", "Allow tool: bash\nCommand: pwd", &["Approve Once", "Approve bash for this session", "Deny"],
         "Approve Once", Some(("tool", "Approve bash for this session")));
-    check("global", "Allow tool: read", &["Approve Once", "Always Approve File", "Deny"], "Approve Once", None);
-    check("unknown", "Allow tool: read", &["Approve Document", "Approve Once", "Deny"], "Approve Once", None);
+    check_approval(&mut state, "global", "Allow tool: read", &["Approve Once", "Always Approve File", "Deny"], "Approve Once", None);
+    check_approval(&mut state, "unknown", "Allow tool: read", &["Approve Document", "Approve Once", "Deny"], "Approve Once", None);
 }
 
 #[test]
 fn a_bare_approve_is_the_target_grant_only_when_approve_once_is_offered() {
-    let mut check = approval_checks();
-    check("full", "Allow tool: read\nPath: /workspace/proj", &[
+    let mut state = setup();
+    check_approval(&mut state, "full", "Allow tool: read\nPath: /workspace/proj", &[
         "Approve File", "Approve Directory: src", "Always Approve File", "Always Approve Directory: src", "Approve Once", "Deny",
     ], "Approve Once", Some(("file", "Approve File")));
-    check("target", "Allow tool: read", &["Approve", "Always Approve", "Approve Once", "Deny"], "Approve Once", Some(("target", "Approve")));
-    check("plain", "Allow tool: bash", &["Approve", "Deny"], "Approve", None);
+    check_approval(&mut state, "target", "Allow tool: read", &["Approve", "Always Approve", "Approve Once", "Deny"], "Approve Once", Some(("target", "Approve")));
+    check_approval(&mut state, "plain", "Allow tool: bash", &["Approve", "Deny"], "Approve", None);
 }
 
 #[test]

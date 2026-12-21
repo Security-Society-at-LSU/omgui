@@ -75,8 +75,6 @@ struct PermissionRequest {
 enum SessionEvent {
     AgentMessageChunk { message_id: Option<String> },
     AgentThoughtChunk { message_id: Option<String> },
-    #[serde(alias = "tool_call_update")]
-    ToolCall(ToolCall),
     Plan {
         #[serde(default)]
         entries: Vec<PlanEntry>,
@@ -394,6 +392,13 @@ impl AcpMapper {
 
     fn update(&mut self, w: &DomWriter, update: &Json) -> Result<()> {
         let kind = update["sessionUpdate"].as_str().unwrap_or("malformed");
+        if matches!(kind, "tool_call" | "tool_call_update") {
+            return match ToolCall::deserialize(update) {
+                Ok(call) if self.turn_node().is_some() => self.tool_call(w, call).map(drop),
+                Ok(_) => self.ext_here(w, kind, update),
+                Err(e) => self.ext_here(w, kind, &format!("{e}: {update}")),
+            };
+        }
         let parsed = match SessionEvent::deserialize(update) {
             Ok(parsed) => parsed,
             Err(e) => return self.ext_here(w, kind, &format!("{e}: {update}")),
@@ -401,7 +406,6 @@ impl AcpMapper {
         match parsed {
             SessionEvent::AgentMessageChunk { message_id } => self.chunk(w, MessageKind::Text, message_id, update),
             SessionEvent::AgentThoughtChunk { message_id } => self.chunk(w, MessageKind::Thinking, message_id, update),
-            SessionEvent::ToolCall(call) if self.turn_node().is_some() => self.tool_call(w, call).map(drop),
             SessionEvent::Plan { entries } => self.plan(w, entries),
             SessionEvent::CurrentModeUpdate { current_mode_id } => self.mode_changed(w, &current_mode_id),
             SessionEvent::ConfigOptionUpdate { config_options } => self.config_changed(w, config_options),
