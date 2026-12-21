@@ -186,21 +186,22 @@ pub(crate) fn parse_answer(text: &str, labels: &[NodeId]) -> Result<DigestConten
         (Some(start), Some(end)) if start < end => &text[start..=end],
         _ => return Err(bad("no JSON object in the answer")),
     };
-    let mut answer: DigestContent<Vec<String>> = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
+    let DigestContent { mut summary, mut decisions, mut files, mut open_items, pointers: references }: DigestContent<Vec<String>> =
+        serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
     let trim = |s: &mut String| {
         let trimmed = s.trim();
         if trimmed.len() != s.len() { *s = trimmed.to_owned(); }
         !s.is_empty()
     };
-    if !trim(&mut answer.summary) { return Err(bad("empty summary")); }
-    answer.decisions.retain_mut(trim);
-    answer.open_items.retain_mut(trim);
-    for file in &mut answer.files {
+    if !trim(&mut summary) { return Err(bad("empty summary")); }
+    decisions.retain_mut(trim);
+    open_items.retain_mut(trim);
+    for file in &mut files {
         if !trim(&mut file.path) { return Err(bad("a file entry has an empty path")); }
         trim(&mut file.note);
     }
-    let mut pointers = Vec::with_capacity(answer.pointers.len());
-    for label in &answer.pointers {
+    let mut pointers = Vec::with_capacity(references.len());
+    for label in &references {
         let label = label.trim();
         let index = label.strip_prefix(['T', 't']).and_then(|n| n.parse::<usize>().ok());
         let id = index.and_then(|n| labels.get(n.checked_sub(1)?)).copied();
@@ -209,7 +210,7 @@ pub(crate) fn parse_answer(text: &str, labels: &[NodeId]) -> Result<DigestConten
             pointers.push(id);
         }
     }
-    Ok(DigestContent { pointers, ..answer })
+    Ok(DigestContent { summary, decisions, files, open_items, pointers })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
