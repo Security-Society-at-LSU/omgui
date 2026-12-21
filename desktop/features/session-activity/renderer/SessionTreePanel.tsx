@@ -54,7 +54,9 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
       </HStack>
 
       {(current.error || actionError) && (
-        <Text type="supporting" role="alert" className="activity-error">{actionError ?? current.error}</Text>
+        <Text type="supporting" role="alert" className="activity-error">
+          {actionError ?? current.error}
+        </Text>
       )}
       {statusMessage && <Text type="supporting" role="status">{statusMessage}</Text>}
 
@@ -77,7 +79,10 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
                 <StackItem size="fill">
                   <HStack gap={2} vAlign="center">
                     {session && row.hasChildren && (
-                      <Button size="sm" variant="ghost" isIconOnly
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        isIconOnly
                         icon={<Icon icon={collapsed ? 'chevronRight' : 'chevronDown'} size="sm" />}
                         label={collapsed ? `Expand ${row.label}` : `Collapse ${row.label}`}
                         aria-expanded={!collapsed}
@@ -97,15 +102,29 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
 
                 <HStack gap={1} vAlign="center">
                   {session && !row.isCurrent && (
-                    <Button size="sm" label="Open" isDisabled={busy}
-                      onClick={() => onSelectSession(row.sessionId)} />
+                    <Button
+                      size="sm"
+                      label="Open"
+                      isDisabled={busy}
+                      onClick={() => onSelectSession(row.sessionId)}
+                    />
                   )}
                   {row.kind === 'turn' && row.turnNodeId !== undefined && (
                     <>
-                      <Button size="sm" variant="ghost" label={busyRowId === row.rowId ? 'Working…' : 'Fork'}
-                        isDisabled={busy} onClick={() => void forkAt(row)} />
-                      <Button size="sm" variant="ghost" label="Rewind" isDisabled={busy}
-                        onClick={() => setConfirmRewind(row)} />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label={busyRowId === row.rowId ? 'Working…' : 'Fork'}
+                        isDisabled={busy}
+                        onClick={() => void forkAt(row)}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label="Rewind"
+                        isDisabled={busy}
+                        onClick={() => setConfirmRewind(row)}
+                      />
                     </>
                   )}
                 </HStack>
@@ -162,17 +181,31 @@ export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTre
   }
 
   const dialog = confirmRewind && (
-    <Dialog isOpen aria-label="Rewind session" purpose="info" width="min(90vw, 27rem)" onOpenChange={onOpenChange}>
+    <Dialog
+      isOpen
+      aria-label="Rewind session"
+      purpose="info"
+      width="min(90vw, 27rem)"
+      onOpenChange={onOpenChange}>
       <DialogHeader title="Rewind session" onOpenChange={onOpenChange} />
       <VStack gap={3}>
         <Text>
           Rewind to turn “{confirmRewind.label}”? Turns after this point will be discarded and that prompt restored to your composer.
         </Text>
         <HStack gap={2} hAlign="end">
-          <Button size="sm" label="Cancel" isDisabled={busy}
-            onClick={() => setConfirmRewind(undefined)} />
-          <Button size="sm" variant="destructive" label={busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind'}
-            isDisabled={busy} onClick={() => void run(confirmRewind, 'rewind')} />
+          <Button
+            size="sm"
+            label="Cancel"
+            isDisabled={busy}
+            onClick={() => setConfirmRewind(undefined)}
+          />
+          <Button
+            size="sm"
+            variant="destructive"
+            label={busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind'}
+            isDisabled={busy}
+            onClick={() => void run(confirmRewind, 'rewind')}
+          />
         </HStack>
       </VStack>
     </Dialog>

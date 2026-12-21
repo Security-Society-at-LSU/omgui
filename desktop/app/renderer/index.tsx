@@ -251,7 +251,9 @@ function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | nu
         <Dialog key={key} {...dialog} data-workspace-page="" aria-label={name} className="preferences-dialog"
           variant={phone ? 'fullscreen' : 'standard'} width="min(92dvw, 64rem)" padding={0}>
           <DialogHeader title={name} hasDivider className="preferences-dialog-header" onOpenChange={onOpenChange} />
-          {host && host.ownerDocument !== document && <Text type="supporting">Reattach for native actions.</Text>}
+          {host && host.ownerDocument !== document && <Text type="supporting">
+            Reattach for native actions.
+          </Text>}
           {page.editorError && <Text role="alert" type="supporting">{page.editorError}</Text>}
           {name === 'Updates' ? <section className="page-dialog-body"><UpdatesPanel inDialog /></section> :
             <PreferencesPanel page={name} initialConfig={page.rules ? 'Rules' : page.config}
@@ -892,7 +894,8 @@ function WorkspaceContent() {
     ),
     compactNew: compact && (
       <Button label="New session" tooltip="New session" size="sm" variant="ghost" isIconOnly
-        icon={newSessionIcon} onClick={newSession} />
+        icon={newSessionIcon}
+        onClick={newSession} />
     ),
   };
 
@@ -977,7 +980,8 @@ function WorkspaceContent() {
         revealSidebarRequest={revealSidebarRequest} dialogOpen={dialogOpen}
         workspaceDialogOpen={otherDialogOpen} runWorkspaceCommand={runWorkspaceCommand}
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
-        sessionsPicker={sessionsPicker} workspaceActions={workspaceActions}
+        sessionsPicker={sessionsPicker}
+        workspaceActions={workspaceActions}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>

@@ -46,7 +46,9 @@ function BtwResponse({turn}: {turn: BtwTurn}) {
         <Spinner label="Thinking…" />
       ) : null}
       {turn.status === 'cancelled' && !turn.error && <Text type="supporting">Cancelled</Text>}
-      {turn.error && <Text type="supporting" role="alert" className="activity-error">{turn.error}</Text>}
+      {turn.error && <Text type="supporting" role="alert" className="activity-error">
+        {turn.error}
+      </Text>}
     </>
   );
 }

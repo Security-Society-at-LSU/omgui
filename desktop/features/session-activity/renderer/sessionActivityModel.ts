@@ -132,7 +132,8 @@ export const activityRefresh = {
   agents: {
     scope(snapshot: SessionActivitySnapshot | undefined, changed: readonly string[], removed: readonly string[]) {
       if (!snapshot) return changed.length > 0 || removed.length > 0;
-      return snapshot.agents.some(({childSessionId: id}) => id !== undefined && (changed.includes(id) || removed.includes(id)));
+      return snapshot.agents.some(({childSessionId: id}) => id !== undefined
+        && (changed.includes(id) || removed.includes(id)));
     },
     poll(snapshot?: SessionActivitySnapshot) {
       if (snapshot?.agents.some(agent => agent.childSessionId && agent.presence !== 'asleep')) return 2_500;

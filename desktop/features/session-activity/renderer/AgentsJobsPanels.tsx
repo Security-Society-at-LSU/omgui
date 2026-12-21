@@ -178,7 +178,9 @@ function ItemHeader({item, panel}: ItemProps) {
       </StackItem>
       <HStack gap={2} wrap="wrap" vAlign="center">
         <Text type="supporting" className={toneClassName(item.tone)}>{item.statusLabel}</Text>
-        {item.waitingOn && <Text type="supporting" className="activity-tone-warn">Wait-blocked</Text>}
+        {item.waitingOn && <Text type="supporting" className="activity-tone-warn">
+          Wait-blocked
+        </Text>}
         {'delegatedAccess' in item && item.delegatedAccess && (
           <Text type="supporting">{item.delegatedAccess}</Text>
         )}
@@ -331,7 +333,12 @@ function AgentCard({
       {summary && <Text type="supporting" className="activity-summary-line">{summary}</Text>}
       <HStack gap={1} wrap="wrap" vAlign="center" className="agent-actions">
         {agent.canOpenSession && childSessionId && (
-          <Button size="sm" label="Open" isDisabled={busy} onClick={() => onSelectSession(childSessionId)} />
+          <Button
+            size="sm"
+            label="Open"
+            isDisabled={busy}
+            onClick={() => onSelectSession(childSessionId)}
+          />
         )}
         <Button
           size="sm"
@@ -343,11 +350,21 @@ function AgentCard({
           onClick={() => previews.toggle(nodeId)}
         />
         {agent.hasTranscript && (
-          <Button size="sm" label="Transcript" isDisabled={busy} onClick={() => openTranscript(agent)} />
+          <Button
+            size="sm"
+            label="Transcript"
+            isDisabled={busy}
+            onClick={() => openTranscript(agent)}
+          />
         )}
         {agent.details && agent.details.sections.length > 0 && (
-          <Button size="sm" variant="ghost" label={detailsOpen ? 'Hide details' : 'Details'}
-            aria-expanded={detailsOpen} onClick={() => details.toggle(nodeId)} />
+          <Button
+            size="sm"
+            variant="ghost"
+            label={detailsOpen ? 'Hide details' : 'Details'}
+            aria-expanded={detailsOpen}
+            onClick={() => details.toggle(nodeId)}
+          />
         )}
         {agent.canDetach && (
           <Button size="sm" label={action === 'detach' ? 'Detaching…' : 'Detach'}

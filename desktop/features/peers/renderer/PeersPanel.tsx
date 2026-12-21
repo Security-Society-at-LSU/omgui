@@ -189,7 +189,9 @@ export function PeersTile({request: viewRequest, onSessionForked}: {request?: {m
   const selectedGrants = grants.filter(grant => grant.peer === selectedPeer);
   const received = grants.filter(grant => grant.direction === 'received');
   const resourceTerm = resourceFilter.trim().toLowerCase();
-  const shownResources = resourceTerm ? resources.filter(resource => resource.label.toLowerCase().includes(resourceTerm)) : resources;
+  const shownResources = resourceTerm
+    ? resources.filter(resource => resource.label.toLowerCase().includes(resourceTerm))
+    : resources;
 
   const copyKey = (key: string) => command(() => client().peersCopyKey(key), 'Key copied');
   const openShared = (work: Work) => command(work, undefined, () => setManaging(false));

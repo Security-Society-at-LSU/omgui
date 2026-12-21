@@ -36,8 +36,18 @@ export function transferFailure(operation: 'import' | 'export', error: unknown):
 }
 
 export function SessionsScreen({
-  history, rows, hasDelegated, showDelegated, onShowDelegated, pins, activeSessionId,
-  onSelectSession, onNewSession, onPinSession, onSessionChanged, onRefresh,
+  history,
+  rows,
+  hasDelegated,
+  showDelegated,
+  onShowDelegated,
+  pins,
+  activeSessionId,
+  onSelectSession,
+  onNewSession,
+  onPinSession,
+  onSessionChanged,
+  onRefresh,
 }: SessionsScreenProps) {
   const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions);
   const [action, setAction] = useState<SessionAction>();
@@ -126,7 +136,9 @@ export function SessionsScreen({
           {filtered.map(row => {
             const isPinned = pins?.has(row.id);
             const isActive = row.id === activeSessionId;
-            return <ListItem key={row.id} isSelected={isActive}
+            return <ListItem
+              key={row.id}
+              isSelected={isActive}
               label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
               description={formatSessionMeta(row, now, !!isPinned)}
               endContent={<HStack gap={1} align="center" wrap="wrap">
@@ -136,12 +148,17 @@ export function SessionsScreen({
                 <Button label="Rename…" size="sm" variant="ghost" onClick={() => setAction({kind: 'rename', row})} />
                 {exportButton(row, 'native', 'row')}
                 <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', row})} />
-              </HStack>} />;
+              </HStack>}
+            />;
           })}
         </HistoryList>
       </VStack>
 
-      {action && <SessionActionDialog action={action} onChanged={onSessionChanged} onClose={() => setAction(undefined)} />}
+      {action && <SessionActionDialog
+        action={action}
+        onChanged={onSessionChanged}
+        onClose={() => setAction(undefined)}
+      />}
     </VStack>
   );
 }

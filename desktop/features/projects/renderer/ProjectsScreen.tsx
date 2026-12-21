@@ -20,9 +20,19 @@ import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
 import {ProjectActionDialog} from './ProjectActionDialog';
 import type {ProjectAction} from './api';
 import {
-  addPinnedFile, canCreateProject, deleteProjectDescription, digestStatusText, filterProjects,
-  formatProjectSessionMeta, formatProjectSummaryMeta, isProjectSettingsDirty, projectEditor,
-  projectFolderName, removePinnedFile, sessionCountLabel, type ProjectEditor,
+  addPinnedFile,
+  canCreateProject,
+  deleteProjectDescription,
+  digestStatusText,
+  filterProjects,
+  formatProjectSessionMeta,
+  formatProjectSummaryMeta,
+  isProjectSettingsDirty,
+  projectEditor,
+  projectFolderName,
+  removePinnedFile,
+  sessionCountLabel,
+  type ProjectEditor,
 } from './projectsScreenModel';
 
 export function ProjectMenu({projects, current, onSelect, onCreate, onManage, sidebar, disabled, remote, workspace}: {
@@ -145,9 +155,16 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
         icon={<Icon icon={PlusIcon} size="sm" />} onClick={props.onNewProject} />}
       <CloseProjects onClose={props.onClose} />
     </ListHeader>
-    <HistoryList title="Projects" placeholder="Filter projects by name or folder…" query={query} setQuery={setQuery}
-      autoFocus={!!props.onClose} onEnter={() => { if (filtered[0]) select(filtered[0].name); }}
-      loading={loading && projects.length === 0} error={error && `Can't list projects: ${error}`} onRetry={projectList.refresh}>
+    <HistoryList
+      title="Projects"
+      placeholder="Filter projects by name or folder…"
+      query={query}
+      setQuery={setQuery}
+      autoFocus={!!props.onClose}
+      onEnter={() => { if (filtered[0]) select(filtered[0].name); }}
+      loading={loading && projects.length === 0}
+      error={error && `Can't list projects: ${error}`}
+      onRetry={projectList.refresh}>
       {filtered.map(project => {
         const {name} = project;
         return <ListItem key={name} className="project-summary-row" description={formatProjectSummaryMeta(project, now)}
@@ -231,6 +248,7 @@ export function NewProjectDialog({initial, projects, onClose, onCreated}: {
       try {
         created = await client().createProject({name: projectName, token: folder.token, instructions});
       } catch (failure) {
+
         setName(projectName);
         setFolder(null);
         throw failure;
@@ -355,7 +373,11 @@ function ProjectDetail({
   const conflict = dirty && draft?.revision !== overview?.revision;
   const statusText = settingsError ?? (conflict
     ? 'Settings changed elsewhere. Revert to load the latest version.'
-    : savingSettings ? 'Saving…' : dirty ? 'Unsaved changes' : 'All changes saved');
+    : savingSettings
+      ? 'Saving…'
+      : dirty
+        ? 'Unsaved changes'
+        : 'All changes saved');
 
   return (
     <VStack as="section" aria-label={`Project ${projectName}`} className="standalone-projects" gap={3}>
@@ -370,8 +392,13 @@ function ProjectDetail({
               <Text type="supporting" wordBreak="break-all">
                 {overview.cwd ?? 'No folder'} · {sessionCountLabel(overview.sessions.length)}
               </Text>
-              {client().host === 'desktop' && <Button label={overview.cwd ? 'Change folder…' : 'Set folder…'}
-                size="sm" variant="ghost" isLoading={changingFolder} onClick={handleChangeFolder} />}
+              {client().host === 'desktop' && <Button
+                label={overview.cwd ? 'Change folder…' : 'Set folder…'}
+                size="sm"
+                variant="ghost"
+                isLoading={changingFolder}
+                onClick={handleChangeFolder}
+              />}
             </HStack>
           )}
         </VStack>
@@ -396,9 +423,16 @@ function ProjectDetail({
               <Text type="supporting">
                 Given to every chat in this project, like a CLAUDE.md for the whole project.
               </Text>
-              <TextArea label="Shared instructions" isLabelHidden placeholder="Conventions, constraints, where things live…"
-                rows={5} width="100%" value={draft.instructions} isReadOnly={savingSettings}
-                onChange={instructions => setDraft({...draft, instructions})} />
+              <TextArea
+                label="Shared instructions"
+                isLabelHidden
+                placeholder="Conventions, constraints, where things live…"
+                rows={5}
+                width="100%"
+                value={draft.instructions}
+                isReadOnly={savingSettings}
+                onChange={instructions => setDraft({...draft, instructions})}
+              />
             </VStack>
 
             <VStack gap={2}>
@@ -406,16 +440,29 @@ function ProjectDetail({
               {draft.pinned.length === 0 ? <Text type="supporting">
                 No pinned files. Type the path of a file every chat should know about.
               </Text> : <List edge="flush" density="compact" hasDividers>
-                {draft.pinned.map((pin, index) => <ListItem key={pin.path}
+                {draft.pinned.map((pin, index) => <ListItem
+                  key={pin.path}
                   label={pin.note ? `${pin.path} · ${pin.note}` : pin.path}
-                  endContent={<Button label="Remove" size="sm" variant="ghost" isDisabled={savingSettings}
-                    onClick={() => setDraft({...draft, pinned: removePinnedFile(draft.pinned, index)})} />} />)}
+                  endContent={
+                    <Button
+                      label="Remove"
+                      size="sm"
+                      variant="ghost"
+                      isDisabled={savingSettings}
+                      onClick={() => setDraft({...draft, pinned: removePinnedFile(draft.pinned, index)})}
+                    />
+                  }
+                />)}
               </List>}
               <HStack gap={2} align="end" wrap="wrap">
                 {pinInput('path', 'File path', 'src/main.ts')}
                 {pinInput('note', 'Why it matters (optional)')}
-                <Button label="Add pin" size="sm" isDisabled={savingSettings || !newPin.path.trim()}
-                  onClick={handleAddPin} />
+                <Button
+                  label="Add pin"
+                  size="sm"
+                  isDisabled={savingSettings || !newPin.path.trim()}
+                  onClick={handleAddPin}
+                />
               </HStack>
             </VStack>
 
@@ -424,17 +471,35 @@ function ProjectDetail({
               <Text type="supporting">
                 Model or role that writes session digests. Empty uses omp’s smol role.
               </Text>
-              <TextInput label="Digest model" isLabelHidden placeholder="@smol" value={draft.digestModel ?? ''}
-                isReadOnly={savingSettings} width="100%" onChange={value => setDraft({...draft, digestModel: value || null})} />
+              <TextInput
+                label="Digest model"
+                isLabelHidden
+                placeholder="@smol"
+                value={draft.digestModel ?? ''}
+                isReadOnly={savingSettings}
+                width="100%"
+                onChange={value => setDraft({...draft, digestModel: value || null})}
+              />
             </VStack>
 
             <HStack gap={2} align="center" justify="between" wrap="wrap">
               <ListNotice error={!!settingsError || !!conflict}>{statusText}</ListNotice>
               <HStack gap={2}>
-                <Button label="Revert" size="sm" variant="ghost" isDisabled={!dirty || savingSettings}
-                  onClick={handleRevertSettings} />
-                <Button label={savingSettings ? 'Saving…' : 'Save'} size="sm" variant="primary" isLoading={savingSettings}
-                  isDisabled={!dirty || savingSettings || conflict} onClick={handleSaveSettings} />
+                <Button
+                  label="Revert"
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={!dirty || savingSettings}
+                  onClick={handleRevertSettings}
+                />
+                <Button
+                  label={savingSettings ? 'Saving…' : 'Save'}
+                  size="sm"
+                  variant="primary"
+                  isLoading={savingSettings}
+                  isDisabled={!dirty || savingSettings || conflict}
+                  onClick={handleSaveSettings}
+                />
               </HStack>
             </HStack>
           </VStack>
@@ -464,12 +529,18 @@ function ProjectDetail({
                       {session.digestDecisions.map((decision, idx) =>
                         <Text key={idx} type="supporting">• {decision}</Text>)}
                     </VStack>}
-                    endContent={<HStack gap={2} align="center" wrap="wrap">
-                      <CheckboxInput label="In context" size="sm" value={!session.excluded}
-                        isDisabled={togglingSessionId === session.id}
-                        onChange={included => void handleToggleExcluded(session.id, included)} />
-                      <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(session.id)} />
-                    </HStack>} />;
+                    endContent={
+                      <HStack gap={2} align="center" wrap="wrap">
+                        <CheckboxInput
+                          label="In context"
+                          size="sm"
+                          value={!session.excluded}
+                          isDisabled={togglingSessionId === session.id}
+                          onChange={included => void handleToggleExcluded(session.id, included)}
+                        />
+                        <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(session.id)} />
+                      </HStack>
+                    } />;
                 })}
               </List>}
           </VStack>

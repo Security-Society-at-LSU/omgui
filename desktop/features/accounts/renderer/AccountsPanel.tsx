@@ -40,7 +40,10 @@ function LoginPrompt({prompt, sessionId}: {prompt: AccountLoginPrompt; sessionId
     }
   }
 
-  return <form onSubmit={event => { event.preventDefault(); void submit(); }}>
+  return <form onSubmit={event => {
+    event.preventDefault();
+    void submit();
+  }}>
     <VStack gap={1}>
       <Text type="label">{prompt.message}</Text>
       {loginError(error)}
@@ -143,7 +146,12 @@ function providerFlow(entry: AccountProviderEntry, flow: AccountFlow, store: Acc
                 </VStack>
               </StackItem>
               {active && <Text type="supporting" className="accounts-tone-ok">In use</Text>}
-              <Button label="Remove" size="sm" variant="destructive" onClick={() => void store.remove(entry.key, flow, ticket)} />
+              <Button
+                label="Remove"
+                size="sm"
+                variant="destructive"
+                onClick={() => void store.remove(entry.key, flow, ticket)}
+              />
             </HStack>
           </li>)}
         </ul>
@@ -166,7 +174,9 @@ function ProviderRow({entry, flow, store}: {
       <HStack gap={2} align="center" wrap="wrap">
         <VStack aria-hidden="true" className="accounts-dot" data-active={active ? 'true' : 'false'} />
         <Text weight="semibold">{entry.name}</Text>
-        <Text type="supporting" className={active ? 'accounts-tone-ok' : 'accounts-tone-muted'}>{statusLabel}</Text>
+        <Text type="supporting" className={active ? 'accounts-tone-ok' : 'accounts-tone-muted'}>
+          {statusLabel}
+        </Text>
       </HStack>
       {client().host === 'desktop' && signIn && <HStack gap={2} align="center" wrap="wrap">
         {action(signIn, 'login')}
@@ -186,8 +196,13 @@ export function AccountsPanel() {
   return <section className="accounts-panel" aria-label="Accounts and sign-in">
     <HStack gap={2} align="center" justify="between" wrap="wrap">
       <Heading level={2}>Accounts</Heading>
-      <Button label="Refresh" size="sm" isLoading={loading === 'refresh'}
-        isDisabled={initial} onClick={() => void store.refresh()} />
+      <Button
+        label="Refresh"
+        size="sm"
+        isLoading={loading === 'refresh'}
+        isDisabled={initial}
+        onClick={() => void store.refresh()}
+      />
     </HStack>
     {client().host !== 'desktop' && <Text as="p" type="supporting">Manage sign-in on the desktop computer.</Text>}
     <Text as="p" type="supporting">Sign-ins apply across chats on this device.</Text>

@@ -15,10 +15,24 @@ import type {
   ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket,
 } from '../shared/api';
 import {
-  defaultSortDirection, filterWorkloadRows, formatAdmission, formatBytes, formatCgroupPressure,
-  formatCpuPercent, formatEventsSummary, formatLargestWorkload, formatPressureDetails, formatPressureSummary,
-  groupCpuPercent, groupStateTone, ownerKindLabel, sortWorkloadRows,
-  type OwnerFilter, type ProcessSortKey, type SortDirection, type WorkloadTone,
+  defaultSortDirection,
+  filterWorkloadRows,
+  formatAdmission,
+  formatBytes,
+  formatCgroupPressure,
+  formatCpuPercent,
+  formatEventsSummary,
+  formatLargestWorkload,
+  formatPressureDetails,
+  formatPressureSummary,
+  groupCpuPercent,
+  groupStateTone,
+  ownerKindLabel,
+  sortWorkloadRows,
+  type OwnerFilter,
+  type ProcessSortKey,
+  type SortDirection,
+  type WorkloadTone,
 } from './processManagerModel';
 import './processManager.css';
 
@@ -188,7 +202,9 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   const refresh = useCallback(async (force = false) => {
@@ -312,15 +328,28 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
   }
 
   return (
-    <VStack as="section" className="process-manager-tile" aria-label="Process Manager"
-      width="100%" height="100%" minHeight={0} padding={3} gap={2} isScrollable>
+    <VStack
+      as="section"
+      className="process-manager-tile"
+      aria-label="Process Manager"
+      width="100%"
+      height="100%"
+      minHeight={0}
+      padding={3}
+      gap={2}
+      isScrollable>
       <HStack gap={2} align="center" justify="between" wrap="wrap">
         <HStack gap={2} align="center" wrap="wrap">
           <Text as="h2" weight="semibold">Process Manager</Text>
           {sample && limits && <Badge label={sample.groups.length} />}
         </HStack>
-        <Button label="Refresh" size="sm" isLoading={refreshing}
-          isDisabled={stopping} onClick={() => void refresh(true)} />
+        <Button
+          label="Refresh"
+          size="sm"
+          isLoading={refreshing}
+          isDisabled={stopping}
+          onClick={() => void refresh(true)}
+        />
       </HStack>
 
       {[
@@ -331,7 +360,9 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
           title={title} description={description} />
       ))}
 
-      {!sample && !sampleError && <Text as="p" role="status" color="secondary">Reading workload protection…</Text>}
+      {!sample && !sampleError && <Text as="p" role="status" color="secondary">
+        Reading workload protection…
+      </Text>}
 
       {sample && pressureSummary && (
         <VStack as="section" aria-label="Memory pressure" gap={2}>
@@ -417,15 +448,24 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
                 if (option) setOwnerFilter(option.value);
               }} />
             <HStack gap={1} align="end" wrap="wrap" maxWidth="100%">
-              <Selector label="Sort by" size="sm" value={sortBy} options={windows ? windowsSortOptions : sortOptions}
+              <Selector
+                label="Sort by"
+                size="sm"
+                value={sortBy}
+                options={windows ? windowsSortOptions : sortOptions}
                 onChange={value => {
                   const option = sortOptions.find(item => item.value === value);
                   if (!option) return;
                   setSortBy(option.value);
                   setSortDir(defaultSortDirection(option.value));
-                }} />
-              <Button label={sortDir === 'desc' ? 'Desc' : 'Asc'} size="sm" variant="ghost"
-                onClick={() => setSortDir(current => current === 'desc' ? 'asc' : 'desc')} />
+                }}
+              />
+              <Button
+                label={sortDir === 'desc' ? 'Desc' : 'Asc'}
+                size="sm"
+                variant="ghost"
+                onClick={() => setSortDir(current => current === 'desc' ? 'asc' : 'desc')}
+              />
             </HStack>
           </HStack>
 
@@ -480,7 +520,11 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
       )}
 
       {stopConfirm && (
-        <Dialog aria-label="Stop this workload?" isOpen purpose="required" width="min(90vw, 27rem)"
+        <Dialog
+          aria-label="Stop this workload?"
+          isOpen
+          purpose="required"
+          width="min(90vw, 27rem)"
           onOpenChange={open => {
             if (!open && !stopping) setStopConfirm(null);
           }}>
@@ -491,9 +535,18 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
               Unsaved work or session state may be lost.
             </Text>
             <HStack gap={2} hAlign="end" wrap="wrap">
-              <Button label="Cancel" variant="ghost" isDisabled={stopping} onClick={() => setStopConfirm(null)} />
-              <Button label="Force Stop" variant="destructive" isLoading={stopping}
-                onClick={() => void runControl(stopConfirm)} />
+              <Button
+                label="Cancel"
+                variant="ghost"
+                isDisabled={stopping}
+                onClick={() => setStopConfirm(null)}
+              />
+              <Button
+                label="Force Stop"
+                variant="destructive"
+                isLoading={stopping}
+                onClick={() => void runControl(stopConfirm)}
+              />
             </HStack>
           </VStack>
         </Dialog>

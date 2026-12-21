@@ -699,7 +699,9 @@ function InteropControls({value, busy, save}: {
       ))}
     </SettingGroup>
     <SettingGroup title="Delegation limits">
-      <Text as="p" type="supporting">Zero blocks new delegations.</Text>
+      <Text as="p" type="supporting">
+        Zero blocks new delegations.
+      </Text>
       <form {...submit.form}>
         {interopLimitFields.map(([field, label]) => (
           <label key={field}>{label}<input inputMode="numeric" value={limits[field]} disabled={disabled}
@@ -788,8 +790,9 @@ function GeneralOrInteropSettings({tab}: {tab: 'General' | 'Interop'}) {
           <SettingRow label={<Text as="p" id={busyModeLabelId} type="label">Messages while busy</Text>} helpId={busyModeHelpId}
             help="Queue waits for the next turn. Steer joins the current turn. Ctrl+Enter switches once.">
             <VStack className="preferences-setting-control">
-              <SegmentedControl label="Messages while busy" aria-labelledby={busyModeLabelId} aria-describedby={busyModeHelpId}
-                value={value.busyMessageMode} size="sm" isDisabled={busy} onChange={mode => {
+              <SegmentedControl label="Messages while busy" aria-labelledby={busyModeLabelId}
+                aria-describedby={busyModeHelpId} value={value.busyMessageMode} size="sm" isDisabled={busy}
+                onChange={mode => {
                   if (mode === 'queue' || mode === 'steer') void save({kind: 'busyMessageMode', value: mode});
                 }}>
                 <SegmentedControlItem value="queue" label="Queue" />
@@ -828,9 +831,15 @@ function NavGroup<T extends string>({label, items, active, onSelect}: {
     <Text as="p" id={labelId} type="supporting" className="preferences-nav-label">{label}</Text>
     {items.map(tab => {
       const current = tab === active;
-      return <Button key={tab} label={tab} size="sm" variant={current ? 'secondary' : 'ghost'}
-        className="preferences-nav-item" aria-current={current ? 'page' : undefined}
-        onClick={() => { if (!current) onSelect(tab); }} />;
+      return <Button
+        key={tab}
+        label={tab}
+        size="sm"
+        variant={current ? 'secondary' : 'ghost'}
+        className="preferences-nav-item"
+        aria-current={current ? 'page' : undefined}
+        onClick={() => { if (!current) onSelect(tab); }}
+      />;
     })}
   </VStack>;
 }

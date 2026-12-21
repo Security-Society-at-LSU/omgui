@@ -51,7 +51,9 @@ export function signInActionLabel({auth}: AccountProviderEntry, flow?: AccountFl
 }
 
 export function providerPresentation({auth}: AccountProviderEntry): {
-  active: boolean; statusLabel: string; detail: string | null;
+  active: boolean;
+  statusLabel: string;
+  detail: string | null;
 } {
   switch (auth.kind) {
     case 'login': {

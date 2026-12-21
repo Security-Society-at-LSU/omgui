@@ -190,7 +190,9 @@ function SessionContext({id, title, project, harness, context, workspace}: Sessi
   const cwd = id ? context?.cwd : workspace?.folder;
   return <VStack gap={1} className="session-context" aria-label="Session context">
     <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="session-context-primary">
-      <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-leading">{title}</HStack>
+      <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-leading">
+        {title}
+      </HStack>
       {(!id || harness || mode) && <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-trailing">
         {!id ? <NewSessionControls /> : harness && <Token size="sm" label={harnessNames[harness] ?? harness} className="session-context-harness" />}
         {mode}

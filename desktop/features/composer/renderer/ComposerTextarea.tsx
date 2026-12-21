@@ -29,8 +29,9 @@ function highlight(text: string) {
     if (digits !== undefined) {
       const number = imageNumber(digits);
       if (number === undefined) continue;
-      mark = <mark key={start} className="composer-image-token" data-image-color={imageColor(number)}
-        data-image-number={number}>{token}</mark>;
+      mark = <mark key={start} className="composer-image-token" data-image-color={imageColor(number)} data-image-number={number}>
+        {token}
+      </mark>;
     } else if (mention !== undefined) {
       mark = <mark key={start} className="composer-mention">{mention}</mark>;
     } else {

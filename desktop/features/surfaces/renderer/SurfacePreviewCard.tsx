@@ -1,5 +1,11 @@
 import './surfacePreview.css';
-import {useEffect, useRef, useState, type CSSProperties, type SVGProps} from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type SVGProps,
+} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {Text} from '@astryxdesign/core/Text';

@@ -385,7 +385,9 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     if (permission && !state.permissions.includes(permission)) permissions.unshift(optionFor(permission));
     if (isDraft || !permission) permissions.unshift({
       value: emptyChoice, label: permissionDefault,
-      description: state.harness === 'omp' ? 'Follow the saved OMP setting' : '',
+      description: state.harness === 'omp'
+        ? 'Follow the saved OMP setting'
+        : '',
     });
     const label = permission ? optionFor(permission).label : inheritedPermission ?? permissionDefault;
     return {value: permission ?? emptyChoice, options: permissions, label, locked: lockedPreset ? codexRestart : undefined};

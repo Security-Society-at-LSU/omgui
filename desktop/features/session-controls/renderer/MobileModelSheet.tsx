@@ -56,8 +56,20 @@ function choiceList(label: string, items: readonly (ModelPickerOptionPlan | Effo
 }
 
 export function MobileModelSheet({
-  isDefaultOpen, modelLabel, effortLabel, models, hasSearch, feedback, model, onModel,
-  efforts, effort, onEffort, effortNote, isDisabled, isEffortDisabled,
+  isDefaultOpen,
+  modelLabel,
+  effortLabel,
+  models,
+  hasSearch,
+  feedback,
+  model,
+  onModel,
+  efforts,
+  effort,
+  onEffort,
+  effortNote,
+  isDisabled,
+  isEffortDisabled,
 }: ModelPickerProps) {
   const {SheetTitle} = useSlots();
   const [open, setOpen] = useState(isDefaultOpen);
@@ -85,20 +97,42 @@ export function MobileModelSheet({
         <SheetTitle title="Model & reasoning" close={close} />
         {feedback && <Text role={feedback.error ? 'alert' : 'status'} type="supporting">{feedback.text}</Text>}
         {models.length > 0 && <ChoiceSection title="Model">
-          {hasSearch && <TextInput label="Search models" isLabelHidden placeholder="Search models"
-            size="md" value={query} onChange={setQuery} autoComplete="off" hasSpellCheck={false} />}
-          {noMatches && <Text role="status" color="secondary">No matching models</Text>}
+          {hasSearch && <TextInput
+            label="Search models"
+            isLabelHidden
+            placeholder="Search models"
+            size="md"
+            value={query}
+            onChange={setQuery}
+            autoComplete="off"
+            hasSpellCheck={false}
+          />}
+          {noMatches && <Text role="status" color="secondary">
+            No matching models
+          </Text>}
           {filteredModels.length > 0 && choiceList('Model', filteredModels, model, isDisabled, onModel, 'mobile-model-list')}
         </ChoiceSection>}
         {efforts.length > 0 && <ChoiceSection title="Reasoning effort">
           {longEffortList ? choiceList('Reasoning effort', efforts, effort, isEffortDisabled, onEffort) :
-            <SegmentedControl label="Reasoning effort" size="md" layout="fill"
-              value={effort} isDisabled={isEffortDisabled} onChange={onEffort}>
+            <SegmentedControl
+              label="Reasoning effort"
+              size="md"
+              layout="fill"
+              value={effort}
+              isDisabled={isEffortDisabled}
+              onChange={onEffort}
+            >
               {efforts.map(item => <SegmentedControlItem key={item.value} value={item.value} label={item.label} />)}
             </SegmentedControl>}
           {effortNote && <Text type="supporting">{effortNote}</Text>}
         </ChoiceSection>}
-        <Button label="Done" variant="primary" size="lg" width="100%" onClick={close} />
+        <Button
+          label="Done"
+          variant="primary"
+          size="lg"
+          width="100%"
+          onClick={close}
+        />
       </VStack>
     </BottomSheet>
   </>;
