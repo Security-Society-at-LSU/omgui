@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -67,15 +68,13 @@ struct Parsed { blocks: Vec<Block>, crlf: bool }
 fn malformed(reason: impl Display) -> Error { invalid("RULES.md", reason) }
 
 pub fn role_for(name: &str) -> Result<String> {
-    let mut role = String::new();
-    let mut gap = false;
-    for c in name.trim().chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-            if gap && !role.is_empty() { role.push('_'); }
-            gap = false;
-            role.push(c.to_ascii_uppercase());
-        } else { gap = true; }
+    let separator = |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-';
+    let mut role = String::with_capacity(name.len());
+    for word in name.split(separator).filter(|s| !s.is_empty()) {
+        if !role.is_empty() { role.push('_'); }
+        role.push_str(word);
     }
+    role.make_ascii_uppercase();
     let role = role.trim_matches('_').to_owned();
     validate_role_name(&role).map_err(|_| invalid("workflow name", "must contain letters or digits"))?;
     Ok(role)
@@ -94,9 +93,12 @@ fn backticked(line: &str) -> Vec<String> {
 
 fn marker(line: &str) -> bool { matches!(line, FIELD | NOTES_FIELD | LEGACY_FIELD | LEGACY_NOTES_FIELD) }
 
-fn has_workflow_marker(s: &str) -> bool {
-    s.lines().map(str::trim_start).any(|line| line.starts_with(START_PREFIX) || line.starts_with(END_PREFIX))
+fn workflow_marker(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with(START_PREFIX) || line.starts_with(END_PREFIX)
 }
+
+fn has_workflow_marker(s: &str) -> bool { s.lines().any(workflow_marker) }
 
 fn structured_tail(lines: &[(usize, &str)]) -> Option<(String, ManagedFields)> {
     let join = |lines: &[(usize, &str)]| lines.iter().map(|(_, line)| *line).collect::<Vec<_>>().join("\n");
@@ -156,16 +158,10 @@ fn parse(text: &str) -> Result<Parsed> {
             let role = trimmed.strip_prefix(START).and_then(|s| s.strip_suffix("-->"))
                 .map(str::trim).filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
                 .ok_or_else(|| malformed(format!("line {} has a malformed workflow start marker", i + 1)))?;
-            let mut close = None;
-            for (j, (_, line)) in lines.iter().enumerate().skip(i + 1) {
-                let t = line.trim();
-                if t.starts_with(START_PREFIX) { return Err(malformed("nested workflow start marker")); }
-                if t.starts_with(END_PREFIX) {
-                    if t != END { return Err(malformed("malformed workflow end marker")); }
-                    close = Some(j); break;
-                }
-            }
-            let close = close.ok_or_else(|| malformed("workflow start marker has no end marker"))?;
+            let (close, &(_, marker)) = lines.iter().enumerate().skip(i + 1).find(|(_, (_, line))| workflow_marker(line))
+                .ok_or_else(|| malformed("workflow start marker has no end marker"))?;
+            if marker.trim_start().starts_with(START_PREFIX) { return Err(malformed("nested workflow start marker")); }
+            if marker.trim() != END { return Err(malformed("malformed workflow end marker")); }
             let body = &lines[i + 1..close];
             let when = body.iter().position(|(_, line)| line.starts_with(WHEN));
             if let Some((named, _)) = when.and_then(|i| body[i].1[WHEN.len()..].split_once('`'))
@@ -197,15 +193,10 @@ fn parse(text: &str) -> Result<Parsed> {
             i = close + 1;
             continue;
         }
-        if let Some((level, title)) = heading(line)
-            && let Some(_name) = title.strip_suffix(" Mode")
-        {
-            let mut end = i + 1;
-            while end < lines.len() {
-                let t = lines[end].1.trim();
-                if t.starts_with(START_PREFIX) || t.starts_with(END_PREFIX) || heading(lines[end].1).is_some_and(|(l, _)| l <= level) { break; }
-                end += 1;
-            }
+        if let Some((level, title)) = heading(line) && title.ends_with(" Mode") {
+            let end = (i + 1..lines.len()).find(|&j| {
+                workflow_marker(lines[j].1) || heading(lines[j].1).is_some_and(|(l, _)| l <= level)
+            }).unwrap_or(lines.len());
             let role = lines[i + 1..end].iter().find_map(|(_, l)| {
                 let tail = l.split_once(WHEN)?.1;
                 Some(tail.split_once('`')?.0)
@@ -219,10 +210,9 @@ fn parse(text: &str) -> Result<Parsed> {
         }
         i += 1;
     }
-    for (i, block) in blocks.iter().enumerate() {
-        if blocks[..i].iter().any(|b| b.role.eq_ignore_ascii_case(&block.role)) {
-            return Err(malformed(format!("the role `{}` is defined more than once", block.role)));
-        }
+    let mut seen = HashSet::with_capacity(blocks.len());
+    if let Some(block) = blocks.iter().find(|b| !seen.insert(b.role.to_ascii_lowercase())) {
+        return Err(malformed(format!("the role `{}` is defined more than once", block.role)));
     }
     Ok(Parsed { blocks, crlf })
 }
@@ -318,8 +308,9 @@ impl WorkflowFiles {
             return Ok(None);
         }
         let (roles, config) = OmpConfig::roles_from_snapshot(snapshot.config)?;
+        let mut by_role: HashMap<_, _> = parsed.blocks.into_iter().map(|b| (b.role, b.rules)).collect();
         let workflows = roles.into_iter().map(|assignment| {
-            let rules = parsed.blocks.iter().find(|b| b.role == assignment.role).map_or(Rules::None, |b| b.rules.clone());
+            let rules = by_role.remove(&assignment.role).unwrap_or(Rules::None);
             Workflow { role: assignment.role, models: assignment.candidates, rules }
         }).collect();
         Ok(Some((workflows, WorkflowSnapshot { config, ..snapshot })))
@@ -355,30 +346,25 @@ impl WorkflowFiles {
         if let Some(block) = existing
             && std::mem::discriminant(&block.rules) != std::mem::discriminant(&workflow.rules) { return Err(invalid("rules", "cannot convert between managed and hand-written sections")); }
         let eol = if parsed.crlf { "\r\n" } else { "\n" };
-        let mut replacement = if let Rules::External { text: body } = &workflow.rules {
+        let mut replacement = if let Some(block) = existing
+            && matches!(workflow.rules, Rules::Managed { .. } | Rules::External { .. })
+            && previous_role == Some(workflow.role.as_str()) && block.rules == workflow.rules
+        {
+            text[block.span.clone()].to_owned()
+        } else if let Rules::External { text: body } = &workflow.rules {
             let block = existing.ok_or_else(|| invalid("rules", "external rules must retain their existing marker"))?;
             if previous_role != Some(workflow.role.as_str()) {
                 return Err(invalid("role", "an externally edited workflow cannot be renamed"));
             }
             let original = &text[block.span.clone()];
-            if block.rules == workflow.rules {
-                original.to_owned()
-            } else {
-                if has_workflow_marker(body) {
-                    return Err(invalid("rules", "the raw text must not contain workflow markers"));
-                }
-                let start = original.find('\n').ok_or_else(|| malformed("workflow marker has no body"))? + 1;
-                let end = original.rfind('\n').ok_or_else(|| malformed("workflow marker has no end"))? + 1;
-                let boundary = if body.is_empty() || body.ends_with('\n') { "" }
-                    else if original[..start].ends_with("\r\n") { "\r\n" } else { "\n" };
-                format!("{}{body}{boundary}{}", &original[..start], &original[end..])
+            if has_workflow_marker(body) {
+                return Err(invalid("rules", "the raw text must not contain workflow markers"));
             }
-        } else if let Some(block) = existing
-            && matches!(workflow.rules, Rules::Managed { .. })
-            && previous_role == Some(workflow.role.as_str())
-            && block.rules == workflow.rules
-        {
-            text[block.span.clone()].to_owned()
+            let start = original.find('\n').ok_or_else(|| malformed("workflow marker has no body"))? + 1;
+            let end = original.rfind('\n').ok_or_else(|| malformed("workflow marker has no end"))? + 1;
+            let boundary = if body.is_empty() || body.ends_with('\n') { "" }
+                else if original[..start].ends_with("\r\n") { "\r\n" } else { "\n" };
+            format!("{}{body}{boundary}{}", &original[..start], &original[end..])
         } else {
             render(&workflow.role, &workflow.rules, parsed.crlf)?
         };

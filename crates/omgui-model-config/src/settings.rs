@@ -4,7 +4,7 @@ use std::fmt::Display;
 use omgui_util_api::error::{Errc, Result, fail};
 
 use super::config::{OmpConfig, ScopedEntry, ScopedList};
-use super::models_yml::{APIS, ApiKeySetting, ModelsYml};
+use super::models_yml::{APIS, ApiKeySetting, ModelsYml, api_key};
 pub use super::models_yml::{AuthMode, is_env_var_name, is_provider_id};
 type RpcModel = omgui_account_api::rpc::ModelInfo<serde_json::Map<String, serde_json::Value>>;
 use omgui_settings_api::selector::split_model;
@@ -150,8 +150,7 @@ fn read_field(kind: FieldKind, value: &Yaml) -> Option<FieldValue> {
 }
 
 fn overrides(models: &ModelsYml) -> Vec<ModelOverride> {
-    let providers = models.doc.get(&["providers"]).and_then(Yaml::as_hash).into_iter().flatten();
-    let overrides = providers.filter_map(|(id, p)| Some((id.as_str()?, p["modelOverrides"].as_hash()?)));
+    let overrides = models.providers().filter_map(|(id, p)| Some((id, p["modelOverrides"].as_hash()?)));
     overrides
         .flat_map(|(id, map)| {
             map.iter().filter_map(move |(model, o)| {
@@ -163,17 +162,20 @@ fn overrides(models: &ModelsYml) -> Vec<ModelOverride> {
 }
 
 fn custom_providers(models: &ModelsYml) -> Vec<CustomProvider> {
-    let custom = |e: &super::models_yml::ProviderEntry| e.base_url.is_some() || e.api.is_some() || e.discovery.is_some()
-        || e.auth.is_some() || e.api_key.is_some() || !e.models.is_empty();
-    let provider = |e: super::models_yml::ProviderEntry| CustomProvider {
-        api_key: e.api_key,
-        base_url: e.base_url.unwrap_or_default(),
-        api: e.api.unwrap_or_default(),
-        auth: e.auth.unwrap_or_default(),
-        models: e.models,
-        id: e.id,
-    };
-    models.providers().into_iter().filter(custom).map(provider).collect()
+    models.providers().filter_map(|(id, p)| {
+        let base_url = p["baseUrl"].as_str();
+        let api = p["api"].as_str();
+        let auth = p["auth"].as_str().and_then(AuthMode::parse);
+        let api_key = api_key(p);
+        let models: Vec<_> = p["models"].as_vec().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
+        if base_url.is_none() && api.is_none() && auth.is_none() && api_key.is_none() && models.is_empty() && p["discovery"]["type"].as_str().is_none() {
+            return None;
+        }
+        Some(CustomProvider {
+            id: id.to_owned(), base_url: base_url.unwrap_or_default().into(), api: api.unwrap_or_default().into(),
+            auth: auth.unwrap_or_default(), api_key, models,
+        })
+    }).collect()
 }
 
 pub fn apply_settings(config: &mut OmpConfig, models: &mut ModelsYml, before: &ModelSettings, after: &ModelSettings) -> Result<Edited, Vec<ValidationError>> {

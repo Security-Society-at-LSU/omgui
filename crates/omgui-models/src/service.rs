@@ -195,15 +195,13 @@ impl Backend {
     async fn add_api_keys(&self, entries: &mut Vec<ProviderEntry>) {
         let Ok(models) = self.files().await.and_then(|files| ModelsYml::load(&files.models())) else { return };
         let oauth = self.0.login_providers.locked();
-        let custom = models.providers().into_iter().filter(|e| e.api_key.is_some() || e.base_url.is_some()).map(|e| (e.id, false));
-        let builtin = keys::listed_builtins().filter(|p| models.provider(p).is_none()).map(|p| (p.to_owned(), true));
-        for (provider, builtin) in custom.chain(builtin) {
+        for (provider, builtin) in keys::candidates(&models) {
             if oauth.iter().any(|p| p.id == provider) { continue; }
-            let names = keys::builtin_environment_names(&provider);
-            let source = keys::credential_source(&models, &provider, names, &keys::env_present);
+            let names = keys::builtin_environment_names(provider);
+            let source = keys::credential_source(&models, provider, names, &keys::env_present);
             if builtin && !matches!(source, KeySource::Environment(_)) { continue; }
-            let auth = Auth::ApiKey { configured_via: source.configured_via(), instructions: keys::key_instructions(&provider, &source, names) };
-            entries.push(ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, &provider), name: provider, harness_name: "omp API keys".into(), auth });
+            let auth = Auth::ApiKey { configured_via: source.configured_via(), instructions: keys::key_instructions(provider, &source, names) };
+            entries.push(ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, provider), name: provider.into(), harness_name: "omp API keys".into(), auth });
         }
     }
 

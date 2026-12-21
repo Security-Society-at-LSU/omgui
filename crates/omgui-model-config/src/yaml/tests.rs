@@ -18,6 +18,7 @@ fn edits_preserve_layout() {
         ("note: |\n  # not a comment\n  text\nkeep: 1\n", &["note"], Some(ystr("short")), "note: short\nkeep: 1\n".into()),
         ("a:\n  b: 1", &["a", "b"], Some(Yaml::Integer(2)), "a:\n  b: 2".into()),
         ("mo:\n  \"q:8b\":\n    name: Q\n  'it''s': 1\n", &["mo", "it's"], Some(Yaml::Integer(2)), "mo:\n  \"q:8b\":\n    name: Q\n  'it''s': 2\n".into()),
+        ("quoted: 'don''t # cut here' # keep\n", &["quoted"], Some(ystr("done")), "quoted: done # keep\n".into()),
         ("", &["e"], Some(Yaml::Array(vec![ystr("x"), ymap([("path", ystr("~/w")), ("models", ystrs(["a/b"]))])])), "e:\n  - x\n  - path: ~/w\n    models:\n      - a/b\n".into()),
         ("\"a\\\"b\": 'ignore # here' # keep\r\nx: 1", &["a\"b"], Some(ystr("done")), "\"a\\\"b\": done # keep\r\nx: 1".into()),
         ("x: 1\ny:\n   nested: 1\n", &["x"], Some(Yaml::Array(vec![ystrs(["a", "b"])])), "x:\n   - - a\n     - b\ny:\n   nested: 1\n".into()),
@@ -34,7 +35,7 @@ fn edits_preserve_layout() {
 #[test]
 fn misreadable_values_are_quoted_and_odd_files_refused() {
     let mut d = YamlDocument::parse("", "x").unwrap();
-    for (k, v) in [("a", "yes"), ("b", "1.5"), ("c", "@smol"), ("d", "x: y"), ("e", "!op read")] {
+    for (k, v) in [("a", "yes"), ("b", "1.5"), ("c", "@smol"), ("d", "x: y"), ("e", "!op read"), ("hex", "0x20"), ("exp", "2e5"), ("inf", ".Inf")] {
         d.set(&[k], ystr(v)).unwrap();
         assert_eq!(d.get(&[k]), Some(&ystr(v)));
     }

@@ -72,10 +72,7 @@ impl OmpConfig {
     pub fn is_edited(&self) -> bool { !self.touched.is_empty() }
 
     fn put(&mut self, path: &[&str], value: Option<Yaml>) -> Result<bool> {
-        let changed = match value {
-            Some(value) => self.doc.set(path, value).map(|()| true)?,
-            None => self.doc.remove(path)?,
-        };
+        let changed = self.doc.update(path, value)?;
         let key = if path.starts_with(&["retry", "fallbackChains"]) { "retry.fallbackChains" } else { path[0] };
         if changed && !self.touched.iter().any(|s| s == key) {
             self.touched.push(key.to_owned());

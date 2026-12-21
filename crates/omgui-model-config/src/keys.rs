@@ -1,4 +1,4 @@
-use super::models_yml::{ApiKeySetting, ModelsYml};
+use super::models_yml::{ApiKeySetting, ModelsYml, api_key};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
@@ -26,7 +26,7 @@ pub fn env_present(name: &str) -> bool {
 }
 
 pub fn credential_source(models: &ModelsYml, provider: &str, environment_names: &[&str], has_env: &dyn Fn(&str) -> bool) -> KeySource {
-    match models.provider(provider).and_then(|p| p.api_key) {
+    match models.doc.get(&["providers", provider]).and_then(api_key) {
         Some(ApiKeySetting::EnvVar(name)) => KeySource::ConfigEnvironment(name),
         Some(ApiKeySetting::Command) => KeySource::SecretCommand,
         Some(ApiKeySetting::Literal) => KeySource::ConfigEntry,
@@ -61,8 +61,10 @@ pub fn builtin_environment_names(provider: &str) -> &'static [&'static str] {
     BUILTIN_KEYS.iter().find(|(id, ..)| *id == provider).map(|&(_, _, names)| names).unwrap_or_default()
 }
 
-pub fn listed_builtins() -> impl Iterator<Item = &'static str> {
-    BUILTIN_KEYS.iter().filter(|(_, listed, _)| *listed).map(|&(id, ..)| id)
+pub fn candidates(models: &ModelsYml) -> impl Iterator<Item = (&str, bool)> {
+    let custom = models.providers().filter(|(_, p)| p["apiKey"].as_str().is_some() || p["baseUrl"].as_str().is_some());
+    let builtin = BUILTIN_KEYS.iter().filter(|&&(id, listed, _)| listed && models.doc.get(&["providers", id]).is_none());
+    custom.map(|(id, _)| (id, false)).chain(builtin.map(|&(id, ..)| (id, true)))
 }
 
 #[cfg(test)]

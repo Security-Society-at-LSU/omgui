@@ -35,38 +35,33 @@ impl YamlDocument {
     pub fn get(&self, path: &[&str]) -> Option<&Yaml> { get_path(&self.root, path) }
 
     pub fn set(&mut self, path: &[&str], value: Yaml) -> Result<()> {
-        if path.is_empty() {
-            return Err(unsupported(&self.what, "empty key path"));
-        }
-        let mut expected = self.root.clone();
-        model_set(&mut expected, path, value, &self.what)?;
-        if expected == self.root {
-            return Ok(());
-        }
-        let text = self.edit(path, Some(&expected))?;
-        self.commit(text, expected)
+        self.put(path, Some(value))
     }
 
     pub fn remove(&mut self, path: &[&str]) -> Result<bool> {
-        if path.is_empty() { return Err(unsupported(&self.what, "empty key path")); }
-        if get_path(&self.root, path).is_none() { return Ok(false); }
-        let mut expected = self.root.clone();
-        let depth = model_remove(&mut expected, path);
-        let text = self.edit(&path[..depth], None)?;
-        self.commit(text, expected)?;
-        Ok(true)
+        self.update(path, None)
     }
 
     pub fn put(&mut self, path: &[&str], value: Option<Yaml>) -> Result<()> {
-        match value { Some(value) => self.set(path, value), None => self.remove(path).map(drop) }
+        self.update(path, value).map(drop)
     }
 
-    fn commit(&mut self, text: String, expected: Yaml) -> Result<()> {
+    pub(crate) fn update(&mut self, path: &[&str], value: Option<Yaml>) -> Result<bool> {
+        if path.is_empty() { return Err(unsupported(&self.what, "empty key path")); }
+        if self.get(path) == value.as_ref() { return Ok(value.is_some()); }
+        let mut expected = self.root.clone();
+        let text = if let Some(value) = value {
+            model_set(&mut expected, path, value, &self.what)?;
+            self.edit(path, Some(&expected))?
+        } else {
+            let depth = model_remove(&mut expected, path);
+            self.edit(&path[..depth], None)?
+        };
         match load_root(&text, &self.what) {
             Ok(parsed) if parsed == expected => {
                 self.text = text;
                 self.root = parsed;
-                Ok(())
+                Ok(true)
             }
             _ => fail(Errc::Unsupported, format!("editing {} would change more than the edited key; nothing was written", self.what)),
         }
@@ -93,15 +88,10 @@ fn get_path<'a>(root: &'a Yaml, path: &[&str]) -> Option<&'a Yaml> {
     path.iter().try_fold(root, |node, key| node.as_hash()?.get(&ystr(*key)))
 }
 
-fn model_set(root: &mut Yaml, path: &[&str], value: Yaml, what: &str) -> Result<()> {
-    let mut node = root;
+fn model_set(mut node: &mut Yaml, path: &[&str], value: Yaml, what: &str) -> Result<()> {
     for (depth, key) in path.iter().enumerate() {
-        if node.is_null() {
-            *node = Yaml::Hash(Hash::new());
-        }
-        let Yaml::Hash(map) = node else {
-            return Err(unsupported(what, format!("`{}` is not a mapping", path[..depth].join("."))));
-        };
+        if node.is_null() { *node = Yaml::Hash(Hash::new()); }
+        let map = node.as_mut_hash().ok_or_else(|| unsupported(what, format!("`{}` is not a mapping", path[..depth].join("."))))?;
         let k = ystr(*key);
         if depth + 1 == path.len() {
             map.replace(k, value);
@@ -283,26 +273,16 @@ fn plain_key(rest: &str) -> Option<(String, usize)> {
 }
 
 fn split_comment(rest: &str) -> (&str, Option<&str>) {
-    let bytes = rest.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(b'"') if b == b'\\' => i += 1,
-            Some(q) if b == q => {
-                if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    quote = None;
-                }
-            }
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) => return (rest[..i].trim(), Some(rest[i..].trim_end())),
-            None => {}
+    let mut chars = rest.char_indices();
+    let mut quote = None;
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (Some('"'), '\\') => { chars.next(); }
+            (Some(q), _) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '#') if i == 0 || rest[..i].ends_with([' ', '\t']) => return (rest[..i].trim(), Some(rest[i..].trim_end())),
+            _ => {}
         }
-        i += 1;
     }
     (rest.trim(), None)
 }
@@ -376,10 +356,7 @@ fn plain_safe(s: &str) -> bool {
     {
         return false;
     }
-    matches!(
-        YamlLoader::load_from_str(&format!("k: {s}\n")).ok().and_then(|d| d.into_iter().next()),
-        Some(Yaml::Hash(h)) if h.get(&ystr("k")) == Some(&ystr(s))
-    )
+    matches!(Yaml::from_str(s), Yaml::String(_))
 }
 
 pub(crate) fn items(value: &Yaml) -> &[Yaml] {
