@@ -364,6 +364,8 @@ impl ProfileStore {
         archive::import(self, src)
     }
 
+    fn themes_dir(&self) -> PathBuf { self.root.parent().unwrap_or(Path::new("")).join("themes") }
+
     fn free_slug(&self, base: String) -> String {
         let taken: HashSet<String> = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries.flatten().filter_map(|e| e.file_name().to_str().map(|n| n.to_ascii_lowercase())).collect(),
@@ -444,22 +446,25 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn read_bounded(path: &Path, bytes: &mut Vec<u8>, size: u64, limit: u64) -> std::io::Result<bool> {
+    if size > limit { return Ok(false); }
+    bytes.clear();
+    bytes.reserve(size as usize);
+    let count = File::open(path)?.take(limit + 1).read_to_end(bytes)?;
+    Ok(count as u64 <= limit)
+}
+
 fn scan_dir(dir: &Path, out: &mut BTreeMap<PathBuf, Stamp>, fingerprint_scripts: bool) {
+    let mut bytes = Vec::new();
     walk_files(dir, |rel, entry| {
-        if let Ok(meta) = entry.metadata()
-            && let Ok(modified) = meta.modified()
-        {
-            let stamp = if fingerprint_scripts && meta.len() <= MAX_SCRIPT_STAMP_BYTES {
-                File::open(entry.path()).and_then(|f| {
-                    let mut b = Vec::new();
-                    f.take(MAX_SCRIPT_STAMP_BYTES + 1).read_to_end(&mut b).map(|_| b)
-                }).ok().filter(|b| b.len() as u64 <= MAX_SCRIPT_STAMP_BYTES)
-                    .map_or((modified, meta.len()), |b| (modified, fingerprint(&b)))
-            } else {
-                (modified, meta.len())
-            };
-            out.insert(rel.to_path_buf(), stamp);
-        }
+        let Ok(meta) = entry.metadata() else { return };
+        let Ok(modified) = meta.modified() else { return };
+        let stamp = if fingerprint_scripts && read_bounded(&entry.path(), &mut bytes, meta.len(), MAX_SCRIPT_STAMP_BYTES).unwrap_or(false) {
+            fingerprint(&bytes)
+        } else {
+            meta.len()
+        };
+        out.insert(rel.to_path_buf(), (modified, stamp));
     });
 }
 
