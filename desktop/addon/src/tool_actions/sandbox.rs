@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use napi::{Error, Result};
+use napi::Result;
 use napi_derive::napi;
 use crate::runtime::AppHandle;
 use omgui_harness_api::workspace::CloseHook;
