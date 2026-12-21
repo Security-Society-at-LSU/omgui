@@ -27,40 +27,51 @@ export function ChatImage({name, file, session, imageKey}: ChatImageProps) {
   return <ImageInspector label={`Open ${name.toLowerCase()}`} alt={name} load={load} preview />;
 }
 
+async function drawImage(surface: HTMLCanvasElement, load: LoadImage, active: () => boolean, thumbnail = false) {
+  const image = await load();
+  if (!active()) return;
+  if (!image) throw new Error('Unavailable');
+  const {format, width, height} = image;
+  const scale = Math.min(1, 640 / width, 400 / height);
+  const bitmap = await createImageBitmap(imageBlob(image), thumbnail ? {
+    resizeWidth: Math.max(1, Math.round(width * scale)),
+    resizeHeight: Math.max(1, Math.round(height * scale)),
+  } : undefined);
+  try {
+    if (!active()) return;
+    if (!thumbnail) {
+      const straight = bitmap.width === width && bitmap.height === height;
+      const rotated = format !== 'PNG' && bitmap.width === height && bitmap.height === width;
+      if (!straight && !rotated) throw new Error('Invalid dimensions');
+    }
+    surface.width = bitmap.width;
+    surface.height = bitmap.height;
+    const context = surface.getContext('2d');
+    if (!context) throw new Error('No canvas context');
+    context.drawImage(bitmap, 0, 0);
+    return `${bitmap.width} × ${bitmap.height} · ${format}`;
+  } finally {
+    bitmap.close();
+  }
+}
+
 function Thumbnail({load, alt}: {load: LoadImage; alt: string}) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     const surface = canvas.current!;
     let generation = 0;
-    async function draw(current: number) {
-      const image = await load();
-      if (generation !== current) return;
-      if (!image) throw new Error('Unavailable');
-      const scale = Math.min(1, 640 / image.width, 400 / image.height);
-      const bitmap = await createImageBitmap(imageBlob(image), {
-        resizeWidth: Math.max(1, Math.round(image.width * scale)),
-        resizeHeight: Math.max(1, Math.round(image.height * scale)),
-      });
-      try {
-        if (generation !== current) return;
-        surface.width = bitmap.width;
-        surface.height = bitmap.height;
-        const context = surface.getContext('2d');
-        if (!context) throw new Error('No canvas context');
-        context.drawImage(bitmap, 0, 0);
-        setFailed(false);
-      } finally {
-        bitmap.close();
-      }
-    }
     const observer = new IntersectionObserver(entries => {
       const current = ++generation;
       if (!entries[entries.length - 1].isIntersecting) {
         surface.width = surface.height = 0;
         return;
       }
-      void draw(current).catch(() => { if (generation === current) setFailed(true); });
+      const active = () => generation === current;
+      void drawImage(surface, load, active, true).then(
+        () => { if (active()) setFailed(false); },
+        () => { if (active()) setFailed(true); },
+      );
     });
     observer.observe(surface);
     return () => {
@@ -81,30 +92,11 @@ function Pixels({alt, request, retry, setUnavailable}: {
   const [status, setStatus] = useState('Loading image…');
   useEffect(() => {
     let active = true;
-    async function draw() {
-      const image = await request;
-      if (!active) return;
-      if (!image) throw new Error('Unavailable');
-      const {format, width, height} = image;
-      const bitmap = await createImageBitmap(imageBlob(image));
-      try {
-        if (!active) return;
-        const surface = canvas.current!;
-        const straight = bitmap.width === width && bitmap.height === height;
-        const rotated = format !== 'PNG' && bitmap.width === height && bitmap.height === width;
-        if (!straight && !rotated) throw new Error('Invalid dimensions');
-        surface.width = bitmap.width;
-        surface.height = bitmap.height;
-        const context = surface.getContext('2d');
-        if (!context) throw new Error('No canvas context');
-        context.drawImage(bitmap, 0, 0);
-        setUnavailable(false);
-        setStatus(`${bitmap.width} × ${bitmap.height} · ${format}`);
-      } finally {
-        bitmap.close();
-      }
-    }
-    void draw().catch(() => {
+    void drawImage(canvas.current!, () => request, () => active).then(description => {
+      if (!active || !description) return;
+      setUnavailable(false);
+      setStatus(description);
+    }, () => {
       if (active) {
         setStatus(`Image unavailable: ${alt}`);
         setUnavailable(true);

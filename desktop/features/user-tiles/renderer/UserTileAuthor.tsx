@@ -1,4 +1,6 @@
 import {fitsUtf8} from '../../../app/shared/validation';
+import {errorMessage} from '../../../app/shared/errorMessage';
+import {useFormAction} from '../../../ui/useFormAction';
 import {client} from './client';
 import {preview} from './workerHost';
 import {useSlots} from './slots';
@@ -52,8 +54,7 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
 }) {
   const {GrantPrompt} = useSlots();
   const [screen, setScreen] = useState<Screen>(() => initialScreen(initial, definitions));
-  const [pending, setPending] = useState(false);
-  const [feedback, setFeedback] = useState<{error: string} | {notice: string}>();
+  const {busy: pending, feedback: {error, notice}, run, clear, reportError} = useFormAction(errorMessage);
   const draft = screen.mode === 'edit' ? screen.draft : null;
   const saved = draft && definitions.find(tile => tile.id === draft.id);
   const legacy = saved?.outdated && saved.source === draft?.source;
@@ -66,7 +67,7 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
     draft.sessionRead !== saved.sessionRead || draft.permissions?.join(',') !== saved.manifest.permissions.join(','));
 
   function go(next: Screen) {
-    setFeedback(undefined);
+    clear();
     setScreen(next);
   }
 
@@ -74,23 +75,19 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
     if (draft && screen.mode === 'edit') go({...screen, draft: {...draft, ...change}});
   }
 
-  async function refreshCatalog(change?: {run: () => Promise<void>; failure: string; success?: string}) {
-    if (pending) return;
-    setPending(true);
-    setFeedback(undefined);
+  const refreshCatalog = (change?: {run: () => Promise<void>; failure: string; success?: string}) => run(async () => {
     const reload = {run: onChanged, failure: 'Could not refresh user tiles'};
     const errors: string[] = [];
-    for (const {run, failure} of change ? [change, reload] : [reload]) {
+    for (const step of change ? [change, reload] : [reload]) {
       try {
-        await run();
+        await step.run();
       } catch (cause) {
-        errors.push(`${failure}: ${cause instanceof Error ? cause.message : String(cause)}`);
+        errors.push(`${step.failure}: ${cause instanceof Error ? cause.message : String(cause)}`);
       }
     }
-    setPending(false);
-    if (errors.length) setFeedback({error: errors.join('\n')});
-    else if (change?.success) setFeedback({notice: change.success});
-  }
+    if (errors.length) throw new Error(errors.join('\n'));
+    return change?.success;
+  });
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -98,7 +95,7 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
     const input = {...draft, title: draft.title.trim()};
     if (input.permissions?.join(',') === (saved?.manifest.permissions.join(',') ?? '')) delete input.permissions;
     const problem = validate(input);
-    if (problem) return setFeedback({error: problem});
+    if (problem) return reportError(problem);
     void refreshCatalog({run: async () => {
       await preview(input.source, input.sessionRead);
       await client().saveUserTile(input);
@@ -122,9 +119,9 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
     });
   }
 
-  const feedbackMessage = feedback && ('error' in feedback
-    ? <p className="user-tile-error" role="alert">{feedback.error}</p>
-    : <p role="status">{feedback.notice}</p>);
+  const feedbackMessage = error
+    ? <p className="user-tile-error" role="alert">{error}</p>
+    : notice && <p role="status">{notice}</p>;
   const actions = (
     <HStack wrap="wrap" gap={2}>
       {managing && <Button label="Create tile" variant="primary" isDisabled={pending} onClick={() => go({mode: 'create'})} />}

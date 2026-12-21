@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useEffect, useState, useSyncExternalStore} from 'react';
@@ -8,13 +9,13 @@ import type {ProfileEditor} from './api';
 type ProfilesState = {snapshot?: ProfilesSnapshot; error?: string; loading: boolean; busy: boolean};
 
 export function createProfilesStore(read: () => Promise<ProfilesSnapshot>) {
-  const listeners = new Set<() => void>();
+  const {subscribe, notify} = createSubscriptions();
   let state: ProfilesState = {loading: false, busy: false};
   let generation = 0;
 
   function publish(changes: Partial<ProfilesState>) {
     state = {...state, ...changes};
-    for (const listener of listeners) listener();
+    notify();
   }
 
   function set(snapshot: ProfilesSnapshot) {
@@ -23,10 +24,7 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>) {
   }
 
   return {
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
+    subscribe,
     getState: () => state,
     async refresh() {
       const request = ++generation;

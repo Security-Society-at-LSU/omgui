@@ -19,10 +19,6 @@
   padding: var(--spacing-3);
 }
 
-.preferences-panel:not(.models-screen) .preferences-fields fieldset label:has(input[type='checkbox']) {
-  display: block;
-}
-
 .preferences-panel :is(.preferences-content, .preferences-fields) {
   justify-items: start;
 }
@@ -374,9 +370,12 @@
   outline-offset: 0;
 }
 
+.models-screen :is(.models-fields, .models-groups, .models-checks, .models-section) {
+  inline-size: 100%;
+}
+
 .models-screen .models-fields {
   display: grid;
-  inline-size: 100%;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
 }
@@ -410,13 +409,11 @@
 
 .models-screen .models-checks {
   display: grid;
-  inline-size: 100%;
   gap: var(--spacing-1);
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
 }
 
-.models-screen .models-checks label,
-.preferences-panel.models-screen .preferences-fields fieldset .models-checks label {
+.models-screen .models-checks label {
   display: flex;
   align-items: center;
   gap: var(--spacing-2);
@@ -427,13 +424,8 @@
   cursor: pointer;
 }
 
-.models-screen .models-groups {
-  inline-size: 100%;
-}
-
 .models-screen .models-groups .models-checks {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
-  max-block-size: none;
 }
 
 .models-screen .models-groups .models-section {
@@ -480,7 +472,6 @@
 }
 
 .models-screen .models-section {
-  inline-size: 100%;
   padding-inline: var(--spacing-3);
   min-inline-size: 0;
 }

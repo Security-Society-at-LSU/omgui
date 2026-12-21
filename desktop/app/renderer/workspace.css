@@ -108,23 +108,20 @@ body,
   block-size: 100%;
   grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
   inline-size: 100%;
-  min-inline-size: 0;
+}
+
+.session-tile,
+.session-tile > section {
   min-block-size: 0;
+  min-inline-size: 0;
 }
 
 .session-tile > header {
   overflow-x: auto;
   padding: var(--spacing-3);
   scrollbar-width: thin;
-}
 
-.session-tile > section {
-  min-block-size: 0;
-  min-inline-size: 0;
-}
-
-@container session-pane (height < 24rem) or (width < 20rem) {
-  .session-tile > header {
+  @container session-pane (height < 24rem) or (width < 20rem) {
     padding-block: var(--spacing-1);
   }
 }
@@ -503,9 +500,17 @@ body,
   padding-inline-start: var(--spacing-3);
 }
 
+.chat-header-row,
+.conversation-find {
+  padding-inline: var(--spacing-6);
+
+  @container conversation-pane (width < 52rem) {
+    padding-inline: var(--spacing-3);
+  }
+}
+
 .chat-header-row {
   min-block-size: 4rem;
-  padding-inline: var(--spacing-6);
   padding-block: var(--spacing-2);
 }
 
@@ -550,10 +555,6 @@ body,
   inset: 0 var(--window-right) auto var(--window-left);
   block-size: var(--window-height);
   app-region: drag;
-}
-
-.conversation-find {
-  padding-inline: var(--spacing-6);
 }
 
 .conversation-find-status {
@@ -1018,13 +1019,6 @@ body,
   overflow-wrap: anywhere;
 }
 
-@container conversation-pane (width < 52rem) {
-  .chat-header-row,
-  .conversation-find {
-    padding-inline: var(--spacing-3);
-  }
-}
-
 @container conversation-pane (height < 24rem) {
   .conversation .chat-header-row {
     min-block-size: var(--spacing-10);
@@ -1107,7 +1101,6 @@ body,
 }
 
 .transcript-activity-detail:has(.transcript-activity-preview) {
-  --preview-fill: color-mix(in srgb, var(--color-background-body), var(--color-text-primary) 6%);
   --preview-add: var(--color-text-success);
   --preview-remove: var(--color-text-error);
   --preview-ink-shift: -0.035;
@@ -1115,7 +1108,7 @@ body,
   padding: var(--spacing-2) 0;
   border: 0;
   border-radius: var(--radius-container);
-  background: var(--preview-fill);
+  background: color-mix(in srgb, var(--color-background-body), var(--color-text-primary) var(--preview-tint, 6%));
   font-family: 'JetBrains Mono', var(--font-family-code);
   font-size: var(--text-code-size);
   font-weight: 500;
@@ -1124,7 +1117,7 @@ body,
 }
 
 [data-theme='dark'] .transcript-activity-detail:has(.transcript-activity-preview) {
-  --preview-fill: color-mix(in srgb, var(--color-background-body), var(--color-text-primary) 16%);
+  --preview-tint: 16%;
   --preview-ink-shift: 0.045;
 }
 

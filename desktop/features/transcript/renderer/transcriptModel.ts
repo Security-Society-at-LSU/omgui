@@ -1,56 +1,40 @@
-import type {TranscriptRead} from '../shared/api';
-import type {SessionChanges, MessageDelta} from '../../../app/shared/api';
-import type {Transcript} from '../shared/api';
+import {createSubscriptions} from '../../../ui/subscriptions';
+import type {SessionInvalidation} from '../../../ui/sessionFeed';
+import type {MessageDelta, OutputRef} from '../../../app/shared/api';
+import type {Transcript, TranscriptRead} from '../shared/api';
 import {utf8Length} from '../../../app/shared/validation';
 
-type SessionInvalidation = Pick<SessionChanges, 'resync' | 'changed' | 'removed' | 'deltas'>;
-
-function sameCommands(before: Transcript['commands'], after: Transcript['commands']) {
+function sameList<T>(before: readonly T[] | undefined, after: readonly T[] | undefined, same: (a: T, b: T) => boolean) {
   if (before === after) return true;
   if (!before || !after || before.length !== after.length) return false;
-  return before.every(({name, description, aliases}, i) => {
-    const other = after[i];
-    return name === other.name && description === other.description && (aliases === other.aliases
-      || (aliases !== undefined && other.aliases !== undefined && aliases.length === other.aliases.length
-        && aliases.every((alias, j) => alias === other.aliases![j])));
-  });
+  return before.every((item, index) => same(item, after[index]));
+}
+
+function outputKey(output?: OutputRef) {
+  return output && ('callId' in output ? output.callId : null);
 }
 
 export function sameTranscript(previous: Transcript, next: Transcript) {
-  const before = previous.todos;
-  const after = next.todos;
   return previous.cwd === next.cwd && previous.branch === next.branch && previous.mode === next.mode && previous.working === next.working && previous.status === next.status
     && previous.activeTurn === next.activeTurn && previous.disconnect === next.disconnect
     && previous.model === next.model
-    && sameCommands(previous.commands, next.commands)
-    && (before?.length ?? 0) === (after?.length ?? 0)
-    && (!before?.length || before.every(({id, text, state, phase}, index) => {
-      const other = after![index];
-      return id === other.id && text === other.text && state === other.state && phase === other.phase;
-    }))
+    && sameList(previous.commands, next.commands, (a, b) =>
+      a.name === b.name && a.description === b.description && sameList(a.aliases, b.aliases, Object.is))
+    && sameList(previous.todos ?? [], next.todos ?? [], (a, b) =>
+      a.id === b.id && a.text === b.text && a.state === b.state && a.phase === b.phase)
     && previous.composerActivity?.kind === next.composerActivity?.kind
     && previous.composerActivity?.detail === next.composerActivity?.detail
-    && previous.messages.length === next.messages.length
-    && previous.messages.every((message, index) => {
-      const other = next.messages[index];
+    && sameList(previous.messages, next.messages, (message, other) => {
       const a = message.activity;
       const b = other.activity;
       return message.id === other.id && message.role === other.role && message.text === other.text
         && a?.kind === b?.kind && a?.label === b?.label && a?.status === b?.status && a?.durationMs === b?.durationMs
-        && (a?.fullOutput !== undefined && 'callId' in a.fullOutput ? a.fullOutput.callId : undefined)
-          === (b?.fullOutput !== undefined && 'callId' in b.fullOutput ? b.fullOutput.callId : undefined)
-        && (a?.fullOutput === undefined) === (b?.fullOutput === undefined)
+        && outputKey(a?.fullOutput) === outputKey(b?.fullOutput)
         && a?.preview?.kind === b?.preview?.kind && a?.preview?.input === b?.preview?.input
         && a?.preview?.path === b?.preview?.path
         && a?.preview?.output === b?.preview?.output && a?.preview?.startedAt === b?.preview?.startedAt
-        && message.images?.length === other.images?.length
-        && (!message.images || message.images.every((image, i) =>
-          image.key === other.images![i].key && image.label === other.images![i].label))
-        && message.files?.length === other.files?.length
-        && (!message.files || message.files.every((file, i) => {
-          const next = other.files![i];
-          return file.name === next.name && file.kind === next.kind && file.bytes === next.bytes;
-        }));
+        && sameList(message.images, other.images, (x, y) => x.key === y.key && x.label === y.label)
+        && sameList(message.files, other.files, (x, y) => x.name === y.name && x.kind === y.kind && x.bytes === y.bytes);
     })
     && previous.decisions.length === next.decisions.length
     && (!previous.decisions.length || JSON.stringify(previous.decisions) === JSON.stringify(next.decisions));
@@ -58,16 +42,7 @@ export function sameTranscript(previous: Transcript, next: Transcript) {
 
 type Messages = Transcript['messages'];
 
-export interface TranscriptStore {
-  subscribe(listener: () => void): () => void;
-  getSnapshot(): TranscriptRead;
-  getLayoutSnapshot(): TranscriptRead;
-  getOutputRate(): number | undefined;
-  getCached(id: string | null): TranscriptRead | undefined;
-  refresh(): void;
-  select(id: string | null): void;
-  invalidate(changes: SessionInvalidation): void;
-}
+export type TranscriptStore = Omit<ReturnType<typeof createTranscriptStore>, 'refetch'>;
 
 type Turn = {key: string | undefined; at: number};
 type CachedTranscript = {read?: TranscriptRead; checkedAt: number; turn?: Turn; cost: number};
@@ -237,7 +212,7 @@ function turnKey(data: Transcript) {
 type AnimationFrames = Pick<typeof globalThis, 'requestAnimationFrame' | 'cancelAnimationFrame'>;
 
 export function createTranscriptStore(load: (id: string) => Promise<Transcript>, now = () => performance.now(), frames: AnimationFrames = globalThis) {
-  const listeners = new Set<() => void>();
+  const {subscribe, notify} = createSubscriptions();
   const cache = new Map<string, CachedTranscript>();
   let cacheCost = 0;
   let selected: ActiveTranscript | undefined;
@@ -248,7 +223,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     if (read === snapshot) return;
     snapshot = read;
     if (!textOnly) layout = read;
-    for (const listener of listeners) listener();
+    notify();
   }
 
   function dropCached(id: string) {
@@ -429,10 +404,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
   }
 
   return {
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
+    subscribe,
     getSnapshot: () => snapshot,
     getLayoutSnapshot: () => layout,
     getOutputRate() {

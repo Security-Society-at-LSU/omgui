@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
@@ -28,11 +29,7 @@ const emptyChoice = '\0';
 const resetChoice = '\0reset-model';
 let catalogWatches: CatalogWatches | undefined;
 const draftChoices = new Map<string, SessionLaunchChoices>();
-const draftListeners = new Set<() => void>();
-const subscribe = (callback: () => void) => {
-  draftListeners.add(callback);
-  return () => { draftListeners.delete(callback); };
-};
+const {subscribe, notify} = createSubscriptions();
 
 const draftKey = (harness: string, project: string | null) => `${harness}\0${project ?? ''}`;
 
@@ -48,7 +45,7 @@ export function clearSessionLaunchChoices(harness: string, consumed: SessionLaun
 function setDraftChoices(key: string, next: SessionLaunchChoices) {
   if (Object.keys(next).length === 0) draftChoices.delete(key);
   else draftChoices.set(key, next);
-  for (const listener of draftListeners) listener();
+  notify();
 }
 
 type ModelTarget = {session: string | null; harness: string; project: string | null};

@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import {TileTabs} from '../../../ui/TileTabs';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
@@ -190,23 +191,11 @@ function ToolRows({tools, server, onToggle, busy}: ToolControls & {tools: ToolRo
 
 let sandboxState: Load<SandboxSnapshot> = {};
 let sandboxPending: Promise<void> | undefined;
-const sandboxListeners = new Set<() => void>();
-let stopSandbox: () => void;
+const sandbox = createSubscriptions(() => watchTools(() => fetchSandbox('poll').catch(() => {}), false));
 
 function publishSandbox(next: Load<SandboxSnapshot>) {
   sandboxState = next;
-  for (const notify of sandboxListeners) notify();
-}
-
-function subscribeSandbox(notify: () => void) {
-  sandboxListeners.add(notify);
-  if (sandboxListeners.size === 1) {
-    stopSandbox = watchTools(() => fetchSandbox('poll').catch(() => {}), false);
-  }
-  return () => {
-    sandboxListeners.delete(notify);
-    if (!sandboxListeners.size) stopSandbox();
-  };
+  sandbox.notify();
 }
 
 function fetchSandbox(mode: 'poll' | 'reload' | 'recheck'): Promise<void> {
@@ -222,7 +211,7 @@ function fetchSandbox(mode: 'poll' | 'reload' | 'recheck'): Promise<void> {
 }
 
 function useSandbox(detached: boolean): Load<SandboxSnapshot> {
-  const snapshot = useSyncExternalStore(subscribeSandbox, () => sandboxState);
+  const snapshot = useSyncExternalStore(sandbox.subscribe, () => sandboxState);
   const first = useRef(true);
   useEffect(() => {
     const initial = first.current;

@@ -33,48 +33,34 @@ export function filterModels(models: readonly ModelPickerOptionPlan[], query: st
   return {filteredModels, noMatches: Boolean(term) && !filteredModels.some(item => !item.isAction)};
 }
 
-const UPSTREAM_VENDOR_BRANDS: Record<string, ModelBrand> = {
-  anthropic: 'anthropic',
-  claude: 'anthropic',
-  openai: 'openai',
-  google: 'google',
-  gemini: 'google',
-  mistral: 'mistral',
-  mistralai: 'mistral',
+type BrandedProvider = {label: string; brand: ModelBrand};
+
+const UPSTREAM_VENDORS: Record<string, BrandedProvider> = {
+  anthropic: {label: 'Anthropic', brand: 'anthropic'},
+  claude: {label: 'Claude', brand: 'anthropic'},
+  openai: {label: 'OpenAI', brand: 'openai'},
+  google: {label: 'Google', brand: 'google'},
+  gemini: {label: 'Gemini', brand: 'google'},
+  mistral: {label: 'Mistral', brand: 'mistral'},
+  mistralai: {label: 'Mistral', brand: 'mistral'},
 };
 
-const FIRST_PARTY_PROVIDER_BRANDS: Record<string, ModelBrand> = {
-  ...UPSTREAM_VENDOR_BRANDS,
-  'claude-code': 'anthropic',
-  'openai-codex': 'openai',
-  'azure-openai': 'openai',
-  'azure-openai-responses': 'openai',
-  codex: 'openai',
-  'google-ai': 'google',
-  'google-gemini': 'google',
-  'google-gemini-cli': 'google',
-  'gemini-cli': 'google',
+const FIRST_PARTY_PROVIDERS: Record<string, BrandedProvider> = {
+  ...UPSTREAM_VENDORS,
+  'claude-code': {label: 'Claude Code', brand: 'anthropic'},
+  'openai-codex': {label: 'OpenAI Codex', brand: 'openai'},
+  'azure-openai': {label: 'Azure OpenAI', brand: 'openai'},
+  'azure-openai-responses': {label: 'Azure OpenAI', brand: 'openai'},
+  codex: {label: 'Codex', brand: 'openai'},
+  'google-ai': {label: 'Google AI', brand: 'google'},
+  'google-gemini': {label: 'Google Gemini', brand: 'google'},
+  'google-gemini-cli': {label: 'Google Gemini', brand: 'google'},
+  'gemini-cli': {label: 'Gemini CLI', brand: 'google'},
 };
 
-const KNOWN_PROVIDERS: Record<string, string> = {
-  anthropic: 'Anthropic',
-  claude: 'Claude',
-  'claude-code': 'Claude Code',
-  openai: 'OpenAI',
-  'openai-codex': 'OpenAI Codex',
-  'azure-openai': 'Azure OpenAI',
-  'azure-openai-responses': 'Azure OpenAI',
-  codex: 'Codex',
-  google: 'Google',
-  'google-ai': 'Google AI',
-  'google-gemini': 'Google Gemini',
-  'google-gemini-cli': 'Google Gemini',
+const OTHER_PROVIDER_LABELS: Record<string, string> = {
   'google-vertex': 'Google Vertex',
   'google-antigravity': 'Google Antigravity',
-  gemini: 'Gemini',
-  'gemini-cli': 'Gemini CLI',
-  mistral: 'Mistral',
-  mistralai: 'Mistral',
   openrouter: 'OpenRouter',
   'amazon-bedrock': 'Amazon Bedrock',
   'aws-bedrock': 'AWS Bedrock',
@@ -128,16 +114,17 @@ export function parseModelId(id: string): ParsedModelId {
 
 export function humanizeProvider(provider: string): string {
   const key = provider.toLowerCase();
-  return Object.hasOwn(KNOWN_PROVIDERS, key) ? KNOWN_PROVIDERS[key] : provider;
+  if (Object.hasOwn(FIRST_PARTY_PROVIDERS, key)) return FIRST_PARTY_PROVIDERS[key].label;
+  return Object.hasOwn(OTHER_PROVIDER_LABELS, key) ? OTHER_PROVIDER_LABELS[key] : provider;
 }
 
 function modelBrand({provider, modelPath, upstreamVendor, leafId}: ParsedModelId, harness?: string | null): ModelBrand | null {
   if (provider !== null) {
     const key = provider.toLowerCase();
-    if (Object.hasOwn(FIRST_PARTY_PROVIDER_BRANDS, key)) return FIRST_PARTY_PROVIDER_BRANDS[key];
+    if (Object.hasOwn(FIRST_PARTY_PROVIDERS, key)) return FIRST_PARTY_PROVIDERS[key].brand;
 
     const vendor = upstreamVendor?.toLowerCase() ?? modelPath.toLowerCase().match(DOTTED_VENDOR_PREFIX)?.[1];
-    if (vendor) return Object.hasOwn(UPSTREAM_VENDOR_BRANDS, vendor) ? UPSTREAM_VENDOR_BRANDS[vendor] : null;
+    if (vendor) return Object.hasOwn(UPSTREAM_VENDORS, vendor) ? UPSTREAM_VENDORS[vendor].brand : null;
   }
 
   const normalized = leafId.toLowerCase();
@@ -158,14 +145,6 @@ export function resolveModelIdentity(id: string, harness?: string | null): Model
   const brand = modelBrand(parsed, harness);
   const source = parsed.provider ?? brand;
   return {brand, provider: parsed.provider, providerLabel: source ? humanizeProvider(source) : undefined};
-}
-
-function modelSearchLabel(displayName: string, id: string, providerLabel?: string): string {
-  const parts: string[] = [];
-  for (const part of [displayName, id, providerLabel]) {
-    if (part && !parts.includes(part)) parts.push(part);
-  }
-  return parts.join('\n');
 }
 
 type NamedModels = readonly Pick<SessionControlState['models'][number], 'id' | 'name'>[];
@@ -202,12 +181,13 @@ export function buildModelControlPlan({
 
   function option(value: string, displayLabel = value, modelId: string | null = value): ModelPickerOptionPlan {
     const identity = modelId ? resolveModelIdentity(modelId, state.harness) : undefined;
+    const searchTerms = new Set([displayLabel, modelId, identity?.providerLabel].filter(Boolean));
     return {
       value,
       displayLabel,
       description: identity?.providerLabel,
       brand: identity?.brand ?? null,
-      searchLabel: modelId ? modelSearchLabel(displayLabel, modelId, identity?.providerLabel) : displayLabel,
+      searchLabel: [...searchTerms].join('\n'),
     };
   }
 

@@ -14,6 +14,7 @@ import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import type {DecisionCardsProps} from './api';
 import type {PendingDecision} from '../../../app/shared/api';
+import {useFormAction} from '../../../ui/useFormAction';
 import {isRecord} from '../../../app/shared/validation';
 
 type ControlsProps = {
@@ -286,29 +287,23 @@ const controlByKind: Record<string, typeof ReviewControls> = {
 function DecisionRequest({decision, onAnswer}: {decision: PendingDecision; onAnswer: DecisionCardsProps['onAnswer']}) {
   const {MessageContent} = useSlots();
   const titleId = useId();
-  const dispatched = useRef(false);
-  const [status, setStatus] = useState<'ready' | 'sending' | 'sent'>('ready');
-  const [error, setError] = useState('');
-  async function submit(values: string[], reason = '') {
-    if (dispatched.current) return;
-    dispatched.current = true;
-    setStatus('sending');
-    setError('');
-    try {
+  const sent = useRef(false);
+  const {busy, feedback: {notice, error}, run} = useFormAction(errorText);
+  const disabled = busy || !!notice;
+  function submit(values: string[], reason = '') {
+    if (sent.current) return;
+    return run(async () => {
       await onAnswer(decision.id, values, reason);
-      setStatus('sent');
-    } catch (error) {
-      dispatched.current = false;
-      setStatus('ready');
-      setError(`Could not send your response: ${errorText(error)}`);
-    }
+      sent.current = true;
+      return 'Response sent.';
+    });
   }
   const {kind, body, target, title} = decision;
   const cancelled = decision.status === 'cancelled';
   const note = !cancelled && kind === 'approval' && rememberNote(decision.sessionScope);
   const Controls = Object.hasOwn(controlByKind, kind) ? controlByKind[kind] : undefined;
   return <section aria-labelledby={titleId} data-pending-decision={!cancelled || undefined} tabIndex={-1}>
-    <Card data-omgui-recipe={!cancelled && status === 'ready' ? 'container.attention' : undefined}>
+    <Card data-omgui-recipe={!cancelled && !disabled ? 'container.attention' : undefined}>
       <VStack gap={3}>
         <Heading id={titleId} level={3}>{title.trim() || 'Input requested'}</Heading>
         {target && <HStack gap={2} vAlign="center" wrap="wrap">
@@ -320,10 +315,10 @@ function DecisionRequest({decision, onAnswer}: {decision: PendingDecision; onAns
           : <MessageContent role={kind === 'plan' ? 'assistant' : 'system'} text={body} />)}
         {note && <Text type="supporting">{note}</Text>}
         {cancelled ? <Text role="status" type="supporting">{decision.reason || 'This request was cancelled.'}</Text> : <>
-          {Controls ? <Controls key={kind} decision={decision} disabled={status !== 'ready'} submit={submit} />
+          {Controls ? <Controls key={kind} decision={decision} disabled={disabled} submit={submit} />
             : <DecisionError>This request type is not supported.</DecisionError>}
-          {status !== 'ready' && <Text type="supporting" role="status">{status === 'sending' ? 'Sending response…' : 'Response sent.'}</Text>}
-          {error && <DecisionError>{error}</DecisionError>}
+          {disabled && <Text type="supporting" role="status">{notice ?? 'Sending response…'}</Text>}
+          {error && <DecisionError>{`Could not send your response: ${error}`}</DecisionError>}
         </>}
       </VStack>
     </Card>

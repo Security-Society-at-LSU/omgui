@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import type {SessionActionResult} from './api';
 import type {ComposerApi} from '../shared/api';
 import type {DeliveryOutcome} from '../../../app/shared/api';
@@ -38,14 +39,14 @@ export function createSessionOperations({api, drafts, transcripts, navigation, f
   invalidateHistory(): void;
 }) {
   const operations = new Map<SessionKey, Operation>();
-  const listeners = new Set<() => void>();
+  const {subscribe, notify} = createSubscriptions();
   const get = (id: SessionKey) => operations.get(id);
   function update(id: SessionKey, patch: Operation, revise = false) {
     const next = {...get(id), ...patch};
     if (revise) next.revision = (next.revision ?? 0) + 1;
     operations.set(id, next);
     if (id && (revise || patch.send)) transcripts.refetch(id, revise);
-    for (const listener of listeners) listener();
+    notify();
   }
 
   async function withdrawQueued(id: string, row: string, action: QueuedAction) {
@@ -140,12 +141,9 @@ export function createSessionOperations({api, drafts, transcripts, navigation, f
 
   return {
     get, send, withdrawQueued, control,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
+    subscribe,
     clear(id: string) {
-      if (operations.delete(id)) for (const listener of listeners) listener();
+      if (operations.delete(id)) notify();
     },
     invalidate: (id: string) => update(id, {}, true),
     launch: (patch: Pick<Operation, 'outgoing' | 'sendFeedback'>) => update(null, patch),

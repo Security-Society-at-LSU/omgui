@@ -20,6 +20,7 @@
     "ui/sessionFeed.ts",
     "ui/sharedResizeObserver.ts",
     "ui/slots.ts",
+    "ui/subscriptions.ts",
     "ui/tileZoom.ts",
     "ui/useDomainResource.ts",
     "ui/useFormAction.ts",

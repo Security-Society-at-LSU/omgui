@@ -132,7 +132,8 @@
     "ui/keymap.test.ts",
     "ui/responsive.test.ts",
     "ui/sharedResizeObserver.test.ts",
-    "ui/slots.test.ts"
+    "ui/slots.test.ts",
+    "ui/subscriptions.test.ts"
   ],
   "references": [
     {

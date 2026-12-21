@@ -1,3 +1,4 @@
+import {createSubscriptions} from '../../../ui/subscriptions';
 import type {ThemeApi, ThemeEdit, ThemeSnapshot} from '../shared/api';
 
 type State = {snapshot: ThemeSnapshot | null; error: string | null};
@@ -6,10 +7,10 @@ export function createThemeStore(api: ThemeApi, dark: () => boolean) {
   let state: State = {snapshot: null, error: null};
   let pending: Promise<void> | undefined;
   let generation = 0;
-  const listeners = new Set<() => void>();
+  const {subscribe, notify} = createSubscriptions();
   function publish(next: State) {
     state = next;
-    for (const listener of listeners) listener();
+    notify();
   }
   async function readLatest() {
     while (true) {
@@ -32,7 +33,7 @@ export function createThemeStore(api: ThemeApi, dark: () => boolean) {
   }
   return {
     getSnapshot: () => state,
-    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    subscribe,
     refresh,
     async edit(action: ThemeEdit) {
       await api.themeEdit(action);

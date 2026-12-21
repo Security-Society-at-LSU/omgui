@@ -48,9 +48,9 @@ export function isSettledPreview(node: BlockNodeWithMath): boolean {
 export function groupPreviews<Node extends Block, Group>(
   nodes: readonly Node[], group: (items: PreviewItem[]) => Group,
 ): (Node | Group)[] | undefined {
-  const out: (Node | Group)[] = [];
+  let out: (Node | Group)[] | undefined;
   let run: PreviewItem[] | undefined;
-  let grouped = false;
+  let runStart = 0;
   for (let i = 0; i <= nodes.length; i++) {
     const node = nodes[i];
     const found = node && blockPreviews(node);
@@ -59,16 +59,14 @@ export function groupPreviews<Node extends Block, Group>(
       else run = found;
       continue;
     }
-    if (run) {
-      if (run.length > 1) {
-        out.push(group(run));
-        grouped = true;
-      } else {
-        out.push(nodes[i - 1]);
-      }
-      run = undefined;
+    if (run?.length === 1) out?.push(nodes[runStart]);
+    else if (run) {
+      out ??= nodes.slice(0, runStart);
+      out.push(group(run));
     }
-    if (node) out.push(node);
+    if (node) out?.push(node);
+    run = undefined;
+    runStart = i + 1;
   }
-  return grouped ? out : undefined;
+  return out;
 }

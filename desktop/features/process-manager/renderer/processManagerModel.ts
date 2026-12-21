@@ -163,15 +163,10 @@ export function formatEventsSummary(usage: WorkloadUsage): string {
   return `Task limit hits: ${usage.taskLimitHits} · memory.high events: ${usage.memoryThrottles} · Kernel OOM kills: ${usage.oomKills}`;
 }
 
+const ownerLabels = {session: 'Session', terminal: 'Terminal', job: 'Job'};
+
 export function ownerKindLabel(owner: WorkloadOwner): string {
-  switch (owner.kind) {
-    case 'session':
-      return 'Session';
-    case 'terminal':
-      return 'Terminal';
-    case 'job':
-      return 'Job';
-  }
+  return ownerLabels[owner.kind];
 }
 
 export function groupStateTone(group: WorkloadGroup): WorkloadTone {
@@ -195,11 +190,10 @@ function compareGroupIds(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
-function compareNullableNumbers(a: number | null, b: number | null, desc: boolean): number {
-  if (a === null && b === null) return 0;
+function compareCpu(a: number | null, b: number | null, desc: boolean): number {
+  if (a === b) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
-  if (a === b) return 0;
   return desc ? b - a : a - b;
 }
 
@@ -209,40 +203,23 @@ export function sortWorkloadRows(
   direction: SortDirection,
 ): WorkloadRow[] {
   const desc = direction === 'desc';
-  return [...rows].sort((a, b) => {
-    let primary = 0;
+  const order = desc ? -1 : 1;
+  function compare(a: WorkloadRow, b: WorkloadRow): number {
+    const memory = a.group.usage.memory - b.group.usage.memory;
     switch (sortBy) {
       case 'cpu':
-        primary = compareNullableNumbers(a.cpuPercent, b.cpuPercent, desc);
-        if (primary === 0) {
-          primary = compareNullableNumbers(a.group.usage.memory, b.group.usage.memory, true);
-        }
-        break;
+        return compareCpu(a.cpuPercent, b.cpuPercent, desc) || -memory;
       case 'memory':
-        primary = compareNullableNumbers(a.group.usage.memory, b.group.usage.memory, desc);
-        if (primary === 0) {
-          primary = compareNullableNumbers(a.cpuPercent, b.cpuPercent, true);
-        }
-        break;
+        return order * memory || compareCpu(a.cpuPercent, b.cpuPercent, true);
       case 'tasks':
-        primary = compareNullableNumbers(a.group.usage.tasks, b.group.usage.tasks, desc);
-        if (primary === 0) {
-          primary = compareNullableNumbers(a.group.usage.memory, b.group.usage.memory, true);
-        }
-        break;
+        return order * (a.group.usage.tasks - b.group.usage.tasks) || -memory;
       case 'group':
-        primary = desc
-          ? compareGroupIds(b.group.id, a.group.id)
-          : compareGroupIds(a.group.id, b.group.id);
-        break;
-      case 'label': {
-        const cmp = a.group.label.localeCompare(b.group.label, undefined, {sensitivity: 'base'});
-        primary = desc ? -cmp : cmp;
-        break;
-      }
+        return order * compareGroupIds(a.group.id, b.group.id);
+      case 'label':
+        return order * a.group.label.localeCompare(b.group.label, undefined, {sensitivity: 'base'});
     }
-    return primary !== 0 ? primary : compareGroupIds(a.group.id, b.group.id);
-  });
+  }
+  return [...rows].sort((a, b) => compare(a, b) || compareGroupIds(a.group.id, b.group.id));
 }
 
 export function defaultSortDirection(sortBy: ProcessSortKey): SortDirection {
