@@ -12,12 +12,12 @@ use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_session::decision::Decision;
 pub use omgui_session::decision::TIMEOUT_BY;
-use omgui_settings::app::{DecisionDefault, UnattendedSettings};
+use omgui_settings::app::UnattendedSettings;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Result, err, fail};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::AbortHandle;
+use omgui_task::OwnedTask;
 
 use crate::Application;
 
@@ -34,27 +34,21 @@ pub fn unattended_answer(decision: &Decision, since: i64, policy: &UnattendedSet
     if !decision.is_waiting() {
         return None;
     }
-    let own = decision.timeout_ms.and_then(|timeout| {
-        let values = decision.default_values()?;
-        Some((since.saturating_add(timeout), Answer { values, reason: None, by: TIMEOUT_BY.to_owned() }))
-    });
-    let (at, answer) = own.or_else(|| {
+    let (delay, values, reason) = if let Some(timeout) = decision.timeout_ms && let Some(values) = decision.default_values() {
+        (timeout, values, None)
+    } else {
         let default = policy.for_kind(decision.kind)?;
-        let after = i64::try_from(default.timeout_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-        Some((since.saturating_add(after), policy_answer(default, decision)?))
-    })?;
-    let grants = match decision.kind {
-        DecisionKind::Approval => !matches!(answer.values.as_slice(), [value] if value == answer::DENY),
-        DecisionKind::Plan => !matches!(answer.values.as_slice(), [value] if value == answer::REJECT),
-        _ => false,
+        let (value, refuses) = decision.policy(&default.answer)?;
+        let delay = i64::try_from(default.timeout_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let reason = default.reason.clone().or_else(|| refuses.then(|| format!("Nobody answered within {}", Secs(default.timeout_secs))));
+        (delay, vec![value], reason)
     };
-    (!(delegated && grants)).then_some((at, answer))
-}
-
-fn policy_answer(default: &DecisionDefault, decision: &Decision) -> Option<Answer> {
-    let (value, refuses) = decision.policy(&default.answer)?;
-    let reason = default.reason.clone().or_else(|| refuses.then(|| format!("Nobody answered within {}", Secs(default.timeout_secs))));
-    Some(Answer { values: vec![value], reason, by: TIMEOUT_BY.to_owned() })
+    match decision.kind {
+        DecisionKind::Approval if delegated && values != [answer::DENY] => return None,
+        DecisionKind::Plan if delegated && values != [answer::REJECT] => return None,
+        _ => {}
+    }
+    Some((since.saturating_add(delay), Answer { values, reason, by: TIMEOUT_BY.to_owned() }))
 }
 
 fn delegated(dom: &Dom) -> bool { dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some()) }
@@ -138,7 +132,7 @@ struct Schedule {
 
 enum Phase {
     Waiting,
-    Armed { token: u64, due: Schedule, abort: AbortHandle },
+    Armed { token: u64, due: Schedule, task: OwnedTask },
     Claimed { token: u64, denial_pending: bool },
     Submitted,
 }
@@ -150,30 +144,11 @@ struct Entry {
     suppressed: Option<Schedule>,
 }
 
-impl Drop for Entry {
-    fn drop(&mut self) { self.stop_timer(); }
-}
-
 impl Entry {
     fn new(created: i64, seen: i64) -> Self { Self { created, seen, phase: Phase::Waiting, suppressed: None } }
 
-    fn stop_timer(&mut self) {
-        if let Phase::Armed { abort, .. } = &self.phase {
-            abort.abort();
-            self.phase = Phase::Waiting;
-        }
-    }
-
-    fn claim(&mut self, token: u64, plan_denial: bool) -> Result<()> {
-        if let Phase::Claimed { denial_pending, .. } = &mut self.phase {
-            *denial_pending |= plan_denial;
-        }
-        if matches!(self.phase, Phase::Claimed { .. } | Phase::Submitted) {
-            return fail(Errc::Busy, "this decision is already being answered");
-        }
-        self.stop_timer();
-        self.phase = Phase::Claimed { token, denial_pending: false };
-        Ok(())
+    fn armed_token(&self) -> Option<u64> {
+        if let Phase::Armed { token, .. } = self.phase { Some(token) } else { None }
     }
 
     fn answer_at(&self, decision: &Decision, policy: &UnattendedSettings, delegated: bool) -> Option<(i64, Answer)> {
@@ -214,6 +189,13 @@ impl DispatchClaim {
         }
     }
 
+    fn claimed<'a>(&self, sessions: &'a mut HashMap<Arc<str>, Watch>) -> Option<(&'a mut Entry, &'a mut Vec<NodeId>, bool)> {
+        let watch = sessions.get_mut(&self.origin.id).filter(|watch| Arc::ptr_eq(&watch.origin, &self.origin))?;
+        let entry = watch.entries.get_mut(&self.decision)?;
+        let Phase::Claimed { token, denial_pending } = entry.phase else { return None };
+        (entry.created == self.created && token == self.token).then_some((entry, &mut watch.denials, denial_pending))
+    }
+
     pub(crate) fn begin_dispatch(&mut self, dom: &Dom, mut denial: Option<Answer>) -> Result<Answer> {
         let node = waiting(dom, self.decision)?;
         let decision = capture(dom, node)?;
@@ -221,9 +203,7 @@ impl DispatchClaim {
             "the selected decision was replaced")?;
         let mut state = self.app.0.decisions.state.locked();
         let State { sessions, generation, policy, .. } = &mut *state;
-        let entry = sessions.get_mut(self.origin.id.as_ref()).filter(|watch| Arc::ptr_eq(&watch.origin, &self.origin))
-            .and_then(|watch| watch.entries.get_mut(&self.decision))
-            .filter(|entry| entry.created == self.created && matches!(entry.phase, Phase::Claimed { token, .. } if token == self.token))
+        let (entry, _, _) = self.claimed(sessions)
             .ok_or_else(|| err(Errc::Conflict, "the answer claim is no longer current"))?;
         let mut answer = match &mut self.dispatch {
             Dispatch::Plan => denial.take().ok_or_else(|| err(Errc::Conflict, "Plan mode no longer blocks this decision"))?,
@@ -264,12 +244,9 @@ impl Drop for DispatchClaim {
         if matches!(self.dispatch, Dispatch::Submitted) { return; }
         {
             let mut state = self.app.0.decisions.state.locked();
-            let Some(watch) = state.watch(&self.origin.id, &self.origin) else { return };
-            let Some(entry) = watch.entries.get_mut(&self.decision) else { return };
-            let Phase::Claimed { token, denial_pending } = entry.phase else { return };
-            if entry.created != self.created || token != self.token { return; }
+            let Some((entry, denials, denial_pending)) = self.claimed(&mut state.sessions) else { return };
             if denial_pending || matches!(self.dispatch, Dispatch::RetryDenial) {
-                watch.denials.push(self.decision);
+                denials.push(self.decision);
                 self.origin.released.notify_one();
             }
             entry.phase = Phase::Waiting;
@@ -319,11 +296,13 @@ impl Application {
                 let due = Decision::from_node(dom, node).and_then(|decision| entry.answer_at(&decision, policy.as_ref().unwrap(), delegated))
                     .map(|(at, _)| Schedule { generation: *generation, at });
                 if matches!(&entry.phase, Phase::Armed { due: armed, .. } if Some(*armed) == due) { continue; }
-                entry.stop_timer();
-                if let Some(due) = due.filter(|due| Some(*due) != entry.suppressed) {
+                entry.phase = if let Some(due) = due.filter(|due| Some(*due) != entry.suppressed) {
                     *tokens += 1;
-                    entry.phase = Phase::Armed { token: *tokens, due, abort: self.arm(origin.id.clone(), node.id, *tokens, due.at.saturating_sub(now)) };
-                }
+                    let task = self.arm(origin.id.clone(), node.id, *tokens, due.at.saturating_sub(now));
+                    Phase::Armed { token: *tokens, due, task }
+                } else {
+                    Phase::Waiting
+                };
             }
         });
     }
@@ -430,44 +409,45 @@ impl Application {
             if entry.created != node.created {
                 *entry = Entry::new(node.created, omgui_util_api::time::now_ms());
             }
-            entry.claim(token, matches!(dispatch, Dispatch::Plan))?;
+            if let Phase::Claimed { denial_pending, .. } = &mut entry.phase {
+                *denial_pending |= matches!(dispatch, Dispatch::Plan);
+            }
+            if matches!(entry.phase, Phase::Claimed { .. } | Phase::Submitted) {
+                return fail(Errc::Busy, "this decision is already being answered");
+            }
+            entry.phase = Phase::Claimed { token, denial_pending: false };
             Ok(DispatchClaim { app: self.clone(), origin, decision, created: node.created, token, dispatch })
         })
     }
 
-    fn arm(&self, id: Arc<str>, decision: NodeId, token: u64, delay_ms: i64) -> AbortHandle {
+    fn arm(&self, id: Arc<str>, decision: NodeId, token: u64, delay_ms: i64) -> OwnedTask {
         let runtime = self.0.decisions.runtime.get().expect("decision watch has a runtime");
         let app = Arc::downgrade(&self.0);
         let delay = Duration::from_millis(u64::try_from(delay_ms).unwrap_or(0));
-        runtime.spawn(async move {
+        OwnedTask::new(runtime.spawn(async move {
             tokio::time::sleep(delay).await;
-            if let Some(inner) = app.upgrade() {
-                Application(inner).time_out(&id, decision, token).await;
+            let Some(app) = app.upgrade().map(Application) else { return };
+            let Some(mut claim) = app.claim_timeout(&id, decision, token) else { return };
+            if let Err(error) = app.dispatch_answer(&id, &mut claim).await {
+                if matches!(claim.dispatch, Dispatch::RearmTimer) { return; }
+                if let Dispatch::Timer(due) = claim.dispatch { claim.dispatch = Dispatch::SuppressTimer(due); }
+                tracing::warn!(session = id.as_ref(), decision = decision.0, %error, "the unattended answer wasn't taken");
             }
-        }).abort_handle()
+        }))
     }
 
     fn claim_timeout(&self, id: &str, decision: NodeId, token: u64) -> Option<DispatchClaim> {
         let mut state = self.0.decisions.state.locked();
         let watch = state.sessions.get_mut(id)?;
         let entry = watch.entries.get_mut(&decision)?;
-        let Phase::Armed { token: armed, due, .. } = &entry.phase else { return None };
-        if *armed != token { return None; }
-        let due = *due;
-        entry.phase = Phase::Claimed { token, denial_pending: false };
+        if entry.armed_token()? != token { return None; }
+        let claimed = Phase::Claimed { token, denial_pending: false };
+        let Phase::Armed { task, due, .. } = std::mem::replace(&mut entry.phase, claimed) else { unreachable!() };
+        drop(task.detach());
         Some(DispatchClaim {
             app: self.clone(), origin: Arc::clone(&watch.origin), decision, created: entry.created,
             token, dispatch: Dispatch::Timer(due),
         })
-    }
-
-    async fn time_out(&self, id: &str, decision: NodeId, token: u64) {
-        let Some(mut claim) = self.claim_timeout(id, decision, token) else { return };
-        if let Err(error) = self.dispatch_answer(id, &mut claim).await {
-            if matches!(claim.dispatch, Dispatch::RearmTimer) { return; }
-            if let Dispatch::Timer(due) = claim.dispatch { claim.dispatch = Dispatch::SuppressTimer(due); }
-            tracing::warn!(session = id, decision = decision.0, %error, "the unattended answer wasn't taken");
-        }
     }
 }
 

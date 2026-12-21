@@ -4,6 +4,7 @@ use omgui_harness_api::Prompt;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{SessionMode, Value};
 use omgui_harness::testing::ScriptedAdapter;
+use omgui_settings::app::DecisionDefault;
 use tempfile::TempDir;
 
 const SESSION: &str = "decisions";
@@ -47,11 +48,7 @@ fn recorded_answer(writer: &SessionWriter, id: NodeId) -> Vec<String> {
 }
 
 fn armed_token(app: &Application, id: NodeId) -> Option<u64> {
-    let state = app.0.decisions.state.locked();
-    match &state.sessions[SESSION].entries.get(&id)?.phase {
-        Phase::Armed { token, .. } => Some(*token),
-        _ => None,
-    }
+    app.0.decisions.state.locked().sessions[SESSION].entries.get(&id)?.armed_token()
 }
 
 fn take_timeout(app: &Application, id: NodeId) -> DispatchClaim {
@@ -67,7 +64,11 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     wait_for(writer.seq()).await;
     let mut delayed = policy(answer::DENY);
     delayed.approval.as_mut().unwrap().timeout_secs = 600;
+    app.set_unattended(delayed.clone());
+    let stale = armed_token(&app, id).unwrap();
+    app.set_unattended(UnattendedSettings::default());
     app.set_unattended(delayed);
+    assert!(app.claim_timeout(SESSION, id, stale).is_none());
     assert!(armed_token(&app, id).is_some());
     let turn = writer.with_dom(|dom| dom.get(id).unwrap().parent);
     let msg = writer.commit(Draft::insert(turn, omgui_core_api::ElementKind::Message, [(attr::ROLE, "assistant")], "")).unwrap().node;

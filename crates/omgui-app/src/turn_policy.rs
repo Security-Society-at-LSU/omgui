@@ -9,7 +9,7 @@ use omgui_core_api::NodeId;
 use omgui_journal::commands::{latest_omp_commands, latest_acp_commands};
 use omgui_projects::Summarizers;
 use omgui_session::hooks::{self, Advisor, SMALL_MODEL, TurnHooks};
-use omgui_settings::app::{InteropSettings, SessionHook};
+use omgui_settings::app::SessionHook;
 use omgui_util_api::LockExt;
 
 use crate::{AppEvent, Application};
@@ -33,15 +33,16 @@ impl Application {
         hooks::rules_context(&hooks::discover_rules(cwd, &home))
     }
 
-    fn turn_settings(&self, harness: &str) -> Option<InteropSettings> {
-        if self.adapter(harness)?.capabilities().has(Feature::AdvisorRules) { return None; }
-        self.config().load().ok().map(|config| config.interop)
+    fn enabled_hooks(&self, harness: &str) -> impl Fn(SessionHook) -> bool {
+        let settings = self.adapter(harness).filter(|adapter| !adapter.capabilities().has(Feature::AdvisorRules))
+            .and_then(|_| self.config().load().ok()).map(|config| config.interop);
+        move |hook| settings.as_ref().is_some_and(|settings| settings.hook(harness, hook))
     }
 
     pub(super) fn create_turn_hooks(&self, harness: &str, config: &mut SessionConfig) -> TurnHooks {
         if config.delegated_access.is_none() && harness != "opencode"
             && self.adapter(harness).is_some_and(|adapter| adapter.capabilities().context_delivery.contains(&ContextDelivery::SystemPrompt))
-            && self.turn_settings(harness).is_some_and(|settings| settings.hook(harness, SessionHook::Rules))
+            && self.enabled_hooks(harness)(SessionHook::Rules)
             && let Some(rules) = self.rules(&config.cwd)
         {
             return TurnHooks::start(config, rules);
@@ -56,22 +57,20 @@ impl Application {
                 root.and_then(|root| root.str_attr(attr::CWD)).map(PathBuf::from), native_command(dom, &prompt.text))
         });
         if delegated || native { return; }
-        let harness = running.harness();
-        let settings = self.turn_settings(harness);
-        let inject = settings.as_ref().is_some_and(|settings| settings.hook(harness, SessionHook::Rules));
-        let advisor = settings.as_ref().is_some_and(|settings| settings.hook(harness, SessionHook::Advisor));
-        let rules = inject.then(|| cwd.as_deref().and_then(|cwd| self.rules(cwd)));
-        policy.locked().hooks.before_turn(rules, advisor, &mut prompt.text);
+        let enabled = self.enabled_hooks(running.harness());
+        let rules = enabled(SessionHook::Rules).then(|| cwd.as_deref().and_then(|cwd| self.rules(cwd)));
+        policy.locked().hooks.before_turn(rules, enabled(SessionHook::Advisor), &mut prompt.text);
     }
 
     pub(super) fn observe_advisor(&self, id: &str, running: &Arc<dyn HarnessSession>, writer: &Arc<SessionWriter>, turn: NodeId) {
         let harness = running.harness();
-        let Some(settings) = self.turn_settings(harness).filter(|settings| settings.hook(harness, SessionHook::Advisor)) else { return; };
+        let enabled = self.enabled_hooks(harness);
+        if !enabled(SessionHook::Advisor) { return; }
         let Some(policy) = self.turn_policy(id, running) else { return; };
         let (epoch, review) = {
             let mut state = policy.locked();
             if state.latest_review == Some(turn) { return; }
-            let rules = state.hooks.rules().filter(|_| settings.hook(harness, SessionHook::Rules));
+            let rules = state.hooks.rules().filter(|_| enabled(SessionHook::Rules));
             let Some(review) = writer.with_dom(|dom| {
                 if dom.root()?.attr(attr::DELEGATED_ACCESS).is_some() { return None; }
                 Advisor::prepare(dom, turn, rules)
@@ -89,14 +88,13 @@ impl Application {
             let result = review.review(model).await;
             let (Some(app), Some(writer), Some(running)) = (app.upgrade().map(Application), writer.upgrade(), running.upgrade()) else { return; };
             let Some(current) = app.turn_policy(&id, &running) else { return; };
-            if !Arc::ptr_eq(&current, &policy) || !app.turn_settings(harness).is_some_and(|settings| settings.hook(harness, SessionHook::Advisor)) { return; }
+            if !Arc::ptr_eq(&current, &policy) || !app.enabled_hooks(harness)(SessionHook::Advisor) { return; }
             let mut state = current.locked();
             if state.epoch != epoch { return; }
-            let (exists, latest) = writer.with_dom(|dom| {
-                let latest = dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last()).is_some_and(|last| last.id == turn);
-                (dom.get(turn).is_some(), latest)
-            });
-            if !exists { return; }
+            let Some(latest) = writer.with_dom(|dom| {
+                dom.get(turn)?;
+                Some(dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last()).is_some_and(|last| last.id == turn))
+            }) else { return };
             let message = match result {
                 Ok(Some(note)) => {
                     let error = hooks::record_note(writer.as_ref(), turn, &note).err();
@@ -134,15 +132,16 @@ impl Application {
 pub(crate) fn native_command(dom: &Dom, text: &str) -> bool {
     let Some(name) = text.trim_start().strip_prefix('/').and_then(|text| text.split_whitespace().next()) else { return false; };
     let Some(protocol) = dom.root().and_then(|root| root.str_attr(attr::HARNESS)) else { return false; };
-    if protocol == crate::acp::BACKEND.id || protocol == omgui_harness_antigravity::HARNESS {
-        return latest_acp_commands(dom)
-            .is_some_and(|list| list.iter().any(|command| command.get("name").and_then(serde_json::Value::as_str) == Some(name)));
-    }
-    if protocol != omgui_harness_omp::HARNESS { return false; }
-    latest_omp_commands(dom, omgui_core_api::DOCUMENT).is_some_and(|list| {
-        list.iter().any(|command| command.get("name").and_then(serde_json::Value::as_str) == Some(name)
-            || command.get("aliases").and_then(serde_json::Value::as_array).is_some_and(|aliases| aliases.iter().any(|alias| alias.as_str() == Some(name))))
-    })
+    let omp = protocol == omgui_harness_omp::HARNESS;
+    let commands = if omp {
+        latest_omp_commands(dom, omgui_core_api::DOCUMENT)
+    } else if protocol == crate::acp::BACKEND.id || protocol == omgui_harness_antigravity::HARNESS {
+        latest_acp_commands(dom)
+    } else {
+        return false;
+    };
+    commands.is_some_and(|list| list.iter().any(|command| command["name"] == name
+        || omp && command["aliases"].as_array().is_some_and(|aliases| aliases.iter().any(|alias| alias == name))))
 }
 
 #[cfg(test)]
@@ -157,12 +156,8 @@ mod tests {
 
     #[test]
     fn native_command_matches_exact_names_and_aliases_from_the_latest_advertisement() {
-        let sink = MemorySink::new();
+        let (sink, root) = command_fixture(HARNESS);
         let writer = DomWriter::new(&sink);
-        let root = writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, "local".into()), (attr::HARNESS, HARNESS.into()),
-            (attr::NODE, "fixture".into()), (attr::CREATED, omgui_core_api::Value::from(1i64)),
-        ], "").unwrap();
         let native = |text| sink.with_dom(|dom| native_command(dom, text));
         writer.ext(root, HARNESS, COMMANDS, json!({"commands":[
             {"name":"skill:docs/write","aliases":["write-docs"]}, {"aliases":["legacy"]}
@@ -181,7 +176,7 @@ mod tests {
         assert!(!native("/write-docs"));
     }
 
-    fn acp_fixture(harness: &str) -> (MemorySink, NodeId) {
+    fn command_fixture(harness: &str) -> (MemorySink, NodeId) {
         let sink = MemorySink::new();
         let writer = DomWriter::new(&sink);
         let root = writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
@@ -194,7 +189,7 @@ mod tests {
     #[test]
     fn an_advertised_acp_slash_command_keeps_its_leading_slash() {
         for harness in [acp::BACKEND.id, omgui_harness_antigravity::HARNESS] {
-            let (sink, root) = acp_fixture(harness);
+            let (sink, root) = command_fixture(harness);
             let writer = DomWriter::new(&sink);
             let native = |text| sink.with_dom(|dom| native_command(dom, text));
             writer.ext(root, acp::BACKEND.id, COMMANDS, json!({"availableCommands":[

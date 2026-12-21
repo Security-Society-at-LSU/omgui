@@ -28,16 +28,6 @@ pub(crate) struct HostPrompts {
     task: OnceLock<OwnedTask>,
 }
 
-type Target = (String, Arc<dyn HarnessSession>, Arc<SessionWriter>, NodeId);
-
-impl HostPrompts {
-    fn target(&self, prompt: u64) -> Option<Target> {
-        let cards = self.cards.locked();
-        let card = cards.get(&prompt)?;
-        Some((card.session.clone(), card.binding.upgrade()?, card.writer.upgrade()?, card.decision))
-    }
-}
-
 struct Card {
     session: String,
     binding: Weak<dyn HarnessSession>,
@@ -97,9 +87,14 @@ impl Application {
         if matches!(value, TRUST | REJECT) && prompts.queue.answer(prompt, value == TRUST) {
             return Ok(());
         }
-        let (session, binding, writer, decision) = prompts.target(prompt).or_else(|| {
+        let target = || {
+            let cards = prompts.cards.locked();
+            let card = cards.get(&prompt)?;
+            Some((card.session.clone(), card.binding.upgrade()?, card.writer.upgrade()?, card.decision))
+        };
+        let (session, binding, writer, decision) = target().or_else(|| {
             self.sync_host_prompts();
-            prompts.target(prompt)
+            target()
         }).ok_or_else(unavailable)?;
         self.answer_for(&session, Some(&binding), Some(&writer), decision,
             Answer { values: vec![value.to_owned()], by: self.node().to_owned(), reason: None }).await
@@ -109,19 +104,17 @@ impl Application {
         let prompts = &self.0.host_prompts;
         let mut cards = prompts.cards.locked();
         let pending = prompts.queue.pending();
-        cards.retain(|id, card| {
-            let live = pending.binary_search_by_key(id, |entry| entry.id).is_ok();
-            if !live { card.cancel(); }
-            live
-        });
+        for (_, card) in cards.extract_if(|id, _| pending.binary_search_by_key(id, |entry| entry.id).is_err()) {
+            card.cancel();
+        }
         for entry in pending {
             let Prompt::Approval(request) = &entry.prompt else { continue };
-            if cards.contains_key(&entry.id) { continue; }
+            let std::collections::hash_map::Entry::Vacant(slot) = cards.entry(entry.id) else { continue };
             let session = &request.session_id;
             if let Some((binding, writer)) = self.binding_and_writer(session) {
                 match raise(&writer, &entry) {
                     Ok(decision) => {
-                        cards.insert(entry.id, Card { session: session.clone(), binding: Arc::downgrade(&binding), writer: Arc::downgrade(&writer), decision });
+                        slot.insert(Card { session: session.clone(), binding: Arc::downgrade(&binding), writer: Arc::downgrade(&writer), decision });
                         continue;
                     }
                     Err(error) => tracing::warn!(session, %error, "could not raise an SSH decision"),
@@ -162,11 +155,9 @@ impl Application {
         let prompts = &self.0.host_prompts;
         let mut cards = prompts.cards.locked();
         prompts.queue.deny_session(session);
-        cards.retain(|_, card| {
-            if card.session != session { return true; }
+        for (_, card) in cards.extract_if(|_, card| card.session == session) {
             card.cancel();
-            false
-        });
+        }
         if let Some(service) = prompts.service.get() { service.end_session(session); }
     }
 
@@ -188,7 +179,7 @@ fn unavailable() -> Error { omgui_util_api::error::err(Errc::Rejected, UNAVAILAB
 fn raise(writer: &SessionWriter, prompt: &PromptView) -> Result<NodeId> {
     let parent = writer.with_dom(|dom| dom.root().map(|root| dom.children_of_kind(root.id, ElementKind::Turn).last().map_or(root.id, |turn| turn.id)))
         .ok_or_else(unavailable)?;
-    let attrs = vec![
+    let attrs = [
         (attr::KIND, DecisionKind::Approval.into()),
         (attr::STATUS, DecisionStatus::Waiting.into()),
         (attr::TITLE, title(&prompt.prompt).into()),
