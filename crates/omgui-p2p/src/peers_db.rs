@@ -1,6 +1,6 @@
 use crate::discovery::{NearbyPeer, NearbySource, merge_addresses};
 use crate::transport::TransportKind;
-use crate::wire::{self, Hello};
+use crate::wire::Hello;
 use crate::NodeId;
 use omgui_util_api::error::{Errc, Error, Result};
 use omgui_util_api::time::now_ms;
@@ -46,10 +46,11 @@ impl PeerDirectory {
         Ok(Self { db, nearby: HashMap::new(), transports: HashMap::new(), protocols: HashMap::new() })
     }
 
-    pub fn save(&mut self, key: &NodeId, manual: Option<&[SocketAddr]>) -> Result<()> {
+    pub fn save(&mut self, key: &NodeId, manual: Option<Vec<SocketAddr>>) -> Result<()> {
+        let manual = manual.map(|addresses| if addresses.is_empty() { self.hints(key) } else { addresses });
         let nearby = self.nearby.get(key);
         let name = nearby.and_then(|peer| peer.name.as_deref());
-        let (addresses, source, version) = match manual {
+        let (addresses, source, version) = match manual.as_deref() {
             Some(addresses) => (addresses, DiscoverySource::Manual, None),
             None => {
                 let peer = nearby.ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown peer {key}")))?;
@@ -97,9 +98,7 @@ impl PeerDirectory {
     }
 
     pub fn nearby(&self) -> Vec<NearbyPeer> {
-        let mut nearby: Vec<_> = self.nearby.values().cloned().collect();
-        nearby.sort_by(|a, b| b.seen_ms.cmp(&a.seen_ms).then_with(|| a.key.cmp(&b.key)));
-        nearby
+        self.nearby.values().cloned().collect()
     }
 
     fn update(&self, key: &NodeId, set: &str, values: &[&dyn ToSql]) -> bool {
@@ -148,8 +147,7 @@ impl PeerDirectory {
         }
     }
 
-    pub fn observe(&mut self, peer: NodeId, hello: &Hello, kind: TransportKind, dial_back: Option<SocketAddr>) {
-        let labels: Vec<String> = hello.protocols.iter().map(|p| format!("{}/{}", p.name, p.version)).collect();
+    pub fn observe(&mut self, peer: NodeId, hello: &Hello, kind: TransportKind, dial_back: Option<SocketAddr>, (shared, labels): (bool, Vec<String>)) {
         let known = self.update(&peer, "app_version = ?2, online = 1, last_seen_ms = ?3, name = CASE WHEN name IS NULL OR name = '' THEN NULLIF(?4, '') ELSE name END",
             &[&hello.app_version, &now_ms(), &hello.name]);
         self.transports.insert(peer, kind);
@@ -160,7 +158,6 @@ impl PeerDirectory {
             sighting.protocols.clone_from(&labels);
             self.found(sighting);
         }
-        let shared = labels.iter().any(|label| label.as_bytes() == wire::SESSION);
         self.protocols.insert(peer, (shared, labels));
     }
 }

@@ -278,16 +278,16 @@ impl Node {
         Errc::InvalidArgument.reject_if(key == self.0.key, "this is this node's own key")?;
         let addresses = match address.map(str::trim).filter(|a| !a.is_empty()) {
             Some(address) => resolve(address).await?,
-            None => self.0.peers.locked().hints(&key),
+            None => Vec::new(),
         };
-        self.save_peer(key, Some(&addresses)).await
+        self.save_peer(key, Some(addresses)).await
     }
 
     pub async fn add_nearby(&self, key: &str) -> Result<()> {
         self.save_peer(Self::parse_key(key)?, None).await
     }
 
-    async fn save_peer(&self, key: NodeId, addresses: Option<&[SocketAddr]>) -> Result<()> {
+    async fn save_peer(&self, key: NodeId, addresses: Option<Vec<SocketAddr>>) -> Result<()> {
         self.0.peers.locked().save(&key, addresses)?;
         self.changed();
         self.probe(key).await;
@@ -313,7 +313,11 @@ impl Node {
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> { self.0.peers.locked().list() }
-    pub fn nearby(&self) -> Vec<NearbyPeer> { self.0.peers.locked().nearby() }
+    pub fn nearby(&self) -> Vec<NearbyPeer> {
+        let mut nearby = self.0.peers.locked().nearby();
+        nearby.sort_unstable_by(|a, b| b.seen_ms.cmp(&a.seen_ms).then_with(|| a.key.cmp(&b.key)));
+        nearby
+    }
     pub fn peer_name(&self, key: &NodeId) -> String { self.0.peers.locked().name(key) }
 
     pub async fn refresh_presence(&self) {
@@ -341,7 +345,9 @@ impl Node {
 
     pub(crate) fn observe(&self, peer: NodeId, hello: &Hello, kind: TransportKind, from: Option<SocketAddr>) {
         let dial_back = from.zip(u16::try_from(hello.port).ok().filter(|port| *port != 0)).map(|(addr, port)| SocketAddr::new(addr.ip().to_canonical(), port));
-        self.0.peers.locked().observe(peer, hello, kind, dial_back);
+        let labels: Vec<String> = hello.protocols.iter().map(|p| format!("{}/{}", p.name, p.version)).collect();
+        let shared = labels.iter().any(|label| label.as_bytes() == wire::SESSION);
+        self.0.peers.locked().observe(peer, hello, kind, dial_back, (shared, labels));
         self.changed();
     }
 
