@@ -132,7 +132,7 @@ fn settings_are_validated_before_persisting_and_disable_stops_delivery() {
     let (_dir, app) = Application::test_local("fixture");
     let events = Arc::default();
     install(&app, manifest("sample"), Arc::clone(&events)).unwrap();
-    let event = |session: &str| app.with_orchestration(|runtime| changed(runtime, session, Change::DecisionAnswered));
+    let event = |session: &str| app.with_orchestration(|runtime| changed(runtime, session, &EventKind::DecisionAnswered));
     event("other");
     event("mine");
     let denied = app.extension_rpc("sample", json!({"jsonrpc":"2.0","id":2,"method":"storage.kv.get","params":{"key":"x"}})).unwrap();

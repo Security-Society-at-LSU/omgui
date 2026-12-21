@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::{AppEvent, Application};
 use super::{AccessLevel, Delegate, DelegatedSend, Interop, InteropSettings, Operation, Outcome, Reply, Request, admission, child_decisions, launch_review, sessions};
-use sessions::Change;
+use omgui_ext_api::EventKind;
 
 #[derive(Clone, Debug)]
 pub enum OrchestrationEvent {
@@ -512,7 +512,7 @@ impl Application {
     fn orchestration_closed(&self, session: &str) {
         self.with_orchestration(|runtime| {
             if self.binding(session).is_some() { return; }
-            changed(runtime, session, Change::Closed);
+            changed(runtime, session, EventKind::Closed);
         });
     }
 
@@ -541,7 +541,7 @@ impl Application {
                 if same_binding && previous_seq.is_some_and(|seq| seq >= cursor.revision.load(Ordering::Relaxed)) {
                     return Some(changes);
                 }
-                if first { changes.push(Change::Loaded); }
+                if first { changes.push(EventKind::Loaded); }
                 let previous = cursor.turn;
                 cursor.turn = None;
                 for node in sessions::turns(dom) {
@@ -549,11 +549,11 @@ impl Application {
                     cursor.turn = Some((node.id, open));
                     if first || previous.is_some_and(|(last, _)| node.id < last) { continue; }
                     let new = previous.is_none_or(|(last, _)| node.id > last);
-                    if new { changes.push(Change::TurnStarted); }
+                    if new { changes.push(EventKind::TurnStarted); }
                     if !open && (new || previous.is_some_and(|(_, was_open)| was_open))
                         && let Some(status) = node.str_attr(attr::STATUS).and_then(TurnStatus::parse)
                     {
-                        changes.push(Change::TurnEnded { turn: node.id, status });
+                        changes.push(EventKind::TurnEnded { turn: node.id.0, status: status.as_str().into() });
                     }
                 }
                 let previous = cursor.waiting.len();
@@ -561,10 +561,10 @@ impl Application {
                 let answered = cursor.waiting.len() != previous;
                 for node in dom.waiting_decisions() {
                     if cursor.waiting.insert(node.id) {
-                        changes.push(Change::DecisionWaiting(node.id));
+                        changes.push(EventKind::DecisionWaiting { decision: node.id.0 });
                     }
                 }
-                if answered { changes.push(Change::DecisionAnswered); }
+                if answered { changes.push(EventKind::DecisionAnswered); }
                 Some(changes)
             }) else { return; };
             if let Some((turn, open)) = cursor.turn
@@ -584,14 +584,14 @@ impl Application {
     }
 }
 
-fn changed(runtime: &mut Runtime<'_>, id: &str, change: Change) {
-    crate::extensions::changed(runtime, id, change);
-    if matches!(change, Change::Loaded) { child_decisions::changed(runtime, id); }
+fn changed(runtime: &mut Runtime<'_>, id: &str, change: EventKind) {
+    crate::extensions::changed(runtime, id, &change);
+    if matches!(change, EventKind::Loaded) { child_decisions::changed(runtime, id); }
     runtime.state.interop.session_tools.notify();
     match change {
-        Change::Loaded => super::finish_turn(runtime, id, None),
-        Change::TurnEnded { turn, .. } => super::finish_turn(runtime, id, Some(turn)),
-        Change::Closed => super::release_ready(runtime),
+        EventKind::Loaded => super::finish_turn(runtime, id, None),
+        EventKind::TurnEnded { turn, .. } => super::finish_turn(runtime, id, Some(NodeId(turn))),
+        EventKind::Closed => super::release_ready(runtime),
         _ => {}
     }
 }

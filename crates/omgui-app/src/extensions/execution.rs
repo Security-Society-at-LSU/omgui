@@ -35,8 +35,8 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
             let done = result.is_some();
             let data = json!({"request":request,"result":result,"line":status.borrow_and_update().as_ref()});
             app.with_orchestration(|runtime| {
-                let Ok(entry) = runtime.state.interop.extensions.lookup(&owner) else { return; };
-                if !entry.enabled() || !entry.activation.locked().jobs.contains_key(&request) { return; }
+                let Ok(entry) = runtime.state.interop.extensions.active(&owner) else { return; };
+                if !entry.activation.locked().jobs.contains_key(&request) { return; }
                 if done { entry.activation.locked().jobs.remove(&request); }
                 if let Err(error) = entry.hook(runtime, &session, "process", data) { runtime.notify(error); }
             });

@@ -10,13 +10,13 @@ mod services;
 use std::{collections::{HashMap, HashSet}, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use omgui_ext_api::{Capability, CommandResult, EventKind, ExtensionCall, Host, HostCall, JsonRpc, Manifest, PROTOCOL, Request, Response, RpcResult, SessionEvent, Tool, ToolCall, ToolContext, Transport, Trust};
 use omgui_harness_api::Prompt;
-use omgui_tools_api::{ToolOutput, ToolSpec};
+use omgui_tools_api::{CallCtx, ToolOutput, ToolReply, ToolSpec};
 use omgui_util_api::LockExt;
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc};
-use crate::{Application, delegation::{self, Operation, Reply, Runtime, sessions::Change}};
+use tokio::sync::broadcast;
+use crate::{Application, delegation::{self, Operation, Reply, Runtime}};
 use storage::Storage;
-pub use registry::Approval;
+pub use registry::{Approval, available_grants};
 pub use services::Services;
 pub(crate) use registry::Registry;
 
@@ -68,9 +68,8 @@ impl Installed {
 
     fn dispatch(&self, runtime: &mut Runtime, call: ExtensionCall) -> RpcResult {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = serde_json::to_value(Request { jsonrpc: JsonRpc::V2, id, call: &call }).map_err(|e| e.to_string())?;
-        let response = self.endpoint.locked().request(frame, &mut services::Broker { runtime, entry: self, invocation: Some(&call) })?;
-        serde_json::from_value::<Response>(response).map_err(|e| e.to_string())?.result(id)
+        let request = Request { jsonrpc: JsonRpc::V2, id, call: call.clone() };
+        self.endpoint.locked().exchange(Ok(request), &mut services::Broker { runtime, entry: self, invocation: Some(&call) })?.result(id)
     }
 
     fn prepare_activation(&self, runtime: &mut Runtime, settings: &Value, starting: bool) -> Result<(), String> {
@@ -141,7 +140,7 @@ impl Application {
             let reserved = interop.core_tools();
             let entry = interop.extensions.register(self.data_dir(), manifest, grants, transport, &reserved)?;
             let result = entry.prepare_activation(runtime, &Value::Object(saved.settings), enabled);
-            if result.is_err() { runtime.state.interop.extensions.entries.pop(); }
+            if result.is_err() { Arc::make_mut(&mut runtime.state.interop.extensions.entries).pop(); }
             result
         })
     }
@@ -169,10 +168,12 @@ impl Application {
     }
 
     pub fn extension_rpc(&self, id: &str, frame: Value) -> RpcResult {
-        let request: Request<HostCall> = serde_json::from_value(frame).map_err(|e| e.to_string())?;
+        self.extension_request(id, serde_json::from_value(frame).map_err(|e| e.to_string())?)
+    }
+
+    pub fn extension_request(&self, id: &str, request: Request<HostCall>) -> RpcResult {
         let result = self.with_orchestration(|runtime| {
-            let entry = runtime.state.interop.extensions.lookup(id)?;
-            if !entry.enabled() { return Err("extension disabled".into()); }
+            let entry = runtime.state.interop.extensions.active(id)?;
             services::Broker { runtime, entry: &entry, invocation: None }.call(request.call)
         });
         serde_json::to_value(Response::new(request.id, result)).map_err(|e| e.to_string())
@@ -198,26 +199,25 @@ impl Application {
     }
 }
 
-fn tool_spec(entry: &Installed, tool: &Tool, requests: &mpsc::Sender<delegation::Request>) -> ToolSpec {
-    let id = entry.manifest.id.clone();
-    let name = tool.name.clone();
-    let send = requests.clone();
-    ToolSpec {
-        name: name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone(),
-        read_only: tool.read_only, destructive: tool.destructive,
-        run: Arc::new(move |ctx, args| {
-            let call = ToolCall { name: name.clone(), args, ctx: ToolContext { session: ctx.session_id.clone(), caller: ctx.harness, parent: ctx.parent } };
-            let request = delegation::submit(send.clone(), ctx.session_id, Operation::Extension { id: id.clone(), call });
-            Box::pin(async move { Ok(match request.await {
-                Some(Reply::Extension(output)) => output,
-                _ => delegation::problem("interop_busy"),
-            }) })
-        }),
-    }
+fn bind_tools<'a>(tools: impl Iterator<Item = &'a Tool>, invoke: impl Fn(String, CallCtx, Value) -> ToolReply + Send + Sync + 'static) -> impl Iterator<Item = ToolSpec> {
+    let invoke = Arc::new(invoke);
+    tools.map(move |tool| {
+        let name = tool.name.clone();
+        let invoke = invoke.clone();
+        ToolSpec {
+            name: tool.name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone(),
+            read_only: tool.read_only, destructive: tool.destructive,
+            run: Arc::new(move |ctx, args| invoke(name.clone(), ctx, args)),
+        }
+    })
 }
 
 pub(crate) fn tool(runtime: &mut Runtime, id: &str, session: &str, call: ToolCall) -> ToolOutput {
     let Ok(entry) = runtime.state.interop.extensions.lookup(id) else { return ToolOutput::error("unknown extension"); };
+    invoke_tool(runtime, &entry, session, call)
+}
+
+fn invoke_tool(runtime: &mut Runtime, entry: &Installed, session: &str, call: ToolCall) -> ToolOutput {
     if !entry.enabled() || session != call.ctx.session || !entry.grants.contains(&Capability::ToolsRegister)
         || !entry.manifest.contributes.tools.iter().any(|tool| tool.name == call.name) {
         return ToolOutput::error("extension tool unavailable");
@@ -233,15 +233,13 @@ pub(crate) fn prepare_send(runtime: &mut Runtime, id: &str, prompt: &mut Prompt)
     if native { return; }
     let registry = &runtime.state.interop.extensions;
     let command = if prompt.by.is_empty() || prompt.by == "user" { registry.command(&prompt.text) } else { None };
-    for index in 0..registry.entries.len() {
-        let entry = &runtime.state.interop.extensions.entries[index];
-        if !entry.enabled() { continue; }
+    for entry in registry.entries.clone().iter().filter(|entry| entry.enabled()) {
         let mut active = entry.activation.locked();
         if let Some(context) = active.digests.remove(id) { append_context(prompt, context); }
         if !active.all_sessions || entry.manifest.trust != Trust::Bundled || entry.manifest.id == prompt.by
             || command.as_ref().is_some_and(|(owner, ..)| Arc::ptr_eq(entry, owner)) { continue; }
         drop(active);
-        if let Ok(Value::String(text)) = entry.clone().hook(runtime, id, "prompt", Value::Null) { append_context(prompt, text); }
+        if let Ok(Value::String(text)) = entry.hook(runtime, id, "prompt", Value::Null) { append_context(prompt, text); }
     }
     let Some((entry, name, args)) = command else { return; };
     let call = ExtensionCall::Command { name, args, text: prompt.text.clone(), session: id.into(), origin: prompt.by.clone() };
@@ -271,37 +269,26 @@ pub(crate) fn owner_event(runtime: &mut Runtime, owner: &str, session: &str, kin
 }
 
 pub(crate) fn ready(runtime: &mut Runtime, id: &str) {
-    for index in 0..runtime.state.interop.extensions.entries.len() {
-        let entry = &runtime.state.interop.extensions.entries[index];
+    for entry in runtime.state.interop.extensions.entries.clone().iter() {
         let mut active = entry.activation.locked();
         let waiting = active.waiting.remove(id);
         let bundled = entry.manifest.trust == Trust::Bundled && active.all_sessions;
         let ready = bundled || waiting && active.subscribed(id);
         drop(active);
-        if ready && entry.enabled() { entry.clone().event(runtime, id, EventKind::Ready); }
+        if ready && entry.enabled() { entry.event(runtime, id, EventKind::Ready); }
     }
 }
 
 pub(crate) fn shutdown(runtime: &mut Runtime) {
-    for index in 0..runtime.state.interop.extensions.entries.len() {
-        let entry = runtime.state.interop.extensions.entries[index].clone();
+    for entry in runtime.state.interop.extensions.entries.clone().iter() {
         if let Err(error) = entry.deactivate(runtime) { runtime.notify(error); }
     }
 }
 
-pub(crate) fn changed(runtime: &mut Runtime, id: &str, change: Change) {
-    let entries: Vec<_> = runtime.state.interop.extensions.entries.iter().filter(|entry| entry.subscribed(id)).cloned().collect();
-    for entry in entries {
-        let kind = match change {
-            Change::Loaded => EventKind::Loaded,
-            Change::Closed => EventKind::Closed,
-            Change::TurnStarted => EventKind::TurnStarted,
-            Change::TurnEnded { turn, status } => EventKind::TurnEnded { turn: turn.0, status: status.as_str().into() },
-            Change::DecisionWaiting(node) => EventKind::DecisionWaiting { decision: node.0 },
-            Change::DecisionAnswered => EventKind::DecisionAnswered,
-        };
-        entry.event(runtime, id, kind);
-    }
+pub(crate) fn changed(runtime: &mut Runtime, id: &str, kind: &EventKind) {
+    let entries = runtime.state.interop.extensions.entries.clone();
+    let subscribed: Vec<_> = entries.iter().filter(|entry| entry.subscribed(id)).collect();
+    for entry in subscribed { entry.event(runtime, id, kind.clone()); }
 }
 
 impl Registry {
@@ -314,8 +301,7 @@ impl Registry {
     }
 
     pub(crate) fn access(&self, owner: &str, session: &str) -> Result<omgui_base_api::delegation::AccessLevel, &'static str> {
-        let entry = self.lookup(owner).map_err(|_| "extension_disabled")?;
-        if !entry.enabled() { return Err("extension_disabled"); }
+        let entry = self.active(owner).map_err(|_| "extension_disabled")?;
         entry.activation.locked().policy.get(session).map(|(access, _)| *access).ok_or("extension_policy_unavailable")
     }
 
@@ -326,10 +312,9 @@ impl Registry {
 
 pub(crate) fn hooks(runtime: &mut Runtime, session: &str, event: &str, data: Value) -> Vec<String> {
     let mut contexts = Vec::new();
-    for index in 0..runtime.state.interop.extensions.entries.len() {
-        let entry = &runtime.state.interop.extensions.entries[index];
+    for entry in runtime.state.interop.extensions.entries.clone().iter() {
         if entry.manifest.trust != Trust::Bundled || !entry.subscribed(session) { continue; }
-        match entry.clone().hook(runtime, session, event, data.clone()) {
+        match entry.hook(runtime, session, event, data.clone()) {
             Ok(Value::String(text)) => contexts.push(text),
             Ok(_) => {},
             Err(error) => runtime.notify(error),
@@ -340,8 +325,7 @@ pub(crate) fn hooks(runtime: &mut Runtime, session: &str, event: &str, data: Val
 
 pub(crate) fn admit(runtime: &mut Runtime, owner: &str, session: &str, request: &str, program: bool) -> delegation::admission::Attempt {
     use delegation::admission::{Attempt, PROGRAM_TASKS, SESSION_TASKS};
-    let Ok(entry) = runtime.state.interop.extensions.lookup(owner) else { return Attempt::Done; };
-    if !entry.enabled() { return Attempt::Done; }
+    let Ok(entry) = runtime.state.interop.extensions.active(owner) else { return Attempt::Done; };
     let room = runtime.state.admission.has_task_room(if program { PROGRAM_TASKS } else { SESSION_TASKS });
     let data = serde_json::json!({"request":request,"room":room,"program":program});
     match entry.hook(runtime, session, "admit", data) {
@@ -359,8 +343,7 @@ pub(crate) fn card_owner(request: &str) -> Option<&str> {
 
 pub(crate) fn answer_card(runtime: &mut Runtime, session: &str, decision: omgui_core_api::NodeId, answer: &omgui_harness_api::Answer, request: &str) -> Option<Result<(), String>> {
     let owner = card_owner(request)?;
-    Some(runtime.state.interop.extensions.lookup(owner).and_then(|entry| {
-        if !entry.enabled() { return Err("extension disabled".into()); }
+    Some(runtime.state.interop.extensions.active(owner).and_then(|entry| {
         let data = serde_json::json!({"decision":decision.0,"request":request,"values":answer.values,"by":answer.by,"reason":answer.reason});
         entry.hook(runtime, session, "answer", data).map(drop)
     }))

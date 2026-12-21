@@ -7,28 +7,23 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 fn tools(app: &Application, entry: &Installed, session: &str, member: &str, attempt: &str, owner: &Arc<dyn HarnessSession>, allowed: &Value) -> Vec<ToolSpec> {
-    entry.manifest.contributes.tools.iter().filter(|tool| allowed.as_array().is_some_and(|names| names.iter().any(|n| n == &tool.name))).map(|tool| {
-        let app = Arc::downgrade(&app.0);
-        let harness = Arc::downgrade(owner);
-        let (session, member, attempt) = (session.to_owned(), member.to_owned(), attempt.to_owned());
-        let (id, name) = (entry.manifest.id.clone(), tool.name.clone());
-        ToolSpec {
-            name: name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone(),
-            read_only: tool.read_only, destructive: tool.destructive,
-            run: Arc::new(move |_, args| {
-                let result = (|| {
-                    let app = Application(app.upgrade().ok_or("worker owner closed")?);
-                    app.with_orchestration(|runtime| {
-                        let entry = runtime.state.interop.extensions.lookup(&id)?;
-                        let live = runtime.session(&session).and_then(|s| s.live_harness()).ok_or("worker owner closed")?;
-                        if !harness.ptr_eq(&Arc::downgrade(&live)) || !entry.activation.locked().workers.contains_key(&attempt) { return Err("stale worker".to_owned()); }
-                        let call = ToolCall { name: name.clone(), args, ctx: ToolContext { session: member.clone(), caller: None, parent: Some(session.clone()) } };
-                        Ok(super::tool(runtime, &id, &member, call))
-                    })
-                })();
-                Box::pin(std::future::ready(Ok(result.unwrap_or_else(ToolOutput::error))))
-            }),
-        }
+    let Some(names) = allowed.as_array() else { return Vec::new() };
+    let selected = entry.manifest.contributes.tools.iter().filter(|tool| names.iter().any(|n| n == &tool.name));
+    let app = Arc::downgrade(&app.0);
+    let harness = Arc::downgrade(owner);
+    let (session, member, attempt) = (session.to_owned(), member.to_owned(), attempt.to_owned());
+    let id = entry.manifest.id.clone();
+    bind_tools(selected, move |name, _, args| {
+        let result = app.upgrade().ok_or_else(|| "worker owner closed".to_owned()).and_then(|app| {
+            Application(app).with_orchestration(|runtime| {
+                let entry = runtime.state.interop.extensions.lookup(&id)?;
+                let live = runtime.session(&session).and_then(|s| s.live_harness()).ok_or("worker owner closed")?;
+                if !harness.ptr_eq(&Arc::downgrade(&live)) || !entry.activation.locked().workers.contains_key(&attempt) { return Err("stale worker".to_owned()); }
+                let call = ToolCall { name, args, ctx: ToolContext { session: member.clone(), caller: None, parent: Some(session.clone()) } };
+                Ok(invoke_tool(runtime, &entry, &member, call))
+            })
+        });
+        Box::pin(std::future::ready(Ok(result.unwrap_or_else(ToolOutput::error))))
     }).collect()
 }
 
@@ -124,7 +119,9 @@ async fn observe(
     app.with_orchestration(|app| {
         let Ok(entry) = app.state.interop.extensions.lookup(&id) else { return; };
         if entry.activation.locked().workers.remove(&attempt).is_none() { return; }
-        owner_event(app, &id, &session, EventKind::NativeWorker { attempt: attempt.clone(), status: json!({"error":error}) });
+        if entry.subscribed(&session) {
+            entry.event(app, &session, EventKind::NativeWorker { attempt: attempt.clone(), status: json!({"error":error}) });
+        }
     });
     if cancel && let Err(error) = owner.cancel_native_worker(&attempt).await {
         tracing::debug!(%error, %attempt, "native extension worker cancellation could not be confirmed");

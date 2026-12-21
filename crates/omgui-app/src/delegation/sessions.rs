@@ -3,22 +3,12 @@ use std::sync::Arc;
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{NoticeAdmission, NoticeSender, Prompt, SessionState};
 use omgui_harness_runtime::HarnessSession;
-use omgui_core_api::{Dom, ElementKind, JobStatus, Node, TurnStatus};
+use omgui_core_api::{Dom, ElementKind, JobStatus, Node};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::Errc;
 
 use crate::Application;
 use super::{DelegatedSend, Runtime, Spawn, Starting, finish};
-
-#[derive(Clone, Copy)]
-pub(crate) enum Change {
-    Loaded,
-    Closed,
-    TurnStarted,
-    TurnEnded { turn: NodeId, status: TurnStatus },
-    DecisionWaiting(NodeId),
-    DecisionAnswered,
-}
 
 pub(crate) struct Session {
     pub writer: Arc<SessionWriter>,

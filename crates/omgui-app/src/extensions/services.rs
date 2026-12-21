@@ -143,8 +143,8 @@ impl Host for Broker<'_, '_> {
                     let owner = owner.clone();
                     app.spawn(move |app| async move {
                         app.with_orchestration(|runtime| {
-                            let Ok(entry) = runtime.state.interop.extensions.lookup(&owner) else { return; };
-                            if entry.enabled() && let Err(error) = entry.dispatch(runtime, ExtensionCall::Storage { path }) {
+                            let Ok(entry) = runtime.state.interop.extensions.active(&owner) else { return; };
+                            if let Err(error) = entry.dispatch(runtime, ExtensionCall::Storage { path }) {
                                 runtime.notify(error);
                             }
                         });

@@ -19,7 +19,7 @@ impl Application {
             if origin.is_some_and(|trust| trust != entries[index].manifest.trust) {
                 return Err("cannot replace an extension from another origin".into());
             }
-            let entry = entries.remove(index);
+            let entry = Arc::make_mut(entries).remove(index);
             entry.deactivate(runtime)
         })
     }
