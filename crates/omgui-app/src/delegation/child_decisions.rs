@@ -1,7 +1,7 @@
 use super::sessions;
-use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, caller_access, request_tool, working};
+use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, caller_access, grant, request_tool, working};
 use omgui_bus::SessionWriter;
-use omgui_harness_api::{Answer, SessionState};
+use omgui_harness_api::Answer;
 use omgui_tools_api::ToolSpec;
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, Node, PatchSink, TurnStatus, Value, attr};
@@ -11,7 +11,9 @@ use omgui_session::decision::Decision;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+pub type Question = (NodeId, oneshot::Sender<Reply>);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -45,11 +47,11 @@ pub fn question_spec(send: &mpsc::Sender<Request>) -> ToolSpec {
     request_tool(send, "task_question", "Ask a question when you need input to finish your delegated task. The tool waits for the user or your authorized parent to answer.", Operation::Question)
 }
 
-pub(crate) fn raise(app: &mut Runtime, request: &Request, args: &QuestionArgs) -> Result<(), &'static str> {
-    let writer = app.writer(&request.session).ok_or("task_not_active")?;
-    let child = app.state.interop.live.get_mut(&request.session).ok_or("task_not_found")?;
-    if !request.has_listener() { return Err("question_cancelled"); }
-    if child.question.as_ref().is_some_and(|(_, previous)| previous.has_listener()) { return Err("question_already_waiting"); }
+pub(crate) fn raise(app: &mut Runtime, session: &str, args: QuestionArgs, reply: &mut Option<oneshot::Sender<Reply>>) -> Result<(), &'static str> {
+    let writer = app.writer(session).ok_or("task_not_active")?;
+    let child = app.state.interop.live.get_mut(session).ok_or("task_not_found")?;
+    if reply.as_ref().is_none_or(oneshot::Sender::is_closed) { return Err("question_cancelled"); }
+    if child.question.as_ref().is_some_and(|(_, previous)| !previous.is_closed()) { return Err("question_already_waiting"); }
     if args.question.trim().is_empty() || args.question.len() > 16 * 1024 || args.options.len() > 32
         || args.options.iter().enumerate().any(|(index, option)| {
             option.trim().is_empty() || option.len() > 1024 || args.options[..index].contains(option)
@@ -64,43 +66,35 @@ pub(crate) fn raise(app: &mut Runtime, request: &Request, args: &QuestionArgs) -
         (attr::KIND, Value::from(DecisionKind::Question)),
         (attr::STATUS, DecisionStatus::Waiting.into()),
         (attr::REQUEST_ID, QUESTION_REQUEST.into()),
-        (attr::OPTIONS, args.options.clone().into()),
+        (attr::OPTIONS, args.options.into()),
         (attr::MULTI, args.multi.into()),
     ];
     let node = writer.commit(Draft::insert(turn, ElementKind::Decision, attrs, args.question.trim()))
         .map_err(|_| "child_journal_unavailable")?.node;
-    child.question = Some((node, request.clone()));
+    child.question = Some((node, reply.take().expect("waiting question")));
     Ok(())
 }
 
-pub(crate) fn cancel_question(app: &Runtime, id: &str, question: Option<&(NodeId, Request)>) {
-    if let Some(question) = question {
-        let writer = app.writer(id);
-        cancel_question_in(writer.as_deref(), question);
-    }
-}
-
-pub(super) fn cancel_question_in(writer: Option<&SessionWriter>, (node, request): &(NodeId, Request)) {
+pub(super) fn cancel_question_in(writer: Option<&SessionWriter>, (node, reply): Question) {
     if let Some(writer) = writer {
-        let _ = writer.commit(Draft::set(*node, attr::STATUS, DecisionStatus::Cancelled));
+        let _ = writer.commit(Draft::set(node, attr::STATUS, DecisionStatus::Cancelled));
     }
-    request.reply(Reply::Question(Err("question_cancelled")));
+    let _ = reply.send(Reply::Question(Err("question_cancelled")));
 }
 
 pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, decision: NodeId, answer: &Answer) -> Result<(), &'static str> {
     let child = app.state.interop.live.get_mut(id).ok_or("The delegated task has ended")?;
-    let (_, request) = child.question.as_ref().filter(|(node, _)| *node == decision)
+    let (_, reply) = child.question.as_ref().filter(|(node, _)| *node == decision)
         .ok_or("The question is no longer waiting")?;
-    if !request.has_listener() {
+    if reply.is_closed() {
         child.question.take();
         let _ = writer.commit(Draft::set(decision, attr::STATUS, DecisionStatus::Cancelled));
         return Err("The question was cancelled");
     }
     DomWriter::new(writer).answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())
         .map_err(|_| "The answer could not be saved")?;
-    let (_, request) = child.question.take().expect("waiting question");
-    request.reply(Reply::Question(Ok(json!({"answers": answer.values})))).then_some(())
-        .ok_or("The question was cancelled")
+    let (_, reply) = child.question.take().expect("waiting question");
+    reply.send(Reply::Question(Ok(json!({"answers": answer.values})))).map_err(|_| "The question was cancelled")
 }
 
 pub fn waiting(dom: &Dom) -> impl Iterator<Item = &Node> {
@@ -114,7 +108,6 @@ pub fn waiting(dom: &Dom) -> impl Iterator<Item = &Node> {
 pub fn parent_may_answer(child: &Child, id: &str, dom: &Dom, access: AccessLevel) -> bool {
     if child.answer_by != AnswerBy::Parent { return false; }
     let Some(root) = dom.root().filter(|root| root.str_attr(attr::PARENT_SESSION) == Some(child.parent.as_str())) else { return false };
-    let grant = |node: &Node| node.str_attr(attr::DELEGATED_ACCESS).and_then(|level| AccessLevel::parse(level).ok());
     child.writer.with_dom(|parent| parent.get(child.job).is_some_and(|job|
         job.str_attr(attr::SESSION) == Some(id)
             && job.int_attr(attr::CALL).is_some_and(|call| root.int_attr(attr::PARENT_CALL) == Some(call))
@@ -209,14 +202,13 @@ pub(crate) fn release(app: &mut Runtime, parent: &str) -> Option<()> {
     Some(())
 }
 
-pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: AccessLevel) -> Result<(), &'static str> {
+pub(crate) fn answer(app: &mut Runtime, parent: &str, args: Args, access: AccessLevel,
+    reply: &mut Option<oneshot::Sender<Reply>>) -> Result<(), &'static str> {
     let live = app.state.interop.live.get(&args.id);
     let child = live.or_else(|| app.state.interop.idle.get(&args.id))
-        .filter(|child| child.parent == request.session).ok_or("task_not_found")?;
+        .filter(|child| child.parent == parent).ok_or("task_not_found")?;
     if child.answer_by != AnswerBy::Parent { return Err("parent_answer_not_enabled"); }
-    let session = app.session(&args.id).filter(|session|
-        session.harness.as_ref().is_some_and(|harness| harness.state() != SessionState::Closed))
-        .ok_or("task_not_active")?;
+    let session = app.session(&args.id).filter(|session| session.live_harness().is_some()).ok_or("task_not_active")?;
     let decision_id = NodeId(args.decision);
     let decision = session.with_journal(|dom| {
         if !parent_may_answer(child, &args.id, dom, access) { return Err("access_escalation_denied"); }
@@ -225,9 +217,9 @@ pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: 
         question(dom, node).ok_or("decision_requires_user")
     })?;
     if !session.decision_open(decision_id) { return Err("decision_not_ready"); }
-    let values = match &args.answer {
-        Values::Text(text) => vec![text.clone()],
-        Values::Choices(choices) => choices.clone(),
+    let values = match args.answer {
+        Values::Text(text) => vec![text],
+        Values::Choices(choices) => choices,
     };
     let valid = match values.as_slice() {
         [] => false,
@@ -235,14 +227,17 @@ pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: 
         choices => decision.multi && choices.iter().enumerate().all(|(index, choice)| decision.options.contains(choice) && !choices[..index].contains(choice)),
     };
     if !valid || values.iter().map(String::len).sum::<usize>() > 128 * 1024 { return Err("invalid_answer"); }
-    let answer = Answer { values, reason: None, by: format!("delegate:{}", request.session) };
-    let (request, id) = (request.clone(), args.id.clone());
+    let answer = Answer { values, reason: None, by: format!("delegate:{parent}") };
+    let id = args.id;
     let binding = session.live_harness().ok_or("task_not_active")?;
     let response = app.handle.answer_bound(&id, &binding, decision_id, answer);
+    let reply = reply.take();
     app.defer(move |_| async move {
         let result = response.await;
-        request.reply(Reply::Answer(result.map(|_| json!({"id": id, "decision": decision_id, "status": "answered"}))
-            .map_err(|_| "answer_failed")));
+        if let Some(reply) = reply {
+            let _ = reply.send(Reply::Answer(result.map(|_| json!({"id": id, "decision": decision_id, "status": "answered"}))
+                .map_err(|_| "answer_failed")));
+        }
     });
     Ok(())
 }

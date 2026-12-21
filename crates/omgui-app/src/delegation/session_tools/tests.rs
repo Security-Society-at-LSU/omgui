@@ -45,27 +45,11 @@ fn cancelling_a_wait_does_not_unregister_other_listeners_or_replay_an_old_wake()
 
 #[tokio::test]
 async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is_observed() {
-    use omgui_bus_api::NodeKey;
-    use omgui_harness_runtime::SessionConfig;
-    use omgui_harness::testing::ScriptedAdapter;
-
-    let dir = tempfile::tempdir().unwrap();
-    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &[]);
-    for id in ["parent", "done", "busy"] {
-        app.start("scripted", SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() }).await.unwrap();
-    }
+    let (_dir, app, _) = crate::delegation::tests::scripted(&["parent", "done", "busy"]).await;
     let parent = app.library().live("parent").unwrap().writer;
-    let root = parent.with_dom(|dom| dom.root().unwrap().id);
     let args = serde_json::from_value(json!({"task":"wait", "harness":"scripted"})).unwrap();
     for id in ["done", "busy"] {
-        let job = app.with_orchestration(|runtime| {
-            let _ = record_job(runtime, ParentJournal::Open(parent.clone()), JobRecord {
-                id, parent: "parent", graph: true, args: &args, access: AccessLevel::ReadOnly, caveat: None,
-                title: id, role: "", call: None, container: root, wait: None,
-            }).unwrap();
-            runtime.state.interop.live[id].job
-        });
+        let job = app.with_orchestration(|runtime| crate::delegation::tests::job(runtime, &parent, id, &args, true));
         record_lineage(&app.library().live(id).unwrap().writer, "parent", job, id, AccessLevel::ReadOnly).unwrap();
     }
     app.finish_delegation("done", JobStatus::Done, "finished".into());
@@ -75,7 +59,7 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
     app.observe_orchestration("busy");
     let read = |ids: &[&str]| app.with_orchestration(|runtime| {
         let op = Operation::Wait(ids.iter().map(|id| id.to_string()).collect());
-        handle(runtime, "parent", &op, AccessLevel::ReadOnly).unwrap()
+        handle(runtime, "parent", op, AccessLevel::ReadOnly).unwrap()
     });
     let held: Vec<_> = (0..32).map(|_| {
         let Answer::Wait(states, Some(events)) = read(&["busy"]) else { panic!("expected a pending wait") };

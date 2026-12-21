@@ -83,6 +83,10 @@ impl Cursor {
 }
 
 impl State {
+    fn needs_probe(&self, id: &str, adapter: &Arc<dyn Adapter>) -> bool {
+        probe_eligible(adapter.as_ref()) && self.targets.get(id).is_none_or(|target| !target.is_current(adapter))
+    }
+
     fn new(send: mpsc::Sender<Request>, data: &Path) -> Self {
         Self { interop: Interop::new(send, data), admission: Default::default(), targets: BTreeMap::new(), sent: HashMap::new(), waiting_notice: HashSet::new(), observed: HashMap::new() }
     }
@@ -144,13 +148,11 @@ impl Runtime<'_> {
     }
 
     pub fn needs_target_probe(&self, id: &str) -> bool {
-        self.handle.adapter(id).is_some_and(|adapter| probe_eligible(adapter.as_ref())
-            && self.state.targets.get(id).is_none_or(|target| !target.is_current(&adapter)))
+        self.handle.adapter(id).is_some_and(|adapter| self.state.needs_probe(id, &adapter))
     }
     pub(super) fn has_unprobed_targets(&self, policy: &omgui_settings::app::InteropSettings) -> bool {
         self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
-            .any(|(&id, row)| policy.target(id) && probe_eligible(row.adapter.as_ref())
-                && self.state.targets.get(id).is_none_or(|target| !target.is_current(&row.adapter)))
+            .any(|(&id, row)| policy.target(id) && self.state.needs_probe(id, &row.adapter))
     }
     pub(super) fn configured_access(&self, id: &str) -> Option<String> {
         self.handle.config().load().ok()?.harness.approval_modes.get(id).map(|preference| preference.mode.clone())
@@ -189,10 +191,8 @@ fn canonical_tool(name: &str) -> &str {
 
 fn interop_tool_disabled(project: &ProjectTools, disabled: &[String], tool: &str) -> bool {
     let bare = canonical_tool(tool);
-    let matches = |name: &str| name == tool || canonical_tool(name) == bare;
-    disabled.iter().any(|name| matches(name))
-        || project.disabled_tools.iter().any(|name| matches(name))
-        || project.disabled_mcp_tools.get("loa").is_some_and(|tools| tools.iter().any(|name| matches(name)))
+    let loa = project.disabled_mcp_tools.get("loa").into_iter().flatten();
+    disabled.iter().chain(loa).any(|name| canonical_tool(name) == bare)
 }
 
 fn scope_interop_tool(tool: &mut ToolSpec, app: &Application, session: &str, project: Option<String>) {
@@ -424,26 +424,23 @@ impl Application {
             let dom = self.snapshot(&current).ok()?;
             let root = dom.root()?;
             let harness = root.str_attr(attr::HARNESS)?;
-            if root.attr(attr::DELEGATED_ACCESS).is_some() || root.attr(attr::PARENT_CALL).is_some() {
+            let delegated = root.attr(attr::DELEGATED_ACCESS).is_some();
+            let child = delegated || root.attr(attr::PARENT_CALL).is_some();
+            let authorized = match harness {
+                "omp" => true,
+                "antigravity" | "claude-code" | "codex" => access != AccessLevel::ReadOnly && policy.inject(harness)
+                    && if child { delegated } else { policy.follows_caller_mode(harness) },
+                _ => false,
+            };
+            if !authorized { return None; }
+            if child {
                 if root.int_attr(attr::PARENT_CALL)? <= 0 { return None; }
-                match harness {
-                    "omp" => {}
-                    "antigravity" | "claude-code" | "codex" if access != AccessLevel::ReadOnly && policy.inject(harness)
-                        && root.attr(attr::DELEGATED_ACCESS).is_some() => {}
-                    _ => return None,
-                }
                 current = root.str_attr(attr::PARENT_SESSION)?.to_owned();
-            } else {
-                if root.attr(attr::PARENT_SESSION).is_some() && root.attr(attr::FORKED_AT).is_none() { return None; }
-                match harness {
-                    "omp" => {}
-                    "antigravity" | "claude-code" | "codex" if access != AccessLevel::ReadOnly
-                        && policy.inject(harness) && policy.follows_caller_mode(harness) => {}
-                    _ => return None,
-                }
-                let cwd = PathBuf::from(root.str_attr(attr::CWD)?);
-                return cwd.is_absolute().then_some(cwd);
+                continue;
             }
+            if root.attr(attr::PARENT_SESSION).is_some() && root.attr(attr::FORKED_AT).is_none() { return None; }
+            let cwd = PathBuf::from(root.str_attr(attr::CWD)?);
+            return cwd.is_absolute().then_some(cwd);
         }
         None
     }
@@ -641,8 +638,7 @@ impl Application {
             let state = self.0.orchestration.state.locked();
             let adapters = self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             adapters.iter().filter(|(id, row)| target.is_none_or(|target| target == **id)
-                && config.interop.target(id) && probe_eligible(row.adapter.as_ref())
-                && state.targets.get(**id).is_none_or(|target| !target.is_current(&row.adapter)))
+                && config.interop.target(id) && state.needs_probe(id, &row.adapter))
                 .map(|(&id, row)| (id, row.adapter.clone())).collect::<Vec<_>>()
         };
         let availability = futures::future::join_all(candidates.into_iter().map(|(id, adapter)| async move {
@@ -679,7 +675,6 @@ mod tests {
     use omgui_bus_api::NodeKey;
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Role, Value};
     use omgui_core_api::DecisionKind;
-    use omgui_harness::testing::ScriptedAdapter;
 
     #[tokio::test]
     async fn nested_batches_dispatch_only_their_own_jobs() {
@@ -706,11 +701,8 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_text_event_observes_intervening_decisions_and_turn_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-        app.register_adapter(Arc::new(ScriptedAdapter::new("scripted")), &[]);
         let id = "stream";
-        app.start("scripted", SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() }).await.unwrap();
+        let (_dir, app, _) = crate::delegation::tests::scripted(&[id]).await;
         let writer = app.library().live(id).unwrap().writer;
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
         let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;

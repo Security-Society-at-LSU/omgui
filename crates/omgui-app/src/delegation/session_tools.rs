@@ -128,11 +128,7 @@ impl State {
 
 pub fn tool<A>(send: &mpsc::Sender<Request>, name: &str, description: &str, operation: fn(A) -> Operation) -> ToolSpec
 where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static {
-    let send = send.clone();
-    omgui_tools::typed(name, description, move |ctx, args| {
-        let send = send.clone();
-        async move { Ok(output(submit(send, ctx.session_id, super::Operation::Session(operation(args))).await)) }
-    })
+    request_tool(send, name, description, move |args| super::Operation::Session(operation(args)))
 }
 
 pub fn specs(send: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
@@ -189,10 +185,7 @@ pub struct Descendant {
 }
 
 pub(crate) fn with_local_dom<T>(app: &Runtime, id: &str, read: impl FnOnce(&Dom) -> T) -> Option<T> {
-    match app.writer(id) {
-        Some(writer) => Some(writer.with_dom(read)),
-        None => app.handle.library().load(id).ok().map(|dom| read(&dom)),
-    }
+    read_journal(app.handle.library(), id, read).ok()
 }
 
 impl Descendant {
@@ -207,9 +200,7 @@ impl Descendant {
 
     fn check_access(&self, app: &Runtime, caller_access: AccessLevel) -> Result<(), &'static str> {
         let recorded = self.access.ok_or("access_escalation_denied")?;
-        let journal = self.with_transcript(app, |dom| {
-            dom.root().and_then(|root| root.str_attr(attr::DELEGATED_ACCESS)).and_then(|value| AccessLevel::parse(value).ok())
-        });
+        let journal = self.with_transcript(app, |dom| dom.root().and_then(grant));
         if recorded > caller_access || journal.is_some_and(|access| access.is_none_or(|access| access > caller_access)) {
             return Err("access_escalation_denied");
         }
@@ -232,12 +223,7 @@ impl Descendant {
                 turn.is_open_turn() && dom.waiting_decisions().any(|node| dom.ancestors(node.id).any(|a| a.id == turn.id))
             }) { return "waiting_for_input"; }
             if live || session.sent || sessions::dom_busy(dom) { return "working"; }
-            match status {
-                Some(TurnStatus::Done) => "done",
-                Some(TurnStatus::Cancelled) => "cancelled",
-                Some(TurnStatus::Error) => "failed",
-                _ => self.status,
-            }
+            completed_turn(status).map_or(self.status, task_state)
         }).unwrap_or(idle)
     }
 
@@ -249,15 +235,11 @@ impl Descendant {
 pub fn direct_children(dom: &Dom, parent: &str) -> Vec<Descendant> {
     delegations(dom).filter(|job| job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).filter_map(|job| {
         let id = job.str_attr(attr::SESSION)?.to_owned();
-        let status = match job.str_attr(attr::STATUS).and_then(JobStatus::parse) {
-            Some(JobStatus::Done) => "done",
-            Some(JobStatus::Error) => "failed",
-            _ => "cancelled",
-        };
+        let status = task_state(stored_status(job));
         let call = if runner_job(dom, job) { Some(job.id.0 as i64) } else { job.int_attr(attr::CALL) };
         Some(Descendant { id, parent: parent.to_owned(), call,
             title: job.str_attr(attr::TITLE).map(str::to_owned),
-            access: job.str_attr(attr::DELEGATED_ACCESS).and_then(|value| AccessLevel::parse(value).ok()), status })
+            access: grant(job), status })
     }).collect()
 }
 
@@ -276,7 +258,7 @@ pub(crate) fn descendants(app: &Runtime, caller: &str) -> Vec<Descendant> {
     children
 }
 
-pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, access: AccessLevel) -> Result<Answer, &'static str> {
+pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: Operation, access: AccessLevel) -> Result<Answer, &'static str> {
     let children = descendants(app, caller);
     let find = |id: &str| children.binary_search_by(|child| child.id.as_str().cmp(id))
         .map(|index| &children[index]).map_err(|_| "session_not_found");
@@ -293,17 +275,17 @@ pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, acc
         Operation::Wait(ids) => {
             let states = ids.iter().map(|id| find(id).map(|child| child.info(app))).collect::<Result<Vec<_>, _>>()?;
             let events = states.iter().all(|state| state["status"] == "working")
-                .then(|| app.state.interop.session_tools.subscribe(ids));
+                .then(|| app.state.interop.session_tools.subscribe(&ids));
             Ok(Answer::Wait(states, events))
         }
         Operation::Interrupt(id) => {
-            let child = find(id)?;
+            let child = find(&id)?;
             let harness = child.binding(app).ok_or("session_not_active")?;
-            for target in std::iter::once(child).chain(descendants(app, id).iter()) {
+            for target in std::iter::once(child).chain(descendants(app, &id).iter()) {
                 target.check_access(app, access)?;
             }
-            app.state.interop.session_tools.queues.remove(id);
-            sessions::interrupt(app, id, harness);
+            app.state.interop.session_tools.queues.remove(&id);
+            sessions::interrupt(app, &id, harness);
             Ok(Answer::Output(response(json!({"id":id,"status":"interrupt_requested"}))))
         }
     }
@@ -313,7 +295,7 @@ pub(crate) fn busy(app: &Runtime, id: &str) -> bool {
     app.session(id).is_some_and(|session| session.sent || session.with_journal(sessions::dom_busy))
 }
 
-pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, args: &SendArgs, access: AccessLevel) -> Result<Answer, &'static str> {
+pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, args: SendArgs, access: AccessLevel) -> Result<Answer, &'static str> {
     child.check_access(app, access)?;
     let harness = child.binding(app).ok_or("session_not_active")?;
     if args.text.trim().is_empty() || args.text.len() > 128 * 1024 { return Err("invalid_text"); }
@@ -322,7 +304,7 @@ pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, a
         SendMode::Queue if busy(app, id) => {
             let queue = app.state.interop.session_tools.queues.entry(child.id.clone()).or_default();
             if queue.len() >= MAX_QUEUE { return Err("session_queue_full"); }
-            queue.push_back(QueuedPrompt { caller: caller.to_owned(), text: args.text.clone() });
+            queue.push_back(QueuedPrompt { caller: caller.to_owned(), text: args.text });
             "queued"
         }
         SendMode::Steer if busy(app, id) && !app.steerable(id) => {
@@ -330,7 +312,7 @@ pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, a
         }
         _ => {
             super::reserve_turn(app, id)?;
-            app.send(id, prompt(args.text.clone()), sessions::Dispatch::Bound(harness));
+            app.send(id, prompt(args.text), sessions::Dispatch::Bound(harness));
             "sent"
         }
     };

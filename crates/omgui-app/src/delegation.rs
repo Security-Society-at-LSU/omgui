@@ -126,17 +126,17 @@ pub type Observation = (watch::Receiver<Json>, Arc<Mutex<Delivery>>);
 #[derive(Clone, Debug)]
 pub enum Reply { Info(Result<Json, &'static str>), Capabilities(Json), Workload(Result<Json, &'static str>), Delegate(Outcome), Status(Result<Json, &'static str>), Observe(Result<Observation, &'static str>), Acknowledged(Json), Cancel(Result<Json, &'static str>), Answer(Result<Json, &'static str>), Question(Result<Json, &'static str>), Session(Result<session_tools::Answer, &'static str>), Extension(ToolOutput) }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Request {
     pub session: String,
     pub operation: Operation,
-    pub reply: Arc<Mutex<Option<oneshot::Sender<Reply>>>>,
+    pub reply: Option<oneshot::Sender<Reply>>,
     pub retries: u8,
 }
 
 impl Request {
     fn notify(send: &mpsc::Sender<Self>, session: String, operation: Operation) -> Result<(), &'static str> {
-        let request = Self { session, operation, reply: Default::default(), retries: 0 };
+        let request = Self { session, operation, reply: None, retries: 0 };
         match send.try_send(request) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err("interop_busy"),
@@ -149,12 +149,20 @@ impl Request {
         }
     }
 
-    fn reply(&self, value: Reply) -> bool {
-        self.reply.locked().take().is_some_and(|reply| reply.send(value).is_ok())
+    fn complete_launch(mut self, app: &mut Runtime, outcome: Outcome) {
+        if matches!(outcome, Err("parent_call_pending")) && self.retries < 80 {
+            self.retries += 1;
+            app.defer(move |app| async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                app.handle_interop(self);
+            });
+        } else {
+            self.reply(Reply::Delegate(outcome));
+        }
     }
 
-    fn has_listener(&self) -> bool {
-        self.reply.locked().as_ref().is_some_and(|reply| !reply.is_closed())
+    fn reply(self, value: Reply) {
+        if let Some(reply) = self.reply { let _ = reply.send(value); }
     }
 }
 
@@ -170,8 +178,19 @@ pub struct Child {
     pub follow_up: bool,
     previous_turn: Option<NodeId>,
     announced: HashSet<NodeId>,
-    pub question: Option<(NodeId, Request)>,
+    pub question: Option<child_decisions::Question>,
     extension: Option<(String, Option<omgui_ext_api::BoardJoin>)>,
+}
+
+impl Child {
+    fn observe(&self) -> Observation { (self.status.subscribe(), self.delivery.clone()) }
+
+    fn clear_waiting(&mut self, app: &Runtime, id: &str) {
+        if let Some(question) = self.question.take() {
+            child_decisions::cancel_question_in(app.writer(id).as_deref(), question);
+        }
+        child_decisions::set_notice(self, false);
+    }
 }
 
 pub struct PendingResult { id: String, delivery: Arc<Mutex<Delivery>> }
@@ -228,6 +247,16 @@ impl Interop {
         })
     }
 
+    fn attached_job(&self, writer: &SessionWriter, parent: &str, id: &str) -> Result<NodeId, &'static str> {
+        self.with_job(writer, parent, id, |_, job| {
+            (job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).then_some(job.id)
+        }).ok_or("task_not_found")
+    }
+
+    fn pending_result(&self, parent: &str, id: &str) -> Option<&PendingResult> {
+        self.pending.get(parent)?.iter().find(|result| result.id == id)
+    }
+
     fn acknowledge_pending(&mut self, parent: &str, id: &str) {
         let Some(pending) = self.pending.get_mut(parent) else { return };
         if let Some(index) = pending.iter().position(|result| result.id == id)
@@ -257,7 +286,7 @@ pub fn problem(code: &str) -> ToolOutput {
 
 pub async fn submit(send: mpsc::Sender<Request>, session: String, operation: Operation) -> Option<Reply> {
     let (reply, recv) = oneshot::channel();
-    let request = Request { session, operation, reply: Arc::new(Mutex::new(Some(reply))), retries: 0 };
+    let request = Request { session, operation, reply: Some(reply), retries: 0 };
     send.try_send(request).ok()?;
     recv.await.ok()
 }
@@ -339,47 +368,38 @@ pub async fn task_wait(send: mpsc::Sender<Request>, parent: String, id: String, 
     }
 }
 
-async fn launch_tool(send: mpsc::Sender<Request>, ctx: CallCtx, operation: Operation, mode: Mode, timeout_ms: Option<u64>) -> ToolOutput {
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(45_000).min(45_000));
-    match submit(send.clone(), ctx.session_id.clone(), operation).await {
-        Some(Reply::Delegate(Ok((id, status, delivery)))) => {
-            response(delegate_result(send, ctx.session_id, id, status, delivery, mode, timeout).await)
-        }
-        Some(Reply::Delegate(Err(code))) => problem(code),
-        _ => problem("interop_busy"),
-    }
-}
-
-fn request_tool<A>(send: &mpsc::Sender<Request>, name: &str, description: &str, operation: fn(A) -> Operation) -> ToolSpec
+fn request_tool<A>(send: &mpsc::Sender<Request>, name: &str, description: &str,
+    operation: impl Fn(A) -> Operation + Send + Sync + 'static) -> ToolSpec
 where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static {
     let send = send.clone();
-    omgui_tools::typed(name, description, move |ctx, args| {
-        let request = submit(send.clone(), ctx.session_id, operation(args));
-        async move {
-            Ok(match request.await {
-                Some(Reply::Info(result) | Reply::Workload(result) | Reply::Status(result) | Reply::Cancel(result)
-                    | Reply::Answer(result) | Reply::Question(result)) => result.map_or_else(problem, response),
-                Some(Reply::Capabilities(value)) if value.get("code").is_some() => ToolOutput::error(value.to_string()),
-                Some(Reply::Capabilities(value)) => response(value),
-                _ => problem("interop_busy"),
-            })
-        }
+    omgui_tools::typed(name, description, move |ctx, args| execute_tool(send.clone(), ctx.session_id, operation(args)))
+}
+
+async fn execute_tool(send: mpsc::Sender<Request>, session: String, operation: Operation) -> omgui_util_api::error::Result<ToolOutput> {
+    let launch = match &operation {
+        Operation::Delegate(args) => Some((args.mode.clone(), args.timeout_ms)),
+        Operation::Subagent(args) => Some((args.mode.clone(), args.timeout_ms)),
+        _ => None,
+    };
+    if let Some((mode, limit)) = launch {
+        let timeout = Duration::from_millis(limit.unwrap_or(45_000).min(45_000));
+        return Ok(match submit(send.clone(), session.clone(), operation).await {
+            Some(Reply::Delegate(Ok((id, status, delivery)))) =>
+                response(delegate_result(send, session, id, status, delivery, mode, timeout).await),
+            Some(Reply::Delegate(Err(code))) => problem(code),
+            _ => problem("interop_busy"),
+        });
+    }
+    Ok(match submit(send, session, operation).await {
+        Some(Reply::Info(result) | Reply::Workload(result) | Reply::Status(result) | Reply::Cancel(result)
+            | Reply::Answer(result) | Reply::Question(result)) => result.map_or_else(problem, response),
+        Some(Reply::Capabilities(value)) if value.get("code").is_some() => ToolOutput::error(value.to_string()),
+        Some(Reply::Capabilities(value)) => response(value),
+        reply => session_tools::output(reply),
     })
 }
 
 fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
-    let send = requests.clone();
-    let delegate = omgui_tools::typed("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", move |ctx, args: Delegate| {
-        let (mode, timeout) = (args.mode.clone(), args.timeout_ms);
-        let send = send.clone();
-        async move { Ok(launch_tool(send, ctx, Operation::Delegate(args), mode, timeout).await) }
-    });
-    let send = requests.clone();
-    let subagent = omgui_tools::typed("subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.", move |ctx, args: Subagent| {
-        let (mode, timeout) = (args.mode.clone(), args.timeout_ms);
-        let send = send.clone();
-        async move { Ok(launch_tool(send, ctx, Operation::Subagent(args), mode, timeout).await) }
-    });
     let send = requests.clone();
     let wait = omgui_tools::typed("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. The default timeout is 10 minutes and the cap is 25 minutes.", move |ctx, args: TaskWait| {
         let send = send.clone();
@@ -397,8 +417,8 @@ fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
         request_tool(requests, "session_info", "Read the calling session's identity, harness, approval mode, effective caller access and parent.", |_: NoArgs| Operation::Info).read_only(),
         request_tool(requests, "interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", |_: NoArgs| Operation::Capabilities).read_only(),
         request_tool(requests, "workload_status", "Read current memory pressure, the largest workload's memory charge and the background launch queue.", |_: NoArgs| Operation::Workload).read_only(),
-        subagent,
-        delegate,
+        request_tool(requests, "subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.", Operation::Subagent),
+        request_tool(requests, "delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", Operation::Delegate),
         request_tool(requests, "task_status", "Read a delegated task’s status and acknowledge its result when it finishes.", |args: TaskId| Operation::Status(args.id)).read_only(),
         wait,
         request_tool(requests, "task_cancel", "Interrupt and close a task you delegated, including its descendants.", |args: TaskId| Operation::Cancel(args.id)).destructive(),
@@ -470,7 +490,7 @@ pub fn source_access(mode: Option<&str>, harness: &str, dom: &Dom) -> AccessLeve
         if !root.int_attr(attr::PARENT_CALL).is_some_and(|call| call > 0)
             || !root.str_attr(attr::PARENT_SESSION).is_some_and(|parent| !parent.is_empty())
         { return ReadOnly; }
-        return root.str_attr(attr::DELEGATED_ACCESS).and_then(|access| AccessLevel::parse(access).ok()).unwrap_or(ReadOnly);
+        return grant(root).unwrap_or(ReadOnly);
     }
     if root.attr(attr::PARENT_CALL).is_some() || (root.attr(attr::PARENT_SESSION).is_some() && root.attr(attr::FORKED_AT).is_none()) { return ReadOnly; }
     mode_access(harness, mode)
@@ -508,22 +528,21 @@ fn subagent_harness(app: &Runtime, session: &str) -> Result<String, &'static str
 }
 
 pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: bool) {
-    if let Operation::Wake(id, delivery) = &request.operation {
-        return wake_result(app, &request.session, id, delivery);
-    }
-    if let Operation::LaunchReview(id) = &request.operation {
-        return launch_review::settle(app, id);
-    }
-    if let Operation::Acknowledge { id, snapshot, status, delivery } = request.operation {
-        let reply = request.reply.locked().take();
-        if let Some(reply) = reply.filter(|reply| !reply.is_closed()) {
-            acknowledge_result(app, &request.session, &id, &snapshot, &status, &delivery);
-            let _ = reply.send(Reply::Acknowledged(snapshot));
+    match request.operation {
+        Operation::Wake(id, delivery) => return wake_result(app, &request.session, &id, &delivery),
+        Operation::LaunchReview(id) => return launch_review::settle(app, &id),
+        Operation::Acknowledge { id, snapshot, status, delivery } => {
+            if let Some(reply) = request.reply.filter(|reply| !reply.is_closed()) {
+                acknowledge_result(app, &request.session, &id, &snapshot, &status, &delivery);
+                let _ = reply.send(Reply::Acknowledged(snapshot));
+            }
+            return;
         }
-        return;
+        _ => {}
     }
     let config = app.handle.config().load().ok();
-    if matches!(&request.operation, Operation::Delegate(_) | Operation::Subagent(_)) && !request.has_listener() { return; }
+    if matches!(request.operation, Operation::Delegate(_) | Operation::Subagent(_))
+        && request.reply.as_ref().is_none_or(oneshot::Sender::is_closed) { return; }
     let probe = config.as_ref().filter(|_| probe_targets).and_then(|config| match &request.operation {
         Operation::Delegate(args) if config.interop.target(&args.harness) && app.needs_target_probe(&args.harness) => Some(Some(args.harness.clone())),
         Operation::Subagent(_) => subagent_harness(app, &request.session).ok()
@@ -532,60 +551,29 @@ pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: boo
         _ => None,
     });
     let access = caller_access(app, &request.session, config.as_ref());
-    if let Operation::Answer(args) = &request.operation {
-        if let Err(code) = access.and_then(|access| child_decisions::answer(app, &request, args, access)) {
-            request.reply(Reply::Answer(Err(code)));
-        }
-        return;
-    }
-    if let Operation::Question(args) = &request.operation {
-        if let Err(code) = access.and_then(|_| child_decisions::raise(app, &request, args)) {
-            request.reply(Reply::Question(Err(code)));
-        }
-        return;
-    }
-    if matches!(request.operation, Operation::Workload) {
-        if let Err(code) = access {
-            request.reply(Reply::Workload(Err(code)));
-            return;
-        }
-        if !request.has_listener() { return; }
-        let pressure = app.state.admission.read();
-        let mut status = json!({"pressure": pressure, "admission": app.state.admission.status(pressure)});
-        if let Some(resources) = &app.state.interop.resources {
-            status["resources"] = resources.status();
-        }
-        return app.defer(move |_| async move {
-            let snapshot = tokio::task::spawn_blocking(omgui_workload::snapshot).await;
-            status["largest_workload"] = snapshot.ok().and_then(|snapshot| {
-                let group = snapshot.largest_workload()?;
-                Some(json!({
-                    "group_id": group.id.to_string(),
-                    "charged_bytes": group.usage.memory,
-                    "total_charged_bytes": snapshot.total.memory,
-                }))
-            }).unwrap_or(Json::Null);
-            request.reply(Reply::Workload(Ok(status)));
-        });
-    }
     if let Some(target) = probe && access.is_ok() {
         return app.defer(move |app| async move {
             app.probe_delegation_targets(target.as_deref()).await;
             app.with_orchestration(|runtime| handle(runtime, request, false));
         });
     }
-    if let Operation::Extension { id, call } = request.operation {
-        let output = match access {
-            Ok(_) => crate::extensions::tool(app, &id, &request.session, call),
-            Err(code) => ToolOutput::error(code),
-        };
-        if let Some(reply) = request.reply.locked().take() { let _ = reply.send(Reply::Extension(output)); }
-        return;
-    }
     let session = &request.session;
     let caller = access.and_then(|access| config.as_ref().map(|config| (access, &config.interop)).ok_or("interop_disabled"));
-    let reply = match &request.operation {
-        Operation::Info => Reply::Info(caller.and_then(|(access, _)| {
+    let result = match request.operation {
+        Operation::Answer(args) => match access.and_then(|level| child_decisions::answer(app, session, args, level, &mut request.reply)) {
+            Ok(()) => return,
+            Err(code) => Reply::Answer(Err(code)),
+        },
+        Operation::Question(args) => match access.and_then(|_| child_decisions::raise(app, session, args, &mut request.reply)) {
+            Ok(()) => return,
+            Err(code) => Reply::Question(Err(code)),
+        },
+        Operation::Workload => return workload(app, request, access),
+        Operation::Extension { id, call } => Reply::Extension(match access {
+            Ok(_) => crate::extensions::tool(app, &id, session, call),
+            Err(code) => ToolOutput::error(code),
+        }),
+        Operation::Info => Reply::Info(access.and_then(|access| {
             let caller = app.state.interop.caller(session).ok_or("parent_not_active")?;
             let open = app.session(session);
             let live_mode = open.as_ref().and_then(|session| session.live_harness()).and_then(|live| live.effective_approval_mode());
@@ -605,34 +593,53 @@ pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: boo
             Ok((access, policy)) => targets(app, policy, access),
             Err(code) => json!({"code":code}),
         }),
-        Operation::Delegate(args) => Reply::Delegate(caller.and_then(|(access, policy)|
-            start(app, session, args, "delegate", policy, access))),
-        Operation::Subagent(args) => Reply::Delegate(caller.and_then(|(access, policy)| {
-            let harness = subagent_harness(app, session)?;
-            start(app, session, &args.clone().for_harness(harness), "subagent", policy, access)
-        })),
-        Operation::Status(id) => Reply::Status(caller.and_then(|(access, _)| task_status(app, session, id, access))),
-        Operation::Observe(id) => Reply::Observe(caller.and_then(|_| observe(app, session, id))),
-        Operation::Cancel(id) => Reply::Cancel(caller.and_then(|(access, _)| task_cancel(app, session, id, access))),
-        Operation::Session(operation) => Reply::Session(caller.and_then(|(access, _)| session_tools::handle(app, session, operation, access))),
-        Operation::Wake(..) | Operation::Answer(..) | Operation::Question(..) | Operation::Acknowledge { .. } | Operation::Extension { .. } | Operation::LaunchReview(..) | Operation::Workload => unreachable!(),
+        Operation::Delegate(ref args) => {
+            let outcome = caller.and_then(|(level, policy)| start(app, session, args, "delegate", policy, level));
+            return request.complete_launch(app, outcome);
+        }
+        Operation::Subagent(ref args) => {
+            let outcome = caller.and_then(|(level, policy)| {
+                let harness = subagent_harness(app, session)?;
+                start(app, session, &args.clone().for_harness(harness), "subagent", policy, level)
+            });
+            return request.complete_launch(app, outcome);
+        }
+        Operation::Status(id) => Reply::Status(access.and_then(|level| task_status(app, session, &id, level))),
+        Operation::Observe(id) => Reply::Observe(access.and_then(|_| observe(app, session, &id))),
+        Operation::Cancel(id) => Reply::Cancel(access.and_then(|level| task_cancel(app, session, &id, level))),
+        Operation::Session(operation) => Reply::Session(access.and_then(|level| session_tools::handle(app, session, operation, level))),
+        Operation::Wake(..) | Operation::Acknowledge { .. } | Operation::LaunchReview(..) => unreachable!(),
     };
-    if matches!(reply, Reply::Delegate(Err("parent_call_pending"))) && request.retries < 80 {
-        request.retries += 1;
-        app.defer(move |app| async move {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            app.handle_interop(request);
-        });
-    } else {
-        request.reply(reply);
+    if let Some(reply) = request.reply { let _ = reply.send(result); }
+}
+
+fn workload(app: &mut Runtime, request: Request, access: Result<AccessLevel, &'static str>) {
+    if let Err(code) = access { return request.reply(Reply::Workload(Err(code))); }
+    if request.reply.as_ref().is_none_or(oneshot::Sender::is_closed) { return; }
+    let pressure = app.state.admission.read();
+    let mut status = json!({"pressure": pressure, "admission": app.state.admission.status(pressure)});
+    if let Some(resources) = &app.state.interop.resources {
+        status["resources"] = resources.status();
     }
+    app.defer(move |_| async move {
+        let snapshot = tokio::task::spawn_blocking(omgui_workload::snapshot).await;
+        status["largest_workload"] = snapshot.ok().and_then(|snapshot| {
+            let group = snapshot.largest_workload()?;
+            Some(json!({
+                "group_id": group.id.to_string(),
+                "charged_bytes": group.usage.memory,
+                "total_charged_bytes": snapshot.total.memory,
+            }))
+        }).unwrap_or(Json::Null);
+        request.reply(Reply::Workload(Ok(status)));
+    });
 }
 
 fn start(app: &mut Runtime, parent_id: &str, args: &Delegate, tool: &'static str, policy: &InteropSettings, caller_access: AccessLevel) -> Outcome {
     let writer = app.writer(parent_id).ok_or("parent_not_active")?;
     if let Some(session) = args.request_id.as_deref().and_then(|id| writer.with_dom(|dom| prior_request(dom, id, tool))) {
         let (updates, delivery) = match app.state.interop.live.get(&session).filter(|child| !child.follow_up && child.parent == parent_id) {
-            Some(child) => (child.status.subscribe(), child.delivery.clone()),
+            Some(child) => child.observe(),
             None => {
                 let status = acknowledge_opening_result(app, &writer, parent_id, &session)?;
                 (watch::channel(status).1, Arc::new(Mutex::new(Delivery::Acknowledged)))
@@ -640,7 +647,9 @@ fn start(app: &mut Runtime, parent_id: &str, args: &Delegate, tool: &'static str
         };
         return Ok((session, updates, delivery));
     }
-    start_job(app, parent_id, ParentJournal::Open(writer), Launch::Call(tool), args, policy, caller_access)
+    let id = start_job(app, parent_id, ParentJournal::Open(writer), Launch::Call(tool), args, policy, caller_access)?;
+    let (updates, delivery) = app.state.interop.live[&id].observe();
+    Ok((id, updates, delivery))
 }
 
 fn delegate_prompt(app: &mut Runtime, parent: &str, args: &Delegate, role: &str) -> String {
@@ -730,7 +739,7 @@ pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_a
     } else {
         (ParentJournal::Open(app.writer(&spawn.session).ok_or("parent_not_active")?), Launch::Extension(owner))
     };
-    let (id, _, _) = start_job(app, &spawn.session, writer, launch, &args, policy, access)?;
+    let id = start_job(app, &spawn.session, writer, launch, &args, policy, access)?;
     app.state.interop.live.get_mut(&id).unwrap().extension = Some((owner.to_owned(), spawn.board_join));
     Ok(id)
 }
@@ -743,9 +752,7 @@ pub(super) fn native_run_owner(
     let policy = &config.interop;
     if !policy.inject("omp") || !policy.target("omp") { return Err("target_disabled"); }
     validate(args)?;
-    let access_text = args.access.as_deref().unwrap_or("read-only");
-    let access = AccessLevel::parse(access_text).map_err(|_| "unknown_access_level")?;
-    if access.as_str() != access_text { return Err("unknown_access_level"); }
+    let access = requested_access(args, true)?.unwrap_or(AccessLevel::ReadOnly);
     let Some(session) = app.session(root) else { return Ok(None) };
     let Some(owner) = session.live_harness().filter(|live| live.harness() == "omp") else { return Ok(None) };
     if let Some(reason) = session.binding_send_block() { return Err(reason); }
@@ -782,6 +789,13 @@ fn run_source_access(app: &Runtime, id: &str, dom: &Dom, root: &Node, native_mod
     configured.min(source_access(caller.approval_mode.as_deref(), harness, dom))
 }
 
+fn read_journal<T>(library: &omgui_session::library::Library, id: &str, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
+    match library.live(id) {
+        Some(live) => Ok(live.writer.with_dom(read)),
+        None => Ok(read(library.load(id)?.as_ref())),
+    }
+}
+
 enum ParentJournal {
     Open(Arc<SessionWriter>),
     Stored(Arc<omgui_session::library::Library>, String),
@@ -791,10 +805,7 @@ impl ParentJournal {
     fn read<T>(&self, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
         match self {
             Self::Open(writer) => Ok(writer.with_dom(read)),
-            Self::Stored(library, id) => match library.live(id) {
-                Some(live) => Ok(live.writer.with_dom(read)),
-                None => Ok(read(library.load(id)?.as_ref())),
-            },
+            Self::Stored(library, id) => read_journal(library, id, read),
         }
     }
 
@@ -810,24 +821,24 @@ impl ParentJournal {
     }
 }
 
+fn requested_access(args: &Delegate, graph: bool) -> Result<Option<AccessLevel>, &'static str> {
+    let Some(value) = args.access.as_deref() else { return Ok(None) };
+    let level = AccessLevel::parse(value).map_err(|_| "unknown_access_level")?;
+    if graph && level.as_str() != value { return Err("unknown_access_level"); }
+    Ok(Some(level))
+}
+
 fn start_job(
     app: &mut Runtime, parent_id: &str, writer: ParentJournal, launch: Launch<'_>, args: &Delegate,
     policy: &InteropSettings, access_cap: AccessLevel,
-) -> Outcome {
+) -> Result<String, &'static str> {
     let origin = match launch { Launch::Graph(owner) | Launch::Extension(owner) => Some(owner), _ => None };
     let graph = matches!(launch, Launch::Graph(_));
     let resume = match launch { Launch::Resume(id, _) => Some(id), _ => None };
     if app.state.admission.stopped { return Err("parent_not_active"); }
     if !policy.target(&args.harness) { return Err("target_disabled"); }
     let adapter = app.target_adapter(&args.harness)?;
-    let requested = match args.access.as_deref() {
-        Some(value) => {
-            let level = AccessLevel::parse(value).map_err(|_| "unknown_access_level")?;
-            if graph && level.as_str() != value { return Err("unknown_access_level"); }
-            Some(level)
-        }
-        None => graph.then_some(AccessLevel::ReadOnly),
-    };
+    let requested = requested_access(args, graph)?.or(graph.then_some(AccessLevel::ReadOnly));
     let support = adapter.delegation_support();
     let setting = policy.allow_unverified_levels(&args.harness);
 
@@ -835,7 +846,7 @@ fn start_job(
     let (access, caveat, call, container, cwd, project, usage_parent, add_caveat) = writer.read(|dom| -> Result<_, &'static str> {
         let saved = resume.and_then(|id| task_job(dom, id));
         let requested = if resume.is_some() {
-            Some(saved.and_then(|job| AccessLevel::parse(job.str_attr(attr::DELEGATED_ACCESS)?).ok()).ok_or("task_not_found")?)
+            Some(saved.and_then(grant).ok_or("task_not_found")?)
         } else { requested };
         let root = dom.root().ok_or("parent_not_active")?;
         let limit = if graph { access_cap.min(run_source_access(app, parent_id, dom, root, native_mode.as_deref())) } else { access_cap };
@@ -880,10 +891,10 @@ fn start_job(
         if app.state.admission.delegate_queue_full() { return Err("launch_queue_full"); }
         if args.cwd.as_deref().is_some_and(|dir| dir.trim().is_empty() || !Path::new(dir).is_absolute()) { return Err("invalid_cwd"); }
         let call = call.expect("a delegation is anchored to its parent call");
-        let (updates, delivery) = record_job(app, writer, record)?;
+        record_job(app, writer, record)?;
         app.state.admission.push(admission::Entry::Delegate { id: id.clone(), parent: parent_id.to_owned(), call, args: Box::new(args.clone()) });
         admission::wake(app);
-        return Ok((id, updates, delivery));
+        return Ok(id);
     }
     let checkout = args.cwd.as_deref().map(|dir| {
         if dir.trim().is_empty() || (!graph && !Path::new(dir).is_absolute()) { return Err("invalid_cwd"); }
@@ -891,7 +902,7 @@ fn start_job(
     }).transpose()?;
     let mut config = SessionConfig {
         session_id: id.clone(), node: app.handle.node().to_owned(), cwd: checkout.as_ref().map_or(cwd, |checkout| checkout.cwd.clone()), project,
-        private_dir: Some(app.handle.data_dir().join("delegated-harness").join(&id)),
+        private_dir: Some(app.handle.delegated_harness_dir(&id)),
         executable: app.target_executable(&args.harness),
         model: args.model.clone(), effort: args.effort.clone(), delegated_access: Some(access), named: true,
         allow_unverified: opt_in_for(&support, &args.harness, access, setting), delegated_caveat: caveat.clone(),
@@ -911,14 +922,13 @@ fn start_job(
     if let Some(caveat) = caveat.as_deref() && let Some(job) = add_caveat {
         let _ = writer.commit(Draft::set(job, attr::DELEGATED_ACCESS_CAVEAT, caveat));
     }
-    let (job, updates, delivery) = if resume.is_some() {
+    let job = if resume.is_some() {
         let child = app.state.interop.live.get_mut(&id).expect("a queued delegation owns its job");
         child.queued_delegate = false;
         child.status.send_replace(working(&id));
-        (child.job, child.status.subscribe(), child.delivery.clone())
+        child.job
     } else {
-        let (updates, delivery) = record_job(app, writer, record)?;
-        (app.state.interop.live[&id].job, updates, delivery)
+        record_job(app, writer, record)?
     };
     let spawn = Spawn {
         parent: parent_id.to_owned(), harness: args.harness.clone(), adapter, isolation: args.isolation.clone(),
@@ -930,7 +940,7 @@ fn start_job(
         sessions::spawn(app, spawn, prompt);
         if !graph && resume.is_none() { app.state.admission.launched_direct(); }
     }
-    Ok((id, updates, delivery))
+    Ok(id)
 }
 
 struct JobRecord<'a> {
@@ -947,7 +957,7 @@ struct JobRecord<'a> {
     wait: Option<&'a str>,
 }
 
-fn record_job(app: &mut Runtime, writer: ParentJournal, record: JobRecord<'_>) -> Result<Observation, &'static str> {
+fn record_job(app: &mut Runtime, writer: ParentJournal, record: JobRecord<'_>) -> Result<NodeId, &'static str> {
     let JobRecord { id, parent, graph, args, access, caveat, title, role, call, container, wait } = record;
     let mut attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()),
         (attr::ID, Value::from(id)), (attr::SESSION, id.into()), (attr::DELEGATED_ACCESS, access.as_str().into()),
@@ -957,11 +967,11 @@ fn record_job(app: &mut Runtime, writer: ParentJournal, record: JobRecord<'_>) -
     attrs.extend(call.map(|call| (attr::CALL, call.into())));
     attrs.extend(args.request_id.as_deref().map(|value| (attr::REQUEST_ID, value.into())));
     let job = writer.commit(Draft::insert(container, ElementKind::Job, attrs, "")).map_err(|_| "parent_journal_unavailable")?.node;
-    let (status, updates) = watch::channel(wait.map_or_else(|| working(id), |reason| queued(id, reason)));
+    let status = watch::channel(wait.map_or_else(|| working(id), |reason| queued(id, reason))).0;
     let delivery = Arc::new(Mutex::new(if graph { Delivery::Acknowledged } else if matches!(args.mode, Mode::Async) { Delivery::Wake } else { Delivery::Waiting }));
-    app.state.interop.live.insert(id.to_owned(), Child { parent: parent.to_owned(), job, writer, status, delivery: delivery.clone(), queued_delegate: wait.is_some(),
+    app.state.interop.live.insert(id.to_owned(), Child { parent: parent.to_owned(), job, writer, status, delivery, queued_delegate: wait.is_some(),
         answer_by: args.answer_by, opening_send: true, follow_up: false, previous_turn: None, announced: HashSet::new(), question: None, extension: None });
-    Ok((updates, delivery))
+    Ok(job)
 }
 
 fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args: &Delegate) -> admission::Attempt {
@@ -1161,6 +1171,10 @@ fn prior_request(dom: &Dom, request_id: &str, tool: &str) -> Option<String> {
     job.str_attr(attr::SESSION).map(str::to_owned)
 }
 
+fn grant(node: &Node) -> Option<AccessLevel> {
+    AccessLevel::parse(node.str_attr(attr::DELEGATED_ACCESS)?).ok()
+}
+
 fn is_delegation(node: &Node) -> bool {
     node.kind == ElementKind::Job && node.str_attr(attr::KIND) == Some(JobKind::Subagent.as_str())
         && node.str_attr(attr::DELEGATED_ACCESS).is_some()
@@ -1177,18 +1191,33 @@ pub fn task_job<'a>(dom: &'a Dom, id: &str) -> Option<&'a Node> {
 
 pub fn stored_result(id: &str, job: &Node) -> Json {
     if job.bool_attr(attr::DELEGATION_DETACHED) == Some(true) { return json!({"id":id, "status":"detached"}); }
-    let status = job.str_attr(attr::STATUS).and_then(JobStatus::parse).unwrap_or(JobStatus::Cancelled);
-    let status = if status == JobStatus::Running { JobStatus::Cancelled } else { status };
-    result(id, status, &job.text, job.bool_attr(attr::TRUNCATED).unwrap_or_default())
+    result(id, stored_status(job), &job.text, job.bool_attr(attr::TRUNCATED).unwrap_or_default())
 }
 
-pub fn result(id: &str, status: JobStatus, text: &str, truncated: bool) -> Json {
-    let status = match status {
+fn stored_status(job: &Node) -> JobStatus {
+    job.str_attr(attr::STATUS).and_then(JobStatus::parse).filter(|status| *status != JobStatus::Running).unwrap_or(JobStatus::Cancelled)
+}
+
+fn completed_turn(turn: Option<TurnStatus>) -> Option<JobStatus> {
+    match turn? {
+        TurnStatus::Done => Some(JobStatus::Done),
+        TurnStatus::Cancelled => Some(JobStatus::Cancelled),
+        TurnStatus::Error => Some(JobStatus::Error),
+        _ => None,
+    }
+}
+
+fn task_state(status: JobStatus) -> &'static str {
+    match status {
         JobStatus::Done => "done",
         JobStatus::Error => "failed",
         JobStatus::Cancelled => "cancelled",
         JobStatus::Running => "working",
-    };
+    }
+}
+
+pub fn result(id: &str, status: JobStatus, text: &str, truncated: bool) -> Json {
+    let status = task_state(status);
     json!({"id": id, "status": status, "text": text, "truncated": truncated, "read": {"id": id}})
 }
 
@@ -1355,8 +1384,7 @@ pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: S
     }
     let text = text.trim();
     if !child.follow_up && !text.is_empty() { let _ = child.writer.commit(Draft::append(child.job, text)); }
-    child_decisions::cancel_question(app, id, child.question.take().as_ref());
-    child_decisions::set_notice(&child, false);
+    child.clear_waiting(app, id);
     if !child.follow_up {
         let _ = child.writer.commit(Draft::set(child.job, attr::ENDED, now_ms()));
         let _ = child.writer.commit(Draft::set(child.job, attr::STATUS, status));
@@ -1451,9 +1479,7 @@ pub(crate) fn release_ready(app: &mut Runtime) {
 pub(crate) fn task_status(app: &mut Runtime, parent: &str, id: &str, access: AccessLevel) -> Result<Json, &'static str> {
     let writer = app.writer(parent).ok_or("parent_not_active")?;
     if let Some(child) = app.state.interop.live.get(id).filter(|child| child.parent == parent) {
-        app.state.interop.with_job(&writer, parent, id, |_, job| {
-            (job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).then_some(())
-        }).ok_or("task_not_found")?;
+        app.state.interop.attached_job(&writer, parent, id)?;
         let status = child.status.borrow();
         return Ok(if status["status"] == "queued" { status.clone() } else { child_decisions::status(app, id, Some(access)) });
     }
@@ -1468,13 +1494,12 @@ pub(crate) fn observe(app: &mut Runtime, parent: &str, id: &str) -> Result<Obser
     let live = interop.live.get(id).or_else(|| interop.idle.get(id).filter(|child| child.follow_up))
         .filter(|child| child.parent == parent);
     if let Some(child) = live {
-        return interop.with_job(&writer, parent, id, |_, job| {
-            (job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).then(|| (child.status.subscribe(), child.delivery.clone()))
-        }).ok_or("task_not_found");
+        interop.attached_job(&writer, parent, id)?;
+        return Ok(child.observe());
     }
     let status = interop.with_job(&writer, parent, id, |_, job| Some(stored_result(id, job))).ok_or("task_not_found")?;
     let delivery = interop.idle.get(id).filter(|child| child.parent == parent).map(|child| child.delivery.clone())
-        .or_else(|| interop.pending.get(parent)?.iter().find(|result| result.id == id).map(|result| result.delivery.clone()))
+        .or_else(|| interop.pending_result(parent, id).map(|result| result.delivery.clone()))
         .unwrap_or_else(|| Arc::new(Mutex::new(Delivery::Waiting)));
     Ok((watch::channel(status).1, delivery))
 }
@@ -1486,7 +1511,7 @@ pub(crate) fn acknowledge_result(app: &mut Runtime, parent: &str, id: &str, snap
     let child = interop.child(id);
     if child.is_some_and(|child| child.parent != parent || !Arc::ptr_eq(&child.delivery, delivery)) { return; }
     if child.is_none() && *delivery.locked() != Delivery::Waiting
-        && interop.pending.get(parent).and_then(|pending| pending.iter().find(|result| result.id == id))
+        && interop.pending_result(parent, id)
             .is_some_and(|result| !Arc::ptr_eq(&result.delivery, delivery)) { return; }
     let Some(job) = interop.with_job(&writer, parent, id, |_, job| {
         if job.bool_attr(attr::DELEGATION_DETACHED) == Some(true) { return None; }
@@ -1520,12 +1545,7 @@ fn finish_turn(app: &mut Runtime, id: &str, ended: Option<NodeId>) {
             None => sessions::turns(dom).next_back()?,
         };
         if child.previous_turn.is_some_and(|previous| turn.id <= previous) { return None; }
-        let status = match turn.str_attr(attr::STATUS).and_then(TurnStatus::parse)? {
-            TurnStatus::Done => JobStatus::Done,
-            TurnStatus::Cancelled => JobStatus::Cancelled,
-            TurnStatus::Error => JobStatus::Error,
-            _ => return None,
-        };
+        let status = completed_turn(turn.str_attr(attr::STATUS).and_then(TurnStatus::parse))?;
         let text = dom.children_of_kind(turn.id, ElementKind::Message)
             .filter(|message| message.str_attr(attr::ROLE) == Some(Role::Assistant.as_str())
                 && message.str_attr(attr::KIND).is_none_or(|kind| kind == MessageKind::Text.as_str()))
@@ -1540,9 +1560,7 @@ pub(crate) fn detach(app: &mut Runtime, parent: &str, id: &str) {
     if !active_lineage(app, parent, id) { return; }
     let Some(child_writer) = app.writer(id) else { return };
     let Some(writer) = app.writer(parent) else { return };
-    let Some(job) = app.state.interop.with_job(&writer, parent, id, |_, job| {
-        (job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).then_some(job.id)
-    }) else { return };
+    let Ok(job) = app.state.interop.attached_job(&writer, parent, id) else { return };
     let Some(root) = child_writer.with_dom(|dom| dom.root().map(|root| root.id)) else { return };
     if let Err(error) = child_writer.commit(Draft::set(root, attr::DELEGATION_DETACHED, true)) {
         app.notify(format!("Can't detach this session: {error}"));
@@ -1553,10 +1571,9 @@ pub(crate) fn detach(app: &mut Runtime, parent: &str, id: &str) {
         app.notify(format!("Can't detach this session: {error}"));
         return;
     }
-    if let Some(child) = app.state.interop.live.remove(id).or_else(|| app.state.interop.idle.remove(id)) {
+    if let Some(mut child) = app.state.interop.live.remove(id).or_else(|| app.state.interop.idle.remove(id)) {
         *child.delivery.locked() = Delivery::Acknowledged;
-        child_decisions::cancel_question(app, id, child.question.as_ref());
-        child_decisions::set_notice(&child, false);
+        child.clear_waiting(app, id);
         child.status.send_replace(json!({"id":id, "status":"detached"}));
     }
     app.state.interop.acknowledge_pending(parent, id);
@@ -1569,7 +1586,7 @@ pub(crate) fn closing(app: &mut Runtime, id: &str, writer: Option<&SessionWriter
     app.state.interop.session_tools.close(id);
     let children = writer.map_or_else(Vec::new, |writer| active_children_in(app, id, writer));
     if let Some(question) = app.state.interop.live.get_mut(id).and_then(|child| child.question.take()) {
-        child_decisions::cancel_question_in(writer, &question);
+        child_decisions::cancel_question_in(writer, question);
     }
     finish(app, id, JobStatus::Cancelled, String::new());
     app.state.interop.idle.remove(id);
@@ -1634,7 +1651,7 @@ pub(crate) fn task_cancel(app: &mut Runtime, parent: &str, id: &str, caller_acce
         let access = app.session(&parent).and_then(|session| session.with_journal(|dom| {
             let job = task_job(dom, &child)?;
             if job.bool_attr(attr::DELEGATION_DETACHED) == Some(true) { return None; }
-            AccessLevel::parse(job.str_attr(attr::DELEGATED_ACCESS)?).ok()
+            grant(job)
         })).ok_or("task_not_found")?;
         if access > caller_access { return Err("access_escalation_denied"); }
         tasks.extend(active_children(app, &child).into_iter().map(|id| (child.clone(), id)));

@@ -4,6 +4,25 @@ use omgui_bus_api::NodeKey;
 use omgui_harness_api::Capabilities;
 use omgui_harness::testing::ScriptedAdapter;
 
+pub(super) async fn scripted(ids: &[&str]) -> (tempfile::TempDir, crate::Application, ScriptedAdapter) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+    let harness = ScriptedAdapter::new("scripted");
+    app.register_adapter(Arc::new(harness.clone()), &[]);
+    for &id in ids {
+        app.start("scripted", SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() }).await.unwrap();
+    }
+    (dir, app, harness)
+}
+
+pub(super) fn job(runtime: &mut Runtime, writer: &Arc<SessionWriter>, id: &str, args: &Delegate, graph: bool) -> NodeId {
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
+        id, parent: "parent", graph, args, access: AccessLevel::ReadOnly, caveat: None,
+        title: id, role: "", call: None, container: root, wait: None,
+    }).unwrap()
+}
+
 #[test]
 fn delegated_tool_rules_are_antigravity_only() {
     let mut prompt = "Search the repository".to_owned();
@@ -65,30 +84,48 @@ async fn waiting_preserves_queued_input_and_terminal_snapshots_after_sender_clos
 }
 
 #[tokio::test]
-async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-    let harness = ScriptedAdapter::new("scripted");
-    app.register_adapter(Arc::new(harness.clone()), &[]);
-    for id in ["parent", "first", "middle"] {
-        app.start("scripted", SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() }).await.unwrap();
-    }
-    let writer = app.library().live("parent").unwrap().writer;
+async fn dropped_question_can_be_replaced_and_the_next_waiter_is_cancelled_on_close() {
+    let (_dir, app, _) = scripted(&["parent", "child"]).await;
+    let writer = app.library().live("child").unwrap().writer;
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap();
+    let args = serde_json::from_value(json!({"task":"ask", "harness":"scripted"})).unwrap();
+    app.with_orchestration(|runtime| {
+        let parent = runtime.writer("parent").unwrap();
+        job(runtime, &parent, "child", &args, false);
+        let mut ask = || {
+            let (reply, receive) = oneshot::channel();
+            let question = serde_json::from_value(json!({"question":"Which row?"})).unwrap();
+            child_decisions::raise(runtime, "child", question, &mut Some(reply)).map(|_| receive)
+        };
+        let first = ask().unwrap();
+        assert!(matches!(ask(), Err("question_already_waiting")));
+        drop(first);
+        let mut next = ask().unwrap();
+        assert_eq!(writer.with_dom(|dom| dom.waiting_decisions().len()), 1);
+        closing(runtime, "child", Some(&writer));
+        assert!(matches!(next.try_recv(), Ok(Reply::Question(Err("question_cancelled")))));
+        assert_eq!(writer.with_dom(|dom| dom.waiting_decisions().len()), 0);
+    });
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
+    let (_dir, app, harness) = scripted(&["parent", "first", "middle"]).await;
+    let writer = app.library().live("parent").unwrap().writer;
     let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"async"})).unwrap();
     app.track_orchestration_send("parent");
     app.with_orchestration(|runtime| {
-        let mut launch = |id: &str| {
-            let (_, delivery) = record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-                id, parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly, caveat: None,
-                title: id, role: "", call: None, container: root, wait: None,
-            }).unwrap();
+        let launch = |runtime: &mut Runtime, id: &str, args: &Delegate| {
+            job(runtime, &writer, id, args, false);
+            let delivery = runtime.state.interop.live[id].delivery.clone();
             finish(runtime, id, JobStatus::Done, id.to_owned());
             delivery
         };
-        let first = launch("first");
-        let middle = launch("middle");
-        let last = launch("last");
+        let first = launch(runtime, "first", &args);
+        let middle = launch(runtime, "middle", &args);
+        let last = launch(runtime, "last", &args);
         wake_result(runtime, "parent", "first", &first);
         let wrong = runtime.state.interop.idle["first"].job;
         runtime.state.interop.idle.get_mut("middle").unwrap().job = wrong;
@@ -105,11 +142,7 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
         assert_eq!(*last.locked(), Delivery::Acknowledged);
         assert_eq!(*first.locked(), Delivery::Wake);
         let args = serde_json::from_value(json!({"task":"read", "harness":"scripted", "mode":"wait"})).unwrap();
-        let (_, receipt) = record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-                id: "late", parent: "parent", graph: false, args: &args, access: AccessLevel::ReadOnly, caveat: None,
-                title: "late", role: "", call: None, container: root, wait: None,
-            }).unwrap();
-        finish(runtime, "late", JobStatus::Done, "late".into());
+        let receipt = launch(runtime, "late", &args);
         let (status, observed) = observe(runtime, "parent", "late").unwrap();
         wake_result(runtime, "parent", "late", &receipt);
         let snapshot = status.borrow().clone();

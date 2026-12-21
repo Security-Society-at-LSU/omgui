@@ -34,10 +34,12 @@ fn application(dir: &Path) -> (Application, ScriptedAdapter) {
     (app, adapter)
 }
 
+fn config(root: &Path, id: &str, mode: &str) -> SessionConfig {
+    SessionConfig { session_id: id.into(), cwd: root.into(), approval_mode: Some(mode.into()), ..Default::default() }
+}
+
 async fn connect(app: &Application, adapter: &ScriptedAdapter, manager: &Manager, root: &Path, id: &str, mode: &str) {
-    app.start("omp", SessionConfig {
-        session_id: id.into(), cwd: root.into(), approval_mode: Some(mode.into()), ..Default::default()
-    }).await.unwrap();
+    app.start("omp", config(root, id, mode)).await.unwrap();
     let seen = adapter.seen();
     let config = seen.configs.iter().find(|c| c.session_id == id).unwrap();
     let loa = config.mcp_servers.iter().find(|s| s.name == "loa").unwrap();
@@ -65,7 +67,7 @@ async fn only_the_registered_harness_can_attach_even_with_full_access() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = application(dir.path());
     let mut resources = environment();
-    let mut config = SessionConfig { session_id: "one".into(), cwd: dir.path().into(), approval_mode: Some("yolo".into()), ..Default::default() };
+    let mut config = config(dir.path(), "one", "yolo");
     let mut ctx = CallCtx { session_id: "one".into(), harness: Some("omp".into()), approval_mode: Some("yolo".into()), ..Default::default() };
     let _binding = resources.register(&app, &mut config, Some(&ctx), None).unwrap();
     let mut stream = socket(config.lsp_broker.as_ref().unwrap()).await;
@@ -101,7 +103,7 @@ async fn a_resumed_fork_owns_a_new_route_and_a_project_move_revokes_it() {
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path());
     let id = "fork";
-    let config = SessionConfig { session_id: id.into(), cwd: dir.path().into(), approval_mode: Some("yolo".into()), ..Default::default() };
+    let config = config(dir.path(), id, "yolo");
     let binding = app.start("omp", config.clone()).await.unwrap();
     let first = adapter.seen().configs[0].lsp_broker.clone().unwrap();
     let mut stream = socket(&first).await;
@@ -128,9 +130,7 @@ async fn plan_transitions_never_restore_a_previous_full_access_route() {
     let dir = tempfile::tempdir().unwrap();
     let (app, adapter) = application(dir.path());
     let id = "planning";
-    app.start("omp", SessionConfig {
-        session_id: id.into(), cwd: dir.path().into(), approval_mode: Some("yolo".into()), ..Default::default()
-    }).await.unwrap();
+    app.start("omp", config(dir.path(), id, "yolo")).await.unwrap();
     let first = adapter.seen().configs[0].lsp_broker.clone().unwrap();
     let mut peer = socket(&first).await;
     assert_eq!(app.set_mode(id, SessionMode::Plan).await.unwrap_err().code, Errc::PermissionDenied);
@@ -162,9 +162,7 @@ async fn authenticated_full_session_only_and_revocation_closes_live_transport() 
     let seen = adapter.seen();
     let route = seen.configs.iter().find(|c| c.session_id == "full").unwrap().lsp_broker.as_ref().unwrap();
     assert!(seen.configs.iter().find(|c| c.session_id == "ask").unwrap().lsp_broker.is_none());
-    let duplicate = app.start("omp", SessionConfig {
-        session_id: "full".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default()
-    }).await;
+    let duplicate = app.start("omp", config(dir.path(), "full", "always-ask")).await;
     assert_eq!(duplicate.err().unwrap().code, Errc::AlreadyExists);
     let mut invalid = TcpStream::connect(route.endpoint).await.unwrap();
     invalid.write_all(&[0; 32]).await.unwrap();
