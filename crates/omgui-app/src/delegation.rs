@@ -167,12 +167,16 @@ pub(crate) struct Starting {
     cancelled: bool,
 }
 
+struct Caller {
+    ctx: CallCtx,
+    project: Option<String>,
+}
+
 pub(crate) struct Interop {
     pub(crate) extensions: crate::extensions::Registry,
     pub host: Option<Arc<HttpHost>>,
     resources: Option<resources::Resources>,
-    callers: HashMap<String, CallCtx>,
-    projects: HashMap<String, Option<String>>,
+    callers: HashMap<String, Caller>,
     send: mpsc::Sender<Request>,
     pub(crate) starting: Option<Starting>,
     pub live: HashMap<String, Child>,
@@ -184,7 +188,11 @@ pub(crate) struct Interop {
 
 impl Interop {
     fn new(send: mpsc::Sender<Request>, data: &Path) -> Self {
-        Self { extensions: crate::extensions::Registry::default(), host: None, resources: resources::Resources::configured(data), callers: Default::default(), projects: Default::default(), send, starting: None, live: HashMap::new(), idle: HashMap::new(), pending: HashMap::new(), launches: HashMap::new(), session_tools: Default::default() }
+        Self { extensions: crate::extensions::Registry::default(), host: None, resources: resources::Resources::configured(data), callers: Default::default(), send, starting: None, live: HashMap::new(), idle: HashMap::new(), pending: HashMap::new(), launches: HashMap::new(), session_tools: Default::default() }
+    }
+
+    fn caller(&self, id: &str) -> Option<&CallCtx> {
+        self.callers.get(id).map(|caller| &caller.ctx)
     }
 
     fn child(&self, id: &str) -> Option<&Child> {
@@ -333,87 +341,66 @@ async fn launch_tool(send: mpsc::Sender<Request>, ctx: CallCtx, operation: Opera
     }
 }
 
+fn request_tool<A>(send: &mpsc::Sender<Request>, name: &str, description: &str, operation: fn(A) -> Operation) -> ToolSpec
+where A: serde::de::DeserializeOwned + JsonSchema + Send + 'static {
+    let send = send.clone();
+    omgui_tools::typed(name, description, move |ctx, args| {
+        let request = submit(send.clone(), ctx.session_id, operation(args));
+        async move {
+            Ok(match request.await {
+                Some(Reply::Info(result) | Reply::Workload(result) | Reply::Status(result) | Reply::Cancel(result)
+                    | Reply::Answer(result) | Reply::Question(result)) => result.map_or_else(problem, response),
+                Some(Reply::Capabilities(value)) if value.get("code").is_some() => ToolOutput::error(value.to_string()),
+                Some(Reply::Capabilities(value)) => response(value),
+                _ => problem("interop_busy"),
+            })
+        }
+    })
+}
+
 fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
-        let send = requests.clone();
-        let info = omgui_tools::typed("session_info", "Read the calling session's identity, harness, approval mode, effective caller access and parent.", move |ctx, _: NoArgs| {
-            let send = send.clone();
-            async move { Ok(match submit(send, ctx.session_id, Operation::Info).await {
-                Some(Reply::Info(Ok(value))) => response(value),
-                Some(Reply::Info(Err(code))) => problem(code),
+    let send = requests.clone();
+    let delegate = omgui_tools::typed("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", move |ctx, args: Delegate| {
+        let (mode, timeout) = (args.mode.clone(), args.timeout_ms);
+        let send = send.clone();
+        async move { Ok(launch_tool(send, ctx, Operation::Delegate(args), mode, timeout).await) }
+    });
+    let send = requests.clone();
+    let subagent = omgui_tools::typed("subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.", move |ctx, args: Subagent| {
+        let (mode, timeout) = (args.mode.clone(), args.timeout_ms);
+        let send = send.clone();
+        async move { Ok(launch_tool(send, ctx, Operation::Subagent(args), mode, timeout).await) }
+    });
+    let send = requests.clone();
+    let wait = omgui_tools::typed("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. The default timeout is 10 minutes and the cap is 25 minutes.", move |ctx, args: TaskWait| {
+        let send = send.clone();
+        async move {
+            let timeout = wait_timeout(args.timeout_ms);
+            let parent = ctx.session_id;
+            Ok(match submit(send.clone(), parent.clone(), Operation::Observe(args.id.clone())).await {
+                Some(Reply::Observe(Ok((status, delivery)))) => match task_wait(send, parent, args.id, status, delivery, timeout).await {
+                    Ok(value) => response(value),
+                    Err(code) => problem(code),
+                },
+                Some(Reply::Observe(Err(code))) => problem(code),
                 _ => problem("interop_busy"),
-            }) }
-        }).read_only();
-        let send = requests.clone();
-        let caps = omgui_tools::typed("interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", move |ctx, _: NoArgs| {
-            let send = send.clone();
-            async move {
-                let result = submit(send, ctx.session_id, Operation::Capabilities).await;
-                Ok(match result {
-                    Some(Reply::Capabilities(value)) if value.get("code").is_some() => ToolOutput::error(value.to_string()),
-                    Some(Reply::Capabilities(value)) => response(value),
-                    _ => problem("interop_busy"),
-                })
-            }
-        }).read_only();
-        let send = requests.clone();
-        let workload = omgui_tools::typed("workload_status", "Read current memory pressure, the largest workload's memory charge and the background launch queue.", move |ctx, _: NoArgs| {
-            let send = send.clone();
-            async move { Ok(match submit(send, ctx.session_id, Operation::Workload).await {
-                Some(Reply::Workload(Ok(value))) => response(value),
-                Some(Reply::Workload(Err(code))) => problem(code),
-                _ => problem("interop_busy"),
-            }) }
-        }).read_only();
-        let send = requests.clone();
-        let delegate = omgui_tools::typed("delegate", "Start an independent child session with an explicitly selected harness. Optional `cwd` selects an absolute folder in the caller's Git checkout or a registered worktree of the same repository; it cannot be combined with `isolation: worktree`. Use interop_capabilities to see target access. Set answer_by to parent to receive the child's questions. For Antigravity, `read-only` pre-approves safe workspace reads and refuses edits, commands and MCP calls. Access `edits` pre-approves workspace reads and writes; `full` also runs allowed build and test commands with your OS privileges. An allow-listed npx runner may download its package.", move |ctx, args: Delegate| {
-            let (mode, timeout) = (args.mode.clone(), args.timeout_ms);
-            let send = send.clone();
-            async move { Ok(launch_tool(send, ctx, Operation::Delegate(args), mode, timeout).await) }
-        });
-        let send = requests.clone();
-        let subagent = omgui_tools::typed("subagent", "Start a worker on your current harness, if that harness supports restricted child sessions. Use this for ordinary subagent work; use delegate to explicitly start an independent session. Set mode to async to return the child ID immediately, or answer_by to parent to receive the child's questions.", move |ctx, args: Subagent| {
-            let (mode, timeout) = (args.mode.clone(), args.timeout_ms);
-            let send = send.clone();
-            async move { Ok(launch_tool(send, ctx, Operation::Subagent(args), mode, timeout).await) }
-        });
-        let send = requests.clone();
-        let status = omgui_tools::typed("task_status", "Read a delegated task’s status and acknowledge its result when it finishes.", move |ctx, args: TaskId| {
-            let send = send.clone();
-            async move { Ok(match submit(send, ctx.session_id, Operation::Status(args.id)).await {
-                Some(Reply::Status(Ok(value))) => response(value),
-                Some(Reply::Status(Err(code))) => problem(code),
-                _ => problem("interop_busy"),
-            }) }
-        }).read_only();
-        let send = requests.clone();
-        let wait = omgui_tools::typed("task_wait", "Wait for a task you delegated to finish or need input, up to the timeout, and return its result. Returns working if it is still running when the wait ends. The default timeout is 10 minutes and the cap is 25 minutes.", move |ctx, args: TaskWait| {
-            let send = send.clone();
-            async move {
-                let timeout = wait_timeout(args.timeout_ms);
-                let parent = ctx.session_id;
-                Ok(match submit(send.clone(), parent.clone(), Operation::Observe(args.id.clone())).await {
-                    Some(Reply::Observe(Ok((status, delivery)))) => match task_wait(send, parent, args.id, status, delivery, timeout).await {
-                        Ok(value) => response(value),
-                        Err(code) => problem(code),
-                    },
-                    Some(Reply::Observe(Err(code))) => problem(code),
-                    _ => problem("interop_busy"),
-                })
-            }
-        }).read_only();
-        let send = requests.clone();
-        let cancel = omgui_tools::typed("task_cancel", "Interrupt and close a task you delegated, including its descendants.", move |ctx, args: TaskId| {
-            let send = send.clone();
-            async move { Ok(match submit(send, ctx.session_id, Operation::Cancel(args.id)).await {
-                Some(Reply::Cancel(Ok(value))) => response(value),
-                Some(Reply::Cancel(Err(code))) => problem(code),
-                _ => problem("interop_busy"),
-            }) }
-        }).destructive();
-        let mut tools = vec![info, caps, workload, subagent, delegate, status, wait, cancel, child_decisions::spec(requests)];
-        tools.extend(session_tools::specs(requests));
-        tools
-    }
+            })
+        }
+    }).read_only();
+    let mut tools = vec![
+        request_tool(requests, "session_info", "Read the calling session's identity, harness, approval mode, effective caller access and parent.", |_: NoArgs| Operation::Info).read_only(),
+        request_tool(requests, "interop_capabilities", "List available delegation targets, unavailable harnesses with reasons, known models and grantable access.", |_: NoArgs| Operation::Capabilities).read_only(),
+        request_tool(requests, "workload_status", "Read current memory pressure, the largest workload's memory charge and the background launch queue.", |_: NoArgs| Operation::Workload).read_only(),
+        subagent,
+        delegate,
+        request_tool(requests, "task_status", "Read a delegated task’s status and acknowledge its result when it finishes.", |args: TaskId| Operation::Status(args.id)).read_only(),
+        wait,
+        request_tool(requests, "task_cancel", "Interrupt and close a task you delegated, including its descendants.", |args: TaskId| Operation::Cancel(args.id)).destructive(),
+        child_decisions::spec(requests),
+    ];
+    tools.extend(session_tools::specs(requests));
+    tools
+}
 
 impl Interop {
     pub(crate) fn core_tools(&self) -> Vec<ToolSpec> { tool_specs(&self.send) }
@@ -436,7 +423,7 @@ impl Interop {
         tools
     }
 
-    fn register(&mut self, config: &mut SessionConfig, harness: &str, capabilities: &omgui_harness_api::Capabilities, parent: Option<String>) {
+    fn register(&mut self, config: &mut SessionConfig, harness: &str, capabilities: &omgui_harness_api::Capabilities, parent: Option<String>) -> bool {
         let approval_mode = config.delegated_access.map(|access| access.as_str().to_owned()).or_else(|| config.approval_mode.clone());
         let mcp = capabilities.mcp_servers
             || harness == "omp" && config.delegated_access.is_none() && capabilities.has(Feature::McpPluginDirs);
@@ -447,20 +434,18 @@ impl Interop {
             parent,
             mcp,
         };
-        self.callers.insert(ctx.session_id.clone(), ctx.clone());
-        self.projects.insert(ctx.session_id.clone(), config.project.clone());
-        if mcp && let Some(host) = &self.host {
-            host.forget(&ctx.session_id);
-            config.mcp_servers.push(host.spec("loa", "loa", &host.token(ctx)));
-            config.allowed_tools.extend(self.tools().into_iter()
-                .filter(|tool| tool.read_only)
-                .map(|tool| format!("mcp__loa__{}", tool.name)));
-        }
+        let caller = self.callers.entry(ctx.session_id.clone()).insert_entry(Caller { ctx, project: config.project.clone() });
+        let Some(host) = self.host.as_ref().filter(|_| mcp) else { return false };
+        host.forget(&config.session_id);
+        config.mcp_servers.push(host.spec("loa", "loa", &host.token(caller.get().ctx.clone())));
+        config.allowed_tools.extend(self.tools().into_iter()
+            .filter(|tool| tool.read_only)
+            .map(|tool| format!("mcp__loa__{}", tool.name)));
+        true
     }
 
     fn forget(&mut self, session: &str) {
         self.callers.remove(session);
-        self.projects.remove(session);
         if let Some(resources) = &mut self.resources { resources.forget(session); }
         if let Some(host) = &self.host { host.forget(session); }
     }
@@ -495,7 +480,7 @@ pub fn source_access(mode: Option<&str>, harness: &str, dom: &Dom) -> AccessLeve
 
 #[doc(hidden)]
 pub(crate) fn caller_access(app: &Runtime, id: &str, config: Option<&omgui_settings::app::Config>) -> Result<AccessLevel, &'static str> {
-    let caller = app.state.interop.callers.get(id).cloned().ok_or("parent_not_active")?;
+    let caller = app.state.interop.caller(id).ok_or("parent_not_active")?;
     let harness = caller.harness.as_deref().ok_or("parent_not_active")?;
     let session = app.sessions().get(id).ok_or("parent_not_active")?;
     let live = session.live_harness().filter(|live| live.harness() == harness).ok_or("parent_not_active")?;
@@ -503,7 +488,7 @@ pub(crate) fn caller_access(app: &Runtime, id: &str, config: Option<&omgui_setti
     if app.handle.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some()) {
         return Err("interop_disabled");
     }
-    let mode = live_caller_mode(live.as_ref(), &caller, policy);
+    let mode = live_caller_mode(live.as_ref(), caller, policy);
     Ok(session.with_journal(|dom| source_access(mode.as_deref(), harness, dom)))
 }
 
@@ -519,7 +504,7 @@ fn live_caller_mode(live: &dyn omgui_harness_runtime::HarnessSession, caller: &C
 }
 
 fn subagent_harness(app: &Runtime, session: &str) -> Result<String, &'static str> {
-    let harness = app.state.interop.callers.get(session).and_then(|caller| caller.harness.as_deref()).ok_or("parent_not_active")?;
+    let harness = app.state.interop.caller(session).and_then(|caller| caller.harness.as_deref()).ok_or("parent_not_active")?;
     if !supports_session_subagent(harness) { return Err("subagent_unavailable"); }
     Ok(harness.to_owned())
 }
@@ -531,7 +516,7 @@ pub(crate) fn handle(app: &mut Runtime, request: Request, probe_targets: bool) -
     if let Operation::LaunchReview(id) = &request.operation {
         return launch_review::settle(app, id);
     }
-    let config = app.services.config.load().ok();
+    let config = app.handle.config().load().ok();
     if let Operation::Answer(args) = &request.operation {
         let result = caller_access(app, &request.session, config.as_ref())
             .and_then(|access| child_decisions::answer(app, &request, args, access));
@@ -612,12 +597,12 @@ pub(crate) fn handle(app: &mut Runtime, request: Request, probe_targets: bool) -
         let policy = &config.as_ref().ok_or("interop_disabled")?.interop;
         match &request.operation {
             Operation::Info => {
-                let caller = app.state.interop.callers.get(&request.session).cloned().ok_or("parent_not_active")?;
+                let caller = app.state.interop.caller(&request.session).ok_or("parent_not_active")?;
                 let live_mode = app.sessions().get(&request.session)
                     .and_then(|session| session.live_harness()).and_then(|live| live.effective_approval_mode());
                 let approval_mode = match caller.harness.as_deref() {
                     Some("antigravity" | "claude-code" | "codex") => live_mode,
-                    _ => live_mode.or(caller.approval_mode),
+                    _ => live_mode.or_else(|| caller.approval_mode.clone()),
                 };
                 let delegated_caveat = app.sessions().get(&request.session)
                     .and_then(|session| session.with_journal(|dom| dom.root().and_then(|root| root.str_attr(attr::DELEGATED_ACCESS_CAVEAT)).map(str::to_owned)));
@@ -746,7 +731,7 @@ pub(crate) fn targets(app: &Runtime, policy: &InteropSettings, access: AccessLev
 pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_api::Spawn) -> Result<String, String> {
     if spawn.by != owner { return Err("invalid extension origin".into()); }
     let args: Delegate = serde_json::from_value(spawn.args).map_err(|error| error.to_string())?;
-    let config = app.services.config.load().map_err(|error| error.to_string())?;
+    let config = app.handle.config().load().map_err(|error| error.to_string())?;
     let graph = spawn.board_join.is_some() && app.state.interop.extensions.lookup(owner)?.manifest.trust == omgui_ext_api::Trust::Bundled;
     let access = if graph {
         if args.harness != "omp" { return Err("target_access_unsupported".into()); }
@@ -806,7 +791,7 @@ pub(super) fn native_run_capacity(app: &Runtime, root: &str, policy: &InteropSet
 }
 
 fn run_native_mode(app: &Runtime, parent: &str, policy: &InteropSettings) -> Option<String> {
-    let caller = app.state.interop.callers.get(parent)?;
+    let caller = app.state.interop.caller(parent)?;
     if caller.harness.as_deref() == Some("omp") { return None; }
     let live = app.sessions().get(parent)?.live_harness()?;
     live_caller_mode(live.as_ref(), caller, policy)
@@ -821,8 +806,7 @@ fn run_source_access(app: &Runtime, id: &str, dom: &Dom, root: &Node, native_mod
         return configured;
     };
     if live.harness() != harness { return AccessLevel::ReadOnly; }
-    let callers = &app.state.interop.callers;
-    let Some(caller) = callers.get(id).filter(|caller| caller.harness.as_deref() == Some(harness)) else {
+    let Some(caller) = app.state.interop.caller(id).filter(|caller| caller.harness.as_deref() == Some(harness)) else {
         return AccessLevel::ReadOnly;
     };
     configured.min(source_access(caller.approval_mode.as_deref(), harness, dom))
@@ -1022,7 +1006,7 @@ fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args
         .filter(|writer| matches!(&child.writer, ParentJournal::Open(original) if Arc::ptr_eq(writer, original)));
     let result = (|| {
         let writer = active.ok_or("parent_not_active")?;
-        let config = app.services.config.load().map_err(|_| "interop_disabled")?;
+        let config = app.handle.config().load().map_err(|_| "interop_disabled")?;
         let access = caller_access(app, parent, Some(&config))?;
         if config.interop.max_live == 0 || config.interop.max_children == 0 { return Err("too_many_children_disabled"); }
         if !app.state.admission.has_task_room(admission::SESSION_TASKS) { return Err(HOST_CAPACITY); }
@@ -1113,7 +1097,7 @@ pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static s
     if app.state.interop.live.contains_key(id) { return Ok(()) }
     if !session.with_journal(|dom| dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some())) { return Ok(()) }
     if !app.state.interop.idle.contains_key(id) && (session.sent || session.with_journal(sessions::dom_busy)) { return Ok(()) }
-    let config = app.services.config.load().map_err(|_| "interop_disabled")?;
+    let config = app.handle.config().load().map_err(|_| "interop_disabled")?;
     let Some(child) = app.state.interop.idle.get(id) else {
         let parent = session.with_journal(|dom| dom.root()?.str_attr(attr::PARENT_SESSION).map(str::to_owned));
         if let Some(parent) = parent.filter(|parent| is_active_child(app, parent, id)) {

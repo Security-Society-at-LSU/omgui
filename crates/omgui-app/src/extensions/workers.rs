@@ -13,7 +13,7 @@ impl Application {
     }
 
     fn remove_extension(&self, id: &str, origin: Option<Trust>) -> Result<(), String> {
-        self.try_orchestration(|runtime| {
+        self.with_orchestration(|runtime| {
             let entries = &mut runtime.state.interop.extensions.entries;
             let Some(index) = entries.iter().position(|entry| entry.manifest.id == id) else { return Ok(()); };
             if origin.is_some_and(|trust| trust != entries[index].manifest.trust) {
@@ -21,7 +21,7 @@ impl Application {
             }
             let entry = entries.remove(index);
             entry.deactivate(runtime)
-        })?
+        })
     }
 }
 

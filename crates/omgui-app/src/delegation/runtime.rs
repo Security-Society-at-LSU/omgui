@@ -6,14 +6,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
 
 use futures::FutureExt;
 use omgui_bus::{SessionId, SessionWriter};
-use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
+use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_tools::{interop_tool, supports_session_subagent};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::{Answer, AvailabilityStatus, Capabilities, Prompt};
 use omgui_core_api::{Dom, JobStatus, TurnStatus, attr};
 use omgui_core_api::NodeId;
 use omgui_mcp::{HttpHost, ToolServer};
-use omgui_settings::app::ConfigStore;
 use omgui_settings_api::ProjectTools;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::Errc;
@@ -46,7 +45,6 @@ impl TargetInfo {
 }
 
 pub(crate) struct Orchestration {
-    services: OnceLock<Services>,
     state: Mutex<State>,
     inbox: Mutex<Option<mpsc::Receiver<Request>>>,
     events: broadcast::Sender<OrchestrationEvent>,
@@ -59,13 +57,8 @@ impl Orchestration {
     pub(crate) fn new(data: &Path) -> Self {
         let (send, inbox) = mpsc::channel(32);
         let (events, _) = broadcast::channel(128);
-        Self { services: OnceLock::new(), state: Mutex::new(State::new(send, data)), inbox: Mutex::new(Some(inbox)), events, executor: OnceLock::new(), host_start: Default::default(), target_probe: Default::default() }
+        Self { state: Mutex::new(State::new(send, data)), inbox: Mutex::new(Some(inbox)), events, executor: OnceLock::new(), host_start: Default::default(), target_probe: Default::default() }
     }
-}
-
-pub(crate) struct Services {
-    pub config: ConfigStore,
-
 }
 
 pub(crate) struct State {
@@ -99,7 +92,6 @@ impl State {
 
 pub(crate) struct Runtime<'a> {
     pub handle: &'a Application,
-    pub services: &'a Services,
     pub state: &'a mut State,
 }
 
@@ -130,17 +122,17 @@ impl Runtime<'_> {
     }
     pub(super) fn target_executable(&self, id: &str) -> Option<PathBuf> {
         self.target(id).and_then(|(target, _)| target.executable.clone())
-            .or_else(|| self.services.config.load().ok()?.harness.executables.remove(id))
+            .or_else(|| self.handle.config().load().ok()?.harness.executables.remove(id))
     }
     pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
         self.state.targets.iter().filter(|(_, target)| target.available).filter_map(|(id, target)| {
             let adapter = self.handle.adapter(id)?;
-            (target.is_current(&adapter) && target.available && probe_eligible(adapter.as_ref()))
+            (target.is_current(&adapter) && probe_eligible(adapter.as_ref()))
                 .then_some((id.as_str(), target.models.as_slice(), adapter))
         })
     }
     pub(super) fn unavailable_targets(&self) -> Vec<(&'static str, String)> {
-        let policy = self.services.config.load().ok();
+        let policy = self.handle.config().load().ok();
         let adapters = self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut unavailable: Vec<_> = adapters.iter()
             .filter(|&(id, _)| policy.as_ref().is_none_or(|config| config.interop.target(id)))
@@ -163,7 +155,7 @@ impl Runtime<'_> {
                 && self.state.targets.get(id).is_none_or(|target| !target.is_current(&row.adapter)))
     }
     pub(super) fn configured_access(&self, id: &str) -> Option<String> {
-        self.services.config.load().ok()?.harness.approval_modes.get(id).map(|preference| preference.mode.clone())
+        self.handle.config().load().ok()?.harness.approval_modes.get(id).map(|preference| preference.mode.clone())
     }
     pub fn launch(&self, effects: Effects) { effects.launch(self.handle); }
     pub fn notify(&self, text: impl Into<String>) { self.handle.orchestration_notice(text); }
@@ -207,8 +199,7 @@ fn scope_interop_tool(tool: &mut ToolSpec, app: &Application, session: &str, pro
             if interop_tool_disabled(&settings, &disabled, &name) {
                 return Err(omgui_util_api::error::err(Errc::PermissionDenied, format!("tool `{name}` is disabled in this project")));
             }
-            let output: ToolOutput = run(ctx, args).await?;
-            Ok(output)
+            run(ctx, args).await
         }.boxed()
     });
 }
@@ -243,20 +234,9 @@ impl Effects {
 }
 
 impl Application {
-    pub(crate) fn orchestration_services(&self) -> Result<&Services, String> {
-        let services = &self.0.orchestration.services;
-        if let Some(services) = services.get() { return Ok(services); }
-        Ok(services.get_or_init(|| Services { config: self.config().clone() }))
-    }
-
-    pub(crate) fn try_orchestration<R>(&self, run: impl FnOnce(&mut Runtime<'_>) -> R) -> Result<R, String> {
-        let services = self.orchestration_services()?;
+    pub(crate) fn with_orchestration<R>(&self, run: impl FnOnce(&mut Runtime<'_>) -> R) -> R {
         let mut state = self.0.orchestration.state.locked();
-        Ok(run(&mut Runtime { services, state: &mut state, handle: self }))
-    }
-
-    pub(crate) fn with_orchestration(&self, run: impl FnOnce(&mut Runtime<'_>)) {
-        if let Err(error) = self.try_orchestration(run) { self.orchestration_notice(error); }
+        run(&mut Runtime { state: &mut state, handle: self })
     }
 
     pub fn launch_admission_status(&self) -> omgui_harness_api::workspace::LaunchAdmissionStatus {
@@ -336,14 +316,14 @@ impl Application {
             let (Some(ctx), Some(app)) = (ctx, app.upgrade()) else { return false };
             let project = {
                 let state = app.orchestration.state.locked();
-                if !state.interop.callers.contains_key(&ctx.session_id) || !state.interop.extensions.tool_enabled(name) { return false; }
+                let Some(caller) = state.interop.callers.get(&ctx.session_id) else { return false };
+                if !state.interop.extensions.tool_enabled(name) { return false; }
                 match name {
                     "subagent" if !ctx.harness.as_deref().is_some_and(supports_session_subagent) => return false,
-                    "task_question" if !(state.interop.live.contains_key(&ctx.session_id)
-                        || state.interop.idle.contains_key(&ctx.session_id)) => return false,
+                    "task_question" if state.interop.child(&ctx.session_id).is_none() => return false,
                     _ => {}
                 }
-                state.interop.projects.get(&ctx.session_id).cloned().flatten()
+                caller.project.clone()
             };
             let app = Application(app);
             let Ok(config) = app.config().load() else { return false };
@@ -383,15 +363,9 @@ impl Application {
         let mut state = self.0.orchestration.state.locked();
         let interop = &mut state.interop;
         let resources = interop.resources.as_mut()?;
-        let ctx = interop.callers.get(&config.session_id);
+        let ctx = interop.callers.get(&config.session_id).map(|caller| &caller.ctx);
         let child = interop.live.get(&config.session_id).or_else(|| interop.idle.get(&config.session_id));
         resources.register(self, config, ctx, child)
-    }
-
-    pub fn register_interop_caller(&self, config: &mut SessionConfig, harness: &str, capabilities: &Capabilities, parent: Option<String>) {
-        if self.interop_injects(harness) {
-            self.0.orchestration.state.locked().interop.register(config, harness, capabilities, parent);
-        }
     }
 
     pub fn prepare_interop(&self, harness: &str, config: &mut SessionConfig) {
@@ -432,13 +406,11 @@ impl Application {
             return;
         }
         let mut state = self.0.orchestration.state.locked();
-        state.interop.register(config, harness, caps, parent);
+        let use_mcp = state.interop.register(config, harness, caps, parent);
         let disabled = omgui_mcp::session_disabled_tools(&project);
         if !config.allowed_tools.is_empty() {
             config.allowed_tools.retain(|name| !interop_tool_disabled(&project, &disabled, name));
         }
-        let use_mcp = state.interop.host.is_some() && (caps.mcp_servers
-            || !delegated && harness == "omp" && caps.has(omgui_harness_api::Feature::McpPluginDirs));
         if caps.host_tools && !use_mcp {
             let mut tools = if delegated && state.interop.live.contains_key(&config.session_id) {
                 state.interop.delegated_tools(harness)
@@ -507,30 +479,21 @@ impl Application {
     }
 
     pub fn answer_delegation_card(&self, id: &str, decision: NodeId, answer: &Answer) -> Option<Result<(), String>> {
-        match self.try_orchestration(|runtime| {
+        self.with_orchestration(|runtime| {
             let id = SessionId::from(id);
             launch_review::answer_card(runtime, &id, decision, answer)
                 .or_else(|| child_decisions::answer_card(runtime, &id, decision, answer))
                 .or_else(|| crate::extensions::answer_card(runtime, &id, decision, answer))
-        }) {
-            Ok(result) => result,
-            Err(error) => {
-                let dom = self.snapshot(id).ok()?;
-                let owned = dom.get(decision).and_then(|node| node.str_attr(attr::REQUEST_ID))
-                    .is_some_and(|request| matches!(request, launch_review::REQUEST | child_decisions::QUESTION_REQUEST)
-                        || crate::extensions::card_owner(request).is_some());
-                owned.then_some(Err(error))
-            }
-        }
+        })
     }
 
     pub fn reserve_delegated_turn(&self, id: &str) -> Result<(), &'static str> {
-        self.try_orchestration(|runtime| super::reserve_turn(runtime, id)).map_err(|_| "interop_disabled")?
+        self.with_orchestration(|runtime| super::reserve_turn(runtime, id))
     }
-    pub fn begin_delegated_send(&self, id: &str) -> Option<DelegatedSend> { self.try_orchestration(|runtime| super::begin_send(runtime, id)).ok().flatten() }
-    pub fn opens_delegated_turn(&self, send: &DelegatedSend, id: &str) -> bool { self.try_orchestration(|runtime| super::opens_current_turn(send, runtime, id)).unwrap_or(false) }
+    pub fn begin_delegated_send(&self, id: &str) -> Option<DelegatedSend> { self.with_orchestration(|runtime| super::begin_send(runtime, id)) }
+    pub fn opens_delegated_turn(&self, send: &DelegatedSend, id: &str) -> bool { self.with_orchestration(|runtime| super::opens_current_turn(send, runtime, id)) }
     pub fn starting_delegation(&self, id: &str) -> bool { self.0.orchestration.state.locked().interop.live.contains_key(id) }
-    pub fn is_active_child(&self, parent: &str, child: &str) -> bool { self.try_orchestration(|runtime| super::is_active_child(runtime, parent, child)).unwrap_or(false) }
+    pub fn is_active_child(&self, parent: &str, child: &str) -> bool { self.with_orchestration(|runtime| super::is_active_child(runtime, parent, child)) }
     pub fn detach_delegation(&self, parent: &str, child: &str) { self.with_orchestration(|runtime| { let effects = super::detach(runtime, parent, child); runtime.launch(effects); }); }
     pub fn cancel_delegation(&self, parent: &str, child: &str) { self.with_orchestration(|runtime| { let effects = super::cancel(runtime, parent, child); runtime.launch(effects); }); }
     pub(crate) fn close_delegations(&self, id: &str, writer: Option<&SessionWriter>) {
@@ -629,14 +592,6 @@ impl Application {
         self.start_orchestration();
         self.with_orchestration(|runtime| crate::extensions::prepare_send(runtime, &SessionId::from(id), prompt));
     }
-
-    pub fn delegation_status(&self, parent: &str, child: &str) -> Result<serde_json::Value, &'static str> {
-        self.try_orchestration(|runtime| {
-            let config = self.config().load().ok();
-            let access = super::caller_access(runtime, parent, config.as_ref())?;
-            super::task_status(runtime, parent, child, access)
-        }).map_err(|_| "interop_disabled")?
-    }
 }
 
 fn changed(runtime: &mut Runtime<'_>, id: &SessionId, change: Change) {
@@ -678,11 +633,11 @@ impl Application {
     }
 
     pub fn delegation_ancestors(&self, session: &str) -> Result<Vec<String>, &'static str> {
-        self.try_orchestration(|runtime| super::ancestors(runtime, session)).map_err(|_| "interop_disabled")?
+        self.with_orchestration(|runtime| super::ancestors(runtime, session))
     }
 
     pub(crate) fn delegation_launchers(&self, session: &str) -> Result<Vec<String>, &'static str> {
-        self.try_orchestration(|runtime| super::launchers(runtime, session)).map_err(|_| "interop_disabled")?
+        self.with_orchestration(|runtime| super::launchers(runtime, session))
     }
 }
 
@@ -748,8 +703,8 @@ mod tests {
         let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
         let message = writer.commit(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "")).unwrap().node;
         app.observe_orchestration(id);
-        let status = || app.try_orchestration(|runtime| child_decisions::status(runtime, id, None)).unwrap();
-        let busy = || app.try_orchestration(|runtime| crate::delegation::session_tools::busy(runtime, id)).unwrap();
+        let status = || app.with_orchestration(|runtime| child_decisions::status(runtime, id, None));
+        let busy = || app.with_orchestration(|runtime| crate::delegation::session_tools::busy(runtime, id));
         let append = || {
             writer.commit(Draft::append(message, "more")).unwrap();
             writer.with_dom(Dom::seq)

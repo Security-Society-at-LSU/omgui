@@ -78,7 +78,7 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) -> Effe
             }).await,
             Err(error) => Err(error),
         };
-        let cancelled = app.try_orchestration(|runtime| {
+        let cancelled = app.with_orchestration(|runtime| {
             let cancelled = runtime.state.interop.starting.take().expect("admitted launch").cancelled;
             if let Some((owner, board_join)) = runtime.state.interop.live.get(&id).and_then(|child| child.extension.clone()) {
                 let kind = omgui_ext_api::EventKind::LaunchSettled { started: running.is_ok() && !cancelled, by: owner.clone(), board_join };
@@ -92,7 +92,7 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) -> Effe
             }
             if cancelled || running.is_err() { runtime.state.interop.forget(&id); }
             cancelled
-        }).unwrap_or(false);
+        });
         match running {
             Ok(_) if cancelled => { let _ = app.close(&id, false).await; }
             Ok(harness) => {

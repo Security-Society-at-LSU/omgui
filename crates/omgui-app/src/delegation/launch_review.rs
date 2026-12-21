@@ -16,7 +16,7 @@ const TITLE: &str = "Repository startup files";
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 
 pub(super) fn timeout(app: &Runtime) -> std::time::Duration {
-    std::time::Duration::from_millis(app.services.config.load().ok()
+    std::time::Duration::from_millis(app.handle.config().load().ok()
         .and_then(|config| config.unattended.approval)
         .map_or(DEFAULT_TIMEOUT_MS, |default| default.timeout_secs.saturating_mul(1000)))
 }
@@ -125,7 +125,7 @@ pub(super) fn resume(app: &mut Runtime, id: &str) -> Attempt {
 fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static str> {
     let id = &pending.config.session_id;
     let child = app.state.interop.live.get(id).filter(|child| child.parent == pending.parent).ok_or("parent_not_active")?;
-    let config = app.services.config.load().map_err(|_| "interop_disabled")?;
+    let config = app.handle.config().load().map_err(|_| "interop_disabled")?;
     let policy = &config.interop;
     if !policy.target(&pending.harness) || graph && !policy.inject("omp") { return Err("target_disabled"); }
     if let Some((owner, _)) = &child.extension

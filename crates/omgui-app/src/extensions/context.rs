@@ -16,7 +16,7 @@ fn root_info(app: &Runtime, session: &str) -> (Option<String>, Option<std::path:
 
 pub(super) fn read(app: &Runtime, owner: &str, session: &str) -> RpcResult {
     let (project, cwd, parent, title) = root_info(app, session);
-    let config = app.services.config.load().map_err(|e| e.to_string())?;
+    let config = app.handle.config().load().map_err(|e| e.to_string())?;
     let overrides = if let Some(project) = project {
         let settings = omgui_projects::FileSettingsStore::in_data_dir(app.handle.data_dir()).load(&project).map_err(|e| e.to_string())?;
         serde_json::to_value(settings).map_err(|e| e.to_string())?.get_mut(owner).map(Value::take).unwrap_or(json!({}))

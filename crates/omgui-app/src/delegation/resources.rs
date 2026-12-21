@@ -216,9 +216,9 @@ impl Delegation {
 
     fn authorized(&self, runtime: &Runtime, id: &str, config: &omgui_settings::app::Config) -> bool {
         let interop = &runtime.state.interop;
-        let Some(child) = interop.live.get(id).or_else(|| interop.idle.get(id)) else { return false; };
+        let Some(child) = interop.child(id) else { return false; };
         if child.parent != self.parent || !config.interop.target("omp") { return false; }
-        let Some(ctx) = interop.callers.get(id) else { return false; };
+        let Some(ctx) = interop.caller(id) else { return false; };
         if ctx.approval_mode.as_deref() != Some("full") || ctx.parent.as_ref() != Some(&self.parent) { return false; }
         if self.graph {
             let Some((owner, _)) = &child.extension else { return false; };
@@ -239,11 +239,11 @@ fn denied() -> Error { omgui_util_api::error::err(Errc::PermissionDenied, "Share
 impl Client {
     fn authorize(&self) -> Result<()> {
         let app = self.app.upgrade().map(Application).ok_or_else(denied)?;
-        app.try_orchestration(|runtime| {
+        app.with_orchestration(|runtime| {
             let resources = runtime.state.interop.resources.as_ref().ok_or_else(denied)?;
             let route = resources.clients.get(&self.id).and_then(Weak::upgrade).ok_or_else(denied)?;
             if !std::ptr::eq(route.client.as_ref(), self) { return Err(denied()); }
-            let config = runtime.services.config.load().map_err(|_| denied())?;
+            let config = runtime.handle.config().load().map_err(|_| denied())?;
             if caller_access(runtime, &self.id, Some(&config)) != Ok(AccessLevel::Full) { return Err(denied()); }
             let session = app.library().live(&self.id).ok_or_else(denied)?;
             if let Some(delegation) = &self.delegated
@@ -266,7 +266,7 @@ impl Client {
             let project = config.project_tools(self.project.as_deref().unwrap_or_default());
             if project.disabled_tools.iter().any(|tool| disabled(tool)) { return Err(denied()); }
             Ok(())
-        }).map_err(|_| denied())?
+        })
     }
 }
 

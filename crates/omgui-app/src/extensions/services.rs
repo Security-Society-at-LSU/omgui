@@ -39,7 +39,7 @@ impl Host for Broker<'_, '_> {
             Changed { path } if bundled => self.entry.storage.locked().publish(path),
             SaveSettings { settings } if bundled => {
                 self.entry.validate(&settings)?;
-                app.services.config.edit(|config| config.extensions.entry(owner.clone()).or_default().settings = settings.as_object().unwrap().clone())
+                app.handle.config().edit(|config| config.extensions.entry(owner.clone()).or_default().settings = settings.as_object().unwrap().clone())
                     .map_err(|e| e.to_string())?;
             }
             Card { session, request, card } if bundled => return context::card(app, owner, &session, &request, card),
@@ -70,11 +70,11 @@ impl Host for Broker<'_, '_> {
             }
             Ancestors { session } => return Ok(json!(delegation::ancestors(app, &session)?)),
             Access { session } => {
-                let config = app.services.config.load().map_err(|error| error.to_string())?;
+                let config = app.handle.config().load().map_err(|error| error.to_string())?;
                 return Ok(json!(delegation::caller_access(app, &session, Some(&config))?.as_str()));
             }
             Targets { session, probe } => {
-                let config = app.services.config.load().map_err(|error| error.to_string())?;
+                let config = app.handle.config().load().map_err(|error| error.to_string())?;
                 let access = delegation::caller_access(app, &session, Some(&config))?;
                 if let Some(harness) = probe.filter(|name| config.interop.target(name) && app.needs_target_probe(name)) {
                     app.launch(Effects::job(move |app| async move { app.probe_delegation_targets(Some(&harness)).await; }));
@@ -82,7 +82,7 @@ impl Host for Broker<'_, '_> {
                 return Ok(delegation::targets(app, &config.interop, access));
             }
             Capacity { session, harness } => {
-                let config = app.services.config.load().map_err(|error| error.to_string())?;
+                let config = app.handle.config().load().map_err(|error| error.to_string())?;
                 delegation::caller_access(app, &session, Some(&config))?;
                 if !config.interop.target(&harness) { return Err("target_disabled".into()); }
                 delegation::check_capacity(app, &session, "", &config.interop, false)?;

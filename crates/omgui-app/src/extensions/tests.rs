@@ -82,7 +82,7 @@ fn aliases_collide_at_registration_and_commands_only_match_at_the_start() {
     assert!(install(&app, other, Arc::default()).unwrap_err().contains("paint"));
     for (text, expected) in [("  /paint red", "draw:red"), ("DRAW x", "draw:x"), ("please draw", "please draw"), ("draw_more", "draw_more")] {
         let mut prompt = Prompt { text: text.into(), by: "user".into(), ..Default::default() };
-        app.try_orchestration(|runtime| prepare_send(runtime, &SessionId::from("mine"), &mut prompt)).unwrap();
+        app.with_orchestration(|runtime| prepare_send(runtime, &SessionId::from("mine"), &mut prompt));
         assert_eq!(prompt.text, expected);
     }
     let tool = app.interop_tools().into_iter().find(|tool| tool.name == "draw_shape").unwrap();
@@ -99,7 +99,7 @@ fn wrapped_acp_mcp_calls_are_never_auto_approved() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
     install(&app, manifest("sample"), Arc::default()).unwrap();
-    let entry = app.try_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap().unwrap();
+    let entry = app.with_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap();
     let mut dom = Dom::new();
     let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
         (attr::ID, Value::from("mine")), (attr::TITLE, "Title".into()), (attr::NODE, "node".into()),
@@ -143,7 +143,7 @@ fn settings_are_validated_before_persisting_and_disable_stops_delivery() {
     let app = application(dir.path());
     let events = Arc::default();
     install(&app, manifest("sample"), Arc::clone(&events)).unwrap();
-    let event = |session: &str| app.try_orchestration(|runtime| changed(runtime, &SessionId::from(session), Change::DecisionAnswered)).unwrap();
+    let event = |session: &str| app.with_orchestration(|runtime| changed(runtime, &SessionId::from(session), Change::DecisionAnswered));
     event("other");
     event("mine");
     let denied = app.extension_rpc("sample", json!({"jsonrpc":"2.0","id":2,"method":"storage.kv.get","params":{"key":"x"}})).unwrap();

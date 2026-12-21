@@ -163,11 +163,11 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
     let error = app.fork("source", None, config("source", "yolo")).await.err().unwrap();
     assert_eq!(error.code, Errc::AlreadyExists);
     assert!(Arc::ptr_eq(&live, &app.binding("source").unwrap()));
-    app.try_orchestration(|runtime| {
+    app.with_orchestration(|runtime| {
         let callers = &runtime.state.interop.callers;
         assert!(!callers.contains_key("unused"));
-        assert_eq!(callers["source"].approval_mode.as_deref(), Some("always-ask"));
-    }).unwrap();
+        assert_eq!(callers["source"].ctx.approval_mode.as_deref(), Some("always-ask"));
+    });
     app.fork("source", None, config("fork", "always-ask")).await.unwrap();
     assert!(adapter.seen().configs[1].host_tools.iter().any(|tool| tool.name == "delegate"));
     app.shutdown().await.unwrap();

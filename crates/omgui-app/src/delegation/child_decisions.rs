@@ -1,5 +1,5 @@
 use super::sessions;
-use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, SessionId, Effects, caller_access, response, problem, submit, working};
+use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, SessionId, Effects, caller_access, request_tool, working};
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{Answer, SessionState};
 use omgui_tools_api::ToolSpec;
@@ -26,15 +26,7 @@ pub struct Args { id: String, decision: u64, answer: Values }
 pub enum Values { Text(String), Choices(Vec<String>) }
 
 pub fn spec(send: &mpsc::Sender<Request>) -> ToolSpec {
-    let send = send.clone();
-    omgui_tools::typed("task_answer", "Answer a waiting question from a task you delegated with answer_by: parent. Use the decision ID from the notice or task_status, with a string answer or an array of selected options.", move |ctx, args: Args| {
-        let send = send.clone();
-        async move { Ok(match submit(send, ctx.session_id, Operation::Answer(args)).await {
-            Some(Reply::Answer(Ok(value))) => response(value),
-            Some(Reply::Answer(Err(code))) => problem(code),
-            _ => problem("interop_busy"),
-        }) }
-    })
+    request_tool(send, "task_answer", "Answer a waiting question from a task you delegated with answer_by: parent. Use the decision ID from the notice or task_status, with a string answer or an array of selected options.", Operation::Answer)
 }
 
 pub const QUESTION_REQUEST: &str = "loa-question";
@@ -50,15 +42,7 @@ pub struct QuestionArgs {
 }
 
 pub fn question_spec(send: &mpsc::Sender<Request>) -> ToolSpec {
-    let send = send.clone();
-    omgui_tools::typed("task_question", "Ask a question when you need input to finish your delegated task. The tool waits for the user or your authorized parent to answer.", move |ctx, args: QuestionArgs| {
-        let send = send.clone();
-        async move { Ok(match submit(send, ctx.session_id, Operation::Question(args)).await {
-            Some(Reply::Question(Ok(value))) => response(value),
-            Some(Reply::Question(Err(code))) => problem(code),
-            _ => problem("interop_busy"),
-        }) }
-    })
+    request_tool(send, "task_question", "Ask a question when you need input to finish your delegated task. The tool waits for the user or your authorized parent to answer.", Operation::Question)
 }
 
 pub(crate) fn raise(app: &mut Runtime, request: &Request, args: &QuestionArgs) -> Result<(), &'static str> {
@@ -186,7 +170,7 @@ pub(super) fn changed(app: &mut Runtime, id: &str) -> Effects {
     let Some(child) = app.state.interop.live.get(id) else { return Effects::none() };
     let parent = SessionId::from(child.parent.as_str());
     let access = if child.answer_by == AnswerBy::Parent {
-        let config = app.services.config.load().ok();
+        let config = app.handle.config().load().ok();
         caller_access(app, parent.as_str(), config.as_ref()).ok()
     } else { None };
     let status = status(app, id, access);
@@ -208,7 +192,7 @@ pub(crate) fn release(app: &mut Runtime, parent: &SessionId) -> Option<Effects> 
     children.peek()?;
     let open = app.sessions().get(parent.as_str())?;
     if open.live_harness().is_none() || open.busy() || open.with_journal(sessions::dom_busy) { return None; }
-    let config = app.services.config.load().ok();
+    let config = app.handle.config().load().ok();
     let access = caller_access(app, parent.as_str(), config.as_ref()).ok()?;
     let (id, decision) = children
         .filter_map(|(id, child)| {

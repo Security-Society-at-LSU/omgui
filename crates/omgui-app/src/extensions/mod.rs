@@ -125,11 +125,12 @@ impl Application {
     }
 
     pub fn extension_manifest(&self, id: &str) -> Result<Manifest, String> {
-        self.try_orchestration(|runtime| runtime.state.interop.extensions.lookup(id).map(|entry| entry.manifest.clone()))?
+        self.with_orchestration(|runtime| runtime.state.interop.extensions.lookup(id).map(|entry| entry.manifest.clone()))
     }
 
     pub fn set_extension_services(&self, services: Arc<dyn Services>) -> Result<(), String> {
-        self.try_orchestration(|runtime| runtime.state.interop.extensions.services = Some(services))
+        self.with_orchestration(|runtime| runtime.state.interop.extensions.services = Some(services));
+        Ok(())
     }
 
     pub fn install_extension(&self, manifest: Manifest, origin: Trust, revision: &str, approval: Option<&Approval>, transport: Box<dyn Transport>) -> Result<(), String> {
@@ -138,7 +139,7 @@ impl Application {
         let saved = config.extensions.remove(&manifest.id).unwrap_or_default();
         let enabled = saved.enabled.unwrap_or(manifest.enabled_by_default);
         let extension = Extension { manifest, grants, endpoint: Mutex::new(transport) };
-        self.try_orchestration(|runtime| {
+        self.with_orchestration(|runtime| {
             let interop = &mut runtime.state.interop;
             let reserved = interop.core_tools();
             let entry = interop.extensions.register(self.data_dir(), extension, &reserved)?;
@@ -146,11 +147,11 @@ impl Application {
             let result = if enabled { entry.activate(runtime, &settings) } else { entry.validate(&settings) };
             if result.is_err() { runtime.state.interop.extensions.entries.pop(); }
             result
-        })?
+        })
     }
 
     pub fn configure_extension(&self, id: &str, enabled: bool, settings: Value) -> Result<(), String> {
-        self.try_orchestration(|runtime| {
+        self.with_orchestration(|runtime| {
             let entry = runtime.state.interop.extensions.lookup(id)?;
             entry.validate(&settings)?;
             let starting = enabled && !entry.enabled();
@@ -169,21 +170,21 @@ impl Application {
                 entry.dispatch(runtime, ExtensionCall::Settings { settings })?;
             }
             Ok(())
-        })?
+        })
     }
 
     pub fn extension_rpc(&self, id: &str, frame: Value) -> RpcResult {
         let request: Request<HostCall> = serde_json::from_value(frame).map_err(|e| e.to_string())?;
-        let result = self.try_orchestration(|runtime| {
+        let result = self.with_orchestration(|runtime| {
             let entry = runtime.state.interop.extensions.lookup(id)?;
             if !entry.enabled() { return Err("extension disabled".into()); }
             services::Broker { runtime, entry: &entry, gesture: None, activating: false, nested: false }.call(request.call)
-        })?;
+        });
         serde_json::to_value(Response::new(request.id, result)).map_err(|e| e.to_string())
     }
 
     pub fn extension_action(&self, id: &str, tile: String, action: String, payload: Value, gesture: bool) -> RpcResult {
-        self.try_orchestration(|runtime| {
+        self.with_orchestration(|runtime| {
             let entry = runtime.state.interop.extensions.lookup(id)?;
             if !entry.enabled() || !entry.manifest.contributes.tiles.iter().any(|item| item.id == tile) {
                 return Err("unknown or disabled extension tile".into());
@@ -191,14 +192,14 @@ impl Application {
             let gated = entry.manifest.contributes.gated_actions.iter().find(|gate| gate.action == action);
             if gated.is_some_and(|gate| !gesture || !gate.tiles.contains(&tile)) { return Err("gesture required".into()); }
             entry.dispatch(runtime, ExtensionCall::Action { tile, action, payload, gesture: gesture && gated.is_some() })
-        })?
+        })
     }
 
     pub fn extension_changes(&self, id: &str) -> Result<broadcast::Receiver<String>, String> {
-        self.try_orchestration(|runtime| {
+        self.with_orchestration(|runtime| {
             let entry = runtime.state.interop.extensions.lookup(id)?;
             Ok(entry.storage.locked().subscribe())
-        })?
+        })
     }
 }
 

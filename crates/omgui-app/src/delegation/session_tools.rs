@@ -358,7 +358,7 @@ pub(crate) fn release(app: &mut Runtime, id: &SessionId) -> Effects {
     if busy(app, id.as_str()) { return Effects::none(); }
     let Some(mut queue) = app.state.interop.session_tools.queues.remove(id.as_str()) else { return Effects::none() };
     while let Some(QueuedPrompt { caller, text }) = queue.pop_front() {
-        let config = app.services.config.load().ok();
+        let config = app.handle.config().load().ok();
         let Ok(access) = super::caller_access(app, &caller, config.as_ref()) else { continue };
         let children = descendants(app, &caller);
         let Some(harness) = children.iter().find(|child| child.id == id.as_str() && child.check_access(app, access).is_ok())

@@ -121,9 +121,9 @@ async fn a_resumed_fork_owns_a_new_route_and_a_project_move_revokes_it() {
     app.resume(id, config).await.unwrap();
     let next = adapter.seen().configs[1].lsp_broker.clone().unwrap();
     assert!(first.token != next.token);
-    let client = app.try_orchestration(|runtime|
+    let client = app.with_orchestration(|runtime|
         runtime.state.interop.resources.as_ref().unwrap().clients[id].upgrade().unwrap().client.clone()
-    ).unwrap();
+    );
     client.authorize().unwrap();
     writer.commit(Draft::set(root, attr::PROJECT, "other")).unwrap();
     assert_eq!(client.authorize().unwrap_err().code, Errc::PermissionDenied);

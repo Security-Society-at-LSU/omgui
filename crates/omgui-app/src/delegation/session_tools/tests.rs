@@ -59,13 +59,13 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
     let root = parent.with_dom(|dom| dom.root().unwrap().id);
     let args = serde_json::from_value(json!({"task":"wait", "harness":"scripted"})).unwrap();
     for id in ["done", "busy"] {
-        let job = app.try_orchestration(|runtime| {
+        let job = app.with_orchestration(|runtime| {
             let _ = record_job(runtime, ParentJournal::Open(parent.clone()), JobRecord {
                 id, parent: "parent", graph: true, args: &args, access: AccessLevel::ReadOnly, caveat: None,
                 title: id, role: "", call: None, container: root, wait: None,
             }).unwrap();
             runtime.state.interop.live[id].job
-        }).unwrap();
+        });
         record_lineage(&app.library().live(id).unwrap().writer, "parent", job, id, AccessLevel::ReadOnly).unwrap();
     }
     app.finish_delegation("done", JobStatus::Done, "finished".into());
@@ -73,16 +73,16 @@ async fn ready_and_mixed_waits_do_not_register_and_a_change_before_first_poll_is
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
     let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
     app.observe_orchestration("busy");
-    let read = |ids: &[&str]| app.try_orchestration(|runtime| {
+    let read = |ids: &[&str]| app.with_orchestration(|runtime| {
         let op = Operation::Wait(ids.iter().map(|id| id.to_string()).collect());
         handle(runtime, "parent", &op, AccessLevel::ReadOnly).unwrap().0
-    }).unwrap();
+    });
     let held: Vec<_> = (0..32).map(|_| {
         let Answer::Wait(states, Some(events)) = read(&["busy"]) else { panic!("expected a pending wait") };
         assert_eq!(states[0]["status"], "working");
         events
     }).collect();
-    let groups = app.try_orchestration(|r| r.state.interop.session_tools.waiters.clone().unwrap()).unwrap();
+    let groups = app.with_orchestration(|r| r.state.interop.session_tools.waiters.clone().unwrap());
     let ready = |ids: &[&str]| {
         let reply = read(ids);
         assert!(matches!(reply, Answer::Wait(_, None)));

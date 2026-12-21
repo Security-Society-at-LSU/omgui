@@ -18,13 +18,13 @@ fn tools(app: &Application, entry: &Installed, session: &str, member: &str, atte
             run: Arc::new(move |_, args| {
                 let result = (|| {
                     let app = Application(app.upgrade().ok_or("worker owner closed")?);
-                    app.try_orchestration(|runtime| {
+                    app.with_orchestration(|runtime| {
                         let entry = runtime.state.interop.extensions.lookup(&id)?;
                         let live = runtime.sessions().get(&session).and_then(|s| s.live_harness()).ok_or("worker owner closed")?;
                         if !harness.ptr_eq(&Arc::downgrade(&live)) || !entry.workers.locked().contains_key(&attempt) { return Err("stale worker".to_owned()); }
                         let call = ToolCall { name: name.clone(), args, ctx: ToolContext { session: member.clone(), caller: None, parent: Some(session.clone()) } };
                         Ok(super::tool(runtime, &id, &member, call).0)
-                    })?
+                    })
                 })();
                 Box::pin(std::future::ready(Ok(result.unwrap_or_else(ToolOutput::error))))
             }),
@@ -43,7 +43,7 @@ pub(super) fn call(app: &Runtime, entry: &Installed, session: &str, op: &str, mu
         let owner = app.sessions().get(session).and_then(|s| s.live_harness()).ok_or("native_worker_owner_lost")?;
         (owner, None)
     } else {
-        let config = app.services.config.load().map_err(|e| e.to_string())?;
+        let config = app.handle.config().load().map_err(|e| e.to_string())?;
         let delegate = serde_json::from_value::<delegation::Delegate>(args["delegate"].take()).map_err(|e| e.to_string())?;
         if delegate.harness != "omp" || !matches!(delegate.isolation, delegation::Isolation::Shared) || delegate.cwd.is_some() { return Err("native_worker_workspace_unsupported".into()); }
         let Some((owner, access)) = delegation::native_run_owner(app, session, &delegate, &config)? else { return Err("native_worker_owner_unavailable".into()); };
@@ -92,11 +92,11 @@ async fn observe(
                 if let Some(id) = &worker_id {
                     if id != &status.worker_id { break (End::Failed("native_worker_identity_changed"), true); }
                 } else {
-                    let accepted = app.try_orchestration(|runtime| {
+                    let accepted = app.with_orchestration(|runtime| {
                         let entry = runtime.state.interop.extensions.lookup(&id).ok()?;
                         if !entry.workers.locked().contains_key(&attempt) { return None; }
                         entry.hook(runtime, &session, "worker", json!({"attempt":attempt,"worker":status.worker_id})).ok()?.as_bool()
-                    }).ok().flatten().unwrap_or(false);
+                    }).unwrap_or(false);
                     if !accepted { break (End::Failed("native_worker_identity_unavailable"), true); }
                     worker_id = Some(status.worker_id);
                 }
