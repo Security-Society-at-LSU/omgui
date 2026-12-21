@@ -20,110 +20,78 @@ use crate::Application;
 
 use omgui_harness_api::workspace::{BtwSnapshot, RewindResult};
 
+const BTW_UNSUPPORTED: &str = "Side questions need an omp session";
+const BTW_UNBOUND: &str = "Send a message first to start this session";
 const BTW_HISTORY_DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) fn spawn_btw_observer(
     running: Arc<dyn HarnessSession>,
     btw: Arc<Mutex<Vec<BtwRecord>>>,
-    rx: UnboundedReceiver<SessionEvent>,
-) -> AbortHandle {
-    tokio::spawn(run_btw_observer(running, btw, rx)).abort_handle()
-}
-
-async fn run_btw_observer(
-    running: Arc<dyn HarnessSession>,
-    btw: Arc<Mutex<Vec<BtwRecord>>>,
     mut rx: UnboundedReceiver<SessionEvent>,
-) {
-    let mut history = std::pin::pin!(tokio::time::timeout(
-        BTW_HISTORY_DEADLINE,
-        running.btw_history(),
-    ));
-    let mut channel_open = true;
-    loop {
-        tokio::select! {
-            result = &mut history => {
-                if let Ok(Ok(records)) = result {
-                    let mut guard = btw.locked();
-                    merge_btw(&mut guard, records);
-                    if !channel_open {
-                        interrupt_btw(&mut guard);
+) -> AbortHandle {
+    tokio::spawn(async move {
+        let mut history = std::pin::pin!(tokio::time::timeout(BTW_HISTORY_DEADLINE, running.btw_history()));
+        let mut loading = true;
+        let mut listening = true;
+        while loading || listening {
+            tokio::select! {
+                result = &mut history, if loading => {
+                    loading = false;
+                    if let Ok(Ok(records)) = result {
+                        let mut guard = btw.locked();
+                        for record in records.into_iter().rev() {
+                            store_btw(&mut guard, record, BtwSource::Snapshot);
+                        }
+                        if !listening {
+                            interrupt_btw(&mut guard);
+                        }
                     }
                 }
-                break;
-            }
-            event = rx.recv(), if channel_open => match event {
-                Some(event) => handle_btw_event(&btw, event),
-                None => {
-                    channel_open = false;
-                    interrupt_btw(&mut btw.locked());
+                event = rx.recv(), if listening => match event {
+                    Some(SessionEvent::BtwRecord(record)) => {
+                        store_btw(&mut btw.locked(), record, BtwSource::Stream);
+                    }
+                    Some(SessionEvent::BtwDelta { record_id, delta }) => {
+                        btw_delta(&mut btw.locked(), &record_id, &delta);
+                    }
+                    Some(_) => {}
+                    None => {
+                        listening = false;
+                        interrupt_btw(&mut btw.locked());
+                    }
                 }
             }
         }
-    }
-    if channel_open {
-        while let Some(event) = rx.recv().await {
-            handle_btw_event(&btw, event);
-        }
-        interrupt_btw(&mut btw.locked());
-    }
+    }).abort_handle()
 }
 
-fn handle_btw_event(btw: &Mutex<Vec<BtwRecord>>, event: SessionEvent) {
-    match event {
-        SessionEvent::BtwRecord(record) => apply_btw(&mut btw.locked(), record),
-        SessionEvent::BtwDelta { record_id, delta } => {
-            btw_delta(&mut btw.locked(), &record_id, &delta);
-        }
-        _ => {}
-    }
-}
-
-fn active_btw_turn(record: &BtwRecord) -> (&str, &str) {
-    match record.follow_ups.last() {
-        Some(turn) => (turn.status.as_str(), turn.answer.as_str()),
-        None => (record.status.as_str(), record.answer.as_str()),
-    }
-}
+enum BtwSource { Stream, Snapshot }
 
 fn should_merge_btw(current: &BtwRecord, incoming: &BtwRecord) -> bool {
     if incoming.follow_ups.len() != current.follow_ups.len() {
         return incoming.follow_ups.len() > current.follow_ups.len();
     }
-    let (cur_status, cur_answer) = active_btw_turn(current);
-    let (inc_status, inc_answer) = active_btw_turn(incoming);
-    if cur_status != "running" && inc_status == "running" {
-        return false;
-    }
-    if cur_status == "running" && inc_status != "running" {
-        return true;
-    }
-    if cur_status == "running" && inc_status == "running" {
-        return incoming.updated_at > current.updated_at
-            && inc_answer.len() >= cur_answer.len();
-    }
-    incoming.updated_at > current.updated_at
-}
-
-fn apply_btw(list: &mut Vec<BtwRecord>, record: BtwRecord) {
-    match list.iter_mut().find(|slot| slot.id == record.id) {
-        Some(slot) => *slot = record,
-        None => list.insert(0, record),
+    let answer_len = |r: &BtwRecord| r.follow_ups.last().map_or(&r.answer, |turn| &turn.answer).len();
+    let newer = incoming.updated_at > current.updated_at;
+    match (current.running(), incoming.running()) {
+        (true, true) => newer && answer_len(incoming) >= answer_len(current),
+        (false, false) => newer,
+        (_, running) => !running,
     }
 }
 
-fn merge_btw_reply(list: &mut Vec<BtwRecord>, record: BtwRecord) {
-    match list.iter_mut().find(|slot| slot.id == record.id) {
-        Some(slot) if should_merge_btw(slot, &record) => *slot = record,
-        Some(_) => {}
-        None => list.insert(0, record),
+// Stream events are authoritative. A history load or ask reply can race ahead
+// of or behind the stream, so return the winning record to the caller.
+fn store_btw(list: &mut Vec<BtwRecord>, record: BtwRecord, source: BtwSource) -> &BtwRecord {
+    let Some(index) = list.iter().position(|r| r.id == record.id) else {
+        list.insert(0, record);
+        return &list[0];
+    };
+    let slot = &mut list[index];
+    if matches!(source, BtwSource::Stream) || should_merge_btw(slot, &record) {
+        *slot = record;
     }
-}
-
-fn merge_btw(list: &mut Vec<BtwRecord>, records: Vec<BtwRecord>) {
-    for record in records.into_iter().rev() {
-        merge_btw_reply(list, record);
-    }
+    slot
 }
 
 fn btw_delta(list: &mut [BtwRecord], id: &str, delta: &str) {
@@ -136,7 +104,7 @@ fn btw_delta(list: &mut [BtwRecord], id: &str, delta: &str) {
     }
 }
 
-fn interrupt_btw(list: &mut Vec<BtwRecord>) {
+fn interrupt_btw(list: &mut [BtwRecord]) {
     for record in list {
         match record.follow_ups.last_mut() {
             Some(turn) if turn.status == "running" => turn.status = "interrupted".into(),
@@ -147,6 +115,21 @@ fn interrupt_btw(list: &mut Vec<BtwRecord>) {
 }
 
 impl Application {
+    // Only read the DOM here. Take other application locks after releasing the writer.
+    fn read_activity<T>(&self, id: &str, read: impl FnOnce(&Dom) -> T) -> Result<T> {
+        match self.library().live_for_read(id) {
+            Some(live) => Ok(live.writer.with_dom(read)),
+            None => Ok(read(self.snapshot(id)?.as_ref())),
+        }
+    }
+
+    fn check_activity_recovery(&self, id: &str) -> Result<()> {
+        match self.read_activity(id, rewind::recovery_block)?? {
+            Some(reason) => fail(Errc::Busy, reason),
+            None => Ok(()),
+        }
+    }
+
     pub fn session_activity(&self, id: &str) -> Result<SessionActivitySnapshot> {
         let dom = self.snapshot(id)?;
         let parent_live = self
@@ -157,11 +140,7 @@ impl Application {
                 self.library().live(child_id).is_some() && self.is_active_child(id, child_id);
             let child_state = match self.binding(child_id) {
                 Some(h) if h.state() != SessionState::Closed => {
-                    let busy = h.has_pending_input() || match self.library().live_for_read(child_id) {
-                        Some(live) => live.writer.with_dom(crate::delegation::sessions::dom_busy),
-                        None => self.snapshot(child_id).is_ok_and(|dom| crate::delegation::sessions::dom_busy(&dom)),
-                    };
-                    if busy {
+                    if h.has_pending_input() || self.read_activity(child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) {
                         ChildSessionState::Busy
                     } else {
                         ChildSessionState::Idle
@@ -281,10 +260,7 @@ impl Application {
     }
 
     pub async fn fork_at_turn(&self, id: &str, turn_node_id: u64) -> Result<String> {
-        let dom = self.snapshot(id)?;
-        if let Some(reason) = rewind::recovery_block(&dom)? {
-            return fail(Errc::Busy, reason);
-        }
+        self.check_activity_recovery(id)?;
         let source = self.library().through_turn(id, NodeId(turn_node_id))?;
         let new_id = omgui_id::unique("omgui");
         let title = format!(
@@ -304,14 +280,9 @@ impl Application {
         if self.library().live(id).is_none() {
             self.open_session(id)?;
         }
-        let dom = self.snapshot(id)?;
-        if let Some(reason) = rewind::recovery_block(&dom)? {
-            return fail(Errc::Busy, reason);
-        }
-        let recovery = self
-            .rewind(id, NodeId(turn_node_id), SessionConfig::default())
-            .await?;
-        match recovery {
+        self.check_activity_recovery(id)?;
+        let recovery = self.rewind(id, NodeId(turn_node_id), SessionConfig::default()).await?;
+        let (draft, message) = match recovery {
             Some(rewind::Recovery::Completed { operation, draft }) => {
                 if let Some(live) = self.library().live(id) {
                     if let Some(harness) = self.binding(id) {
@@ -319,73 +290,42 @@ impl Application {
                     }
                     rewind::consume(&live, operation)?;
                 }
-                Ok(RewindResult {
-                    status: "ok".into(),
-                    draft: (!draft.is_empty()).then_some(draft),
-                    message: None,
-                })
+                (draft, None)
             }
-            Some(rewind::Recovery::Unconfirmed { .. }) => Ok(RewindResult {
-                status: "recovery".into(),
-                draft: None,
-                message: Some("The harness did not confirm this rewind.".into()),
-            }),
-            Some(rewind::Recovery::DeliveryUncertain { submitted, .. }) => Ok(RewindResult {
-                status: "recovery".into(),
-                draft: (!submitted.is_empty()).then_some(submitted),
-                message: Some("Recovered prompt delivery is uncertain.".into()),
-            }),
-            None => Ok(RewindResult {
-                status: "ok".into(),
-                draft: None,
-                message: None,
-            }),
-        }
+            Some(rewind::Recovery::Unconfirmed { .. }) => {
+                (String::new(), Some("The harness did not confirm this rewind."))
+            }
+            Some(rewind::Recovery::DeliveryUncertain { submitted, .. }) => {
+                (submitted, Some("Recovered prompt delivery is uncertain."))
+            }
+            None => (String::new(), None),
+        };
+        Ok(RewindResult {
+            status: if message.is_some() { "recovery" } else { "ok" }.into(),
+            draft: (!draft.is_empty()).then_some(draft),
+            message: message.map(str::to_owned),
+        })
     }
 
     pub fn btw_snapshot(&self, id: &str) -> Result<BtwSnapshot> {
-        let dom = self.snapshot(id)?;
-        let root = dom.root();
-        let delegated = root.is_some_and(|r| r.attr(attr::DELEGATED_ACCESS).is_some());
-        let harness = root.and_then(|r| r.str_attr(attr::HARNESS));
-        let supports_btw = !delegated
-            && harness.is_some_and(|h| {
-                self.adapter(h).map_or_else(
-                    || {
-                        crate::HARNESSES.find(h).is_some_and(|entry| {
-                            (entry.build)(&Default::default(), None)
-                                .capabilities()
-                                .has(Feature::SessionExtras)
-                        })
-                    },
-                    |adapter| adapter.capabilities().has(Feature::SessionExtras),
-                )
-            });
-        if !supports_btw {
-            return Ok(BtwSnapshot {
-                available: false,
-                bound: false,
-                running: false,
-                reason: Some("Side questions need an omp session".into()),
-                records: Vec::new(),
-            });
-        }
-        let Some((_, btw)) = self.bound_btw_handle(id) else {
-            return Ok(BtwSnapshot {
-                available: true,
-                bound: false,
-                running: false,
-                reason: Some("Send a message first to start this session".into()),
-                records: Vec::new(),
-            });
+        let harness = self.read_activity(id, |dom| {
+            dom.root().filter(|r| r.attr(attr::DELEGATED_ACCESS).is_none())
+                .and_then(|r| r.str_attr(attr::HARNESS)).map(str::to_owned)
+        })?;
+        let available = harness.is_some_and(|h| {
+            self.adapter(&h)
+                .or_else(|| crate::HARNESSES.find(&h).map(|entry| (entry.build)(&Default::default(), None)))
+                .is_some_and(|adapter| adapter.capabilities().has(Feature::SessionExtras))
+        });
+        let (records, reason) = match available.then(|| self.bound_btw_handle(id)).flatten() {
+            Some((_, btw)) => (btw.locked().clone(), None),
+            None => (Vec::new(), Some(if available { BTW_UNBOUND } else { BTW_UNSUPPORTED }.into())),
         };
-        let records = btw.locked().clone();
-        let running = records.iter().any(BtwRecord::running);
         Ok(BtwSnapshot {
-            available: true,
-            bound: true,
-            running,
-            reason: None,
+            available,
+            bound: reason.is_none(),
+            running: records.iter().any(BtwRecord::running),
+            reason,
             records,
         })
     }
@@ -400,30 +340,21 @@ impl Application {
         if question.is_empty() {
             return fail(Errc::InvalidArgument, "Enter a side question to ask");
         }
-        let dom = self.snapshot(id)?;
-        if let Some(reason) = rewind::recovery_block(&dom)? {
-            return fail(Errc::Busy, reason);
-        }
+        self.check_activity_recovery(id)?;
         let (running, btw) = self
             .bound_btw_handle(id)
-            .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "Send a message first to start this session"))?;
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, BTW_UNBOUND))?;
         if !self
             .adapter(running.harness())
             .is_some_and(|a| a.capabilities().has(Feature::SessionExtras))
         {
-            return fail(Errc::Unsupported, "Side questions need an omp session");
+            return fail(Errc::Unsupported, BTW_UNSUPPORTED);
         }
         if btw.locked().iter().any(BtwRecord::running) {
             return fail(Errc::Busy, "A side question is already running");
         }
         let record = running.btw(question, record_id).await?;
-        let mut records = btw.locked();
-        merge_btw_reply(&mut records, record.clone());
-        Ok(records
-            .iter()
-            .find(|slot| slot.id == record.id)
-            .cloned()
-            .unwrap_or(record))
+        Ok(store_btw(&mut btw.locked(), record, BtwSource::Snapshot).clone())
     }
 
     pub async fn btw_cancel(&self, id: &str, record_id: Option<String>) -> Result<bool> {
@@ -439,53 +370,32 @@ mod tests {
     use omgui_core::DomEdit;
     use super::*;
     use async_trait::async_trait;
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+    use omgui_bus::{JournalOptions, Store};
     use omgui_bus_api::NodeKey;
     use omgui_harness_runtime::Adapter;
     use omgui_harness_api::{Answer, Capabilities, Prompt};
     use omgui_core_api::writer::DomWriter;
     use omgui_core_api::{Draft, PatchSink};
-    use omgui_session::library::Library;
     use tokio::sync::{Notify, mpsc::UnboundedSender};
 
-    struct LocalOnly;
-    impl Authorize for LocalOnly {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-            fail(Errc::PermissionDenied, "local only")
-        }
+    #[derive(Default)]
+    struct MockBtwState {
+        events_tx: Mutex<Option<UnboundedSender<SessionEvent>>>,
+        release_ask: Notify,
+        ask_entered: Notify,
+        release_history: Notify,
+        history_records: Mutex<Vec<BtwRecord>>,
+        fail_start: Mutex<Option<omgui_util_api::error::Error>>,
+        hang_start: Mutex<Option<Arc<Notify>>>,
     }
 
     #[derive(Clone)]
-    struct MockBtwState {
-        events_tx: Arc<Mutex<Option<UnboundedSender<SessionEvent>>>>,
-        release_ask: Arc<Notify>,
-        ask_entered: Arc<Notify>,
-        release_history: Arc<Notify>,
-        history_records: Arc<Mutex<Vec<BtwRecord>>>,
-        fail_start: Arc<Mutex<Option<omgui_util_api::error::Error>>>,
-        hang_start: Arc<Mutex<Option<Arc<Notify>>>>,
-    }
-
-    impl MockBtwState {
-        fn new() -> Self {
-            Self {
-                events_tx: Arc::default(),
-                release_ask: Arc::new(Notify::new()),
-                ask_entered: Arc::new(Notify::new()),
-                release_history: Arc::new(Notify::new()),
-                history_records: Arc::default(),
-                fail_start: Arc::default(),
-                hang_start: Arc::default(),
-            }
-        }
-    }
-
-    struct MockBtwAdapter {
-        state: MockBtwState,
+    struct MockBtw {
+        state: Arc<MockBtwState>,
     }
 
     #[async_trait]
-    impl Adapter for MockBtwAdapter {
+    impl Adapter for MockBtw {
         fn harness(&self) -> &'static str {
             "omp"
         }
@@ -509,9 +419,7 @@ mod tests {
             }
             let w = DomWriter::new(&*sink);
             let _root = omgui_harness_runtime::insert_root(&w, "omp", &config)?;
-            Ok(Box::new(MockBtwSession {
-                state: self.state.clone(),
-            }))
+            Ok(Box::new(self.clone()))
         }
 
         async fn resume(
@@ -524,12 +432,8 @@ mod tests {
         }
     }
 
-    struct MockBtwSession {
-        state: MockBtwState,
-    }
-
     #[async_trait]
-    impl HarnessSession for MockBtwSession {
+    impl HarnessSession for MockBtw {
         async fn send(&self, _prompt: Prompt) -> Result<()> {
             Ok(())
         }
@@ -543,25 +447,12 @@ mod tests {
         }
 
         async fn btw(&self, question: String, _record_id: Option<String>) -> Result<BtwRecord> {
-            let running = BtwRecord {
-                id: "r1".into(),
-                question,
-                answer: String::new(),
-                status: "running".into(),
-                error: None,
-                follow_ups: Vec::new(),
-                updated_at: 1.0,
-            };
+            let running = BtwRecord { id: "r1".into(), question, status: "running".into(), updated_at: 1.0, ..Default::default() };
             if let Some(tx) = self.state.events_tx.locked().as_ref() {
                 let _ = tx.send(SessionEvent::BtwRecord(running.clone()));
-                let _ = tx.send(SessionEvent::BtwDelta {
-                    record_id: "r1".into(),
-                    delta: "Because ".into(),
-                });
-                let _ = tx.send(SessionEvent::BtwDelta {
-                    record_id: "r1".into(),
-                    delta: "done.".into(),
-                });
+                for delta in ["Because ", "done."] {
+                    let _ = tx.send(SessionEvent::BtwDelta { record_id: running.id.clone(), delta: delta.into() });
+                }
                 let _ = tx.send(SessionEvent::BtwRecord(BtwRecord {
                     answer: "Because done.".into(),
                     status: "complete".into(),
@@ -596,12 +487,28 @@ mod tests {
         }
     }
 
-    fn test_app(dir: &std::path::Path, state: MockBtwState) -> Application {
-        let store = Store::new(dir.join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-        let app = Application::new(library, dir.to_owned(), "test-node".into());
-        app.register_adapter(Arc::new(MockBtwAdapter { state }), &["always-ask"]);
-        app
+    fn test_app(dir: &std::path::Path) -> Application {
+        Application::open_local(dir.to_owned(), NodeKey([1; 32]), "test-node".into()).unwrap()
+    }
+
+    fn mock_app(state: &Arc<MockBtwState>) -> (tempfile::TempDir, Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.register_adapter(Arc::new(MockBtw { state: state.clone() }), &["always-ask"]);
+        (dir, app)
+    }
+
+    async fn launch(app: &Application, id: &str) -> Result<()> {
+        let config = SessionConfig { session_id: id.into(), cwd: app.data_dir().to_owned(), ..Default::default() };
+        app.start("omp", config).await.map(drop)
+    }
+
+    async fn wait_for(reason: &str, ready: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect(reason);
     }
 
     fn session_root(id: &str, title: &str) -> Draft {
@@ -619,7 +526,7 @@ mod tests {
         use omgui_core_api::ElementKind;
 
         let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path(), MockBtwState::new());
+        let app = test_app(dir.path());
         let chat = |id: &str| {
             let journal = app.library().store().create(id).unwrap();
             let mut dom = Dom::new();
@@ -662,13 +569,13 @@ mod tests {
         write_b(Draft::set(b, attr::ENDED, 60_i64), 60);
         assert_newest(&app, "b", 60);
         drop((write_a, write_b, app));
-        assert_newest(&test_app(dir.path(), MockBtwState::new()), "b", 60);
+        assert_newest(&test_app(dir.path()), "b", 60);
     }
 
     #[test]
     fn cached_rows_and_snapshots_follow_external_append_rewrite_and_damage() {
         let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path(), MockBtwState::new());
+        let app = test_app(dir.path());
         let store = app.library().store();
         let journal = store.create("history").unwrap();
         let mut dom = Dom::new();
@@ -713,13 +620,8 @@ mod tests {
 
     #[tokio::test]
     async fn cached_row_clears_working_when_binding_disappears_without_a_patch() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path(), MockBtwState::new());
-        app.start("omp", SessionConfig {
-            session_id: "active".into(),
-            cwd: dir.path().to_owned(),
-            ..Default::default()
-        }).await.unwrap();
+        let (_dir, app) = mock_app(&Arc::default());
+        launch(&app, "active").await.unwrap();
         let idle = app.list().unwrap().remove(0);
         assert!(idle.bound && !idle.working);
 
@@ -743,7 +645,7 @@ mod tests {
         use omgui_core_api::ElementKind;
 
         let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path(), MockBtwState::new());
+        let app = test_app(dir.path());
         let library = app.library();
         let parent = library.create("parent").unwrap();
         let root = parent.writer.commit(session_root("parent", "Parent")).unwrap();
@@ -779,40 +681,19 @@ mod tests {
 
     #[tokio::test]
     async fn completion_before_ask_continuation_keeps_event_stream_answer() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = MockBtwState::new();
+        let state = Arc::new(MockBtwState::default());
+        let (_dir, app) = mock_app(&state);
         state.release_history.notify_one();
-        let app = test_app(dir.path(), state.clone());
-        app.start(
-            "omp",
-            SessionConfig {
-                session_id: "s1".into(),
-                cwd: dir.path().to_owned(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        launch(&app, "s1").await.unwrap();
 
         let ask_app = app.clone();
         let ask = tokio::spawn(async move { ask_app.btw_ask("s1", "why?".into(), None).await });
         state.ask_entered.notified().await;
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let snap = app.btw_snapshot("s1").unwrap();
-                if snap
-                    .records
-                    .first()
-                    .is_some_and(|r| r.status == "complete" && r.answer == "Because done.")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("event stream completion should land before btw_ask continues");
+        wait_for("event stream completion should land before btw_ask continues", || {
+            app.btw_snapshot("s1").unwrap().records.first()
+                .is_some_and(|r| r.status == "complete" && r.answer == "Because done.")
+        }).await;
 
         state.release_ask.notify_one();
         let returned = ask.await.unwrap().unwrap();
@@ -829,85 +710,33 @@ mod tests {
 
     #[tokio::test]
     async fn btw_observer_drains_events_while_history_runs_and_merges() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = MockBtwState::new();
+        let state = Arc::new(MockBtwState::default());
+        let (_dir, app) = mock_app(&state);
+        let live = BtwRecord {
+            id: "r-live".into(), question: "live".into(), status: "running".into(), updated_at: 1.0,
+            ..Default::default()
+        };
         *state.history_records.locked() = vec![
+            live.clone(),
             BtwRecord {
-                id: "r-live".into(),
-                question: "live".into(),
-                answer: String::new(),
-                status: "running".into(),
-                error: None,
-                follow_ups: Vec::new(),
-                updated_at: 1.0,
-            },
-            BtwRecord {
-                id: "r-old".into(),
-                question: "old".into(),
-                answer: "old answer".into(),
-                status: "complete".into(),
-                error: None,
-                follow_ups: Vec::new(),
-                updated_at: 0.5,
+                id: "r-old".into(), question: "old".into(), answer: "old answer".into(),
+                status: "complete".into(), updated_at: 0.5, ..Default::default()
             },
         ];
-        let app = test_app(dir.path(), state.clone());
-        app.start(
-            "omp",
-            SessionConfig {
-                session_id: "s1".into(),
-                cwd: dir.path().to_owned(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        {
-            let tx = state.events_tx.locked();
-            let tx = tx.as_ref().unwrap();
-            tx.send(SessionEvent::BtwRecord(BtwRecord {
-                id: "r-live".into(),
-                question: "live".into(),
-                answer: "streamed answer".into(),
-                status: "complete".into(),
-                error: None,
-                follow_ups: Vec::new(),
-                updated_at: 2.0,
-            }))
-            .unwrap();
-        }
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let snap = app.btw_snapshot("s1").unwrap();
-                if snap
-                    .records
-                    .first()
-                    .is_some_and(|r| r.id == "r-live" && r.answer == "streamed answer")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("events should drain while btw_history is still pending");
-
+        launch(&app, "s1").await.unwrap();
+        state.events_tx.locked().as_ref().unwrap().send(SessionEvent::BtwRecord(BtwRecord {
+            answer: "streamed answer".into(), status: "complete".into(), updated_at: 2.0, ..live
+        })).unwrap();
+        let snapshot = || app.btw_snapshot("s1").unwrap();
+        wait_for("events should drain while btw_history is still pending", || {
+            snapshot().records.first().is_some_and(|r| r.id == "r-live" && r.answer == "streamed answer")
+        }).await;
         state.release_history.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let snap = app.btw_snapshot("s1").unwrap();
-                if snap.records.iter().any(|r| r.id == "r-old") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("history records should merge once btw_history completes");
+        wait_for("history records should merge once btw_history completes", || {
+            snapshot().records.iter().any(|r| r.id == "r-old")
+        }).await;
 
-        let snap = app.btw_snapshot("s1").unwrap();
+        let snap = snapshot();
         let live = snap.records.iter().find(|r| r.id == "r-live").unwrap();
         assert_eq!(live.status, "complete");
         assert_eq!(live.answer, "streamed answer");
@@ -915,56 +744,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_stream_interrupts_both_live_and_late_history_turns() {
+        let state = Arc::new(MockBtwState::default());
+        let live = BtwRecord { id: "live".into(), status: "running".into(), ..Default::default() };
+        let follow_up = omgui_harness_api::BtwTurn { status: "running".into(), ..Default::default() };
+        *state.history_records.locked() = vec![
+            BtwRecord { updated_at: 2.0, ..live.clone() },
+            BtwRecord { id: "late".into(), status: "complete".into(), follow_ups: vec![follow_up], ..Default::default() },
+        ];
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let records = Arc::default();
+        let observer = spawn_btw_observer(Arc::new(MockBtw { state: state.clone() }), Arc::clone(&records), rx);
+        tx.send(SessionEvent::BtwRecord(live)).unwrap();
+        drop(tx);
+        wait_for("live turn interrupted before history arrives", || {
+            records.locked().first().is_some_and(|r| r.status == "interrupted")
+        }).await;
+        state.release_history.notify_one();
+        wait_for("observer finished after history", || observer.is_finished()).await;
+        let records = records.locked();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].status, "complete");
+        assert_eq!(records[0].follow_ups[0].status, "interrupted");
+        assert_eq!(records[1].status, "interrupted");
+    }
+
+    #[tokio::test]
     async fn failed_and_cancelled_launches_clear_starting_btw() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = MockBtwState::new();
+        let state = Arc::new(MockBtwState::default());
+        let (_dir, app) = mock_app(&state);
         *state.fail_start.locked() = Some(omgui_util_api::error::err(Errc::Unsupported, "launch failed"));
-        let app = test_app(dir.path(), state.clone());
-        let err = app
-            .start(
-                "omp",
-                SessionConfig {
-                    session_id: "s-fail".into(),
-                    cwd: dir.path().to_owned(),
-                    ..Default::default()
-                },
-            )
-            .await
-            .err()
-            .unwrap();
+        let err = launch(&app, "s-fail").await.unwrap_err();
         assert_eq!(err.code, Errc::Unsupported);
         assert!(
             state.events_tx.locked().as_ref().unwrap().is_closed(),
             "failed launch must drop staged starting_btw receiver"
         );
 
-        let gate = Arc::new(Notify::new());
-        *state.hang_start.locked() = Some(Arc::clone(&gate));
+        *state.hang_start.locked() = Some(Arc::new(Notify::new()));
         *state.events_tx.locked() = None;
         let cancel_app = app.clone();
-        let cwd = dir.path().to_owned();
-        let handle = tokio::spawn(async move {
-            cancel_app
-                .start(
-                    "omp",
-                    SessionConfig {
-                        session_id: "s-cancel".into(),
-                        cwd,
-                        ..Default::default()
-                    },
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if state.events_tx.locked().is_some() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("start staged btw channel");
+        let handle = tokio::spawn(async move { launch(&cancel_app, "s-cancel").await });
+        wait_for("start staged btw channel", || state.events_tx.locked().is_some()).await;
         handle.abort();
         let _ = handle.await;
         assert!(
