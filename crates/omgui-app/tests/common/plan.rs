@@ -1,9 +1,10 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{sync::Arc, time::Duration};
 use omgui_bus::SessionWriter;
 use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, attr};
 use omgui_harness::testing::ScriptedAdapter;
-use omgui_harness_api::workspace::AppEvent;
+use omgui_harness_api::{Answer, workspace::AppEvent};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_session::{library::Live, plan};
 use tempfile::TempDir;
@@ -12,12 +13,48 @@ use super::Application;
 
 pub type Feed = tokio::sync::broadcast::Receiver<AppEvent>;
 
+pub fn local(data: &TempDir, key: u8, adapter: impl Adapter + 'static) -> Application {
+    let app = Application::open_local(data.path().into(), NodeKey([key; 32]), "local".into()).unwrap();
+    app.register_adapter(Arc::new(adapter), &["always-ask"]);
+    app
+}
+
 pub fn scripted(key: u8) -> (TempDir, Application, ScriptedAdapter) {
     let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().into(), NodeKey([key; 32]), "local".into()).unwrap();
     let adapter = ScriptedAdapter::new("scripted");
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
+    let app = local(&data, key, adapter.clone());
     (data, app, adapter)
+}
+
+pub fn decide(value: &str) -> Answer {
+    Answer { values: vec![value.into()], by: "operator".into(), ..Answer::default() }
+}
+
+#[track_caller]
+pub fn only_card(dom: &Dom, expected: &str) -> NodeId {
+    let mut cards = dom.iter().filter(|n| n.is_waiting_decision());
+    let card = cards.next().expect("missing decision");
+    assert_eq!(card.text, expected);
+    assert!(cards.next().is_none(), "more than one waiting decision");
+    card.id
+}
+
+pub fn assert_executed(app: &Application, id: &str, text: &str) {
+    let dom = app.snapshot(id).unwrap();
+    let mut prompts = dom.iter().filter(|n| n.is_user_message());
+    assert!(prompts.next().unwrap().text.ends_with(&format!("\n\n{text}")));
+    assert!(prompts.next().is_none());
+}
+
+pub fn restore_on_selection(app: &Application, data: &TempDir, writer: &Arc<SessionWriter>, message: NodeId) -> Arc<AtomicUsize> {
+    let restore = writer.clone();
+    let selections = Arc::new(AtomicUsize::new(0));
+    let count = selections.clone();
+    app.configure_session_services(data.path().into(), Arc::new(move |_| {
+        if count.fetch_add(1, Ordering::Relaxed) == 0 { restore.commit(Draft::set_text(message, "A3")).unwrap(); }
+        (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
+    }));
+    selections
 }
 
 pub fn plan_config(data: &TempDir, id: &str, mode: Option<SessionMode>) -> SessionConfig {
@@ -32,6 +69,15 @@ pub async fn seed(app: &Application, adapter: &dyn Adapter, config: SessionConfi
     let running = adapter.start(config, live.writer.clone()).await.unwrap();
     let step = plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref()).unwrap();
     (live, Arc::from(running), step)
+}
+
+pub async fn observe<T>(feed: &mut Feed, inspect: impl Fn() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(found) = inspect() { return found; }
+            feed.recv().await.unwrap();
+        }
+    }).await.expect("the journal did not publish the expected node")
 }
 
 pub async fn journal(feed: &mut Feed, reached: impl Fn(u64) -> bool) {
@@ -62,13 +108,34 @@ impl<'a> History<'a> {
         self.writer.commit(Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap().node
     }
 
-    pub fn propose(&self, status: TurnStatus, text: &str) -> (NodeId, NodeId) {
+    pub fn entry(&self, status: TurnStatus, text: &str) -> (NodeId, NodeId) {
         let turn = self.turn(status);
-        let message = self.message(turn, text);
-        if status == TurnStatus::Running {
-            self.writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap();
-        }
+        (turn, self.message(turn, text))
+    }
+
+    pub fn propose(&self, status: TurnStatus, text: &str) -> (NodeId, NodeId) {
+        let (turn, message) = self.entry(status, text);
+        if status == TurnStatus::Running { self.status(turn, TurnStatus::Done); }
         (turn, message)
+    }
+
+    pub fn status(&self, turn: NodeId, status: TurnStatus) {
+        self.writer.commit(Draft::set(turn, attr::STATUS, status)).unwrap();
+    }
+
+    pub fn edit(&self, message: NodeId, text: &str) {
+        self.writer.commit(Draft::set_text(message, text)).unwrap();
+    }
+
+    pub fn flood(&self, turn: NodeId, status: TurnStatus, count: usize) {
+        for _ in 0..count { self.status(turn, status); }
+    }
+
+    pub fn alternate(&self, message: NodeId, count: usize, noise: Option<NodeId>) {
+        for i in 0..count {
+            self.edit(message, if i % 2 == 0 { "x" } else { "y" });
+            if let Some(node) = noise { self.writer.commit(Draft::append(node, "x")).unwrap(); }
+        }
     }
 
     pub fn revise(&self) -> NodeId {

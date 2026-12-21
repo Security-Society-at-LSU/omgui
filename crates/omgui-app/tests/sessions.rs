@@ -1,6 +1,6 @@
 #[path = "common/plan.rs"]
 mod fixture;
-use fixture::{Feed, History, journal, plan_config, scripted, seed, through};
+use fixture::{Feed, History, decide, journal, local, plan_config, scripted, seed, through};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,6 @@ use std::time::Duration;
 use omgui_app::Application;
 use omgui_harness_api::workspace::{AppEvent, PromptMode, QueuedDelivery};
 use omgui_session::{library::Live, workspace::PromptDelivery};
-use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Answer, Availability, Capabilities, DeliveryError, Feature, ModelSwitch, Prompt};
@@ -62,11 +61,30 @@ fn application() -> (TempDir, Application) {
     (data, app)
 }
 
-fn decide(value: &str) -> Answer {
-    Answer { values: vec![value.into()], by: "operator".into(), ..Answer::default() }
+type Receipt = tokio::sync::oneshot::Receiver<Result<QueuedDelivery, DeliveryError>>;
+
+async fn queue(app: &Application, id: &str, text: &str) -> (u64, Receipt) {
+    match app.send_with_mode(id, prompt(text), Some(PromptMode::Queue)).await.unwrap() {
+        PromptDelivery::Queued { sequence, receipt } => (sequence, receipt),
+        PromptDelivery::Sent => panic!("expected {text:?} to stay queued in {id}"),
+    }
 }
 
 fn prompt(text: &str) -> Prompt { Prompt { text: text.into(), ..Prompt::default() } }
+
+fn decision(parent: NodeId, kind: DecisionKind, request: &str, text: &str) -> Draft {
+    Draft::insert(parent, ElementKind::Decision, [
+        (attr::KIND, Value::from(kind)), (attr::STATUS, DecisionStatus::Waiting.into()),
+        (attr::OPTIONS, Value::List(vec![answer::DENY.into()])), (attr::REQUEST_ID, request.into()),
+    ], text)
+}
+
+async fn scripted_plan(id: &str) -> (TempDir, Application, Feed) {
+    let (data, app) = application();
+    let feed = app.subscribe();
+    app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
+    (data, app, feed)
+}
 
 async fn waiting(app: &Application, session: &str, kind: DecisionKind, feed: &mut Feed) -> NodeId {
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -127,12 +145,9 @@ async fn queue_waits_through_approval_and_drains_in_fifo_order() {
     let error = app.send_with_mode(id, prompt("do not bypass approval"), Some(PromptMode::Steer { turn: None })).await.unwrap_err();
     assert!(matches!(error, DeliveryError::Rejected(error) if error.code == Errc::Busy && error.message.contains("pending decision")));
 
-    let PromptDelivery::Queued { receipt: mut first, sequence: active } = app.send_with_mode(id, prompt("ask"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("the next approval must wait for the first turn"); };
-    let PromptDelivery::Queued { receipt: cancelled, sequence } = app.send_with_mode(id, prompt("ask"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("the duplicate must remain independently withdrawable"); };
-    let PromptDelivery::Queued { receipt: mut second, .. } = app.send_with_mode(id, prompt("follow up"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("the last prompt must wait for both turns"); };
+    let (active, mut first) = queue(&app, id, "ask").await;
+    let (sequence, cancelled) = queue(&app, id, "ask").await;
+    let (_, mut second) = queue(&app, id, "follow up").await;
     assert!(app.withdraw_queued_message(id, sequence));
     assert_eq!(cancelled.await.unwrap().unwrap(), QueuedDelivery::Withdrawn);
     assert!(!app.withdraw_queued_message(id, sequence));
@@ -190,8 +205,7 @@ await-file finish-followup
     let tool = journal_node(&app, id, &mut feed, |node| node.kind == ElementKind::Call && node.str_attr(attr::CALL_ID) == Some("tool")).await;
     let turn = app.snapshot(id).unwrap().get(tool).unwrap().parent;
     let mode = Some(PromptMode::Steer { turn: Some(turn) });
-    let PromptDelivery::Queued { receipt: mut followup, .. } = app.send_with_mode(id, prompt("after this turn"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("Queue must wait for the running turn"); };
+    let (_, mut followup) = queue(&app, id, "after this turn").await;
 
     let rejected = tokio::time::timeout(Duration::from_secs(2), app.send_with_mode(id, prompt("preserve unsupported draft"), mode))
         .await.unwrap().unwrap_err();
@@ -230,14 +244,7 @@ await-file finish-followup
 async fn journal_node(app: &Application, session: &str, feed: &mut Feed,
     select: impl Fn(&omgui_core_api::Node) -> bool) -> NodeId
 {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(node) = app.snapshot(session).unwrap().iter().find(|node| select(node)) {
-                return node.id;
-            }
-            let _ = feed.recv().await.unwrap();
-        }
-    }).await.expect("the journal did not publish the expected node")
+    fixture::observe(feed, || app.snapshot(session).unwrap().iter().find(|node| select(node)).map(|node| node.id)).await
 }
 
 #[tokio::test]
@@ -265,8 +272,7 @@ async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afte
     let refused = app.send_with_mode(id, prompt("too early"), Some(PromptMode::Queue)).await.unwrap_err();
     assert!(matches!(refused, DeliveryError::Rejected(error) if error.code == Errc::Unsupported));
     app.register_adapter(Arc::new(adapter.clone()), &[]);
-    let PromptDelivery::Queued { receipt, .. } = app.send_with_mode(id, prompt("after"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("the open journal turn must hold the prompt") };
+    let (_, receipt) = queue(&app, id, "after").await;
     tokio::task::yield_now().await;
     writer.commit(Draft::set(turn.node, attr::STATUS, TurnStatus::Done)).unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().unwrap(), QueuedDelivery::Sent);
@@ -276,21 +282,20 @@ async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afte
 
 #[tokio::test]
 async fn a_retired_observer_cannot_publish_over_a_replacement_on_the_same_writer() {
-    use omgui_core_api::Draft;
     let (data, app) = application();
     let id = "rebound";
     let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
     let first = app.start("scripted", config.clone()).await.unwrap();
     let writer = app.library().live(id).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    let log = History::new(&writer);
+    let turn = log.turn(TurnStatus::Running);
     tokio::task::yield_now().await;
     let close = app.request_close(id).unwrap();
-    writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap();
+    log.status(turn, TurnStatus::Done);
     tokio::task::yield_now().await;
     let retiring = app.retire(id, &first).unwrap();
     drop(close);
-    let seed = writer.commit(Draft::set(root, attr::MODEL, "new")).unwrap().seq;
+    let seed = writer.commit(Draft::set(log.root, attr::MODEL, "new")).unwrap().seq;
     let next = ScriptedAdapter::new("scripted").resume(config, &writer.with_dom(Dom::clone), writer.clone()).await.unwrap();
     let mut feed = app.subscribe();
     app.bind(id, Arc::from(next)).unwrap();
@@ -337,8 +342,7 @@ async fn retiring_a_busy_binding_rejects_queued_input_before_rebinding() {
     let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
     let running = app.start("scripted", config.clone()).await.unwrap();
     app.send(id, prompt("ask")).await.unwrap();
-    let PromptDelivery::Queued { receipt, .. } = app.send_with_mode(id, prompt("old queue"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("a waiting turn must not accept the queued message") };
+    let (_, receipt) = queue(&app, id, "old queue").await;
     tokio::task::yield_now().await;
     let retiring = app.retire(id, &running).unwrap();
     app.resume(id, config).await.unwrap();
@@ -439,12 +443,11 @@ async fn binding_reviews_the_first_completed_plan_at_the_cut_or_in_order_after_i
         }
         if filler > 0 {
             let turn = log.turn(TurnStatus::Cancelled);
-            for _ in 0..filler { writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Cancelled)).unwrap(); }
+            log.flood(turn, TurnStatus::Cancelled, filler);
         }
         if !preexisting { log.propose(initial, "first"); }
         let competing = second.then(|| log.propose(Running, "second").0);
-        let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, "first");
+        let review = expect_plan(&app, id, &mut feed, "first").await;
         if preexisting && let Some(turn) = competing {
             journal_node(&app, id, &mut feed, |n| n.parent == turn && n.str_attr(attr::BY) == Some("advisor")).await;
             let dom = app.snapshot(id).unwrap();
@@ -471,8 +474,7 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
                 let log = History::new(&writer);
                 let filler = log.turn(Cancelled);
                 let [a, b] = ["A", "B"].map(|text| {
-                    let node = log.turn(Running);
-                    log.message(node, text);
+                    let (node, _) = log.entry(Running, text);
                     if text == "A" {
                         let failed = writer.commit_batch_if_revision(writer.seq(), [
                             Draft::set(node, attr::STATUS, Done), Draft::remove(NodeId(u64::MAX)),
@@ -483,7 +485,7 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
                 });
                 let mut feed = app.subscribe();
                 if matches!(schedule, "bound" | "rebound") { app.bind(id, running.clone()).unwrap(); }
-                for _ in 0..fillers { writer.commit(Draft::set(filler, attr::STATUS, Cancelled)).unwrap(); }
+                log.flood(filler, Cancelled, fillers);
                 let mut statuses = [Draft::set(a, attr::STATUS, Done), Draft::set(b, attr::STATUS, second)];
                 if reverse { statuses.reverse(); }
                 writer.commit_batch_if_revision(writer.seq(), statuses).unwrap();
@@ -501,16 +503,8 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
                     _ => {}
                 }
                 assert_eq!(Arc::ptr_eq(&app.library().live(id).unwrap().writer, &writer), schedule != "restored");
-                let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
                 let expected = if reverse || schedule == "restored" && second == Done { "B" } else { "A" };
-                let dom = app.snapshot(id).unwrap();
-                assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(),
-                    [expected], "{schedule} {reverse} {second:?} {fillers}");
-                approve_plan(&app, id, review).await;
-                let sent = app.snapshot(id).unwrap();
-                let mut prompts = sent.iter().filter(|n| n.is_user_message());
-                assert!(prompts.next().unwrap().text.ends_with(&format!("\n\n{expected}")));
-                assert!(prompts.next().is_none());
+                execute_only_plan(&app, id, &mut feed, expected, (schedule, reverse, second, fillers)).await;
                 app.shutdown().await.unwrap();
             }
         }
@@ -564,7 +558,7 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
         if compete { message(turn(TurnStatus::Done).node, "B"); }
         let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
         let dom = app.snapshot(id).unwrap();
-        assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), ["A"]);
+        fixture::only_card(&dom, "A");
         assert!(!dom.iter().any(|n| n.str_attr(attr::BY) == Some("advisor")));
         approve_once(&app, id, review, "A").await;
         app.shutdown().await.unwrap();
@@ -575,21 +569,16 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
 async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later() {
     use omgui_core_api::{MessageKind, Role};
     for (overflow, initial) in [(false, TurnStatus::Done), (true, TurnStatus::Running)] {
-        let (data, app) = application();
         let id = "ready";
-        let mut feed = app.subscribe();
-        app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
+        let (_data, app, mut feed) = scripted_plan(id).await;
         let writer = app.library().live(id).unwrap().writer;
-        let root = writer.with_dom(|dom| dom.root().unwrap().id);
-        let turn = |status| writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, status)], "")).unwrap().node;
-        let message = |parent, role, text| writer.commit(Draft::insert(parent, ElementKind::Message, [(attr::ROLE, role)], text)).unwrap().node;
-        let noise = message(turn(TurnStatus::Cancelled), Role::Assistant, "");
-        let older = turn(initial);
-        let first = turn(TurnStatus::Done);
-        let text = message(first, Role::Assistant, " ");
-        let hidden = message(older, Role::User, "later");
+        let log = History::new(&writer);
+        let (_, noise) = log.entry(TurnStatus::Cancelled, "");
+        let older = log.turn(initial);
+        let (_, text) = log.entry(TurnStatus::Done, " ");
+        let hidden = writer.commit(Draft::insert(older, ElementKind::Message, [(attr::ROLE, Role::User)], "later")).unwrap().node;
         writer.commit(Draft::set(hidden, attr::KIND, MessageKind::Thinking)).unwrap();
-        if initial == TurnStatus::Running { writer.commit(Draft::set(older, attr::STATUS, TurnStatus::Done)).unwrap(); }
+        if initial == TurnStatus::Running { log.status(older, TurnStatus::Done); }
         tokio::time::timeout(Duration::from_secs(3), async {
             for _ in 0..100 {
                 let through = writer.commit(Draft::append(noise, "x")).unwrap().seq;
@@ -598,19 +587,17 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
         }).await.unwrap();
         assert_eq!(open_plan_steps(&app, id), 1);
         if overflow {
-            let filler = turn(TurnStatus::Cancelled);
-            for _ in 0..4096 { writer.commit(Draft::set(filler, attr::STATUS, TurnStatus::Cancelled)).unwrap(); }
-            let removed = turn(TurnStatus::Done);
-            message(removed, Role::Assistant, "gone");
+            let filler = log.turn(TurnStatus::Cancelled);
+            log.flood(filler, TurnStatus::Cancelled, 4096);
+            let (removed, _) = log.entry(TurnStatus::Done, "gone");
             writer.commit(Draft::remove(removed)).unwrap();
         }
-        writer.commit(Draft::set(older, attr::STATUS, TurnStatus::Done)).unwrap();
+        log.status(older, TurnStatus::Done);
         writer.commit(Draft::set(hidden, attr::ROLE, Role::Assistant)).unwrap();
         writer.commit(Draft::append(text, "A")).unwrap();
         writer.commit(Draft::clear(hidden, attr::KIND)).unwrap();
-        writer.commit(Draft::set_text(hidden, "B")).unwrap();
-        let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, "A");
+        log.edit(hidden, "B");
+        let review = expect_plan(&app, id, &mut feed, "A").await;
         approve_once(&app, id, review, "A").await;
         app.shutdown().await.unwrap();
     }
@@ -620,26 +607,21 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
 async fn removing_the_trigger_message_keeps_the_ready_turn_in_order() {
     use TurnStatus::{Cancelled, Done, Running};
     for before in [0, 4095, 4096] {
-        let (data, app) = application();
         let id = "survivor";
-        let mut feed = app.subscribe();
-        app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
+        let (_data, app, mut feed) = scripted_plan(id).await;
         journal(&mut feed, |_| true).await;
         let writer = app.library().live(id).unwrap().writer;
         let log = History::new(&writer);
         let filler = log.turn(Cancelled);
-        for _ in 0..before { writer.commit(Draft::set(filler, attr::STATUS, Cancelled)).unwrap(); }
-        let b = log.turn(Running);
-        log.message(b, "B");
-        let a = log.turn(Done);
-        let trigger = log.message(a, " ");
+        log.flood(filler, Cancelled, before);
+        let (b, _) = log.entry(Running, "B");
+        let (a, trigger) = log.entry(Done, " ");
         writer.commit(Draft::append(trigger, "A1")).unwrap();
-        writer.commit(Draft::set(b, attr::STATUS, Done)).unwrap();
+        log.status(b, Done);
         log.message(a, "A2");
         writer.commit(Draft::remove(trigger)).unwrap();
-        if before == 4095 { writer.commit(Draft::set(filler, attr::STATUS, Cancelled)).unwrap(); }
-        let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, "A2");
+        if before == 4095 { log.status(filler, Cancelled); }
+        let review = expect_plan(&app, id, &mut feed, "A2").await;
         approve_once(&app, id, review, "A2").await;
         app.shutdown().await.unwrap();
     }
@@ -651,10 +633,8 @@ async fn plan_readiness_follows_each_patch_of_an_atomic_batch() {
     use omgui_core_api::Role;
     for batch in [false, true] {
         for append in [false, true] {
-            let (data, app) = application();
             let id = "batch";
-            let mut feed = app.subscribe();
-            app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
+            let (_data, app, mut feed) = scripted_plan(id).await;
             let writer = app.library().live(id).unwrap().writer;
             let log = History::new(&writer);
             let message = |parent, text| Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text);
@@ -672,8 +652,7 @@ async fn plan_readiness_follows_each_patch_of_an_atomic_batch() {
             } else {
                 for draft in drafts { writer.commit(draft).unwrap(); }
             }
-            let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-            assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, expected);
+            expect_plan(&app, id, &mut feed, expected).await;
             app.shutdown().await.unwrap();
         }
     }
@@ -691,20 +670,15 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
                 let running: Arc<dyn HarnessSession> = Arc::from(ScriptedAdapter::new("scripted").start(config, writer.clone()).await.unwrap());
                 let dom = writer.with_dom(Dom::clone);
                 let log = History::new(&writer);
-                let history = log.turn(TurnStatus::Done);
-                let old = log.message(history, "old");
+                let (_, old) = log.entry(TurnStatus::Done, "old");
                 let step = omgui_session::plan::begin(&dom, writer.as_ref()).unwrap();
-                let turn = |text| {
-                    let turn = log.turn(TurnStatus::Running);
-                    log.message(turn, text);
-                    turn
-                };
+                let turn = |text| log.entry(TurnStatus::Running, text).0;
                 let filler = log.turn(TurnStatus::Cancelled);
                 let mut feed = app.subscribe();
                 let bind_early = || {
                     if !late {
                         app.bind(id, running.clone()).unwrap();
-                        writer.commit(Draft::set_text(old, "updated history")).unwrap();
+                        log.edit(old, "updated history");
                     }
                 };
                 let reopen = matches!(change, "reopened" | "atomic reopen");
@@ -714,7 +688,7 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
                     log.revise();
                 } else {
                     bind_early();
-                    if change == "edited" { writer.commit(Draft::set_text(step, "Updated plan step")).unwrap(); }
+                    if change == "edited" { log.edit(step, "Updated plan step"); }
                 }
                 let b = turn("B");
                 if change == "survivor" {
@@ -729,7 +703,7 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
                 }
                 if late { app.bind(id, running).unwrap(); }
                 journal(&mut feed, |seq| seq == writer.seq()).await;
-                for _ in 0..fillers { writer.commit(Draft::set(filler, attr::STATUS, TurnStatus::Cancelled)).unwrap(); }
+                log.flood(filler, TurnStatus::Cancelled, fillers);
                 let mut edits = vec![Draft::set(b, attr::STATUS, TurnStatus::Done)];
                 match change {
                     "failed" => {
@@ -746,16 +720,8 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
                 }
                 if let Some(c) = c { edits.push(Draft::set(c, attr::STATUS, TurnStatus::Done)); }
                 writer.commit_batch_if_revision(writer.seq(), edits).unwrap();
-                let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
                 let expected = if matches!(change, "unchanged" | "failed") { "C" } else { "B" };
-                let dom = app.snapshot(id).unwrap();
-                assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(),
-                    [expected], "{late} {fillers} {change}");
-                approve_plan(&app, id, review).await;
-                let sent = app.snapshot(id).unwrap();
-                let prompts = sent.iter().filter(|n| n.is_user_message()).map(|n| n.text.as_str()).collect::<Vec<_>>();
-                assert_eq!(prompts.len(), 1);
-                assert!(prompts[0].ends_with(&format!("\n\n{expected}")));
+                execute_only_plan(&app, id, &mut feed, expected, (late, fillers, change)).await;
                 app.shutdown().await.unwrap();
             }
         }
@@ -773,11 +739,8 @@ async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
         let log = History::new(&writer);
         let wait = Duration::from_secs(2);
         journal(&mut feed, |_| true).await;
-        let turn = log.turn(TurnStatus::Cancelled);
-        let msg = log.message(turn, "");
-        let attrs = [(attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, DecisionStatus::Waiting.into()),
-            (attr::OPTIONS, Value::List(vec![answer::DENY.into()])), (attr::REQUEST_ID, "blocked".into())];
-        let approval = writer.commit(Draft::insert(turn, ElementKind::Decision, attrs, "blocked")).unwrap();
+        let (turn, msg) = log.entry(TurnStatus::Cancelled, "");
+        let approval = writer.commit(decision(turn, DecisionKind::Approval, "blocked", "blocked")).unwrap();
         let manual = app.answer(id, approval.node, decide(if close { answer::DENY } else { answer::ALLOW_ONCE }));
         through(&mut feed, approval.seq).await;
         let reservation = close.then(|| app.request_close(id).unwrap());
@@ -816,20 +779,17 @@ async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_tur
         let writer = app.library().live(id).unwrap().writer;
         let log = History::new(&writer);
         let filler = log.turn(Cancelled);
-        for _ in 0..before { writer.commit(Draft::set(filler, attr::STATUS, Cancelled)).unwrap(); }
+        log.flood(filler, Cancelled, before);
         let m = log.propose(Done, "A1").1;
-        let attrs = [(attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, DecisionStatus::Waiting.into()),
-            (attr::OPTIONS, Value::List(vec![answer::DENY.into()])), (attr::REQUEST_ID, "deny".into())];
-        writer.commit(Draft::insert(filler, ElementKind::Decision, attrs, "blocked")).unwrap();
-        writer.commit(Draft::set_text(m, "A2")).unwrap();
+        writer.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).unwrap();
+        log.edit(m, "A2");
         log.propose(Done, "B");
-        writer.commit(Draft::set_text(m, "")).unwrap();
-        if before == 4095 { writer.commit(Draft::set(filler, attr::STATUS, Cancelled)).unwrap(); }
+        log.edit(m, "");
+        if before == 4095 { log.status(filler, Cancelled); }
         let close = tokio::time::timeout(Duration::from_secs(2), close).await.unwrap().unwrap();
-        writer.commit(Draft::set_text(m, "A3")).unwrap();
+        log.edit(m, "A3");
         drop(close);
-        let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, "A3");
+        expect_plan(&app, id, &mut feed, "A3").await;
         app.shutdown().await.unwrap();
     }
 }
@@ -840,7 +800,7 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
     use TurnStatus::{Cancelled, Done, Running};
     let schedules = [(false, true), (true, true), (true, false)];
     for (before, (close, advisor)) in [0, 4095, 4096].into_iter().flat_map(|n| schedules.map(|s| (n, s))) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::Ordering;
         let (data, app) = application();
         app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, advisor)).unwrap();
         let id = "advisor-retry";
@@ -857,29 +817,20 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
         let log = History::new(&writer);
         let filler = log.turn(Cancelled);
         let mut answer = close.then(|| {
-            let attrs = [(attr::KIND, Value::from(DecisionKind::Question)), (attr::STATUS, DecisionStatus::Waiting.into()),
-                (attr::OPTIONS, Value::List(vec![answer::DENY.into()])), (attr::REQUEST_ID, "manual".into())];
-            let question = writer.commit(Draft::insert(filler, ElementKind::Decision, attrs, "manual")).unwrap();
+            let question = writer.commit(decision(filler, DecisionKind::Question, "manual", "manual")).unwrap();
             Box::pin(app.answer(id, question.node, decide(answer::DENY)))
         });
         if let Some(answer) = &mut answer {
             through(&mut feed, writer.seq()).await;
             assert!(futures::poll!(answer).is_pending());
         }
-        for _ in 0..before { writer.commit(Draft::set(filler, attr::STATUS, Cancelled)).unwrap(); }
-        let a = log.turn(Running);
-        let m = log.message(a, "A1");
-        let restore = writer.clone();
-        let selections = Arc::new(AtomicUsize::new(0));
-        let count = selections.clone();
-        app.configure_session_services(data.path().into(), Arc::new(move |_| {
-            if count.fetch_add(1, Ordering::Relaxed) == 0 { restore.commit(Draft::set_text(m, "A3")).unwrap(); }
-            (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
-        }));
-        writer.commit(Draft::set(a, attr::STATUS, Done)).unwrap();
-        if advisor { writer.commit(Draft::set_text(m, "A2")).unwrap(); }
-        log.message(log.turn(Done), "B");
-        if advisor { writer.commit(Draft::set_text(m, "")).unwrap(); }
+        log.flood(filler, Cancelled, before);
+        let (a, m) = log.entry(Running, "A1");
+        let selections = fixture::restore_on_selection(&app, &data, &writer, m);
+        log.status(a, Done);
+        if advisor { log.edit(m, "A2"); }
+        log.entry(Done, "B");
+        if advisor { log.edit(m, ""); }
         if let (Some(answer), Some(reservation)) = (answer, reservation) {
             tokio::task::yield_now().await;
             answer.await.unwrap();
@@ -889,9 +840,8 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
             assert!(!writer.with_dom(|dom| dom.iter().any(|n| n.is_waiting_decision())));
             drop(close);
         }
-        let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
         let expected = if advisor { "A3" } else { "A1" };
-        assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, expected);
+        let review = expect_plan(&app, id, &mut feed, expected).await;
         assert_eq!(selections.load(Ordering::Relaxed), usize::from(advisor));
         approve_once(&app, id, review, expected).await;
         app.shutdown().await.unwrap();
@@ -907,9 +857,8 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
     app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
     let writer = app.library().live(id).unwrap().writer;
     let log = History::new(&writer);
-    let filler = log.turn(TurnStatus::Cancelled);
-    let noise = log.message(filler, "");
-    let a = log.message(log.turn(TurnStatus::Done), "A");
+    let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
+    let (_, a) = log.entry(TurnStatus::Done, "A");
     let card = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
     let mut pending = card;
     for rejected in [false, true] {
@@ -919,11 +868,8 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
         }
         for before in [0, 4096] {
             for fragmented in [false, true] {
-                for _ in 0..before { writer.commit(Draft::set(filler, attr::STATUS, TurnStatus::Cancelled)).unwrap(); }
-                for i in 0..256 {
-                    writer.commit(Draft::set_text(a, if i % 2 == 0 { "x" } else { "y" })).unwrap();
-                    if fragmented { writer.commit(Draft::append(noise, "x")).unwrap(); }
-                }
+                log.flood(filler, TurnStatus::Cancelled, before);
+                log.alternate(a, 256, fragmented.then_some(noise));
                 let boundary = writer.seq();
                 journal(&mut feed, |seq| seq >= boundary).await;
                 let dom = app.snapshot(id).unwrap();
@@ -935,8 +881,7 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
     let b = writer.with_dom(|dom| dom.get(pending).unwrap().parent);
     app.answer(id, pending, decide("Red")).await.unwrap();
     log.message(b, "B");
-    let revised = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-    assert_eq!(app.snapshot(id).unwrap().get(revised).unwrap().text, "B");
+    let revised = expect_plan(&app, id, &mut feed, "B").await;
     approve_once(&app, id, revised, "B").await;
     app.shutdown().await.unwrap();
 }
@@ -951,19 +896,18 @@ async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
         app.set_mode(id, SessionMode::Plan).await.unwrap();
         let writer = app.library().live(id).unwrap().writer;
         let log = History::new(&writer);
-        let b = log.message(log.turn(TurnStatus::Done), "B");
+        let (_, b) = log.entry(TurnStatus::Done, "B");
         let first = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
         writer.commit(Draft::set(first, attr::STATUS, DecisionStatus::Answered)).unwrap();
         let step = writer.commit(Draft::insert(log.root, ElementKind::Todo,
             [(attr::STATE, Value::from("in_progress")), (attr::ORIGIN, Value::from("plan"))], "Revise the plan")).unwrap().node;
-        let c = log.message(log.turn(TurnStatus::Done), "C");
-        let current = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        assert_eq!(app.snapshot(id).unwrap().get(current).unwrap().text, "C");
+        let (_, c) = log.entry(TurnStatus::Done, "C");
+        let current = expect_plan(&app, id, &mut feed, "C").await;
         let cancelled = log.turn(TurnStatus::Cancelled);
         app.retire(id, &app.binding(id).unwrap()).unwrap().await.unwrap();
         app.resume(id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
-        for _ in 0..fillers { writer.commit(Draft::set(cancelled, attr::STATUS, TurnStatus::Cancelled)).unwrap(); }
-        writer.commit(Draft::set_text(b, "B2")).unwrap();
+        log.flood(cancelled, TurnStatus::Cancelled, fillers);
+        log.edit(b, "B2");
         let boundary = writer.seq();
         journal(&mut feed, |seq| seq >= boundary).await;
         let dom = app.snapshot(id).unwrap();
@@ -995,10 +939,8 @@ async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_re
     let writer = app.library().live(id).unwrap().writer;
     let log = History::new(&writer);
     let filler = log.turn(TurnStatus::Running);
-    for _ in 0..4095 { writer.commit(Draft::set(filler, attr::STATUS, TurnStatus::Running)).unwrap(); }
-    let attrs = [(attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, DecisionStatus::Waiting.into()),
-        (attr::OPTIONS, Value::List(vec![answer::DENY.into()])), (attr::REQUEST_ID, "deny".into())];
-    let approval = writer.commit(Draft::insert(filler, ElementKind::Decision, attrs, "blocked")).unwrap().node;
+    log.flood(filler, TurnStatus::Running, 4095);
+    let approval = writer.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).unwrap().node;
     let (done, _) = log.propose(TurnStatus::Running, "only plan");
     let close = tokio::time::timeout(Duration::from_secs(2), close).await.unwrap().unwrap();
     assert!(app.library().live(id).is_none());
@@ -1007,7 +949,7 @@ async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_re
     journal_node(&app, id, &mut feed, |n| n.parent == done && n.str_attr(attr::BY) == Some("advisor")).await;
     let dom = app.snapshot(id).unwrap();
     assert_eq!(dom.iter().filter(|n| n.str_attr(attr::BY) == Some("advisor")).count(), 1);
-    assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), ["only plan"]);
+    fixture::only_card(&dom, "only plan");
     app.shutdown().await.unwrap();
 }
 
@@ -1031,8 +973,8 @@ async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the
     let log = History::new(&writer);
     let (before, _) = log.propose(TurnStatus::Running, "before overflow");
     let filler = log.turn(TurnStatus::Running);
-    for _ in 0..4096 { writer.commit(Draft::set(filler, attr::STATUS, TurnStatus::Running)).unwrap(); }
-    writer.commit(Draft::set(filler, attr::STATUS, TurnStatus::Cancelled)).unwrap();
+    log.flood(filler, TurnStatus::Running, 4096);
+    log.status(filler, TurnStatus::Cancelled);
     let (after, _) = log.propose(TurnStatus::Running, "after overflow");
     let close = app.request_close(id).unwrap();
     tokio::task::yield_now().await;
@@ -1042,7 +984,7 @@ async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the
     }
     let dom = app.snapshot(id).unwrap();
     assert_eq!(dom.iter().filter(|n| n.str_attr(attr::BY) == Some("advisor")).count(), 2);
-    assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), ["before overflow"]);
+    fixture::only_card(&dom, "before overflow");
     app.shutdown().await.unwrap();
 }
 
@@ -1064,6 +1006,26 @@ async fn plan_approval_executes_without_a_frontend() {
     app.shutdown().await.unwrap();
 }
 
+async fn execute_only_plan(app: &Application, id: &str, feed: &mut Feed, expected: &str, case: impl std::fmt::Debug) {
+    let review = waiting(app, id, DecisionKind::Plan, feed).await;
+    let dom = app.snapshot(id).unwrap();
+    assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{case:?}");
+    approve_plan(app, id, review).await;
+    fixture::assert_executed(app, id, expected);
+}
+
+async fn expect_plan(app: &Application, id: &str, feed: &mut Feed, expected: &str) -> NodeId {
+    let review = waiting(app, id, DecisionKind::Plan, feed).await;
+    assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, expected);
+    review
+}
+
+async fn execute_plan(app: &Application, id: &str, feed: &mut Feed) {
+    app.send(id, prompt("write the plan")).await.unwrap();
+    let review = waiting(app, id, DecisionKind::Plan, feed).await;
+    approve_plan(app, id, review).await;
+}
+
 async fn approve_once(app: &Application, session: &str, review: NodeId, expected: &str) {
     approve_plan(app, session, review).await;
     let suffix = format!("\n\n{expected}");
@@ -1075,11 +1037,14 @@ async fn approve_plan(app: &Application, session: &str, review: NodeId) {
         .await.expect("plan approval must not block on retiring the old binding").unwrap();
 }
 
+fn omp() -> ScriptedAdapter {
+    ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
+}
+
 fn plan_application() -> (TempDir, Application, ScriptedAdapter) {
     let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([2; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
+    let adapter = omp();
+    let app = local(&data, 2, adapter.clone());
     (data, app, adapter)
 }
 
@@ -1093,29 +1058,21 @@ fn open_plan_steps(app: &Application, id: &str) -> usize {
 
 #[tokio::test]
 async fn omp_interop_probes_before_start_and_resume() {
-    let caps = Capabilities::host_tools();
-    let with_plugins = Capabilities { features: vec![Feature::McpPluginDirs], ..Capabilities::host_tools() };
-    let fresh = || ScriptedAdapter::new("omp").capabilities(caps.clone()).capabilities_after_probe(with_plugins.clone());
     let data = tempfile::tempdir().unwrap();
-
-    let adapter = fresh();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([4; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
-    app.start("omp", plan_config(&data, "interop", None)).await.unwrap();
-    let cold = adapter.seen().configs[0].clone();
-    assert!(cold.mcp_servers.iter().any(|server| server.name == "loa"), "a cold start must detect plugin support before interop");
-    assert!(cold.host_tools.is_empty(), "omp reaches interop through the loa plugin, not root host tools");
-    app.shutdown().await.unwrap();
-    drop(app);
-
-    let resume = fresh();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([4; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(resume.clone()), &["always-ask"]);
-    app.resume("interop", SessionConfig::default()).await.unwrap();
-    let cold = resume.seen().configs[0].clone();
-    assert!(cold.mcp_servers.iter().any(|server| server.name == "loa"), "a cold resume must detect plugin support before interop");
-    assert!(cold.host_tools.is_empty());
-    app.shutdown().await.unwrap();
+    for resume in [false, true] {
+        let with_plugins = Capabilities { features: vec![Feature::McpPluginDirs], ..Capabilities::host_tools() };
+        let adapter = omp().capabilities_after_probe(with_plugins);
+        let app = local(&data, 4, adapter.clone());
+        if resume {
+            app.resume("interop", SessionConfig::default()).await.unwrap();
+        } else {
+            app.start("omp", plan_config(&data, "interop", None)).await.unwrap();
+        }
+        let cold = adapter.seen().configs[0].clone();
+        assert!(cold.mcp_servers.iter().any(|server| server.name == "loa"), "missing plugin support on cold launch (resume={resume})");
+        assert!(cold.host_tools.is_empty(), "omp reaches interop through the loa plugin");
+        app.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1135,9 +1092,7 @@ async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
     assert!(configs[1].host_tools.is_empty() && configs[1].mcp_servers.is_empty(), "a restricted launch gets no interop");
     assert_eq!(app.snapshot("plan").unwrap().root().unwrap().str_attr(attr::MODE), Some("plan"));
 
-    app.send("plan", prompt("write the plan")).await.unwrap();
-    let review = waiting(&app, "plan", DecisionKind::Plan, &mut feed).await;
-    approve_plan(&app, "plan", review).await;
+    execute_plan(&app, "plan", &mut feed).await;
     let configs = adapter.seen().configs;
     assert_eq!(configs.len(), 3, "approving restores an ordinary process before execution");
     assert!(!configs[2].app_plan);
@@ -1151,9 +1106,8 @@ async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
 #[tokio::test]
 async fn plan_notice_cannot_be_suppressed_by_send_or_steer() {
     let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([5; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools()).holding();
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
+    let adapter = omp().holding();
+    let app = local(&data, 5, adapter.clone());
     app.start("omp", plan_config(&data, "notice", Some(SessionMode::Plan))).await.unwrap();
     assert!(adapter.seen().configs[0].app_plan);
     let quoted = format!("Investigate without edits.\n\n{}", omgui_session::plan::PLAN_STEP);
@@ -1201,9 +1155,7 @@ impl Adapter for FailingPlanResume {
 #[tokio::test]
 async fn failed_plan_transition_never_admits_writable_prompt() {
     let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([6; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    app.register_adapter(Arc::new(FailingPlanResume(adapter)), &["always-ask"]);
+    let app = local(&data, 6, FailingPlanResume(omp()));
     app.start("omp", plan_config(&data, "fail", None)).await.unwrap();
     let error = app.set_mode("fail", SessionMode::Plan).await.unwrap_err();
     assert_eq!(error.code, Errc::Unsupported);
@@ -1218,9 +1170,7 @@ async fn failed_plan_transition_never_admits_writable_prompt() {
 #[tokio::test]
 async fn resume_rearms_cancelled_plan_review_once() {
     let data = tempfile::tempdir().unwrap();
-    let first = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    let app = Application::open_local(data.path().to_owned(), NodeKey([7; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(first), &["always-ask"]);
+    let app = local(&data, 7, omp());
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "rearm", Some(SessionMode::Plan))).await.unwrap();
     app.send("rearm", prompt("plan it")).await.unwrap();
@@ -1228,9 +1178,7 @@ async fn resume_rearms_cancelled_plan_review_once() {
     app.shutdown().await.unwrap();
     drop(app);
 
-    let second = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    let app = Application::open_local(data.path().to_owned(), NodeKey([7; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(second), &["always-ask"]);
+    let app = local(&data, 7, omp());
     let mut feed = app.subscribe();
     app.resume("rearm", SessionConfig::default()).await.unwrap();
     let dom = app.snapshot("rearm").unwrap();
@@ -1258,9 +1206,8 @@ async fn plan_relaunch_preserves_effective_launch_inputs() {
         Ok(ToolOutput::text(""))
     });
     let config = SessionConfig {
-        session_id: "keep".into(), cwd: data.path().to_owned(), approval_mode: Some("always-ask".into()),
         executable: Some(executable.clone()), disabled_tools: vec!["read".into()], host_tools: vec![contributed],
-        ..SessionConfig::default()
+        ..plan_config(&data, "keep", None)
     };
     let (original, mut close) = start_with_close(&app, adapter.clone(), config).await;
     assert_eq!(app.set_mode("keep", SessionMode::Plan).await.unwrap_err().code, Errc::Closed);
@@ -1273,9 +1220,7 @@ async fn plan_relaunch_preserves_effective_launch_inputs() {
     assert_eq!(plan.disabled_tools, ["read"], "disabled tools survive entering Plan");
     assert!(plan.app_plan && plan.host_tools.is_empty() && plan.mcp_servers.is_empty(), "a restricted launch strips contributions");
 
-    app.send("keep", prompt("write the plan")).await.unwrap();
-    let review = waiting(&app, "keep", DecisionKind::Plan, &mut feed).await;
-    approve_plan(&app, "keep", review).await;
+    execute_plan(&app, "keep", &mut feed).await;
     let normal = adapter.seen().configs.last().cloned().unwrap();
     assert!(!normal.app_plan);
     assert_eq!(normal.executable.as_deref(), Some(executable.as_path()), "the managed executable survives the return to Normal");
@@ -1292,8 +1237,7 @@ async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
     app.start("omp", plan_config(&data, "guard", None)).await.unwrap();
     app.send("guard", prompt("ask")).await.unwrap();
     let approval = waiting(&app, "guard", DecisionKind::Approval, &mut feed).await;
-    let PromptDelivery::Queued { receipt, .. } = app.send_with_mode("guard", prompt("queued"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("the waiting approval must make the queue hold the next prompt") };
+    let (_, receipt) = queue(&app, "guard", "queued").await;
     let live = app.library().live("guard").unwrap();
     let root = live.writer.with_dom(Dom::clone).root().unwrap().id;
     live.writer.commit(Draft::set(root, attr::MODE, SessionMode::Plan)).unwrap();
@@ -1314,14 +1258,12 @@ async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
 #[tokio::test]
 async fn plan_approval_is_refused_while_running_or_reviewing() {
     let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([8; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools()).holding();
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
+    let adapter = omp().holding();
+    let app = local(&data, 8, adapter.clone());
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "busy", Some(SessionMode::Plan))).await.unwrap();
     app.send("busy", prompt("working")).await.unwrap();
-    let PromptDelivery::Queued { receipt: _held, .. } = app.send_with_mode("busy", prompt("queued"), Some(PromptMode::Queue)).await.unwrap()
-        else { panic!("a running turn must hold the queued prompt") };
+    let (_, _held) = queue(&app, "busy", "queued").await;
     let live = app.library().live("busy").unwrap();
     let root = live.writer.with_dom(Dom::clone).root().unwrap().id;
     let review = live.writer.commit(Draft::insert(root, ElementKind::Decision, [
@@ -1339,15 +1281,11 @@ async fn plan_approval_is_refused_while_running_or_reviewing() {
 async fn plan_relaunch_refreshes_live_model_and_effort() {
     use omgui_harness_api::workspace::Selection;
     let data = tempfile::tempdir().unwrap();
-    let app = Application::open_local(data.path().to_owned(), NodeKey([9; 32]), "local".into()).unwrap();
     let capabilities = Capabilities { model_switch: ModelSwitch::PerCall, ..Capabilities::host_tools() };
     let adapter = ScriptedAdapter::new("omp").capabilities(capabilities)
         .models(&[("example/small", &[]), ("example/large", &[])]);
-    app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
-    let config = SessionConfig {
-        session_id: "live".into(), cwd: data.path().to_owned(), approval_mode: Some("always-ask".into()),
-        model: Some("example/small".into()), ..SessionConfig::default()
-    };
+    let app = local(&data, 9, adapter.clone());
+    let config = SessionConfig { model: Some("example/small".into()), ..plan_config(&data, "live", None) };
     app.start("omp", config).await.unwrap();
     app.set_session_control("live", Selection::Model("example/large".into())).await.unwrap();
     let live = app.library().live("live").unwrap();
@@ -1360,9 +1298,7 @@ async fn plan_relaunch_refreshes_live_model_and_effort() {
     assert_eq!(plan.effort.as_deref(), Some("high"), "the live effort survives entering Plan");
 
     let mut feed = app.subscribe();
-    app.send("live", prompt("write the plan")).await.unwrap();
-    let review = waiting(&app, "live", DecisionKind::Plan, &mut feed).await;
-    approve_plan(&app, "live", review).await;
+    execute_plan(&app, "live", &mut feed).await;
     let normal = adapter.seen().configs.last().cloned().unwrap();
     assert_eq!(normal.model.as_deref(), Some("example/large"), "the live model survives the return to Normal");
     assert_eq!(normal.effort.as_deref(), Some("high"), "the live effort survives the return to Normal");
