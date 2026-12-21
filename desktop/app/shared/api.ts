@@ -14,6 +14,9 @@ export interface SessionRow {
   title: string;
   project: string | null;
   delegated?: boolean;
+  parent?: string | null;
+  created?: number | null;
+  completed?: boolean;
   harness: string | null;
   node: string;
   waiting: boolean;

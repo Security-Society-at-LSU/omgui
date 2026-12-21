@@ -60,7 +60,8 @@ function sameRow(before: SessionRow, after: SessionRow, done: boolean | undefine
   return before.id === after.id && before.title === after.title && before.project === after.project
     && before.harness === after.harness && before.node === after.node && before.waiting === after.waiting
     && before.working === after.working && before.done === done && before.bound === after.bound
-    && before.delegated === after.delegated && before.updated === after.updated;
+    && before.delegated === after.delegated && before.parent === after.parent && before.created === after.created
+    && before.completed === after.completed && before.updated === after.updated;
 }
 
 interface HistorySnapshot {

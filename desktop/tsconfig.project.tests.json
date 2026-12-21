@@ -51,6 +51,7 @@
     "features/jam/renderer/jamSession.test.ts",
     "features/jam/shared/extension.test.ts",
     "features/mermaid/host/mermaid.test.ts",
+    "features/navigation/renderer/delegatedSessions.test.ts",
     "features/notes/host/notesClose.test.ts",
     "features/notes/renderer/notesUnload.test.ts",
     "features/peers/host/peers.test.ts",
@@ -187,6 +188,9 @@
     },
     {
       "path": "./tsconfig.project.feature.jam.contracts.json"
+    },
+    {
+      "path": "./tsconfig.project.feature.navigation.json"
     },
     {
       "path": "./tsconfig.project.feature.notes.json"
