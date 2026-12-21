@@ -633,17 +633,13 @@ fn claude_is_match(entry: &Value, id: &str, scope: &str, cwd: &Path) -> bool {
             || entry["projectPath"].as_str().is_some_and(|path| super::canonical(Path::new(path)) == cwd))
 }
 
-fn install_owned(entry: &Value) -> String {
-    const FIELDS: [&str; 7] = ["id", "scope", "version", "installPath", "installedAt", "lastUpdated", "projectPath"];
-    FIELDS.map(|key| entry[key].to_string()).join("\u{1f}")
-}
-
 fn claude_other_scopes(list: &Value, id: &str, scope: &str, cwd: &Path) -> Vec<String> {
+    const FIELDS: [&str; 7] = ["id", "scope", "version", "installPath", "installedAt", "lastUpdated", "projectPath"];
     let cwd = super::canonical(cwd);
-    let mut rows: Vec<String> = list.as_array().into_iter().flatten().filter(|entry| {
-        entry.get("id").and_then(Value::as_str) == Some(id) && !claude_is_match(entry, id, scope, &cwd)
-    }).map(install_owned).collect();
-    rows.sort();
+    let mut rows: Vec<_> = list.as_array().into_iter().flatten().filter(|entry| {
+        entry["id"] == id && !claude_is_match(entry, id, scope, &cwd)
+    }).map(|entry| serde_json::to_string(&FIELDS.map(|key| &entry[key])).expect("JSON fields")).collect();
+    rows.sort_unstable();
     rows
 }
 

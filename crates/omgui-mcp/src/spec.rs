@@ -37,16 +37,11 @@ impl ServerSpec {
     pub fn same_server(&self, other: &Self) -> bool {
         match (&self.transport, &other.transport) {
             (McpTransport::Stdio { command: a, args: a_args, .. }, McpTransport::Stdio { command: b, args: b_args, .. }) => a == b && a_args == b_args,
-            (McpTransport::Http { url: a, .. }, McpTransport::Http { url: b, .. }) => same_url(a, b),
+            (McpTransport::Http { url: a, .. }, McpTransport::Http { url: b, .. }) => {
+                a == b || matches!((url::Url::parse(a), url::Url::parse(b)), (Ok(a), Ok(b)) if a == b)
+            }
             _ => false,
         }
-    }
-}
-
-fn same_url(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
     }
 }
 
@@ -56,23 +51,19 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 pub fn parse_command(line: &str) -> Result<McpTransport> {
-    let words = shlex::split(line).ok_or_else(|| invalid("the command line has an unclosed quote".into()))?;
-    let mut words = words.into_iter().peekable();
+    let mut words = shlex::split(line).ok_or_else(|| invalid("the command line has an unclosed quote".into()))?.into_iter();
     let mut env = BTreeMap::new();
-    while let Some((name, value)) = words.peek().and_then(|word| env_assignment(word)) {
+    let command = loop {
+        let word = words.next().ok_or_else(|| invalid(EMPTY.into()))?;
+        let Some((name, value)) = word.split_once('=') else { break word };
+        let mut chars = name.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            break word;
+        }
         env.insert(name.to_owned(), value.to_owned());
-        words.next();
-    }
-    let command = words.next().ok_or_else(|| invalid(EMPTY.into()))?;
+    };
     Ok(McpTransport::Stdio { command, args: words.collect(), env })
-}
-
-fn env_assignment(word: &str) -> Option<(&str, &str)> {
-    let (name, value) = word.split_once('=')?;
-    let mut chars = name.chars();
-    let first = chars.next()?;
-    let valid = (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    valid.then_some((name, value))
 }
 
 pub fn http(url: impl Into<String>, headers: impl IntoIterator<Item = (String, String)>) -> Result<McpTransport> {

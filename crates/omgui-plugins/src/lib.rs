@@ -176,8 +176,9 @@ impl Preview {
         if self.opencode_edit.is_some() {
             return format!("Edit {}", self.program.display());
         }
-        std::iter::once(self.program.display().to_string()).chain(self.args.iter().cloned())
-            .map(|word| if shell_safe(&word) { word } else { omgui_exec::exec::shell_quote(&word) })
+        let program = self.program.to_string_lossy();
+        std::iter::once(program.as_ref()).chain(self.args.iter().map(String::as_str))
+            .map(|word| if shell_safe(word) { Cow::Borrowed(word) } else { Cow::Owned(omgui_exec::exec::shell_quote(word)) })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -394,8 +395,10 @@ fn parse_source(value: &serde_json::Value) -> Option<Source> {
 }
 
 fn codex_bundles(rows: &mut [Plugin], codex: &Path) {
-    let part = |part: &str| !part.is_empty() && Path::new(part).components().count() == 1
-        && matches!(Path::new(part).components().next(), Some(std::path::Component::Normal(_)));
+    let part = |part: &str| {
+        let mut components = Path::new(part).components();
+        matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+    };
     for row in rows.iter_mut().filter(|row| matches!(row.installed, Installed::Yes { .. })) {
         if row.local.is_none() && let (Some(catalog), Some(version)) = (row.catalog.as_deref(), row.version.as_deref())
             && [catalog, row.name.as_str(), version].into_iter().all(part) {

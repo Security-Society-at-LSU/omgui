@@ -6,7 +6,7 @@ use jsonc_parser::{ParseOptions, Scanner, parse_to_ast};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -449,9 +449,7 @@ pub(super) struct Edit {
 struct Draft { edit: Edit, effect: String }
 
 fn fingerprint(value: impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
 
 fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Draft, String> {
