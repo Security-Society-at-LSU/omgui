@@ -268,7 +268,6 @@ fn validate_layout(layout: &Layout, valid_ratio: fn(f32) -> bool) -> Result<()> 
         tabs.iter().try_for_each(|tab| tab_id(tab))
     }
 
-    // Detached tabs rejoin the focused pane when the desktop opens a profile.
     let mut count = layout.windows.len();
     let mut pending = vec![(&layout.main, 0)];
     while let Some((tile, depth)) = pending.pop() {
@@ -336,7 +335,6 @@ fn load_profile_or_seed(store: &ProfileStore, data_dir: &Path, config: &Config, 
     check_slug(slug)?;
     match store.load_with_warnings(slug) {
         Ok((profile, warnings)) => {
-            // The renderer clamps legacy ratios, but cannot open an invalid stack.
             validate_layout(&profile.layout, |ratio| ratio > 0.0 && ratio < 1.0)?;
             Ok((profile, warnings, true))
         },
