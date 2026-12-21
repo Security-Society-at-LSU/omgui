@@ -178,7 +178,7 @@ pub(crate) fn is_host_card(node: &Node) -> bool {
 fn unavailable() -> Error { omgui_util_api::error::err(Errc::Rejected, UNAVAILABLE) }
 
 fn raise(writer: &SessionWriter, prompt: &PromptView) -> Result<NodeId> {
-    let parent = writer.with_dom(|dom| dom.root().map(|root| dom.children_of_kind(root.id, ElementKind::Turn).last().map_or(root.id, |turn| turn.id)))
+    let parent = writer.with_dom(|dom| dom.root().map(|root| dom.children_of_kind(root.id, ElementKind::Turn).next_back().map_or(root.id, |turn| turn.id)))
         .ok_or_else(unavailable)?;
     let attrs = [
         (attr::KIND, DecisionKind::Approval.into()),

@@ -333,7 +333,7 @@ fn message_text(message: &Node) -> Option<&str> {
 }
 
 pub fn plan_text(dom: &Dom, turn: NodeId) -> Option<&str> {
-    dom.get(turn)?.children.iter().rev().find_map(|&id| message_text(dom.get(id)?))
+    dom.children(turn).rev().find_map(message_text)
 }
 
 fn done_turn(turn: &Node) -> bool {

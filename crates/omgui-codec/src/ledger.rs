@@ -64,9 +64,8 @@ impl TurnLedger {
 
     pub fn from_dom(dom: &Dom) -> Self {
         let Some(root) = dom.root() else { return Self::new(omgui_core_api::DOCUMENT) };
-        let latest = root.children.iter().rev().filter_map(|&id| dom.get(id)).find(|n| n.kind == E::Turn);
         let mut ledger = Self::new(root.id);
-        if let Some(turn) = latest.filter(|n| n.is_open_turn()) {
+        if let Some(turn) = dom.turns().next_back().filter(|n| n.is_open_turn()) {
             ledger.adopt(turn.id).waiting = dom.descendants(turn.id).filter(|n| n.is_waiting_decision()).map(|n| n.id).collect();
         }
         ledger

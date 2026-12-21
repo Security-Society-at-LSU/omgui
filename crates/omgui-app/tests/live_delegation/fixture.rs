@@ -263,11 +263,11 @@ fn observe(dom: &Dom, seen: &mut Seen) {
                 let entry = seen.calls.entry(node.id.0).or_default();
                 entry.parent = node.parent.0;
                 entry.status = node.str_attr(attr::STATUS).unwrap_or(CallStatus::Pending.as_str()).to_owned();
-                if let Some(input) = dom.children_of_kind(node.id, ElementKind::Input).last() {
+                if let Some(input) = dom.children_of_kind(node.id, ElementKind::Input).next_back() {
                     entry.input.clone_from(&input.text);
                 }
                 tool.clone_into(&mut entry.tool);
-                if let Some(result) = dom.children_of_kind(node.id, ElementKind::Result).last() {
+                if let Some(result) = dom.children_of_kind(node.id, ElementKind::Result).next_back() {
                     entry.result.clone_from(&result.text);
                     entry.result_error = result.bool_attr(attr::IS_ERROR).unwrap_or(false);
                 }

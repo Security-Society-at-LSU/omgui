@@ -57,7 +57,7 @@ pub(crate) fn raise(app: &mut Runtime, session: &str, args: QuestionArgs, reply:
             option.trim().is_empty() || option.len() > 1024 || args.options[..index].contains(option)
         })
     { return Err("invalid_question"); }
-    let turn = writer.with_dom(|dom| sessions::turns(dom).next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id))
+    let turn = writer.with_dom(|dom| dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id))
         .ok_or("task_not_active")?;
     if let Some(old) = child.question.take() { cancel_question_in(Some(&writer), old); }
     let attrs = [
@@ -95,7 +95,7 @@ pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, d
 }
 
 pub fn waiting(dom: &Dom) -> impl Iterator<Item = &Node> {
-    let turn = sessions::turns(dom).next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id);
+    let turn = dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id);
     let root = dom.root().map(|root| root.id);
     dom.waiting_decisions().filter(move |node|
         dom.ancestors(node.id).find(|ancestor| matches!(ancestor.kind, ElementKind::Turn | ElementKind::Session))
@@ -128,7 +128,7 @@ pub(crate) fn status(app: &Runtime, id: &str, access: Option<AccessLevel>) -> Js
         if app.observed_working(id, &session, dom) { return working(id); }
         let mut pending = waiting(dom).peekable();
         if pending.peek().is_none()
-            && sessions::turns(dom).next_back().and_then(|turn| turn.str_attr(attr::STATUS)) != Some(TurnStatus::Waiting.as_str()) {
+            && dom.turns().next_back().and_then(|turn| turn.str_attr(attr::STATUS)) != Some(TurnStatus::Waiting.as_str()) {
             return working(id);
         }
         let mut status = json!({"id": id, "status": "waiting_for_input"});

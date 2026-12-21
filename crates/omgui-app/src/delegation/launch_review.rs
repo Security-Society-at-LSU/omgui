@@ -32,7 +32,7 @@ pub(super) fn raise(app: &Runtime, writer: &ParentJournal, parent: &str, harness
     if app.writer(parent).is_none() { return Err("parent_not_active"); }
     let label = app.target_label(harness).unwrap_or(harness);
     let timeout = i64::try_from(timeout(app).as_millis()).unwrap_or(i64::MAX);
-    let owner = writer.with_dom(|dom| sessions::turns(dom).next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id)
+    let owner = writer.with_dom(|dom| dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id)
         .or_else(|| dom.root().map(|root| root.id))).ok_or("parent_not_active")?;
     let attrs = [
         (attr::KIND, Value::from(DecisionKind::Approval)),

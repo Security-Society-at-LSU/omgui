@@ -15,7 +15,7 @@ use omgui_napi::{self as workspace, blocking, Operation, validate_session_id};
 use serde_json::Value;
 use session_changes::SessionResources;
 
-use omgui_core_api::{Dom, ElementKind, Node, attr};
+use omgui_core_api::{Dom, Node, attr};
 use omgui_session::library::Library;
 
 pub fn with_session_dom<T>(library: &Library, id: &str, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
@@ -32,13 +32,9 @@ fn recorded_attachment(library: &Library, session: &str, references: impl Fn(&No
     }).ok()
 }
 
-fn latest_turn(dom: &Dom) -> Option<&Node> {
-    dom.root()?.children.iter().rev().filter_map(|id| dom.get(*id)).find(|node| node.kind == ElementKind::Turn)
-}
-
 #[cfg(test)]
 fn test_root(writer: &omgui_core_api::writer::DomWriter<'_>, id: &str, harness: &str, node: &str) -> omgui_core_api::NodeId {
-    writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+    writer.insert(omgui_core_api::DOCUMENT, omgui_core_api::ElementKind::Session, [
         (attr::ID, omgui_core_api::Value::from(id)), (attr::HARNESS, harness.into()), (attr::NODE, node.into()), (attr::CREATED, 1i64.into()),
     ], "").unwrap()
 }
@@ -137,7 +133,7 @@ pub async fn transcript(data_dir: String, id: String) -> Result<String> {
             projected["commands"] = commands;
         }
         if binding.as_ref().is_some_and(|binding| binding.state() == omgui_harness_api::SessionState::Running)
-            && let Some(turn) = latest_turn(&dom)
+            && let Some(turn) = dom.turns().next_back()
                 .filter(|turn| turn.str_attr(omgui_core_api::attr::STATUS) == Some(omgui_core_api::TurnStatus::Running.as_str()))
         {
             projected["activeTurn"] = Value::String(turn.id.0.to_string());
@@ -235,7 +231,7 @@ mod startup_tests {
 mod fixtures {
     use super::*;
     use omgui_core::DomEdit;
-    use omgui_core_api::{NodeId, Value};
+    use omgui_core_api::{ElementKind, NodeId, Value};
 
     pub fn node(id: u64, parent: u64, kind: ElementKind, children: &[u64], attrs: &[(&str, Value)]) -> Node {
         Node {

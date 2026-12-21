@@ -102,7 +102,7 @@ fn file_target(dom: &Dom, call: &Node, tool: &str) -> Option<String> {
     if !FILE_TOOLS.contains(&tool) {
         return None;
     }
-    let input = dom.children_of_kind(call.id, ElementKind::Input).last()?;
+    let input = dom.children_of_kind(call.id, ElementKind::Input).next_back()?;
     let args: serde_json::Value = serde_json::from_str(&input.text).ok()?;
     ["path", "file_path", "file"].into_iter().find_map(|key| args.get(key)?.as_str().map(str::trim).filter(|path| !path.is_empty())).map(str::to_owned)
 }

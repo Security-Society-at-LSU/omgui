@@ -214,7 +214,7 @@ impl Descendant {
         let idle = if live { "working" } else { self.status };
         let Some(session) = app.session(&self.id).filter(|session| session.live_harness().is_some()) else { return idle };
         self.with_transcript(app, |dom| {
-            let turn = sessions::turns(dom).next_back();
+            let turn = dom.turns().next_back();
             let status = turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse);
             if status == Some(TurnStatus::Waiting) || turn.is_some_and(|turn| {
                 turn.is_open_turn() && dom.waiting_decisions().any(|node| dom.ancestors(node.id).any(|a| a.id == turn.id))

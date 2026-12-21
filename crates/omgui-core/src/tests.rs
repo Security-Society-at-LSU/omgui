@@ -70,6 +70,9 @@ fn open_turns_and_root_shells_are_independent_and_counted() {
     assert!(dom.has_open_turn() && dom.has_running_shell());
     let mut restored = Dom::from_parts(dom.iter().cloned(), dom.next_id(), dom.seq()).unwrap();
     assert_eq!(restored, dom);
+    assert!(dom.turns().rev().map(|node| node.id).eq([turn, TURN]));
+    dom.nodes.remove(&turn);
+    assert_eq!(dom.turns().next_back().unwrap().id, TURN);
     restored.commit(Draft::clear(b, attr::STATUS), 8).unwrap();
     assert!(restored.has_open_turn() && !restored.has_running_shell());
     restored.commit(Draft::set(a, attr::KIND, "shell"), 9).unwrap();
@@ -77,6 +80,7 @@ fn open_turns_and_root_shells_are_independent_and_counted() {
     assert!(!restored.has_open_turn() && restored.has_running_shell());
     restored.commit(Draft::remove(ROOT), 11).unwrap();
     assert!(!restored.has_running_shell());
+    assert!(restored.turns().next_back().is_none());
 }
 
 fn insert_todo(dom: &mut Dom, parent: NodeId, attrs: impl IntoAttrs, text: &str) {

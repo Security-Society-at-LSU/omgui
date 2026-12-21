@@ -73,7 +73,7 @@ fn peer_forks_keep_todo_series_through_seed_live_updates_and_rewind() {
         let series = |view: &Dom| view.iter().filter(|n| n.str_attr(attr::TODO_SERIES) == Some("series"))
             .map(|n| (n.text.clone(), n.str_attr(attr::STATE).unwrap().to_owned())).collect::<Vec<_>>();
         assert_eq!(series(&view), [("First".into(), "pending".into()), ("Renamed".into(), "done".into())]);
-        let last_turn = view.children_of_kind(view.root().unwrap().id, K::Turn).last().unwrap().id;
+        let last_turn = view.children_of_kind(view.root().unwrap().id, K::Turn).next_back().unwrap().id;
         view.commit(Draft::remove(last_turn), 8).unwrap();
         assert_eq!(series(&view), [("First".into(), "pending".into())]);
         assert!(view.get(first).unwrap().str_attr(attr::TODO_SERIES).is_none());

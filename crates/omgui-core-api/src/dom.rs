@@ -71,12 +71,16 @@ impl Dom {
         self.activity.waiting.iter().map(|id| &self.nodes[id])
     }
 
-    pub fn children(&self, id: NodeId) -> impl Iterator<Item = &Node> {
+    pub fn children(&self, id: NodeId) -> impl DoubleEndedIterator<Item = &Node> {
         self.get(id).into_iter().flat_map(|n| &n.children).filter_map(|&c| self.get(c))
     }
 
-    pub fn children_of_kind(&self, id: NodeId, kind: ElementKind) -> impl Iterator<Item = &Node> {
+    pub fn children_of_kind(&self, id: NodeId, kind: ElementKind) -> impl DoubleEndedIterator<Item = &Node> {
         self.children(id).filter(move |n| n.kind == kind)
+    }
+
+    pub fn turns(&self) -> impl DoubleEndedIterator<Item = &Node> {
+        self.root.into_iter().flat_map(|id| self.children_of_kind(id, ElementKind::Turn))
     }
 
     pub fn descendants(&self, id: NodeId) -> impl Iterator<Item = &Node> {

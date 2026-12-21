@@ -133,7 +133,7 @@ fn clean_title(dom: &Dom, session_id: &str) -> Option<String> {
 }
 
 fn dom_activity(dom: &Dom) -> Option<(GroupStatus, String)> {
-    let turn = crate::latest_turn(dom)?;
+    let turn = dom.turns().next_back()?;
     match turn.str_attr(attr::STATUS).and_then(TurnStatus::parse) {
         Some(TurnStatus::Running) => {}
         Some(TurnStatus::Waiting) => return Some((GroupStatus::Waiting, "Waiting for input".into())),

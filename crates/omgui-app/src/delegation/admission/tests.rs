@@ -60,7 +60,7 @@ fn update(app: &Application, wake: bool, set: impl FnOnce(&mut Queue)) {
 fn delegate_call(app: &Application, request: &str) -> (NodeId, Json) {
     let writer = app.library().live("parent").unwrap().writer;
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.with_dom(|dom| super::super::sessions::turns(dom).next_back().map(|turn| turn.id)).unwrap_or_else(|| {
+    let turn = writer.with_dom(|dom| dom.turns().next_back().map(|turn| turn.id)).unwrap_or_else(|| {
         writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node
     });
     let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;

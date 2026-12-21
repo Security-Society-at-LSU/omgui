@@ -543,7 +543,7 @@ impl Application {
                 if first { changes.push(EventKind::Loaded); }
                 let previous = cursor.turn;
                 cursor.turn = None;
-                for node in sessions::turns(dom) {
+                for node in dom.turns() {
                     let open = node.is_open_turn();
                     cursor.turn = Some((node.id, open));
                     if first || previous.is_some_and(|(last, _)| node.id < last) { continue; }

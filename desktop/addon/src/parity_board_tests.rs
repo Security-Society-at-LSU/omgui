@@ -139,7 +139,7 @@ async fn delegate(app: &Application) -> (String, ScriptedAdapter) {
 
 async fn delegate_call(app: &Application, args: Json) -> Json {
     let writer = writer(app);
-    let turn = writer.with_dom(|dom| dom.children_of_kind(dom.root().unwrap().id, ElementKind::Turn).last().unwrap().id);
+    let turn = writer.with_dom(|dom| dom.children_of_kind(dom.root().unwrap().id, ElementKind::Turn).next_back().unwrap().id);
     let call = writer.commit(Draft::insert(turn, ElementKind::Call,
         [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;
     writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();

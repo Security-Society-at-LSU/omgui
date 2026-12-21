@@ -93,7 +93,7 @@ impl Application {
             if state.epoch != epoch { return; }
             let Some(latest) = writer.with_dom(|dom| {
                 dom.get(turn)?;
-                Some(dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last()).is_some_and(|last| last.id == turn))
+                Some(dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).next_back()).is_some_and(|last| last.id == turn))
             }) else { return };
             let message = match result {
                 Ok(Some(note)) => {

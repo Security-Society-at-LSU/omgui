@@ -121,7 +121,7 @@ pub enum FullOutputStatus {
 pub fn full_output_ref(dom: &Dom, call: &Node) -> Option<FullOutputRef> {
     let root = dom.root()?;
     let session = root.str_attr(attr::ID)?;
-    let result = dom.children_of_kind(call.id, ElementKind::Result).last()?;
+    let result = dom.children_of_kind(call.id, ElementKind::Result).next_back()?;
     let spill = omp_bash_result(dom, result)?;
     Some(if spill.is_empty() {
         FullOutputRef::Unavailable { status: FullOutputStatus::Unavailable }

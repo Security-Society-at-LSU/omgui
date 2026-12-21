@@ -16,7 +16,7 @@ use tokio::time::Instant;
 const OWN_PATCHES: &str = "x-own_patches";
 
 pub(crate) fn digest_node(dom: &Dom) -> (Option<&Node>, DigestState) {
-    let latest = dom.root().and_then(|root| root.children.iter().rev().filter_map(|id| dom.get(*id)).find(|n| n.kind == K::Digest));
+    let latest = dom.root.and_then(|root| dom.children_of_kind(root, K::Digest).next_back());
     let Some(node) = latest else { return (None, DigestState::Missing) };
     let uint = |name| node.int_attr(name).unwrap_or(0).max(0) as u64;
     let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(attr::SOURCE_SEQ).saturating_add(uint(OWN_PATCHES));
@@ -80,7 +80,7 @@ pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
         let _ = writeln!(text, "Title: {}", clip(title, BRIEF_CHARS));
     }
     render_open_items(dom, &mut text);
-    if let Some(compaction) = dom.children_of_kind(root.id, K::Compaction).filter(|c| c.str_attr(attr::STATUS).is_none_or(|s| s == JobStatus::Done.as_str()) && !c.text.is_empty()).last() {
+    if let Some(compaction) = dom.children_of_kind(root.id, K::Compaction).rfind(|c| c.str_attr(attr::STATUS).is_none_or(|s| s == JobStatus::Done.as_str()) && !c.text.is_empty()) {
         let _ = writeln!(text, "\n## Earlier summary\n{}", clip_marked(&compaction.text, MESSAGE_CHARS));
     }
     let mut remaining = MAX_CHARS;

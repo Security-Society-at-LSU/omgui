@@ -26,7 +26,7 @@ fn origin<'a>(dom: &'a Dom, session: &str, owner: &str, result_id: NodeId) -> Op
     let root = super::owned_root(dom, session, owner)?;
     let result = dom.get(result_id)?;
     let call = dom.get(result.parent)?;
-    if dom.children_of_kind(call.id, ElementKind::Result).last()?.id != result_id {
+    if dom.children_of_kind(call.id, ElementKind::Result).next_back()?.id != result_id {
         return None;
     }
     Some(Origin {

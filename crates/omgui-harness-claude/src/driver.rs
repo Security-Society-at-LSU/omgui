@@ -463,7 +463,7 @@ fn native_cursor(node: &Node) -> Option<&str> {
 fn rewind_checkpoint(prefix: &Dom) -> Option<(Uuid, Uuid)> {
     let root = prefix.root()?;
     let source = Uuid::parse_str(root.str_attr(attr::NATIVE_ID)?).ok()?;
-    let turn = prefix.children_of_kind(root.id, ElementKind::Turn).last()?;
+    let turn = prefix.children_of_kind(root.id, ElementKind::Turn).next_back()?;
     if turn.is_open_turn() || prefix.children_of_kind(root.id, ElementKind::Compaction).any(|node| node.id > turn.id) {
         return None;
     }

@@ -4,7 +4,7 @@ use omgui_session::services::Sessions as _;
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{NoticeAdmission, NoticeSender, Prompt, SessionState};
 use omgui_harness_runtime::HarnessSession;
-use omgui_core_api::{Dom, ElementKind, JobStatus, Node};
+use omgui_core_api::{Dom, JobStatus, Node};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::Errc;
 
@@ -41,10 +41,6 @@ impl Session {
     pub fn decision_open(&self, decision: NodeId) -> bool {
         self.live_harness().is_some() && self.with_journal(|dom| dom.get(decision).is_some_and(Node::is_waiting_decision))
     }
-}
-
-pub fn turns(dom: &Dom) -> impl DoubleEndedIterator<Item = &Node> {
-    dom.root().into_iter().flat_map(|root| root.children.iter()).filter_map(|&id| dom.get(id)).filter(|node| node.kind == ElementKind::Turn)
 }
 
 pub fn dom_busy(dom: &Dom) -> bool {
@@ -147,7 +143,7 @@ impl Runtime<'_> {
     }
 
     pub fn mark_sent(&mut self, id: &str) {
-        let turn = self.writer(id).and_then(|writer| writer.with_dom(|dom| turns(dom).next_back().map(|turn| turn.id)));
+        let turn = self.writer(id).and_then(|writer| writer.with_dom(|dom| dom.turns().next_back().map(|turn| turn.id)));
         self.state.sent.insert(id.to_owned(), turn);
     }
 

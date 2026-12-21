@@ -46,7 +46,7 @@ fn tokens(node: &Node, harness: &str) -> Option<f64> {
 }
 
 fn add_metric(dom: &Dom, turn: &Node, metric: &mut Metric, harness: &str, read: impl Fn(&Node) -> Option<f64>) {
-    let usage = |id| dom.children_of_kind(id, Kind::Usage).last();
+    let usage = |id| dom.children_of_kind(id, Kind::Usage).next_back();
     let summary = usage(turn.id);
     if let Some(value) = summary.and_then(&read) {
         metric.add(Some(value));

@@ -1077,7 +1077,7 @@ fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected:
         Errc::Busy.reject_if(state == SessionState::Waiting || dom.waiting_decisions().len() != 0,
             "Answer the pending decision before steering the current turn.")?;
         if state == SessionState::Running
-            && let Some(turn) = crate::delegation::sessions::turns(dom).next_back()
+            && let Some(turn) = dom.turns().next_back()
                 .filter(|turn| turn.str_attr(attr::STATUS) == Some(TurnStatus::Running.as_str()))
         {
             Errc::Conflict.reject_if(expected.is_some_and(|expected| expected != turn.id),

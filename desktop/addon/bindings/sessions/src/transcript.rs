@@ -47,7 +47,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     let local = matches!(view, View::LocalChat | View::History);
     let live = matches!(view, View::Transcript | View::LocalChat);
     let root = dom.root();
-    let latest_turn = crate::latest_turn(dom);
+    let latest_turn = dom.turns().next_back();
     let mut approvals = ApprovalLookup::default();
     let mut active_nodes = Vec::new();
     let mut shells = LegacyShells::default();

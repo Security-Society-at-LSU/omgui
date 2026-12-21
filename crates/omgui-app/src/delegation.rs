@@ -1087,7 +1087,7 @@ pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static s
     };
     check_capacity(app, &child.parent, id, &config.interop, runner_child_live(child))?;
     if session.live_harness().is_none() { return Ok(()) }
-    let previous = session.with_journal(|dom| sessions::turns(dom).rfind(|turn| !turn.is_open_turn()).map(|turn| turn.id));
+    let previous = session.with_journal(|dom| dom.turns().rfind(|turn| !turn.is_open_turn()).map(|turn| turn.id));
     let Some(mut child) = app.state.interop.idle.remove(id) else { return Ok(()) };
     child.opening_send = true;
     child.follow_up = true;
@@ -1551,7 +1551,7 @@ fn finish_turn(app: &mut Runtime, id: &str, ended: Option<NodeId>) {
     let terminal = app.session(id).and_then(|session| session.with_journal(|dom| {
         let turn = match ended {
             Some(turn) => dom.get(turn)?,
-            None => sessions::turns(dom).next_back()?,
+            None => dom.turns().next_back()?,
         };
         if child.previous_turn.is_some_and(|previous| turn.id <= previous) { return None; }
         let status = completed_turn(turn.str_attr(attr::STATUS).and_then(TurnStatus::parse))?;

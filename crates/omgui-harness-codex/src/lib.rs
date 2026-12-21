@@ -349,7 +349,7 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
         }
         Open::Resume { thread_id, .. } => ("thread/resume", thread_id, None),
         Open::Fork { thread_id, dom, root } => {
-            let last = dom.children_of_kind(root, ElementKind::Turn).filter_map(|t| t.str_attr(attr::ID)).last();
+            let last = dom.children_of_kind(root, ElementKind::Turn).filter_map(|t| t.str_attr(attr::ID)).next_back();
             ("thread/fork", thread_id, last)
         }
     };

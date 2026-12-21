@@ -482,12 +482,6 @@ impl Journal {
         self.fork_into(at_seq, new_session_id, None).map(|(journal, _)| journal)
     }
 
-    pub fn fork_initialized<T>(&self, at_seq: u64, new_session_id: &str,
-        initialize: impl FnOnce(&Dom) -> Result<(Vec<Draft>, T)>) -> Result<T>
-    {
-        self.fork_initialized_owned(at_seq, new_session_id, initialize).map(|(_, _, prepared)| prepared)
-    }
-
     pub fn fork_initialized_owned<T>(&self, at_seq: u64, new_session_id: &str,
         initialize: impl FnOnce(&Dom) -> Result<(Vec<Draft>, T)>) -> Result<(Journal, Dom, T)>
     {
