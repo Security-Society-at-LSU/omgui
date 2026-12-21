@@ -110,10 +110,14 @@ export function createSessionCatalog(listSessions: () => Promise<SessionRow[]>) 
   }
 
   function projectChanged(project: string, renamedTo?: string) {
-    const renameDraft = snapshot.newProject === project;
-    if (created?.project?.trim() === project) created = {...created, project: renamedTo ?? null};
-    else if (!renameDraft) return;
-    publish(snapshot.history, {...snapshot, newProject: renameDraft ? renamedTo : snapshot.newProject});
+    if (renamedTo === project) return;
+    generation++;
+    const update = (row: SessionRow) => row.project?.trim() === project ? {...row, project: renamedTo ?? null} : row;
+    if (created) created = update(created);
+    const {history, newProject} = snapshot;
+    const target = {...snapshot, newProject: newProject === project ? renamedTo : newProject};
+    if (history.status === 'loading' || !history.rows) publish(history, target);
+    else updateRows(history.rows.map(update), target);
   }
 
   function updateRows(rows: SessionRow[], target = snapshot) {

@@ -47,7 +47,7 @@ import {formatShortcut, KEYMAP, matchCustomShortcut, type KeyChord, type Workspa
 import {
   SheetTitle, MobileHost, MobileNav, MobileChanges, Sidebar, MobileInbox, provideNavigation,
 } from '../../features/navigation/renderer/wiring';
-import {NotesPanel, NotesProvider} from '../../features/notes/renderer/wiring';
+import {NotesPanel, NotesProvider, useProjectNotesGuard} from '../../features/notes/renderer/wiring';
 import {
   settingsTabs, configTabs, configTabLabel, type ConfigsTab, type SettingsTab, ModelRoles, PreferencesPanel, useDesktopPreferences, type ChatRulesContext, type SettingsLeaveGuard, providePreferences, stepChatTextSize, useGlowSettings,
 } from '../../features/preferences/renderer/wiring';
@@ -64,7 +64,7 @@ import {
   SurfaceReference, PreviewScope, SurfaceGallery, useSurfaceWorkspace, ChatSurfaces, turnSurfaceReferences,
 } from '../../features/surfaces/renderer/wiring';
 import {useCompact, useTabletSidebar} from '../../ui/responsive';
-import {ProjectMenu, NewProjectDialog, ProjectActionDialog, ProjectsScreen, useNewProject} from '../../features/projects/renderer/wiring';
+import {ProjectMenu, NewProjectDialog, ProjectActionDialog, ProjectsScreen, provideProjects, useNewProject} from '../../features/projects/renderer/wiring';
 import {PeerMenu, PeersTile, providePeers} from '../../features/peers/renderer/wiring';
 import {provideRemoteShell, RemoteShellPanel} from '../../features/remote-shell/renderer/wiring';
 import {
@@ -103,7 +103,7 @@ const {ExtensionSlot, useExtensionTiles} = extensionRenderers(bundledExtensions)
 const slots = {
   UnavailableTile,
   ExtensionSettings, GrantPrompt,
-  useVoiceHistory, voiceAnchors,
+  useVoiceHistory, voiceAnchors, useProjectNotesGuard,
   useSelectedTranscript, useLiveTranscript, useDelegatedTranscript, copyTranscriptMath,
   filePreviewLineCounts,
   attachTheme, useThoughtStream,
@@ -121,7 +121,7 @@ const slots = {
 };
 
 const providers = [
-  provideUserTiles,
+  provideUserTiles, provideProjects,
   provideDecisions,
   provideSessionControls,
   provideSessionActivity,
@@ -918,7 +918,6 @@ function WorkspaceContent() {
         </Dialog>}
       </ActivitySessionProvider>
       </SessionFeed>
-      </NotesProvider>
       {mobileWeb && inboxOpen && <MobileInbox inbox={inbox} onClose={() => setInboxOpen(false)}
         onSelect={session => { setInboxOpen(false); select(session); }} />}
       {renderPages(id, revision, localHarness, harnesses)}
@@ -934,6 +933,7 @@ function WorkspaceContent() {
           onNewInProject={project => { setProjects(undefined); newInProject(project); }}
           onSelectSession={session => { setProjects(undefined); selectChat(session); }} />
       </Dialog>}
+      </NotesProvider>
       {projectDraft && <TileDialogHost.Provider value={projectDraft.host}>
         <NewProjectDialog initial={projectDraft} projects={projectNames} onClose={closeProjectDraft}
           onCreated={name => {

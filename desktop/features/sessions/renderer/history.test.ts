@@ -186,6 +186,23 @@ test('only unseen completions get a done marker until the session is opened', as
   assert.deepEqual(done(), [quick.id]);
 });
 
+test('project changes update the active session before refresh and survive a late history read', async () => {
+  const active = {...row, project: 'Garden'};
+  const other = {...row, id: 'other', project: 'Station'};
+  const loader = createSessionCatalog(() => setImmediate([active, other]));
+  await loader.refresh();
+  loader.selectSession(active.id);
+  const stale = loader.refresh();
+  await Promise.resolve();
+  loader.projectChanged('Garden', 'Park');
+  assert.equal(loader.getSnapshot().active?.project, 'Park');
+  await stale;
+  assert.equal(loader.getRow(active.id)?.project, 'Park');
+  loader.projectChanged('Park');
+  assert.equal(loader.getSnapshot().active?.project, null);
+  assert.equal(loader.getRow(other.id), other);
+});
+
 test('a created session survives delayed listings and yields to its first authoritative row', async () => {
   const draft = {...row, title: 'New session', project: 'Garden'};
   const other = {...row, id: 'other', delegated: true};
