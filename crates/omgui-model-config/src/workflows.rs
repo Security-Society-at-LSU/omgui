@@ -81,9 +81,7 @@ pub fn role_for(name: &str) -> Result<String> {
 
 fn heading(line: &str) -> Option<(usize, &str)> {
     let level = line.bytes().take_while(|b| *b == b'#').count();
-    if (1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ') {
-        Some((level, line[level + 1..].trim()))
-    } else { None }
+    ((1..=6).contains(&level) && line.as_bytes().get(level) == Some(&b' ')).then(|| (level, line[level + 1..].trim()))
 }
 
 fn backticked(line: &str) -> Vec<String> {
@@ -230,8 +228,8 @@ fn render(role: &str, rules: &Rules, crlf: bool) -> Result<String> {
             for (label, rule, agents) in [(ALLOWED, "Route work only to these agents.", allowed), (DISALLOWED, "Never route work to these agents.", disallowed)] {
                 if !agents.is_empty() {
                     if out.ends_with("Mode.\n") { out.push('\n'); }
-                    let list = agents.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", ");
-                    out.push_str(&format!("{label}{list}. {rule}\n"));
+                    let list = agents.join("`, `");
+                    out.push_str(&format!("{label}`{list}`. {rule}\n"));
                 }
             }
             let notes = notes.replace("\r\n", "\n");
@@ -325,8 +323,10 @@ impl WorkflowFiles {
         let roles = config.model_roles()?;
         let old = previous_role.and_then(|role| roles.iter().find(|r| r.role == role));
         if previous_role.is_some() && old.is_none() { return Err(invalid("role", "workflow role no longer exists")); }
+        let same_role = previous_role == Some(workflow.role.as_str());
+        let rename = previous_role.filter(|_| !same_role);
         let mut names = roles.iter().map(|r| &r.role).chain(parsed.blocks.iter().map(|b| &b.role));
-        if previous_role != Some(workflow.role.as_str())
+        if !same_role
             && names.any(|name| Some(name.as_str()) != previous_role && name.eq_ignore_ascii_case(&workflow.role)) {
             return Err(invalid("role", "role already exists (case insensitive)"));
         }
@@ -336,28 +336,28 @@ impl WorkflowFiles {
         let eol = if parsed.crlf { "\r\n" } else { "\n" };
         let mut replacement = if let Some(block) = existing
             && matches!(workflow.rules, Rules::Managed { .. } | Rules::External { .. })
-            && previous_role == Some(workflow.role.as_str()) && block.rules == workflow.rules
+            && same_role && block.rules == workflow.rules
         {
             text[block.span.clone()].to_owned()
         } else if let Rules::External { text: body } = &workflow.rules {
             let block = existing.ok_or_else(|| invalid("rules", "external rules must retain their existing marker"))?;
-            if previous_role != Some(workflow.role.as_str()) {
+            if !same_role {
                 return Err(invalid("role", "an externally edited workflow cannot be renamed"));
             }
             let original = &text[block.span.clone()];
             if has_workflow_marker(body) {
                 return Err(invalid("rules", "the raw text must not contain workflow markers"));
             }
-            let start = original.find('\n').ok_or_else(|| malformed("workflow marker has no body"))? + 1;
-            let end = original.rfind('\n').ok_or_else(|| malformed("workflow marker has no end"))? + 1;
+            let (start, _) = original.split_once('\n').ok_or_else(|| malformed("workflow marker has no body"))?;
+            let (_, end) = original.rsplit_once('\n').ok_or_else(|| malformed("workflow marker has no end"))?;
             let boundary = if body.is_empty() || body.ends_with('\n') { "" }
-                else if original[..start].ends_with("\r\n") { "\r\n" } else { "\n" };
-            format!("{}{body}{boundary}{}", &original[..start], &original[end..])
+                else if start.ends_with('\r') { "\r\n" } else { "\n" };
+            format!("{start}\n{body}{boundary}{end}")
         } else {
             render(&workflow.role, &workflow.rules, parsed.crlf)?
         };
         if matches!(workflow.rules, Rules::HandWritten { .. }) {
-            if let Some(previous) = previous_role && previous != workflow.role {
+            if let Some(previous) = rename {
                 replacement = replacement.replace(&format!("`{previous}`"), &format!("`{}`", workflow.role));
             }
             if !replacement.ends_with('\n') && existing.is_none_or(|block| block.span.end < text.len()) { replacement.push_str(eol); }
@@ -378,9 +378,9 @@ impl WorkflowFiles {
         let candidates = if previous_role.is_none() && workflow.models.is_empty() {
             &roles.iter().find(|r| r.role == "default").ok_or_else(|| invalid("modelRoles", "there is no default role to copy"))?.candidates
         } else { &workflow.models };
-        if previous_role != Some(workflow.role.as_str()) || old.is_some_and(|r| &r.candidates != candidates) {
+        if !same_role || old.is_some_and(|r| &r.candidates != candidates) {
             config.set_model_role(&workflow.role, candidates)?;
-            if let Some(previous) = previous_role && previous != workflow.role { config.clear_model_role(previous)?; }
+            if let Some(previous) = rename { config.clear_model_role(previous)?; }
         }
         self.commit(config, snapshot, &new_rules, validator).await
     }

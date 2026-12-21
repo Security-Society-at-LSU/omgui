@@ -89,12 +89,9 @@ pub(super) fn load_root(text: &str, what: &str) -> Result<Yaml> {
     match (docs.next(), docs.next()) {
         (None, _) | (Some(Yaml::Null), None) => Ok(Yaml::Hash(Hash::new())),
         (Some(_), Some(_)) => Err(unsupported(what, "it holds several YAML documents")),
-        (Some(root @ Yaml::Hash(_)), None) => {
-            if text.lines().find(|l| mapping_line(l)).is_some_and(|l| l.trim_start().starts_with('{')) {
-                return Err(unsupported(what, "its root is a flow mapping"));
-            }
-            Ok(root)
-        }
+        (Some(Yaml::Hash(_)), None) if text.lines().find(|l| mapping_line(l)).is_some_and(|l| l.trim_start().starts_with('{')) =>
+            Err(unsupported(what, "its root is a flow mapping")),
+        (Some(root @ Yaml::Hash(_)), None) => Ok(root),
         (Some(_), None) => Err(unsupported(what, "its root is not a mapping")),
     }
 }
@@ -321,18 +318,12 @@ fn render_string(s: &str) -> Cow<'_, str> {
 
 fn plain_safe(s: &str) -> bool {
     let Some(first) = s.chars().next() else { return false };
-    let allowed = |c: char| c.is_ascii_alphanumeric() || "_-./@+$~:() *,".contains(c);
-    if !(first.is_ascii_alphanumeric() || "_./$~".contains(first))
-        || s.ends_with([':', ' '])
-        || s.contains(": ")
-        || s.contains(" #")
-        || s.contains("  ")
-        || !s.chars().all(allowed)
-        || matches!(s.to_ascii_lowercase().as_str(), "y" | "n" | "yes" | "no" | "on" | "off" | "true" | "false" | "null" | "~")
-    {
-        return false;
-    }
-    matches!(Yaml::from_str(s), Yaml::String(_))
+    let reserved = ["y", "n", "yes", "no", "on", "off", "true", "false", "null", "~"];
+    (first.is_ascii_alphanumeric() || "_./$~".contains(first))
+        && !s.ends_with([':', ' ']) && !s.contains(": ") && !s.contains("  ")
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-./@+$~:() *,".contains(&c))
+        && !reserved.iter().any(|word| s.eq_ignore_ascii_case(word))
+        && matches!(Yaml::from_str(s), Yaml::String(_))
 }
 
 pub(crate) fn entries(value: &Yaml) -> impl Iterator<Item = (&str, &Yaml)> {

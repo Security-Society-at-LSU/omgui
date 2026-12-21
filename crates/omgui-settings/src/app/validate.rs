@@ -8,7 +8,7 @@ const PORT: &str = "must be between 1 and 65535";
 const EMPTY: &str = "must not be empty";
 const POSITIVE: &str = "must be at least 1";
 
-fn each<K: AsRef<str>, T, R: Into<String>>(
+fn each<K: AsRef<str>, T, R: std::fmt::Display>(
     path: &str, map: impl IntoIterator<Item = (K, T)>, reason: impl Fn(T) -> Option<R>,
 ) -> Result<()> {
     for (key, item) in map {

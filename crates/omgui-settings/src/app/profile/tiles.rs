@@ -17,22 +17,18 @@ pub struct TileInstance {
 pub fn tile_tab(id: &str) -> String { format!("{PREFIX}{id}") }
 
 pub fn parse_tile_tab(tab: &str) -> Option<(&str, Option<u32>)> {
-    let rest = tab.strip_prefix(PREFIX)?;
-    let (id, n) = match rest.split_once('#') {
-        Some((id, n)) => {
-            let parsed: u32 = n.parse().ok().filter(|v: &u32| *v > 0 && v.to_string() == n)?;
-            (id, Some(parsed))
-        }
-        None => (rest, None),
-    };
-    valid_control_id(id).then_some((id, n))
+    let mut parts = tab.strip_prefix(PREFIX)?.splitn(2, '#');
+    let id = parts.next()?;
+    if !valid_control_id(id) { return None; }
+    let Some(n) = parts.next() else { return Some((id, None)) };
+    if !matches!(n.as_bytes().first(), Some(b'1'..=b'9')) { return None; }
+    Some((id, Some(n.parse().ok()?)))
 }
 
 pub fn next_tile_tab<'a>(id: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
     let taken: std::collections::HashSet<u32> = existing.into_iter()
         .filter_map(parse_tile_tab)
-        .filter(|(other, _)| *other == id)
-        .filter_map(|(_, n)| n)
+        .filter_map(|(other, n)| n.filter(|_| other == id))
         .collect();
     let n = (1u32..).find(|n| !taken.contains(n)).unwrap();
     format!("{PREFIX}{id}#{n}")

@@ -38,11 +38,16 @@ fn edits_preserve_layout() {
 #[test]
 fn misreadable_values_are_quoted_and_odd_files_refused() {
     let mut d = YamlDocument::parse("", "x").unwrap();
-    for (k, v) in [("a", "yes"), ("b", "1.5"), ("c", "@smol"), ("d", "x: y"), ("e", "!op read"), ("hex", "0x20"), ("exp", "2e5"), ("inf", ".Inf")] {
+    for (k, v) in [
+        ("a", "yes"), ("mixed", "Off"), ("hash", "a # b"), ("b", "1.5"), ("c", "@smol"),
+        ("d", "x: y"), ("e", "!op read"), ("hex", "0x20"), ("exp", "2e5"), ("inf", ".Inf"),
+    ] {
         d.update(&[k], Some(ystr(v))).unwrap();
         assert_eq!(d.get(&[k]), Some(&ystr(v)));
     }
-    assert!(d.text().contains("e: \"!op read\""));
+    for expected in ["e: \"!op read\"", "mixed: \"Off\"", "hash: \"a # b\""] {
+        assert!(d.text().contains(expected), "{expected}");
+    }
     for (text, code) in [("{a: 1}", Errc::Unsupported), ("a: 1\n---\nb: 2\n", Errc::Unsupported), ("a: [1", Errc::Parse)] {
         assert_eq!(YamlDocument::parse(text, "x").unwrap_err().code, code, "{text}");
     }

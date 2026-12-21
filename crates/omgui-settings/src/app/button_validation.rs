@@ -6,23 +6,19 @@ use super::{ActionKind, Button, ParamType, Profile, TileDef};
 use omgui_settings_api::theme::{valid_control_id, valid_slug};
 
 pub(super) fn portable_script_path(file: &Path) -> bool {
-    if file.as_os_str().is_empty() {
-        return false;
-    }
-    file.components().all(|component| match component {
-        Component::Normal(name) => {
-            let name = name.to_string_lossy();
-            !name.contains('\\')
-                && !(name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':')
-        }
-        _ => false,
+    !file.as_os_str().is_empty() && file.components().all(|component| {
+        let Component::Normal(name) = component else { return false };
+        let name = name.to_string_lossy();
+        !name.contains('\\') && !matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
     })
 }
 
-pub fn validate_button(button: &Button) -> std::result::Result<(), String> {
-    if !valid_control_id(&button.id) {
-        return Err(format!("invalid id `{}`: must match [a-z0-9-]+", button.id));
-    }
+fn check_id(id: &str) -> Result<(), String> {
+    valid_control_id(id).then_some(()).ok_or_else(|| format!("invalid id `{id}`: must match [a-z0-9-]+"))
+}
+
+pub fn validate_button(button: &Button) -> Result<(), String> {
+    check_id(&button.id)?;
     if let Some(source) = &button.legacy {
         if !button.actions.is_empty() || source.len() > 64 * 1024 {
             return Err("legacy buttons must contain only source text up to 64 KiB".into());
@@ -42,18 +38,13 @@ pub fn validate_button(button: &Button) -> std::result::Result<(), String> {
             _ => {}
         }
         let (max, multiline) = match action.kind {
-            ActionKind::Command => {
-                if text.trim().is_empty() || text.trim_start().starts_with("button.") {
-                    return Err("empty or nested button commands are not allowed".into());
-                }
-                (16 * 1024, false)
-            }
+            ActionKind::Command if text.trim().is_empty() || text.trim_start().starts_with("button.") =>
+                return Err("empty or nested button commands are not allowed".into()),
+            ActionKind::Command => (16 * 1024, false),
             ActionKind::Shell => (64 * 1024, true),
             ActionKind::Open | ActionKind::Close | ActionKind::Focus | ActionKind::Theme => (256, false),
-            ActionKind::Profile => {
-                if !valid_slug(text) { return Err("invalid profile slug".into()); }
-                (128, false)
-            }
+            ActionKind::Profile if !valid_slug(text) => return Err("invalid profile slug".into()),
+            ActionKind::Profile => (128, false),
             _ => (16 * 1024, true),
         };
         total += text.len();
@@ -64,10 +55,8 @@ pub fn validate_button(button: &Button) -> std::result::Result<(), String> {
     Ok(())
 }
 
-pub fn validate_tile(tile: &TileDef) -> std::result::Result<(), String> {
-    if !valid_control_id(&tile.id) {
-        return Err(format!("invalid id `{}`: must match [a-z0-9-]+", tile.id));
-    }
+pub fn validate_tile(tile: &TileDef) -> Result<(), String> {
+    check_id(&tile.id)?;
     if tile.api < 1 {
         return Err("api must be at least 1".into());
     }
@@ -76,11 +65,9 @@ pub fn validate_tile(tile: &TileDef) -> std::result::Result<(), String> {
     }
     for (name, spec) in &tile.params {
         use serde_json::Value as V;
-        let ok = matches!(
-            (&spec.default, spec.r#type),
-            (None, _) | (Some(V::String(_)), ParamType::String) | (Some(V::Number(_)), ParamType::Number) | (Some(V::Bool(_)), ParamType::Bool)
-        );
-        if !ok {
+        if let Some(value) = &spec.default
+            && !matches!((value, spec.r#type), (V::String(_), ParamType::String) | (V::Number(_), ParamType::Number) | (V::Bool(_), ParamType::Bool))
+        {
             return Err(format!("param `{name}` default doesn't match its type"));
         }
     }

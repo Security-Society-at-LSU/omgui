@@ -33,8 +33,8 @@ fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -
     T::deserialize(d).map(Some)
 }
 
-pub(crate) fn invalid(key: impl Into<String>, reason: impl Into<String>) -> Error {
-    omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` {}", key.into(), reason.into()))
+pub(crate) fn invalid(key: impl std::fmt::Display, reason: impl std::fmt::Display) -> Error {
+    omgui_util_api::error::err(Errc::InvalidArgument, format!("`{key}` {reason}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,7 +156,7 @@ fn document(bytes: &[u8], label: &str, supported: u32) -> Result<(Table, Option<
 
 fn field_error(error: serde_path_to_error::Error<toml::de::Error>) -> Error {
     let key = error.path().to_string();
-    invalid(if key == "." { "(top level)".to_owned() } else { key }, error.into_inner().message().to_owned())
+    invalid(if key == "." { "(top level)" } else { &key }, error.inner().message())
 }
 
 fn decode(mut doc: Table) -> Result<Config> {

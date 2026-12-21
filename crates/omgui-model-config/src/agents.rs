@@ -199,18 +199,17 @@ impl Discovery {
     }
 
     pub fn load(self) -> Listing<AgentSummary> {
+        fn read_name(path: &Path) -> Result<String> {
+            if !path.symlink_metadata()?.is_file() { return Err(invalid("agent", "not a regular file")); }
+            let text = read(path)?;
+            let root = load_root(&split_front_matter(&text)?.front, FRONT)?;
+            Ok(root["name"].as_str().unwrap_or_default().to_owned())
+        }
+
         let mut broken = self.broken;
         let mut files = Vec::with_capacity(self.entries.len());
         for (path, enabled, _) in self.entries {
-            let name = match path.symlink_metadata() {
-                Ok(meta) if meta.is_file() => read(&path).and_then(|text| {
-                    let root = load_root(&split_front_matter(&text)?.front, FRONT)?;
-                    Ok(root["name"].as_str().unwrap_or_default().to_owned())
-                }),
-                Ok(_) => Err(invalid("agent", "not a regular file")),
-                Err(e) => Err(Error::from(e)),
-            };
-            match name {
+            match read_name(&path) {
                 Ok(name) => files.push(AgentSummary { name, path, enabled }),
                 Err(e) => broken.push((path, e)),
             }
@@ -257,11 +256,10 @@ pub fn validate(def: &AgentDefinition, known_tools: &[String], known_agents: &[S
     if let Some(level) = def.thinking_level().filter(|l| !THINKING_LEVELS.contains(l)) {
         push("thinkingLevel", format!("unknown thinking level '{level}'"));
     }
-    if let Some(models) = def.front.strings(&["model"]) {
-        let mut models = models.peekable();
-        if models.peek().is_none() || models.any(|m| m.trim().is_empty()) {
-            push("model", "model entries must not be empty".into());
-        }
+    if let Some(mut models) = def.front.strings(&["model"]).map(Iterator::peekable)
+        && (models.peek().is_none() || models.any(|m| m.trim().is_empty()))
+    {
+        push("model", "model entries must not be empty".into());
     }
     errors
 }

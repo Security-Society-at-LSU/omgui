@@ -182,11 +182,8 @@ impl ProfileStore {
     pub fn path(&self, slug: &str) -> PathBuf { self.dir(slug).join(PROFILE_FILE) }
 
     fn check_slug(slug: &str) -> Result<()> {
-        if valid_slug(slug) {
-            Ok(())
-        } else {
-            Err(invalid("slug", format!("{slug:?} is not a valid profile slug ([a-z0-9-]+, not a reserved Windows name)")))
-        }
+        valid_slug(slug).then_some(()).ok_or_else(|| invalid("slug",
+            format!("{slug:?} is not a valid profile slug ([a-z0-9-]+, not a reserved Windows name)")))
     }
 
     fn entries(&self) -> impl Iterator<Item = (String, std::fs::DirEntry)> {
@@ -243,11 +240,8 @@ impl ProfileStore {
         let bars = decode_controls::<Bar>(&mut doc, "bars", "Bar", &mut warnings)?;
         let mut tiles = decode_controls::<TileDef>(&mut doc, "tiles", "Tile", &mut warnings)?;
         super::button_validation::retain_valid_tiles(&mut tiles, &mut warnings);
-        let mut profile: Profile = serde_path_to_error::deserialize(doc).map_err(super::field_error)?;
-        profile.buttons = buttons;
-        profile.bars = bars;
-        profile.tiles = tiles;
-        Ok((profile, warnings))
+        let profile: Profile = serde_path_to_error::deserialize(doc).map_err(super::field_error)?;
+        Ok((Profile { buttons, bars, tiles, ..profile }, warnings))
     }
 
     fn encode(profile: &Profile) -> Result<String> {
@@ -398,16 +392,14 @@ fn decode_controls<T: serde::de::DeserializeOwned>(
     };
     let mut kept = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
-        let id = entry.as_table().and_then(|table| table.get("id")).and_then(Value::as_str)
-            .map(str::to_owned);
+        let id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
         match serde_path_to_error::deserialize::<_, T>(entry) {
             Ok(control) => kept.push(control),
             Err(error) => {
                 let path = error.path().to_string();
-                let message = error.into_inner().message().to_owned();
-                let detail = if path == "." { message } else { format!("{path}: {message}") };
                 let id = id.map_or_else(String::new, |id| format!(" `{id}`"));
-                warnings.push(format!("{label} #{index}{id} skipped: {detail}"));
+                let prefix = if path == "." { String::new() } else { format!("{path}: ") };
+                warnings.push(format!("{label} #{index}{id} skipped: {prefix}{}", error.inner().message()));
             }
         }
     }
@@ -439,12 +431,7 @@ fn walk_files(root: &Path, mut visit: impl FnMut(&Path, std::fs::DirEntry)) {
 const MAX_SCRIPT_STAMP_BYTES: u64 = 1024 * 1024;
 
 fn fingerprint(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100000001b3))
 }
 
 fn read_bounded(path: &Path, bytes: &mut Vec<u8>, size: u64, limit: u64) -> std::io::Result<bool> {
