@@ -14,7 +14,7 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
-use omgui_harness::testing::{FakeProcess, WatchSink, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip, turn_done};
+use omgui_harness::testing::{FakeProcess, WatchSink, pending, poll_until, refused, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip, turn_done};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -593,11 +593,11 @@ fn project_history_lists_titles_newest_first_once_and_deletes_with_sidecars() {
 
 #[tokio::test]
 async fn one_shot_runs_a_role_without_session_or_memory_and_reports_failures() {
-    let (dir, fake) = FakeProcess::temporary("").unwrap();
-    std::fs::write(dir.path().join("answer"), "answer").unwrap();
-    let omp = OneShot::new(fake.executable().to_owned(), dir.path());
+    let fake = FakeProcess::scripted("");
+    std::fs::write(fake.dir().join("answer"), "answer").unwrap();
+    let omp = OneShot::new(fake.executable().to_owned(), fake.dir());
     assert_eq!((omp.summarize())("Summarize: ".into(), "the input".into()).await.unwrap(), "answer");
-    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+    let read = |name: &str| std::fs::read_to_string(fake.dir().join(name)).unwrap();
     let args = read("args");
     let args: Vec<&str> = args.lines().collect();
     assert!(["-p", "--no-session", "--no-tools", "--no-title"].iter().all(|f| args.contains(f)), "{args:?}");
@@ -608,7 +608,7 @@ async fn one_shot_runs_a_role_without_session_or_memory_and_reports_failures() {
     let echoed = (omp.summarize())("".into(), "echo mail@host and @local://x".into()).await.unwrap();
     assert_eq!(read("stdin"), "echo mail@\u{200B}host and @\u{200B}local://x", "omp sees no `@path` mentions in the input");
     assert_eq!(echoed, "echo mail@host and @local://x", "the reply comes back without the guard");
-    assert!(OneShot::new(dir.path().join("absent"), dir.path()).ask("@smol", "hi").await.unwrap_err().message.contains("can't run"));
+    assert!(OneShot::new(fake.dir().join("absent"), fake.dir()).ask("@smol", "hi").await.unwrap_err().message.contains("can't run"));
 }
 
 #[tokio::test]
@@ -653,16 +653,16 @@ fn ready_script(mut script: String, state: &str, audio: bool) -> String {
     script + &stop
 }
 
-fn adapter(dir: &Path, fake: &FakeProcess) -> OmpAdapter {
-    OmpAdapter::new(OmpAdapterConfig { executable: fake.executable().to_owned(), ..OmpAdapterConfig::new("owner", dir.join("state")) })
+fn adapter(fake: &FakeProcess) -> OmpAdapter {
+    OmpAdapter::new(OmpAdapterConfig { executable: fake.executable().to_owned(), ..OmpAdapterConfig::new("owner", fake.dir().join("state")) })
 }
 
 async fn start_script<S: PatchSink + Default + 'static>(script: &str, id: &str, settings: SessionConfig) -> OmpCase<S> {
-    let (dir, fake) = FakeProcess::temporary(script).unwrap();
+    let fake = FakeProcess::scripted(script);
     let sink = Arc::<S>::default();
-    let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), ..settings };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
-    OmpCase { session, sink, fake, dir }
+    let config = SessionConfig { session_id: id.into(), cwd: fake.dir().to_owned(), ..settings };
+    let session = adapter(&fake).start(config, sink.clone()).await.unwrap();
+    OmpCase { session, sink, fake }
 }
 
 fn native_policy(cwd: &Path, mode: &str, approvals: Value, bash: Value) {
@@ -721,10 +721,10 @@ fn sandbox_config(dir: &Path) -> SessionConfig {
 #[tokio::test]
 async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_config() {
     let state = json!({"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false});
-    let (dir, fake) = FakeProcess::temporary(&session_script(&state.to_string())).unwrap();
+    let fake = FakeProcess::scripted(&session_script(&state.to_string()));
     let program = fake.executable().to_owned();
-    std::fs::write(dir.path().join("help"), DELEGATION_HELP).unwrap();
-    let adapter = OmpAdapter::new(OmpAdapterConfig::new("owner", dir.path().join("state")));
+    std::fs::write(fake.dir().join("help"), DELEGATION_HELP).unwrap();
+    let adapter = OmpAdapter::new(OmpAdapterConfig::new("owner", fake.dir().join("state")));
     let scope = |modes| json!({"goal.continuationModes": {"value": modes}});
     let user_overlays = ["first.yml", "last.yml"];
     for (case, global, project, overlays, delegated, expected) in [
@@ -735,7 +735,7 @@ async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_confi
         ("global probe failed", None, json!({}), false, false, json!(["interactive"])),
         ("invalid project probe", Some(json!({})), json!([]), false, false, json!(["interactive"])),
     ] {
-        let cwd = tempfile::tempdir_in(dir.path()).unwrap();
+        let cwd = tempfile::tempdir_in(fake.dir()).unwrap();
         let agent = cwd.path().join("agent");
         std::fs::create_dir(&agent).unwrap();
         if let Some(global) = &global {
@@ -790,14 +790,14 @@ async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_confi
     }
 }
 
-fn delegated_fake(script: &str, help: &str) -> (tempfile::TempDir, OmpAdapter, FakeProcess) {
-    let (dir, fake) = FakeProcess::temporary(script).unwrap();
-    native_policy(dir.path(), "yolo", json!({}), json!([]));
-    std::fs::write(dir.path().join("help"), help).unwrap();
-    std::fs::write(dir.path().join("version"), "19.4.1\n").unwrap();
-    let mut adapter = adapter(dir.path(), &fake);
+fn delegated_fake(script: &str, help: &str) -> (OmpAdapter, FakeProcess) {
+    let fake = FakeProcess::scripted(script);
+    native_policy(fake.dir(), "yolo", json!({}), json!([]));
+    std::fs::write(fake.dir().join("help"), help).unwrap();
+    std::fs::write(fake.dir().join("version"), "19.4.1\n").unwrap();
+    let mut adapter = adapter(&fake);
     adapter.config.approval_mode = Some("yolo".into());
-    (dir, adapter, fake)
+    (adapter, fake)
 }
 
 fn delegated_config(dir: &Path, level: AccessLevel) -> SessionConfig {
@@ -831,15 +831,15 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
         (AccessLevel::Edits, "write"),
         (AccessLevel::Full, "yolo"),
     ] {
-        let (dir, mut adapter, fake) = delegated_fake(&session_script(READ_ROSTER), DELEGATION_HELP);
+        let (mut adapter, fake) = delegated_fake(&session_script(READ_ROSTER), DELEGATION_HELP);
         if level == AccessLevel::Full {
             adapter.config.approval_mode = Some("always-ask".into());
-            native_policy(dir.path(), "always-ask", json!({"edit":"deny"}), json!([]));
+            native_policy(fake.dir(), "always-ask", json!({"edit":"deny"}), json!([]));
         }
         assert!(adapter.delegation_access().is_empty(), "unprobed executable must not advertise delegation");
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
-        let config = SessionConfig { effort: Some("low".into()), ..delegated_config(dir.path(), level) };
+        let config = SessionConfig { effort: Some("low".into()), ..delegated_config(fake.dir(), level) };
         let args = launch_args(&adapter, config, &fake).await;
         assert!(!args.iter().any(|arg| arg == "--allow-home"));
         assert_eq!(args.iter().any(|arg| arg == "--no-tools"), level == AccessLevel::ReadOnly);
@@ -858,19 +858,13 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
     }
 }
 
-async fn refused(adapter: &OmpAdapter, config: SessionConfig, code: Errc, needle: &str) {
-    let error = adapter.start(config, Arc::<WatchSink>::default()).await.err().unwrap();
-    assert_eq!(error.code, code, "{}", error.message);
-    assert!(error.message.contains(needle), "expected {needle:?}: {}", error.message);
-}
-
 #[tokio::test]
 async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
     let script = session_script(NATIVE);
-    let (dir, modern, _) = delegated_fake(&script, DELEGATION_HELP);
+    let (modern, primary) = delegated_fake(&script, DELEGATION_HELP);
     assert!(modern.availability().await.is_ready());
     let help = "  --no-tools    Disable all built-in tools\n  --approval-mode=<value>    Session approval mode (always-ask|write)";
-    let (_legacy, old, fake) = delegated_fake(&script, help);
+    let (old, fake) = delegated_fake(&script, help);
     assert!(old.availability().await.is_ready());
     assert!(old.delegation_access().is_empty());
     for (level, message) in [
@@ -878,9 +872,9 @@ async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
         (AccessLevel::Ask, "lacks session approval overrides"),
         (AccessLevel::Full, "lacks the yolo session approval override"),
     ] {
-        let mut config = delegated_config(dir.path(), level);
+        let mut config = delegated_config(primary.dir(), level);
         config.executable = Some(old.config.executable.clone());
-        refused(&modern, config, Errc::Unsupported, message).await;
+        refused(&modern, config, Errc::Unsupported, &[message]).await;
     }
     assert!(fake.args().is_empty(), "the configured default's support must not authorize launching a different executable");
 }
@@ -897,13 +891,16 @@ fn unpinned_help() -> String {
 enum Roster<'a> { Fallback, Allowed(Option<&'a str>), Refused(Errc, &'a str) }
 
 async fn read_only_roster(help: &str, state: &str, disabled: &[&str], expected: Roster<'_>) {
-    let (dir, adapter, fake) = delegated_fake(&session_script(state), help);
+    let (adapter, fake) = delegated_fake(&session_script(state), help);
     let config = SessionConfig {
         disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(),
-        ..delegated_config(dir.path(), AccessLevel::ReadOnly)
+        ..delegated_config(fake.dir(), AccessLevel::ReadOnly)
     };
     let pinned = match expected {
-        Roster::Refused(code, needle) => return refused(&adapter, config, code, needle).await,
+        Roster::Refused(code, needle) => {
+            refused(&adapter, config, code, &[needle]).await;
+            return;
+        }
         Roster::Allowed(pinned) => pinned,
         Roster::Fallback => {
             assert!(adapter.availability().await.is_ready());
@@ -947,9 +944,9 @@ async fn sandbox_only_omp_launch_offers_only_the_explicit_host_tools() {
         {"name": "sandbox_bash"}, {"name": "sandbox_read"}, {"name": "sandbox_write"}, {"name": "sandbox_list"},
     ]);
     let state = json!({"sessionId": "native-1", "isStreaming": false, "dumpTools": dumped}).to_string();
-    let (dir, adapter, fake) = delegated_fake(&sandbox_script(&state), SANDBOX_HELP);
+    let (adapter, fake) = delegated_fake(&sandbox_script(&state), SANDBOX_HELP);
     assert!(adapter.capabilities().sandbox_only, "OMP implements the sandbox-only launch");
-    let session = adapter.start(sandbox_config(dir.path()), Arc::new(WatchSink::default())).await.unwrap();
+    let session = adapter.start(sandbox_config(fake.dir()), Arc::new(WatchSink::default())).await.unwrap();
     let args = fake.args();
     for flag in ["--no-tools", "--no-extensions", "--no-lsp", "--no-skills", "--no-prewalk", "--no-rules", "--no-context-files", "--no-title"] {
         assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}");
@@ -969,8 +966,8 @@ async fn sandbox_only_omp_launch_offers_only_the_explicit_host_tools() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_only_omp_launch_refuses_an_unverified_help_page() {
-    let (dir, adapter, fake) = delegated_fake("", DELEGATION_HELP);
-    refused(&adapter, sandbox_config(dir.path()), Errc::Unsupported, "sandbox-only").await;
+    let (adapter, fake) = delegated_fake("", DELEGATION_HELP);
+    refused(&adapter, sandbox_config(fake.dir()), Errc::Unsupported, &["sandbox-only"]).await;
     assert!(fake.args().is_empty(), "an unverified OMP must not be spawned");
 }
 
@@ -981,8 +978,8 @@ async fn sandbox_only_omp_launch_refuses_an_unverifiable_or_wider_tool_roster() 
         (json!({"sessionId": "native-1", "isStreaming": false}), Errc::Unsupported, "active tools"),
         (json!({"sessionId": "native-1", "isStreaming": false, "dumpTools": [{"name": "sandbox_read"}, {"name": "bash"}]}), Errc::PermissionDenied, "bash"),
     ] {
-        let (dir, adapter, fake) = delegated_fake(&sandbox_script(&state.to_string()), SANDBOX_HELP);
-        refused(&adapter, sandbox_config(dir.path()), code, needle).await;
+        let (adapter, fake) = delegated_fake(&sandbox_script(&state.to_string()), SANDBOX_HELP);
+        refused(&adapter, sandbox_config(fake.dir()), code, &[needle]).await;
         assert!(!fake.args().is_empty(), "the roster is checked on the running session");
     }
 }
@@ -991,7 +988,7 @@ async fn sandbox_only_omp_launch_refuses_an_unverifiable_or_wider_tool_roster() 
 async fn omp_mcp_plugin_dirs_follow_the_installed_help() {
     let plugin_help = format!("{DELEGATION_HELP}\n  --plugin-dir <path>        Load plugin from directory");
     for (help, expected) in [(DELEGATION_HELP, false), (plugin_help.as_str(), true)] {
-        let (_dir, adapter, _fake) = delegated_fake("", help);
+        let (adapter, _fake) = delegated_fake("", help);
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.capabilities().has(Feature::McpPluginDirs), expected);
     }
@@ -1001,19 +998,19 @@ fn plugin_help() -> String {
     format!("{DELEGATION_HELP}\n  --plugin-dir <path>        Load plugin from directory\n")
 }
 
-fn probe_fixture(help: &str) -> (tempfile::TempDir, OmpAdapter, impl Fn() -> u64 + use<>) {
-    let (dir, fake) = FakeProcess::temporary("exit 88\n").unwrap();
-    std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-    std::fs::write(dir.path().join("help"), help).unwrap();
-    let count = dir.path().join("help-count");
+fn probe_fixture(help: &str) -> (FakeProcess, OmpAdapter, impl Fn() -> u64 + use<>) {
+    let fake = FakeProcess::scripted("exit 88\n");
+    std::fs::write(fake.dir().join("version"), "19.5.0\n").unwrap();
+    std::fs::write(fake.dir().join("help"), help).unwrap();
+    let count = fake.dir().join("help-count");
     std::fs::write(&count, "").unwrap();
-    let adapter = adapter(dir.path(), &fake);
-    (dir, adapter, move || std::fs::metadata(&count).unwrap().len())
+    let adapter = adapter(&fake);
+    (fake, adapter, move || std::fs::metadata(&count).unwrap().len())
 }
 
 #[tokio::test]
 async fn omp_picker_availability_skips_help_and_leaves_capabilities_for_launch() {
-    let (_dir, adapter, probes) = probe_fixture(&plugin_help());
+    let (_fake, adapter, probes) = probe_fixture(&plugin_help());
 
     let availability = adapter.picker_availability().await;
     assert!(availability.is_ready(), "{availability:?}");
@@ -1029,7 +1026,7 @@ async fn omp_picker_availability_skips_help_and_leaves_capabilities_for_launch()
 
 #[tokio::test]
 async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabilities() {
-    let (dir, first, probes) = probe_fixture(&plugin_help());
+    let (fake, first, probes) = probe_fixture(&plugin_help());
     let second = OmpAdapter::new(first.config.clone());
 
     let (first_ready, second_ready) = futures::join!(first.availability(), second.availability());
@@ -1045,7 +1042,7 @@ async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabili
     assert!(first.availability().await.is_ready());
     assert_eq!(probes(), 3, "completed probes are not cached");
 
-    std::fs::write(dir.path().join("help"), DELEGATION_HELP).unwrap();
+    std::fs::write(fake.dir().join("help"), DELEGATION_HELP).unwrap();
     assert!(second.availability().await.is_ready());
     assert_eq!(probes(), 4);
     assert!(!second.capabilities().has(Feature::McpPluginDirs), "the second instance refreshes its own capabilities");
@@ -1054,9 +1051,9 @@ async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabili
 
 #[tokio::test]
 async fn omp_concurrent_help_failure_shares_and_failed_launches_retry() {
-    let (dir, first, probes) = probe_fixture(DELEGATION_HELP);
+    let (fake, first, probes) = probe_fixture(DELEGATION_HELP);
     let second = OmpAdapter::new(first.config.clone());
-    let failure = dir.path().join("help-stderr");
+    let failure = fake.dir().join("help-stderr");
     std::fs::write(&failure, "probe failed\n").unwrap();
 
     let (first_probe, second_probe) = futures::join!(first.availability(), second.availability());
@@ -1078,8 +1075,8 @@ async fn omp_concurrent_help_failure_shares_and_failed_launches_retry() {
 
 #[tokio::test]
 async fn omp_concurrent_availability_for_different_executables_does_not_share_help() {
-    let (_first_dir, a, first_count) = probe_fixture(DELEGATION_HELP);
-    let (_second_dir, b, second_count) = probe_fixture(DELEGATION_HELP);
+    let (_first, a, first_count) = probe_fixture(DELEGATION_HELP);
+    let (_second, b, second_count) = probe_fixture(DELEGATION_HELP);
     let (first, second) = futures::join!(a.availability(), b.availability());
     assert!(first.is_ready() && second.is_ready(), "{first:?} {second:?}");
     assert_eq!((first_count(), second_count()), (1, 1));
@@ -1087,8 +1084,8 @@ async fn omp_concurrent_availability_for_different_executables_does_not_share_he
 
 #[tokio::test]
 async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
-    let (dir, adapter, probes) = probe_fixture(DELEGATION_HELP);
-    let failure = dir.path().join("help-stderr");
+    let (fake, adapter, probes) = probe_fixture(DELEGATION_HELP);
+    let failure = fake.dir().join("help-stderr");
     std::fs::write(&failure, "probe failed\n").unwrap();
 
     futures::join!(adapter.ensure_capabilities(), adapter.ensure_capabilities());
@@ -1107,7 +1104,7 @@ async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
     assert_eq!(probes(), 3);
     assert!(adapter.availability().await.is_ready());
     assert_eq!(probes(), 4, "an explicit probe always refreshes");
-    std::fs::write(dir.path().join("help"), plugin_help()).unwrap();
+    std::fs::write(fake.dir().join("help"), plugin_help()).unwrap();
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.capabilities().has(Feature::McpPluginDirs), "plugin support follows the installed help");
     adapter.ensure_capabilities().await;
@@ -1116,14 +1113,14 @@ async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
 
 #[tokio::test]
 async fn delegated_omp_refuses_app_mcp() {
-    let (dir, adapter, fake) = delegated_fake("", DELEGATION_HELP);
+    let (adapter, fake) = delegated_fake("", DELEGATION_HELP);
     for level in AccessLevel::ALL {
         let config = SessionConfig {
             delegated_access: Some(level),
             mcp_servers: vec![McpServerSpec { name: "external".into(), transport: McpTransport::Stdio {
                 command: "external-mcp".into(), args: Vec::new(), env: Default::default(),
             }}],
-            session_id: "child".into(), cwd: dir.path().to_owned(), ..Default::default()
+            ..fake.config("child")
         };
         let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
         assert_eq!((error.code, error.message.as_str()), (Errc::Unsupported, "target_access_unsupported"));
@@ -1133,8 +1130,8 @@ async fn delegated_omp_refuses_app_mcp() {
 
 #[tokio::test]
 async fn delegated_edits_keep_operator_denies_and_downgrade_grants_without_rewriting_bash() {
-    let (dir, adapter, fake) = delegated_fake(&session_script(NATIVE), DELEGATION_HELP);
-    let cwd = dir.path().to_owned();
+    let (adapter, fake) = delegated_fake(&session_script(NATIVE), DELEGATION_HELP);
+    let cwd = fake.dir().to_owned();
     let config = SessionConfig { disabled_tools: vec!["debug".into()], ..delegated_config(&cwd, AccessLevel::Edits) };
     let bash = json!([
         {"match":"git status*", "approval":"prompt"},
@@ -1156,8 +1153,8 @@ async fn delegated_edits_keep_operator_denies_and_downgrade_grants_without_rewri
 
 #[tokio::test]
 async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a_worktree() {
-    let (dir, adapter, fake) = delegated_fake("", DELEGATION_HELP);
-    let cwd = dir.path().to_owned();
+    let (adapter, fake) = delegated_fake("", DELEGATION_HELP);
+    let cwd = fake.dir().to_owned();
     let mut config = delegated_config(&cwd, AccessLevel::Ask);
     native_policy(&cwd, "yolo", json!({}), json!([
         {"match":"git status*", "approval":"allow"},
@@ -1192,7 +1189,7 @@ async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a
         target[key]["value"] = value;
         std::fs::write(settings_file(&checkout), target.to_string()).unwrap();
         for level in [AccessLevel::Ask, AccessLevel::Full] {
-            refused(&adapter, SessionConfig { delegated_access: Some(level), ..config.clone() }, Errc::Unsupported, "lead's settings").await;
+            refused(&adapter, SessionConfig { delegated_access: Some(level), ..config.clone() }, Errc::Unsupported, &["lead's settings"]).await;
         }
     }
     assert!(fake.args().is_empty(), "must not start RPC with a weaker checkout policy");
@@ -1200,8 +1197,8 @@ async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a
 
 #[tokio::test]
 async fn delegated_omp_ignores_harmless_worktree_differences_but_keeps_read_limits() {
-    let (dir, adapter, fake) = delegated_fake(&session_script(EMPTY_ROSTER), DELEGATION_HELP);
-    let source = dir.path();
+    let (adapter, fake) = delegated_fake(&session_script(EMPTY_ROSTER), DELEGATION_HELP);
+    let source = fake.dir();
     let checkout = source.join("worktree");
     std::fs::create_dir(&checkout).unwrap();
     let settings = |model: &str, theme: &str, provenance: &str, folders: Value| json!({
@@ -1240,8 +1237,8 @@ async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
 > {"type":"tool_execution_end","toolCallId":"write-1","toolName":"write","result":"denied","isError":true}
 > {"type":"prompt_result","status":"completed","agentInvoked":true}
 "#);
-    let (dir, adapter, fake) = delegated_fake(&script, DELEGATION_HELP);
-    let config = SessionConfig { named: true, ..delegated_config(dir.path(), AccessLevel::Ask) };
+    let (adapter, fake) = delegated_fake(&script, DELEGATION_HELP);
+    let config = SessionConfig { named: true, ..delegated_config(fake.dir(), AccessLevel::Ask) };
     let (sink, session) = WatchSink::start(&adapter, config).await;
     session.send(prompt("Write a note", "owner")).await.unwrap();
     let decision = sink.wait_map("native write approval", |dom| {
@@ -1258,9 +1255,9 @@ async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
 
 #[tokio::test]
 async fn omp_edits_confinement_blocks_writes_resolving_outside_the_workspace() {
-    let (dir, adapter, fake) = delegated_fake(&session_script(NATIVE), DELEGATION_HELP);
+    let (adapter, fake) = delegated_fake(&session_script(NATIVE), DELEGATION_HELP);
     for (level, guarded) in [(AccessLevel::Ask, false), (AccessLevel::Edits, true)] {
-        let config = delegated_config(dir.path(), level);
+        let config = delegated_config(fake.dir(), level);
         let args = launch_args(&adapter, config, &fake).await;
         assert!(args.iter().any(|arg| arg == "--no-extensions"), "{level:?} must disable discovered extensions");
         let extensions: Vec<_> = args.windows(2).filter(|pair| pair[0] == "--extension").map(|pair| std::path::PathBuf::from(&pair[1])).collect();
@@ -1387,10 +1384,10 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
             None => reply("get_tree", &rewind_tree(Value::Null)),
         };
         let script = session_script(NATIVE) + &steps;
-        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-        let (cfg, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], true);
+        let fake = FakeProcess::scripted(&script);
+        let (cfg, sink, _) = saved_session(fake.dir(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], true);
         let dom = sink.inner.dom();
-        match adapter(dir.path(), &fake).resume(cfg, &dom, sink.clone()).await {
+        match adapter(&fake).resume(cfg, &dom, sink.clone()).await {
             Ok(session) if verified => session.shutdown().await.unwrap(),
             Err(error) if !verified => assert_eq!(error.code, Errc::Protocol),
             _ => panic!("unexpected reopen result for verified={verified}"),
@@ -1437,7 +1434,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
         "fresh tool ran"
     })];
     let session = tokio::time::timeout(
-        Duration::from_secs(5), adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()),
+        Duration::from_secs(5), adapter(&fake).resume(config, &sink.inner.dom(), sink.clone()),
     ).await.expect("reopening must not wait for a stale tool to run").unwrap();
     assert!(fake.args().windows(2).any(|args| args[0] == "--resume" && args[1] == "native.jsonl"));
     let before = fake.received();
@@ -1467,15 +1464,15 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
 
 #[tokio::test]
 async fn omp_pending_call_warning_is_redacted_from_an_exit_before_ready() {
-    let (dir, fake) = FakeProcess::temporary(concat!(
+    let fake = FakeProcess::scripted(concat!(
         "stderr earlier diagnostic\n",
         "stderr \x1b[33mPrevious session ended while 1 tool call remained pending: bash old command `private-first-line\x1b[39m\n",
         "stderr \x1b[33mThe prior OMP process exited before recording tool result(s).\x1b[39m\n",
         "stderr \x1b[33mprivate-continuation`. The prior OMP process exited before recording tool result(s).\x1b[39m\n",
         "exit 7\n",
-    )).unwrap();
+    ));
     let mut options = SpawnOptions::new(fake.executable());
-    options.cwd = Some(dir.path().to_owned());
+    options.cwd = Some(fake.dir().to_owned());
     options.args.extend(["--resume".into(), "native.jsonl".into()]);
     let result = tokio::time::timeout(Duration::from_secs(3), RpcClient::start(options)).await
         .expect("the child exit should complete startup without waiting for ready");
@@ -1512,7 +1509,7 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
         let w = DomWriter::new(&sink.inner);
         let app_todo = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::ORIGIN, "app"), (attr::STATE, "in_progress")], "Plan mode").unwrap();
         let legacy = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::STATE, "cancelled")], "Stale").unwrap();
-        let session = adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
+        let session = adapter(&fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
         assert_eq!(todo_rows(&sink.inner.dom()), [("Current", Some("blocked"), Some("Restored")), ("Carry", Some("done"), Some("Restored"))]);
         session.send(prompt("Continue", "owner")).await.unwrap();
         sink.until("current todo replacement", |dom| todo_rows(dom) == [("Next", Some("in_progress"), Some("Live"))]).await;
@@ -1531,9 +1528,9 @@ async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup
     let wrong = todo_phase("Wrong branch", &[("Later task", "completed")]);
     let mut script = session_script(&json!({"sessionId":"native-1","todoPhases":[wrong]}).to_string());
     script.push_str(&navigation(rewind_todo_tree, r#"{"cancelled":false}"#, Some(json!("prior-edit"))));
-    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-    let (config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], false);
-    let session = adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
+    let fake = FakeProcess::scripted(&script);
+    let (config, sink, _) = saved_session(fake.dir(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], false);
+    let session = adapter(&fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
     assert_eq!(todo_rows(&sink.inner.dom()), [("Prior task", Some("blocked"), Some("Earlier"))]);
     session.shutdown().await.unwrap();
 }
@@ -1549,7 +1546,7 @@ async fn startup_errors_name_the_stage_and_hide_omp_output() {
         if stage == "spawn" {
             config.executable = Some(config.cwd.join("no-such-omp"));
         }
-        adapter(&config.cwd, fake)
+        adapter(fake)
     }).await;
 }
 
@@ -1564,10 +1561,10 @@ async fn rejected_startup_shuts_down_with_a_full_event_queue() {
     script.extend(std::iter::repeat_n(' ', 256 * 1024));
     script.push('\n');
 
-    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-    let mut adapter = adapter(dir.path(), &fake);
+    let fake = FakeProcess::scripted(&script);
+    let mut adapter = adapter(&fake);
     adapter.config.shutdown_grace = Duration::from_millis(180);
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), ..Default::default() };
+    let config = fake.config("app");
     let result = tokio::time::timeout(Duration::from_secs(3), adapter.start(config, Arc::new(WatchSink::default())))
         .await.expect("startup rejection should shut down the child even with a full notification queue");
     let error = result.err().expect("the fake rejected startup");
@@ -1583,13 +1580,13 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
         if matches {
             script.push_str(&navigation(rewind_tree, r#"{"cancelled":false}"#, Some(Value::Null)));
         }
-        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-        let (config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[
+        let fake = FakeProcess::scripted(&script);
+        let (config, sink, _) = saved_session(fake.dir(), Path::new("native.jsonl"), &[
             (attr::NATIVE_ID, "native-1"), ("x-rewind-entry", "prior-rewind-entry"),
         ], true);
         let binding = rewind_target(&sink, "dormant", [(attr::ROLE, "user"), ("x-omp-entry", "e1")]);
         let source = sink.inner.dom();
-        let reopened = adapter(dir.path(), &fake).resume_for_rewind(config, &source, sink.clone()).await;
+        let reopened = adapter(&fake).resume_for_rewind(config, &source, sink.clone()).await;
         if matches {
             let reopened = reopened.expect("the native session matches the journal");
             assert!(!fake.received().iter().any(|frame| frame["type"] == "navigate_tree"));
@@ -1673,7 +1670,7 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==",
     ];
     let attachments = pngs.iter().enumerate().map(|(index, encoded)| {
-        let path = case.dir.path().join(format!("{index}.png"));
+        let path = case.fake.dir().join(format!("{index}.png"));
         std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(encoded).unwrap()).unwrap();
         Attachment { path, mime: Some("image/png".into()) }
     }).collect::<Vec<_>>();
@@ -1700,11 +1697,8 @@ fn received_count(fake: &FakeProcess, command: &str) -> usize {
 }
 
 async fn wait_for_omp_command(fake: &FakeProcess, command: &str, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while received_count(fake, command) < count {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
+    tokio::time::timeout(Duration::from_secs(5), poll_until(10, || received_count(fake, command) >= count))
+        .await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
 }
 
 const AGENT_START: &str = "> {\"type\":\"agent_start\"}\n";
@@ -1733,7 +1727,6 @@ struct OmpCase<S = WatchSink> {
     session: Box<dyn HarnessSession>,
     sink: Arc<S>,
     fake: FakeProcess,
-    dir: tempfile::TempDir,
 }
 
 impl<S> OmpCase<S> {
@@ -1751,7 +1744,7 @@ impl OmpCase {
     }
 
     fn release(&self, gate: &str) {
-        std::fs::write(self.dir.path().join(gate), "").unwrap();
+        std::fs::write(self.fake.dir().join(gate), "").unwrap();
     }
 
     async fn to_text(&self, gate: &str, text: &str) -> NodeId {
@@ -1850,7 +1843,7 @@ await-file acknowledge-third
     case.release("acknowledge");
     case.idle().await;
     let mut waiter = case.session.send(prompt("latest prompt", "new author"));
-    still_pending(&mut waiter, "an anonymous agent_start cannot acknowledge the send",
+    pending(&mut waiter, "an anonymous agent_start cannot acknowledge the send",
         case.sink.until("the actual turn", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("running")))).await;
     assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| n.text != "latest prompt")));
     drop(waiter);
@@ -1951,15 +1944,8 @@ async fn expect_busy(request: impl Future<Output = omgui_util_api::error::Result
     assert_eq!(error.code, Errc::Busy);
 }
 
-async fn still_pending<T: std::fmt::Debug>(request: impl Future<Output = T>, why: &str, observed: impl Future<Output = ()>) {
-    tokio::select! {
-        result = request => panic!("{why}: {result:?}"),
-        () = observed => {}
-    }
-}
-
 async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, count: usize, request: impl Future<Output = T>) {
-    still_pending(request, &format!("{command} returned before detachment"), wait_for_omp_command(fake, command, count)).await;
+    pending(request, &format!("{command} returned before detachment"), wait_for_omp_command(fake, command, count)).await;
 }
 
 #[tokio::test]
@@ -2148,7 +2134,7 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
 "#;
     let case = OmpCase::start(&script, true).await;
     let mut waiter = case.session.send(prompt("original", "owner"));
-    still_pending(&mut waiter, "anonymous events settled the send",
+    pending(&mut waiter, "anonymous events settled the send",
         case.sink.until("assistant output before ACK", |dom| dom.iter().any(|n| n.text == "answer before ACK"))).await;
     assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
     case.release("acknowledge");
@@ -2219,12 +2205,12 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
         script.push_str(&format!("> {}\n", lifecycle("beta", "completed", &[])));
         script.push_str("< get_session_stats\nexit 7\n");
 
-        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-        let store = Store::new(dir.path().join("journal"), JournalOptions::default()).unwrap();
+        let fake = FakeProcess::scripted(&script);
+        let store = Store::new(fake.dir().join("journal"), JournalOptions::default()).unwrap();
         let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
         let live = library.create("app").unwrap();
-        let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-        let session = adapter(dir.path(), &fake).start(config, live.writer.clone()).await.unwrap();
+        let config = SessionConfig { named: true, ..fake.config("app") };
+        let session = adapter(&fake).start(config, live.writer.clone()).await.unwrap();
         let send = |text: &str| session.send(prompt(text, ""));
         send("completed turn").await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
@@ -2496,8 +2482,8 @@ async fn side_questions_stream_records_and_deltas_against_a_fake_omp() {
 #[tokio::test]
 async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() {
     use omgui_settings_api::validation::SettingsValidator;
-    let (dir, fake) = FakeProcess::temporary("").unwrap();
-    std::fs::write(dir.path().join("config-response"), r#"{"modelRoles":{"value":{"smol":"openai/gpt"}}}"#).unwrap();
+    let fake = FakeProcess::scripted("");
+    std::fs::write(fake.dir().join("config-response"), r#"{"modelRoles":{"value":{"smol":"openai/gpt"}}}"#).unwrap();
     let validator = omgui_harness_omp::OmpProgram::from(fake.executable().to_owned());
     let roles = |smol: &str| [("modelRoles".to_owned(), json!({"smol": smol}))];
     validator.check_config("modelRoles:\n  smol: openai/gpt\n", &roles("openai/gpt")).await.unwrap();
@@ -2508,9 +2494,9 @@ async fn the_validator_runs_omp_in_a_temporary_agent_dir_and_reports_refusals() 
 #[tokio::test]
 async fn a_launch_missing_some_built_in_tools_retries_with_the_rest_and_never_prompts() {
     let script = format!("stderr Built-in tool wait is unavailable in this session: wait, todo.\nexit 3\n{}", session_script(NATIVE));
-    let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-    let config = SessionConfig { session_id: "app-retry".into(), cwd: dir.path().to_owned(), disabled_tools: vec!["web_search".into()], ..Default::default() };
-    let error = adapter(dir.path(), &fake).start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+    let fake = FakeProcess::scripted(&script);
+    let config = SessionConfig { disabled_tools: vec!["web_search".into()], ..fake.config("app-retry") };
+    let error = adapter(&fake).start(config, Arc::new(WatchSink::default())).await.err().unwrap();
     assert_eq!(error.code, Errc::Closed);
     let tools = fake.args().iter().find_map(|arg| arg.strip_prefix("--tools=").map(str::to_owned)).unwrap();
     assert!(tools.split(',').any(|tool| tool == "read"), "{tools}");

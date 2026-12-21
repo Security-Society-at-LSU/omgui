@@ -3,6 +3,7 @@ mod scripted;
 
 pub use scripted::{ScriptedAdapter, Seen};
 
+use omgui_base_api::delegation::AccessLevel;
 use omgui_codec::native::NativeCodec;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, TextUpdate, attr};
@@ -54,6 +55,23 @@ impl WatchSink {
     }
 }
 
+pub async fn poll_until(interval_ms: u64, mut done: impl FnMut() -> bool) {
+    while !done() {
+        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+    }
+}
+
+pub async fn pending<T: std::fmt::Debug, U>(call: impl Future<Output = T>, why: &str, observed: impl Future<Output = U>) -> U {
+    tokio::select! {
+        result = call => panic!("{why}: {result:?}"),
+        ready = observed => ready,
+    }
+}
+
+pub fn delegated(id: &str, dir: &Path, access: AccessLevel) -> SessionConfig {
+    SessionConfig { session_id: id.into(), cwd: dir.to_owned(), delegated_access: Some(access), private_dir: Some(dir.join("private")), ..Default::default() }
+}
+
 pub fn waiting_decision(dom: &Dom) -> Option<NodeId> {
     dom.iter().find(|node| node.is_waiting_decision()).map(|node| node.id)
 }
@@ -70,6 +88,16 @@ pub fn allow_once(by: &str) -> Answer {
     vote(by, omgui_core_api::answer::ALLOW_ONCE)
 }
 
+pub async fn refused(adapter: &dyn Adapter, config: SessionConfig, code: Errc, expected: &[&str]) -> Arc<WatchSink> {
+    let sink = Arc::<WatchSink>::default();
+    let error = adapter.start(config, sink.clone()).await.err().expect("startup should be refused");
+    assert_eq!(error.code, code, "{error}");
+    for text in expected {
+        assert!(error.message.contains(text), "expected {text:?} in {error}");
+    }
+    sink
+}
+
 pub fn assert_startup_error(error: &Error, code: Errc, stage: &str) {
     assert_eq!(error.code, code, "{stage}: {error}");
     assert!(error.message.contains(stage), "{stage}: {error}");
@@ -80,8 +108,8 @@ pub async fn startup_failures<S: PatchSink + Default + 'static, A: Adapter>(
     id: &str, cases: &[(&str, &str, Errc)], build: impl Fn(&mut SessionConfig, &FakeProcess, &str) -> A,
 ) {
     for &(stage, script, code) in cases {
-        let (dir, fake) = FakeProcess::temporary(script).unwrap();
-        let mut config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), ..Default::default() };
+        let fake = FakeProcess::scripted(script);
+        let mut config = fake.config(id);
         let adapter = build(&mut config, &fake, stage);
         let error = adapter.start(config, Arc::<S>::default()).await.err().unwrap();
         assert_startup_error(&error, code, stage);
@@ -102,9 +130,25 @@ pub fn round_trip<C: NativeCodec>(native: &Path) {
 }
 
 #[derive(Debug, Clone)]
-pub struct FakeProcess(PathBuf);
+pub struct FakeProcess {
+    executable: PathBuf,
+    root: Option<Arc<tempfile::TempDir>>,
+}
 
 impl FakeProcess {
+    pub fn scripted(script: &str) -> Self {
+        let (dir, fake) = Self::temporary(script).unwrap();
+        Self { root: Some(Arc::new(dir)), ..fake }
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.root.as_ref().map_or_else(|| self.executable.parent().unwrap(), |dir| dir.path())
+    }
+
+    pub fn config(&self, id: &str) -> SessionConfig {
+        SessionConfig { session_id: id.into(), cwd: self.dir().to_owned(), ..Default::default() }
+    }
+
     pub fn temporary(script: &str) -> io::Result<(tempfile::TempDir, Self)> {
         let dir = tempfile::tempdir()?;
         let process = Self::install(dir.path(), script)?;
@@ -112,8 +156,13 @@ impl FakeProcess {
     }
 
     pub fn install(dir: &Path, script: &str) -> io::Result<Self> {
+        Self::named(dir, "harness", script)
+    }
+
+    pub fn named(dir: &Path, name: &str, script: &str) -> io::Result<Self> {
+        assert!(Path::new(name).file_name().is_some_and(|file| file == name));
         let dir = std::path::absolute(dir)?;
-        let executable = dir.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+        let executable = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::write(dir.join("script"), script)?;
         fs::write(dir.join("version"), "19.0.0\n")?;
         let fixture = env!("OMGUI_FAKE_HARNESS");
@@ -123,13 +172,13 @@ impl FakeProcess {
         {
             fs::copy(fixture, &executable)?;
         }
-        Ok(Self(executable))
+        Ok(Self { executable, root: None })
     }
 
-    pub fn executable(&self) -> &Path { &self.0 }
+    pub fn executable(&self) -> &Path { &self.executable }
 
     fn read(&self, log: &str) -> String {
-        fs::read_to_string(self.0.with_file_name(log)).unwrap_or_default()
+        fs::read_to_string(self.executable.with_file_name(log)).unwrap_or_default()
     }
 
     pub fn args(&self) -> Vec<String> {

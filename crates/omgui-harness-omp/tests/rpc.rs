@@ -6,11 +6,11 @@ use omgui_harness::testing::{FakeProcess, handshake_v2};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-fn fake(script: &str) -> (tempfile::TempDir, FakeProcess, SpawnOptions) {
-    let (dir, omp) = FakeProcess::temporary(script).unwrap();
+fn fake(script: &str) -> (FakeProcess, SpawnOptions) {
+    let omp = FakeProcess::scripted(script);
     let mut opts = SpawnOptions::new(omp.executable());
     opts.ready_timeout = Duration::from_secs(20);
-    (dir, omp, opts)
+    (omp, opts)
 }
 
 fn reply(name: &str, command: &str, data: &str) -> String {
@@ -23,26 +23,26 @@ async fn next(events: &mut Events) -> Incoming {
 
 #[tokio::test]
 async fn startup_negotiates_the_protocol_or_reports_why_it_cannot() {
-    let (_dir, omp, opts) = fake(&handshake_v2());
+    let (omp, opts) = fake(&handshake_v2());
     let (client, mut events) = RpcClient::spawn(opts).await.unwrap();
     assert_eq!(client.ready().offered_versions(), [1, 2]);
     client.shutdown(Duration::from_secs(10)).await;
     assert!(matches!(next(&mut events).await, Incoming::Exited { .. }));
     assert_eq!((omp.received()[0]["type"].as_str(), &omp.args()[..2]), (Some("negotiate_protocol"), &["--mode".to_owned(), "rpc".to_owned()][..]));
 
-    let (_dir, omp, opts) = fake("> {\"type\":\"ready\"}\n");
+    let (omp, opts) = fake("> {\"type\":\"ready\"}\n");
     let (client, _events) = RpcClient::spawn(opts).await.unwrap();
     client.shutdown(Duration::from_secs(10)).await;
     assert!(omp.received().is_empty(), "no negotiate_protocol sent to a v1 server");
 
-    let (_dir, _omp, opts) = fake("> {\"type\":\"ready\",\"protocolVersion\":3,\"supportedProtocolVersions\":[3,4]}\n");
+    let (_omp, opts) = fake("> {\"type\":\"ready\",\"protocolVersion\":3,\"supportedProtocolVersions\":[3,4]}\n");
     let Err(err) = RpcClient::spawn(opts).await else { panic!("a v3 server must be refused") };
     assert!(matches!(&err, RpcError::Version { offered, min: 1, max: 2 } if *offered == [3, 4]), "{err:?}");
 
-    let (dir, _omp, opts) = fake("stderr config.yml is broken\nexit 1\n");
+    let (omp, opts) = fake("stderr config.yml is broken\nexit 1\n");
     let Err(err) = RpcClient::spawn(opts).await else { panic!("a failing omp must not start") };
     assert!(matches!(&err, RpcError::Exited { status: Some(s), stderr, .. } if s.code() == Some(1) && stderr.contains("config.yml is broken")), "{err:?}");
-    let Err(missing) = RpcClient::spawn(SpawnOptions::new(dir.path().join("no-omp"))).await else { panic!("a missing omp must not start") };
+    let Err(missing) = RpcClient::spawn(SpawnOptions::new(omp.dir().join("no-omp"))).await else { panic!("a missing omp must not start") };
     assert!(matches!(missing, RpcError::NotFound(_)), "{missing:?}");
 }
 
@@ -64,7 +64,7 @@ async fn requests_match_by_id_fail_with_codes_and_reassemble_chunks() {
         chunk(0, a),
         chunk(1, b),
     );
-    let (_dir, omp, opts) = fake(&script);
+    let (omp, opts) = fake(&script);
     let (client, _events) = RpcClient::spawn(opts).await.unwrap();
     let (state, models) = tokio::join!(client.request::<SessionState>(Command::GetState), async {
         tokio::task::yield_now().await;
@@ -87,7 +87,7 @@ async fn requests_match_by_id_fail_with_codes_and_reassemble_chunks() {
 #[tokio::test]
 async fn request_as_correlates_prompt_prefixed_custom_ids() {
     let script = format!("> {{\"type\":\"ready\"}}\n< get_state state\n{}", reply("state", "get_state", r#"{"sessionId":"custom-session"}"#));
-    let (_dir, _omp, opts) = fake(&script);
+    let (_omp, opts) = fake(&script);
     let (client, _events) = RpcClient::spawn(opts).await.unwrap();
     let state = tokio::time::timeout(
         Duration::from_secs(3),
@@ -112,7 +112,7 @@ async fn events_ui_requests_and_host_tools_flow_in_order_until_exit() {
          < host_tool_result\nstderr out of memory\nexit 9\n",
         handshake_v2(),
     );
-    let (_dir, omp, mut opts) = fake(&script);
+    let (omp, mut opts) = fake(&script);
     let search = |ctx: CallCtx, args: Value| async move { Ok::<_, omgui_util_api::error::Error>(ToolOutput::text(format!("{}:{}", ctx.session_id, args["q"].as_str().unwrap_or_default()))) };
     opts.host_tools = vec![omgui_tools::typed("project_search", "Search the project", search)];
     opts.ctx = CallCtx { session_id: "s1".into(), ..Default::default() };

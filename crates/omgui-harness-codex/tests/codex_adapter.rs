@@ -2,6 +2,8 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 #[cfg(any(target_os = "linux", windows))]
 use omgui_harness_runtime::LevelStatus;
+#[cfg(any(target_os = "linux", windows))]
+use omgui_harness::testing::delegated;
 use omgui_harness_api::Prompt;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core::MemorySink;
@@ -17,9 +19,9 @@ const DRIVER: &str = include_str!("../../omgui-harness/fixtures/codex/driver.scr
 
 #[tokio::test]
 async fn fake_codex_process_drives_turn_and_receives_session_overrides() {
-    let (dir, fake) = FakeProcess::temporary(DRIVER).unwrap();
+    let fake = FakeProcess::scripted(DRIVER);
     let cfg = SessionConfig {
-        session_id: "session-invented".into(), node: "local-node".into(), cwd: dir.path().into(),
+        node: "local-node".into(),
         model: Some("gpt-invented".into()),
         mcp_servers: vec![
             McpServerSpec { name: "inventory".into(), transport: McpTransport::Stdio {
@@ -29,7 +31,7 @@ async fn fake_codex_process_drives_turn_and_receives_session_overrides() {
                 url: "http://127.0.0.1:9/loa".into(),
                 headers: [("Authorization".to_owned(), "Bearer loa-token".to_owned())].into(),
             }},
-        ], ..SessionConfig::default()
+        ], ..fake.config("session-invented")
     };
     let adapter = CodexAdapter::new("local-node").with_executable(fake.executable());
     let sink = Arc::new(MemorySink::new());
@@ -76,14 +78,14 @@ async fn startup_errors_name_the_stage_and_hide_codex_output() {
 
 #[tokio::test]
 async fn resume_reopens_the_stored_thread_without_prompting() {
-    let (dir, fake) = FakeProcess::temporary(DRIVER).unwrap();
-    let cfg = caller_config(dir.path(), "session-resumed", None);
+    let fake = FakeProcess::scripted(DRIVER);
+    let cfg = fake.config("session-resumed");
     let sink = Arc::new(MemorySink::new());
     let adapter = CodexAdapter::new("local-node").with_executable(fake.executable());
     adapter.start(cfg.clone(), sink.clone()).await.unwrap().shutdown().await.unwrap();
 
     let script = scripted_open("thread/resume", json!({"thread":{"id":"thread-fake"}}), "");
-    let (_dir, resumed) = FakeProcess::temporary(&script).unwrap();
+    let resumed = FakeProcess::scripted(&script);
     let adapter = CodexAdapter::new("local-node").with_executable(resumed.executable());
     let session = adapter.resume(cfg, &sink.dom(), Arc::new(MemorySink::new())).await.unwrap();
     assert_eq!(session.delegation_approval_mode(), None);
@@ -356,14 +358,6 @@ fn delegated_report(cwd: &Path, id: &str, grant: AccessLevel) -> Json {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn delegated_config(home: &Path, cwd: &Path, session: &str, grant: AccessLevel) -> SessionConfig {
-    SessionConfig {
-        session_id: session.into(), cwd: cwd.into(), private_dir: Some(home.join("private")),
-        delegated_access: Some(grant), ..Default::default()
-    }
-}
-
-#[cfg(any(target_os = "linux", windows))]
 fn codex_candidate() -> omgui_harness_runtime::qualification::CandidateGuard {
     use omgui_harness_runtime::qualification::{Os, Profile, Versions, CODEX_TARGET, install_candidate};
     install_candidate(Profile {
@@ -400,12 +394,11 @@ async fn delegated_codex_reapplies_the_grant_on_all_opens() {
         let cfg = SessionConfig {
             approval_mode: Some(preference.into()),
             env: [("CODEX_HOME".into(), "/not-the-native-account".into()), ("OPENAI_API_KEY".into(), "test-only".into())].into(),
-            ..delegated_config(&dir, &cwd, "delegated", grant)
+            cwd: cwd.clone(), ..delegated("delegated", &dir, grant)
         };
         check_opens(&dir, cfg, policy, mode, |id| delegated_report(&cwd, id, grant)).await;
     }
-    let mut cfg = delegated_config(&dir, &cwd, "mismatch", AccessLevel::Full);
-    cfg.approval_mode = Some("read-only".into());
+    let cfg = SessionConfig { cwd: cwd.clone(), approval_mode: Some("read-only".into()), ..delegated("mismatch", &dir, AccessLevel::Full) };
     let (fake, adapter) = fake_adapter(&dir, &scripted_open("thread/start", delegated_report(&cwd, "source", AccessLevel::Full), ""), Some(QUALIFIED));
     let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();
     assert_eq!(error.code, Errc::Unsupported, "a lower approval_mode preference must not substitute for the requested grant");
@@ -427,7 +420,7 @@ async fn delegated_codex_edits_requires_opt_in_and_confirms_workspace_write() {
         caveat: "Workspace shell commands can run without approval".into(), effective: AccessLevel::Full,
     });
     assert_eq!(support.status(AccessLevel::ReadOnly), &LevelStatus::Verified);
-    let cfg = delegated_config(&dir, &cwd, "edits", AccessLevel::Edits);
+    let cfg = SessionConfig { cwd: cwd.clone(), ..delegated("edits", &dir, AccessLevel::Edits) };
     let error = adapter.start(cfg.clone(), Arc::new(MemorySink::new())).await.err().unwrap();
     assert_eq!(error.code, Errc::Unsupported);
     assert!(error.message.starts_with("target_access_unsupported"), "{error}");
@@ -481,7 +474,7 @@ async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift(
 < shell
 > {"method":"thread/settings/updated","params":{"threadId":"source","threadSettings":{"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"approvalsReviewer":"user"}}}
 "#), Some(QUALIFIED));
-    let cfg = delegated_config(&dir, &dir, "ringfenced-codex", AccessLevel::Ask);
+    let cfg = delegated("ringfenced-codex", &dir, AccessLevel::Ask);
     let (sink, session) = WatchSink::start(&adapter, cfg).await;
     session.send(Prompt { text: "Print a line".into(), ..Default::default() }).await.unwrap();
     let decision = sink.wait_map("shell approval", |dom| dom.iter().find(|n| n.kind == ElementKind::Decision).map(|n| n.id)).await;
@@ -502,7 +495,7 @@ async fn delegated_codex_does_not_open_with_extra_native_write_paths() {
     let mut report = delegated_report(&dir, "source", AccessLevel::Ask);
     report["sandbox"]["writableRoots"] = json!([dir.join("outside")]);
     let (_, adapter) = fake_adapter(&dir, &scripted_open("thread/start", report, ""), Some(QUALIFIED));
-    let cfg = delegated_config(&dir, &dir, "", AccessLevel::Ask);
+    let cfg = delegated("", &dir, AccessLevel::Ask);
     let sink = Arc::new(MemorySink::new());
     assert_eq!(adapter.start(cfg, sink.clone()).await.err().unwrap().code, Errc::Protocol);
     assert!(sink.dom().root().is_none(), "an unconfirmed native policy exposed a session");
@@ -515,7 +508,7 @@ async fn delegated_codex_refuses_unsafe_native_startup_settings() {
     let native = dir.join(".codex");
     std::fs::create_dir(&native).unwrap();
     let (fake, adapter) = fake_adapter(&dir, "exit 1\n", Some(QUALIFIED));
-    let cfg = delegated_config(&dir, &dir, "", AccessLevel::ReadOnly);
+    let cfg = delegated("", &dir, AccessLevel::ReadOnly);
     let config = native.join("config.toml");
     std::fs::write(&config, "[mcp_servers.unasked]\ncommand = 'never-run'\n").unwrap();
     let sink = Arc::new(MemorySink::new());
@@ -539,7 +532,7 @@ async fn delegated_codex_read_only_refuses_escalated_commands() {
 < escape
 > {"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}
 "#), Some(QUALIFIED));
-    let cfg = delegated_config(&dir, &dir, "read-only-codex", AccessLevel::ReadOnly);
+    let cfg = delegated("read-only-codex", &dir, AccessLevel::ReadOnly);
     let sink = Arc::new(MemorySink::new());
     let session = adapter.start(cfg, sink.clone()).await.unwrap();
     session.send(Prompt { text: "Try to write".into(), ..Default::default() }).await.unwrap();
@@ -557,7 +550,7 @@ async fn delegated_codex_selects_windows_sandbox_only_for_restricted_windows_ses
     std::fs::create_dir(&cwd).unwrap();
     for grant in [AccessLevel::ReadOnly, AccessLevel::Ask, AccessLevel::Full] {
         let report = delegated_report(&cwd, "source", grant);
-        let cfg = delegated_config(&dir, &cwd, "windows-sandbox", grant);
+        let cfg = SessionConfig { cwd: cwd.clone(), ..delegated("windows-sandbox", &dir, grant) };
         let (fake, session) = open_thread(&dir, "thread/start", report, &cfg, &Arc::default()).await.unwrap();
         let args = fake.args();
         let expected = cfg!(windows) && grant != AccessLevel::Full;
@@ -584,10 +577,9 @@ async fn workspace_write_caller_selects_windows_sandbox_on_windows() {
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_silent_codex_times_out_during_startup() {
-    let (dir, fake) = FakeProcess::temporary("# never answers\n").unwrap();
+    let fake = FakeProcess::scripted("# never answers\n");
     let adapter = CodexAdapter::new("local-node").with_executable(fake.executable());
-    let cfg = SessionConfig { session_id: "session-silent".into(), cwd: dir.path().into(), ..SessionConfig::default() };
-    let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();
+    let error = adapter.start(fake.config("session-silent"), Arc::new(MemorySink::new())).await.err().unwrap();
     assert_eq!(error.code, Errc::Timeout);
     assert!(error.message.contains("startup"), "{error}");
 }

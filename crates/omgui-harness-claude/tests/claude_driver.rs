@@ -10,7 +10,7 @@ use omgui_core::MemorySink;
 use omgui_core_api::{Dom, Draft, ElementKind, Node, NodeId, SessionMode, attr};
 use omgui_core_api::answer;
 use omgui_harness_claude::{ClaudeAdapter, HOST_SERVER};
-use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, vote};
+use omgui_harness::testing::{FakeProcess, WatchSink, pending, poll_until, allow_once, assert_startup_error, vote};
 use omgui_util_api::error::{Errc, Error};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -58,18 +58,13 @@ impl Files {
     }
 
     async fn wait_for_request(&self, key: &str, value: &str) {
-        while !self.stdin().iter().any(|frame| frame["request"][key] == value) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        poll_until(5, || self.stdin().iter().any(|frame| frame["request"][key] == value)).await;
     }
 
     async fn wait_for_interrupt(&self) {
         let log = self.dir.path().join("stdin");
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !std::fs::read_to_string(&log).is_ok_and(|text| text.contains("\"subtype\":\"interrupt\"")) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await.expect("the fixture received Stop");
+        let received = || std::fs::read_to_string(&log).is_ok_and(|text| text.contains("\"subtype\":\"interrupt\""));
+        tokio::time::timeout(Duration::from_secs(3), poll_until(10, received)).await.expect("the fixture received Stop");
     }
 
     fn resume_transcript(&self, native: &str) -> (SessionConfig, std::path::PathBuf) {
@@ -212,13 +207,6 @@ async fn check_reopened_mode(config: SessionConfig, dom: &Dom, how: Continuation
 const NATIVE_MODE: &str = "x-claude-permission-mode";
 const APP_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn pending<T: std::fmt::Debug, U>(call: impl Future<Output = T>, observed: impl Future<Output = U>) -> U {
-    tokio::select! {
-        result = call => panic!("call returned before the expected event: {result:?}"),
-        ready = observed => ready,
-    }
-}
-
 async fn capture_app(session: &dyn HarnessSession) -> Arc<McpApp> {
     let mut apps = session.mcp_apps().unwrap();
     session.send(prompt("test mcp app")).await.unwrap();
@@ -323,7 +311,7 @@ async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denia
     assert_root(&sink, attr::TITLE, "Nested title");
 
     let mut silent = recover("Silent title");
-    pending(&mut silent, files.wait_for_request("title", "Silent title")).await;
+    pending(&mut silent, "rename returned before title request", files.wait_for_request("title", "Silent title")).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
     assert!(matches!(silent.await, Err(DeliveryError::Uncertain(error)) if error.code == Errc::Timeout));
@@ -1634,7 +1622,7 @@ async fn detached_mcp_call_keeps_the_session_busy_until_claude_replies() {
         let result = capture_app(&*session).await.result;
         let mut call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({}));
         let approval = tokio::time::timeout(APP_TIMEOUT, permission.wait_for(Option::is_some));
-        let ask = pending(&mut call, approval).await.unwrap().unwrap().as_ref().unwrap().clone();
+        let ask = pending(&mut call, "MCP call returned before approval", approval).await.unwrap().unwrap().as_ref().unwrap().clone();
         assert_eq!(ask.request_id, "app-permission");
         assert!(session.answer_mcp_app_permission(2, result, &ask.request_id, true).is_err());
         if timeout {
@@ -1676,7 +1664,7 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
         let result = capture_app(&*session).await.result;
         let mut call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({}));
         let sent = tokio::time::timeout(APP_TIMEOUT, files.wait_for_request("subtype", "mcp_call"));
-        pending(&mut call, sent).await.unwrap();
+        pending(&mut call, "MCP call returned before request", sent).await.unwrap();
         tokio::time::pause();
         if close_view {
             drop(call);

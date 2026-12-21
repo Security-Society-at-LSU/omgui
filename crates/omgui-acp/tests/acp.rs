@@ -2,13 +2,13 @@ use omgui_harness_runtime::{Adapter, HarnessSession, LevelStatus, SessionConfig}
 use omgui_harness_runtime::qualification::{self, CandidateGuard, Os, Profile, Versions};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{ModelSelection, ModelSwitch};
-use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, cancelled, delegated, exchange, prompt, seed_session, unsupported, unverified};
+use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, cancelled, exchange, prompt, seed_session, unverified};
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, NodeId, ElementKind as K, attr};
 use omgui_core_api::answer;
 use omgui_acp::{DIALECT, DelegatedAgent};
 use omgui_engine::{Dialect, EngineAdapter, Probe};
-use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, startup_failures, turn_done, waiting_decision};
+use omgui_harness::testing::{FakeProcess, WatchSink, delegated, refused, allow_once, assert_startup_error, startup_failures, turn_done, waiting_decision};
 use omgui_util_api::error::Errc;
 use std::sync::Arc;
 use std::path::Path;
@@ -27,8 +27,7 @@ async fn prompt_for_permission(adapter: &dyn Adapter, config: SessionConfig, tex
 async fn approve(dir: &Path, id: &str, text: &str, script: &str) -> (Dom, Vec<serde_json::Value>) {
     let fake = FakeProcess::install(dir, &format!("{INIT}{NEW_SESSION}< session/prompt prompt\n{script}{END_TURN}")).unwrap();
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-    let config = SessionConfig { session_id: id.into(), cwd: dir.to_owned(), ..Default::default() };
-    let (session, sink, decision) = prompt_for_permission(&adapter, config, text).await;
+    let (session, sink, decision) = prompt_for_permission(&adapter, fake.config(id), text).await;
     session.answer(decision, allow_once("owner")).await.unwrap();
     sink.until("the turn's end", turn_done).await;
     session.shutdown().await.unwrap();
@@ -126,7 +125,6 @@ fn config_script(created: &str, replies: &[String]) -> String {
 }
 
 struct ConfigCase {
-    _dir: tempfile::TempDir,
     fake: FakeProcess,
     sink: Arc<WatchSink>,
     caps: omgui_harness_api::Capabilities,
@@ -151,12 +149,12 @@ impl ConfigCase {
 }
 
 async fn start_with(id: &str, script: &str, model: Option<&str>, effort: Option<&str>) -> (omgui_util_api::error::Result<Box<dyn HarnessSession>>, ConfigCase) {
-    let (dir, fake) = FakeProcess::temporary(script).unwrap();
+    let fake = FakeProcess::scripted(script);
     let adapter = EngineAdapter::new(const { &Dialect { harness: "test-acp", probe: Probe::Handshake, ..DIALECT } }, fake.executable());
     let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), model: model.map(Into::into), effort: effort.map(Into::into), ..Default::default() };
+    let config = SessionConfig { model: model.map(Into::into), effort: effort.map(Into::into), ..fake.config(id) };
     let started = adapter.start(config, sink.clone()).await;
-    (started, ConfigCase { _dir: dir, fake, sink, caps: adapter.capabilities() })
+    (started, ConfigCase { fake, sink, caps: adapter.capabilities() })
 }
 
 #[tokio::test]
@@ -224,13 +222,13 @@ async fn a_configured_effort_without_an_effort_option_is_skipped() {
 #[tokio::test]
 async fn http_mcp_servers_the_agent_cannot_take_are_left_out() {
     use omgui_account_api::{McpServerSpec, McpTransport};
-    let (dir, fake) = FakeProcess::temporary(&format!("{INIT}{NEW_SESSION}")).unwrap();
+    let fake = FakeProcess::scripted(&format!("{INIT}{NEW_SESSION}"));
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
     let mcp_servers = vec![
         McpServerSpec { name: "surfaces".into(), transport: McpTransport::Http { url: "http://127.0.0.1:1/mcp".into(), headers: Default::default() } },
         McpServerSpec { name: "files".into(), transport: McpTransport::Stdio { command: "files-mcp".into(), args: Vec::new(), env: Default::default() } },
     ];
-    let config = SessionConfig { session_id: "app-4".into(), cwd: dir.path().to_owned(), mcp_servers, ..Default::default() };
+    let config = SessionConfig { mcp_servers, ..fake.config("app-4") };
     adapter.start(config, Arc::new(WatchSink::default())).await.unwrap().shutdown().await.unwrap();
     let sent = fake.received();
     let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
@@ -319,12 +317,8 @@ static OPENCODE_HOOK: DelegatedAgent = DelegatedAgent {
 };
 
 fn named_agent(dir: &Path, name: &str, script: &str) -> (FakeProcess, EngineAdapter<omgui_acp::AcpMapper>) {
-    let fake = FakeProcess::install(dir, script).unwrap();
-    let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    if std::fs::hard_link(fake.executable(), &exe).is_err() {
-        std::fs::copy(fake.executable(), &exe).unwrap();
-    }
-    let mut adapter = EngineAdapter::new(&DIALECT, exe).with_hooks(&OPENCODE_HOOK);
+    let fake = FakeProcess::named(dir, name, script).unwrap();
+    let mut adapter = EngineAdapter::new(&DIALECT, fake.executable()).with_hooks(&OPENCODE_HOOK);
     if name == "opencode" {
         adapter.args = vec!["acp".into()];
     }
@@ -447,7 +441,7 @@ async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, adapter) = named_agent(dir.path(), "gemini", &opencode_script(OPENCODE_VERSION));
     let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
-    unsupported(&adapter, config, &["only the OpenCode ACP agent"]).await;
+    refused(&adapter, config, Errc::Unsupported, &["only the OpenCode ACP agent"]).await;
     assert!(fake.args().is_empty() && fake.received().is_empty(), "the delegated executable is never spawned");
 }
 
@@ -531,11 +525,11 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
 < session/load load
 > {"jsonrpc":"2.0","id":{{load}},RESPONSE}
 "#.replace("RESPONSE", response);
-        let (dir, fake) = FakeProcess::temporary(&script).unwrap();
+        let fake = FakeProcess::scripted(&script);
         let adapter = EngineAdapter::new(&DIALECT, fake.executable());
         let stored = MemorySink::new();
         seed_session(&stored, "app-7", "acp", false);
-        let config = SessionConfig { session_id: "app-7".into(), cwd: dir.path().to_owned(), ..Default::default() };
+        let config = fake.config("app-7");
         let session = adapter.resume(config, &stored.dom(), Arc::new(WatchSink::default())).await;
         let sent = fake.received();
         assert!(sent.iter().any(|frame| frame["method"] == "session/load" && frame["params"]["sessionId"] == "native-1"), "{sent:?}");
