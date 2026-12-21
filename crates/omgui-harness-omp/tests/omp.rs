@@ -2211,16 +2211,9 @@ async fn live_voice_events_stay_ephemeral() {
 
 #[tokio::test]
 async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work() {
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+    use omgui_bus::{JournalOptions, LocalOnly, Store};
     use omgui_bus_api::NodeKey;
     use omgui_session::library::Library;
-
-    struct LocalOnly;
-    impl Authorize for LocalOnly {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> omgui_util_api::error::Result<()> {
-            Err(omgui_util_api::error::err(Errc::PermissionDenied, "local only"))
-        }
-    }
 
     for child_exits in [false, true] {
         let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#);
@@ -2237,7 +2230,7 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
 
         let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let store = Store::new(dir.path().join("journal"), JournalOptions::default()).unwrap();
-        let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly));
+        let library = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
         let live = library.create("app").unwrap();
         let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
         let session = adapter(dir.path(), &fake).start(config, live.writer.clone()).await.unwrap();

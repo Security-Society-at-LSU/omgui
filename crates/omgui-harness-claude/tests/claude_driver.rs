@@ -857,21 +857,14 @@ async fn resume_and_fork_pass_the_native_session_to_the_cli() {
 
 #[tokio::test]
 async fn ordinary_fork_reopens_before_its_first_native_receipt() {
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+    use omgui_bus::{JournalOptions, LocalOnly, Store};
     use omgui_bus_api::NodeKey;
     use omgui_session::library::Library;
-    use omgui_util_api::error::Result;
 
-    struct LocalOnly;
-    impl Authorize for LocalOnly {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-            omgui_util_api::error::fail(Errc::PermissionDenied, "local only")
-        }
-    }
     let (files, mut config) = Files::setup(&[]);
     let transcripts = tempfile::tempdir().unwrap();
     let store = tempfile::tempdir().unwrap();
-    let library = Library::new(Store::new(store.path(), JournalOptions::default()).unwrap(), NodeKey([1; 32]), Arc::new(LocalOnly));
+    let library = Library::new(Store::new(store.path(), JournalOptions::default()).unwrap(), NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
     let adapter = claude();
     config.env.insert("RECOVERY_TRANSCRIPTS".into(), transcripts.path().display().to_string());
     let source = library.create(&config.session_id).unwrap();

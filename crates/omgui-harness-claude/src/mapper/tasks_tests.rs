@@ -220,18 +220,12 @@ fn claude_links_legacy_rows_when_they_are_first_revised() {
 
 #[test]
 fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+    use omgui_bus::{JournalOptions, LocalOnly, Store};
     use omgui_bus_api::NodeKey;
     use omgui_harness_api::{RewindBinding, RewindReceipt};
-    use omgui_core_api::{Dom, Draft};
+    use omgui_core_api::Dom;
     use omgui_session::{library::Library, rewind};
 
-    struct LocalOnly;
-    impl Authorize for LocalOnly {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-            omgui_util_api::error::fail(omgui_util_api::error::Errc::PermissionDenied, "local only")
-        }
-    }
     let prompt = |text: &str| Prompt { text: text.into(), by: "me".into(), ..Default::default() };
 
     fn assert_task(dom: &Dom, turn: NodeId, subject: &str, state: &str) {
@@ -244,7 +238,7 @@ fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
 
     let temp = tempfile::tempdir().unwrap();
     let store = Store::new(temp.path(), JournalOptions::default()).unwrap();
-    let lib = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly));
+    let lib = Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
     let live = lib.create("s1").unwrap();
     let mut mapper = Mapper::create(live.writer.clone(), &SessionConfig { session_id: "s1".into(), node: "me".into(), ..Default::default() }).unwrap();
     let a = mapper.open_turn(&prompt("A"), "A").unwrap();

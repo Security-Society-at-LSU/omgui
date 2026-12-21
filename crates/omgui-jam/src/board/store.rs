@@ -1,5 +1,5 @@
 use super::{AutoState, Board, CONTENT_MAX, Event, MAIN, TITLE_MAX, USER, add_mentions, field, label_byte, mentions, number, strings};
-use omgui_bus::{Authorize, Journal, JournalOptions, Listing, SessionId, SessionWriter, Store, WriterConfig};
+use omgui_bus::{Authorize, Journal, JournalOptions, Listing, LocalOnly, SessionWriter, Store, WriterConfig};
 use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft, ElementKind as K, Node, Value, attr};
 use omgui_core_api::NodeId;
@@ -55,14 +55,6 @@ fn validate_permissions(mode: &str) -> Result<()> {
     else { fail(Errc::InvalidArgument, format!("Unknown jam permission mode {mode:?}.")) }
 }
 
-struct OwnerOnly;
-
-impl Authorize for OwnerOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "Write to this jam board from the owning app.")
-    }
-}
-
 impl Boards {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = crate::store_path(dir.into())?;
@@ -73,7 +65,7 @@ impl Boards {
         let (events, _) = broadcast::channel(256);
         let (changes, _) = watch::channel(0);
         let inner = Arc::new(Inner { store, live: Mutex::default(), presence: Mutex::default(),
-            authorize: Arc::new(OwnerOnly), events, changes });
+            authorize: Arc::new(LocalOnly("Write to this jam board from the owning app.")), events, changes });
         open.insert(dir, Arc::downgrade(&inner));
         Ok(Self(inner))
     }

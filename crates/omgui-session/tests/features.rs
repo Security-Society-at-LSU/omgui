@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
+use omgui_bus::{JournalOptions, LocalOnly, Store};
 use omgui_bus_api::NodeKey;
 use omgui_base_api::Summarize;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
@@ -15,13 +15,8 @@ use omgui_util_api::error::{Errc, Result, fail};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
-struct Nobody;
-impl Authorize for Nobody {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { fail(Errc::PermissionDenied, "local only") }
-}
-
 fn library(dir: &Path) -> Library {
-    Library::new(Store::new(dir, JournalOptions::default()).unwrap(), NodeKey([1; 32]), Arc::new(Nobody))
+    Library::new(Store::new(dir, JournalOptions::default()).unwrap(), NodeKey([1; 32]), Arc::new(LocalOnly("local only")))
 }
 
 fn session_root(id: impl Into<String>, harness: &str, node: &str, created: i64) -> Draft {

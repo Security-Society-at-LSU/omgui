@@ -24,6 +24,14 @@ pub trait Authorize: Send + Sync {
     fn authorize(&self, session: &SessionId, requester: &NodeKey, draft: &Draft, dom: &Dom) -> Result<()>;
 }
 
+pub struct LocalOnly(pub &'static str);
+
+impl Authorize for LocalOnly {
+    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
+        fail(Errc::PermissionDenied, self.0)
+    }
+}
+
 pub struct WriterConfig {
     pub session: SessionId,
     pub owner: NodeKey,
