@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
@@ -49,7 +50,6 @@ struct Slot {
 
 struct Inner {
     next_screen: u64,
-    started: bool,
     peers: Option<Arc<dyn Peers>>,
     start_error: Option<String>,
     tailscale: TailscaleSettings,
@@ -63,7 +63,6 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             next_screen: 0,
-            started: false,
             peers: None,
             start_error: None,
             tailscale: omgui_settings_api::DEFAULT_TAILSCALE,
@@ -89,12 +88,18 @@ struct Remote {
     binding: RemoteBinding,
 }
 
-struct Folder {
+#[derive(Default)]
+struct Share {
     id: String,
     peer: String,
-    peer_name: String,
-    folder: String,
+    name: String,
+    path: String,
     can_write: bool,
+}
+
+#[derive(Default)]
+struct Folder {
+    share: Arc<Share>,
     path: String,
     entries: Vec<FolderEntry>,
     file: Option<OpenFile>,
@@ -107,14 +112,6 @@ struct OpenFile {
 }
 
 impl Inner {
-    fn screen_id(&self) -> Option<&str> {
-        match &self.screen {
-            Screen::Panel => None,
-            Screen::Folder(folder) => Some(&folder.id),
-            Screen::Remote(remote) => Some(&remote.id),
-        }
-    }
-
     fn next_screen_id(&mut self) -> String {
         self.next_screen += 1;
         self.next_screen.to_string()
@@ -128,58 +125,42 @@ impl Inner {
         }
     }
 
-    fn folder(&mut self) -> Result<&mut Folder> {
-        match &mut self.screen {
+    fn require_screen(&mut self, screen: &str) -> Result<&mut Screen> {
+        if screen.is_empty() || screen.len() > 20 || screen.bytes().any(|byte| !byte.is_ascii_digit()) {
+            return Err(invalid("Invalid Peers screen"));
+        }
+        let open = match &self.screen {
+            Screen::Panel => false,
+            Screen::Folder(folder) => folder.share.id == screen,
+            Screen::Remote(remote) => remote.id == screen,
+        };
+        if !open { return Err(Error::from_reason("This Peers screen is no longer open")); }
+        Ok(&mut self.screen)
+    }
+
+    fn folder(&mut self, screen: &str) -> Result<&mut Folder> {
+        match self.require_screen(screen)? {
             Screen::Folder(folder) => Ok(folder),
             _ => Err(Error::from_reason("No shared folder is open")),
         }
-    }
-
-    fn folder_ref(&self) -> Result<&Folder> {
-        match &self.screen {
-            Screen::Folder(folder) => Ok(folder),
-            _ => Err(Error::from_reason("No shared folder is open")),
-        }
-    }
-
-    fn remote(&self) -> Result<&Remote> {
-        match &self.screen {
-            Screen::Remote(remote) => Ok(remote),
-            _ => Err(Error::from_reason("No remote session is open")),
-        }
-    }
-}
-
-fn require_screen(inner: &Inner, screen: &str) -> Result<()> {
-    if screen.is_empty() || screen.len() > 20 || screen.bytes().any(|byte| !byte.is_ascii_digit()) {
-        return Err(invalid("Invalid Peers screen"));
-    }
-    match inner.screen_id() {
-        Some(current) if current == screen => Ok(()),
-        _ => Err(Error::from_reason("This Peers screen is no longer open")),
     }
 }
 
 impl Slot {
-    pub(crate) async fn stop(&self) {
+    async fn stop(&self) {
         let mut inner = self.inner.lock().await;
         inner.close_screen();
         if let Some(app) = inner.peers.take() {
             app.stop_peer_node().await;
         }
-        inner.started = false;
-    }
-
-    async fn ensure_node(&self, lease: &Lease, app: &Arc<dyn Peers>) -> Result<()> {
-        let mut inner = self.inner.lock().await;
-        if inner.started {
-            return Ok(());
-        }
-        start(lease, app, &mut inner).await
     }
 }
 
-async fn start(lease: &Lease, app: &Arc<dyn Peers>, inner: &mut Inner) -> Result<()> {
+async fn start(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<()> {
+    let mut inner = slot.inner.lock().await;
+    if inner.peers.is_some() {
+        return Ok(());
+    }
     let data = lease.data_dir().to_path_buf();
     let mut node = NodeConfig::new(p2p_data_dir(lease.data_dir()), hostname(), env!("CARGO_PKG_VERSION"));
     node.netd = (host().netd)(lease.state());
@@ -192,7 +173,6 @@ async fn start(lease: &Lease, app: &Arc<dyn Peers>, inner: &mut Inner) -> Result
     inner.tailscale_notice = None;
     inner.system_tailscale = system_tailscale;
     inner.peers = Some(app.clone());
-    inner.started = true;
     inner.start_error = app.start_peer_node(node).await.err().map(|error| error.to_string());
     Ok(())
 }
@@ -466,18 +446,18 @@ fn screen_json(inner: &Inner) -> Value {
         Screen::Panel => json!({ "kind": "panel" }),
         Screen::Folder(folder) => json!({
             "kind": "folder",
-            "id": folder.id,
-            "peer": folder.peer,
-            "peerName": folder.peer_name,
-            "folder": folder.folder,
-            "canWrite": folder.can_write,
+            "id": folder.share.id,
+            "peer": folder.share.peer,
+            "peerName": folder.share.name,
+            "folder": folder.share.path,
+            "canWrite": folder.share.can_write,
             "path": folder.path,
             "entries": folder.entries.iter().map(|entry| json!({ "name": entry.name, "dir": entry.dir, "size": entry.size })).collect::<Vec<_>>(),
             "file": folder.file.as_ref().map(|file| json!({ "path": file.path, "size": file.size, "binary": file.text.is_none() })),
         }),
         Screen::Remote(remote) => {
             let binding = &remote.binding;
-            let title = binding.snapshot().ok().and_then(|dom| omgui_core_api::session::title(&dom)).filter(|title| !title.is_empty());
+            let title = binding.journal().ok().and_then(|writer| writer.with_dom(omgui_core_api::session::title)).filter(|title| !title.is_empty());
             let ended = binding.ended();
             let can_drive = binding.can(Action::Drive);
             json!({
@@ -499,31 +479,32 @@ fn screen_json(inner: &Inner) -> Value {
     }
 }
 
-async fn snapshot(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<Value> {
+async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
     let (hosts, legacy_relay) = load_config(lease).await?;
     let inner = slot.inner.lock().await;
     let now = now_ms();
-    let notice = legacy_relay.then_some(RELAY_NOTICE);
     let applying = inner.tailscale_applying;
-    let mut tailscale = json!({
-        "mode": inner.tailscale.mode,
-        "hostname": inner.tailscale.hostname,
-        "sshRouting": inner.tailscale.ssh_routing,
-        "applying": applying,
-        "notice": inner.tailscale_notice,
-        "systemDetected": inner.system_tailscale,
-        "ready": false,
-        "builtin": builtin_state(None, applying),
-        "system": line("off: the peer node isn't running", "faint"),
+    let node = app.peer_slot().get();
+    let mut view = json!({
+        "now": now,
+        "node": { "running": node.is_some(), "startError": inner.start_error, "notice": legacy_relay.then_some(RELAY_NOTICE) },
+        "tailscale": {
+            "mode": inner.tailscale.mode,
+            "hostname": inner.tailscale.hostname,
+            "sshRouting": inner.tailscale.ssh_routing,
+            "applying": applying,
+            "notice": inner.tailscale_notice,
+            "systemDetected": inner.system_tailscale,
+            "ready": false,
+        },
+        "peers": [], "nearby": [], "remoteSessions": [], "sharedFolders": [], "grants": [], "resources": [],
     });
-    let Some(node) = app.peer_slot().get() else {
-        return Ok(json!({
-            "now": now,
-            "node": { "running": false, "startError": inner.start_error, "notice": notice },
-            "tailscale": tailscale,
-            "peers": [], "nearby": [], "remoteSessions": [], "sharedFolders": [], "grants": [], "resources": [],
-            "screen": screen_json(&inner),
-        }));
+    view["screen"] = screen_json(&inner);
+    let tailscale = &mut view["tailscale"];
+    let Some(node) = node else {
+        tailscale["builtin"] = builtin_state(None, applying);
+        tailscale["system"] = line("off: the peer node isn't running", "faint");
+        return Ok(view);
     };
     let status = node.status();
     let listening = matches!(status.endpoint, Endpoint::Listening { .. });
@@ -534,16 +515,19 @@ async fn snapshot(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<Va
 
     let remote = app.cached_remote_sessions();
     let peers = node.peers();
-    let online = |key: NodeId| peers.iter().any(|peer| peer.key == key && peer.online);
+    let known: HashMap<_, _> = peers.iter().map(|peer| (peer.key, peer)).collect();
+    let online = |key: NodeId| known.get(&key).is_some_and(|peer| peer.online);
+    let name = |key: &NodeId| known.get(key).and_then(|peer| peer.name.as_ref()).filter(|name| !name.is_empty())
+        .cloned().unwrap_or_else(|| node.peer_name(key));
     let resources = resources(&node, hosts);
     let key_source = match &status.key_source {
         KeySource::Keychain => "OS keychain".to_owned(),
         KeySource::File { path, keychain_error } => format!("{} (keychain unavailable: {keychain_error})", path.display()),
         KeySource::Memory { reason } => format!("in memory only ({reason})"),
     };
-    let peer_rows: Vec<Value> = peers.iter().map(|peer| json!({
+    view["peers"] = peers.iter().map(|peer| json!({
         "key": peer.key.to_string(),
-        "name": node.peer_name(&peer.key),
+        "name": name(&peer.key),
         "source": match peer.source {
             DiscoverySource::Mdns => "LAN (mDNS)",
             DiscoverySource::Tailscale => "Tailscale",
@@ -552,13 +536,13 @@ async fn snapshot(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<Va
         "online": peer.online,
         "lastSeenMs": peer.last_seen_ms,
         "lastSeen": if peer.online { "now".to_owned() } else { peer.last_seen_ms.map_or_else(|| "never".to_owned(), |at| ago(now, at)) },
-        "appVersion": peer.app_version.clone().unwrap_or_default(),
+        "appVersion": peer.app_version.as_deref().unwrap_or_default(),
         "relation": (host().relation)(&status.app_version, peer.app_version.as_deref()),
         "transport": transport_label(peer.transport),
         "protocol": match peer.shared_protocol { Some(true) => "Shared protocol available", Some(false) => "No shared protocol", None => "Not contacted yet" },
         "hasAddress": !peer.addresses.is_empty(),
     })).collect();
-    let nearby_rows: Vec<Value> = node.nearby().iter().filter(|nearby| !peers.iter().any(|peer| peer.key == nearby.key)).map(|nearby| json!({
+    view["nearby"] = node.nearby().iter().filter(|nearby| !known.contains_key(&nearby.key)).map(|nearby| json!({
         "key": nearby.key.to_string(),
         "name": node.peer_name(&nearby.key),
         "source": match nearby.source {
@@ -568,12 +552,12 @@ async fn snapshot(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<Va
         },
         "seenMs": nearby.seen_ms,
         "lastSeen": "now",
-        "appVersion": nearby.app_version.clone().unwrap_or_default(),
+        "appVersion": nearby.app_version.as_deref().unwrap_or_default(),
         "relation": (host().relation)(&status.app_version, nearby.app_version.as_deref()),
     })).collect();
-    let session_rows: Vec<Value> = remote.iter().map(|session| json!({
+    view["remoteSessions"] = remote.iter().map(|session| json!({
         "peer": session.peer.to_string(),
-        "peerName": node.peer_name(&session.peer),
+        "peerName": name(&session.peer),
         "id": session.id,
         "title": session_title(session),
         "harness": session.harness,
@@ -582,23 +566,23 @@ async fn snapshot(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<Va
         "canFork": session.actions.contains(&Action::Fork),
         "online": online(session.peer),
     })).collect();
-    let folder_rows: Vec<Value> = node.shared_folders().iter().map(|folder| json!({
+    view["sharedFolders"] = node.shared_folders().iter().map(|folder| json!({
         "peer": folder.peer.to_string(),
-        "peerName": node.peer_name(&folder.peer),
+        "peerName": name(&folder.peer),
         "path": folder.path,
         "canWrite": folder.can_write,
         "online": online(folder.peer),
     })).collect();
-    let grant_rows: Vec<Value> = node.grants().iter().filter(|grant| !grant.scopes.is_empty()).map(|grant| json!({
+    view["grants"] = node.grants().iter().filter(|grant| !grant.scopes.is_empty()).map(|grant| json!({
         "id": grant.id.0,
         "peer": grant.peer.to_string(),
-        "peerName": node.peer_name(&grant.peer),
+        "peerName": name(&grant.peer),
         "direction": if grant.direction == GrantDirection::Given { "given" } else { "received" },
         "summary": summarize_grant(grant, &resources, &remote, now),
         "reshare": grant.reshare,
         "ended": grant.ended,
     })).collect();
-    let resource_rows: Vec<Value> = resources.iter().map(|(resource, label)| json!({
+    view["resources"] = resources.iter().map(|(resource, label)| json!({
         "key": resource_key(resource),
         "label": label,
         "permissions": Permission::ALL.iter().filter(|permission| permission.actions(resource).is_some()).map(|permission| permission.as_str()).collect::<Vec<_>>(),
@@ -606,50 +590,46 @@ async fn snapshot(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<Va
         "prompt": matches!(resource, Resource::Prompt { .. }),
         "ssh": matches!(resource, Resource::Ssh { .. }),
     })).collect();
-    Ok(json!({
-        "now": now,
-        "node": {
-            "running": true,
-            "startError": inner.start_error,
-            "notice": notice,
-            "key": status.key.to_string(),
-            "name": status.name,
-            "appVersion": status.app_version,
-            "keySource": key_source,
-            "endpoint": endpoint_line(&status.endpoint),
-            "lan": availability_line(&status.mdns),
-            "listening": listening,
-        },
-        "tailscale": tailscale,
-        "peers": peer_rows,
-        "nearby": nearby_rows,
-        "remoteSessions": session_rows,
-        "sharedFolders": folder_rows,
-        "grants": grant_rows,
-        "resources": resource_rows,
-        "screen": screen_json(&inner),
-    }))
+    let details = &mut view["node"];
+    details["key"] = status.key.to_string().into();
+    details["name"] = status.name.into();
+    details["appVersion"] = status.app_version.into();
+    details["keySource"] = key_source.into();
+    details["endpoint"] = endpoint_line(&status.endpoint);
+    details["lan"] = availability_line(&status.mdns);
+    details["listening"] = listening.into();
+    Ok(view)
 }
 
 fn to_string(value: &Value) -> Result<String> {
     serde_json::to_string(value).map_err(|error| operation_error("Serialize peers", error))
 }
 
-async fn reply(lease: &Lease, app: &Arc<dyn Peers>, slot: &Slot) -> Result<String> {
-    to_string(&snapshot(lease, app, slot).await?)
+struct Request {
+    lease: Lease,
+    app: Arc<dyn Peers>,
+    slot: Arc<Slot>,
 }
 
-async fn loaded(lease: &Lease) -> Result<(Arc<dyn Peers>, Arc<Slot>)> {
-    let app = (host().load)(lease).await?;
-    let slot = lease.state().resource::<Slot>();
-    slot.ensure_node(lease, &app).await?;
-    Ok((app, slot))
+impl Request {
+    async fn load(data_dir: String, restart: bool) -> Result<Self> {
+        let lease = Lease::acquire(data_dir).await?;
+        let app = (host().load)(&lease).await?;
+        let slot = lease.state().resource::<Slot>();
+        if restart { slot.stop().await; }
+        start(&lease, &app, &slot).await?;
+        Ok(Self { lease, app, slot })
+    }
+
+    async fn reply(&self) -> Result<String> {
+        to_string(&snapshot(self).await?)
+    }
 }
 
-async fn with_node(lease: &Lease) -> Result<(Arc<dyn Peers>, Arc<Slot>, Node)> {
-    let (app, slot) = loaded(lease).await?;
-    let node = app.peer_slot().get().ok_or_else(|| Error::from_reason("The peer node isn't running; see the notice from startup"))?;
-    Ok((app, slot, node))
+async fn with_node(data_dir: String) -> Result<(Request, Node)> {
+    let request = Request::load(data_dir, false).await?;
+    let node = request.app.peer_slot().get().ok_or_else(|| Error::from_reason("The peer node isn't running; see the notice from startup"))?;
+    Ok((request, node))
 }
 
 fn failed(operation: &'static str) -> impl FnOnce(UtilError) -> Error {
@@ -658,27 +638,19 @@ fn failed(operation: &'static str) -> impl FnOnce(UtilError) -> Error {
 
 #[napi]
 async fn peers_snapshot(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot) = loaded(&lease).await?;
-    reply(&lease, &app, &slot).await
+    Request::load(data_dir, false).await?.reply().await
 }
 
 #[napi]
 async fn peers_check_presence(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     node.refresh_presence().await;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_restart_node(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = (host().load)(&lease).await?;
-    let slot = lease.state().resource::<Slot>();
-    slot.stop().await;
-    slot.ensure_node(&lease, &app).await?;
-    reply(&lease, &app, &slot).await
+    Request::load(data_dir, true).await?.reply().await
 }
 
 #[napi]
@@ -687,8 +659,7 @@ async fn peers_add_peer(data_dir: String, key: String, address: String) -> Resul
     if address.len() > 512 || address.chars().any(char::is_control) {
         return Err(invalid("Invalid address"));
     }
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     let key = key.trim();
     if key.is_empty() {
         return Err(invalid("Enter a peer's public key"));
@@ -697,16 +668,15 @@ async fn peers_add_peer(data_dir: String, key: String, address: String) -> Resul
         return Err(invalid(problem));
     }
     node.add_peer(key, Some(address).filter(|address| !address.is_empty())).await.map_err(failed("Add peer"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_add_nearby(data_dir: String, key: String) -> Result<String> {
     let key = parse_peer(&key)?.to_string();
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     node.add_nearby(&key).await.map_err(failed("Add peer"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
@@ -716,19 +686,17 @@ async fn peers_rename_peer(data_dir: String, key: String, name: String) -> Resul
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(invalid("Enter a peer name of at most 128 characters"));
     }
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     node.rename_peer(&key, name).map_err(failed("Rename peer"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_remove_peer(data_dir: String, key: String) -> Result<String> {
     let peer = parse_peer(&key)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     node.remove_peer(&peer.to_string()).map_err(failed("Remove peer"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
@@ -741,15 +709,14 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
         return Err(invalid("A grant lasts between 1 and 87600 hours"));
     }
     let peer = parse_peer(&input.peer)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     if !node.peers().iter().any(|known| known.key == peer) {
         return Err(Error::from_reason("Add this peer before granting it access"));
     }
     let resource = if input.resource == CHOSEN_FOLDER {
         Resource::Folder { path: chosen_folder.ok_or_else(|| invalid("Choose a folder to share first"))? }
     } else {
-        let (hosts, _) = load_config(&lease).await?;
+        let (hosts, _) = load_config(&request.lease).await?;
         resources(&node, hosts).into_iter().map(|(resource, _)| resource).find(|resource| resource_key(resource) == input.resource)
             .ok_or_else(|| Error::from_reason("This resource is no longer available"))?
     };
@@ -760,42 +727,39 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
     let ttl = i64::try_from(input.ttl_hours * 3_600_000).unwrap_or(i64::MAX);
     let scopes = blocking(move || scopes(resource, input.permission, input.future_sessions, now).map_err(failed("Create grant"))).await?;
     node.issue_grant(&peer.to_string(), scopes, Some(now.saturating_add(ttl)), input.reshare).await.map_err(failed("Create grant"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_renew_grant(data_dir: String, grant: String) -> Result<String> {
     let id = parse_grant_id(&grant)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     let record = node.issued_grants().map_err(failed("Renew grant"))?.into_iter().find(|record| record.id == id)
         .ok_or_else(|| Error::from_reason("Renew grant: unknown grant"))?;
     let until = record.until_ms.map(|until| now_ms().saturating_add((until - record.created_ms).max(60_000)));
     node.renew_grant(&id, until).await.map_err(failed("Renew grant"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_revoke_grant(data_dir: String, grant: String) -> Result<String> {
     let id = parse_grant_id(&grant)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     node.revoke_grant(&id).await.map_err(failed("Revoke grant"))?;
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_scan_tailnet(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     let found = node.scan_tailscale().await.map_err(failed("Scan the tailnet"))?;
-    to_string(&json!({ "found": found, "snapshot": snapshot(&lease, &app, &slot).await? }))
+    to_string(&json!({ "found": found, "snapshot": snapshot(&request).await? }))
 }
 
-async fn apply_tailscale(lease: &Lease, change: impl FnOnce(&mut TailscaleSettings) + Send + 'static, auth_key: Option<String>, logout: bool) -> Result<String> {
-    let (app, slot, node) = with_node(lease).await?;
+async fn apply_tailscale(data_dir: String, change: impl FnOnce(&mut TailscaleSettings) + Send + 'static, auth_key: Option<String>, logout: bool) -> Result<String> {
+    let (request, node) = with_node(data_dir).await?;
     let settings = {
-        let mut inner = slot.inner.lock().await;
+        let mut inner = request.slot.inner.lock().await;
         if inner.tailscale_applying {
             return Err(Error::from_reason("A Tailscale change is still being applied"));
         }
@@ -806,41 +770,29 @@ async fn apply_tailscale(lease: &Lease, change: impl FnOnce(&mut TailscaleSettin
         inner.tailscale_notice = None;
         inner.tailscale.clone()
     };
-    let saved = if auth_key.is_some() || logout {
-        Ok(Ok(settings))
-    } else {
-        let data = lease.data_dir().to_path_buf();
-        blocking(move || {
-            (host().save_tailscale)(&data, Box::new(change))
-        }).await
-    };
-    let applied: std::result::Result<(), String> = match saved {
-        Err(error) => Err(error.to_string()),
-        Ok(Err(error)) => Err(error),
-        Ok(Ok(settings)) => {
-            slot.inner.lock().await.tailscale = settings.clone();
-            let result = if logout { node.tsnet_logout().await } else { node.set_tailscale(settings, auth_key).await };
-            result.map_err(|error| error.to_string())
-        }
-    };
+    let applied = async {
+        let settings = if auth_key.is_some() || logout {
+            settings
+        } else {
+            let data = request.lease.data_dir().to_path_buf();
+            blocking(move || (host().save_tailscale)(&data, Box::new(change))).await.map_err(|error| error.to_string())??
+        };
+        request.slot.inner.lock().await.tailscale = settings.clone();
+        let result = if logout { node.tsnet_logout().await } else { node.set_tailscale(settings, auth_key).await };
+        result.map_err(|error| error.to_string())
+    }.await;
     {
-        let mut inner = slot.inner.lock().await;
+        let mut inner = request.slot.inner.lock().await;
         inner.tailscale_applying = false;
         inner.tailscale_notice = applied.err();
     }
-    reply(lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_set_tailscale_mode(data_dir: String, mode: String) -> Result<String> {
-    let mode = match mode.as_str() {
-        "off" => TailscaleMode::Off,
-        "system" => TailscaleMode::System,
-        "builtin" => TailscaleMode::Builtin,
-        _ => return Err(invalid("Invalid Tailscale mode")),
-    };
-    let lease = Lease::acquire(data_dir).await?;
-    apply_tailscale(&lease, move |settings| settings.mode = mode, None, false).await
+    let mode = TailscaleMode::deserialize(Value::String(mode)).map_err(|_| invalid("Invalid Tailscale mode"))?;
+    apply_tailscale(data_dir, move |settings| settings.mode = mode, None, false).await
 }
 
 #[napi]
@@ -849,8 +801,7 @@ async fn peers_save_tailscale_settings(data_dir: String, hostname: String, ssh_r
     if hostname.len() > 63 || hostname.chars().any(char::is_control) {
         return Err(invalid("The Tailscale hostname must be at most 63 characters"));
     }
-    let lease = Lease::acquire(data_dir).await?;
-    apply_tailscale(&lease, move |settings| {
+    apply_tailscale(data_dir, move |settings| {
         settings.hostname = hostname;
         settings.ssh_routing = ssh_routing;
     }, None, false).await
@@ -862,20 +813,17 @@ async fn peers_submit_tailscale_auth_key(data_dir: String, auth_key: String) -> 
     if auth_key.is_empty() || auth_key.len() > 512 || auth_key.chars().any(char::is_control) {
         return Err(invalid("Enter a Tailscale auth key"));
     }
-    let lease = Lease::acquire(data_dir).await?;
-    apply_tailscale(&lease, |_| {}, Some(auth_key), false).await
+    apply_tailscale(data_dir, |_| {}, Some(auth_key), false).await
 }
 
 #[napi]
 async fn peers_tailscale_logout(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    apply_tailscale(&lease, |_| {}, None, true).await
+    apply_tailscale(data_dir, |_| {}, None, true).await
 }
 
 #[napi]
 async fn peers_tailscale_auth_url(data_dir: String) -> Result<Option<String>> {
-    let lease = Lease::acquire(data_dir).await?;
-    let (_, _, node) = with_node(&lease).await?;
+    let (_request, node) = with_node(data_dir).await?;
     Ok(match node.status().builtin_tailscale {
         BuiltinTailscaleState::NeedsLogin { auth_url } => auth_url.filter(|url| !url.is_empty()),
         _ => None,
@@ -889,8 +837,7 @@ async fn web_start(data_dir: String, port: u32, token: String) -> Result<String>
     if token.len() != 64 || !token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(invalid("Invalid web app token"));
     }
-    let lease = Lease::acquire(data_dir).await?;
-    let (_, _, node) = with_node(&lease).await?;
+    let (_request, node) = with_node(data_dir).await?;
     node.start_web(port, &token).await.map_err(failed("Start the web app"))
 }
 
@@ -905,151 +852,126 @@ async fn web_stop(data_dir: String) -> Result<()> {
 #[napi]
 async fn peers_open_folder(data_dir: String, peer: String, folder: String) -> Result<String> {
     let peer = parse_peer(&peer)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
+    let (request, node) = with_node(data_dir).await?;
     let share = node.shared_folders().into_iter().find(|share| share.peer == peer && share.path == folder)
         .ok_or_else(|| Error::from_reason("This folder is no longer shared with this node"))?;
     let entries = node.list_folder(&peer.to_string(), &share.path, "").await
         .map_err(|error| Error::from_reason(format!("{} didn't list the folder: {error}", node.peer_name(&peer))))?;
     {
-        let mut inner = slot.inner.lock().await;
+        let mut inner = request.slot.inner.lock().await;
         inner.close_screen();
-        let id = inner.next_screen_id();
-        inner.screen = Screen::Folder(Folder {
-            id,
-            peer: peer.to_string(),
-            peer_name: node.peer_name(&peer),
-            folder: share.path,
-            can_write: share.can_write,
-            path: String::new(),
-            entries,
-            file: None,
-        });
+        let share = Share {
+            id: inner.next_screen_id(), peer: peer.to_string(), name: node.peer_name(&peer),
+            path: share.path, can_write: share.can_write,
+        };
+        inner.screen = Screen::Folder(Folder { share: Arc::new(share), entries, ..Default::default() });
     }
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
-async fn open_folder(slot: &Slot, screen: &str) -> Result<(String, String, String, String, bool)> {
-    let inner = slot.inner.lock().await;
-    require_screen(&inner, screen)?;
-    let folder = inner.folder_ref()?;
-    Ok((folder.id.clone(), folder.peer.clone(), folder.peer_name.clone(), folder.folder.clone(), folder.can_write))
+async fn folder_request<F: FnOnce(&mut Folder)>(
+    data_dir: String, screen: String,
+    run: impl AsyncFnOnce(&Node, &Share, String) -> Result<F>,
+) -> Result<String> {
+    let (request, node) = with_node(data_dir).await?;
+    let (share, shown) = {
+        let mut inner = request.slot.inner.lock().await;
+        let folder = inner.folder(&screen)?;
+        (folder.share.clone(), folder.path.clone())
+    };
+    // Each open owns a fresh share, even when the same peer and folder are reopened during I/O.
+    let apply = run(&node, &share, shown).await?;
+    if let Screen::Folder(folder) = &mut request.slot.inner.lock().await.screen
+        && Arc::ptr_eq(&folder.share, &share)
+    {
+        apply(folder);
+    }
+    request.reply().await
+}
+
+fn file_path(path: &str) -> Result<String> {
+    let path = relative_path(path)?;
+    if path.is_empty() { return Err(invalid("Choose a file in the shared folder")); }
+    Ok(path)
 }
 
 #[napi]
 async fn peers_list_folder(data_dir: String, screen: String, path: String) -> Result<String> {
     let path = relative_path(&path)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
-    let (id, peer, name, share, _) = open_folder(&slot, &screen).await?;
-    let entries = node.list_folder(&peer, &share, &path).await
-        .map_err(|error| Error::from_reason(format!("{name} didn't list the folder: {error}")))?;
-    if let Screen::Folder(folder) = &mut slot.inner.lock().await.screen
-        && folder.id == id && folder.peer == peer && folder.folder == share
-    {
-        (folder.path, folder.entries) = (path, entries);
-    }
-    reply(&lease, &app, &slot).await
+    folder_request(data_dir, screen, async move |node, target, _| {
+        let entries = node.list_folder(&target.peer, &target.path, &path).await
+            .map_err(|error| Error::from_reason(format!("{} didn't list the folder: {error}", target.name)))?;
+        Ok(move |folder: &mut Folder| (folder.path, folder.entries) = (path, entries))
+    }).await
 }
 
 #[napi]
 async fn peers_open_folder_file(data_dir: String, screen: String, path: String) -> Result<String> {
-    let path = relative_path(&path)?;
-    if path.is_empty() {
-        return Err(invalid("Choose a file in the shared folder"));
-    }
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
-    let (id, peer, name, share, _) = open_folder(&slot, &screen).await?;
-    let bytes = node.read_folder_file(&peer, &share, &path).await
-        .map_err(|error| Error::from_reason(format!("{name} didn't open {path}: {error}")))?;
-    let size = bytes.len();
-    let text = (size <= MAX_PREVIEW_BYTES).then(|| String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))).flatten();
-    if let Screen::Folder(folder) = &mut slot.inner.lock().await.screen
-        && folder.id == id && folder.peer == peer && folder.folder == share
-    {
-        folder.file = Some(OpenFile { path, size, text });
-    }
-    reply(&lease, &app, &slot).await
+    let path = file_path(&path)?;
+    folder_request(data_dir, screen, async move |node, target, _| {
+        let bytes = node.read_folder_file(&target.peer, &target.path, &path).await
+            .map_err(|error| Error::from_reason(format!("{} didn't open {path}: {error}", target.name)))?;
+        let size = bytes.len();
+        let text = (size <= MAX_PREVIEW_BYTES).then(|| String::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))).flatten();
+        Ok(move |folder: &mut Folder| folder.file = Some(OpenFile { path, size, text }))
+    }).await
 }
 
 #[napi]
 async fn peers_folder_file_text(data_dir: String, screen: String, path: String) -> Result<Option<String>> {
     let lease = Lease::acquire(data_dir).await?;
     let slot = lease.state().resource::<Slot>();
-    let inner = slot.inner.lock().await;
-    require_screen(&inner, &screen)?;
-    let folder = inner.folder_ref()?;
+    let mut inner = slot.inner.lock().await;
+    let folder = inner.folder(&screen)?;
     Ok(folder.file.as_ref().filter(|file| file.path == path).and_then(|file| file.text.clone()))
 }
 
 #[napi]
 async fn peers_save_folder_file(data_dir: String, screen: String, path: String, content: String) -> Result<String> {
-    let path = relative_path(&path)?;
-    if path.is_empty() {
-        return Err(invalid("Choose a file in the shared folder"));
-    }
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
-    let (id, peer, name, share, can_write) = open_folder(&slot, &screen).await?;
-    if !can_write {
-        return Err(Error::from_reason(format!("{name} shared this folder read only")));
-    }
-    let shown = {
-        let inner = slot.inner.lock().await;
-        require_screen(&inner, &id)?;
-        inner.folder_ref()?.path.clone()
-    };
-    node.write_folder_file(&peer, &share, &path, content.as_bytes()).await
-        .map_err(|error| Error::from_reason(format!("{name} didn't save {path}: {error}")))?;
-    let entries = node.list_folder(&peer, &share, &shown).await.ok();
-    if let Screen::Folder(folder) = &mut slot.inner.lock().await.screen
-        && folder.id == id && folder.peer == peer && folder.folder == share
-    {
-        if let Some(entries) = entries.filter(|_| folder.path == shown) {
-            folder.entries = entries;
+    let path = file_path(&path)?;
+    folder_request(data_dir, screen, async move |node, target, shown| {
+        if !target.can_write {
+            return Err(Error::from_reason(format!("{} shared this folder read only", target.name)));
         }
-        if let Some(file) = folder.file.as_mut().filter(|file| file.path == path) {
-            file.size = content.len();
-            file.text = Some(content);
-        }
-    }
-    reply(&lease, &app, &slot).await
+        node.write_folder_file(&target.peer, &target.path, &path, content.as_bytes()).await
+            .map_err(|error| Error::from_reason(format!("{} didn't save {path}: {error}", target.name)))?;
+        let entries = node.list_folder(&target.peer, &target.path, &shown).await.ok();
+        Ok(move |folder: &mut Folder| {
+            if let Some(entries) = entries.filter(|_| folder.path == shown) { folder.entries = entries; }
+            if let Some(file) = folder.file.as_mut().filter(|file| file.path == path) {
+                file.size = content.len();
+                file.text = Some(content);
+            }
+        })
+    }).await
 }
 
 #[napi]
 async fn peers_close_folder_file(data_dir: String, screen: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot) = loaded(&lease).await?;
-    {
-        let mut inner = slot.inner.lock().await;
-        require_screen(&inner, &screen)?;
-        inner.folder()?.file = None;
-    }
-    reply(&lease, &app, &slot).await
+    let request = Request::load(data_dir, false).await?;
+    request.slot.inner.lock().await.folder(&screen)?.file = None;
+    request.reply().await
 }
 
 #[napi]
 async fn peers_close_screen(data_dir: String, screen: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot) = loaded(&lease).await?;
+    let request = Request::load(data_dir, false).await?;
     {
-        let mut inner = slot.inner.lock().await;
-        require_screen(&inner, &screen)?;
+        let mut inner = request.slot.inner.lock().await;
+        inner.require_screen(&screen)?;
         inner.close_screen();
     }
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 #[napi]
 async fn peers_open_remote_session(data_dir: String, peer: String, session: String) -> Result<String> {
     let peer = parse_peer(&peer)?;
     let session = parse_session(&session)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, node) = with_node(&lease).await?;
-    let binding = app.open_remote_session(&peer.to_string(), session).await.map_err(failed("Open the remote session"))?;
+    let (request, node) = with_node(data_dir).await?;
+    let binding = request.app.open_remote_session(&peer.to_string(), session).await.map_err(failed("Open the remote session"))?;
     {
-        let mut inner = slot.inner.lock().await;
+        let mut inner = request.slot.inner.lock().await;
         let same = matches!(&inner.screen, Screen::Remote(open) if open.binding.same_binding(&binding));
         if !same {
             inner.close_screen();
@@ -1057,14 +979,15 @@ async fn peers_open_remote_session(data_dir: String, peer: String, session: Stri
             inner.screen = Screen::Remote(Remote { id, peer_name: node.peer_name(&peer), binding });
         }
     }
-    reply(&lease, &app, &slot).await
+    request.reply().await
 }
 
 async fn remote_binding(lease: &Lease, screen: &str) -> Result<RemoteBinding> {
     let slot = lease.state().resource::<Slot>();
-    let inner = slot.inner.lock().await;
-    require_screen(&inner, screen)?;
-    Ok(inner.remote()?.binding.clone())
+    match slot.inner.lock().await.require_screen(screen)? {
+        Screen::Remote(remote) => Ok(remote.binding.clone()),
+        _ => Err(Error::from_reason("No remote session is open")),
+    }
 }
 
 #[napi]
@@ -1109,10 +1032,9 @@ async fn peers_answer_remote_decision(data_dir: String, screen: String, decision
 async fn peers_fork_remote_session(data_dir: String, peer: String, session: String) -> Result<String> {
     let peer = parse_peer(&peer)?;
     let session = parse_session(&session)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let (app, slot, _) = with_node(&lease).await?;
-    let id = app.fork_remote_session(&peer.to_string(), session).await.map_err(failed("Fork the remote session"))?;
-    to_string(&json!({ "sessionId": id, "snapshot": snapshot(&lease, &app, &slot).await? }))
+    let (request, _) = with_node(data_dir).await?;
+    let id = request.app.fork_remote_session(&peer.to_string(), session).await.map_err(failed("Fork the remote session"))?;
+    to_string(&json!({ "sessionId": id, "snapshot": snapshot(&request).await? }))
 }
 
 #[cfg(test)]
@@ -1126,7 +1048,6 @@ mod tests {
         let slot = lease.state().resource::<Slot>();
         let mut inner = slot.inner.lock().await;
         inner.peers = Some(app);
-        inner.started = true;
     }
 
     #[tokio::test]
@@ -1188,6 +1109,8 @@ mod tests {
             offline_node(dir).await;
             let disabled = response(peers_set_tailscale_mode(dir.into(), "off".into()).await);
             assert_eq!(disabled["tailscale"]["mode"], "off");
+            let error = peers_set_tailscale_mode(dir.into(), "Off".into()).await.unwrap_err();
+            assert_eq!(error.reason, "Invalid Tailscale mode");
             let saved = response(peers_save_tailscale_settings(dir.into(), "  studio  ".into(), false).await);
             assert_eq!(saved["tailscale"]["hostname"], "studio");
             assert_eq!(saved["tailscale"]["ready"], false);
@@ -1213,10 +1136,12 @@ mod tests {
             let error = peers_open_folder(dir.into(), peer.clone(), "/srv".into()).await.unwrap_err();
             assert_eq!(error.reason, "This folder is no longer shared with this node");
             let lease = Lease::acquire(dir.into()).await.unwrap();
-            lease.state().resource::<Slot>().inner.lock().await.screen = Screen::Folder(Folder {
-                id: "2".into(), peer, peer_name: "Studio".into(), folder: "/srv".into(),
-                can_write: false, path: String::new(), entries: Vec::new(),
+            let slot = lease.state().resource::<Slot>();
+            let share = |id: &str| Arc::new(Share { id: id.into(), peer: peer.clone(), name: "Studio".into(), path: "/srv".into(), can_write: false });
+            slot.inner.lock().await.screen = Screen::Folder(Folder {
+                share: share("2"),
                 file: Some(OpenFile { path: "a".into(), size: 6, text: Some("secret".into()) }),
+                ..Default::default()
             });
             drop(lease);
             let view = response(peers_snapshot(dir.into()).await);
@@ -1227,7 +1152,13 @@ mod tests {
             assert_eq!(peers_folder_file_text(dir.into(), "2".into(), "a".into()).await.unwrap().as_deref(), Some("secret"));
             let closed = response(peers_close_folder_file(dir.into(), "2".into()).await);
             assert!(closed["screen"]["file"].is_null());
-            let panel = response(peers_close_screen(dir.into(), "2".into()).await);
+            let reopened = response(folder_request(dir.into(), "2".into(), async |_, _, _| {
+                slot.inner.lock().await.screen = Screen::Folder(Folder { share: share("3"), ..Default::default() });
+                Ok(|folder: &mut Folder| folder.path = "stale".into())
+            }).await);
+            assert_eq!(reopened["screen"]["id"], "3");
+            assert_eq!(reopened["screen"]["path"], "");
+            let panel = response(peers_close_screen(dir.into(), "3".into()).await);
             assert_eq!(panel["screen"]["kind"], "panel");
             let stale = "This Peers screen is no longer open";
             assert_eq!(peers_list_folder(dir.into(), "2".into(), String::new()).await.unwrap_err().reason, stale);
@@ -1312,17 +1243,17 @@ mod tests {
     #[test]
     fn screen_operations_reject_another_or_closed_screen() {
         let mut inner = Inner::default();
-        assert!(require_screen(&inner, "1").is_err());
+        assert!(inner.require_screen("1").is_err());
         inner.screen = Screen::Folder(Folder {
-            id: "2".into(), peer: String::new(), peer_name: String::new(), folder: "/srv".into(),
-            can_write: false, path: String::new(), entries: Vec::new(), file: None,
+            share: Arc::new(Share { id: "2".into(), path: "/srv".into(), ..Default::default() }),
+            ..Default::default()
         });
-        assert!(require_screen(&inner, "2").is_ok());
-        assert!(require_screen(&inner, "1").is_err());
-        assert!(require_screen(&inner, "").is_err());
-        assert!(require_screen(&inner, "2a").is_err());
+        assert!(inner.require_screen("2").is_ok());
+        assert!(inner.require_screen("1").is_err());
+        assert!(inner.require_screen("").is_err());
+        assert!(inner.require_screen("2a").is_err());
         inner.close_screen();
-        assert!(require_screen(&inner, "2").is_err());
+        assert!(inner.require_screen("2").is_err());
     }
 
     #[test]
