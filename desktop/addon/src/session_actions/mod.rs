@@ -305,7 +305,7 @@ async fn start_session(data_dir: String, harness: String, cwd: String, choices: 
         app.configure_session_launch(&harness, &mut config, session_controls::parse(&choices)?).await
             .operation("Choose session settings")?;
     }
-    launch::start(&lease, app, &harness, config).await?;
+    launch::open(&lease, app, &id, Some((harness, config))).await?;
     Ok(id)
 }
 
@@ -314,7 +314,7 @@ async fn reconnect_session(data_dir: String, id: String) -> Result<()> {
     validate_session_id(&id)?;
     let lease = Lease::acquire(data_dir).await?;
     let _projects = lease.lock_projects().await;
-    launch::resume(&lease, &id).await
+    launch::open(&lease, lease.load().await?, &id, None).await
 }
 
 #[napi(object)]
@@ -401,7 +401,7 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
             if matches!(mode, Some(PromptMode::Steer { .. })) {
                 return reject("There is no active turn to steer. Use Send or Queue instead.".into());
             }
-            if let Err(error) = launch::resume(&lease, &id).await {
+            if let Err(error) = launch::open(&lease, app, &id, None).await {
                 return reject(error.reason);
             }
         }

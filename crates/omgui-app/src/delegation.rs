@@ -10,6 +10,7 @@ pub(crate) use resources::Route;
 #[doc(hidden)]
 pub mod session_tools;
 
+use crate::read_journal;
 use checkout::Checkout;
 mod runtime;
 pub(crate) mod sessions;
@@ -798,13 +799,6 @@ fn run_source_access(app: &Runtime, id: &str, dom: &Dom, root: &Node, live: Opti
     configured.min(source_access(caller.approval_mode.as_deref(), harness, dom))
 }
 
-fn read_journal<T>(library: &omgui_session::library::Library, id: &str, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
-    match library.live(id) {
-        Some(live) => Ok(live.writer.with_dom(read)),
-        None => Ok(read(library.load(id)?.as_ref())),
-    }
-}
-
 enum ParentJournal {
     Open(Arc<SessionWriter>),
     Stored(Arc<omgui_session::library::Library>, String),
@@ -1088,13 +1082,13 @@ pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static s
     check_capacity(app, &child.parent, id, &config.interop, runner_child_live(child))?;
     if session.live_harness().is_none() { return Ok(()) }
     let previous = session.with_journal(|dom| dom.turns().rfind(|turn| !turn.is_open_turn()).map(|turn| turn.id));
-    let Some(mut child) = app.state.interop.idle.remove(id) else { return Ok(()) };
+    let Some((key, mut child)) = app.state.interop.idle.remove_entry(id) else { return Ok(()) };
     child.opening_send = true;
     child.follow_up = true;
     child.previous_turn = previous;
     child.status = watch::channel(working(id)).0;
     child.delivery = Arc::new(Mutex::new(Delivery::Acknowledged));
-    app.state.interop.live.insert(id.to_owned(), child);
+    app.state.interop.live.insert(key, child);
     Ok(())
 }
 
@@ -1383,7 +1377,7 @@ impl Drop for Worktree {
 pub const MAX_RESULT_CHARS: usize = 16_384;
 
 pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: String) {
-    let Some(mut child) = app.state.interop.live.remove(id) else { return };
+    let Some((key, mut child)) = app.state.interop.live.remove_entry(id) else { return };
     app.state.admission.remove_child(id);
     launch_review::cancel(app, &child.parent, id, None);
     let cut = text.char_indices().nth(MAX_RESULT_CHARS).map(|(index, _)| index);
@@ -1400,8 +1394,8 @@ pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: S
     }
     child.status.send_replace(result(id, status, text, cut.is_some()));
     app.state.interop.session_tools.notify();
-    let wake = queue_result(app, &child.parent, id, &child.delivery);
-    if app.writer(id).is_some() { app.state.interop.idle.insert(id.to_owned(), child); }
+    let wake = queue_result(app, &child.parent, id, &child.delivery).then(|| child.parent.clone());
+    if app.writer(id).is_some() { app.state.interop.idle.insert(key, child); }
     if let Some(parent) = wake { release_results(app, &parent); }
 }
 
@@ -1411,22 +1405,22 @@ fn wake_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<D
         if *state != Delivery::Waiting { return; }
         *state = Delivery::Wake;
     }
-    if let Some(parent) = queue_result(app, parent, id, delivery) { release_results(app, &parent); }
+    if queue_result(app, parent, id, delivery) { release_results(app, parent); }
 }
 
-fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) -> Option<String> {
+fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) -> bool {
     if *delivery.locked() != Delivery::Wake || app.state.interop.live.get(id).is_some_and(|child| !child.follow_up)
         || !app.state.interop.owns_opening(parent, id, delivery)
         || app.writer(parent).is_none()
     {
-        return None;
+        return false;
     }
     let pending = match app.state.interop.pending.get_mut(parent) {
         Some(pending) => pending,
         None => app.state.interop.pending.entry(parent.to_owned()).or_default(),
     };
     pending.push_back(PendingResult { id: id.to_owned(), delivery: delivery.clone() });
-    Some(parent.to_owned())
+    true
 }
 
 #[doc(hidden)]
@@ -1436,7 +1430,7 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &str) {
     let Some(session) = app.session(parent) else { return };
     if session.live_harness().is_none() || session.busy() { return; }
     let writer = session.writer;
-    let mut pending = std::mem::take(app.state.interop.pending.get_mut(parent).unwrap());
+    let (key, mut pending) = app.state.interop.pending.remove_entry(parent).unwrap();
     for _ in 0..pending.len() {
         let Some(result) = pending.pop_front() else { break };
         let PendingResult { id, delivery } = &result;
@@ -1471,8 +1465,7 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &str) {
         app.send(parent, prompt, sessions::Dispatch::Notice(sender));
         break;
     }
-    if pending.is_empty() { app.state.interop.pending.remove(parent); }
-    else { *app.state.interop.pending.get_mut(parent).unwrap() = pending; }
+    if !pending.is_empty() { app.state.interop.pending.insert(key, pending); }
 }
 
 pub(crate) fn release_ready(app: &mut Runtime) {

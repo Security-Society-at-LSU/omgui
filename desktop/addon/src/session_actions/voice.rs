@@ -242,7 +242,7 @@ async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(AppHandle, Arc
                 return Err(Error::from_reason("Live voice is unavailable for this local session"));
             }
             if *capture.control.borrow() != Control::Running { return Ok(None) }
-            super::launch::resume(lease, id).await?;
+            super::launch::open(lease, app, id, None).await?;
             app.binding(id).ok_or_else(|| Error::from_reason("The session has closed"))?
         }
     };

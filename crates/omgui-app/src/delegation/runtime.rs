@@ -107,10 +107,10 @@ impl Runtime<'_> {
                 && cursor.turn.is_none_or(|(turn, _)| dom.get(turn).and_then(|node| node.str_attr(attr::STATUS)) != Some(TurnStatus::Waiting.as_str()))
         })
     }
-    fn target(&self, id: &str) -> Option<(&TargetInfo, Arc<dyn Adapter>)> {
+    fn target(&self, id: &str) -> Option<&TargetInfo> {
         let target = self.state.targets.get(id)?;
         let adapter = self.handle.adapter(id)?;
-        target.is_current(&adapter).then_some((target, adapter))
+        target.is_current(&adapter).then_some(target)
     }
     pub(super) fn target_adapter(&self, id: &str) -> Result<Arc<dyn Adapter>, &'static str> {
         let adapter = self.handle.adapter(id).ok_or("target_unavailable")?;
@@ -120,10 +120,10 @@ impl Runtime<'_> {
             .map(|_| adapter).ok_or("target_unavailable")
     }
     pub(super) fn target_label(&self, id: &str) -> Option<&str> {
-        self.target(id).map(|(target, _)| target.label.as_str())
+        self.target(id).map(|target| target.label.as_str())
     }
     pub(super) fn target_executable(&self, id: &str) -> Option<PathBuf> {
-        self.target(id).and_then(|(target, _)| target.executable.clone())
+        self.target(id).and_then(|target| target.executable.clone())
             .or_else(|| self.handle.config().load_shared().ok()?.harness.executables.get(id).cloned())
     }
     pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
@@ -202,19 +202,17 @@ fn current_tool_enabled(app: &Application, project: Option<&str>, name: &str) ->
 }
 
 fn scope_interop_tool(tool: &mut ToolSpec, app: &Application, session: &str, project: Option<String>) {
-    let run = Arc::clone(&tool.run);
-    let weak = Arc::downgrade(&app.0);
-    let name = tool.name.clone();
-    let session = session.to_owned();
+    let scope = Arc::new((Arc::downgrade(&app.0), tool.name.clone(), session.to_owned(), project, tool.run.clone()));
     tool.run = Arc::new(move |ctx: CallCtx, args: serde_json::Value| {
-        let (weak, name, session, project, run) = (weak.clone(), name.clone(), session.clone(), project.clone(), Arc::clone(&run));
+        let scope = scope.clone();
         async move {
+            let (weak, name, session, project, run) = scope.as_ref();
             let Some(app) = weak.upgrade() else { return Err(omgui_util_api::error::err(Errc::Closed, "the application is closed")) };
             let app = Application(app);
-            if ctx.session_id != session {
+            if ctx.session_id != *session {
                 return Err(omgui_util_api::error::err(Errc::PermissionDenied, format!("tool `{name}` belongs to a different session")));
             }
-            if !current_tool_enabled(&app, project.as_deref(), &name)? {
+            if !current_tool_enabled(&app, project.as_deref(), name)? {
                 return Err(omgui_util_api::error::err(Errc::PermissionDenied, format!("tool `{name}` is disabled in this project")));
             }
             run(ctx, args).await
@@ -371,18 +369,19 @@ impl Application {
 
     pub fn prepare_interop_config(&self, harness: &str, caps: &Capabilities, config: &mut SessionConfig, parent: Option<String>) {
         let Ok(settings) = self.config().load_shared() else { return; };
-        let project = settings.project_tools(config.project.as_deref().unwrap_or_default());
+        let defaults = ProjectTools::default();
+        let project = settings.projects.get(config.project.as_deref().unwrap_or_default()).unwrap_or(&defaults);
         let delegated = config.delegated_access.is_some();
+        let disabled = std::cell::LazyCell::new(|| omgui_mcp::session_disabled_tools(project));
+        let disable = |name: &String| {
+            if !config.disabled_tools.contains(name) { config.disabled_tools.push(name.clone()); }
+        };
         if let Some(access) = config.delegated_access {
             let support = self.adapter(harness).map(|adapter| adapter.delegation_support());
             let setting = settings.interop.allow_unverified_levels(harness);
             config.allow_unverified = support.as_ref().is_some_and(|support|
                 super::select_level(support, harness, setting, Some(access), AccessLevel::Full).is_ok_and(|(_, caveat)| caveat.is_some()));
-        }
-        for name in if delegated { project.disabled_tools.clone().into_iter().collect() } else { omgui_mcp::session_disabled_tools(&project) } {
-            if !config.disabled_tools.contains(&name) { config.disabled_tools.push(name); }
-        }
-        if let Some(access) = config.delegated_access {
+            project.disabled_tools.iter().for_each(disable);
             if config.delegated_caveat.is_some() || matches!(harness, "claude-code" | "codex") && access != AccessLevel::Full {
                 self.forget_interop_caller(&config.session_id);
                 config.mcp_servers.clear();
@@ -393,6 +392,8 @@ impl Application {
             config.delegated_commands = settings.interop.commands(harness);
             config.delegation_source_cwd = parent.as_deref().and_then(|parent|
                 self.delegation_source_cwd(parent, access, &settings.interop));
+        } else {
+            disabled.iter().for_each(disable);
         }
         if !settings.interop.inject(harness) || !(caps.host_tools || caps.mcp_servers)
             || self.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some())
@@ -401,14 +402,12 @@ impl Application {
         }
         let mut state = self.0.orchestration.state.locked();
         let use_mcp = state.interop.register(config, harness, caps, parent);
-        let disabled = omgui_mcp::session_disabled_tools(&project);
-        if !config.allowed_tools.is_empty() {
-            config.allowed_tools.retain(|name| !interop_tool_disabled(&project, &disabled, name));
-        }
+        let enabled = |name: &str| !interop_tool_disabled(project, &disabled, name);
+        config.allowed_tools.retain(|name| enabled(name));
         if caps.host_tools && !use_mcp {
             let questions = delegated && state.interop.live.contains_key(&config.session_id);
             let mut tools = state.interop.tools(Some(harness), questions);
-            tools.retain(|tool| !interop_tool_disabled(&project, &disabled, &tool.name));
+            tools.retain(|tool| enabled(&tool.name));
             for tool in &mut tools {
                 scope_interop_tool(tool, self, &config.session_id, config.project.clone());
             }
