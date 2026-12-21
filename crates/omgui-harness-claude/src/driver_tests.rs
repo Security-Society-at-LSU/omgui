@@ -274,31 +274,30 @@ async fn foreign_only_recovered_frames_wait_for_receipt_deadline_and_cannot_conf
 #[test]
 fn durable_resume_cursor_only_advances_to_a_confirmed_opening() {
     let (mut initial, sink, prompt, [session, previous]) = initialized::<2>("activity");
-    let terminal = |uuid: &str| json!({"type":"result","subtype":"success","session_id":session,"user_message_uuid":uuid});
+    let terminal = |uuid: Option<&str>| {
+        let mut frame = json!({"type":"result","subtype":"success","session_id":session});
+        if let Some(uuid) = uuid { frame["user_message_uuid"] = uuid.into(); }
+        frame
+    };
     initial.open_turn(&prompt, &previous).unwrap();
-    initial.handle(terminal(&previous)).unwrap();
+    initial.handle(terminal(Some(&previous))).unwrap();
     let root = sink.dom().root().unwrap().id;
     DomWriter::new(&*sink).set(root, RESUME_AT_ATTR, previous.as_str()).unwrap();
     let mut mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
 
-    for case in ["uncorrelated", "expired", "acknowledged"] {
+    for (case, correlated, confirmed) in [("uncorrelated", false, false), ("expired", true, false), ("acknowledged", true, true)] {
         let id = Uuid::new_v4().to_string();
         let mut receipt = recover(&mut mapper, &prompt, &id, session.clone());
         if case == "expired" {
             mapper.abandon_receipt(Some(&id));
         }
-        let frame = if case == "uncorrelated" {
-            json!({"type":"result","subtype":"success","session_id":session})
-        } else {
-            terminal(&id)
-        };
-        mapper.handle(frame).unwrap();
+        mapper.handle(terminal(correlated.then_some(id.as_str()))).unwrap();
         let dom = sink.dom();
-        assert_eq!(receipt.try_recv().is_ok(), case == "acknowledged");
-        let expected = if case == "acknowledged" { &id } else { &previous };
+        assert_eq!(receipt.try_recv().is_ok(), confirmed, "{case}");
+        let expected = if confirmed { &id } else { &previous };
         assert_eq!(dom.root().unwrap().str_attr(RESUME_AT_ATTR), Some(expected.as_str()));
         let (reopened, attached) = Mapper::reattach_for_test(&dom);
-        assert_eq!(attached.prompt_confirmed(&id), case == "acknowledged");
+        assert_eq!(attached.prompt_confirmed(&id), confirmed, "{case}");
         assert_resume_at(&reopened.dom(), false, expected);
     }
 }
@@ -352,9 +351,7 @@ fn interrupt(mapper: &mut Mapper, prompt: &Prompt, opening: &str, steers: &[&str
     turn
 }
 
-fn interrupt_cases() -> impl Iterator<Item = (bool, bool)> {
-    [true, false].into_iter().flat_map(|accepted| [(accepted, true), (accepted, false)])
-}
+const INTERRUPT_CASES: [(bool, bool); 4] = [(true, true), (true, false), (false, true), (false, false)];
 
 fn resolve_stop(mapper: &mut Mapper, turn: NodeId, accepted: bool, pending: bool) {
     if accepted {
@@ -366,7 +363,7 @@ fn resolve_stop(mapper: &mut Mapper, turn: NodeId, accepted: bool, pending: bool
 
 #[test]
 fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
-    for (accepted, result_first) in interrupt_cases() {
+    for (accepted, result_first) in INTERRUPT_CASES {
         let (mut mapper, sink, prompt, [_, prior, opening, consumed, omitted]) = initialized::<5>("activity");
         mapper.open_turn(&prompt, &prior).unwrap();
         mapper.result_for(&prior);
@@ -393,7 +390,7 @@ fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
 
 #[test]
 fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
-    for (accepted, result_only) in interrupt_cases() {
+    for (accepted, result_only) in INTERRUPT_CASES {
         let (mut mapper, sink, prompt, [_, opening, queued, assistant]) = initialized::<4>("activity");
         let parent = interrupt(&mut mapper, &prompt, &opening, &[&queued]);
         mapper.result_for(&opening);

@@ -15,24 +15,20 @@ fn startup(dir: &Path, kind: &str, session_id: &str, native: &str, attribute: &'
         mcp_limit: Duration::from_millis(300),
         ..ClaudeAdapter::with_executable(omgui_harness::testing::FAKE_CLAUDE)
     };
-    let path = |name| dir.join(name);
-    let env = [
-        ("ARGS_FILE", path("argv").display().to_string()),
-        ("LOG_FILE", path("requests").display().to_string()),
-        ("STARTUP_ATTEMPTS", path("attempts").display().to_string()),
-        ("STARTUP_KIND", kind.to_owned()),
-    ].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-    let config = SessionConfig {
+    let mut config = SessionConfig {
         session_id: session_id.into(),
         node: "fixture-node".into(),
         cwd: dir.into(),
-        env,
         mcp_servers: vec![McpServerSpec {
             name: "fixture-mcp".into(),
             transport: McpTransport::Http { url: "http://127.0.0.1:9/mcp".into(), headers: Default::default() },
         }],
         ..SessionConfig::default()
     };
+    for (key, name) in [("ARGS_FILE", "argv"), ("LOG_FILE", "requests"), ("STARTUP_ATTEMPTS", "attempts")] {
+        config.env.insert(key.into(), dir.join(name).display().to_string());
+    }
+    config.env.insert("STARTUP_KIND".into(), kind.into());
     let (sink, _) = Mapper::for_test(&config);
     let root = sink.dom().root().unwrap().id;
     let writer = DomWriter::new(&*sink);

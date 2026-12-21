@@ -168,8 +168,12 @@ async fn closed_snapshot(session: &dyn HarnessSession, sink: &WatchSink) -> Dom 
     sink.inner.dom()
 }
 
-async fn fixture() -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
-    configured(None, &[]).await
+async fn fixture(initial: &[&str]) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let (files, sink, session) = configured(None, &[]).await;
+    for text in initial {
+        session.send(prompt(text)).await.unwrap();
+    }
+    (files, sink, session)
 }
 
 async fn configured(mode: Option<&str>, env: &[(&str, &str)]) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
@@ -177,6 +181,10 @@ async fn configured(mode: Option<&str>, env: &[(&str, &str)]) -> (Files, Arc<Wat
     config.approval_mode = mode.map(str::to_owned);
     let (sink, session) = start(config).await;
     (files, sink, session)
+}
+
+async fn send_refused(session: &dyn HarnessSession, text: &str, code: Errc) {
+    assert_eq!(session.send(prompt(text)).await.unwrap_err().code, code, "{text}");
 }
 
 async fn send_and_wait(session: &dyn HarnessSession, text: &str) {
@@ -189,13 +197,13 @@ async fn answer_and_wait(session: &dyn HarnessSession, decision: NodeId, answer:
     session.wait_idle().await.unwrap();
 }
 
-async fn selected_session(files: &Files, mode: &str, selection: &str) -> (SessionConfig, Arc<WatchSink>, Box<dyn HarnessSession>) {
-    let mut config = files.config(&[]);
+async fn selected_session(mode: &str, selection: &str) -> (Files, SessionConfig, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let (files, mut config) = Files::setup(&[]);
     config.approval_mode = Some(mode.into());
     config.approval_selection = Some(selection.into());
     let (sink, session) = start(config.clone()).await;
     send_and_wait(&*session, "rollback fixture first").await;
-    (config, sink, session)
+    (files, config, sink, session)
 }
 
 async fn check_reopened_mode(config: SessionConfig, dom: &Dom, how: Continuation, expected: &str) {
@@ -268,13 +276,13 @@ fn sink_from(dom: &Dom) -> Arc<WatchSink> {
 
 #[tokio::test]
 async fn claude_titles_travel_in_both_directions_without_adding_turns() {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
 
     session.rename(" App title ".into()).await.unwrap();
     assert_root(&sink, attr::TITLE, "App title");
     session.send(prompt("/rename\tSlash title")).await.unwrap();
     assert_root(&sink, attr::TITLE, "Slash title");
-    assert_eq!(session.send(prompt("/rename ")).await.unwrap_err().code, Errc::Parse);
+    send_refused(&*session, "/rename ", Errc::Parse).await;
     assert_eq!(session.rename("Rejected title".into()).await.unwrap_err().code, Errc::Protocol);
     assert_root(&sink, attr::TITLE, "Slash title");
     assert!(sink.inner.with_dom(|dom| nodes(dom, ElementKind::Turn).next().is_none()));
@@ -298,7 +306,7 @@ async fn claude_titles_travel_in_both_directions_without_adding_turns() {
 
 #[tokio::test]
 async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denial_from_timeout() {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     let recover = |title: &str| session.deliver_recovered(RecoveredInput::Prompt(prompt(&format!("/rename {title}"))));
     assert!(matches!(recover("Unconfirmed title").await, Err(DeliveryError::Rejected(_))));
     assert!(requests(&files.stdin(), "rename_session").next().is_none());
@@ -318,7 +326,7 @@ async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denia
     tokio::time::resume();
     assert!(matches!(recover("Changed destination").await, Err(DeliveryError::Uncertain(_))));
     assert_root(&sink, attr::TITLE, "Nested title");
-    assert_eq!(session.send(prompt("too late")).await.unwrap_err().code, Errc::Closed);
+    send_refused(&*session, "too late", Errc::Closed).await;
     session.shutdown().await.unwrap();
 }
 
@@ -450,7 +458,7 @@ async fn mcp_sign_in_uses_private_control_frames_and_reconnects() {
 
 #[tokio::test]
 async fn interrupt_model_and_mode_go_through_control_requests() {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     let models = session.models().await.unwrap();
     let listed: Vec<(&str, &str, Vec<&str>)> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.efforts.iter().map(String::as_str).collect())).collect();
     assert_eq!(listed, [("default", "Default (recommended)", vec![]), ("haiku", "Haiku", vec!["low", "medium", "high"])]);
@@ -496,7 +504,7 @@ async fn next_after_stop(session: &dyn HarnessSession, sink: &WatchSink, previou
 }
 
 async fn check_stop_order(initial_prompt: &str, release: &str) {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     let session: Arc<dyn HarnessSession> = session.into();
     session.send(prompt(initial_prompt)).await.unwrap();
     let stopping = session.clone();
@@ -505,7 +513,7 @@ async fn check_stop_order(initial_prompt: &str, release: &str) {
     session.set_model(model("fixture-model")).await.unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(100), &mut stopped).await.is_err());
     assert_eq!(session.state(), SessionState::Running);
-    assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Busy);
+    send_refused(&*session, "next after stop", Errc::Busy).await;
 
     session.set_model(model(release)).await.unwrap();
     stopped.await.unwrap().unwrap();
@@ -517,13 +525,12 @@ async fn check_stop_order(initial_prompt: &str, release: &str) {
 
 #[tokio::test]
 async fn stop_without_a_terminal_closes_the_cli_and_allows_resume() {
-    let (files, sink, session) = fixture().await;
-    session.send(prompt("hold stop result")).await.unwrap();
+    let (files, sink, session) = fixture(&["hold stop result"]).await;
     let error = tokio::time::timeout(Duration::from_secs(8), session.interrupt()).await.unwrap().unwrap_err();
     assert_eq!(error.code, Errc::Timeout);
     assert!(error.message.contains("acknowledged the interrupt"));
     assert_eq!(session.state(), SessionState::Closed);
-    assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Closed);
+    send_refused(&*session, "next after stop", Errc::Closed).await;
     let dom = closed_snapshot(&*session, &sink).await;
     let (resumed_sink, resumed) = Resume.open(&claude(), files.config(&[]), &dom).await;
     next_after_stop(&*resumed, &resumed_sink, "error").await;
@@ -740,7 +747,7 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
             assert_eq!(forked.state(), SessionState::Closed);
             assert_eq!(root_attr(&forked_sink, attr::NATIVE_ID), None);
             forked_sink.inner.with_dom(|dom| assert_eq!(status_of(dom, ElementKind::Turn), Some("error")));
-            assert_eq!(forked.send(prompt("too late")).await.unwrap_err().code, Errc::Closed);
+            send_refused(&*forked, "too late", Errc::Closed).await;
         } else {
             assert_eq!(forked.state(), SessionState::Idle);
             assert_root(&forked_sink, attr::NATIVE_ID, destination);
@@ -753,7 +760,7 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
 
 #[tokio::test]
 async fn claude_rewind_audits_only_retained_history_and_does_not_replay_an_interrupted_turn() {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     send_and_wait(&*session, "rollback fixture first").await;
     session.send(prompt("rollback fixture hang")).await.unwrap();
     session.interrupt().await.unwrap();
@@ -801,11 +808,11 @@ async fn claude_rewind_audits_only_retained_history_and_does_not_replay_an_inter
 
 #[tokio::test]
 async fn crashes_and_missing_executables_fail_cleanly() {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     send_and_wait(&*session, "die now").await;
     assert_eq!(session.state(), SessionState::Closed);
     sink.inner.with_dom(|dom| assert_eq!(status_of(dom, ElementKind::Turn), Some("error")));
-    assert_eq!(session.send(prompt("again")).await.unwrap_err().code, Errc::Closed);
+    send_refused(&*session, "again", Errc::Closed).await;
 
     let config = SessionConfig { executable: Some(files.dir.path().join("no-such-claude")), ..files.config(&[]) };
     assert_eq!(start_error(&claude(), config).await.code, Errc::NotFound);
@@ -825,8 +832,7 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
         assert_startup_error(&start_error(&claude(), config).await, code, guidance);
     }
 
-    let (files, sink, session) = fixture().await;
-    session.send(prompt("hang please")).await.unwrap();
+    let (files, sink, session) = fixture(&["hang please"]).await;
     sink.until("native session id", |dom| dom.root().unwrap().str_attr(attr::NATIVE_ID).is_some()).await;
     let dom = closed_snapshot(&*session, &sink).await;
     let config = files.config(&[("STARTUP_KIND", "missing")]);
@@ -974,7 +980,7 @@ async fn gateway_version_requirement_names_the_endpoint_during_startup_and_turns
 #[tokio::test]
 async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed_request() {
     const SESSION: &str = "11111111-2222-4333-8444-555555555555";
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     request_approval(&sink, &*session, "use the tool", None).await;
     session.shutdown().await.unwrap();
     let root = sink.inner.with_dom(|dom| dom.root().unwrap().id);
@@ -1025,8 +1031,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
 
 #[tokio::test]
 async fn explicit_claude_steer_leaves_the_current_tool_in_the_turn() {
-    let (files, sink, session) = fixture().await;
-    session.send(prompt("begin active steer fixture")).await.unwrap();
+    let (files, sink, session) = fixture(&["begin active steer fixture"]).await;
     sink.until("foreground agent", |dom| nodes(dom, ElementKind::Job).any(|node| node.str_attr(attr::STATUS) == Some("running"))).await;
     let turn = sink.inner.with_dom(|dom| nodes(dom, ElementKind::Turn).next().unwrap().id);
     tokio::time::timeout(Duration::from_secs(2), session.steer_with_delivery(turn, prompt("submit active steer fixture")))
@@ -1046,8 +1051,7 @@ async fn explicit_claude_steer_leaves_the_current_tool_in_the_turn() {
 
 #[tokio::test]
 async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previous_result() {
-    let (files, sink, session) = fixture().await;
-    session.send(prompt("start steer fixture")).await.unwrap();
+    let (files, sink, session) = fixture(&["start steer fixture"]).await;
     sink.until("foreground tasks", |dom| nodes(dom, ElementKind::Job).count() == 2).await;
     assert_eq!(session.state(), SessionState::Running);
     let steer_text = "queue steer fixture [Image #1]";
@@ -1088,9 +1092,7 @@ async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previo
 }
 
 async fn draining_queue(wait_for: &str) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
-    let (files, sink, session) = fixture().await;
-    session.send(prompt("open queue boundary")).await.unwrap();
-    session.send(prompt("hold queued command")).await.unwrap();
+    let (files, sink, session) = fixture(&["open queue boundary", "hold queued command"]).await;
     sink.until(wait_for, |dom| status_of(dom, ElementKind::Turn) == Some("done")).await;
     (files, sink, session)
 }
@@ -1137,7 +1139,7 @@ async fn stop_during_silent_queue_drain_closes_the_child_with_delivery_unconfirm
 
 #[tokio::test]
 async fn a_resumed_agent_ignores_delayed_terminals_and_confirms_its_own_completion_or_stop() {
-    let (_files, sink, session) = fixture().await;
+    let (_files, sink, session) = fixture(&[]).await;
     send_and_wait(&*session, "resume agent fixture").await;
     let statuses = || sink.inner.with_dom(|dom| nodes(dom, ElementKind::Job)
         .filter(|job| job.str_attr(attr::ID) == Some("agent-other"))
@@ -1242,7 +1244,7 @@ async fn effort_and_fast_mode_update_on_the_same_claude_process() {
 
     assert!(claude().capabilities().has(Feature::FastMode));
     assert!(!claude().capabilities().has(Feature::SessionOptions));
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     session.set_mode(SessionMode::Plan).await.unwrap();
     session.rename("App title before native change".into()).await.unwrap();
     session.set_effort("medium".into()).await.unwrap();
@@ -1346,6 +1348,17 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
     session.shutdown().await.unwrap();
 }
 
+async fn check_report(choice: Option<&str>, init: &str, update: &str, expected: Option<&str>, managed: bool) {
+    let env = [("FAKE_CLAUDE_POLICY_SOURCE", "policySettings"), ("FAKE_CLAUDE_INIT_MODE", init), ("FAKE_CLAUDE_UPDATE_MODE", update)];
+    let (_files, _, session) = configured(choice, if managed { &env } else { &env[1..] }).await;
+    let ceiling = || assert_eq!(session.delegation_approval_mode().as_deref(), expected, "{choice:?}: {init} -> {update}");
+    if !managed { ceiling(); }
+    send_and_wait(&*session, "native permission change").await;
+    if !managed { assert_eq!(session.effective_approval_mode().as_deref(), Some(update)); }
+    ceiling();
+    session.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn claude_reports_can_only_lower_the_explicit_caller_mode() {
     for (choice, init, update, expected) in [
@@ -1356,26 +1369,14 @@ async fn claude_reports_can_only_lower_the_explicit_caller_mode() {
         (Some("acceptEdits"), "default", "acceptEdits", Some("default")),
         (Some("bypassPermissions"), "unknown", "bypassPermissions", None),
     ] {
-        let (_files, _, session) = configured(choice, &[("FAKE_CLAUDE_INIT_MODE", init), ("FAKE_CLAUDE_UPDATE_MODE", update)]).await;
-        assert_eq!(session.delegation_approval_mode().as_deref(), expected);
-        send_and_wait(&*session, "native permission change").await;
-        assert_eq!(session.effective_approval_mode().as_deref(), Some(update));
-        assert_eq!(session.delegation_approval_mode().as_deref(), expected);
-        session.shutdown().await.unwrap();
+        check_report(choice, init, update, expected, false).await;
     }
 }
 
 #[tokio::test]
 async fn managed_bypass_disable_overrides_even_a_contradictory_init() {
     for (reported, expected) in [("default", Some("default")), ("bypassPermissions", None)] {
-        let (_files, _, session) = configured(Some("bypassPermissions"), &[
-            ("FAKE_CLAUDE_POLICY_SOURCE", "policySettings"),
-            ("FAKE_CLAUDE_INIT_MODE", reported),
-            ("FAKE_CLAUDE_UPDATE_MODE", "bypassPermissions"),
-        ]).await;
-        send_and_wait(&*session, "native permission change").await;
-        assert_eq!(session.delegation_approval_mode().as_deref(), expected);
-        session.shutdown().await.unwrap();
+        check_report(Some("bypassPermissions"), reported, "bypassPermissions", expected, true).await;
     }
 }
 
@@ -1395,8 +1396,7 @@ async fn a_native_plan_stays_locked_until_an_acknowledged_host_switch() {
 
 #[tokio::test]
 async fn fork_and_resume_scope_native_plan_changes_to_the_host_selection() {
-    let files = Files::new();
-    let (mut config, sink, session) = selected_session(&files, "plan", "selected-plan").await;
+    let (_files, mut config, sink, session) = selected_session("plan", "selected-plan").await;
     let root = sink.inner.dom().root().unwrap().id;
     let writer = DomWriter::new(&*sink);
     writer.set(root, attr::MODE, SessionMode::Normal).unwrap();
@@ -1431,8 +1431,7 @@ async fn fork_and_resume_scope_native_plan_changes_to_the_host_selection() {
 
 #[tokio::test]
 async fn a_native_plan_survives_fork_until_a_new_host_access_choice() {
-    let files = Files::new();
-    let (mut config, sink, session) = selected_session(&files, "acceptEdits", "first").await;
+    let (_files, mut config, sink, session) = selected_session("acceptEdits", "first").await;
     session.set_mode(SessionMode::Plan).await.unwrap();
     let dom = closed_snapshot(&*session, &sink).await;
 
@@ -1527,7 +1526,7 @@ async fn only_a_foreground_plan_approval_can_restore_the_previous_caller_ceiling
 
 #[tokio::test]
 async fn offline_title_requires_the_expected_native_id_and_yields_to_newer_native_updates() {
-    let (files, sink, session) = fixture().await;
+    let (files, sink, session) = fixture(&[]).await;
     assert!(session.restore_offline_title("cc-fake", "Offline title").await.is_err());
     send_and_wait(&*session, "native title fixture").await;
     assert!(session.restore_offline_title("another-session", "Offline title").await.is_err());
@@ -1636,7 +1635,7 @@ async fn detached_mcp_call_keeps_the_session_busy_until_claude_replies() {
         assert!(permission.borrow().is_none());
         assert!(session.answer_mcp_app_permission(1, result, &ask.request_id, true).is_err());
         assert_eq!(session.call_mcp_app_tool(2, result, "refresh.weather", json!({})).await.unwrap_err().code, Errc::Busy);
-        assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Busy);
+        send_refused(&*session, "next after stop", Errc::Busy).await;
         assert_eq!(session.set_mode(SessionMode::Plan).await.unwrap_err().code, Errc::Busy);
         std::fs::write(release, "").unwrap();
         tokio::time::timeout(APP_TIMEOUT, async {
@@ -1672,7 +1671,7 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
             tokio::time::advance(Duration::from_secs(121)).await;
             assert_eq!(call.await.unwrap_err().code, Errc::Timeout);
         }
-        assert_eq!(session.send(prompt("too soon")).await.unwrap_err().code, Errc::Busy);
+        send_refused(&*session, "too soon", Errc::Busy).await;
         let started = std::time::Instant::now();
         while session.state() != SessionState::Closed {
             assert!(started.elapsed() < Duration::from_secs(15), "Claude did not close after the unconfirmed call");
@@ -1753,7 +1752,8 @@ async fn claude_unverified_levels_require_opt_in_and_malformed_versions_are_unsu
 }
 
 #[cfg(target_os = "linux")]
-fn delegated_fixture(files: &Files, level: AccessLevel) -> (ClaudeAdapter, SessionConfig) {
+fn delegated_fixture(level: AccessLevel) -> (Files, ClaudeAdapter, SessionConfig) {
+    let files = Files::new();
     let exe = files.dir.path().join("claude");
     omgui_exec::exec::write_executable(&exe, include_str!("claude_delegated_cli.sh")).unwrap();
     let mut config = SessionConfig {
@@ -1761,7 +1761,7 @@ fn delegated_fixture(files: &Files, level: AccessLevel) -> (ClaudeAdapter, Sessi
         ..files.delegated(level)
     };
     config.env.insert("ANTHROPIC_API_KEY".into(), "fixture-parent-token".into());
-    (ClaudeAdapter::with_executable(exe), config)
+    (files, ClaudeAdapter::with_executable(exe), config)
 }
 
 #[cfg(target_os = "linux")]
@@ -1771,8 +1771,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
         (AccessLevel::ReadOnly, "plan"), (AccessLevel::Ask, "manual"),
         (AccessLevel::Edits, "acceptEdits"), (AccessLevel::Full, "bypassPermissions"),
     ] {
-        let files = Files::new();
-        let (adapter, mut config) = delegated_fixture(&files, level);
+        let (files, adapter, mut config) = delegated_fixture(level);
         assert!(adapter.delegation_access().is_empty());
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
@@ -1808,8 +1807,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused() {
-    let files = Files::new();
-    let (adapter, config) = delegated_fixture(&files, AccessLevel::Edits);
+    let (files, adapter, config) = delegated_fixture(AccessLevel::Edits);
     let (sink, session) = WatchSink::start(&adapter, config).await;
     let decision = request_approval(&sink, &*session, "approval probe", None).await;
     assert_eq!(session.answer(decision, vote("alice", answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::Protocol);
@@ -1822,8 +1820,7 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
     }));
     session.shutdown().await.unwrap();
 
-    let files = Files::new();
-    let (adapter, config) = delegated_fixture(&files, AccessLevel::ReadOnly);
+    let (files, adapter, config) = delegated_fixture(AccessLevel::ReadOnly);
     let (sink, session) = WatchSink::start(&adapter, config).await;
     assert_eq!(session.set_mode(SessionMode::Normal).await.unwrap_err().code, Errc::PermissionDenied);
     send_and_wait(&*session, "self-escalation probe").await;

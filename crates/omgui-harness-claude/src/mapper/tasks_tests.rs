@@ -121,17 +121,20 @@ fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
     let foreign = mapper.w().insert(root, E::Todo, [(attr::ORIGIN, "user"), (attr::STATE, "pending")], "User item").unwrap();
     let first_turn = mapper.work("first-turn");
     let todos = json!([{"content":"First","status":"pending"},{"content":"Second","status":"completed"}]);
-    tool(&mut mapper, "initial", "TodoWrite", json!({"todos":todos}),
-        "Todos have been modified successfully.", Value::Null);
+    let acknowledged = "Todos have been modified successfully.";
+    tool(&mut mapper, "initial", "TodoWrite", json!({"todos":todos}), acknowledged, Value::Null);
     mapper.complete_turn();
     mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
     let turn = mapper.work("second-turn");
     let initial = [("First", "pending"), ("Second", "done")];
-    tool(&mut mapper, "unknown", "TodoWrite", json!({"todos":[]}), "New acknowledgment", Value::Null);
-    tool(&mut mapper, "partial", "TodoWrite", json!({"todos":[]}), "Result",
-        json!({"newTodos":[{"content":"Changed","status":"completed"},{}]}));
-    tool(&mut mapper, "rejected", "TodoWrite", json!({"todos":[]}), "Todos have been modified successfully.", json!({"success":false,"newTodos":[]}));
-    mapper.test_tool("error", "TodoWrite", json!({"todos":[]}), "Todos have been modified successfully.", Some(true), Some(json!({"newTodos":[]})));
+    for (id, reply, failed, output) in [
+        ("unknown", "New acknowledgment", None, Value::Null),
+        ("partial", "Result", None, json!({"newTodos":[{"content":"Changed","status":"completed"},{}]})),
+        ("rejected", acknowledged, None, json!({"success":false,"newTodos":[]})),
+        ("error", acknowledged, Some(true), json!({"newTodos":[]})),
+    ] {
+        mapper.test_tool(id, "TodoWrite", json!({"todos":[]}), reply, failed, Some(output));
+    }
     assert_eq!(Mapper::todo_rows(&sink.dom()), initial);
 
     tool(&mut mapper, "confirmed", "TodoWrite", json!({"todos":[]}), "Result",

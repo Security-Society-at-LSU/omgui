@@ -351,13 +351,11 @@ fn context_rows(dom: &Dom) -> Vec<&str> {
 fn claude_task_plan_updates_only_when_its_tool_succeeds() {
     let (sink, mut mapper) = started("task-list-fixture", "plan");
     mapper.test_tool("create", "TaskCreate", json!({"subject":"Test the plan"}), "Task #1 created successfully: Test the plan", Some(false), None);
-    let update = json!({"taskId":"1","status":"completed"});
-    mapper.test_tool("update-rejected", "TaskUpdate", update.clone(), "Denied", Some(true), None);
     let state = || sink.with_dom(|dom| dom.iter().find(|n| n.kind == E::Todo).unwrap().str_attr(attr::STATE).unwrap().to_owned());
-    assert_eq!(state(), TodoState::Pending.as_str());
-
-    mapper.test_tool("update-accepted", "TaskUpdate", update, "Task updated", Some(false), None);
-    assert_eq!(state(), TodoState::Done.as_str());
+    for (id, text, denied, expected) in [("update-rejected", "Denied", true, TodoState::Pending), ("update-accepted", "Task updated", false, TodoState::Done)] {
+        mapper.test_tool(id, "TaskUpdate", json!({"taskId":"1","status":"completed"}), text, Some(denied), None);
+        assert_eq!(state(), expected.as_str(), "{id}");
+    }
     mapper.message_start(json!({"id":"usage","usage":{"input_tokens":17}}));
     mapper.handle(json!({"type":"result","subtype":"error","is_error":true,
         "result":"429 rate limit","modelUsage":{"model":{"contextWindow":200_000}}})).unwrap();
