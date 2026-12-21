@@ -18,12 +18,12 @@ use crate::host;
 use omgui_surfaces::docs::{Format, LinkTarget, PageSize, Paged, shared_pages};
 use omgui_surfaces::pixels::{self, MAX_EDGE, RgbaImage};
 use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, Origin, SurfaceHub, normalize_url, visible_to};
-use omgui_task::OwnedTask;
 use omgui_util_api::LockExt;
 use serde::Serialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{OnceCell, watch};
 use tokio::task::AbortHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use omgui_napi::Lease;
 use omgui_napi::{Operation, blocking, invalid, invalid_if, validate_session_id};
@@ -442,7 +442,7 @@ impl Surfaces {
         let frames = opened.surface.frames().operation("Follow the surface")?;
         let viewer = Arc::new(Viewer::new());
         let task = tokio::spawn(follow(Arc::downgrade(&viewer), Arc::clone(&opened.surface), frames));
-        let _ = viewer.task.set(OwnedTask::new(task));
+        let _ = viewer.task.set(AbortOnDropHandle::new(task));
         viewers.insert(uri.clone(), (Arc::downgrade(&opened.surface), Arc::clone(&viewer)));
         Ok(viewer)
     }
@@ -568,7 +568,7 @@ fn next_generation() -> u64 {
 }
 
 struct Viewer {
-    task: OnceLock<OwnedTask>,
+    task: OnceLock<AbortOnDropHandle<()>>,
     started: Instant,
     picture: Mutex<Picture>,
     generation: watch::Sender<(u64, Option<String>)>,

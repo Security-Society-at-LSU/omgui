@@ -3902,13 +3902,13 @@ dependencies = [
  "omgui-harness-runtime",
  "omgui-napi",
  "omgui-surfaces",
- "omgui-task",
  "omgui-util-api",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
