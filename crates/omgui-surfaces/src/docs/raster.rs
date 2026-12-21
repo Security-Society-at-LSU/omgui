@@ -97,12 +97,8 @@ impl Fonts {
         Self { regular: find(REGULAR_NAMES).or_else(|| files.iter().find_map(load)), bold: find(BOLD_NAMES) }
     }
 
-    fn pick(&self, bold: bool) -> Option<&FontArc> {
-        if bold { self.bold.as_ref().or(self.regular.as_ref()) } else { self.regular.as_ref() }
-    }
-
     pub(crate) fn face(&self, bold: bool) -> Option<&FontArc> {
-        self.pick(bold)
+        if bold { self.bold.as_ref().or(self.regular.as_ref()) } else { self.regular.as_ref() }
     }
 
     pub fn line_height(&self, size: f32) -> f32 {
@@ -110,7 +106,7 @@ impl Fonts {
     }
 
     pub fn text_width(&self, text: &str, size: f32, bold: bool) -> f32 {
-        match self.pick(bold) {
+        match self.face(bold) {
             Some(font) => glyphs(&font.as_scaled(PxScale::from(size)), text, |_, _, _, _| {}),
             None => text.chars().count() as f32 * size * BOX_ADVANCE,
         }
@@ -247,7 +243,7 @@ impl Canvas {
 
     pub fn draw_text(&mut self, fonts: &Fonts, style: TextStyle, x: f32, y: f32, text: &str) -> f32 {
         let (size, color) = (style.size, style.color);
-        let Some(font) = fonts.pick(style.bold) else {
+        let Some(font) = fonts.face(style.bold) else {
             let (advance, h) = (size * BOX_ADVANCE, size * 0.7);
             for (i, c) in text.chars().enumerate() {
                 if !c.is_whitespace() {

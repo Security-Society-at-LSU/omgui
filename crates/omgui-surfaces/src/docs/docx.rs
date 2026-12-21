@@ -215,7 +215,8 @@ fn section_geometry(section: &docx_rs::SectionProperty) -> (PageSize, Margins) {
 }
 
 fn serialized_str<T: serde::Serialize>(value: &T) -> Option<String> {
-    serde_json::to_value(value).ok()?.as_str().map(str::to_owned)
+    let serde_json::Value::String(s) = serde_json::to_value(value).ok()? else { return None };
+    Some(s)
 }
 
 fn heading_level_of(label: &str) -> Option<u8> {
@@ -273,16 +274,16 @@ impl<'a> Reader<'a> {
         for child in children {
             match child {
                 D::Paragraph(p) => out.push(Block::Paragraph(self.paragraph(p))),
-                D::Table(t) => out.push(Block::Table(self.table(t))),
+                D::Table(t) => out.push(Block::Table(Self::table(t))),
                 D::StructuredDataTag(sdt) => sdt_leaves(sdt, &mut |leaf| match leaf {
                     SdtChild::Paragraph(p) => out.push(Block::Paragraph(self.paragraph(p))),
-                    SdtChild::Table(t) => out.push(Block::Table(self.table(t))),
+                    SdtChild::Table(t) => out.push(Block::Table(Self::table(t))),
                     _ => {}
                 }),
                 D::TableOfContents(toc) => {
                     out.extend(toc.before_contents.iter().chain(&toc.after_contents).map(|content| match content {
                         TocContent::Paragraph(p) => Block::Paragraph(self.paragraph(p)),
-                        TocContent::Table(t) => Block::Table(self.table(t)),
+                        TocContent::Table(t) => Block::Table(Self::table(t)),
                     }));
                 }
                 _ => {}
@@ -293,7 +294,8 @@ impl<'a> Reader<'a> {
 
     fn paragraph(&mut self, p: &docx_rs::Paragraph) -> Paragraph {
         let style = p.property.style.as_ref().map(|s| s.val.as_str());
-        let (runs, page_break_after) = self.runs(p);
+        let (mut runs, mut page_break_after) = (Vec::new(), false);
+        each_run(&p.children, &mut |r| runs.extend(self.run(r, style, &mut page_break_after)));
         let numbering = (p.property.numbering_property.as_ref())
             .or_else(|| self.style_chain(style).find_map(|s| s.paragraph_property.numbering_property.as_ref()));
         Paragraph {
@@ -310,16 +312,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn runs(&self, p: &docx_rs::Paragraph) -> (Vec<Run>, bool) {
-        let style = p.property.style.as_ref().map(|s| s.val.as_str());
-        let (mut runs, mut page_break) = (Vec::new(), false);
-        each_run(&p.children, &mut |r| runs.extend(self.run(r, style, &mut page_break)));
-        (runs, page_break)
-    }
-
-    fn run(&self, r: &docx_rs::Run, paragraph_style: Option<&str>, page_break: &mut bool) -> Option<Run> {
+    fn append_text(r: &docx_rs::Run, text: &mut String, page_break: &mut bool) {
         use docx_rs::RunChild as R;
-        let mut text = String::new();
         for child in &r.children {
             match child {
                 R::Text(t) => text.push_str(&t.text),
@@ -332,6 +326,11 @@ impl<'a> Reader<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn run(&self, r: &docx_rs::Run, paragraph_style: Option<&str>, page_break: &mut bool) -> Option<Run> {
+        let mut text = String::new();
+        Self::append_text(r, &mut text, page_break);
         if text.is_empty() {
             return None;
         }
@@ -351,13 +350,10 @@ impl<'a> Reader<'a> {
 
     fn style_chain(&self, id: Option<&str>) -> impl Iterator<Item = &'a docx_rs::Style> + Clone + use<'a> {
         let styles = self.styles;
-        let mut next = id.and_then(|id| styles.find_style_by_id(id));
-        std::iter::from_fn(move || {
-            let style = next?;
-            next = style.based_on.as_ref().and_then(serialized_str).and_then(|base| styles.find_style_by_id(&base));
-            Some(style)
-        })
-        .take(MAX_STYLE_DEPTH)
+        let first = id.and_then(|id| styles.find_style_by_id(id));
+        std::iter::successors(first, move |style| {
+            styles.find_style_by_id(&serialized_str(style.based_on.as_ref()?)?)
+        }).take(MAX_STYLE_DEPTH)
     }
 
     fn list_item(&mut self, np: &docx_rs::NumberingProperty) -> Option<ListItem> {
@@ -404,35 +400,36 @@ impl<'a> Reader<'a> {
         Some(ListItem { num_id, level: level as u8, marker })
     }
 
-    fn table(&self, t: &docx_rs::Table) -> Table {
+    fn table(t: &docx_rs::Table) -> Table {
         let rows = (t.rows.iter())
             .map(|docx_rs::TableChild::TableRow(row)| {
-                row.cells.iter().map(|docx_rs::TableRowChild::TableCell(cell)| self.cell_text(cell)).collect()
+                row.cells.iter().map(|docx_rs::TableRowChild::TableCell(cell)| Self::cell_text(cell)).collect()
             })
             .collect();
         Table { rows }
     }
 
-    fn cell_text(&self, cell: &docx_rs::TableCell) -> String {
+    fn cell_text(cell: &docx_rs::TableCell) -> String {
         use docx_rs::TableCellContent as C;
-        let plain = |p: &docx_rs::Paragraph| self.runs(p).0.into_iter().map(|r| r.text).collect::<String>();
-        (cell.children.iter())
-            .map(|content| match content {
-                C::Paragraph(p) => plain(p),
-                C::Table(t) => table_text(&self.table(t)),
-                C::StructuredDataTag(sdt) => {
-                    let mut out = String::new();
-                    sdt_leaves(sdt, &mut |leaf| match leaf {
-                        SdtChild::Paragraph(p) => out.push_str(&plain(p)),
-                        SdtChild::Table(t) => out.push_str(&table_text(&self.table(t))),
-                        _ => {}
-                    });
-                    out
-                }
-                C::TableOfContents(_) => String::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut out = String::new();
+        let plain = |p: &docx_rs::Paragraph, out: &mut String| {
+            let mut page_break = false;
+            each_run(&p.children, &mut |r| Self::append_text(r, out, &mut page_break));
+        };
+        for (i, child) in cell.children.iter().enumerate() {
+            if i > 0 { out.push('\n'); }
+            match child {
+                C::Paragraph(p) => plain(p, &mut out),
+                C::Table(t) => out.push_str(&table_text(&Self::table(t))),
+                C::StructuredDataTag(sdt) => sdt_leaves(sdt, &mut |leaf| match leaf {
+                    SdtChild::Paragraph(p) => plain(p, &mut out),
+                    SdtChild::Table(t) => out.push_str(&table_text(&Self::table(t))),
+                    _ => {}
+                }),
+                C::TableOfContents(_) => {}
+            }
+        }
+        out
     }
 }
 

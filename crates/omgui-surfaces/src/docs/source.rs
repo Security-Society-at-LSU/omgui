@@ -1,12 +1,12 @@
-use crate::docs::ooxml::{Package, each_element, find_attr, xml_reader};
+use crate::docs::ooxml::{Package, find_attr, xml_reader};
 use crate::docs::{Format, invalid, request};
 use omgui_util_api::error::{Errc, Error, Result};
 use quick_xml::events::Event;
 use std::fmt::Write;
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::Object;
-use std::io::Cursor;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 pub const MAX_TEXT: usize = 8 << 20;
 
@@ -42,17 +42,17 @@ pub(super) fn listed(format: Format, bytes: &[u8]) -> Result<Vec<Listed>> {
             Ok(pages.chain([pdf(OBJECTS.into(), None)]).collect())
         }
         Format::Docx | Format::Xlsx | Format::Pptx => {
-            let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| invalid(format, e))?;
+            let mut package = Package::open(bytes, format)?;
             let mut entries = Vec::new();
-            for name in zip.file_names() {
-                let name = name.map_err(|e| invalid(format, e))?;
+            for name in package.names() {
+                let name = name?;
                 if is_xml(&name) {
                     entries.push(Listed { part: Part { name: name.into_owned(), language: "xml" }, page: None });
                 }
             }
-            let pages: HashMap<_, _> = page_parts(format, bytes)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
+            let pages: HashMap<_, _> = page_parts(format, &mut package)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
             for entry in &mut entries {
-                entry.page = pages.get(&entry.part.name).copied();
+                entry.page = pages.get(entry.part.name.as_str()).copied();
             }
             entries.sort_by_cached_key(|e| (rank(&e.part.name, e.page), e.page, natural(&e.part.name)));
             Ok(entries)
@@ -82,10 +82,17 @@ pub fn part_text(format: Format, bytes: &[u8], part: &str) -> Result<String> {
 }
 
 pub fn part_for_page(format: Format, bytes: &[u8], page: usize) -> Option<String> {
+    location(format, bytes, page).map(|(part, _)| part)
+}
+
+pub(super) fn location(format: Format, bytes: &[u8], page: usize) -> Option<(String, usize)> {
     match format {
-        Format::Pdf => (page < open_pdf(bytes).ok()?.pages().len()).then(|| format!("page {}", page + 1)),
-        Format::Docx => page_parts(format, bytes).ok()?.into_iter().next(),
-        Format::Xlsx | Format::Pptx => page_parts(format, bytes).ok()?.into_iter().nth(page),
+        Format::Pdf => (page < open_pdf(bytes).ok()?.pages().len()).then(|| (format!("page {}", page + 1), page)),
+        Format::Docx | Format::Xlsx | Format::Pptx => {
+            let pages = page_parts(format, &mut Package::open(bytes, format).ok()?).ok()?;
+            let part = pages.get(if format == Format::Docx { 0 } else { page })?;
+            Some((part.to_string(), pages.iter().position(|p| p == part)?))
+        }
         _ => None,
     }
 }
@@ -93,14 +100,11 @@ pub fn part_for_page(format: Format, bytes: &[u8], page: usize) -> Option<String
 pub fn page_for_part(format: Format, bytes: &[u8], part: &str) -> Option<usize> {
     match format {
         Format::Pdf => {
-            let n: usize = part.strip_prefix("page ")?.parse().ok()?;
-            (n >= 1 && n <= open_pdf(bytes).ok()?.pages().len()).then(|| n - 1)
+            let index = pdf_index(part)?;
+            (index < open_pdf(bytes).ok()?.pages().len()).then_some(index)
         }
-        Format::Docx | Format::Xlsx | Format::Pptx => {
-            let pages = page_parts(format, bytes).ok()?;
-            let index = pages.iter().position(|p| p == part)?;
-            Some(if format == Format::Docx { 0 } else { index })
-        }
+        Format::Docx | Format::Xlsx | Format::Pptx => page_parts(format, &mut Package::open(bytes, format).ok()?).ok()?
+            .iter().position(|p| p.as_ref() == part),
         _ => None,
     }
 }
@@ -134,30 +138,28 @@ fn is_xml(name: &str) -> bool {
     ["xml", "rels", "vml"].iter().any(|x| ext.eq_ignore_ascii_case(x))
 }
 
-fn page_parts(format: Format, bytes: &[u8]) -> Result<Vec<String>> {
-    let mut package = Package::open(bytes, format)?;
-    let main = package.rels("")?.into_iter().find(|r| r.kind.ends_with("/officeDocument")).map(|r| r.target);
+fn page_parts(format: Format, package: &mut Package<'_>) -> Result<Vec<Rc<str>>> {
+    let mut main = None;
+    package.targets("", "/officeDocument", |_, target| { main.get_or_insert(target); })?;
     let Some(main) = main else { return Ok(Vec::new()) };
     let (list, kind) = match format {
-        Format::Docx => return Ok(vec![main]),
+        Format::Docx => return Ok(vec![main.into()]),
         Format::Pptx => ("sldId", "/slide"),
         _ => ("sheet", "/worksheet"),
     };
-    let rels = package.rels(&main)?;
-    let ids = package.parsed(&main, |xml| {
-        let mut ids = Vec::new();
-        each_element(xml, |e| {
-            if e.local_name().as_ref() == list
-                && let Some(id) = find_attr(e, |k| k.as_ref().ends_with(":id"))?
-            {
-                ids.push(id.into_owned());
-            }
-            Ok(())
-        })?;
-        Ok(ids)
+    let mut rels = HashMap::new();
+    package.targets(&main, kind, |id, target| { rels.entry(id).or_insert_with(|| Rc::<str>::from(target)); })?;
+    let mut pages = Vec::new();
+    package.each_element(&main, |e| {
+        if e.local_name().as_ref() == list
+            && let Some(id) = find_attr(e, |k| k.as_ref().ends_with(":id"))?
+            && let Some(target) = rels.get(id.as_ref())
+        {
+            pages.push(target.clone());
+        }
+        Ok(())
     })?;
-    let target = |id: &String| rels.iter().find(|r| &r.id == id && r.kind.ends_with(kind)).map(|r| r.target.clone());
-    Ok(ids.unwrap_or_default().iter().filter_map(target).collect())
+    Ok(pages)
 }
 
 fn rank(name: &str, page: Option<usize>) -> u8 {
@@ -240,6 +242,10 @@ fn pretty_xml(xml: &str) -> std::result::Result<String, String> {
     String::from_utf8(writer.into_inner()).map_err(|e| e.to_string())
 }
 
+pub(super) fn pdf_index(part: &str) -> Option<usize> {
+    part.strip_prefix("page ")?.parse::<usize>().ok()?.checked_sub(1)
+}
+
 fn pdf_text(bytes: &[u8], part: &str) -> Result<String> {
     let pdf = open_pdf(bytes)?;
     if part == OBJECTS {
@@ -259,13 +265,8 @@ fn pdf_text(bytes: &[u8], part: &str) -> Result<String> {
         }
         return Ok(out);
     }
-    let count = pdf.pages().len();
-    let index = part
-        .strip_prefix("page ")
-        .and_then(|n| n.parse::<usize>().ok())
-        .filter(|n| (1..=count).contains(n))
-        .ok_or_else(|| missing(Format::Pdf, part))?;
-    let stream = pdf.pages()[index - 1].page_stream().unwrap_or_default();
+    let index = pdf_index(part).filter(|&i| i < pdf.pages().len()).ok_or_else(|| missing(Format::Pdf, part))?;
+    let stream = pdf.pages()[index].page_stream().unwrap_or_default();
     Ok(String::from_utf8_lossy(stream).into_owned())
 }
 

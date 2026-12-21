@@ -85,7 +85,6 @@ struct PlacedGlyph {
     origin: Point,
     end: Point,
     size: f64,
-    quadrant: usize,
     text: Range<usize>,
 }
 
@@ -94,6 +93,7 @@ struct TextCollector {
     text: String,
     glyphs: Vec<PlacedGlyph>,
     last_fill: Option<(usize, Point)>,
+    quadrants: [usize; 4],
 }
 
 impl<'a> Device<'a> for TextCollector {
@@ -121,11 +121,11 @@ impl<'a> Device<'a> for TextCollector {
             };
             let full = props.transform * positioned.transform();
             let [a, b, c, d, _, _] = full.as_coeffs();
+            self.quadrants[((b.atan2(a) / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(4) as usize] += 1;
             self.glyphs.push(PlacedGlyph {
                 origin: full * Point::ZERO,
                 end: full * Point::new(advance.map_or(500.0, f64::from), 0.0),
                 size: c.hypot(d) * 1000.0,
-                quadrant: ((b.atan2(a) / std::f64::consts::FRAC_PI_2).round() as i64).rem_euclid(4) as usize,
                 text: start..self.text.len(),
             });
         }
@@ -153,10 +153,8 @@ fn extract_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
         InterpreterSettings::default(),
     );
     interpret_page(page, &mut context, &mut collector);
-    let TextCollector { text, mut glyphs, .. } = collector;
-
-    let count = |q: usize| glyphs.iter().filter(|g| g.quadrant == q).count();
-    let quadrant = (0..4).max_by_key(|&q| (count(q), std::cmp::Reverse(q))).unwrap_or(0);
+    let TextCollector { text, mut glyphs, quadrants, .. } = collector;
+    let quadrant = (0..4).rev().max_by_key(|&q| quadrants[q]).unwrap_or(0);
     let (sin, cos) = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][quadrant];
     let rotate = |p: Point| Point::new(p.x * cos + p.y * sin, p.y * cos - p.x * sin);
     glyphs.iter_mut().for_each(|g| (g.origin, g.end) = (rotate(g.origin), rotate(g.end)));
@@ -198,4 +196,4 @@ fn extract_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

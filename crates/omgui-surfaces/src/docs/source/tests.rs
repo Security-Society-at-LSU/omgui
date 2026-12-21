@@ -71,7 +71,8 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
     let xlsx = zip_parts(&[
         ("_rels/.rels", rels(&[("rId1", "officeDocument", "xl/workbook.xml")])),
         ("xl/workbook.xml", format!(r#"<workbook {R}><sheets><sheet name="B" sheetId="2" r:id="rId2"/><sheet name="C" sheetId="3" r:id="rId3"/><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#).into_bytes()),
-        ("xl/_rels/workbook.xml.rels", rels(&[("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet2.xml"), ("rId3", "chartsheet", "chartsheets/sheet1.xml")])),
+        ("xl/_rels/workbook.xml.rels", rels(&[("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet2.xml"),
+            ("rId2", "worksheet", "worksheets/sheet1.xml"), ("rId3", "chartsheet", "chartsheets/sheet1.xml"), ("rId3", "worksheet", "https://example.com/external")])),
         ("xl/worksheets/sheet1.xml", b"<worksheet/>".to_vec()),
         ("xl/worksheets/sheet2.xml", b"<worksheet/>".to_vec()),
         ("xl/chartsheets/sheet1.xml", b"<chartsheet/>".to_vec()),
@@ -81,6 +82,7 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
     assert_eq!(names(&listed)[..2], ["xl/worksheets/sheet2.xml", "xl/worksheets/sheet1.xml"]);
     assert_eq!(part_for_page(Format::Xlsx, &xlsx, 1).as_deref(), Some("xl/worksheets/sheet1.xml"));
     assert_eq!(page_for_part(Format::Xlsx, &xlsx, "xl/worksheets/sheet2.xml"), Some(0));
+    assert_eq!(part_for_page(Format::Xlsx, &xlsx, 2), None);
 
     let huge = format!("<w:document xmlns:w=\"urn:w\"><w:t>{}</w:t></w:document>", "x".repeat(MAX_TEXT));
     let docx = zip_parts(&[("word/document.xml", huge.into_bytes())]);
@@ -109,30 +111,16 @@ pub(crate) fn tiny_pdf() -> Vec<u8> {
     let mut deflate = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     deflate.write_all(b"BT /F1 12 Tf 72 700 Td (Hello) Tj ET").unwrap();
     let packed = deflate.finish().unwrap();
-    let mut pdf = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    let mut object = |pdf: &mut Vec<u8>, body: &[u8]| {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n", offsets.len()).as_bytes());
-        pdf.extend_from_slice(body);
-        pdf.extend_from_slice(b"\nendobj\n");
-    };
-    object(&mut pdf, b"<< /Type /Catalog /Pages 2 0 R >>");
-    object(&mut pdf, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    object(&mut pdf, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R 5 0 R] >>");
     let mut flated = format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", packed.len()).into_bytes();
     flated.extend_from_slice(&packed);
     flated.extend_from_slice(b"\nendstream");
-    object(&mut pdf, &flated);
-    object(&mut pdf, b"<< /Length 8 >>\nstream\n0 0 m S\nendstream");
-    let xref = pdf.len();
-    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
-    for offset in &offsets {
-        table.push_str(&format!("{offset:010} 00000 n \n"));
-    }
-    table.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1));
-    pdf.extend_from_slice(table.as_bytes());
-    pdf
+    crate::docs::pdf::tests::pdf_objects(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R 5 0 R] >>",
+        &flated,
+        b"<< /Length 8 >>\nstream\n0 0 m S\nendstream",
+    ])
 }
 
 #[test]

@@ -103,21 +103,17 @@ impl DocSurface {
         let Inner { uri, name, path, .. } = &*self.0;
         let loaded = self.loaded();
         let Loaded { format, parsed, bytes } = &*loaded;
-        if let DataQuery::Info = query {
-            let pages = (0..parsed.page_count()).map(|i| parsed.page_size(i)).collect::<Result<_>>()?;
-            return json(&DocInfo { uri, name, path: path.as_deref(), format: *format, mime: format.mime(), pages });
-        }
-        if let DataQuery::Source { part, page } = query {
-            return source_answer(*format, bytes, part, page);
-        }
         let what = match query {
-            DataQuery::Info => "info",
+            DataQuery::Info => {
+                let pages = (0..parsed.page_count()).map(|i| parsed.page_size(i)).collect::<Result<_>>()?;
+                return json(&DocInfo { uri, name, path: path.as_deref(), format: *format, mime: format.mime(), pages });
+            }
+            DataQuery::Source { part, page } => return source_answer(*format, bytes, part, page),
             DataQuery::Text { .. } => "page text",
             DataQuery::Sheets => "sheets",
             DataQuery::Cells { .. } => "cells",
             DataQuery::Outline => "outline",
             DataQuery::Slides => "slides",
-            DataQuery::Source { .. } => "source",
         };
         parsed.query(&query).unwrap_or_else(|| Err(request(format!("{format} files have no {what}"))))
     }
@@ -131,15 +127,17 @@ fn source_answer(format: Format, bytes: &[u8], part: Option<String>, page: Optio
     if !source::has_source(format) {
         return Err(request(format!("{format} files have no source")));
     }
-    let part = match (part, page) {
-        (Some(part), _) => part,
-        (None, Some(page)) => source::part_for_page(format, bytes, page)
+    let (part, page) = match (part, page) {
+        (Some(part), _) => (part, None),
+        (None, Some(page)) => source::location(format, bytes, page)
+            .map(|(part, index)| (part, Some(index)))
             .ok_or_else(|| request(format!("page {page} is out of range or has no source part")))?,
         (None, None) => return json(&source::listed(format, bytes)?),
     };
     let text = source::part_text(format, bytes, &part)?;
     let language = if format == Format::Pdf { "pdf" } else { "xml" };
-    Ok(serde_json::json!({ "part": part, "language": language, "page": source::page_for_part(format, bytes, &part), "text": text }))
+    let page = page.or_else(|| if format == Format::Pdf { source::pdf_index(&part) } else { source::page_for_part(format, bytes, &part) });
+    Ok(serde_json::json!({ "part": part, "language": language, "page": page, "text": text }))
 }
 
 #[async_trait]
