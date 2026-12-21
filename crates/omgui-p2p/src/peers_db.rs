@@ -108,8 +108,8 @@ impl PeerDirectory {
 
     pub fn update(&self, key: &NodeId, set: &str, values: &[&dyn ToSql]) -> bool {
         let key = key.to_string();
-        let params: Vec<&dyn ToSql> = std::iter::once(&key as &dyn ToSql).chain(values.iter().copied()).collect();
-        self.db.locked().execute(&format!("UPDATE net_peers SET {set} WHERE key = ?1"), params.as_slice()).is_ok_and(|n| n != 0)
+        let params = rusqlite::params_from_iter(std::iter::once(&key as &dyn ToSql).chain(values.iter().copied()));
+        self.db.locked().execute(&format!("UPDATE net_peers SET {set} WHERE key = ?1"), params).is_ok_and(|n| n != 0)
     }
 
     pub fn rename(&self, key: &NodeId, name: &str) -> bool { self.update(key, "name = ?2", &[&name]) }
@@ -126,21 +126,25 @@ impl PeerDirectory {
         self.seen.locked().transports.remove(key);
     }
 
+    pub fn nearby_name(&self, key: &NodeId) -> Option<String> {
+        self.seen.locked().nearby.get(key)?.name.clone()
+    }
+
     pub fn name(&self, key: &NodeId) -> String {
-        let saved = self.lookup(key).and_then(|p| p.name).filter(|n| !n.is_empty());
-        saved.or_else(|| self.seen.locked().nearby.get(key).and_then(|n| n.name.clone())).unwrap_or_else(|| key.fmt_short())
+        self.lookup(key).and_then(|p| p.name).filter(|n| !n.is_empty())
+            .or_else(|| self.nearby_name(key)).unwrap_or_else(|| key.fmt_short())
     }
 
     pub fn hints(&self, key: &NodeId) -> Vec<SocketAddr> {
         let saved = self.lookup(key).map(|p| p.addresses).unwrap_or_default();
         let nearby = self.seen.locked().nearby.get(key).map(|n| n.addresses.clone()).unwrap_or_default();
-        merge_addresses(&nearby, saved, false)
+        merge_addresses(nearby, saved, false)
     }
 
     pub fn found(&self, peer: NearbyPeer) {
         match self.lookup(&peer.key) {
             Some(saved) => {
-                let addresses = merge_addresses(&saved.addresses, peer.addresses, peer.source == NearbySource::Mdns);
+                let addresses = merge_addresses(saved.addresses, peer.addresses, peer.source == NearbySource::Mdns);
                 self.update(&peer.key, "addresses = ?2", &[&json(&addresses)]);
             }
             None => match self.seen.locked().nearby.entry(peer.key) {

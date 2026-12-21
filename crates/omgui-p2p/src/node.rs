@@ -6,7 +6,7 @@ use crate::protocols::folder::{FolderEntry, SharedFolder};
 use crate::protocols::session::{RemoteSession, RemoteView};
 use crate::protocols::{PROTOCOLS, ProtocolState, ResourceLimits, Router, control, extra, folder, session};
 use crate::sessions::{Library, Sessions};
-use crate::transport::{Connection, Discovery, Net, Stream, TransportKind};
+use crate::transport::{Connection, Net, Stream, TransportKind, availability, parse_peer};
 use crate::wire::{self, Control, GrantDelivery, GrantRevocation, Hello, ProtocolVersion};
 use crate::{NetdSlot, NodeId};
 use omgui_bus::SessionWriter;
@@ -206,23 +206,26 @@ impl Node {
         change(&mut self.0.state.locked().status);
         self.changed();
     }
-    fn fail_start(&self, error: Error) -> Result<()> {
-        self.status_with(|s| s.endpoint = Endpoint::Failed(error.to_string()));
-        Err(error)
-    }
 
-    pub(crate) fn discovered(&self, event: Discovery) {
-        match event {
-            Discovery::Nearby(found) => {
-                self.0.peers.found(found);
+    pub(crate) fn discovered(&self, event: omgui_net::Event) {
+        match event.name.as_str() {
+            "p2p.nearby_peer" => {
+                let Some(peer) = parse_peer(&event.data) else {
+                    tracing::debug!(data = %event.data, "unparsable nearby peer");
+                    return;
+                };
+                self.0.peers.found(peer);
                 self.changed();
             }
-            Discovery::Tailscale(status) => {
-                self.0.state.locked().status.builtin_tailscale = status;
-                self.emit(NodeEvent::TailscaleChanged);
+            "tsnet.state_changed" => {
+                if let Ok(status) = serde_json::from_value(event.data) {
+                    self.0.state.locked().status.builtin_tailscale = status;
+                    self.emit(NodeEvent::TailscaleChanged);
+                }
             }
-            Discovery::TailscalePeers => self.emit(NodeEvent::TailscaleChanged),
-            Discovery::Mdns(status) => self.0.state.locked().status.mdns = status,
+            "tsnet.peers_changed" => self.emit(NodeEvent::TailscaleChanged),
+            "p2p.mdns_status" => self.0.state.locked().status.mdns = availability(&event.data),
+            _ => {}
         }
     }
 
@@ -235,14 +238,9 @@ impl Node {
         let router = Router::new(weak.clone(), self.0.state.locked().added.clone());
         let config = &self.0.config;
         let identity = &self.0.grants.store;
-        let netd = match self.0.config.netd.get_or_spawn(identity.clone()).await {
-            Ok(client) => client,
-            Err(error) => return self.fail_start(error),
-        };
-        let (net, bound) = match Net::bind(netd, identity.as_ref(), config, router).await {
-            Ok(bound) => bound,
-            Err(error) => return self.fail_start(error),
-        };
+        let failed = |error: &Error| self.status_with(|status| status.endpoint = Endpoint::Failed(error.to_string()));
+        let netd = config.netd.get_or_spawn(identity.clone()).await.inspect_err(failed)?;
+        let (net, bound) = Net::bind(netd, identity.as_ref(), config, router).await.inspect_err(failed)?;
         *self.0.net.locked() = Some(Arc::new(net));
         self.0.state.locked().presence = Some(tokio::spawn(background(weak, config.presence_interval)));
         self.status_with(|s| (s.endpoint, s.mdns) = (Endpoint::Listening { udp: bound.udp, tcp: bound.tcp }, bound.mdns));
@@ -282,7 +280,7 @@ impl Node {
             Some(address) => resolve(address).await?,
             None => self.0.peers.hints(&key),
         };
-        let name = self.0.peers.nearby().into_iter().find(|n| n.key == key).and_then(|n| n.name);
+        let name = self.0.peers.nearby_name(&key);
         self.0.peers.save(&key, name.as_deref(), &addresses, DiscoverySource::Manual)?;
         self.changed();
         self.probe(key).await;
@@ -353,10 +351,7 @@ impl Node {
             let (name, version) = label.rsplit_once('/')?;
             Some(ProtocolVersion { name: name.to_owned(), version: version.parse().ok()? })
         });
-        let port = match self.status().endpoint {
-            Endpoint::Listening { tcp, .. } => u32::from(tcp.port()),
-            _ => 0,
-        };
+        let port = u32::from(self.listening_port().unwrap_or_default());
         Hello { app_version: self.0.config.app_version.clone(), protocols: protocols.collect(), name: self.0.config.name.clone(), port }
     }
 
@@ -395,15 +390,15 @@ impl Node {
         });
     }
 
-    fn tailscale_port(&self) -> Result<u16> {
-        match self.status().endpoint {
-            Endpoint::Listening { tcp, .. } => Ok(tcp.port()),
-            _ => Err(not_running()),
+    fn listening_port(&self) -> Option<u16> {
+        match &self.0.state.locked().status.endpoint {
+            Endpoint::Listening { tcp, .. } => Some(tcp.port()),
+            _ => None,
         }
     }
 
     async fn apply_tailscale(&self, settings: &TailscaleSettings, auth_key: Option<String>) -> Result<()> {
-        let port = self.tailscale_port()?;
+        let port = self.listening_port().ok_or_else(not_running)?;
         let net = self.network()?;
         if settings.mode == TailscaleMode::Builtin {
             net.tsnet_start(&self.0.config.tsnet_dir, settings, auth_key, port).await?;
@@ -420,7 +415,7 @@ impl Node {
         if current.mode != settings.mode && let Some(net) = net {
             net.web_stop().await?;
         }
-        if auth_key.is_some() || !matches!(self.status().endpoint, Endpoint::Stopped | Endpoint::Starting) {
+        if auth_key.is_some() || !matches!(self.0.state.locked().status.endpoint, Endpoint::Stopped | Endpoint::Starting) {
             self.apply_tailscale(&settings, auth_key).await?;
         }
         *current = settings;
@@ -435,7 +430,7 @@ impl Node {
     pub async fn start_web(&self, port: u16, token: &str) -> Result<String> {
         let settings = self.0.tailscale.lock().await;
         let system_installed = settings.mode == TailscaleMode::System && which("tailscale").is_some();
-        let mode = web_mode(settings.mode, &self.status().builtin_tailscale, system_installed)?;
+        let mode = web_mode(settings.mode, &self.0.state.locked().status.builtin_tailscale, system_installed)?;
         self.network()?.web_start(mode, port, token).await
     }
 
@@ -456,12 +451,12 @@ impl Node {
             TailscaleMode::Off => return fail(Errc::Unsupported, "Tailscale discovery is off"),
             _ => return fail(Errc::Unsupported, "Unsupported Tailscale mode"),
         };
-        let port = self.tailscale_port()?;
+        let port = self.listening_port().ok_or_else(not_running)?;
         let found = self.network()?.scan_tailscale(executable.as_deref(), port).await.map(|found| {
-            let others: Vec<NearbyPeer> = found.into_iter().filter(|peer| peer.key != self.0.key).collect();
-            let count = others.len();
-            others.into_iter().for_each(|peer| self.0.peers.found(peer));
-            count
+            found.into_iter().filter(|peer| peer.key != self.0.key).fold(0, |count, peer| {
+                self.0.peers.found(peer);
+                count + 1
+            })
         });
         self.status_with(|s| {
             s.tailscale = match &found {

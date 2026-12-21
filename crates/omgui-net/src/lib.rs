@@ -5,7 +5,7 @@ pub use platform::pipe;
 use futures::{StreamExt, future::BoxFuture};
 use omgui_bus_api::{NodeKey, trust::TlsVerifySigner};
 use omgui_util_api::{error::{Context, Errc, Result, err, fail}, LockExt, RwLockExt};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::{Path, PathBuf}, process::Stdio, sync::atomic::{AtomicU64, Ordering}};
 use std::{sync::{Arc, Mutex, RwLock}, time::{Duration, Instant}};
@@ -30,7 +30,14 @@ pub fn find_netd() -> Option<PathBuf> {
         .or_else(|| omgui_exec::program::which("omgui-netd"))
 }
 
-async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: Value) -> Result<()> {
+#[derive(Serialize)]
+struct Request<'a, T: ?Sized> {
+    id: u64,
+    method: &'a str,
+    params: &'a T,
+}
+
+async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: impl Serialize) -> Result<()> {
     let mut buf = vec![0; 4];
     serde_json::to_writer(&mut buf, &frame)?;
     drop(frame);
@@ -92,7 +99,7 @@ fn handle_frame(client: Arc<NetdClient>, mut frame: Value) {
     } else if let Some(tx) = frame["id"].as_u64().and_then(|id| client.pending.locked().as_mut()?.remove(&id)) {
         let _ = tx.send(match frame.get("error") {
             Some(e) => fail(
-                serde_json::from_value(json!(e["code"].as_str())).unwrap_or(Errc::Internal),
+                e.get("code").filter(|code| code.is_string()).and_then(|code| Errc::deserialize(code).ok()).unwrap_or(Errc::Internal),
                 e["msg"].as_str().unwrap_or_default(),
             ),
             None => Ok(frame["result"].take()),
@@ -198,7 +205,7 @@ impl NetdClient {
         let closed = || err(Errc::Closed, "control channel closed");
         self.pending.locked().as_mut().ok_or_else(closed)?.insert(id, tx);
         let pending = scopeguard::guard(id, |id| { self.pending.locked().as_mut().and_then(|p| p.remove(&id)); });
-        write_frame(self.write.lock().await, json!({"id": id, "method": method, "params": params})).await
+        write_frame(self.write.lock().await, Request { id, method, params }).await
             .with_context(|| format!("calling {method}"))?;
         let response = rx.await.map_err(|_| closed())?;
         scopeguard::ScopeGuard::into_inner(pending);

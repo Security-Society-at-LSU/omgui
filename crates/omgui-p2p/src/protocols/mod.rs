@@ -6,7 +6,7 @@ pub mod session;
 use crate::NodeId;
 use crate::auth::DEFAULT_MAX_INACTIVE_PEERS;
 use crate::node::{Inner, Node};
-use crate::transport::{Connection, Discovery, SendHalf, Stream};
+use crate::transport::{Connection, SendHalf, Stream};
 use crate::wire::{self, Envelope};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
@@ -195,10 +195,8 @@ impl Router {
         self.routes.keys().map(Vec::as_slice)
     }
 
-    pub fn discovered(&self, event: Discovery) {
-        if let Some(inner) = self.node.upgrade() {
-            Node(inner).discovered(event);
-        }
+    pub fn node(&self) -> Option<Node> {
+        self.node.upgrade().map(Node)
     }
 
     pub fn dispatch(&self, conn: Arc<Connection>) {

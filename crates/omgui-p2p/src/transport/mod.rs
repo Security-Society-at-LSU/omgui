@@ -1,4 +1,3 @@
-use crate::BuiltinTailscaleState;
 use omgui_settings_api::TailscaleSettings;
 use crate::discovery::{Availability, NearbyPeer, NearbySource};
 use crate::protocols::{PeerQuota, QuotaReservation, Router};
@@ -8,6 +7,7 @@ use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use omgui_net::NetdClient;
 use omgui_util_api::error::{Errc, OrCode, Result};
 use omgui_util_api::LockExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -21,7 +21,8 @@ const CLOSE_BUSY: u32 = 0x503;
 const INBOUND_QUEUE: usize = 64;
 const MAX_CLOSED: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TransportKind {
     Quic,
     Tcp,
@@ -29,14 +30,16 @@ pub enum TransportKind {
     TailscaleRelay,
 }
 
-fn parse_kind(text: Option<&str>) -> Option<TransportKind> {
-    match text {
-        Some("quic") => Some(TransportKind::Quic),
-        Some("tcp") => Some(TransportKind::Tcp),
-        Some("tailscale_direct") => Some(TransportKind::TailscaleDirect),
-        Some("tailscale_relay") => Some(TransportKind::TailscaleRelay),
-        _ => None,
-    }
+fn connection_fields(mut data: Value) -> Result<(u64, NodeId, Vec<u8>, TransportKind), &'static str> {
+    let id = data["conn_id"].as_u64().ok_or("no conn_id")?;
+    let peer = data["peer_hex"].as_str().and_then(|hex| NodeId::from_hex(hex).ok()).ok_or("no peer")?;
+    let kind = data.get("transport_kind").filter(|value| value.is_string())
+        .and_then(|value| TransportKind::deserialize(value).ok()).ok_or("an unknown transport kind")?;
+    let alpn = match data.get_mut("alpn").map(Value::take) {
+        Some(Value::String(label)) => label.into_bytes(),
+        _ => Vec::new(),
+    };
+    Ok((id, peer, alpn, kind))
 }
 
 pub(crate) use omgui_net::{BoxReader as RecvHalf, BoxWriter as SendHalf};
@@ -54,13 +57,6 @@ pub(crate) fn duplex_pair() -> (Stream, Stream) {
         Stream { send: Box::new(a_tx), recv: Box::new(a_rx) },
         Stream { send: Box::new(b_tx), recv: Box::new(b_rx) },
     )
-}
-
-pub(crate) enum Discovery {
-    Nearby(NearbyPeer),
-    Mdns(Availability),
-    Tailscale(BuiltinTailscaleState),
-    TailscalePeers,
 }
 
 pub(crate) struct Bound {
@@ -186,7 +182,7 @@ fn alpn_text(label: &[u8]) -> Result<&str> {
     std::str::from_utf8(label).or_code(Errc::InvalidArgument)
 }
 
-fn availability(status: &Value) -> Availability {
+pub(crate) fn availability(status: &Value) -> Availability {
     match status["state"].as_str().unwrap_or_default() {
         "off" => Availability::Off("turned off".into()),
         "active" => Availability::Active("announcing and browsing on the LAN".into()),
@@ -195,26 +191,21 @@ fn availability(status: &Value) -> Availability {
     }
 }
 
-fn parse_peer(value: &Value) -> Option<NearbyPeer> {
-    let key = value.get("peer_hex").and_then(Value::as_str).and_then(|hex| NodeId::from_hex(hex).ok())?;
-    let addresses = value.get("addresses").and_then(Value::as_array)?
+pub(crate) fn parse_peer(value: &Value) -> Option<NearbyPeer> {
+    let key = NodeId::from_hex(value["peer_hex"].as_str()?).ok()?;
+    let addresses = value["addresses"].as_array()?
         .iter().filter_map(|addr| addr.as_str().and_then(|text| text.parse().ok())).collect();
-    let source = match value.get("source").and_then(Value::as_str) {
+    let source = match value["source"].as_str() {
         Some("tailscale") => NearbySource::Tailscale,
         _ => NearbySource::Mdns,
     };
-    let name = value.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned);
+    let name = value["name"].as_str().filter(|name| !name.is_empty()).map(str::to_owned);
     Some(NearbyPeer::new(key, source, name, addresses))
 }
 
-fn parse_addr(value: Option<&Value>) -> Result<SocketAddr> {
-    let text = value.and_then(Value::as_str).ok_or_else(|| protocol("missing address"))?;
+fn parse_addr(value: &Value) -> Result<SocketAddr> {
+    let text = value.as_str().ok_or_else(|| protocol("missing address"))?;
     text.parse().map_err(|e| omgui_util_api::error::err(Errc::Protocol, format!("invalid address {text:?}: {e}")))
-}
-
-fn parse_addrs(value: Option<&Value>) -> Result<Vec<SocketAddr>> {
-    let array = value.and_then(Value::as_array).ok_or_else(|| protocol("missing address list"))?;
-    array.iter().map(|value| parse_addr(Some(value))).collect()
 }
 
 fn hex16(text: &str) -> Result<[u8; 16]> {
@@ -287,30 +278,24 @@ async fn run_events(
         };
         match event.name.as_str() {
             "p2p.inbound_conn" => {
-                let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
-                let Some(peer) = event.data.get("peer_hex").and_then(Value::as_str).and_then(|hex| NodeId::from_hex(hex).ok()) else { continue };
-                let Some(kind) = parse_kind(event.data.get("transport_kind").and_then(Value::as_str)) else { continue };
-                let alpn = event.data.get("alpn").and_then(Value::as_str).unwrap_or_default().as_bytes().to_vec();
-                let remote_addr = event.data.get("remote_addr").and_then(Value::as_str).and_then(|a| a.parse().ok());
-                let permit = match inbound.conns.try_reserve(peer, 1) {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        if let Ok(permit) = Arc::clone(&rejects).try_acquire_owned() {
-                            let netd = netd.clone();
-                            let timeout = inbound.attach_timeout;
-                            spawn_best_effort(async move {
-                                let _permit = permit;
-                                let _ = tokio::time::timeout(timeout, close_conn(netd, conn_id, CLOSE_BUSY, "busy")).await;
-                            });
-                        }
-                        continue;
+                let remote_addr = event.data["remote_addr"].as_str().and_then(|a| a.parse().ok());
+                let Ok((conn_id, peer, alpn, kind)) = connection_fields(event.data) else { continue };
+                let Ok(permit) = inbound.conns.try_reserve(peer, 1) else {
+                    if let Ok(permit) = Arc::clone(&rejects).try_acquire_owned() {
+                        let netd = netd.clone();
+                        let timeout = inbound.attach_timeout;
+                        spawn_best_effort(async move {
+                            let _permit = permit;
+                            let _ = tokio::time::timeout(timeout, close_conn(netd, conn_id, CLOSE_BUSY, "busy")).await;
+                        });
                     }
+                    continue;
                 };
                 let conn = Connection::open(netd.clone(), conn_id, peer, alpn, (kind, remote_addr), &state, Some(permit));
                 router.dispatch(conn);
             }
             "p2p.inbound_stream" => {
-                let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
+                let Some(conn_id) = event.data["conn_id"].as_u64() else { continue };
                 let Some(token) = event.data.get("stream_token").and_then(Value::as_str).and_then(|hex| hex16(hex).ok()) else { continue };
                 let slot = state.locked().conns.get(&conn_id).and_then(|link| link.reserve(&inbound.pending_streams));
                 let Some(slot) = slot else { continue };
@@ -319,7 +304,7 @@ async fn run_events(
                 tokio::spawn(async move { slot.attach(timeout, netd.open_data_stream(token)).await });
             }
             "p2p.conn_closed" => {
-                let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
+                let Some(conn_id) = event.data["conn_id"].as_u64() else { continue };
                 let mut state = state.locked();
                 if state.conns.remove(&conn_id).is_none() {
                     let closed = &mut state.closed_ids;
@@ -329,18 +314,9 @@ async fn run_events(
                     closed.insert(conn_id);
                 }
             }
-            "p2p.nearby_peer" => match parse_peer(&event.data) {
-                Some(peer) => router.discovered(Discovery::Nearby(peer)),
-                None => tracing::debug!(data = %event.data, "unparsable nearby peer"),
-            },
-            "tsnet.state_changed" => {
-                if let Ok(status) = serde_json::from_value(event.data) {
-                    router.discovered(Discovery::Tailscale(status));
-                }
+            _ => {
+                if let Some(node) = router.node() { node.discovered(event); }
             }
-            "tsnet.peers_changed" => router.discovered(Discovery::TailscalePeers),
-            "p2p.mdns_status" => router.discovered(Discovery::Mdns(availability(&event.data))),
-            _ => {}
         }
     }
 }
@@ -384,8 +360,9 @@ impl Net {
             "mdns": options.mdns,
             "name": options.name,
         })).await?;
-        let udp = parse_addrs(resp.get("udp"))?;
-        let tcp = parse_addr(resp.get("tcp"))?;
+        let udp = resp["udp"].as_array().ok_or_else(|| protocol("missing address list"))?
+            .iter().map(parse_addr).collect::<Result<_>>()?;
+        let tcp = parse_addr(&resp["tcp"])?;
         let status = resp.get("mdns_status").ok_or_else(|| protocol("p2p.bind returned no mdns_status"))?;
         let mdns = availability(status);
         let state = Arc::new(Mutex::new(ConnState::default()));
@@ -411,11 +388,8 @@ impl Net {
             "hints": hints,
             "alpn": label,
         })).await.map_err(|e| omgui_util_api::error::err(e.code, format!("connecting to {peer}: {}", e.message)))?;
-        let conn_id = resp.get("conn_id").and_then(Value::as_u64).ok_or_else(|| protocol("p2p.dial returned no conn_id"))?;
-        let got = resp.get("peer_hex").and_then(Value::as_str).and_then(|hex| NodeId::from_hex(hex).ok()).ok_or_else(|| protocol("p2p.dial returned no peer"))?;
-        let alpn = resp.get("alpn").and_then(Value::as_str).unwrap_or_default().as_bytes().to_vec();
-        let kind = parse_kind(resp.get("transport_kind").and_then(Value::as_str))
-            .ok_or_else(|| protocol("p2p.dial returned an unknown transport kind"))?;
+        let (conn_id, got, alpn, kind) = connection_fields(resp)
+            .map_err(|reason| protocol(format!("p2p.dial returned {reason}")))?;
         Ok(Connection::open(self.netd.clone(), conn_id, got, alpn, (kind, None), &self.state, None))
     }
 
