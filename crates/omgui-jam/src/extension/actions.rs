@@ -135,7 +135,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
                 .ok_or(stale)?;
             if review_token(&key.0, current, node).as_deref() != Some(&token) { return Err(stale.into()); }
             let reviewed = node.pending.as_ref().and_then(|pending| pending.reviewed_key()).map(str::to_owned);
-            exec::approve(runtime, &key.0, &key.1, &path, allow, reviewed.as_deref());
+            exec::approve(runtime, &key, &path, allow, reviewed.as_deref());
             runtime.close_sessions();
             if runner::run(runtime, &key).is_some_and(|run| run.held_exec(&path).is_some()) {
                 return Err("Program is still held. Review the current command and working directory.".into());

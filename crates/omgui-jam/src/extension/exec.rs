@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use omgui_ext_api::{HostCall, Invocation, ProcessResult};
 use serde_json::{Value, json};
 use crate::board::{CONTENT_MAX, TITLE_MAX};
@@ -36,29 +35,29 @@ pub(super) fn event(app: &mut Runtime, mut data: Value) {
     let entry = programs.remove(&address).unwrap();
     let (key, path) = address;
     let result = serde_json::from_value(data["result"].take()).unwrap_or_else(|e| ProcessResult::fault(e.to_string()));
-    complete(app, key, path, entry, result)
+    complete(app, &key, &path, entry.main, result)
 }
 
-fn complete(app: &mut Runtime, key: Key, path: String, entry: Running, result: ProcessResult) {
-        finish(app, &key, &path, entry.main, |run| {
-            let ProcessResult { code, stdout, stderr, fault } = result;
-            if fault {
-                let detail = if stderr.is_empty() { &stdout } else { &stderr };
-                let start = detail.ceil_char_boundary(detail.len().saturating_sub(2 * 1024));
-                run.fault(&path, FaultKind::ProgramDidNotStart, &detail[start..])
-            } else {
-                run.exited_with_stderr(&path, code, &stdout, &stderr)
-            }
-        })
+fn complete(app: &mut Runtime, key: &Key, path: &str, main: String, result: ProcessResult) {
+    finish(app, key, path, main, |run| {
+        let ProcessResult { code, stdout, stderr, fault } = result;
+        if fault {
+            let detail = if stderr.is_empty() { &stdout } else { &stderr };
+            let start = detail.ceil_char_boundary(detail.len().saturating_sub(2 * 1024));
+            run.fault(path, FaultKind::ProgramDidNotStart, &detail[start..])
+        } else {
+            run.exited_with_stderr(path, code, &stdout, &stderr)
+        }
+    })
 }
 
-pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, reviewed: Option<&str>) {
-    let key = (root.to_owned(), id.to_owned());
-    let Some(run) = runner::run(app, &key) else { return };
+pub fn approve(app: &mut Runtime, key: &Key, path: &str, yes: bool, reviewed: Option<&str>) {
+    let root = &key.0;
+    let Some(run) = runner::run(app, key) else { return };
     let Some(exec) = run.held_exec(path) else { return };
     if !yes {
         let main = exec.main.clone();
-        return finish(app, &key, path, main, |run| run.denied(path));
+        return finish(app, key, path, main, |run| run.denied(path));
     }
     let pending = run.nodes.iter().find(|node| node.path == path).and_then(|node| node.pending.as_ref());
     let invocation = match working_directory(app, root, pending) {
@@ -70,7 +69,7 @@ pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, r
     };
     let pending_key = pending.and_then(PendingExec::reviewed_key);
     if pending_key != Some(invocation.approval_key()) {
-        return hold(app, &key, path, &invocation);
+        return hold(app, key, path, &invocation);
     }
     if reviewed != pending_key {
         return;
@@ -78,13 +77,13 @@ pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, r
     let result = app.services.boards.approve_command(root, invocation.approval_key());
     if app.report("Can't approve jam program", result.map_err(|error| error.message)).is_none() { return; }
     let mut released = None;
-    runner::advance(app, &key, |run| {
+    runner::advance(app, key, |run| {
         run.program_approved(path, USER);
         released = run.release(path).pop();
         Vec::new()
     });
     match released {
-        Some(Action::Exec(exec)) => app.queue(&key, exec.path, true),
+        Some(Action::Exec(exec)) => app.queue(key, exec.path, true),
         None => {},
         Some(_) => unreachable!("releasing a program only emits a program launch"),
     }
@@ -103,7 +102,7 @@ pub(super) fn start(app: &mut Runtime, key: &Key, exec: Exec) {
     match authorized(app, key, &exec) {
         Ok(Authorization::Approved(..)) => app.queue(key, exec.path, true),
         Ok(Authorization::Pending(invocation)) => hold(app, key, &exec.path, &invocation),
-        Err(error) => spawn(app, key, exec.path, exec.main, Err(error)),
+        Err(error) => complete(app, key, &exec.path, exec.main, ProcessResult::fault(error)),
     }
 }
 
@@ -131,10 +130,24 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &mut String, roo
             runner::wait_for_host_capacity(app, key, path);
             Attempt::Retry
         }
-        Ok(Authorization::Approved(invocation, by)) => {
-            let program = Program { invocation, label: exec.label.clone(), env: exec.env.clone(), timeout_ms: exec.timeout_ms };
+        Ok(Authorization::Approved(command, by)) => {
             let main = exec.main.clone();
-            dispatch(app, key, std::mem::take(path), main, program, by);
+            let invocation = command.executable().map(|executable| Invocation {
+                executable: executable.into(), args: command.args().to_vec(), raw_arg: command.raw_arg().map(str::to_owned),
+                cwd: command.cwd().into(), label: exec.label.clone(), env: exec.env.to_vec(), timeout_ms: exec.timeout_ms,
+            }).ok_or_else(|| format!("Could not find executable for {}", command.display_command()));
+            runner::advance(app, key, |run| {
+                run.program_dispatched(path, &command);
+                run.program_approved(path, by);
+                Vec::new()
+            });
+            let result = invocation.and_then(|invocation| spawn(app, &key.0, invocation));
+            match result {
+                Ok(request) => {
+                    app.state.exec.running.insert((key.clone(), std::mem::take(path)), Running { request, main, status: None });
+                }
+                Err(error) => complete(app, key, path, main, ProcessResult::fault(error)),
+            }
             Attempt::Launched
         }
         Ok(Authorization::Pending(invocation)) => {
@@ -143,7 +156,7 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &mut String, roo
         }
         Err(error) => {
             let main = exec.main.clone();
-            spawn(app, key, std::mem::take(path), main, Err(error));
+            complete(app, key, path, main, ProcessResult::fault(error));
             Attempt::Done
         }
     }
@@ -161,41 +174,12 @@ fn hold(app: &mut Runtime, key: &Key, path: &str, invocation: &ResolvedInvocatio
     app.notify(format!("Jam program {path} needs approval. Open the Jam tile to review its command."));
 }
 
-struct Program {
-    invocation: ResolvedInvocation,
-    label: String,
-    env: Arc<[(String, String)]>,
-    timeout_ms: u64,
-}
-
-fn dispatch(app: &mut Runtime, key: &Key, path: String, main: String, program: Program, by: &str) {
-    runner::advance(app, key, |run| {
-        run.program_dispatched(&path, &program.invocation);
-        run.program_approved(&path, by);
-        Vec::new()
-    });
-    spawn(app, key, path, main, Ok(program));
-}
-
-fn spawn(app: &mut Runtime, key: &Key, path: String, main: String, program: Result<Program, String>) {
-    let result = program.and_then(|program| {
-        let command = &program.invocation;
-        let executable = command.executable().ok_or_else(|| format!("Could not find executable for {}", command.display_command()))?;
-        let invocation = json!(Invocation {
-            executable: executable.into(), args: command.args().to_vec(), raw_arg: command.raw_arg().map(str::to_owned),
-            cwd: command.cwd().into(), label: program.label, env: program.env.to_vec(), timeout_ms: program.timeout_ms,
-        });
-        let approval = app.call(HostCall::Approval { session: key.0.clone(), action: invocation.clone() })?;
-        let review = approval["review"].as_str().ok_or("approval required")?.to_owned();
-        let result = app.call(HostCall::Exec { session: key.0.clone(), invocation, review })?;
-        result["request"].as_str().map(str::to_owned).ok_or_else(|| "missing execution request".into())
-    });
-    match result {
-        Ok(request) => {
-            app.state.exec.running.insert((key.clone(), path), Running { request, main, status: None });
-        }
-        Err(error) => complete(app, key.clone(), path, Running { request: String::new(), main, status: None }, ProcessResult::fault(error)),
-    }
+fn spawn(app: &Runtime, root: &str, invocation: Invocation) -> Result<String, String> {
+    let invocation = json!(invocation);
+    let approval = app.call(HostCall::Approval { session: root.into(), action: invocation.clone() })?;
+    let review = approval["review"].as_str().ok_or("approval required")?.to_owned();
+    let result = app.call(HostCall::Exec { session: root.into(), invocation, review })?;
+    result["request"].as_str().map(str::to_owned).ok_or_else(|| "missing execution request".into())
 }
 
 pub(super) fn kill(app: &mut Runtime, key: &Key, path: String) {

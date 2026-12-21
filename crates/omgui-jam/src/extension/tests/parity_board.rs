@@ -197,22 +197,11 @@ fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
 fn scoped_graph_member(app: &Fixture) -> String {
     let dir = app.host.borrow().data.join("jams");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("checks.toml"), r#"
-[interface]
-outcomes = ['ready']
-
-[[node]]
-id = 'worker'
-channel = '#notes'
-prompt = 'Review the interface.'
-outcomes = ['ready']
-"#).unwrap();
-    std::fs::write(dir.join("scoped.toml"), r#"
-[[node]]
-id = 'review'
-graph = 'checks'
-channel = '#contract'
-"#).unwrap();
+    std::fs::write(dir.join("checks.toml"), [
+        "[interface]\noutcomes = ['ready']\n".into(),
+        source::agent("worker", "Review the interface.", &["ready"]) + "channel = '#notes'\n",
+    ].concat()).unwrap();
+    std::fs::write(dir.join("scoped.toml"), instance("review", "checks") + "channel = '#contract'\n").unwrap();
     command(app, "jammin");
     command(app, "jammin scoped");
     app.admit(true);

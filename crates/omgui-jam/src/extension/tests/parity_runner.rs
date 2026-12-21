@@ -123,14 +123,10 @@ fn incident_card_survives_restart() {
 fn invocation_starts_a_read_only_child_with_the_agent_and_board_prompt() {
     let (dir, app) = Fixture::temporary();
     file(dir.path().join(".omp/agents/planner.md"), "---\nname: planner\ndescription: Plans verification\nmodel: [test/planner, test/fallback]\nthinkingLevel: medium\n---\nDraft the verification checklist.");
-    file(dir.path().join(".omp/jams/check.toml"), r#"
-args = { block = 'required' }
-[[node]]
-id = 'plan'
-agent = 'planner'
-prompt = 'Plan checks for {{args.block}}.'
-outcomes = ['ready', 'blocked']
-"#);
+    file(dir.path().join(".omp/jams/check.toml"), &[
+        "args = { block = 'required' }\n".into(),
+        source::agent("plan", "Plan checks for {{args.block}}.", &["ready", "blocked"]) + "agent = 'planner'\n",
+    ].concat());
     command(&app, ROOT, "");
     let boards = app.boards();
     boards.set_settings(ROOT, &JamOverrides {
@@ -170,21 +166,12 @@ fn node_model_role_and_effort_override_agent_defaults() {
     let (dir, app) = Fixture::temporary();
     file(dir.path().join(".omp/agents/reviewer.md"), "---\nname: reviewer\ndescription: Checks work\nmodel: test/fallback\nthinkingLevel: low\n---\nReview the change.");
     app.host.borrow_mut().roles = Some(vec!["slow".into(), "local-check".into()]);
-    start(&app, "check", r#"
-[[node]]
-id = 'review'
-agent = 'reviewer'
-prompt = 'Look for regressions.'
-model = '@slow'
-effort = 'high'
-outcomes = ['ready']
-[[node]]
-id = 'verify'
-after = ['review']
-prompt = 'Verify the review.'
-model = '@local-check:medium'
-outcomes = ['ready']
-"#);
+    start(&app, "check", &[
+        source::agent("review", "Look for regressions.", &["ready"])
+            + "agent = 'reviewer'\nmodel = '@slow'\neffort = 'high'\n",
+        source::agent("verify", "Verify the review.", &["ready"])
+            + "after = ['review']\nmodel = '@local-check:medium'\n",
+    ].concat());
     worker(&app, "review");
     let host = app.host.borrow();
     assert_eq!(host.launches[0]["model"], "@slow");
@@ -283,38 +270,18 @@ fn fanout_respects_concurrency_joins_and_loop_limits() {
 #[test]
 fn graph_instances_scope_channels_and_export_outcomes_and_outputs() {
     let (dir, app) = Fixture::temporary();
-    file(dir.path().join("jams/child.toml"), r#"
-[interface]
-args = { block = 'required' }
-outcomes = ['approve']
-items = 'Reviewed files'
-[[node]]
-id = 'impl'
-channel = '#impl'
-prompt = 'Implement {{args.block}}.'
-outcomes = ['approve']
-"#);
-    start(&app, "nested", r#"
-[[node]]
-id = 'uart'
-graph = 'child'
-args = { block = 'uart' }
-channel = '#uart-contract'
-[[node]]
-id = 'dma'
-graph = 'child'
-args = { block = 'dma' }
-channel = '#dma-contract'
-[[node]]
-id = 'integrate'
-after = ['dma']
-prompt = 'Integrate {{uart.summary}} and {{dma.summary}} using {{uart.items}}.'
-outcomes = ['ok']
-[[edge]]
-from = 'uart'
-on = 'approve'
-to = 'integrate'
-"#);
+    file(dir.path().join("jams/child.toml"), &[
+        "[interface]\nargs = { block = 'required' }\noutcomes = ['approve']\nitems = 'Reviewed files'\n".into(),
+        source::agent("impl", "Implement {{args.block}}.", &["approve"]) + "channel = '#impl'\n",
+    ].concat());
+    let child = |id: &str| instance(id, "child") + &format!("args = {{ block = '{id}' }}\nchannel = '#{id}-contract'\n");
+    start(&app, "nested", &[
+        child("uart"),
+        child("dma"),
+        source::agent("integrate", "Integrate {{uart.summary}} and {{dma.summary}} using {{uart.items}}.", &["ok"])
+            + "after = ['dma']\n",
+        source::edge("uart", "approve", "integrate"),
+    ].concat());
     let uart = worker(&app, "uart/impl");
     let dma = worker(&app, "dma/impl");
     for (label, own, other) in [("uart", &uart, &dma), ("dma", &dma, &uart)] {
@@ -531,31 +498,17 @@ fn run_again_keeps_saved_folder_graph_args_and_bundled_outputs() {
     let (dir, app) = Fixture::temporary();
     app.boards().create(ROOT, "lead", "full").unwrap();
     let folder = dir.path().join(".omp/jams/repeat");
-    let source = file(folder.join("repeat.jam"), r#"
-args = { target = 'required' }
-[[node]]
-id = 'check'
-run = ['check.sh', '{{args.target}}']
-outcomes = ['pass']
-[[node]]
-id = 'step'
-graph = 'sibling'
-args = { target = '{{args.target}}' }
-[[edge]]
-from = 'check'
-on = 'pass'
-to = 'step'
-"#);
-    file(folder.join("sibling.jam"), r#"
-[interface]
-args = { target = 'required' }
-outcomes = ['done']
-[[node]]
-id = 'report'
-agent = 'reporter'
-prompt = 'Report on {{args.target}}.'
-outcomes = ['done']
-"#);
+    let target = "args = { target = 'required' }\n";
+    let source = file(folder.join("repeat.jam"), &[
+        target.into(),
+        source::program("check", "['check.sh', '{{args.target}}']", &["pass"]),
+        instance("step", "sibling") + "args = { target = '{{args.target}}' }\n",
+        source::edge("check", "pass", "step"),
+    ].concat());
+    file(folder.join("sibling.jam"), &[
+        format!("[interface]\n{target}outcomes = ['done']\n"),
+        source::agent("report", "Report on {{args.target}}.", &["done"]) + "agent = 'reporter'\n",
+    ].concat());
     file(folder.join("agents/reporter.md"), "---\nname: reporter\n---\nBundled reporter instructions.\n");
     file(folder.join("check.sh"), "printf '{\"outcome\":\"pass\",\"summary\":\"bundled check: %s\"}\\n' \"$1\"\n");
     let run_check = || {

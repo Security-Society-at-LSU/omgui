@@ -318,7 +318,8 @@ fn rtl_slice_and_soc_use_project_override() {
     jams.roots.agents = ["planner", "rtl", "reviewer"].map(str::to_owned).to_vec();
     let global_child = jams.put("rtl-slice", NODE);
     let project_child = jams.roots.project.as_ref().unwrap().join("rtl-slice.toml");
-    std::fs::write(&project_child, r##"
+    std::fs::write(&project_child, [
+        r#"
 name = "rtl-slice"
 description = "Model, RTL and review for one hardware slice"
 args = { slice = "required", spec = "optional" }
@@ -328,61 +329,23 @@ concurrency = 4
 args = { slice = "required", spec = "optional" }
 outcomes = ["approve", "blocked"]
 items = "list of files changed"
-
-[[node]]
-id = "plan"
-agent = "planner"
-prompt = "Break {{args.slice}} into work items. Post the contract to #main."
-outcomes = ["ready", "blocked"]
-
-[[node]]
-id = "impl"
-agent = "rtl"
-for_each = "plan.items"
-channel = "#impl"
-prompt = "Implement {{item}}. Follow the contract on the board."
-outcomes = ["done", "failed"]
-
-[[node]]
-id = "review"
-agent = "reviewer"
-after = ["impl"]
-prompt = "Review the impl work against the contract."
-outcomes = ["approve", "changes"]
-
-[[edge]]
-from = "plan"
-on = "ready"
-to = "impl"
-
-[[edge]]
-from = "review"
-on = "changes"
-to = "impl"
-max_visits = 3
-"##).unwrap();
-    let soc = jams.put("soc", r##"
-[[node]]
-id = "plan"
-prompt = "Write the spec."
-outcomes = ["ready"]
-
-[[node]]
-id = "uart"
-graph = "rtl-slice"
-args = { slice = "uart", spec = "{{plan.summary}}" }
-outcomes = ["approve", "blocked"]
-
-[[node]]
-id = "dma"
-graph = "rtl-slice"
-args = { slice = "dma" }
-
-[[edge]]
-from = "plan"
-on = "ready"
-to = "uart"
-"##);
+"#.into(),
+        source::agent("plan", "Break {{args.slice}} into work items. Post the contract to #main.", &["ready", "blocked"])
+            + "agent = 'planner'\n",
+        source::agent("impl", "Implement {{item}}. Follow the contract on the board.", &["done", "failed"])
+            + "agent = 'rtl'\nfor_each = 'plan.items'\nchannel = '#impl'\n",
+        source::agent("review", "Review the impl work against the contract.", &["approve", "changes"])
+            + "agent = 'reviewer'\nafter = ['impl']\n",
+        source::edge("plan", "ready", "impl"),
+        source::edge("review", "changes", "impl") + "max_visits = 3\n",
+    ].concat()).unwrap();
+    let slice = |id: &str| format!("[[node]]\nid = '{id}'\ngraph = 'rtl-slice'\n");
+    let soc = jams.put("soc", &[
+        source::agent("plan", "Write the spec.", &["ready"]),
+        slice("uart") + "args = { slice = 'uart', spec = '{{plan.summary}}' }\noutcomes = ['approve', 'blocked']\n",
+        slice("dma") + "args = { slice = 'dma' }\n",
+        source::edge("plan", "ready", "uart"),
+    ].concat());
     std::fs::write(jams.dir.path().join("hidden.toml"), NODE).unwrap();
     assert_eq!(find("rtl-slice", &jams.roots), Some(project_child.clone()));
     assert_eq!(find("soc", &jams.roots), Some(soc.clone()));
@@ -502,6 +465,9 @@ fn configs_are_sorted_by_file_stem_and_project_shadows_global() {
     let jams = Jams::new();
     jams.put("zed", "description = 'Global Z'");
     jams.put("alpha", "description = 'Global A'");
+    let bundle = jams.roots.global.join("alpha");
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("alpha.jam"), "description = 'Global bundle'").unwrap();
     let path = jams.roots.project.as_ref().unwrap().join("alpha.toml");
     std::fs::write(&path, "name = 'Human name'\ndescription = 'Project A'").unwrap();
     std::fs::write(path.with_extension("txt"), "").unwrap();
@@ -534,30 +500,18 @@ fn extra_graph_directories_shadow_each_other_and_the_global_folder_in_order() {
 #[test]
 fn consent_targets_only_new_or_changed_literal_commands() {
     let path = Path::new("example.toml");
-    let old = parse(path, r#"
-[[node]]
-id = "same"
-run = ["check", "two words"]
-[[node]]
-id = "changed"
-run = "check two words"
-"#).unwrap();
-    let new = parse(path, r#"
-args = { mode = "optional" }
-[[node]]
-id = "same"
-run = ["check", "two words"]
-timeout_ms = 10
-[[node]]
-id = "changed"
-run = ["check", "two words"]
-[[node]]
-id = "dynamic"
-run = ["check", "{{args.mode}}"]
-[[node]]
-id = "new"
-run = "check literal"
-"#).unwrap();
+    let literal = "['check', 'two words']";
+    let old = parse(path, &[
+        source::program("same", literal, &[]),
+        source::program("changed", "'check two words'", &[]),
+    ].concat()).unwrap();
+    let new = parse(path, &[
+        "args = { mode = 'optional' }\n".into(),
+        source::program("same", literal, &[]) + "timeout_ms = 10\n",
+        source::program("changed", literal, &[]),
+        source::program("dynamic", "['check', '{{args.mode}}']", &[]),
+        source::program("new", "'check literal'", &[]),
+    ].concat()).unwrap();
     let selected: Vec<_> = changed_literal_programs(Some(&old), &new)
         .map(|program| (program.argv.as_deref(), program.shell.as_deref())).collect();
     let argv = ["check".to_owned(), "two words".to_owned()];

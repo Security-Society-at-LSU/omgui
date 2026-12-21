@@ -19,7 +19,7 @@ use omgui_util_api::time::now_ms;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Runtime, runtime::Attempt};
+use super::{Runtime, runtime::{Attempt, Services}};
 
 use super::{incidents, join_as, opening_prompt, pings, runs};
 
@@ -83,7 +83,7 @@ pub fn done(app: &mut Runtime, caller: &str, args: DoneArgs) -> Result<String, S
     let run = &mut app.state.runs.active.get_mut(key).ok_or("This graph node is no longer running")?.run;
     run.set_clock(now_ms());
     run.done(path, &args.outcome, &args.summary, args.items.unwrap_or_default())?;
-    save(app, &key.0, &app.state.runs.active[key].run)?;
+    app.services.save_run(&key.0, run)?;
     Ok("Outcome recorded. End this turn to complete the node.".into())
 }
 
@@ -184,17 +184,20 @@ fn live_error(entry: &RunEntry) -> String {
     format!("Jam run {} ({}) is already live. Finish or cancel it before starting another run.", entry.graph, entry.id)
 }
 
+fn current_run<'a>(app: &'a Runtime<'_>, key: &Key) -> Result<Cow<'a, Run>, String> {
+    match run(app, key) {
+        Some(run) => Ok(Cow::Borrowed(run)),
+        None => app.services.run_store.load(&key.0, &key.1).map(Cow::Owned).map_err(|e| e.to_string()),
+    }
+}
+
 fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents) -> Result<(), String> {
     if let Some(entry) = previous {
         let key = (root.to_owned(), entry.id.clone());
-        let old = match self::run(app, &key) {
-            Some(run) => Cow::Borrowed(run),
-            None => Cow::Owned(app.services.run_store.load(root, &entry.id).map_err(|e| e.to_string())?),
-        };
-        let mut old = old.into_owned();
+        let mut old = current_run(app, &key)?.into_owned();
         old.set_clock(now_ms());
         let actions = old.control(Control::Cancel, USER);
-        save(app, root, &old)?;
+        app.services.save_run(root, &old)?;
         if let Some(active) = app.state.runs.active.get_mut(&key) {
             active.run = old;
         } else {
@@ -205,7 +208,7 @@ fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry
     }
     let agents = agents.resolve(app, &mut run);
     let actions = start_prepared(&mut run, false, USER);
-    if let Err(error) = save(app, root, &run) {
+    if let Err(error) = app.services.save_run(root, &run) {
         if previous.is_none() { return Err(error); }
         app.notify(format!("Can't save replacement jam run: {error}"));
         return Ok(());
@@ -228,20 +231,12 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
     let by = board.label(author);
     let live_entry = board.live_run();
     if id.is_none() && let Some(entry) = live_entry { return Err(live_error(entry)); }
-    let runs = &app.state.runs.active;
-    let mut key = (root.to_owned(), String::new());
-    let entry = match id {
-        Some(id) => Some(board.runs.iter().find(|entry| entry.id == id).ok_or_else(|| format!("No jam run with ID {id:?}."))?),
-        None => None,
-    };
+    if let Some(id) = id && !board.runs.iter().any(|entry| entry.id == id) {
+        return Err(format!("No jam run with ID {id:?}."));
+    }
     let effective = effective_settings(app, root, &board)?;
-    let current = entry.map(|entry| -> Result<_, String> {
-        key.1.clone_from(&entry.id);
-        Ok(match runs.get(&key) {
-            Some(active) => Cow::Borrowed(&active.run),
-            None => Cow::Owned(app.services.run_store.load(root, &entry.id).map_err(|e| e.to_string())?),
-        })
-    }).transpose()?;
+    let mut key = (root.to_owned(), id.unwrap_or_default().to_owned());
+    let current = id.map(|_| current_run(app, &key)).transpose()?;
     let (roots, agents) = graph_roots(app, &effective)?;
     let (mut run, actions, mut changes, approvals) = if let Some(current) = current {
         let loaded = graph::load_source_at(source, &current.loaded.top().path, &roots, current.loaded.args.clone())
@@ -271,7 +266,7 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
     append_action_changes(&mut changes, &actions);
     let id = run.id.clone();
     let text = format!("Graph {id} changed by @{by}: {changes}");
-    save(app, root, &run)?;
+    app.services.save_run(root, &run)?;
     let result = app.services.boards.post(root, author, Some(MAIN), "Jam graph changed", &text[..text.floor_char_boundary(CONTENT_MAX.min(text.len()))]);
     app.report("Can't post jam graph change", result);
     install_run(app, key, run, agents, actions);
@@ -428,57 +423,51 @@ fn append_action_changes(summary: &mut String, actions: &[Action]) {
 }
 
 pub(super) fn user_control(app: &mut Runtime, root: &str, id: &str, control: Control) -> Result<(), String> {
-    user_control_by(app, root, id, control, USER, |_| {})
-}
-
-pub(super) fn user_control_by(
-    app: &mut Runtime, root: &str, id: &str, control: Control, by: &str, after_save: impl FnOnce(&Runtime),
-) -> Result<(), String> {
-    let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
-    run_entry(&board, id)?;
-    let key = (root.into(), id.into());
-    let current = run(app, &key).ok_or_else(|| format!("Jam run {id:?} is no longer live."))?;
-    let allowed = match control {
-        Control::Pause => current.status == RunStatus::Running,
-        Control::Resume => current.status == RunStatus::Paused,
-        Control::Cancel => current.active(),
-    };
-    if !allowed {
-        return Err(format!("Cannot {} jam run {id:?}: it is {}.",
-            match control { Control::Pause => "pause", Control::Resume => "resume", Control::Cancel => "cancel" },
-            if current.status == RunStatus::Paused { "paused" } else { "not paused" }));
-    }
-
-    let mut next = current.clone();
-    next.set_clock(now_ms());
-    let actions = next.control(control, by);
-    save(app, root, &next)?;
-    app.state.runs.active.get_mut(&key).unwrap().run = next;
-    policy(app, root)?;
-    after_save(app);
-    if control == Control::Cancel { incidents::close_cards(app, &key); }
-    apply(app, &key, actions);
-    drive(app);
-    Ok(())
+    edit(app, &(root.into(), id.into()), Edit::Control(control), USER, |_| {})
 }
 
 pub(super) fn resolve_incident(app: &mut Runtime, root: &str, run: &str, id: u32, action: Resolve, by: &str) -> Result<(), String> {
-    resolve_incident_with(app, root, run, id, action, by, |_| {})
+    edit(app, &(root.into(), run.into()), Edit::Resolve(id, action), by, |_| {})
 }
 
-pub(super) fn resolve_incident_with(
-    app: &mut Runtime, root: &str, run_id: &str, id: u32, action: Resolve, by: &str, after_save: impl FnOnce(&Runtime),
-) -> Result<(), String> {
-    let key = (root.into(), run_id.into());
-    let current = run(app, &key).ok_or_else(|| format!("Jam run {run_id:?} is no longer live."))?;
+pub(super) enum Edit {
+    Control(Control),
+    Resolve(u32, Resolve),
+}
+
+pub(super) fn edit(app: &mut Runtime, key: &Key, edit: Edit, by: &str, after_save: impl FnOnce(&Runtime)) -> Result<(), String> {
+    let (root, id) = key;
+    let control = matches!(edit, Edit::Control(_));
+    if control {
+        let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
+        run_entry(&board, id)?;
+    }
+    let active = app.state.runs.active.get_mut(key).ok_or_else(|| format!("Jam run {id:?} is no longer live."))?;
+    let current = &active.run;
+    if let Edit::Control(control) = edit {
+        let (verb, allowed) = match control {
+            Control::Pause => ("pause", current.status == RunStatus::Running),
+            Control::Resume => ("resume", current.status == RunStatus::Paused),
+            Control::Cancel => ("cancel", current.active()),
+        };
+        if !allowed {
+            let status = if current.status == RunStatus::Paused { "paused" } else { "not paused" };
+            return Err(format!("Cannot {verb} jam run {id:?}: it is {status}."));
+        }
+    }
     let mut next = current.clone();
     next.set_clock(now_ms());
-    let actions = next.resolve(id, action, by)?;
-    save(app, root, &next)?;
-    app.state.runs.active.get_mut(&key).unwrap().run = next;
+    let close = !matches!(edit, Edit::Control(Control::Pause | Control::Resume));
+    let actions = match edit {
+        Edit::Control(control) => next.control(control, by),
+        Edit::Resolve(id, action) => next.resolve(id, action, by)?,
+    };
+    app.services.save_run(root, &next)?;
+    active.run = next;
+    if control { policy(app, root)?; }
     after_save(app);
-    incidents::close_cards(app, &key);
-    apply(app, &key, actions);
+    if close { incidents::close_cards(app, key); }
+    apply(app, key, actions);
     drive(app);
     Ok(())
 }
@@ -533,8 +522,8 @@ pub fn send_failed(app: &mut Runtime, id: &str) {
 }
 
 pub(super) fn release_held(app: &mut Runtime, root: &str) {
-    let keys: Vec<_> = app.state.runs.active.iter()
-        .filter(|(key, active)| key.0 == root && active.run.nodes.iter().any(|node| node.state == NodeState::Held))
+    let keys: Vec<_> = active_runs(app, root)
+        .filter(|(_, run)| run.nodes.iter().any(|node| node.state == NodeState::Held))
         .map(|(key, _)| key.clone()).collect();
     for key in keys { advance(app, &key, release_held_programs); }
     drive(app);
@@ -562,8 +551,7 @@ pub fn boot(app: &mut Runtime) {
             app.state.runs.active.insert(key.clone(), Active { run, agents });
             restored.push(key);
         }
-        incidents::raise_cards(app, &root);
-        incidents::wake_open(app, &root);
+        incidents::restore(app, &root, true);
         for key in restored {
             advance(app, &key, |run| {
                 let mut actions = run.restarted();
@@ -583,8 +571,8 @@ pub(super) fn run_mut<'a>(app: &'a mut Runtime<'_>, key: &Key) -> Option<&'a mut
     Some(&mut app.state.runs.active.get_mut(key)?.run)
 }
 
-pub(super) fn keys(app: &Runtime, root: &str) -> Vec<Key> {
-    app.state.runs.active.keys().filter(|key| key.0 == root).cloned().collect()
+pub(super) fn active_runs<'a>(app: &'a Runtime<'_>, root: &'a str) -> impl Iterator<Item = (&'a Key, &'a Run)> {
+    app.state.runs.active.iter().filter(move |(key, _)| key.0 == root).map(|(key, active)| (key, &active.run))
 }
 
 pub(super) fn root_cwd(app: &Runtime, root: &str) -> Result<PathBuf, String> {
@@ -641,13 +629,15 @@ fn definition_settings(definition: &AgentDefinition) -> AgentSettings {
     AgentSettings { model: definition.model.clone(), effort: definition.effort.clone() }
 }
 
-fn save(app: &Runtime, root: &str, run: &Run) -> Result<(), String> {
-    app.services.run_store.save(root, run).map_err(|e| e.to_string())?;
-    app.services.boards.index_run(root, &run.id, &run.loaded.top().name, run.status.as_str()).map_err(|e| e.to_string())
+impl Services {
+    fn save_run(&self, root: &str, run: &Run) -> Result<(), String> {
+        self.run_store.save(root, run).map_err(|e| e.to_string())?;
+        self.boards.index_run(root, &run.id, &run.loaded.top().name, run.status.as_str()).map_err(|e| e.to_string())
+    }
 }
 
 pub(super) fn report_step(app: &mut Runtime, key: &Key) {
-    let result = save(app, &key.0, &app.state.runs.active[key].run);
+    let result = app.services.save_run(&key.0, &app.state.runs.active[key].run);
     app.report("Can't save jam run", result);
 }
 
@@ -776,18 +766,18 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
         return Attempt::Retry;
     }
     if let Err(error) = policy(app, &key.0) { return refuse(app, key, path, &error); }
-    let args = match start_args(app, key, start) {
+    let (args, settings) = match start_args(app, key, start) {
         Ok(args) => args,
         Err(reason) => return refuse(app, key, path, reason),
     };
     if execution != Execution::Session {
         match native::route(app, key, start, &args) {
-            Ok(native::Route::Start) => return native::launch(app, key, path, args),
+            Ok(native::Route::Start) => return native::launch(app, key, path, args, settings),
             Ok(native::Route::Session(reason)) if execution == Execution::Auto => {
-                let run = run_mut(app, key).unwrap();
+                let run = &mut app.state.runs.active.get_mut(key).unwrap().run;
                 run.set_clock(now_ms());
                 if !run.session_fallback(path, reason) { return Attempt::Done; }
-                if let Err(error) = save(app, &key.0, &app.state.runs.active[key].run) {
+                if let Err(error) = app.services.save_run(&key.0, run) {
                     app.notify(format!("Can't save jam node fallback: {error}"));
                     return refuse(app, key, path, "run_record_unavailable");
                 }
@@ -803,12 +793,13 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
     let mut args = args;
     let (start, _) = self::run(app, key).unwrap().pending_agent(path).unwrap();
     append_prompt(&mut args, opening_prompt(app, &key.0, "", Some(start)));
+    let label = start.label.clone();
     let spawn = Spawn { session: key.0.clone(), by: "jam".into(), native: false,
-        board_join: Some(BoardJoin { root: key.0.clone(), label: args["title"].as_str().unwrap_or("agent").into() }), args: args.clone() };
+        board_join: Some(BoardJoin { root: key.0.clone(), label: label.clone() }), args };
     match app.call(HostCall::Spawn(spawn)) {
         Ok(result) => {
             let Some(session) = result["session"].as_str().map(str::to_owned) else { return refuse(app, key, path, "missing session"); };
-            if let Err(reason) = enroll(app, key, path, &session, &args) {
+            if let Err(reason) = enroll(app, key, path, &session, &label) {
                 app.closing.push(session);
                 return refuse(app, key, path, reason);
             }
@@ -819,7 +810,7 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
                 key: key.clone(), path: path.into(), main: start.main.clone(), channel: start.channel.clone(), terminal: false,
             });
             run.set_clock(now_ms());
-            run.started(path, &session, args["model"].as_str().map(str::to_owned), args["effort"].as_str().map(str::to_owned));
+            run.started(path, &session, settings.model, settings.effort);
             report_step(app, key);
             Attempt::Launched
         }
@@ -845,10 +836,13 @@ pub(super) fn policy(app: &Runtime, root: &str) -> Result<(), String> {
 }
 
 fn append_prompt(args: &mut Value, context: Option<String>) {
-    if let Some(text) = context { args["task"] = json!(format!("{}\n\n{text}", args["task"].as_str().unwrap_or_default())); }
+    if let Some(text) = context && let Value::String(task) = &mut args["task"] {
+        task.push_str("\n\n");
+        task.push_str(&text);
+    }
 }
 
-fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<Value, &'static str> {
+fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<(Value, AgentSettings), &'static str> {
     let active = &app.state.runs.active[key];
     let folder = active.run.agent_role_folder(&start.path);
     let definition = start.agent.as_deref().map(|name| active.agents.get(folder, name).ok_or("agent_definition_unavailable")).transpose()?;
@@ -856,14 +850,15 @@ fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<Value, &'static
     let task = opening(start, definition, outcomes);
     let (model, effort) = active.run.start_settings(folder, start);
     if !matches!(start.isolation.as_str(), "shared" | "worktree") { return Err("unknown_isolation"); }
-    Ok(json!({"task":task, "model":model, "isolation":start.isolation, "harness":start.harness,
-        "access":start.access,"title":start.label,"role":start.agent,"effort":effort,"cwd":start.cwd}))
+    let args = json!({"task":task, "model":model, "isolation":start.isolation, "harness":start.harness,
+        "access":start.access,"title":start.label,"role":start.agent,"effort":effort,"cwd":start.cwd});
+    Ok((args, AgentSettings { model, effort }))
 }
 
-fn enroll(app: &mut Runtime, key: &Key, path: &str, session: &str, args: &Value) -> Result<(), &'static str> {
+fn enroll(app: &mut Runtime, key: &Key, path: &str, session: &str, label: &str) -> Result<(), &'static str> {
     let result = (|| {
         let (root, id) = key;
-        join_as(app, root, session, args["title"].as_str().expect("Jam starts have a label"))?;
+        join_as(app, root, session, label)?;
         app.services.boards.set_member_node(root, session, id, path).map_err(|e| e.to_string())?;
         let (start, _) = run(app, key).unwrap().pending_agent(path).unwrap();
         enroll_channels(app, key, path, &start.main, start.channel.as_deref(), &[session.to_owned()])

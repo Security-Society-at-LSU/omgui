@@ -29,56 +29,18 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
         source::agent("report", "Report your findings", &["clear"]) + "description = 'Record the inspection result'\n",
         source::edge("inspect", "ready", "report"),
     ].concat()).unwrap();
-    let loaded = load_source(r#"
-args = { release = "required" }
-
-[[node]]
-id = "review"
-agent = "reviewer"
-description = "Check the draft before publishing"
-prompt = "Review the draft"
-outcomes = ["done", "check"]
-
-[[node]]
-id = "publish"
-harness = "omp"
-prompt = "Publish the draft"
-after = ["review"]
-outcomes = ["done"]
-
-[[node]]
-id = "checks"
-graph = "checks"
-description = "Run an inspection on request"
-
-[[node]]
-id = "collect"
-prompt = "Collect the result"
-for_each = "review.items"
-outcomes = ["done"]
-
-[[node]]
-id = "baseline"
-graph = "checks"
-
-[[node]]
-id = "scan"
-description = "Scan the release"
-run = ["printf", "%s", "{{args.release}}"]
-outcomes = ["done"]
-
-[[node]]
-id = "announce"
-after = ["scan"]
-run = "printf '%s' \"$JAM_RUN\""
-outcomes = ["done"]
-
-[[edge]]
-from = "review"
-on = "check"
-to = "checks"
-max_visits = 2
-"#, &Roots { global, agents: vec!["reviewer".into()], ..Roots::default() }, [("release".into(), "nightly preview".into())].into()).unwrap();
+    let loaded = load_source(&[
+        "args = { release = 'required' }\n".into(),
+        source::agent("review", "Review the draft", &["done", "check"])
+            + "agent = 'reviewer'\ndescription = 'Check the draft before publishing'\n",
+        source::agent("publish", "Publish the draft", &["done"]) + "harness = 'omp'\nafter = ['review']\n",
+        instance("checks", "checks") + "description = 'Run an inspection on request'\n",
+        source::agent("collect", "Collect the result", &["done"]) + "for_each = 'review.items'\n",
+        instance("baseline", "checks"),
+        source::program("scan", "['printf', '%s', '{{args.release}}']", &["done"]) + "description = 'Scan the release'\n",
+        source::program("announce", r#""printf '%s' \"$JAM_RUN\"""#, &["done"]) + "after = ['scan']\n",
+        source::edge("review", "check", "checks") + "max_visits = 2\n",
+    ].concat(), &Roots { global, agents: vec!["reviewer".into()], ..Roots::default() }, [("release".into(), "nightly preview".into())].into()).unwrap();
     let mut run = Run::new("release-run", loaded, 3);
     run.set_clock(1234);
     let exec = |action| match action { Action::Exec(exec) => Some(exec), _ => None };

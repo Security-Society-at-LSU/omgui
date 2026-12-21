@@ -125,11 +125,17 @@ pub struct ProgramNode {
 }
 
 pub fn changed_literal_programs<'a>(old: Option<&'a Graph>, new: &'a Graph) -> impl Iterator<Item = &'a ProgramNode> {
+    let previous = std::sync::LazyLock::new(move || {
+        let mut index = HashMap::new();
+        for node in old.into_iter().flat_map(|graph| &graph.nodes) {
+            index.entry(node.id.as_str()).or_insert(&node.kind);
+        }
+        index
+    });
     new.nodes.iter().filter_map(move |node| {
         let NodeKind::Program(program) = &node.kind else { return None };
         if program.argv.as_ref().is_some_and(|args| args.iter().any(|arg| arg.contains("{{"))) { return None; }
-        let previous = old.and_then(|graph| graph.nodes.iter().find(|old| old.id == node.id));
-        if let Some(Node { kind: NodeKind::Program(previous), .. }) = previous
+        if let Some(NodeKind::Program(previous)) = previous.get(node.id.as_str())
             && program.argv == previous.argv && program.shell == previous.shell
         {
             return None;
@@ -254,27 +260,26 @@ pub struct ConfigInfo {
 
 pub fn list_configs(roots: &Roots) -> Vec<ConfigInfo> {
     let mut configs = BTreeMap::new();
-    for (dir, global) in roots.search_dirs() {
+    for (priority, (dir, global)) in roots.search_dirs().enumerate() {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
-        let mut found: Vec<_> = entries.flatten().filter_map(|entry| {
+        for entry in entries.flatten() {
             let path = entry.path();
-            let name = if path.is_dir() { path.file_name() } else if path.extension().is_some_and(|ext| ext == "toml") { path.file_stem() } else { None };
-            let name = name.and_then(|name| name.to_str()).filter(|name| valid_name(name))?.to_owned();
-            let file = if path.is_dir() { folder_file(dir, &name) } else { path };
-            file.is_file().then_some((name, file))
-        }).collect();
-        found.sort_by_key(|(name, file)| (name.clone(), file.extension().is_none_or(|ext| ext != JAM_EXT)));
-        for (name, path) in found {
-            configs.entry(name.clone()).or_insert_with(|| {
-                let description = std::fs::read_to_string(&path).ok().and_then(|text| {
-                    let doc = DeTable::parse(&text).ok()?;
-                    doc.get_ref().get("description")?.get_ref().as_str().map(str::to_owned)
-                }).unwrap_or_default();
-                ConfigInfo { name, description, path, global }
-            });
+            let bundle = path.is_dir();
+            let name = if bundle { path.file_name() } else if path.extension().is_some_and(|ext| ext == "toml") { path.file_stem() } else { None };
+            let Some(name) = name.and_then(|name| name.to_str()).filter(|name| valid_name(name)) else { continue };
+            if configs.get(name).is_some_and(|(rank, _, _)| *rank < priority || !bundle) { continue; }
+            let name = name.to_owned();
+            let file = if bundle { folder_file(dir, &name) } else { path };
+            if file.is_file() { configs.insert(name, (priority, file, global)); }
         }
     }
-    configs.into_values().collect()
+    configs.into_iter().map(|(name, (_, path, global))| {
+        let description = std::fs::read_to_string(&path).ok().and_then(|text| {
+            let doc = DeTable::parse(&text).ok()?;
+            doc.get_ref().get("description")?.get_ref().as_str().map(str::to_owned)
+        }).unwrap_or_default();
+        ConfigInfo { name, description, path, global }
+    }).collect()
 }
 
 pub fn find(name: &str, roots: &Roots) -> Option<PathBuf> {

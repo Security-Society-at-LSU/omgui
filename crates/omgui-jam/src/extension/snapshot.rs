@@ -118,16 +118,8 @@ struct NodeSnapshot {
     label: String,
     state: &'static str,
     detail: String,
-    definition: Option<Arc<DefinitionSnapshot>>,
+    definition: Option<Arc<DeclaredNode>>,
     runtime: Option<Arc<RuntimeSnapshot>>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum DefinitionSnapshot {
-    Agent { agent: Option<String>, harness: Option<String>, prompt: String, description: Option<String> },
-    Program { argv: Option<Vec<String>>, shell: Option<String>, description: Option<String> },
-    Graph { graph: String, description: Option<String> },
 }
 
 #[derive(Serialize)]
@@ -190,7 +182,7 @@ struct GraphIndex {
 
 #[derive(Deserialize)]
 struct GraphRecord {
-    nodes: Vec<DeclaredNode>,
+    nodes: Vec<Arc<DeclaredNode>>,
     edges: Vec<Edge>,
 }
 
@@ -203,18 +195,29 @@ struct DeclaredNode {
     description: Option<String>,
 }
 
-impl DeclaredNode {
-    fn definition(&self) -> DefinitionSnapshot {
-        let description = self.description.clone();
+impl Serialize for DeclaredNode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut fields = serializer.serialize_map(None)?;
         match &self.kind {
-            KindRecord::Agent { agent, harness, prompt } => DefinitionSnapshot::Agent {
-                agent: agent.clone(), harness: harness.clone(), prompt: prompt.clone(), description,
-            },
-            KindRecord::Program { argv, shell } => DefinitionSnapshot::Program {
-                argv: argv.clone(), shell: shell.clone(), description,
-            },
-            KindRecord::Graph { graph } => DefinitionSnapshot::Graph { graph: graph.clone(), description },
+            KindRecord::Agent { agent, harness, prompt } => {
+                fields.serialize_entry("kind", "agent")?;
+                fields.serialize_entry("agent", agent)?;
+                fields.serialize_entry("harness", harness)?;
+                fields.serialize_entry("prompt", prompt)?;
+            }
+            KindRecord::Program { argv, shell } => {
+                fields.serialize_entry("kind", "program")?;
+                fields.serialize_entry("argv", argv)?;
+                fields.serialize_entry("shell", shell)?;
+            }
+            KindRecord::Graph { graph } => {
+                fields.serialize_entry("kind", "graph")?;
+                fields.serialize_entry("graph", graph)?;
+            }
         }
+        fields.serialize_entry("description", &self.description)?;
+        fields.end()
     }
 }
 
@@ -408,7 +411,7 @@ impl History<'_> {
         let revision = format!("{root}:{seq}");
         if Some(revision.as_str()) == known { return Ok(None); }
         if let Some(app) = live
-            && let Some(run) = runner::keys(app, &root).iter().find_map(|key| runner::run(app, key))
+            && let Some((_, run)) = runner::active_runs(app, &root).next()
         {
             return Ok(Some(program_reviews(&root, &revision, run)));
         }
@@ -566,7 +569,7 @@ fn run_detail(run_store: &RunStore, board: &Board, id: &str) -> Result<Option<Ru
     graph.scope(&loaded.root, "");
     while let Some((prefix, key)) = graph.opened.pop_first() { graph.scope(key, prefix); }
     for row in std::mem::take(&mut graph.rows).into_values().flat_map(BTreeMap::into_values).flatten() {
-        graph.recorded_node(None, row);
+        graph.push_node(&row.path, None, Some(row), None);
     }
     let layout = run_store.layout(root, id).map_err(|error| error.to_string())?;
     let mut positions: BTreeMap<String, (f32, f32)> = layout.as_deref()
@@ -615,35 +618,21 @@ impl GraphProjection<'_> {
             let id = qualify(scope, &node.id);
             let rows = recorded.remove(node.id.as_str()).unwrap_or_default();
             let latest = rows.iter().copied().max_by_key(|row| (row.visit, node_state(row.state).priority));
-            let state = latest.map_or(self.pending, |row| row.state);
-            let (mut workers, mut done) = (0, 0);
-            if let Some(latest) = latest.filter(|row| row.item.is_some()) {
-                for row in rows.iter().filter(|row| row.visit == latest.visit) {
-                    workers += 1;
-                    done += usize::from(matches!(row.state, NodeState::Done | NodeState::Failed | NodeState::Cancelled));
-                }
-            }
-            let definition = Arc::new(node.definition());
-            let (label, detail) = if workers > 0 {
-                (format!("{id}[×{workers}]"), format!("{done}/{workers} done"))
-            } else {
-                (id.clone(), self.detail(Some(&definition), latest))
-            };
-            self.nodes.push(NodeSnapshot {
-                id: id.clone(), label, state: node_state(state).name, detail, definition: Some(Arc::clone(&definition)),
-                runtime: latest.filter(|_| workers == 0).and_then(|row| row.runtime.clone()),
+            let workers = latest.filter(|row| row.item.is_some()).map(|latest| {
+                rows.iter().filter(|row| row.visit == latest.visit).fold((0, 0), |(done, total), row| {
+                    let complete = matches!(row.state, NodeState::Done | NodeState::Failed | NodeState::Cancelled);
+                    (done + usize::from(complete), total + 1)
+                })
             });
+            self.push_node(&id, Some(node), latest, workers);
             for row in rows.iter().filter(|row| row.path != id) {
-                self.recorded_node(Some(&definition), row);
+                self.push_node(&row.path, Some(node), Some(row), None);
             }
-            self.edges.extend(node.after.iter().map(|from| EdgeSnapshot {
-                from: qualify(scope, from), to: id.clone(), label: "after".into(), max_visits: None,
+            let after = node.after.iter().map(|from| (from.as_str(), "after"));
+            let each = node.for_each.as_deref().and_then(|each| each.strip_suffix(".items")).map(|from| (from, "for each"));
+            self.edges.extend(after.chain(each).map(|(from, label)| EdgeSnapshot {
+                from: qualify(scope, from), to: id.clone(), label: label.into(), max_visits: None,
             }));
-            if let Some(from) = node.for_each.as_deref().and_then(|each| each.strip_suffix(".items")) {
-                self.edges.push(EdgeSnapshot {
-                    from: qualify(scope, from), to: id.clone(), label: "for each".into(), max_visits: None,
-                });
-            }
             if let KindRecord::Graph { graph } = &node.kind {
                 let mut opened = false;
                 for row in &rows {
@@ -658,21 +647,24 @@ impl GraphProjection<'_> {
                 }
             }
         }
-        for row in recorded.into_values().flatten() { self.recorded_node(None, row); }
+        for row in recorded.into_values().flatten() { self.push_node(&row.path, None, Some(row), None); }
         self.edges.extend(graph.edges.iter().map(|edge| EdgeSnapshot {
             from: qualify(scope, &edge.from), to: qualify(scope, &edge.to), label: edge.on.clone(), max_visits: edge.max_visits,
         }));
     }
 
-    fn recorded_node(&mut self, definition: Option<&Arc<DefinitionSnapshot>>, row: &NodeRecord) {
-        let detail = self.detail(definition.map(Arc::as_ref), Some(row));
+    fn push_node(&mut self, id: &str, definition: Option<&Arc<DeclaredNode>>, row: Option<&NodeRecord>, workers: Option<(usize, usize)>) {
+        let (label, detail, runtime) = match workers {
+            Some((done, total)) => (format!("{id}[×{total}]"), format!("{done}/{total} done"), None),
+            None => (id.to_owned(), self.detail(definition.map(|node| &node.kind), row), row.and_then(|row| row.runtime.clone())),
+        };
         self.nodes.push(NodeSnapshot {
-            id: row.path.clone(), label: row.path.clone(), state: node_state(row.state).name, detail,
-            definition: definition.cloned(), runtime: row.runtime.clone(),
+            id: id.to_owned(), label, state: node_state(row.map_or(self.pending, |row| row.state)).name,
+            detail, definition: definition.cloned(), runtime,
         });
     }
 
-    fn detail(&self, definition: Option<&DefinitionSnapshot>, row: Option<&NodeRecord>) -> String {
+    fn detail(&self, definition: Option<&KindRecord>, row: Option<&NodeRecord>) -> String {
         if let Some(row) = row {
             if row.waiting.as_deref() == Some("host capacity") {
                 return "Waiting for host capacity".into();
@@ -684,7 +676,7 @@ impl GraphProjection<'_> {
                     if let Some(text) = row.session.as_deref().and_then(|id| self.board.member(id)?.status.as_deref()) {
                         return text.to_owned();
                     }
-                    if matches!(definition, Some(DefinitionSnapshot::Graph { .. }))
+                    if matches!(definition, Some(KindRecord::Graph { .. }))
                         && let Some(children) = self.rows.get(row.path.as_str())
                     {
                         let (done, total) = children.values().flatten().fold((0, 0), |(done, total), row|

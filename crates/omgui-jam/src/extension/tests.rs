@@ -14,6 +14,10 @@ use omgui_ext_api::{SessionEvent, ToolContext};
 use std::{cell::RefCell, collections::VecDeque, path::{Path, PathBuf}};
 use crate::{tests as source, board::Boards, run::{Run, RunStore}};
 
+fn instance(id: &str, graph: &str) -> String {
+    format!("[[node]]\nid = '{id}'\ngraph = '{graph}'\n")
+}
+
 mod jam_access;
 mod jam_actions;
 mod jam_board;
