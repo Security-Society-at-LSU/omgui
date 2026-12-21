@@ -146,16 +146,14 @@ impl Drop for QuotaReservation {
 
 pub(crate) struct ProtocolState {
     pub streams: Arc<PeerQuota>,
-    pub blocking_jobs: Arc<PeerQuota>,
-    pub transfer_memory: Arc<PeerQuota>,
+    folder: Arc<folder::State>,
 }
 
 impl ProtocolState {
     pub fn new(limits: &ResourceLimits) -> Self {
         Self {
             streams: PeerQuota::new(limits.max_streams_per_peer, limits.max_streams_global, "stream"),
-            blocking_jobs: PeerQuota::new(limits.max_blocking_jobs_per_peer, limits.max_blocking_jobs_global, "blocking work"),
-            transfer_memory: PeerQuota::new(limits.max_transfer_bytes_per_peer, limits.max_transfer_bytes_global, "transfer memory"),
+            folder: Arc::new(folder::State::new(limits.clone())),
         }
     }
 }
@@ -236,27 +234,23 @@ impl Protocol {
                 if conn.alpn() != wire::CONTROL {
                     node.peer_connected(peer);
                 }
-                let mut closed = conn.closed_watch();
-                let result = tokio::select! {
-                    biased;
-                    _ = closed.wait_for(|done| *done) => {
-                        let message = match protocol {
-                            Self::Control => "control stream closed",
-                            Self::Session => "session stream closed",
-                            Self::Folder => "folder request cancelled",
-                            Self::Added(_) => "protocol stream closed",
-                        };
-                        Err(omgui_util_api::error::err(Errc::Cancelled, message))
+                let serve = async {
+                    match &protocol {
+                        Self::Control => control::serve(&node, &conn, &mut stream).await,
+                        Self::Session => session::serve(&node, peer, stream).await,
+                        Self::Folder => folder::serve(&node, &conn, &mut stream).await,
+                        Self::Added(added) => extra::serve(&node, peer, stream, added).await,
                     }
-                    result = async {
-                        match &protocol {
-                            Self::Control => control::serve(&node, &conn, &mut stream).await,
-                            Self::Session => session::serve(&node, peer, stream).await,
-                            Self::Folder => folder::serve(&node, &conn, &mut stream).await,
-                            Self::Added(added) => extra::serve(&node, peer, stream, added).await,
-                        }
-                    } => result,
                 };
+                let result = crate::transport::while_connected(conn.closed_watch(), serve).await.unwrap_or_else(|| {
+                    let message = match protocol {
+                        Self::Control => "control stream closed",
+                        Self::Session => "session stream closed",
+                        Self::Folder => "folder request cancelled",
+                        Self::Added(_) => "protocol stream closed",
+                    };
+                    Err(omgui_util_api::error::err(Errc::Cancelled, message))
+                });
                 if let Err(error) = result {
                     tracing::debug!(%peer, %error, "peer stream ended");
                 }

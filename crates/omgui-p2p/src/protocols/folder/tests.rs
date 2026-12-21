@@ -8,8 +8,8 @@ use omgui_session::library::Library;
 use omgui_trust::Narrowing;
 use omgui_trust::{GrantId, GrantSpec, GrantStore, KeySource, NodeIdentity, Resource, Scope};
 use std::path::PathBuf;
-#[cfg(any(target_os = "linux", windows))]
 use std::sync::Mutex;
+use tokio::sync::oneshot::{Receiver, Sender};
 use std::sync::atomic::AtomicI64;
 #[cfg(any(target_os = "linux", windows))]
 use std::time::Duration;
@@ -64,32 +64,36 @@ impl ManualClock {
     fn advance(&self, delta_ms: i64) { self.0.fetch_add(delta_ms, Ordering::AcqRel); }
 }
 
-#[cfg(any(target_os = "linux", windows))]
-struct StageBarrier {
-    reached: tokio::sync::oneshot::Receiver<()>,
-    release: tokio::sync::oneshot::Sender<()>,
-    hook: StageHook,
+struct Signals {
+    entered: Sender<()>,
+    wait: Receiver<()>,
+    done: Sender<()>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn stage_barrier(target: Stage) -> StageBarrier {
-    let (reached_tx, reached) = tokio::sync::oneshot::channel();
-    let (release, release_rx) = tokio::sync::oneshot::channel();
-    let state = Arc::new(Mutex::new(Some((reached_tx, release_rx))));
-    let hook: StageHook = Arc::new(move |stage| {
-        let state = Arc::clone(&state);
-        Box::pin(async move {
-            if stage != target {
-                return;
-            }
-            let pair = state.lock().unwrap().take();
-            if let Some((reached_tx, release_rx)) = pair {
-                let _ = reached_tx.send(());
-                let _ = release_rx.await;
-            }
-        })
-    });
-    StageBarrier { reached, release, hook }
+pub(super) struct Barrier<T> {
+    target: T,
+    signals: Mutex<Option<Signals>>,
+}
+
+impl<T: PartialEq> Barrier<T> {
+    #[cfg(any(target_os = "linux", windows))]
+    fn at(target: T) -> (Arc<Self>, Receiver<()>, Sender<()>, Receiver<()>) {
+        use tokio::sync::oneshot;
+        let (entered, reached) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let (done, finished) = oneshot::channel();
+        let signals = Mutex::new(Some(Signals { entered, wait, done }));
+        (Arc::new(Self { target, signals }), reached, release, finished)
+    }
+
+    pub(super) fn enter(&self, stage: T) -> Option<(Receiver<()>, Sender<()>)> {
+        if stage != self.target {
+            return None;
+        }
+        let Signals { entered, wait, done } = self.signals.lock().unwrap().take()?;
+        let _ = entered.send(());
+        Some((wait, done))
+    }
 }
 
 struct FolderHarness {
@@ -160,12 +164,12 @@ impl FolderHarness {
         self.owner_store.revoke(&self.owner_identity.public_key(), id, self.clock.now()).unwrap();
     }
 
-    async fn open(&self, guest: &GrantService, request: FolderRequest, hooks: Hooks) -> Result<Transfer> {
+    async fn open(&self, guest: &GrantService, request: FolderRequest, state: State) -> Result<Transfer> {
         let (mut client, mut server) = crate::transport::duplex_pair();
         let grants = self.owner_grants.clone();
         let peer = guest.key();
         let (close, closed) = watch::channel(false);
-        let task = tokio::spawn(async move { serve_inner(&grants, peer, &mut server, closed, hooks).await });
+        let task = tokio::spawn(async move { serve_inner(&grants, peer, &mut server, closed, Arc::new(state)).await });
         wire::send(&mut client.send, &request).await.unwrap();
         guest.present(self.owner_identity.public_key(), &mut client).await.unwrap();
         match wire::expect::<FolderReply>(&mut client.recv).await {
@@ -183,9 +187,9 @@ impl FolderHarness {
         FolderRequest { op: op.as_str().into(), folder: self.folder(), path: path.into(), size: size as u64, data: Vec::new() }
     }
 
-    async fn exchange(&self, op: Op, path: &str, upload: &[u8], hooks: Hooks) -> Result<FolderReply> {
+    async fn exchange(&self, op: Op, path: &str, upload: &[u8], state: State) -> Result<FolderReply> {
         let request = self.request(op, path, upload.len());
-        let mut transfer = self.open(&self.guest_grants, request, hooks).await?;
+        let mut transfer = self.open(&self.guest_grants, request, state).await?;
         transfer.upload(upload).await;
         transfer.finish().await
     }
@@ -193,18 +197,18 @@ impl FolderHarness {
 
 #[cfg(any(target_os = "linux", windows))]
 impl FolderHarness {
-    async fn pause(&self, stage: Stage, path: &str, upload: &[u8], mut hooks: Hooks)
-        -> (Transfer, tokio::sync::oneshot::Sender<()>)
+    async fn pause(&self, stage: Stage, path: &str, upload: &[u8], mut state: State)
+        -> (Transfer, Sender<()>)
     {
-        let barrier = stage_barrier(stage);
-        hooks.on_stage = Some(barrier.hook);
+        let (gate, reached, release, _) = Barrier::at(stage);
+        state.on_stage = Some(gate);
         let op = match stage {
             Stage::ListRelease => Op::List,
             Stage::ReadRelease(_) => Op::Read,
             Stage::WriteCommit => Op::Write,
         };
         let request = self.request(op, path, upload.len());
-        let mut transfer = self.open(&self.guest_grants, request, hooks).await.unwrap();
+        let mut transfer = self.open(&self.guest_grants, request, state).await.unwrap();
         transfer.upload(upload).await;
         if let Stage::ReadRelease(n) = stage {
             for _ in 0..n {
@@ -213,12 +217,12 @@ impl FolderHarness {
                 assert!(!chunk.done);
             }
         }
-        barrier.reached.await.unwrap();
-        (transfer, barrier.release)
+        reached.await.unwrap();
+        (transfer, release)
     }
 
     async fn interrupt(&self, stage: Stage, path: &str, upload: &[u8], change: impl FnOnce()) -> Result<FolderReply> {
-        let (transfer, release) = self.pause(stage, path, upload, Hooks::default()).await;
+        let (transfer, release) = self.pause(stage, path, upload, State::default()).await;
         change();
         release.send(()).unwrap();
         transfer.finish().await
@@ -248,16 +252,16 @@ async fn authorized_list_read_and_write_succeed_before_expiry() {
     h.issue(Action::Write, 10_000);
 
     h.clock.set(9_999);
-    let listed = h.exchange(Op::List, "", &[], Hooks::default()).await.unwrap();
+    let listed = h.exchange(Op::List, "", &[], State::default()).await.unwrap();
     assert!(listed.done);
     assert_eq!(listed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["docs", "empty.txt", "notes.txt"]);
 
-    let empty = h.exchange(Op::Read, "empty.txt", &[], Hooks::default()).await.unwrap();
+    let empty = h.exchange(Op::Read, "empty.txt", &[], State::default()).await.unwrap();
     assert!(empty.done);
     assert!(empty.data.is_empty());
 
     let request = h.request(Op::Read, "docs/big.bin", 0);
-    let mut transfer = h.open(&h.guest_grants, request, Hooks::default()).await.unwrap();
+    let mut transfer = h.open(&h.guest_grants, request, State::default()).await.unwrap();
     for chunk in big.chunks(CHUNK).take(2) {
         let reply = wire::expect::<FolderReply>(&mut transfer.client.recv).await.unwrap();
         assert!(!reply.done);
@@ -268,7 +272,7 @@ async fn authorized_list_read_and_write_succeed_before_expiry() {
     assert_eq!(last.data, big[2 * CHUNK..]);
 
     for (path, bytes) in [("sub/copied.bin", big.as_slice()), ("empty_out.txt", &[])] {
-        assert!(h.exchange(Op::Write, path, bytes, Hooks::default()).await.unwrap().done);
+        assert!(h.exchange(Op::Write, path, bytes, State::default()).await.unwrap().done);
         assert_eq!(std::fs::read(h.share_dir.join(path)).unwrap(), bytes);
     }
 }
@@ -328,18 +332,12 @@ async fn write_reports_busy_when_commit_admission_is_exhausted_after_upload() {
     h.issue(Action::Write, 10_000);
     let peer = h.guest_grants.key();
     let blocking_jobs = PeerQuota::new(1, 1, "blocking work");
-    let barrier = stage_barrier(Stage::WriteCommit);
-    let hooks = Hooks { blocking_jobs: Arc::clone(&blocking_jobs), on_stage: Some(barrier.hook), ..Hooks::default() };
-    let (result, _permit) = tokio::join!(
-        h.exchange(Op::Write, "notes.txt", b"updated", hooks),
-        async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), barrier.reached).await.unwrap().unwrap();
-            let permit = blocking_jobs.try_reserve(peer, 1).unwrap();
-            barrier.release.send(()).unwrap();
-            permit
-        },
-    );
-    let err = result.unwrap_err();
+    let state = State { blocking_jobs: blocking_jobs.clone(), ..State::default() };
+    let pause = h.pause(Stage::WriteCommit, "notes.txt", b"updated", state);
+    let (transfer, release) = tokio::time::timeout(Duration::from_secs(5), pause).await.unwrap();
+    let _permit = blocking_jobs.try_reserve(peer, 1).unwrap();
+    release.send(()).unwrap();
+    let err = transfer.finish().await.unwrap_err();
     assert_eq!(err.code, Errc::Rejected);
     assert!(err.message.contains("blocking work"), "{err:?}");
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
@@ -367,7 +365,7 @@ async fn cancellation_aborts_list_and_read_before_data_release() {
     h.issue(Action::Read, 10_000);
 
     for (stage, path) in [(Stage::ListRelease, ""), (Stage::ReadRelease(1), "docs/big.bin")] {
-        let (transfer, release) = h.pause(stage, path, &[], Hooks::default()).await;
+        let (transfer, release) = h.pause(stage, path, &[], State::default()).await;
         transfer.disconnect();
         release.send(()).unwrap();
         transfer.cancelled().await;
@@ -381,28 +379,28 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     h.issue(Action::Write, 10_000);
 
     let request = h.request(Op::Write, "notes.txt", 1024);
-    let mut partial = h.open(&h.guest_grants, request, Hooks::default()).await.unwrap();
+    let mut partial = h.open(&h.guest_grants, request, State::default()).await.unwrap();
     partial.upload(&[b'x'; 256]).await;
     partial.disconnect();
     assert_eq!(partial.server.await.unwrap().unwrap_err().code, Errc::Cancelled);
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
-    let (transfer, release) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", Hooks::default()).await;
+    let (transfer, release) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", State::default()).await;
     transfer.disconnect();
     release.send(()).unwrap();
     transfer.cancelled().await;
     assert!(!h.share_dir.join("new_sub").exists());
 
-    let (mut transfer, _release) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", Hooks::default()).await;
+    let (mut transfer, _release) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", State::default()).await;
     transfer.server.abort();
     assert!(transfer.server.await.unwrap_err().is_cancelled());
     assert!(wire::expect::<FolderReply>(&mut transfer.client.recv).await.is_err());
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
-    let (entered, release, done, on_blocking) = blocking_barrier(BlockingStage::Write);
-    let hooks = Hooks { on_blocking: Some(on_blocking), ..Hooks::default() };
-    let budget = hooks.blocking_jobs.clone();
-    let mut blocked = h.open(&h.guest_grants, h.request(Op::Write, "notes.txt", 1), hooks).await.unwrap();
+    let (on_blocking, entered, release, done) = Barrier::at(BlockingStage::Write);
+    let state = State { on_blocking: Some(on_blocking), ..State::default() };
+    let budget = state.blocking_jobs.clone();
+    let mut blocked = h.open(&h.guest_grants, h.request(Op::Write, "notes.txt", 1), state).await.unwrap();
     blocked.upload(b"x").await;
     entered.await.unwrap();
     blocked.server.abort();
@@ -413,7 +411,7 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
     let request = h.request(Op::Write, "notes.txt", 100);
-    let mut partial = h.open(&h.guest_grants, request, Hooks::default()).await.unwrap();
+    let mut partial = h.open(&h.guest_grants, request, State::default()).await.unwrap();
     partial.upload(b"part").await;
     drop(partial.client.send);
     let reply = wire::expect::<FolderReply>(&mut partial.client.recv).await;
@@ -462,7 +460,7 @@ async fn invalid_openings_are_rejected_before_accepting_an_upload() {
     unknown.op = "invalid".into();
     let oversized = h.request(Op::Write, "notes.txt", MAX_FILE as usize + 1);
     for (request, message) in [(unknown, "unknown folder request"), (oversized, "files over 16 MiB can't be written over the peer link")] {
-        let Err(err) = h.open(&h.guest_grants, request, Hooks::default()).await else {
+        let Err(err) = h.open(&h.guest_grants, request, State::default()).await else {
             panic!("accepted an invalid upload");
         };
         assert_eq!(err.code, Errc::Rejected);
@@ -512,24 +510,6 @@ async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_fold
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn blocking_barrier(target: BlockingStage) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>, BlockingHook) {
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let state = Arc::new(Mutex::new(Some((entered_tx, release_rx, done_tx))));
-    let hook: BlockingHook = Arc::new(move |stage| {
-        if stage != target {
-            return;
-        }
-        let Some((entered_tx, release_rx, done_tx)) = state.lock().unwrap().take() else { return };
-        let _ = entered_tx.send(());
-        let _ = release_rx.recv();
-        let _ = done_tx.send(());
-    });
-    (entered_rx, release_tx, done_rx, hook)
-}
-
-#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn folder_list_enforces_frame_entry_and_byte_caps() {
     let h = FolderHarness::new(1_000);
@@ -540,21 +520,24 @@ async fn folder_list_enforces_frame_entry_and_byte_caps() {
         std::fs::write(sub.join(format!("entry_{i:02}_with_a_longer_name.txt")), b"x").unwrap();
     }
 
-    let budget = PeerQuota::new(1024 * 1024, 2 * 1024 * 1024, "transfer memory");
-    let mut limits = ResourceLimits::default();
+    let mut state = State::new(ResourceLimits {
+        max_transfer_bytes_per_peer: 1024 * 1024,
+        max_transfer_bytes_global: 2 * 1024 * 1024,
+        ..ResourceLimits::default()
+    });
+    let limits = &state.limits;
     for (frame, entries, size, expected) in [
         (128, limits.max_folder_list_entries, limits.max_folder_list_bytes, "frame budget"),
         (1024, 5, limits.max_folder_list_bytes, "entries"),
         (1024, 100, 256, "size limit"),
     ] {
-        limits.max_folder_list_frame_bytes = frame;
-        limits.max_folder_list_entries = entries;
-        limits.max_folder_list_bytes = size;
-        let hooks = Hooks::with_budget(limits.clone(), budget.clone());
-        let err = h.exchange(Op::List, "many", &[], hooks).await.unwrap_err();
+        state.limits.max_folder_list_frame_bytes = frame;
+        state.limits.max_folder_list_entries = entries;
+        state.limits.max_folder_list_bytes = size;
+        let err = h.exchange(Op::List, "many", &[], state.clone()).await.unwrap_err();
         assert_eq!(err.code, Errc::Rejected);
         assert!(err.message.contains(expected), "{err:?}");
-        assert_eq!(budget.used(), (0, 0));
+        assert_eq!(state.transfer_memory.used(), (0, 0));
     }
 }
 
@@ -571,16 +554,16 @@ impl FolderHarness {
         guest
     }
 
-    async fn assert_reader(&self, guest: &GrantService, hooks: Hooks, path: &str, bytes: &[u8]) {
-        let transfer = self.open(guest, self.request(Op::Read, path, 0), hooks).await.unwrap();
+    async fn assert_reader(&self, guest: &GrantService, state: State, path: &str, bytes: &[u8]) {
+        let transfer = self.open(guest, self.request(Op::Read, path, 0), state).await.unwrap();
         assert_eq!(transfer.finish().await.unwrap().data, bytes);
     }
 
-    async fn detach_read(&self, path: &str, mut hooks: Hooks) -> (std::sync::mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>) {
-        let (entered, release, done, blocking_hook) = blocking_barrier(BlockingStage::Read);
-        hooks.on_blocking = Some(blocking_hook);
+    async fn detach_read(&self, path: &str, mut state: State) -> (Sender<()>, Receiver<()>) {
+        let (blocking_hook, entered, release, done) = Barrier::at(BlockingStage::Read);
+        state.on_blocking = Some(blocking_hook);
         let request = self.request(Op::Read, path, 0);
-        let transfer = self.open(&self.guest_grants, request, hooks).await.unwrap();
+        let transfer = self.open(&self.guest_grants, request, state).await.unwrap();
         entered.await.unwrap();
         transfer.disconnect();
         transfer.cancelled().await;
@@ -616,22 +599,21 @@ async fn per_peer_memory_limit_isolates_unrelated_peers_and_reclaims_on_completi
         max_transfer_bytes_global: 1536,
         ..ResourceLimits::default()
     };
-    let budget = PeerQuota::new(limits.max_transfer_bytes_per_peer, limits.max_transfer_bytes_global, "transfer memory");
-
-    let hooks = || Hooks::with_budget(limits.clone(), budget.clone());
-    let (transfer, release) = h.pause(Stage::ReadRelease(0), "a.bin", &[], hooks()).await;
+    let state = State::new(limits);
+    let budget = state.transfer_memory.clone();
+    let (transfer, release) = h.pause(Stage::ReadRelease(0), "a.bin", &[], state.clone()).await;
     assert_eq!(budget.peer_used(&h.guest_grants.key()), 1024);
 
-    let err = h.exchange(Op::Write, "blocked.bin", &[b'x'; 512], hooks()).await.unwrap_err();
+    let err = h.exchange(Op::Write, "blocked.bin", &[b'x'; 512], state.clone()).await.unwrap_err();
     assert_eq!(err.code, Errc::Rejected);
     assert!(err.message.contains("peer"), "{err:?}");
-    h.assert_reader(&guest_b, hooks(), "b.bin", &payload_b).await;
+    h.assert_reader(&guest_b, state.clone(), "b.bin", &payload_b).await;
 
     release.send(()).unwrap();
     assert_eq!(transfer.finish().await.unwrap().data, payload_a);
     assert_eq!(budget.used(), (0, 0));
 
-    h.exchange(Op::Write, "ok.bin", &[b'z'; 512], hooks()).await.unwrap();
+    h.exchange(Op::Write, "ok.bin", &[b'z'; 512], state).await.unwrap();
     assert_eq!(budget.used(), (0, 0));
 }
 
@@ -647,12 +629,12 @@ async fn detached_blocking_work_retains_owned_memory_reservation_until_finish() 
         max_transfer_bytes_global: 2048,
         ..ResourceLimits::default()
     };
-    let budget = PeerQuota::new(limits.max_transfer_bytes_per_peer, limits.max_transfer_bytes_global, "transfer memory");
+    let state = State::new(limits);
+    let budget = state.transfer_memory.clone();
 
-    let (release, done) = h.detach_read("detached.bin", Hooks::with_budget(limits.clone(), budget.clone())).await;
+    let (release, done) = h.detach_read("detached.bin", state.clone()).await;
     assert_eq!(budget.peer_used(&h.guest_grants.key()), 1024);
-    let hooks = Hooks::with_budget(limits, budget.clone());
-    let err = h.exchange(Op::Write, "over.bin", &[b'x'; 128], hooks).await.unwrap_err();
+    let err = h.exchange(Op::Write, "over.bin", &[b'x'; 128], state).await.unwrap_err();
     assert_eq!(err.code, Errc::Rejected);
     assert!(err.message.contains("peer"), "{err:?}");
 
@@ -666,26 +648,25 @@ async fn detached_blocking_work_retains_owned_memory_reservation_until_finish() 
 async fn idle_deadlines_timeout_stalls_but_allow_active_slow_progress() {
     let h = FolderHarness::new(1_000);
     h.issue(Action::Write, 10_000);
-    let mut limits = ResourceLimits {
+    let mut state = State::new(ResourceLimits {
+        max_transfer_bytes_per_peer: 4 * 1024 * 1024,
+        max_transfer_bytes_global: 8 * 1024 * 1024,
         handshake_idle_timeout: Duration::from_millis(60),
         io_idle_timeout: Duration::from_millis(60),
         ..ResourceLimits::default()
-    };
-    let budget = PeerQuota::new(4 * 1024 * 1024, 8 * 1024 * 1024, "transfer memory");
-
-    let hooks = Hooks::with_budget(limits.clone(), budget.clone());
+    });
+    let budget = state.transfer_memory.clone();
     let request = h.request(Op::Write, "stalled.bin", 1024);
-    let mut stalled = h.open(&h.guest_grants, request, hooks).await.unwrap();
+    let mut stalled = h.open(&h.guest_grants, request, state.clone()).await.unwrap();
     stalled.upload(&[b's'; 256]).await;
     assert_eq!(stalled.server.await.unwrap().unwrap_err().code, Errc::Timeout);
     drop(stalled.client);
     assert_eq!(budget.used(), (0, 0));
     assert!(!h.share_dir.join("stalled.bin").exists());
 
-    limits.io_idle_timeout = Duration::from_millis(120);
-    let hooks = Hooks::with_budget(limits, budget.clone());
+    state.limits.io_idle_timeout = Duration::from_millis(120);
     let request = h.request(Op::Write, "paced.bin", 400);
-    let mut paced = h.open(&h.guest_grants, request, hooks).await.unwrap();
+    let mut paced = h.open(&h.guest_grants, request, state).await.unwrap();
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_millis(45)).await;
         paced.upload(&[b'p'; 100]).await;
@@ -702,17 +683,20 @@ async fn detached_blocking_jobs_are_bounded_per_peer_without_starving_unrelated_
     h.issue(Action::Read, 10_000);
 
     let guest_b = h.other_reader();
-    let limits = ResourceLimits::default();
-    let transfer_memory = PeerQuota::new(1024 * 1024, 2 * 1024 * 1024, "transfer memory");
-    let blocking_jobs = PeerQuota::new(1, 2, "blocking work");
-
-    let hooks = Hooks::with_budgets(limits, transfer_memory, blocking_jobs.clone());
-    let (release, done) = h.detach_read("empty.txt", hooks.clone()).await;
+    let state = State::new(ResourceLimits {
+        max_blocking_jobs_per_peer: 1,
+        max_blocking_jobs_global: 2,
+        max_transfer_bytes_per_peer: 1024 * 1024,
+        max_transfer_bytes_global: 2 * 1024 * 1024,
+        ..ResourceLimits::default()
+    });
+    let blocking_jobs = state.blocking_jobs.clone();
+    let (release, done) = h.detach_read("empty.txt", state.clone()).await;
     assert_eq!(blocking_jobs.peer_used(&h.guest_grants.key()), 1);
-    let err = h.exchange(Op::Read, "empty.txt", &[], hooks.clone()).await.unwrap_err();
+    let err = h.exchange(Op::Read, "empty.txt", &[], state.clone()).await.unwrap_err();
     assert_eq!(err.code, Errc::Rejected);
     assert!(err.message.contains("blocking work"), "{err:?}");
-    h.assert_reader(&guest_b, hooks, "notes.txt", b"original").await;
+    h.assert_reader(&guest_b, state, "notes.txt", b"original").await;
 
     release.send(()).unwrap();
     done.await.unwrap();
@@ -730,7 +714,7 @@ async fn unsupported_platform_folder_requests_fail_closed_without_mutating_files
         (Op::Read, "notes.txt", &[]),
         (Op::Write, "blocked.txt", b"denied"),
     ] {
-        let err = h.exchange(op, path, data, Hooks::default()).await.unwrap_err();
+        let err = h.exchange(op, path, data, State::default()).await.unwrap_err();
         assert_eq!(err.code, Errc::Rejected);
         assert!(err.message.contains("only supported on Linux and Windows"), "{err:?}");
     }
@@ -738,25 +722,8 @@ async fn unsupported_platform_folder_requests_fail_closed_without_mutating_files
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 }
 
-impl Default for Hooks {
+impl Default for State {
     fn default() -> Self {
-        let limits = ResourceLimits::default();
-        let transfer_memory = PeerQuota::new(
-            limits.max_transfer_bytes_per_peer,
-            limits.max_transfer_bytes_global,
-            "transfer memory",
-        );
-        Self::with_budget(limits, transfer_memory)
-    }
-}
-
-impl Hooks {
-    fn with_budget(limits: ResourceLimits, transfer_memory: Arc<PeerQuota>) -> Self {
-        let blocking_jobs = PeerQuota::new(
-            limits.max_blocking_jobs_per_peer,
-            limits.max_blocking_jobs_global,
-            "blocking work",
-        );
-        Self::with_budgets(limits, transfer_memory, blocking_jobs)
+        Self::new(ResourceLimits::default())
     }
 }

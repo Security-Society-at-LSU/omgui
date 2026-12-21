@@ -6,12 +6,11 @@ use crate::wire;
 use crate::{NodeConfig, NodeId, protocol};
 use data_encoding::{BASE64, HEXLOWER, HEXLOWER_PERMISSIVE};
 use omgui_net::NetdClient;
-use omgui_util_api::error::{Errc, Error, OrCode, Result};
+use omgui_util_api::error::{Errc, OrCode, Result};
 use omgui_util_api::LockExt;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use tokio::io::{AsyncRead, AsyncWrite};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -41,8 +40,7 @@ fn parse_kind(text: Option<&str>) -> Option<TransportKind> {
     }
 }
 
-pub(crate) type SendHalf = Box<dyn AsyncWrite + Send + Unpin>;
-pub(crate) type RecvHalf = Box<dyn AsyncRead + Send + Unpin>;
+pub(crate) use omgui_net::{BoxReader as RecvHalf, BoxWriter as SendHalf};
 
 pub struct Stream {
     pub send: SendHalf,
@@ -181,7 +179,7 @@ impl Connection {
 
 impl Drop for ConnectionInner {
     fn drop(&mut self) {
-        if !*self.done.borrow() {
+        if !self.done.send_replace(true) {
             spawn_best_effort(close_conn(self.netd.clone(), self.conn_id, 0, Cow::Borrowed("connection handles dropped")));
         }
     }
@@ -203,12 +201,12 @@ fn alpn_text(label: &[u8]) -> Result<&str> {
     std::str::from_utf8(label).or_code(Errc::InvalidArgument)
 }
 
-fn availability(state: &str, reason: &str) -> Availability {
-    match state {
+fn availability(status: &Value) -> Availability {
+    match status["state"].as_str().unwrap_or_default() {
         "off" => Availability::Off("turned off".into()),
         "active" => Availability::Active("announcing and browsing on the LAN".into()),
-        "failed" => Availability::Failed(reason.to_owned()),
-        _ => Availability::Failed(format!("unknown mDNS state {state:?}")),
+        "failed" => Availability::Failed(status["reason"].as_str().unwrap_or_default().to_owned()),
+        state => Availability::Failed(format!("unknown mDNS state {state:?}")),
     }
 }
 
@@ -239,28 +237,49 @@ fn hex16(text: &str) -> Result<[u8; 16]> {
     bytes.try_into().map_err(|_| omgui_util_api::error::err(Errc::Protocol, format!("expected 32 hex characters, got {}", text.len())))
 }
 
-async fn next_stream(inbound: &mut mpsc::Receiver<QueuedStream>, mut done: watch::Receiver<bool>) -> Result<Stream> {
+pub(crate) async fn while_connected<T>(mut done: watch::Receiver<bool>, work: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
         biased;
-        _ = done.wait_for(|closed| *closed) => Err(closed()),
-        stream = inbound.recv() => stream.map(|queued| queued.stream).ok_or_else(closed),
+        _ = done.wait_for(|closed| *closed) => None,
+        result = work => Some(result),
     }
 }
 
-fn closed() -> Error {
-    omgui_util_api::error::err(Errc::Closed, "the connection ended")
+async fn next_stream(inbound: &mut mpsc::Receiver<QueuedStream>, done: watch::Receiver<bool>) -> Result<Stream> {
+    while_connected(done, inbound.recv()).await.flatten().map(|queued| queued.stream)
+        .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the connection ended"))
 }
 
-fn try_reserve_inbound(
-    pending_streams: &Arc<PeerQuota>,
-    link: &Link,
-) -> Option<(QuotaReservation, mpsc::OwnedPermit<QueuedStream>)> {
-    if *link.done.borrow() {
-        return None;
+struct PendingStream {
+    quota: QuotaReservation,
+    slot: mpsc::OwnedPermit<QueuedStream>,
+    done: watch::Receiver<bool>,
+}
+
+impl Link {
+    fn reserve(&self, budget: &Arc<PeerQuota>) -> Option<PendingStream> {
+        if *self.done.borrow() {
+            return None;
+        }
+        Some(PendingStream {
+            slot: self.streams.clone().try_reserve_owned().ok()?,
+            quota: budget.try_reserve(self.peer, 1).ok()?,
+            done: self.done.subscribe(),
+        })
     }
-    let queue_permit = link.streams.clone().try_reserve_owned().ok()?;
-    let pending = pending_streams.try_reserve(link.peer, 1).ok()?;
-    Some((pending, queue_permit))
+}
+
+impl PendingStream {
+    async fn attach(self, timeout: Duration, open: impl Future<Output = Result<(RecvHalf, SendHalf)>>) {
+        match while_connected(self.done, tokio::time::timeout(timeout, open)).await {
+            Some(Ok(Ok((recv, send)))) => {
+                self.slot.send(QueuedStream { stream: Stream { send, recv }, _pending: self.quota });
+            }
+            Some(Ok(Err(error))) => tracing::debug!(%error, "inbound stream pipe failed"),
+            Some(Err(_)) => tracing::debug!("inbound stream pipe attach timed out"),
+            None => {}
+        }
+    }
 }
 
 async fn run_events(
@@ -308,19 +327,11 @@ async fn run_events(
             "p2p.inbound_stream" => {
                 let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
                 let Some(token) = event.data.get("stream_token").and_then(Value::as_str).and_then(|hex| hex16(hex).ok()) else { continue };
-                let slot = state.locked().conns.get(&conn_id).and_then(|link| try_reserve_inbound(&inbound.pending_streams, link));
-                let Some((pending, permit)) = slot else { continue };
+                let slot = state.locked().conns.get(&conn_id).and_then(|link| link.reserve(&inbound.pending_streams));
+                let Some(slot) = slot else { continue };
                 let netd = netd.clone();
                 let timeout = inbound.attach_timeout;
-                tokio::spawn(async move {
-                    match tokio::time::timeout(timeout, netd.open_data_stream(token)).await {
-                        Ok(Ok((recv, send))) => {
-                            let _ = permit.send(QueuedStream { stream: Stream { send, recv }, _pending: pending });
-                        }
-                        Ok(Err(error)) => tracing::debug!(%error, "inbound stream pipe failed"),
-                        Err(_) => tracing::debug!("inbound stream pipe attach timed out"),
-                    }
-                });
+                tokio::spawn(async move { slot.attach(timeout, netd.open_data_stream(token)).await });
             }
             "p2p.conn_closed" => {
                 let Some(conn_id) = event.data.get("conn_id").and_then(Value::as_u64) else { continue };
@@ -343,11 +354,7 @@ async fn run_events(
                 }
             }
             "tsnet.peers_changed" => router.discovered(Discovery::TailscalePeers),
-            "p2p.mdns_status" => {
-                let state = event.data.get("state").and_then(Value::as_str).unwrap_or_default();
-                let reason = event.data.get("reason").and_then(Value::as_str).unwrap_or_default();
-                router.discovered(Discovery::Mdns(availability(state, reason)));
-            }
+            "p2p.mdns_status" => router.discovered(Discovery::Mdns(availability(&event.data))),
             _ => {}
         }
     }
@@ -395,10 +402,7 @@ impl Net {
         let udp = parse_addrs(resp.get("udp"))?;
         let tcp = parse_addr(resp.get("tcp"))?;
         let status = resp.get("mdns_status").ok_or_else(|| protocol("p2p.bind returned no mdns_status"))?;
-        let mdns = availability(
-            status.get("state").and_then(Value::as_str).unwrap_or_default(),
-            status.get("reason").and_then(Value::as_str).unwrap_or_default(),
-        );
+        let mdns = availability(status);
         let state = Arc::new(Mutex::new(ConnState::default()));
         let inbound = InboundBudget {
             conns: PeerQuota::new(options.limits.max_inbound_conns_per_peer, options.limits.max_inbound_conns_global, "inbound connection"),
@@ -496,9 +500,14 @@ mod tests {
         assert!(matches!(futures::poll!(&mut accept), std::task::Poll::Ready(Err(error)) if error.code == Errc::Closed));
     }
 
-    fn dummy_stream() -> Stream {
-        let (a_rx, a_tx) = tokio::io::duplex(1024);
-        Stream { send: Box::new(a_tx), recv: Box::new(a_rx) }
+    fn link(peer: NodeId, done: &watch::Sender<bool>) -> (Link, mpsc::Receiver<QueuedStream>) {
+        let (streams, inbound) = mpsc::channel(INBOUND_QUEUE);
+        (Link { peer, streams, done: done.clone() }, inbound)
+    }
+
+    async fn ready_stream() -> Result<(RecvHalf, SendHalf)> {
+        let Stream { recv, send } = duplex_pair().0;
+        Ok((recv, send))
     }
 
     #[tokio::test]
@@ -507,41 +516,42 @@ mod tests {
         let peer_a = NodeIdentity::generate().unwrap().public_key();
         let peer_b = NodeIdentity::generate().unwrap().public_key();
 
-        let (tx_a1, mut rx_a1) = mpsc::channel(INBOUND_QUEUE);
-        let (tx_a2, mut rx_a2) = mpsc::channel(INBOUND_QUEUE);
-        let (tx_b, mut rx_b) = mpsc::channel(INBOUND_QUEUE);
-        let (done_a, _) = watch::channel(false);
-        let (done_b, _) = watch::channel(false);
+        let done_a = watch::Sender::new(false);
+        let (link_a1, mut rx_a1) = link(peer_a, &done_a);
+        let (link_a2, mut rx_a2) = link(peer_a, &done_a);
+        let (link_b, mut rx_b) = link(peer_b, &watch::Sender::new(false));
+        let timeout = Duration::from_secs(30);
 
-        let link_a1 = Link { peer: peer_a, streams: tx_a1, done: done_a.clone() };
-        let link_a2 = Link { peer: peer_a, streams: tx_a2, done: done_a.clone() };
-        let link_b = Link { peer: peer_b, streams: tx_b, done: done_b };
-
-        let (pending_a1, permit_a1) = try_reserve_inbound(&pending_streams, &link_a1).unwrap();
-        let (pending_a2, permit_a2) = try_reserve_inbound(&pending_streams, &link_a2).unwrap();
-        permit_a2.send(QueuedStream { stream: dummy_stream(), _pending: pending_a2 });
-        assert!(try_reserve_inbound(&pending_streams, &link_a1).is_none());
-        assert!(try_reserve_inbound(&pending_streams, &link_a2).is_none());
+        let pending_a1 = link_a1.reserve(&pending_streams).unwrap();
+        link_a2.reserve(&pending_streams).unwrap().attach(timeout, ready_stream()).await;
+        assert!(link_a1.reserve(&pending_streams).is_none());
+        assert!(link_a2.reserve(&pending_streams).is_none());
         assert_eq!(pending_streams.used(), (2, 1));
 
-        let (pending_b, permit_b) = try_reserve_inbound(&pending_streams, &link_b).unwrap();
-        assert!(try_reserve_inbound(&pending_streams, &link_b).is_none());
+        let pending_b = link_b.reserve(&pending_streams).unwrap();
+        assert!(link_b.reserve(&pending_streams).is_none());
         assert_eq!(pending_streams.used(), (3, 2));
 
-        drop((pending_a1, permit_a1));
+        drop(pending_a1);
         assert_eq!(pending_streams.peer_used(&peer_a), 1);
         drop(rx_a2.recv().await.unwrap());
         assert_eq!(pending_streams.peer_used(&peer_a), 0);
 
-        permit_b.send(QueuedStream { stream: dummy_stream(), _pending: pending_b });
+        pending_b.attach(timeout, ready_stream()).await;
         drop(rx_b.recv().await.unwrap());
         assert!(matches!(rx_a1.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         assert_eq!(pending_streams.used(), (0, 0));
 
-        let (pending, permit) = try_reserve_inbound(&pending_streams, &link_a1).unwrap();
-        permit.send(QueuedStream { stream: dummy_stream(), _pending: pending });
+        link_a1.reserve(&pending_streams).unwrap().attach(timeout, ready_stream()).await;
+        let slot = link_a1.reserve(&pending_streams).unwrap();
+        let mut pending = Box::pin(slot.attach(timeout, std::future::pending()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert_eq!(pending_streams.used(), (2, 1));
         drop(link_a2);
-        assert!(try_reserve_inbound(&pending_streams, &link_a1).is_none());
+        assert!(futures::poll!(&mut pending).is_ready());
+        assert_eq!(pending_streams.used(), (1, 1));
+        assert_eq!(link_a1.streams.capacity(), INBOUND_QUEUE - 1);
+        assert!(link_a1.reserve(&pending_streams).is_none());
         assert!(matches!(next_stream(&mut rx_a1, done_a.subscribe()).await, Err(error) if error.code == Errc::Closed));
         drop(rx_a1);
         assert_eq!(pending_streams.used(), (0, 0));
