@@ -1,4 +1,4 @@
-use super::{policy, Control, Group, Limits, Owner, Protection, Snapshot, TaskBudget, Usage};
+use super::{Control, Group, Limits, Owner, Protection, Snapshot, TaskBudget, Usage, policy::{self, manager}};
 use omgui_util_api::LockExt;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::{fs::{FileExt, MetadataExt}, process::CommandExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -43,63 +43,33 @@ printf '%s\n' "$work"
 read -r shutdown || :
 "#;
 
-static MANAGER: OnceLock<Result<Manager, String>> = OnceLock::new();
-
 pub(super) fn pressure_root() -> Option<&'static Path> {
-    MANAGER.get()?.as_ref().ok().map(|manager| manager.root.as_path())
-}
-
-pub fn init() -> Protection {
-    match MANAGER.get_or_init(|| host_limits().and_then(Manager::start).map_err(|e| format!("Linux cgroup protection unavailable: {e}"))) {
-        Ok(manager) => {
-            super::pressure_status();
-            Protection::Active(manager.live_limits())
-        }
-        Err(reason) => Protection::Unavailable(reason.clone()),
-    }
-}
-
-pub fn shutdown() {
-    if let Some(Ok(manager)) = MANAGER.get() { manager.shutdown(); }
-}
-
-pub fn snapshot() -> Snapshot {
-    match MANAGER.get() {
-        Some(Ok(manager)) => manager.snapshot().unwrap_or_else(|e| Snapshot::unavailable(format!("Can't read Linux workload accounting: {e}"))),
-        Some(Err(reason)) => Snapshot::unavailable(reason),
-        None => Snapshot::default(),
-    }
+    Some(&manager()?.root)
 }
 
 pub fn task_budget() -> Option<TaskBudget> {
-    let Some(Ok(manager)) = MANAGER.get() else { return None; };
+    let manager = manager()?;
     let current = number(&manager.root, "pids.current").ok()?;
     Some(TaskBudget { current, limit: manager.limits.tasks })
 }
 
 pub fn control(id: u64, action: Control) -> io::Result<()> {
-    match MANAGER.get() {
-        Some(Ok(manager)) => manager.control(id, action),
-        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "Linux process protection is not active")),
-    }
+    manager().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "Linux process protection is not active"))?.control(id, action)
 }
 
 pub fn enroll(owner: Owner) -> io::Result<Option<Enrollment>> {
-    match MANAGER.get() {
-        Some(Ok(manager)) => manager.enroll_as(owner, false).map(Some),
-        _ => Ok(None),
-    }
+    manager().map(|m| m.enroll_as(owner, false)).transpose()
 }
 
 pub fn tracked_child(pid: u32) -> Option<Enrollment> {
-    let manager = MANAGER.get()?.as_ref().ok()?;
+    let manager = manager()?;
     let membership = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
     let group = manager.groups.locked().member(&membership)?;
     group.entered();
     Some(group)
 }
 
-struct Manager {
+pub(super) struct Manager {
     root: PathBuf,
     limits: Limits,
     workload_pids: u64,
@@ -177,7 +147,11 @@ impl Enrollment {
 }
 
 impl Manager {
-    fn start(limits: Limits) -> io::Result<Self> {
+    pub(super) const INIT_ERROR: &str = "Linux cgroup protection unavailable";
+    pub(super) const SNAPSHOT_ERROR: &str = "Can't read Linux workload accounting";
+
+    pub(super) fn new() -> io::Result<Self> {
+        let limits = host_limits()?;
         let mut nonce = [0_u8; 8];
         getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
         let scope = format!("{SCOPE_PREFIX}{}-{:016x}.scope", std::process::id(), u64::from_ne_bytes(nonce));
@@ -199,12 +173,12 @@ impl Manager {
         Ok(manager)
     }
 
-    fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         drop(self.keeper.locked().take());
     }
 
-    fn live_limits(&self) -> Limits {
+    pub(super) fn live_limits(&self) -> Limits {
         Limits {
             memory_high: number(&self.root, "memory.high").unwrap_or(self.limits.memory_high),
             memory_max: number(&self.root, "memory.max").unwrap_or(self.limits.memory_max),
@@ -246,7 +220,7 @@ impl Manager {
         Ok(Enrollment(leaf))
     }
 
-    fn snapshot(&self) -> io::Result<Snapshot> {
+    pub(super) fn snapshot(&self) -> io::Result<Snapshot> {
         let total = usage(&self.root)?;
         let groups: Vec<_> = {
             let mut groups = self.groups.locked();

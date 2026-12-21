@@ -7,7 +7,36 @@ use std::process::Command;
 
 #[cfg(any(windows, target_os = "linux"))]
 mod policy {
-    use super::Owner;
+    use super::{Owner, Protection, Snapshot, backend::Manager, pressure_status};
+    use std::sync::OnceLock;
+
+    static MANAGER: OnceLock<Result<Manager, String>> = OnceLock::new();
+
+    pub(super) fn manager() -> Option<&'static Manager> {
+        MANAGER.get()?.as_ref().ok()
+    }
+
+    pub fn init() -> Protection {
+        match MANAGER.get_or_init(|| Manager::new().map_err(|e| format!("{}: {e}", Manager::INIT_ERROR))) {
+            Ok(manager) => {
+                pressure_status();
+                Protection::Active(manager.live_limits())
+            }
+            Err(reason) => Protection::Unavailable(reason.clone()),
+        }
+    }
+
+    pub fn shutdown() {
+        if let Some(manager) = manager() { manager.shutdown(); }
+    }
+
+    pub fn snapshot() -> Snapshot {
+        match MANAGER.get() {
+            Some(Ok(manager)) => manager.snapshot().unwrap_or_else(|e| Snapshot::unavailable(format!("{}: {e}", Manager::SNAPSHOT_ERROR))),
+            Some(Err(reason)) => Snapshot::unavailable(reason),
+            None => Snapshot::default(),
+        }
+    }
 
     pub(super) const MIB: u64 = 1024 * 1024;
     pub(super) const SESSION: u64 = 256 * MIB;
@@ -57,28 +86,13 @@ pub struct Usage {
     pub oom_kills: u64,
 }
 
-pub use backend::{Enrollment, analyzer_admission, control, enroll, init, recent_memory, shutdown, snapshot, task_budget};
+pub use backend::{Enrollment, analyzer_admission, control, enroll, recent_memory, task_budget};
+#[cfg(any(windows, target_os = "linux"))]
+pub use policy::{init, shutdown, snapshot};
+#[cfg(not(any(windows, target_os = "linux")))]
+pub use backend::{init, shutdown, snapshot};
 #[cfg(target_os = "linux")]
 pub use backend::{budget::marker as launch_marker, join_terminal, tracked_child};
-
-pub struct AnalyzerReservation {
-    #[cfg(target_os = "linux")]
-    _reservation: backend::Reservation,
-}
-
-pub fn track_analyzer(mut command: tokio::process::Command) -> io::Result<(Tracked, AnalyzerReservation)> {
-    let owner = Owner::Job("OMP LSP mux".into());
-    #[cfg(target_os = "linux")]
-    {
-        let reservation = backend::reserve_analyzer(command.as_std_mut(), owner)?;
-        Ok((command.into(), AnalyzerReservation { _reservation: reservation }))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let launch = launch::prepare(command.as_std_mut(), owner, true)?;
-        Ok((Tracked { command, launch }, AnalyzerReservation {}))
-    }
-}
 
 mod pressure;
 
@@ -88,7 +102,7 @@ pub use pressure::{
 };
 
 mod launch;
-pub use launch::{Tracked, track, track_tokio};
+pub use launch::{AnalyzerReservation, Tracked, track, track_analyzer, track_tokio};
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]

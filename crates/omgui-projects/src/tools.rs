@@ -75,7 +75,7 @@ struct ReadArgs {
     max_bytes: Option<usize>,
 }
 
-fn search(sessions: &LiveSessions, caller: &str, args: SearchArgs) -> Result<ToolOutput> {
+fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result<ToolOutput> {
     let project = project_of(sessions, caller)?;
     let kind = args.element.as_deref().map(|e| ElementKind::parse(e).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("unknown element `{e}`")))).transpose()?;
     let text = args.query.as_deref().map(str::trim).unwrap_or_default();
@@ -91,10 +91,10 @@ fn search(sessions: &LiveSessions, caller: &str, args: SearchArgs) -> Result<Too
         Some(cursor) => cursor.parse::<usize>().map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, format!("bad cursor `{cursor}`")))?,
         None => 0,
     };
-    let limit = match args.limit {
-        None | Some(0) => 20,
-        Some(n) => n.min(100),
-    };
+    let limit = args.limit.filter(|&n| n != 0).unwrap_or(20).min(100);
+    for value in args.attributes.values_mut().flatten() {
+        *value = value.to_lowercase();
+    }
     let wanted = |id: &String| args.sessions.as_ref().map_or(id != caller, |only| only.contains(id));
     let (mut hits, mut total) = (Vec::new(), 0);
     let mut members = sessions.library.project_members(Some(&project))?;
@@ -132,10 +132,10 @@ fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom
     for (name, want) in &args.attributes {
         if !is_shared_field(node.kind, name, true) { return None }
         let value = node.attr(name)?;
-        if want.as_ref().is_some_and(|want| !strings(value).any(|v| v.to_lowercase().contains(&want.to_lowercase()))) {
+        if let Some(want) = want && !strings(value).any(|v| v.to_lowercase().contains(want)) {
             return None;
         }
-        prefix += &format!("{name}={} ", render_value(value));
+        let _ = write!(prefix, "{name}={} ", render_value(value));
     }
     if needles.is_empty() {
         let text = shared_text(node.kind, &node.attrs, &node.text).trim();

@@ -2,7 +2,7 @@ use super::*;
 use std::time::Instant;
 
 impl Manager {
-    fn fixture(root: &Path, tasks: u64) -> Self {
+    pub(super) fn fixture(root: &Path, tasks: u64) -> Self {
         fs::write(root.join("pids.current"), "0").unwrap();
         Self {
             root: root.into(), limits: Limits { tasks, ..Limits::default() }, workload_pids: 1,

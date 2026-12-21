@@ -1,7 +1,7 @@
-use super::{policy::{self, SESSION, estimate}, Control, Group, Limits, Owner, PressureSignals, PressureState, Protection, Snapshot, TaskBudget, Usage, pressure_status};
+use super::{policy::{self, SESSION, estimate, manager}, Control, Group, Limits, Owner, PressureSignals, PressureState, Protection, Snapshot, TaskBudget, Usage, pressure_status};
 use crate::MemorySample;
 use omgui_util_api::LockExt;
-use std::{collections::BTreeMap, io, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle}, sync::{Arc, Mutex, OnceLock}, time::Instant};
+use std::{collections::BTreeMap, io, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle}, sync::{Arc, Mutex}, time::Instant};
 use windows::{Win32::{Foundation::*, System::{Diagnostics::ToolHelp::*, IO::*, JobObjects::*, Memory::*, ProcessStatus::*, SystemInformation::*, SystemServices::{JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT}, Threading::*}}, core::{BOOL, PWSTR}};
 
 #[path = "history.rs"]
@@ -9,7 +9,6 @@ pub(crate) mod history;
 pub use history::recent_memory;
 
 pub(super) const SUSPENDED: u32 = CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0;
-static MANAGER: OnceLock<Result<Manager, String>> = OnceLock::new();
 
 fn handle(h: &OwnedHandle) -> HANDLE { HANDLE(h.as_raw_handle()) }
 fn own(h: HANDLE) -> OwnedHandle { unsafe { OwnedHandle::from_raw_handle(h.0) } }
@@ -99,7 +98,7 @@ impl Groups {
     }
 }
 
-struct Manager { sampling: Mutex<()>, root: Job, port: OwnedHandle, low: OwnedHandle, limits: Limits, per_job: u64, groups: Mutex<Groups> }
+pub(super) struct Manager { sampling: Mutex<()>, root: Job, port: OwnedHandle, low: OwnedHandle, limits: Limits, per_job: u64, groups: Mutex<Groups> }
 
 fn memory_status() -> io::Result<MEMORYSTATUSEX> {
     let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -108,7 +107,10 @@ fn memory_status() -> io::Result<MEMORYSTATUSEX> {
 }
 
 impl Manager {
-    fn new() -> io::Result<Self> {
+    pub(super) const INIT_ERROR: &str = "Windows Job Object protection unavailable";
+    pub(super) const SNAPSHOT_ERROR: &str = "Windows workload accounting unavailable";
+
+    pub(super) fn new() -> io::Result<Self> {
         let total = memory_status()?.ullTotalPhys;
         let cores = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as u64;
         let mut info = SYSTEM_INFO::default();
@@ -182,7 +184,17 @@ impl Manager {
         Ok(())
     }
 
-    fn snapshot(&self, now: u64) -> io::Result<Snapshot> {
+    pub(super) fn live_limits(&self) -> Limits { self.limits }
+
+    pub(super) fn shutdown(&self) {
+        let mut state = self.groups.locked();
+        state.closed = true;
+        let _ = self.root.kill();
+        state.rows.clear();
+    }
+
+    pub(super) fn snapshot(&self) -> io::Result<Snapshot> {
+        let now = omgui_util_api::time::now_ms() as u64;
         let _sampling = self.sampling.locked();
         let (mut total, jobs) = {
             let mut state = self.groups.locked();
@@ -211,32 +223,6 @@ impl Manager {
         drop(state);
         history::record(samples);
         Ok(Snapshot { protection: Protection::Active(self.limits), total, groups })
-    }
-}
-
-fn manager() -> Option<&'static Manager> { MANAGER.get()?.as_ref().ok() }
-
-pub fn init() -> Protection {
-    match MANAGER.get_or_init(|| Manager::new().map_err(|e| format!("Windows Job Object protection unavailable: {e}"))) {
-        Ok(m) => { pressure_status(); Protection::Active(m.limits) }
-        Err(reason) => Protection::Unavailable(reason.clone()),
-    }
-}
-
-pub fn shutdown() {
-    if let Some(m) = manager() {
-        let mut state = m.groups.locked();
-        state.closed = true;
-        let _ = m.root.kill();
-        state.rows.clear();
-    }
-}
-
-pub fn snapshot() -> Snapshot {
-    match MANAGER.get() {
-        Some(Ok(m)) => m.snapshot(omgui_util_api::time::now_ms() as u64).unwrap_or_else(|e| Snapshot::unavailable(format!("Windows workload accounting unavailable: {e}"))),
-        Some(Err(reason)) => Snapshot::unavailable(reason),
-        None => Snapshot::default(),
     }
 }
 

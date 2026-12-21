@@ -169,7 +169,7 @@ pub(super) mod sampler {
                 #[cfg(target_os = "linux")]
                 super::super::backend::history::sample(unix_ms());
                 #[cfg(windows)]
-                let _ = super::super::backend::snapshot();
+                let _ = super::super::snapshot();
             }
         }) {
             Ok(_) => Mutex::new(initial),
@@ -353,7 +353,6 @@ pub(super) mod sampler {
         watch_recovery: Timer,
         last_sample: Option<Duration>,
         last_oom_count: Option<u64>,
-        last_high_count: Option<u64>,
     }
 
     impl Machine {
@@ -362,11 +361,11 @@ pub(super) mod sampler {
         }
 
         fn update(&mut self, now: Duration, wall_ms: u64, mut signals: PressureSignals, short: bool) {
-            if self.last_sample.replace(now).is_some_and(|last| now - last > MAX_SAMPLE_GAP) {
+            let gap = self.last_sample.replace(now).is_some_and(|last| now - last > MAX_SAMPLE_GAP);
+            if gap {
                 self.host.reset_timers();
                 self.cgroup.reset_timers();
                 self.watch_recovery = Timer::default();
-                self.last_high_count = None;
             }
             let previous_scope = self.status.signals.cgroup_scope;
             let changed_scope = previous_scope != signals.cgroup_scope;
@@ -374,7 +373,6 @@ pub(super) mod sampler {
             if changed_scope {
                 self.cgroup = ScopeTiming::default();
                 self.last_oom_count = None;
-                self.last_high_count = None;
                 self.watch_recovery = Timer::default();
             }
             let cgroup_scope = signals.cgroup_scope;
@@ -382,8 +380,9 @@ pub(super) mod sampler {
             if let Some(count) = signals.cgroup.oom_kill_count {
                 signals.cgroup.oom_kill_delta = self.last_oom_count.replace(count).and_then(|last| count.checked_sub(last));
             }
-            let high_count = signals.cgroup.memory_high_events;
-            signals.cgroup.memory_high_delta = high_count.zip(std::mem::replace(&mut self.last_high_count, high_count))
+            signals.cgroup.memory_high_delta = signals.cgroup.memory_high_events
+                .zip(self.status.signals.cgroup.memory_high_events)
+                .filter(|_| !gap && !changed_scope)
                 .and_then(|(current, previous)| current.checked_sub(previous));
             self.status.sample_seq += 1;
             self.status.sampled_at_unix_ms = Some(wall_ms);
@@ -493,9 +492,8 @@ pub(super) mod sampler {
                 cgroup: readings(5.0, 2.0, 30.0),
                 cgroup_scope: Some(PressureScope::Omgui),
             };
-            for t in 0..=40 {
-                assert_eq!(at(&mut machine, t, signals), if t < 10 { Normal } else { Watch });
-            }
+            during(&mut machine, 0..10, signals, Normal);
+            during(&mut machine, 10..=40, signals, Watch);
         }
 
         #[test]
@@ -535,10 +533,8 @@ pub(super) mod sampler {
             let bad = readings(2.0, 2.0, 3.0);
             let good = readings(0.0, 0.0, 30.0);
             let mut signals = PressureSignals { host: bad, cgroup: bad, cgroup_scope: Some(PressureScope::Omgui) };
-            for t in 0..=10 {
-                at(&mut machine, t, signals);
-            }
-            assert_eq!(machine.status.state, Hold);
+            during(&mut machine, 0..10, signals, Normal);
+            assert_eq!(at(&mut machine, 10, signals), Hold);
             signals.host = good;
             during(&mut machine, 11..=45, signals, Hold);
             signals.cgroup = good;

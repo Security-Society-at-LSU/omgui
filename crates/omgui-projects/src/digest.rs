@@ -22,7 +22,7 @@ pub(crate) struct Digest {
 }
 
 pub(crate) fn digest_node(dom: &Dom) -> Option<(&Node, DigestState)> {
-    let node = dom.children_of_kind(dom.root()?.id, K::Digest).last()?;
+    let node = dom.root()?.children.iter().rev().filter_map(|id| dom.get(*id)).find(|n| n.kind == K::Digest)?;
     let uint = |name| node.int_attr(name).unwrap_or(0).max(0) as u64;
     let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(attr::SOURCE_SEQ).saturating_add(uint(OWN_PATCHES));
     Some((node, if stale { DigestState::Stale } else { DigestState::Fresh }))
@@ -81,7 +81,7 @@ Every key is required; use [] when there is nothing. Pointers must be labels tha
 
 pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
     let root = dom.root();
-    let turns: Vec<&Node> = root.map(|r| dom.children_of_kind(r.id, K::Turn).collect()).unwrap_or_default();
+    let turns: Vec<_> = root.into_iter().flat_map(|r| dom.children_of_kind(r.id, K::Turn)).map(|turn| turn.id).collect();
     let (Some(root), false) = (root, turns.is_empty()) else { return Err(omgui_util_api::error::err(Errc::InvalidArgument, "the session has no turns to digest")) };
     let mut text = String::from("\n# Session\n");
     if let Some(title) = root.str_attr(attr::TITLE) {
@@ -93,8 +93,8 @@ pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
     }
     let mut sections: Vec<String> = Vec::new();
     let mut used = 0;
-    for (age, (i, turn)) in turns.iter().enumerate().rev().enumerate() {
-        let section = render_turn(dom, turn, i + 1, age < FULL_TURNS);
+    for (i, &turn) in turns.iter().enumerate().rev() {
+        let section = render_turn(dom, turn, i + 1, turns.len() - i <= FULL_TURNS);
         let room = MAX_CHARS.saturating_sub(used);
         if section.len() > room {
             if sections.is_empty() {
@@ -111,7 +111,7 @@ pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
         let _ = writeln!(text, "[{omitted} earlier turns omitted]");
     }
     sections.iter().rev().for_each(|s| text.push_str(s));
-    Ok((text, turns.into_iter().map(|t| t.id).collect()))
+    Ok((text, turns))
 }
 
 fn clip_marked(s: &str, max: usize) -> String {
@@ -133,11 +133,11 @@ fn render_open_items(dom: &Dom, out: &mut String) {
     }
 }
 
-fn render_turn(dom: &Dom, turn: &Node, label: usize, full: bool) -> String {
+fn render_turn(dom: &Dom, turn: NodeId, label: usize, full: bool) -> String {
     let mut out = format!("\n### T{label}{}\n", if full { "" } else { " (abbreviated)" });
     let message_chars = if full { MESSAGE_CHARS } else { BRIEF_CHARS };
-    let mut tools: Vec<String> = Vec::new();
-    for node in dom.children(turn.id) {
+    let mut tools = String::new();
+    for node in dom.children(turn) {
         match node.kind {
             K::Message if node.is_thinking() => {}
             K::Message => {
@@ -148,26 +148,26 @@ fn render_turn(dom: &Dom, turn: &Node, label: usize, full: bool) -> String {
                 };
                 let _ = writeln!(out, "{who}: {}", clip_marked(node.text.trim(), message_chars));
             }
-            K::Call if full => render_call(dom, node, &mut out),
             K::Call => {
-                let tool = node.str_attr(attr::TOOL).unwrap_or("tool");
-                tools.push(node.str_attr(attr::TITLE).map_or_else(|| tool.to_owned(), |t| format!("{tool} ({})", clip(t, 80))));
+                let target = if full { &mut out } else { &mut tools };
+                target.push_str(if full { "Tool " } else if target.is_empty() { "Tools: " } else { ", " });
+                target.push_str(node.str_attr(attr::TOOL).unwrap_or("tool"));
+                if let Some(title) = node.str_attr(attr::TITLE) {
+                    let _ = write!(target, " ({})", clip(title, if full { 120 } else { 80 }));
+                }
+                if full { render_call_details(dom, node, target); }
             }
             K::Decision => render_decision(node, message_chars, &mut out),
             _ => {}
         }
     }
     if !tools.is_empty() {
-        let _ = writeln!(out, "Tools: {}", tools.join(", "));
+        let _ = writeln!(out, "{tools}");
     }
     out
 }
 
-fn render_call(dom: &Dom, call: &Node, out: &mut String) {
-    let _ = write!(out, "Tool {}", call.str_attr(attr::TOOL).unwrap_or("tool"));
-    if let Some(title) = call.str_attr(attr::TITLE) {
-        let _ = write!(out, " ({})", clip(title, 120));
-    }
+fn render_call_details(dom: &Dom, call: &Node, out: &mut String) {
     if call.str_attr(attr::STATUS).and_then(CallStatus::parse) == Some(CallStatus::Error) {
         out.push_str(" [error]");
     }

@@ -1,4 +1,4 @@
-use super::{CGROUP, Groups, MANAGER, Manager, Owner, field, number};
+use super::{CGROUP, Groups, Manager, Owner, field, manager, number};
 use crate::{PressureState, PressureStatus, pressure_status};
 use omgui_util_api::LockExt;
 use std::{fs, io, os::unix::{fs::FileExt, io::AsRawFd}, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, LazyLock}, time::Duration};
@@ -148,7 +148,7 @@ fn untracked(reserve: bool) -> io::Result<Reservation> {
 }
 
 pub fn analyzer_admission() -> io::Result<()> {
-    if let Some(Ok(manager)) = MANAGER.get() {
+    if let Some(manager) = manager() {
         let status = pressure_status();
         manager.admit(&mut manager.groups.locked(), &Owner::Job(String::new()), true, status)
     } else {
@@ -157,7 +157,7 @@ pub fn analyzer_admission() -> io::Result<()> {
 }
 
 pub(crate) fn reserve_analyzer(command: &mut Command, owner: Owner) -> io::Result<Reservation> {
-    if let Some(Ok(manager)) = MANAGER.get() {
+    if let Some(manager) = manager() {
         manager.enroll_as(owner, true)?.attach(command)?;
         Ok(Reservation(0))
     } else {
@@ -168,13 +168,13 @@ pub(crate) fn reserve_analyzer(command: &mut Command, owner: Owner) -> io::Resul
 static MARKER: LazyLock<Option<fs::File>> = LazyLock::new(|| tempfile::tempfile().ok());
 
 pub fn marker() -> Option<PathBuf> {
-    MANAGER.get()?.as_ref().ok()?;
+    manager()?;
     let file = MARKER.as_ref()?;
     Some(PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())))
 }
 
 pub(crate) fn publish(status: PressureStatus, index_short: bool) {
-    if MANAGER.get().is_some_and(Result::is_ok) && let Some(file) = MARKER.as_ref() {
+    if manager().is_some() && let Some(file) = MARKER.as_ref() {
         let decision = if !status.enforce { b'Y' } else if status.state == PressureState::Hold { b'H' }
             else if index_short { b'L' } else { b'Y' };
         let _ = file.write_at(&[decision], 0);
@@ -182,7 +182,7 @@ pub(crate) fn publish(status: PressureStatus, index_short: bool) {
 }
 
 pub(crate) fn sample(enforce: bool, current: Option<&Path>) -> (bool, bool) {
-    let available = if let Some(Ok(manager)) = MANAGER.get() {
+    let available = if let Some(manager) = manager() {
         if manager.stopped.load(std::sync::atomic::Ordering::Relaxed) { return (false, false); }
         let mut groups = manager.groups.locked();
         groups.reap();
@@ -216,10 +216,9 @@ mod tests {
         let gb = 1024 * MIB;
         fs::write(root.join("memory.max"), (12 * gb).to_string()).unwrap();
         fs::write(root.join("memory.high"), (10 * gb).to_string()).unwrap();
-        let manager = Manager {
-            root: root.to_owned(), limits: super::super::Limits { tasks: 64, memory_max: 28 * gb, ..Default::default() },
-            keeper: Mutex::default(), stopped: Arc::default(), groups: Mutex::default(), workload_pids: 16,
-        };
+        let mut manager = Manager::fixture(root, 64);
+        manager.limits.memory_max = 28 * gb;
+        manager.workload_pids = 16;
         let mut groups = Groups::default();
         let mut low = Room::new(32 * gb, 3 * gb);
         manager.adapt(&mut groups, &mut low, 8 * gb, true).unwrap();

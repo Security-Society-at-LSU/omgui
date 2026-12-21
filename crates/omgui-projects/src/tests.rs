@@ -160,6 +160,8 @@ async fn tools_search_and_read_the_callers_project() {
     add(&a, Some(call_id), K::Input, vec![], "cargo test -p net");
     add(&a, Some(call_id), K::Result, vec![], "ok: 12 passed");
     add(&a, None, K::Todo, vec![(attr::STATE, "pending".into())], "write docs");
+    let prompt = a.with_dom(|dom| build_prompt(dom).unwrap().0);
+    assert!(prompt.contains("Tool bash\n  input: cargo test -p net\n  result: ok: 12 passed\n"));
     let b = open(&env, "b", Some("omgui"), "/w", 200);
     turn(&b, "Theme the sidebar", "Dark tokens done.", 210);
     digest(&b, "Themed the sidebar with dark tokens.");

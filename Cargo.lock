@@ -3990,6 +3990,7 @@ dependencies = [
  "omgui-tools",
  "omgui-tools-api",
  "omgui-util-api",
+ "percent-encoding",
  "schemars",
  "serde",
  "serde_json",

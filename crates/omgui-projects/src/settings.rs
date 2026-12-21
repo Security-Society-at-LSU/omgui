@@ -1,6 +1,7 @@
 use crate::model::{Notes, ProjectSettings};
 use omgui_util_api::error::{Context, Errc, Error, Result};
 use omgui_fs::Snapshot;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -75,15 +76,12 @@ impl FileSettingsStore {
     pub fn in_data_dir(data: &Path) -> Self { Self::new(data.join("projects")) }
 
     fn file(&self, project: &str, suffix: &str) -> PathBuf {
-        let keep = |b: u8| b.is_ascii_alphanumeric() || b"-_".contains(&b);
-        let name: String = project.bytes().map(|b| if keep(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
-        self.dir.join(name + suffix)
+        const ESCAPE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+        self.dir.join(format!("{}{suffix}", utf8_percent_encode(project, ESCAPE)))
     }
 
     pub fn load(&self, project: &str) -> Result<ProjectSettings> {
-        let path = self.file(project, SETTINGS);
-        let settings: ProjectSettings = omgui_fs::read_json(&path)?.unwrap_or_default();
-        Ok(settings)
+        Ok(omgui_fs::read_json(&self.file(project, SETTINGS))?.unwrap_or_default())
     }
 
     pub(crate) fn save(&self, project: &str, settings: &ProjectSettings) -> Result<()> {
@@ -106,10 +104,11 @@ impl FileSettingsStore {
             let file = entry.file_name();
             let Some(filename) = file.to_str() else { continue };
             let suffix = if include_notes && filename.ends_with(NOTES) { NOTES } else { SETTINGS };
-            let Some(name) = filename.strip_suffix(suffix).and_then(decode_name) else { continue };
+            let Some(stem) = filename.strip_suffix(suffix) else { continue };
+            let Ok(name) = percent_decode_str(stem).decode_utf8() else { continue };
             if self.file(&name, suffix).file_name() == Some(file.as_os_str()) {
                 let kind = entry.file_type()?;
-                if kind.is_file() || (suffix == NOTES && kind.is_symlink()) { names.insert(name); }
+                if kind.is_file() || (suffix == NOTES && kind.is_symlink()) { names.insert(name.into_owned()); }
             }
         }
         Ok(names)
@@ -280,20 +279,6 @@ impl FileSettingsStore {
         seen.save_checked(text.as_bytes())?;
         Ok(seen)
     }
-}
-
-fn decode_name(stem: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(stem.len());
-    let mut bytes = stem.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
-        } else {
-            out.push(byte);
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
