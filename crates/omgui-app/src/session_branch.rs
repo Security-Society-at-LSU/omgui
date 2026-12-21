@@ -30,8 +30,8 @@ impl Application {
         let id = config.session_id.clone();
         let saved = launch_from.and_then(|_| crate::session_controls::launch_approval(&config));
         self.launch_with(&id, async {
-            self.stage_branch(harness, &mut config, false).await;
-            self.stage_btw_events(harness, &mut config);
+            self.prepare_branch(harness, &mut config).await;
+            self.stage_hooks(harness, &mut config, true);
             let running = omgui_session::fork(adapter.as_ref(), self.library(), source, config).await?;
             if let Some(pref) = saved {
                 let admission = self.library().live(&id).ok_or_else(no_harness)
@@ -42,12 +42,9 @@ impl Application {
         }).await
     }
 
-    async fn stage_branch(&self, harness: &str, config: &mut SessionConfig, prepared: bool) {
-        if !prepared {
-            self.add_project_context(config).await;
-            if !config.app_plan { self.prepare_interop(harness, config); }
-        }
-        self.stage_turn_hooks(harness, config);
+    async fn prepare_branch(&self, harness: &str, config: &mut SessionConfig) {
+        self.add_project_context(config).await;
+        if !config.app_plan { self.prepare_interop(harness, config); }
     }
 
     pub async fn compact(&self, id: &str, mut next: SessionConfig, instructions: Option<&str>) -> Result<Option<Arc<dyn HarnessSession>>> {
@@ -82,7 +79,8 @@ impl Application {
             return fail(Errc::AlreadyExists, "The successor session already exists");
         }
         let running = self.launch_with(&next_id, async {
-            self.stage_branch(running.harness(), &mut request.next, prepared).await;
+            if !prepared { self.prepare_branch(running.harness(), &mut request.next).await; }
+            self.stage_turn_hooks(running.harness(), &mut request.next);
             omgui_session::compact(adapter.as_ref(), self.library(), &summarize, request).await?
                 .map(Arc::from).ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "Compaction didn't create a successor"))
         }).await?;

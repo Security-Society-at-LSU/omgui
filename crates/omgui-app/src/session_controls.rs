@@ -23,24 +23,15 @@ const ROLE_NOTE: &str = "x-omgui-host-next-role-note";
 
 use omgui_harness_api::workspace::{Controls, LaunchChoices, ModelChoice, RoleModel, Selection};
 
-struct ModelPick { model: String, role: Option<String>, effort: Option<String> }
+fn pending_model(root: &Node) -> Option<(RoleModel, Option<String>)> {
+    let [model, role, effort] = root.attr(NEXT_MODEL)?.as_list()? else { return None };
+    let optional = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    Some((RoleModel { model: model.as_str()?.to_owned(), effort: optional(effort) }, optional(role)))
+}
 
-impl ModelPick {
-    fn read(root: &Node) -> Option<Self> {
-        let [model, role, effort] = root.attr(NEXT_MODEL)?.as_list()? else { return None; };
-        let optional = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        Some(Self { model: model.as_str()?.to_owned(), role: optional(role), effort: optional(effort) })
-    }
-
-    fn record(self) -> Value {
-        Value::List(vec![self.model.into(), self.role.unwrap_or_default().into(), self.effort.unwrap_or_default().into()])
-    }
-
-    fn apply(self, config: &mut SessionConfig) {
-        config.model = Some(self.model);
-        config.model_role = self.role;
-        config.effort = self.effort;
-    }
+fn next_model(root: &Node, pick: RoleModel, role: Option<String>) -> Draft {
+    let record = Value::List(vec![pick.model.into(), role.unwrap_or_default().into(), pick.effort.unwrap_or_default().into()]);
+    Draft::set(root.id, NEXT_MODEL, record)
 }
 
 fn check_choice(name: &str, value: &str, limit: usize) -> Result<()> {
@@ -190,7 +181,7 @@ impl Application {
             } else {
                 let (roles, project_default) = omp_roles(&launch, Some(&config.cwd), true, None).await?;
                 match config.model_role.as_deref().or(project_default.then_some("default")) {
-                    Some(role) => Some(role_pick(&roles, role.to_owned())?.model),
+                    Some(role) => Some(role_pick(&roles, role)?.model),
                     None => omp.session_model().await?.0,
                 }
             };
@@ -213,12 +204,16 @@ impl Application {
     }
 
     pub(super) async fn resolve_launch_role(&self, harness: &str, config: &mut SessionConfig) -> Result<()> {
-        let Some(role) = config.model_role.clone().filter(|_| config.model.is_none() && harness == OMP) else { return Ok(()); };
+        let Some(role) = config.model_role.as_ref().filter(|_| config.model.is_none()) else { return Ok(()) };
+        if config.executable.is_none() {
+            config.executable = self.config().load_shared()?.harness.executables.get(harness).cloned();
+        }
+        if harness != OMP { return Ok(()); }
         let launch = omp_launch(config.executable.clone());
         let (roles, _) = omp_roles(&launch, Some(&config.cwd), true, None).await?;
-        let mut pick = role_pick(&roles, role)?;
-        if config.effort.is_some() { pick.effort = config.effort.take(); }
-        pick.apply(config);
+        let pick = role_pick(&roles, role)?;
+        config.model = Some(pick.model);
+        if config.effort.is_none() { config.effort = pick.effort; }
         Ok(())
     }
 
@@ -244,10 +239,10 @@ impl Application {
                 project_access(reg.adapter.as_ref(), permissions, live_effective, bound, dom, pref)
             }).filter(|mode| !mode.is_empty());
             let read = |name| root.and_then(|root| root.str_attr(name)).filter(|s| !s.is_empty()).map(str::to_owned);
-            let pending = root.and_then(ModelPick::read);
+            let pending = root.and_then(pending_model);
             let model_pending = pending.is_some();
             let (model, role, effort) = match pending {
-                Some(pick) => (Some(pick.model), pick.role, pick.effort),
+                Some((pick, role)) => (Some(pick.model), role, pick.effort),
                 None => (read(attr::MODEL), read(attr::MODEL_ROLE), read(attr::EFFORT)),
             };
             let mode = root.and_then(|root| root.str_attr(attr::MODE)).and_then(SessionMode::parse).unwrap_or(SessionMode::Normal);
@@ -384,7 +379,7 @@ impl Application {
                         clear_if_set(writer.as_ref(), root, attr::MODEL_ROLE)?;
                         clear_if_set(writer.as_ref(), root, ROLE_NOTE)?;
                     }
-                    None => writer.commit(Draft::set(root.id, NEXT_MODEL, ModelPick { model, role: None, effort: None }.record())).map(drop)?,
+                    None => writer.commit(next_model(root, RoleModel { model, effort: None }, None)).map(drop)?,
                 }
             }
             Selection::Role(role) => {
@@ -400,7 +395,7 @@ impl Application {
                         writer.commit(Draft::set(root.id, ROLE_NOTE, role))?;
                         return Ok(picked.effort_error);
                     }
-                    None => writer.commit(Draft::set(root.id, NEXT_MODEL, role_pick(&roles, role)?.record())).map(drop)?,
+                    None => writer.commit(next_model(root, role_pick(&roles, &role)?, Some(role))).map(drop)?,
                 }
             }
             Selection::Goal(_) | Selection::PauseGoal | Selection::ResumeGoal => {
@@ -447,9 +442,9 @@ fn assignment<'a>(roles: &'a [RoleAssignment], role: &str) -> Result<&'a RoleAss
     roles.iter().find(|assignment| assignment.role == role).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("OMP has no configured model role {role}")))
 }
 
-fn role_pick(roles: &[RoleAssignment], role: String) -> Result<ModelPick> {
-    let candidate = assignment(roles, &role)?.candidates.first().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("No model is assigned to role {role}")))?;
-    Ok(ModelPick { model: omgui_session::model_of(candidate)?.to_owned(), role: Some(role), effort: candidate.thinking().map(str::to_owned) })
+fn role_pick(roles: &[RoleAssignment], role: &str) -> Result<RoleModel> {
+    let candidate = assignment(roles, role)?.candidates.first().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("No model is assigned to role {role}")))?;
+    Ok(RoleModel { model: omgui_session::model_of(candidate)?.to_owned(), effort: candidate.thinking().map(str::to_owned) })
 }
 
 fn clear_if_set(sink: &dyn PatchSink, root: &Node, name: &str) -> Result<()> {
@@ -476,8 +471,10 @@ pub(super) fn approval_preference(config: &SessionConfig) -> Option<ApprovalPref
 
 pub(super) fn apply_pending_model(config: &mut SessionConfig, dom: &Dom) -> bool {
     if config.model.is_some() { return false; }
-    let Some(pick) = dom.root().and_then(ModelPick::read) else { return false; };
-    pick.apply(config);
+    let Some((pick, role)) = dom.root().and_then(pending_model) else { return false };
+    config.model = Some(pick.model);
+    config.model_role = role;
+    config.effort = pick.effort;
     true
 }
 

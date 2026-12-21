@@ -6,7 +6,7 @@ use omgui_core_api::session::turn_prompt;
 use omgui_session_view::session::SessionSummary;
 use omgui_session_view::session_activity::{ChildSessionState, SessionActivitySnapshot, can_stop_job, job_detached, project_session_activity};
 use omgui_session_view::session_tree::{SessionTreeSnapshot, TreeSessionInfo, TreeTurn, collect_family_ids, project_session_tree};
-use omgui_harness_api::{BtwRecord, Feature, SessionEvent, SessionState};
+use omgui_harness_api::{BtwRecord, Feature, SessionEvent};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{Dom, JobKind, attr};
 use omgui_core_api::NodeId;
@@ -133,11 +133,10 @@ impl Application {
 
     pub fn session_activity(&self, id: &str) -> Result<SessionActivitySnapshot> {
         let dom = self.snapshot(id)?;
-        let running = |id: &str| self.binding(id).filter(|h| h.state() != SessionState::Closed);
-        let parent_live = running(id).is_some();
+        let parent_live = self.binding(id).is_some();
         Ok(project_session_activity(id, &dom, parent_live, now_ms(), |child_id| {
             let open_local = self.library().live(child_id).is_some() && self.is_active_child(id, child_id);
-            let child_state = match running(child_id) {
+            let child_state = match self.binding(child_id) {
                 Some(h) if h.has_pending_input() || self.read_activity(child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) => ChildSessionState::Busy,
                 Some(_) => ChildSessionState::Idle,
                 _ if self.starting_delegation(child_id) => ChildSessionState::Starting,
@@ -335,7 +334,7 @@ mod tests {
     use omgui_bus::{JournalOptions, Store};
     use omgui_bus_api::NodeKey;
     use omgui_harness_runtime::Adapter;
-    use omgui_harness_api::{Answer, Capabilities, Prompt};
+    use omgui_harness_api::{Answer, Capabilities, Prompt, SessionState};
     use omgui_core_api::writer::DomWriter;
     use omgui_core_api::{Draft, PatchSink};
     use tokio::sync::{Notify, mpsc::UnboundedSender};

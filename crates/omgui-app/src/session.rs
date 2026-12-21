@@ -305,22 +305,39 @@ impl Application {
         Ok(OpenSession { live, dom, recovery })
     }
 
-    async fn admit_delegated(&self, adapter: &Arc<dyn Adapter>, access: AccessLevel, cwd: &std::path::Path) -> Result<Option<String>> {
+    async fn admit_delegated(&self, adapter: &dyn Adapter, config: &mut SessionConfig, recorded: Option<&Node>) -> Result<()> {
+        let saved = recorded.and_then(session_controls::permission_ceiling);
+        let Some(access) = config.delegated_access.or(saved) else { return Ok(()) };
+        Errc::InvalidArgument.reject_if(saved.is_some_and(|ceiling| access > ceiling), "access_escalation_denied")?;
+        if recorded.is_none() && let Some(reason) = adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
+        let cwd = recorded.and_then(|root| root.str_attr(attr::CWD)).filter(|path| !path.is_empty())
+            .map(std::path::Path::new).unwrap_or(&config.cwd);
         let harness = adapter.harness();
-        let config = self.config().load()?;
-        if !config.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
+        let settings = self.config().load_shared()?;
+        if !settings.interop.target(harness) { return fail(Errc::PermissionDenied, "target_disabled"); }
         if matches!(harness, "claude-code" | "codex" | "opencode") && !adapter.launch_review(cwd)?.is_empty() {
             return fail(Errc::PermissionDenied, "launch_review_required: start a new delegation to review repository startup files");
         }
         if !adapter.delegation_support().supports_any(true) { adapter.availability().await; }
         let support = adapter.delegation_support();
-        let setting = config.interop.allow_unverified_levels(harness);
-        crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map(|(_, caveat)| caveat).map_err(|code| {
+        let setting = settings.interop.allow_unverified_levels(harness);
+        let (_, caveat) = crate::delegation::select_level(&support, harness, setting, Some(access), AccessLevel::Full).map_err(|code| {
             match adapter.delegation_reason() {
                 Some(reason) if code == "target_access_unsupported" => omgui_util_api::error::err(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
                 _ => omgui_util_api::error::err(if code == "access_escalation_denied" { Errc::InvalidArgument } else { Errc::Unsupported }, code),
             }
-        })
+        })?;
+        if let Some(root) = recorded {
+            let old = root.str_attr(attr::DELEGATED_ACCESS_CAVEAT);
+            if caveat.as_deref() != old && !crate::delegation::legacy_agy_ask_caveat(harness, access, old, caveat.as_deref()) {
+                return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
+            }
+            if let Some(reason) = adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
+        }
+        config.delegated_access = Some(access);
+        config.allow_unverified = caveat.is_some();
+        config.delegated_caveat = caveat;
+        Ok(())
     }
 
     pub(super) async fn ensure_native_interop(&self, harness: &str, config: &mut SessionConfig) -> Result<()> {
@@ -330,7 +347,7 @@ impl Application {
             config.app_plan = true;
             return Ok(());
         }
-        let inject = self.config().load()?.interop.inject(harness);
+        let inject = self.config().load_shared()?.interop.inject(harness);
         if config.delegated_access.is_none() && inject { adapter.ensure_capabilities().await; }
         let caps = adapter.capabilities();
         if inject && adapter.caller_restriction().is_none()
@@ -361,28 +378,19 @@ impl Application {
             config.host_tools.clear();
             config.mcp_servers.clear();
         }
-        self.stage_turn_hooks(harness, config);
-        self.stage_btw_events(harness, config);
+        self.stage_hooks(harness, config, true);
         let sink = Arc::new(BindingSink { writer: writer.clone(), retired: Mutex::new(false) });
         ManagedLaunch { ordinary, sink }
     }
 
     pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
         let mut saved_approval = session_controls::launch_approval(&config);
-        if config.model.is_none() && config.model_role.is_some() && config.executable.is_none() {
-            config.executable = self.config().load()?.harness.executables.remove(harness);
-        }
         self.resolve_launch_role(harness, &mut config).await?;
         let mut config = self.session_config(harness, config, None);
         if harness == "codex" { saved_approval = session_controls::launch_approval(&config); }
         let reg = self.require_adapter(harness)?;
         let id = config.session_id.clone();
-        if let Some(access) = config.delegated_access {
-            if let Some(reason) = reg.adapter.interop_restriction() { return fail(Errc::Unsupported, reason); }
-            let caveat = self.admit_delegated(&reg.adapter, access, &config.cwd).await?;
-            config.allow_unverified = caveat.is_some();
-            config.delegated_caveat = caveat;
-        }
+        self.admit_delegated(reg.adapter.as_ref(), &mut config, None).await?;
         let app_plan = configure_plan(&reg, &mut config, None)?;
         self.launch_inner(&id, LaunchMode::ExpectPlanOnly(app_plan), async {
             self.prepare_native_interop(harness, &mut config).await?;
@@ -421,24 +429,7 @@ impl Application {
             let harness = root.str_attr(attr::HARNESS).ok_or_else(missing_harness)?.to_owned();
             let reg = self.require_adapter(&harness)?;
             config.session_id = id.to_owned();
-            let saved = session_controls::permission_ceiling(root);
-            if let Some(grant) = config.delegated_access.or(saved) {
-                Errc::InvalidArgument.reject_if(saved.is_some_and(|ceiling| grant > ceiling),
-                    "access_escalation_denied")?;
-                let cwd = root.str_attr(attr::CWD).filter(|path| !path.is_empty())
-                    .map(std::path::Path::new).unwrap_or(&config.cwd);
-                let caveat = self.admit_delegated(&reg.adapter, grant, cwd).await?;
-                let saved_caveat = root.str_attr(attr::DELEGATED_ACCESS_CAVEAT);
-                if caveat.as_deref() != saved_caveat && !crate::delegation::legacy_agy_ask_caveat(&harness, grant, saved_caveat, caveat.as_deref()) {
-                    return fail(Errc::Unsupported, "target_access_unsupported: the delegated access status changed since this session was recorded");
-                }
-                config.delegated_access = Some(grant);
-                config.allow_unverified = caveat.is_some();
-                config.delegated_caveat = caveat;
-            }
-            if config.delegated_access.is_some() && let Some(reason) = reg.adapter.interop_restriction() {
-                return fail(Errc::Unsupported, reason);
-            }
+            self.admit_delegated(reg.adapter.as_ref(), &mut config, Some(root)).await?;
             persist_ceiling(self, id, &live.writer, &config, None)?;
             if live.writer.seq() != dom.seq() { dom = live.writer.with_dom(Dom::clone); }
             let pending_model = session_controls::apply_pending_model(&mut config, &dom);
@@ -640,25 +631,25 @@ impl Application {
     }
 
     pub(super) fn stage_turn_hooks(&self, harness: &str, config: &mut SessionConfig) {
-        if let Some(slot) = self.existing_slot(&config.session_id) {
-            let hooks = self.create_turn_hooks(harness, config);
-            let lsp = self.stage_lsp(harness, config);
-            let mut state = slot.state.locked();
-            state.staged.policy.hooks = hooks;
-            state.staged.lsp = lsp;
-        }
+        self.stage_hooks(harness, config, false);
     }
 
     pub(super) fn supports_btw(&self, harness: &str) -> bool {
         self.adapter(harness).is_some_and(|adapter| adapter.capabilities().has(Feature::SessionExtras))
     }
 
-    pub(super) fn stage_btw_events(&self, harness: &str, config: &mut SessionConfig) {
-        if config.session_events.is_some() || config.delegated_access.is_some() || !self.supports_btw(harness) { return; }
-        if let Some(slot) = self.existing_slot(&config.session_id) {
+    pub(super) fn stage_hooks(&self, harness: &str, config: &mut SessionConfig, with_btw: bool) {
+        let Some(slot) = self.existing_slot(&config.session_id) else { return };
+        let hooks = self.create_turn_hooks(harness, config);
+        let lsp = self.stage_lsp(harness, config);
+        let btw = with_btw && config.session_events.is_none() && config.delegated_access.is_none() && self.supports_btw(harness);
+        let mut state = slot.state.locked();
+        state.staged.policy.hooks = hooks;
+        state.staged.lsp = lsp;
+        if btw {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             config.session_events = Some(tx);
-            slot.state.locked().staged.btw = Some(rx);
+            state.staged.btw = Some(rx);
         }
     }
 
@@ -740,7 +731,7 @@ impl Application {
     }
 
     fn check_live_plan(&self, reg: &RegisteredAdapter, harness: &str, running: &dyn HarnessSession, dom: &Dom) -> Result<()> {
-        let pref = session_controls::journal_approval(dom).or_else(|| self.config().load().ok()?.harness.approval_modes.remove(harness));
+        let pref = session_controls::journal_approval(dom).or_else(|| self.config().load_shared().ok()?.harness.approval_modes.get(harness).cloned());
         check_plan(reg, Some(running), Some(dom), pref.as_ref())
     }
 
