@@ -390,6 +390,7 @@ async fn malformed_native_rows_reject_the_entire_plugin_list() {
             r#"{"installed":[{"pluginId":"code-review@team","installed":"yes"}]}"#,
             r#"{"installed":[{"pluginId":"","installed":true}]}"#,
             r#"{"installed":[{"pluginId":"code-review@team","installed":true},{"name":"other","installed":true}]}"#,
+            r#"{"installed":[{"pluginId":"code-review@team","installed":true},{"pluginId":"code-review@team","installed":true},{}]}"#,
         ][..]),
     ] {
         let expected = format!("Not run: Unrecognized {manager} plugin list output.");

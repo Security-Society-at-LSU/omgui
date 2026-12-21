@@ -10,7 +10,7 @@ mod serve;
 mod spec;
 mod surfaces;
 
-pub use manager::{Backoff, Event, Manager, Options, ServerView, Status, ToolView, surface_uri};
+pub use manager::{Backoff, Event, Manager, Options, Status};
 pub use registry::{Registry, session_disabled_tools};
 pub use serve::{image, HttpHost, HttpServer, ToolServer, host_tools, to_output};
 pub use spec::{ServerSpec, http, parse_command, parse_header, validate_name};

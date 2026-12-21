@@ -571,14 +571,17 @@ fn plugin_entries<'a>(list: &'a Value, harness: &str, id: &str, scope: &str, cwd
                 }
             }
         }
+    } else if harness == "codex" {
+        let invalid = "Unrecognized Codex plugin list output.";
+        for row in list["installed"].as_array().ok_or(invalid)? {
+            if super::field(row, "pluginId").is_none() || !row["installed"].is_boolean() { return Err(invalid.into()); }
+            if row["installed"] == true && row["pluginId"] == id {
+                duplicate |= target.replace(row).is_some();
+            }
+        }
     } else {
-        let codex = harness == "codex";
-        let rows = if codex { super::codex_installed_rows(list)? } else { list.as_array().expect("validated Claude inventory").as_slice() };
-        let project = (!codex).then(|| super::canonical(cwd));
-        let mut selected = rows.iter().filter(|row| match &project {
-            Some(cwd) => claude_is_match(row, id, scope, cwd),
-            None => row["installed"] == true && row["pluginId"] == id,
-        });
+        let project = super::canonical(cwd);
+        let mut selected = list.as_array().expect("validated Claude inventory").iter().filter(|row| claude_is_match(row, id, scope, &project));
         target = selected.next();
         duplicate = selected.next().is_some();
     }

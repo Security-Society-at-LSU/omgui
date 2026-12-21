@@ -27,14 +27,15 @@ impl Source {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             read => read.map_err(|e| format!("reading {}: {e}", self.path.display()))?,
         };
-        let root = self.parse(&text).map_err(|e| format!("parsing {}: {e}", self.path.display()))?;
+        let mut root = self.parse(&text).map_err(|e| format!("parsing {}: {e}", self.path.display()))?;
         let key = if self.app == App::Codex { "mcp_servers" } else { "mcpServers" };
-        let local = self.project.as_ref().map(|project| &root["projects"][project.to_string_lossy().as_ref()]);
-        for scope in std::iter::once(&root).chain(local) {
-            let Some(servers) = scope[key].as_object() else { continue };
-            let mut entries: Vec<_> = servers.iter().collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            found.extend(entries.into_iter().map(|(name, entry)| Found { app: self.app, file: self.path.clone(), name: name.clone(), spec: entry_spec(name, entry) }));
+        let local = self.project.as_ref().and_then(|p| root.get_mut("projects")?.get_mut(p.to_string_lossy().as_ref())).map(Value::take);
+        for mut scope in std::iter::once(root).chain(local) {
+            let Some(Value::Object(servers)) = scope.get_mut(key) else { continue };
+            servers.sort_keys();
+            found.extend(std::mem::take(servers).into_iter().map(|(name, entry)| {
+                Found { app: self.app, file: self.path.clone(), spec: entry_spec(&name, &entry), name }
+            }));
         }
         Ok(())
     }

@@ -19,42 +19,38 @@ fn desktop_plugin_wire_distinguishes_empty_components_from_failed_inspection() {
 
 const CODEX_INSTALLED: &str = r#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team","version":"1.0"}],"available":[]}"#;
 
-#[tokio::test]
-async fn codex_plugins_split_installed_and_available_listings() {
+async fn codex_listings(available: &str) -> (Listing, Listing) {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     write(&cwd.join("installed.json"), CODEX_INSTALLED);
-    std::fs::write(cwd.join("available.json"), br#"{"installed":[],"available":[{"pluginId":"review@other","name":"review","marketplaceName":"other"}]}"#).unwrap();
-    let program = omgui_backend::account_support::fake_program(dir.path(), "codex-list", r#"
+    let script = format!(r#"
 case "$*" in
   'plugin list --json') cat installed.json ;;
-  'plugin list --available --json') printf 'Warning: failed to list remote marketplace plugins\n' >&2; cat available.json ;;
+  'plugin list --available --json') {available} ;;
   *) exit 2 ;;
 esac
 "#);
-    let installed_rows = inventory("codex", &program, &cwd, false).await;
+    let program = omgui_backend::account_support::fake_program(dir.path(), "codex-list", &script);
+    let installed = inventory("codex", &program, &cwd, false).await;
+    (installed, inventory("codex", &program, &cwd, true).await)
+}
+
+#[tokio::test]
+async fn codex_plugins_split_installed_and_available_listings() {
+    let (installed_rows, available_rows) = codex_listings(r#"printf 'Warning: failed to list remote marketplace plugins\n' >&2
+printf '%s' '{"installed":[],"available":[{"pluginId":"review@other","name":"review","marketplaceName":"other"}]}'"#).await;
     assert_eq!(installed_rows.rows.len(), 1);
     assert_eq!((installed_rows.rows[0].id.as_str(), installed_rows.rows[0].version.as_deref()), ("review@team", Some("1.0")));
     assert!(installed_rows.notices.is_empty());
-    let available_rows = inventory("codex", &program, &cwd, true).await;
     assert_eq!(available_rows.rows[0].id, "review@other");
     assert_eq!(available_rows.notices, ["Codex could not read its remote catalog; local results are shown."]);
 }
 
 #[tokio::test]
 async fn codex_available_failures_stay_out_of_the_installed_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    write(&dir.path().join("fixture.json"), CODEX_INSTALLED);
-    let program = omgui_backend::account_support::fake_program(dir.path(), "codex-available-fails", r#"
-case "$*" in
-  'plugin list --json') cat fixture.json ;;
-  *) echo 'error: marketplace download failed' >&2; exit 3 ;;
-esac
-"#);
-    let installed_rows = inventory("codex", &program, dir.path(), false).await;
+    let (installed_rows, available_rows) = codex_listings("echo 'error: marketplace download failed' >&2; exit 3").await;
     assert_eq!(installed_rows.rows[0].id, "review@team");
     assert!(installed_rows.notices.is_empty());
-    let available_rows = inventory("codex", &program, dir.path(), true).await;
     assert!(available_rows.rows.is_empty());
     assert_eq!(available_rows.notices.len(), 1);
     assert!(available_rows.notices[0].starts_with("Codex plugin discovery failed ("));

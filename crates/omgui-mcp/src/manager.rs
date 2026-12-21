@@ -66,23 +66,6 @@ pub enum Event {
     Removed { server: String },
 }
 
-#[derive(Clone, Debug)]
-pub struct ServerView {
-    pub spec: ServerSpec,
-    pub status: Status,
-    pub tools: Vec<ToolView>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ToolView {
-    pub tool: Tool,
-    pub allowed: bool,
-}
-
-pub fn surface_uri(resource: &Resource) -> Option<SurfaceUri> {
-    resource.uri.parse().ok()
-}
-
 pub(crate) fn unknown(name: &str) -> Error {
     omgui_util_api::error::err(Errc::NotFound, format!("no server named `{name}`"))
 }
@@ -278,13 +261,6 @@ impl Manager {
         snapshots.into_iter().map(|(spec, status, tools)| project(&spec, status, tools)).collect()
     }
 
-    pub fn view(&self, filter: &Filter) -> Vec<ServerView> {
-        self.catalog(|spec, status, tools| {
-            let tools = tools.iter().map(|tool| ToolView { allowed: filter(&spec.name, &tool.name), tool: tool.clone() });
-            ServerView { spec: spec.clone(), status, tools: tools.collect() }
-        })
-    }
-
     pub fn tools(&self, server: &str, filter: &Filter) -> Result<Vec<Tool>> {
         let tools = self.shared(server)?.tools.locked().clone();
         Ok(tools.iter().filter(|tool| filter(server, &tool.name)).cloned().collect())
@@ -318,7 +294,7 @@ impl Manager {
 
     pub(crate) async fn map_surfaces<T>(&self, server: &str, map: impl Fn(SurfaceUri, Resource) -> T) -> Result<Vec<T>> {
         let resources = self.list_resources(server).await?;
-        Ok(resources.into_iter().filter_map(|resource| Some(map(surface_uri(&resource)?, resource))).collect())
+        Ok(resources.into_iter().filter_map(|resource| Some(map(resource.uri.parse().ok()?, resource))).collect())
     }
 
     pub async fn probe(&self, spec: &ServerSpec) -> Result<Vec<Tool>> {

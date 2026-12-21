@@ -1,13 +1,7 @@
-use super::{Installed, Inventory, Listing, Plugin, Source, canonical, catalog, proven_dir, read_json};
+use super::{Installed, InstalledRegistry, Inventory, Listing, Plugin, Source, canonical, catalog_reader, proven_dir, read_json};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-
-#[derive(Deserialize)]
-struct InstalledRegistry {
-    version: serde_json::Value,
-    plugins: BTreeMap<String, Vec<InstalledEntry>>,
-}
 
 #[derive(Deserialize)]
 struct InstalledEntry {
@@ -107,7 +101,7 @@ fn list_at(home: &Path, cwd: &Path, config: &Path, base: &Path, root: &Path) -> 
 
 fn read_installed(out: &mut Listing, plugins: &Path, fallback_scope: &str) {
     let path = plugins.join("installed_plugins.json");
-    let Some(registry) = out.metadata::<InstalledRegistry>(&path, format_args!("{fallback_scope} omp plugin registry `{}`", path.display())) else { return };
+    let Some(registry) = out.metadata::<InstalledRegistry<Vec<InstalledEntry>>>(&path, format_args!("{fallback_scope} omp plugin registry `{}`", path.display())) else { return };
     if !registry.version.is_number() {
         out.notices.push(format!("Ignoring {fallback_scope} omp plugin registry `{}` with an unsupported version.", path.display()));
         return;
@@ -177,6 +171,7 @@ fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: 
         Ok(_) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
         Err(err) => return inventory.available.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message)),
     };
+    let mut catalog = catalog_reader(&mut inventory.installed.rows);
     for marketplace in marketplaces {
         if marketplace.name.is_empty() {
             inventory.available.notices.push(format!("Ignoring an unnamed entry in omp marketplace registry `{}`.", path.display()));
@@ -191,7 +186,7 @@ fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: 
             inventory.available.notices.push(format!("Invalid catalog path for marketplace {}.", marketplace.name));
             continue;
         }
-        catalog(&mut inventory.available, &catalog_path, &marketplace.name, &mut inventory.installed.rows, catalog_path.parent());
+        catalog(&mut inventory.available, &catalog_path, &marketplace.name, catalog_path.parent());
     }
 }
 

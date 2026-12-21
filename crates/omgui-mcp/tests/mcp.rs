@@ -137,10 +137,13 @@ async fn stdio_server_lists_calls_reads_and_filters() {
     assert!(matches!(contents.as_slice(), [ResourceContents::TextResourceContents { text, .. }] if text == "the notes"), "{contents:?}");
 
     let grant = |server: &str, tool: &str| server == "fake" && tool == "echo";
-    assert_eq!(manager.tools("fake", &grant).unwrap().len(), 1);
-    let view = manager.view(&grant).into_iter().find(|view| view.spec.name == "fake").unwrap();
-    let allowed: Vec<_> = view.tools.iter().filter(|tool| tool.allowed).map(|tool| tool.tool.name.as_ref()).collect();
-    assert_eq!((allowed, view.tools.len()), (vec!["echo"], 6));
+    let allowed = manager.tools("fake", &grant).unwrap();
+    assert_eq!(allowed.len(), 1);
+    let catalog = manager.catalog(|spec, _, tools| (spec.name.clone(), tools));
+    let (_, tools) = catalog.into_iter().find(|(name, _)| name == "fake").unwrap();
+    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.iter().filter(|tool| grant("fake", &tool.name)).collect::<Vec<_>>(), [&allowed[0]]);
+    assert_eq!(allowed[0].name, "echo");
     assert_eq!(manager.call_tool("fake", "crash", None, &grant).await.unwrap_err().code, Errc::PermissionDenied);
     assert_eq!(manager.status("fake"), Some(Status::Running), "the refused crash never reached the server");
 
@@ -230,8 +233,8 @@ async fn registry_saves_probes_edits_and_imports() {
 async fn import_fixture_table() {
     let dir = tempfile::tempdir().unwrap();
     let json = r#"{"mcpServers": {
-        "a": {"command": "srv", "args": ["-v"], "env": {"N": 1}},
         "b": {"type": "http", "url": "https://x.test/mcp", "headers": {"K": "v"}, "disabled": true},
+        "a": {"command": "srv", "args": ["-v"], "env": {"N": 1}},
         "c": {"type": "sse", "url": "https://x.test/sse"},
         "d": {"envFile": ".env", "command": "x"},
         "e": {"args": []}

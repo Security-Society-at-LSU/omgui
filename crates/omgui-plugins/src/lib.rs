@@ -14,7 +14,14 @@ pub use actions::agy::executable as agy_executable;
 
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+struct InstalledRegistry<T> {
+    version: serde_json::Value,
+    plugins: BTreeMap<String, T>,
+}
 
 #[derive(Clone, Debug, Default)]
 struct Inventory {
@@ -359,56 +366,61 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::err
     serde_json::from_slice(&bytes).map(Some).context(path.display())
 }
 
-fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [Plugin], root: Option<&Path>) {
-    use serde_json::Value;
-    use std::collections::{HashMap, HashSet};
-    let manifest = match read_json::<Value>(path) {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
-        Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
-    };
-    let Some(entries) = manifest["plugins"].as_array() else { return };
-    let mut scopes = HashMap::<String, Vec<&mut Plugin>>::new();
-    for row in installed.iter_mut().filter(|row| row.catalog.as_deref() == Some(catalog_name)) {
-        scopes.entry(row.name.clone()).or_default().push(row);
-    }
-    let suffix = format!("@{catalog_name}");
-    let mut seen: HashSet<Cow<'_, str>> = out.rows.iter()
-        .filter_map(|row| row.id.strip_suffix(&suffix).map(|name| Cow::Owned(name.to_owned()))).collect();
-    let mut invalid = 0;
-    for entry in entries {
-        let Some(name) = field(entry, "name").filter(|_| entry["version"].is_null() || entry["version"].is_string()) else {
-            invalid += 1;
-            continue;
-        };
-        let source = entry.get("source").and_then(parse_source);
-        let local = match &source {
-            Some(Source::Path(path)) => resolve_local(root, path),
-            _ => None,
-        };
-        let enrich = |row: &mut Plugin| {
-            if row.version.is_none() { row.version = string(entry, "version"); }
-            if row.description.is_none() { row.description = string(entry, "description"); }
-            if row.publisher.is_none() { row.publisher = string_or_field(&entry["author"], "name"); }
-            if row.category.is_none() { row.category = string(entry, "category"); }
-            if row.homepage.is_none() { row.homepage = string(entry, "homepage"); }
-        };
-        if let Some(rows) = scopes.get_mut(name) {
-            for row in rows {
-                enrich(row);
-                if row.source.is_none() { row.source.clone_from(&source); }
-                if row.local.is_none() { row.local.clone_from(&local); }
-            }
-        } else if seen.insert(Cow::Borrowed(name)) {
-            let mut row = Plugin {
-                id: format!("{name}{suffix}"), name: name.into(), catalog: Some(catalog_name.into()),
-                source, local, ..Plugin::default()
-            };
-            enrich(&mut row);
-            out.rows.push(row);
+fn catalog_reader(installed: &mut [Plugin]) -> impl FnMut(&mut Listing, &Path, &str, Option<&Path>) {
+    let mut catalogs = HashMap::<String, HashMap<String, Vec<&mut Plugin>>>::new();
+    let mut seen = HashSet::new();
+    for row in installed {
+        if let Some(market) = &row.catalog {
+            let names = catalogs.entry(market.clone()).or_default();
+            names.entry(row.name.clone()).or_default().push(row);
         }
     }
-    if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
+    move |out, path, catalog_name, root| {
+        use serde_json::Value;
+        let manifest = match read_json::<Value>(path) {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
+            Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
+        };
+        let Some(entries) = manifest["plugins"].as_array() else { return };
+        let mut scopes = catalogs.get_mut(catalog_name);
+        let mut invalid = 0;
+        for entry in entries {
+            let Some(name) = field(entry, "name").filter(|_| entry["version"].is_null() || entry["version"].is_string()) else {
+                invalid += 1;
+                continue;
+            };
+            let source = entry.get("source").and_then(parse_source);
+            let local = match &source {
+                Some(Source::Path(path)) => resolve_local(root, path),
+                _ => None,
+            };
+            let enrich = |row: &mut Plugin| {
+                if row.version.is_none() { row.version = string(entry, "version"); }
+                if row.description.is_none() { row.description = string(entry, "description"); }
+                if row.publisher.is_none() { row.publisher = string_or_field(&entry["author"], "name"); }
+                if row.category.is_none() { row.category = string(entry, "category"); }
+                if row.homepage.is_none() { row.homepage = string(entry, "homepage"); }
+            };
+            if let Some(rows) = scopes.as_mut().and_then(|scope| scope.get_mut(name)) {
+                for row in rows {
+                    enrich(row);
+                    if row.source.is_none() { row.source.clone_from(&source); }
+                    if row.local.is_none() { row.local.clone_from(&local); }
+                }
+            } else {
+                let id = format!("{name}@{catalog_name}");
+                if !seen.insert(id.clone()) { continue; }
+                let mut row = Plugin {
+                    id, name: name.into(), catalog: Some(catalog_name.into()),
+                    source, local, ..Plugin::default()
+                };
+                enrich(&mut row);
+                out.rows.push(row);
+            }
+        }
+        if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
+    }
 }
 
 fn field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -521,12 +533,6 @@ fn codex_json(stdout: &[u8]) -> Result<serde_json::Value, String> {
         Cow::Owned(payload.replace("\r\n", "\n"))
     } else { Cow::Borrowed(payload) };
     serde_json::from_str(json.strip_suffix('\n').unwrap_or(&json)).map_err(|err| err.to_string())
-}
-
-fn codex_installed_rows(list: &serde_json::Value) -> Result<&[serde_json::Value], String> {
-    list["installed"].as_array().filter(|rows| rows.iter().all(|row| {
-        row["pluginId"].as_str().is_some_and(|id| !id.trim().is_empty()) && row["installed"].is_boolean()
-    })).map(Vec::as_slice).ok_or_else(|| "Unrecognized Codex plugin list output.".into())
 }
 
 fn parse_codex(stdout: &[u8], available: bool) -> Result<Listing, String> {
