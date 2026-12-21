@@ -38,6 +38,21 @@ pub fn only_card(dom: &Dom, expected: &str) -> NodeId {
     card.id
 }
 
+#[track_caller]
+pub fn assert_plan_denial(writer: &SessionWriter, writes: &mut omgui_bus::Subscription, id: NodeId, denied: bool, case: impl std::fmt::Debug) {
+    let answers = std::iter::from_fn(|| writes.try_recv()).filter(|event| {
+        matches!(event, omgui_bus::Event::Patch(p) if p.node == id && matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == attr::ANSWER))
+    });
+    assert_eq!(answers.count(), usize::from(denied), "{case:?}");
+    if denied {
+        writer.with_dom(|dom| {
+            let node = dom.get(id).unwrap();
+            assert_eq!(node.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [omgui_core_api::answer::DENY], "{case:?}");
+            assert_eq!(node.str_attr(attr::BY), Some("plan-mode"), "{case:?}");
+        });
+    }
+}
+
 pub fn plan_config(data: &TempDir, id: &str, mode: Option<SessionMode>) -> SessionConfig {
     SessionConfig {
         session_id: id.into(), cwd: data.path().into(), approval_mode: Some("always-ask".into()), mode,

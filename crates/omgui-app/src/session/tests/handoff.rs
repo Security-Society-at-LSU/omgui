@@ -8,16 +8,15 @@ async fn catch_up(log: &History, feed: &mut Feed) {
 #[tokio::test]
 async fn only_a_still_permitted_head_can_spend_an_answer_wait() {
     let mut failures = Vec::new();
-    for change in ["blank A", "remove B", "remove A"] {
+    for (change, permitted, withdrawn, restored) in [
+        ("blank A", false, "B", "A3"),
+        ("remove B", true, "A2", "A2"),
+        ("remove A", false, "C", "B3"),
+    ] {
         for schedule in ["together", "split", "rebind"] {
-            for restore in [false, true] {
+            for (restore, expected) in [(false, withdrawn), (true, restored)] {
                 let (early, actual) = parked(change, schedule, restore).await;
-                let expected = match change {
-                    "remove B" => "A2",
-                    "remove A" => if restore { "B3" } else { "C" },
-                    _ => if restore { "A3" } else { "B" },
-                };
-                if early != (change == "remove B") || actual != expected {
+                if early != permitted || actual != expected {
                     failures.push((change, schedule, restore, early, actual));
                 }
             }
@@ -228,14 +227,12 @@ async fn adjacent_wakes(restore_b: bool, early: bool) {
     let (a, ma) = propose("A");
     if !restore_b { log.edit(ma, ""); }
     let (b, mb) = propose("B2");
+    if restore_b { log.status(b, TurnStatus::Cancelled); }
+    if early && !restore_b { tokio::task::yield_now().await; }
+    propose("C");
     if restore_b {
-        log.status(b, TurnStatus::Cancelled);
-        propose("C");
         if early { tokio::task::yield_now().await; }
         log.commit(Draft::remove(a));
-    } else {
-        if early { tokio::task::yield_now().await; }
-        propose("C");
     }
     tokio::task::yield_now().await;
     let second = pass_answers(first, || {

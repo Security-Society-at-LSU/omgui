@@ -72,17 +72,22 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     app.shutdown().await.unwrap();
 }
 
+async fn stale_allow(value: &str, invalidate: impl FnOnce(&Application, &SessionWriter)) -> (TempDir, Application, Arc<SessionWriter>, NodeId) {
+    let (dir, app, _, writer, id) = pending(None).await;
+    app.set_unattended(policy(value));
+    let mut stale = take_timeout(&app, id);
+    invalidate(&app, &writer);
+    assert_eq!(app.dispatch_answer(SESSION, &mut stale).await.unwrap_err().code, Errc::Conflict, "{value}");
+    drop(stale);
+    assert!(recorded_answer(&writer, id).is_empty(), "{value}");
+    (dir, app, writer, id)
+}
+
 #[tokio::test]
 async fn a_queued_allow_cannot_survive_a_policy_change_or_disable() {
     for replacement in [policy(answer::DENY), UnattendedSettings::default()] {
         let enabled = replacement.approval.is_some();
-        let (_dir, app, _, writer, id) = pending(None).await;
-        app.set_unattended(policy(answer::ALLOW_ONCE));
-        let mut stale = take_timeout(&app, id);
-        app.set_unattended(replacement);
-        assert_eq!(app.dispatch_answer(SESSION, &mut stale).await.unwrap_err().code, Errc::Conflict);
-        drop(stale);
-        assert!(recorded_answer(&writer, id).is_empty());
+        let (_dir, app, writer, id) = stale_allow(answer::ALLOW_ONCE, |app, _| app.set_unattended(replacement)).await;
         if enabled {
             let mut current = take_timeout(&app, id);
             app.dispatch_answer(SESSION, &mut current).await.unwrap();
@@ -121,14 +126,10 @@ async fn a_queued_timeout_obeys_the_live_default_and_deadline() {
 
 #[tokio::test]
 async fn a_queued_allow_cannot_cross_a_new_delegated_ceiling_but_deny_can() {
-    let (_dir, app, _, writer, id) = pending(None).await;
-    app.set_unattended(policy(answer::ALLOW_SESSION));
-    let mut queued = take_timeout(&app, id);
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    writer.commit(Draft::set(root, attr::DELEGATED_ACCESS, "ask")).unwrap();
-    assert_eq!(app.dispatch_answer(SESSION, &mut queued).await.unwrap_err().code, Errc::Conflict);
-    drop(queued);
-    assert!(recorded_answer(&writer, id).is_empty());
+    let (_dir, app, writer, id) = stale_allow(answer::ALLOW_SESSION, |_, writer| {
+        let root = writer.with_dom(|dom| dom.root().unwrap().id);
+        writer.commit(Draft::set(root, attr::DELEGATED_ACCESS, "ask")).unwrap();
+    }).await;
     app.set_unattended(policy(answer::DENY));
     let mut denial = take_timeout(&app, id);
     app.dispatch_answer(SESSION, &mut denial).await.unwrap();
@@ -182,7 +183,7 @@ async fn a_direct_ask_launch_keeps_its_deny_only_ceiling_and_persists_it() {
 
 #[tokio::test]
 async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
-    for change in ["title", "body", "cancel", "retire", "settle", "normal"] {
+    for (change, deny) in [("title", true), ("body", true), ("cancel", true), ("retire", false), ("settle", false), ("normal", false)] {
         let (_dir, app) = test_session();
         let mut feed = app.subscribe();
         let running = app.start("omp", SessionConfig {
@@ -226,15 +227,7 @@ async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
         } else {
             journal(&mut feed, |seq| seq >= through).await;
         }
-        let answers = std::iter::from_fn(|| writes.try_recv()).filter(|event| {
-            matches!(event, omgui_bus::Event::Patch(p) if p.node == id && matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == attr::ANSWER))
-        });
-        let deny = matches!(change, "title" | "body" | "cancel");
-        assert_eq!(answers.count(), usize::from(deny), "{change}");
-        if deny {
-            assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
-            assert!(writer.with_dom(|dom| dom.get(id).unwrap().str_attr(attr::BY) == Some("plan-mode")));
-        }
+        crate::tests::fixture::assert_plan_denial(&writer, &mut writes, id, deny, change);
         app.shutdown().await.unwrap();
     }
 }

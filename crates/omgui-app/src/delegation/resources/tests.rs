@@ -236,9 +236,8 @@ async fn one_restart_after_crash_and_no_cold_launch_on_hold() {
     assert!(std::ptr::eq(&*first, &*other));
     let pid: u32 = starts().trim().parse().unwrap();
     assert!(std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status().unwrap().success());
-    timeout(Duration::from_secs(8), async {
-        while first.healthy() { tokio::time::sleep(Duration::from_millis(20)).await; }
-    }).await.expect("server crash not detected");
+    use crate::tests::delegation::poll;
+    poll(8, 20, "server crash not detected", || (!first.healthy()).then_some(())).await;
     drop((first, other));
     let (left, right) = tokio::try_join!(connect(), connect()).unwrap();
     assert!(std::ptr::eq(&*left, &*right) && left.healthy());
@@ -246,9 +245,7 @@ async fn one_restart_after_crash_and_no_cold_launch_on_hold() {
     assert_eq!(pids.lines().count(), 2, "unexpected private or duplicate launch");
     drop((left, right));
     service.pool.shutdown();
-    timeout(Duration::from_secs(8), async {
-        while pids.lines().any(|pid| Path::new(&format!("/proc/{pid}")).exists()) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }).await.expect("analyzer still running after shutdown");
+    poll(8, 20, "analyzer still running after shutdown", || {
+        pids.lines().all(|pid| !Path::new(&format!("/proc/{pid}")).exists()).then_some(())
+    }).await;
 }

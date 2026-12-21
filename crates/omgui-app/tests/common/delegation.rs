@@ -28,11 +28,11 @@ pub fn antigravity_ask_support() -> DelegationSupport {
     }))
 }
 
-pub async fn poll<T>(seconds: u64, failure: &str, mut condition: impl FnMut() -> Option<T>) -> T {
+pub async fn poll<T>(seconds: u64, interval_ms: u64, failure: &str, mut condition: impl FnMut() -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(seconds), async {
         loop {
             if let Some(value) = condition() { return value; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::time::sleep(Duration::from_millis(interval_ms)).await;
         }
     }).await.expect(failure)
 }

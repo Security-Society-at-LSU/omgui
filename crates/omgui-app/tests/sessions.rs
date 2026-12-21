@@ -705,15 +705,7 @@ async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
         let (_, mut writes) = log.writer.subscribe(omgui_bus::Policy::every_patch(16));
         drop(within_two_seconds(denied).await.unwrap());
         through(&mut feed, log.writer.seq()).await;
-        let answers = std::iter::from_fn(|| writes.try_recv()).filter(|event| {
-            matches!(event, omgui_bus::Event::Patch(p) if p.node == approval.node && matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == attr::ANSWER))
-        });
-        assert_eq!(answers.count(), 1);
-        log.writer.with_dom(|dom| {
-            let node = dom.get(approval.node).unwrap();
-            assert_eq!(node.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [answer::DENY]);
-            assert_eq!(node.str_attr(attr::BY), Some("plan-mode"));
-        });
+        fixture::assert_plan_denial(&log.writer, &mut writes, approval.node, true, (close, burst));
         plan.app.shutdown().await.unwrap();
     }
 }

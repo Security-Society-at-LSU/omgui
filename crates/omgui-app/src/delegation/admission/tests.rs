@@ -77,7 +77,7 @@ async fn tool(app: &Application, name: &str, args: Json) -> Json {
 }
 
 async fn until<T>(predicate: impl FnMut() -> Option<T>) -> T {
-    poll(3, "launch boundary did not settle", predicate).await
+    poll(3, 5, "launch boundary did not settle", predicate).await
 }
 
 #[tokio::test]
@@ -348,14 +348,11 @@ async fn extension_launches_share_the_recovery_sample_and_defer_impossible_limit
     sample(&app, PressureState::Hold, 1, true, false);
     task_sample(&app, Some(TaskBudget { current: 0, limit: 100 }), false);
     let launched = admission_probe(&app);
-    sample(&app, PressureState::Hold, 1, true, true);
-    assert!(launched.try_recv().is_err());
-    sample(&app, PressureState::Watch, 2, true, true);
-    assert_eq!(launched.try_recv().unwrap(), "agent");
-    sample(&app, PressureState::Watch, 2, true, true);
-    assert!(launched.try_recv().is_err());
-    sample(&app, PressureState::Watch, 3, true, true);
-    assert_eq!(launched.try_recv().unwrap(), "program");
+    use PressureState::{Hold, Watch};
+    for (state, seq, expected) in [(Hold, 1, None), (Watch, 2, Some("agent")), (Watch, 2, None), (Watch, 3, Some("program"))] {
+        sample(&app, state, seq, true, true);
+        assert_eq!(launched.try_recv().ok().as_deref(), expected, "sample {seq} expected {expected:?}");
+    }
     app.shutdown().await.unwrap();
 }
 
@@ -363,13 +360,11 @@ async fn extension_launches_share_the_recovery_sample_and_defer_impossible_limit
 fn task_budget_requires_exact_headroom_when_the_limit_can_fit_it() {
     let mut queue = Queue { task_reading: Some(None), ..Default::default() };
     assert!(queue.has_task_room(SESSION_TASKS));
-    queue.task_reading = Some(Some(TaskBudget { current: 576, limit: 768 }));
-    assert!(queue.has_task_room(SESSION_TASKS));
-    queue.task_reading = Some(Some(TaskBudget { current: 577, limit: 768 }));
-    assert!(!queue.has_task_room(SESSION_TASKS));
-    assert!(queue.has_task_room(PROGRAM_TASKS));
-    queue.task_reading = Some(Some(TaskBudget { current: 1, limit: 192 }));
-    assert!(!queue.has_task_room(SESSION_TASKS));
+    for (current, limit, fits, program) in [(576, 768, true, None), (577, 768, false, Some(true)), (1, 192, false, None)] {
+        queue.task_reading = Some(Some(TaskBudget { current, limit }));
+        assert_eq!(queue.has_task_room(SESSION_TASKS), fits, "{current}/{limit}");
+        if let Some(expected) = program { assert_eq!(queue.has_task_room(PROGRAM_TASKS), expected, "{current}/{limit}"); }
+    }
 }
 
 #[tokio::test]

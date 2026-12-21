@@ -23,7 +23,7 @@ pub fn application() -> (tempfile::TempDir, Application) {
 }
 
 pub async fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
-    poll(4, "the orchestrated action settles", condition).await
+    poll(4, 5, "the orchestrated action settles", condition).await
 }
 
 pub async fn start(app: &Application, id: &str) {

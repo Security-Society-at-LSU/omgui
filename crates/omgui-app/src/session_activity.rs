@@ -464,11 +464,7 @@ mod tests {
     }
 
     async fn wait_for(reason: &str, ready: impl Fn() -> bool) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !ready() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.expect(reason);
+        crate::tests::delegation::poll(2, 5, reason, || ready().then_some(())).await;
     }
 
     fn session_root(id: &str, title: &str) -> Draft {
