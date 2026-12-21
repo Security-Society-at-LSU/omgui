@@ -172,6 +172,7 @@ omgui-node-peers -> omgui-exec
 omgui-node-peers -> omgui-napi
 omgui-node-peers -> omgui-p2p
 omgui-node-sessions -> omgui-bus
+omgui-node-sessions -> omgui-exec
 omgui-node-sessions -> omgui-fs
 omgui-node-sessions -> omgui-id
 omgui-node-sessions -> omgui-journal
