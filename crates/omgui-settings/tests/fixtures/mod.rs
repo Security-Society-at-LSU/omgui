@@ -3,9 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 pub fn store() -> (tempfile::TempDir, ProfileStore) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ProfileStore::new(dir.path().join("profiles"));
-    (dir, store)
+    let (dir, profiles) = omgui_fs::testing::temporary_path("profiles");
+    (dir, ProfileStore::new(profiles))
 }
 
 #[track_caller]

@@ -187,6 +187,7 @@ async fn import_session(data_dir: String, native_path: String) -> Result<String>
 
 #[cfg(test)]
 mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
     use super::*;
     use crate::runtime::test_host::{expect_message, expect_reason, local_app, response, seed_history, with_local, with_workspace};
     use serde_json::json;
@@ -249,11 +250,10 @@ mod tests {
     #[tokio::test]
     async fn imported_history_exports_native_ids_and_local_xml_without_launching_a_session() {
         with_local(async |dir, app| {
-            let input = Path::new(dir).join("chat.jsonl");
-            std::fs::write(&input, concat!(
+            let input = fixture_file(Path::new(dir).join("chat.jsonl"), concat!(
                 "{\"type\":\"session\",\"version\":3,\"id\":\"original\"}\n",
                 "{\"type\":\"message\",\"id\":\"first\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"A & B\"}}\n",
-            )).unwrap();
+            ));
             let input = input.to_str().unwrap();
             expect_message(import_session(dir.into(), input.into()).await, "can't import");
             let omp = omgui_app::HARNESSES.find("omp").unwrap();
@@ -308,8 +308,7 @@ mod tests {
     async fn corrupt_journal_is_skipped_without_hiding_valid_history_or_serving_stale_rows() {
         with_workspace(async |dir| {
             let journal = seed_history(dir);
-            let broken = Path::new(dir).join("sessions/broken");
-            std::fs::create_dir(&broken).unwrap();
+            let broken = fixture_dir(Path::new(dir).join("sessions/broken"));
             std::fs::write(broken.join("journal.loaj"), b"not a journal").unwrap();
             let rows = response(crate::configuration::list_sessions(dir.into()).await);
             assert_eq!(rows.as_array().unwrap().len(), 1);

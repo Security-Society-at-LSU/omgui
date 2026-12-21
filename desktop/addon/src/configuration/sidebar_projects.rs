@@ -485,8 +485,7 @@ mod tests {
 
     #[test]
     fn validate_project_folder_preserves_original_dialog_path_without_trimming() {
-        let dir = tempfile::tempdir().unwrap();
-        let spaced = dir.path().join(" spaced ");
+        let (_dir, spaced) = omgui_fs::testing::temporary_path(" spaced ");
         std::fs::create_dir(&spaced).unwrap();
         let raw = spaced.to_str().unwrap();
         assert_eq!(validate_project_folder(raw).unwrap(), omgui_exec::paths::canonicalize(&spaced).unwrap());

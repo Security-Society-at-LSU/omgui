@@ -105,8 +105,7 @@ async fn stdio_shutdown_kills_the_server_descendant() {
     use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-    let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("descendant.pid");
+    let (_dir, pid_file) = omgui_fs::testing::temporary_path("descendant.pid");
     let (command, mut env) = fake_stdio();
     env.insert(DESCENDANT_ENV.into(), pid_file.to_str().unwrap().into());
     let manager = manager([ServerSpec::new("tree", McpTransport::Stdio { command, args: Vec::new(), env }).unwrap()]);
@@ -214,8 +213,7 @@ async fn registry_saves_probes_edits_and_imports() {
     let registry = Registry::open(store.clone(), self::manager([])).await.unwrap();
     assert_eq!(registry.specs().await.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ["web"]);
     let (command, env) = fake_stdio();
-    let path = dir.path().join(".mcp.json");
-    std::fs::write(&path, json!({"mcpServers": {"imported": {"command": command, "env": env}}}).to_string()).unwrap();
+    let path = omgui_fs::testing::fixture_file(dir.path().join(".mcp.json"), json!({"mcpServers": {"imported": {"command": command, "env": env}}}).to_string());
     let files = [Source { app: App::Claude, path, project: None }];
     let report = registry.import_found(import::scan(&files).0).await.unwrap();
     assert!(matches!(report.entries[0].outcome, Outcome::Imported(_)));

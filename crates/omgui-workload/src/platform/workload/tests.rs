@@ -57,8 +57,7 @@ fn child_observes_only_its_local_oom_events_and_successful_app_stops() {
     assert_eq!(first.kernel_oom_kills(), None);
     fs::write(first.0.path.join("memory.events.local"), "high 500\noom 2\noom_kill 0\n").unwrap();
     assert_eq!(first.kernel_oom_kills(), Some(0));
-    let kill = first.0.path.join("cgroup.kill");
-    fs::create_dir(&kill).unwrap();
+    let kill = omgui_fs::testing::fixture_dir(first.0.path.join("cgroup.kill"));
     assert!(manager.control(1, Control::Kill).is_err());
     assert!(!first.kill_requested());
     fs::remove_dir(&kill).unwrap();
@@ -86,8 +85,7 @@ fn closing_terminal_is_thawed_and_cannot_be_paused_again() {
 
 #[test]
 fn terminal_bootstrap_rejects_an_unrelated_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let candidate = temp.path().join("cgroup.procs");
+    let (_temp, candidate) = omgui_fs::testing::temporary_path("cgroup.procs");
     fs::write(&candidate, "original content").unwrap();
     assert_eq!(join_terminal(&candidate).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert_eq!(fs::read_to_string(candidate).unwrap(), "original content");
@@ -95,8 +93,7 @@ fn terminal_bootstrap_rejects_an_unrelated_file() {
 
 #[test]
 fn enrollment_can_reuse_a_command_without_advancing_the_file_offset() {
-    let temp = tempfile::tempdir().unwrap();
-    let procs = temp.path().join("cgroup.procs");
+    let (temp, procs) = omgui_fs::testing::temporary_path("cgroup.procs");
     fs::write(&procs, "original").unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
     let leaf = Leaf::new(temp.path().into(), Owner::Job("reusable command".into()), false, stopped.clone());

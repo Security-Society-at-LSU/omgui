@@ -186,10 +186,8 @@ async fn assert_declined(state: &mut State, edit: Value) {
 async fn workspace_edits_remain_with_command_owner_and_cannot_escape_root() {
     let dir = tempfile::tempdir().unwrap();
     let base = omgui_exec::paths::canonicalize(dir.path()).unwrap();
-    let root = base.join("workspace");
-    std::fs::create_dir(&root).unwrap();
-    let file = root.join("lib.rs");
-    std::fs::write(&file, "text").unwrap();
+    let root = omgui_fs::testing::fixture_dir(base.join("workspace"));
+    let file = omgui_fs::testing::fixture_file(root.join("lib.rs"), "text");
     let uri = Url::from_file_path(&file).unwrap().to_string();
     let outside = Url::from_file_path(base.join("other.rs")).unwrap().to_string();
     let (mut state, mut a, mut b) = clients(root.clone()).await;

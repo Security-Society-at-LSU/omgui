@@ -448,8 +448,7 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
     let env = env();
     let svc = &env.service;
     let (from, to) = ("API / v1", "API é / v2");
-    let folder = env._dir.path().join("repo");
-    std::fs::create_dir(&folder).unwrap();
+    let folder = omgui_fs::testing::fixture_dir(env._dir.path().join("repo"));
     std::fs::write(folder.join("guide.md"), "guide").unwrap();
     let settings = ProjectSettings {
         instructions: "Follow the guide".into(),
@@ -511,8 +510,7 @@ async fn rename_validates_sources_and_refuses_session_and_file_collisions() {
     assert_eq!(svc.rename("implicit", "occupied").unwrap_err().code, Errc::AlreadyExists);
     svc.create("settings", &ProjectSettings::default()).unwrap();
     assert_eq!(svc.rename("implicit", "settings").unwrap_err().code, Errc::AlreadyExists);
-    let path = env._dir.path().join("projects/other.ideas.md");
-    std::fs::write(&path, "orphaned notes").unwrap();
+    let path = omgui_fs::testing::fixture_file(env._dir.path().join("projects/other.ideas.md"), "orphaned notes");
     let files = FileSettingsStore::in_data_dir(env._dir.path());
     assert_eq!(files.note_projects().unwrap().into_iter().collect::<Vec<_>>(), ["other", "settings"]);
     assert_eq!(svc.rename("implicit", "other").unwrap_err().code, Errc::AlreadyExists);

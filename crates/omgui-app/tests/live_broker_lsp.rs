@@ -241,8 +241,7 @@ async fn edit_and_navigate(root: &Path, writer: &Agent, peer: &Agent) {
         assert_eq!(fs::read_to_string(root.join("src/calls.rs")).unwrap(), CALLS.replace("value", to), "{edit}");
         reader.expect(json!({"action":"definition", "file":"src/calls.rs", "line":2, "symbol":to}), &["src/lib.rs:3:8"]).await;
     }
-    let file = root.join("src/calls.rs");
-    fs::write(&file, format!("{CALLS}\npub fn broken() {{ let _x = ; }}\n")).unwrap();
+    let file = omgui_fs::testing::fixture_file(root.join("src/calls.rs"), format!("{CALLS}\npub fn broken() {{ let _x = ; }}\n"));
     let diagnostics = json!({"action":"diagnostics", "file":"src/calls.rs"});
     peer.expect(diagnostics.clone(), &["error(s)", "expected"]).await;
     fs::write(file, CALLS).unwrap();

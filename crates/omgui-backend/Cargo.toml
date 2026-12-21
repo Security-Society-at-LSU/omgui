@@ -23,4 +23,5 @@ toml_edit = "0.25"
 testing = []
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

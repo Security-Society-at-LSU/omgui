@@ -20,9 +20,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 fn new_hub(dir: &Path, name: &str, width: u32, height: u32, color: [u8; 4]) -> (Arc<SurfaceHub>, PathBuf) {
     let mut config = HubConfig::discover(dir);
     (config.fonts, config.browser) = (Fonts::none(), None);
-    let image = dir.join(name);
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(&image, RgbaImage::filled(width, height, color).to_png().unwrap()).unwrap();
+    let image = omgui_fs::testing::fixture_file(dir.join(name), RgbaImage::filled(width, height, color).to_png().unwrap());
     (SurfaceHub::new(config), image)
 }
 
@@ -196,8 +195,7 @@ fn the_virtual_display_says_it_needs_linux_elsewhere() {
 async fn surface_ownership_filters_list_and_rejects_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, img_a) = new_hub(dir.path(), "a.png", 8, 8, [10, 20, 30, 255]);
-    let img_u = dir.path().join("u.png");
-    std::fs::write(&img_u, RgbaImage::filled(8, 8, [40, 50, 60, 255]).to_png().unwrap()).unwrap();
+    let img_u = omgui_fs::testing::fixture_file(dir.path().join("u.png"), RgbaImage::filled(8, 8, [40, 50, 60, 255]).to_png().unwrap());
 
     let mut events = hub.events();
     let doc_a = hub.open_document(&img_a, Some("s1".into())).await.unwrap();

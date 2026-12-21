@@ -51,8 +51,7 @@ impl FolderHarness {
         std::fs::create_dir_all(share_dir.join("docs")).unwrap();
         #[cfg(any(target_os = "linux", windows))]
         let outside_dir = {
-            let outside_dir = base.join("outside");
-            std::fs::create_dir_all(&outside_dir).unwrap();
+            let outside_dir = omgui_fs::testing::fixture_tree(base.join("outside"));
             std::fs::write(outside_dir.join("secret.txt"), b"outside").unwrap();
             outside_dir
         };
@@ -148,8 +147,7 @@ async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_fold
     };
     let owner = open_node("owner");
     let guest = open_node("guest");
-    let share = dir.path().join("shared");
-    std::fs::create_dir_all(&share).unwrap();
+    let share = omgui_fs::testing::fixture_tree(dir.path().join("shared"));
     let folder = omgui_exec::paths::canonicalize(&share).unwrap().to_str().unwrap().to_owned();
     let scope = Scope::new(Resource::Folder { path: folder.clone() }, [Action::Read]).unwrap();
 

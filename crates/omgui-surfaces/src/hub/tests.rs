@@ -59,8 +59,7 @@ async fn a_vnc_endpoint_is_reserved_while_its_handshake_pends() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retired_owner_cannot_open_a_document() {
     let (dir, hub) = hub();
-    let image = dir.path().join("picture.png");
-    std::fs::write(&image, crate::pixels::RgbaImage::filled(2, 2, [1, 2, 3, 255]).to_png().unwrap()).unwrap();
+    let image = omgui_fs::testing::fixture_file(dir.path().join("picture.png"), crate::pixels::RgbaImage::filled(2, 2, [1, 2, 3, 255]).to_png().unwrap());
     hub.retire_owner("gone").await;
     assert!(hub.open_document(&image, Some("gone".into())).await.is_err(), "a late open never resurrects a deleted owner");
     assert!(hub.open_document(&image, Some("kept".into())).await.is_ok());

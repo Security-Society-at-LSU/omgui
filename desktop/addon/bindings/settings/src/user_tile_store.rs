@@ -732,6 +732,7 @@ mod tests {
     use super::*;
     use omgui_settings::app::{Origin, ProfileStore};
     use serde_json::json;
+    use omgui_fs::testing::{fixture_file, fixture_tree, temporary_path};
     use tempfile::tempdir;
 
     const FIRST: &str = "user:counter:00112233-4455-4677-8899-aabbccddeeff";
@@ -846,8 +847,7 @@ file = '{file}'
         assert_eq!(missing["notices"], json!([]));
         assert!(catalog.read(data, missing["revision"].as_str()).unwrap().is_none());
 
-        let nested = profile.join("scripts/nested/deep");
-        fs::create_dir_all(&nested).unwrap();
+        let nested = fixture_tree(profile.join("scripts/nested/deep"));
         fs::write(nested.join("counter.ts"), SOURCE).unwrap();
         let ready: Value = serde_json::from_str(&catalog.read(data, missing["revision"].as_str()).unwrap().unwrap()).unwrap();
         assert_eq!(ready["definitions"][0]["source"], SOURCE);
@@ -912,8 +912,7 @@ tiles = [
 
     #[test]
     fn first_save_creates_a_real_default_profile_but_discovery_does_not() {
-        let scratch = tempdir().unwrap();
-        let data = scratch.path().join("new-data");
+        let (_scratch, data) = temporary_path("new-data");
         assert!(list(&data).unwrap().is_empty());
         assert!(!data.exists());
         assert!(save_tile(&data, "counter", "Counter", "", false).is_err());
@@ -1064,8 +1063,7 @@ tiles = [
         set_grant(data, "counter", true, Some(&reviewed)).unwrap();
         assert!(granted());
         let reviewed_granted = grant_review(data, "counter").unwrap();
-        let path = profiles.dir("default").join("scripts").join(&original.tiles[0].file);
-        fs::write(&path, EDITED).unwrap();
+        let path = fixture_file(profiles.dir("default").join("scripts").join(&original.tiles[0].file), EDITED);
         assert!(set_grant(data, "counter", true, Some(&reviewed_granted)).is_err());
         assert!(!granted());
         assert!(!list(data).unwrap()[0].granted);
@@ -1143,8 +1141,7 @@ tiles = [
         }
         assert!(save_tile(data, "counter", "Counter", &"x".repeat(MAX_SOURCE + 1), false).is_err());
         let dir = counter_manifest(data, "", 2, "../outside.ts", "");
-        let outside = dir.join("outside.ts");
-        fs::write(&outside, SOURCE).unwrap();
+        let outside = fixture_file(dir.join("outside.ts"), SOURCE);
         assert!(load(data, "counter").is_err());
         assert!(save_tile(data, "counter", "Counter", EDITED, false).is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), SOURCE);
@@ -1160,13 +1157,11 @@ tiles = [
         let linked = tile_table("unsafe", "Unsafe", 2, "linked/script.ts");
         let dangling = tile_table("dangling", "Dangling", 2, "dangling.ts");
         let dir = counter_manifest(data, "", 2, "counter.ts", &(linked + &dangling));
-        fs::write(dir.join("scripts/counter.ts"), SOURCE).unwrap();
-        let outside = data.join("elsewhere");
-        fs::create_dir(&outside).unwrap();
+        let real = fixture_file(dir.join("scripts/counter.ts"), SOURCE);
+        let outside = omgui_fs::testing::fixture_dir(data.join("elsewhere"));
         fs::write(outside.join("script.ts"), EDITED).unwrap();
         symlink(&outside, dir.join("scripts/linked")).unwrap();
         symlink(outside.join("absent.ts"), dir.join("scripts/dangling.ts")).unwrap();
-        let real = dir.join("scripts/counter.ts");
         let linked = dir.join("scripts/linked");
         assert_eq!(checked_entry(&linked, true).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(checked_entry(&real, true).is_err());
@@ -1185,8 +1180,7 @@ tiles = [
         loaded.write_state(&instance, &json!(2)).unwrap();
         let state = loaded.state_path(&instance, false).unwrap().unwrap();
         fs::remove_file(&state).unwrap();
-        let target = outside.join("outside.json");
-        fs::write(&target, "8").unwrap();
+        let target = fixture_file(outside.join("outside.json"), "8");
         symlink(&target, &state).unwrap();
         assert!(loaded.read_state(&instance).is_err());
         assert!(loaded.write_state(&instance, &json!(3)).is_err());

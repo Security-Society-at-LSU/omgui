@@ -70,8 +70,7 @@ pub(crate) fn addresses(node: &Node) -> (SocketAddr, SocketAddr) {
 pub(crate) fn shared_folder() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-    let share = base.join("share");
-    std::fs::create_dir_all(&share).unwrap();
+    let share = omgui_fs::testing::fixture_tree(base.join("share"));
     (temp, base, share)
 }
 

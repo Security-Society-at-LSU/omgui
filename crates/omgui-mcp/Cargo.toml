@@ -48,6 +48,7 @@ url = "2"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-settings = { path = "../omgui-settings" }
 omgui-tools.workspace = true
 libtest-mimic = "0.8"

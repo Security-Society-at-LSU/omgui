@@ -223,11 +223,10 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (_temp, base, share) = crate::test_peers::shared_folder();
-        let outside = base.join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
+        let outside = omgui_fs::testing::fixture_tree(base.join("outside"));
         std::fs::write(share.join("inside.txt"), b"inside").unwrap();
-        std::fs::write(outside.join("secret.txt"), b"outside").unwrap();
-        symlink(outside.join("secret.txt"), share.join("link.txt")).unwrap();
+        let secret = omgui_fs::testing::fixture_file(outside.join("secret.txt"), b"outside");
+        symlink(secret, share.join("link.txt")).unwrap();
         symlink(&outside, share.join("link_dir")).unwrap();
 
         let root = Root::open(&share).unwrap();
@@ -271,9 +270,8 @@ mod tests {
     #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
     fn unsupported_platform_root_open_fails_closed() {
-        let temp = tempfile::tempdir().unwrap();
-        let share = temp.path().join("share");
-        std::fs::create_dir_all(&share).unwrap();
+        let (_temp, share) = omgui_fs::testing::temporary_path("share");
+        let share = omgui_fs::testing::fixture_tree(share);
         let err = Root::open(&share).err().unwrap();
         assert!(matches!(err, FsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::Unsupported));
     }

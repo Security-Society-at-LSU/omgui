@@ -88,12 +88,11 @@ async fn proxyjump_chains_resolve_with_ssh_g_and_tunnel_through_each_hop() {
     let inner = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("inner"), false).await;
     let target = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("target"), false).await;
     let (outer, mid, end) = (rig.server.started.port, inner.started.port, target.started.port);
-    let config = rig.dir.path().join("ssh_config");
     let text = format!(
         "Host outer\n HostName 127.0.0.1\n Port {outer}\nHost inner\n HostName 127.0.0.1\n Port {mid}\n ProxyJump outer\n\
          Host target\n HostName 127.0.0.1\n Port {end}\n ProxyJump inner\nHost a\n ProxyJump b\nHost b\n ProxyJump a\nHost *\n User {USER}\n"
     );
-    std::fs::write(&config, text).unwrap();
+    let config = omgui_fs::testing::fixture_file(rig.dir.path().join("ssh_config"), text);
     let ssh = OpenSshCli::new(config);
     let mut entries = BTreeMap::new();
     assert_eq!(import_aliases(&mut entries, &ssh), ["outer", "inner", "target", "a", "b"]);

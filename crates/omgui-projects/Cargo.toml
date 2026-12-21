@@ -24,6 +24,7 @@ tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing.workspace = true
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-session = { path = "../omgui-session" }
 omgui-bus = { path = "../omgui-bus" }
 omgui-bus-api = { path = "../omgui-bus-api" }

@@ -1,3 +1,4 @@
+use omgui_fs::testing::{fixture_dir, fixture_tree};
 use std::{path::Path, sync::Arc, time::Duration};
 
 use super::parity_board_tests::{LEAD as ROOT, boards, configured_app, until, writer};
@@ -130,8 +131,7 @@ impl Fixture {
     }
 
     fn repository(&self, name: &str) -> std::path::PathBuf {
-        let dir = self.dir.path().join(name);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = fixture_dir(self.dir.path().join(name));
         git(&dir, &["init", "--template="], None).unwrap();
         dir
     }
@@ -279,8 +279,7 @@ fn commit_example(repo: &Path, example: &str) {
 async fn writable_worktree_launch_preserves_the_lead_checkout() {
     let mut test = Fixture::new();
     let repo = test.repository("repo");
-    let subdir = repo.join("nested");
-    std::fs::create_dir(&subdir).unwrap();
+    let subdir = fixture_dir(repo.join("nested"));
     commit_example(&repo, "nested/example");
     std::fs::write(subdir.join("example"), "lead's changes").unwrap();
     test.app.config().edit(|config| config.projects.entry("worktree-policy".into())
@@ -326,8 +325,7 @@ async fn agent_node_rejects_blank_rendered_cwd_before_starting_worker() {
         let source = format!(
             "args = {{ checkout = '{kind}' }}\n[[node]]\nid = 'worker'\nprompt = 'Fix it.'\noutcomes = ['ok']\naccess = 'edits'\ncwd = '{{{{args.checkout}}}}'\n"
         );
-        let jams = repo.join(".omp/jams");
-        std::fs::create_dir_all(&jams).unwrap();
+        let jams = fixture_tree(repo.join(".omp/jams"));
         std::fs::write(jams.join("blank.toml"), source).unwrap();
         let command = checkout.map_or_else(|| "jammin blank".to_owned(), |dir| format!("jammin blank checkout='{dir}'"));
         test.invoke(&command);

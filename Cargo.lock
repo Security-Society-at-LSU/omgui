@@ -3025,6 +3025,7 @@ dependencies = [
 name = "omgui-api-lint"
 version = "0.1.0"
 dependencies = [
+ "omgui-fs",
  "proc-macro2",
  "serde",
  "serde_json",
@@ -3313,6 +3314,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "omgui-core-api",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-journal",
  "omgui-util-api",
@@ -3363,6 +3365,7 @@ name = "omgui-exec"
 version = "0.1.0"
 dependencies = [
  "dunce",
+ "omgui-fs",
  "omgui-util-api",
  "omgui-workload",
  "process-wrap",
@@ -3595,6 +3598,7 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-id",
@@ -3620,6 +3624,7 @@ dependencies = [
  "omgui-base-api",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-tools-api",
  "omgui-util-api",
@@ -3756,6 +3761,7 @@ dependencies = [
  "futures",
  "napi",
  "napi-derive",
+ "omgui-fs",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3811,6 +3817,7 @@ version = "0.1.0"
 dependencies = [
  "napi",
  "napi-derive",
+ "omgui-fs",
  "omgui-napi",
  "omgui-project-files",
  "rustix",
@@ -3877,6 +3884,7 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "omgui-ext-api",
+ "omgui-fs",
  "omgui-settings",
  "omgui-settings-api",
  "serde",
@@ -3900,6 +3908,7 @@ dependencies = [
  "omgui-app-node",
  "omgui-base-api",
  "omgui-core-api",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-napi",
@@ -3925,6 +3934,7 @@ dependencies = [
  "omgui-core",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-id",
  "omgui-journal",
@@ -4013,6 +4023,7 @@ dependencies = [
  "omgui-bus-api",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-id",
  "omgui-mcp",
  "omgui-net",
@@ -4042,6 +4053,7 @@ dependencies = [
  "futures",
  "libc",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-util-api",
  "omgui-workload",
@@ -4064,6 +4076,7 @@ dependencies = [
  "omgui-bus-api",
  "omgui-core-api",
  "omgui-exec",
+ "omgui-fs",
  "omgui-harness-api",
  "omgui-harness-runtime",
  "omgui-id",
@@ -4162,6 +4175,7 @@ name = "omgui-ssh"
 version = "0.1.0"
 dependencies = [
  "omgui-exec",
+ "omgui-fs",
  "omgui-util-api",
  "tempfile",
 ]
@@ -4356,6 +4370,7 @@ name = "omgui-workload"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "omgui-fs",
  "omgui-util-api",
  "process-wrap",
  "scopeguard",

@@ -24,3 +24,6 @@ toml = "1.2"
 toml_edit = "0.25"
 zip = { version = "9.7", default-features = false, features = ["deflate"] }
 tempfile.workspace = true
+
+[dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }

@@ -280,8 +280,7 @@ async fn write_stays_anchored_to_retained_root_when_folder_is_renamed_before_com
 #[tokio::test]
 async fn folder_list_enforces_frame_entry_and_byte_caps() {
     let h = FolderHarness::new(Some(Action::Read));
-    let sub = h.share_dir.join("many");
-    std::fs::create_dir_all(&sub).unwrap();
+    let sub = omgui_fs::testing::fixture_tree(h.share_dir.join("many"));
     for i in 0..12 {
         std::fs::write(sub.join(format!("entry_{i:02}_with_a_longer_name.txt")), b"x").unwrap();
     }

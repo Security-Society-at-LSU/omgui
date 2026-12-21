@@ -75,8 +75,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = canonicalize(dir.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
-        let server = session.join("server");
-        std::fs::write(&server, "v1").unwrap();
+        let server = omgui_fs::testing::fixture_file(session.join("server"), "v1");
         let uri = Url::from_file_path(&session).unwrap();
         let mut init = json!({"processId":1, "rootUri":uri.as_str(), "capabilities":{}, "initializationOptions":{}});
         let key = |params: &Value| launch(&server, &session, &BTreeMap::new(), params.clone()).unwrap();

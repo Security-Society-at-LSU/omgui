@@ -673,8 +673,7 @@ const MEDIA: &[(&str, &[u8])] = &[("images/starfield.png", b"img"), ("icons/chec
 
 #[track_caller]
 fn folder_theme(dir: &Path, id: &str, body: &str, files: &[(&str, &[u8])]) -> std::path::PathBuf {
-    let folder = dir.join(id);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = omgui_fs::testing::fixture_tree(dir.join(id));
     fs::write(folder.join("theme.toml"), body).unwrap();
     for &(path, contents) in files {
         let file = folder.join(path);
@@ -952,8 +951,7 @@ fn extends_validation_rejects_missing_parent_depth_reserved_and_both() {
 
 #[test]
 fn ground_image_paths_escape_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = dir.path().join("outside.png");
+    let (dir, outside) = omgui_fs::testing::temporary_path("outside.png");
     fs::write(&outside, b"img").unwrap();
     let abs = std::path::absolute(&outside).unwrap();
     let cases = [

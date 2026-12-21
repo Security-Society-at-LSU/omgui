@@ -1,4 +1,5 @@
 use super::*;
+use omgui_fs::testing::{fixture_dir, fixture_file, fixture_tree};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -25,9 +26,7 @@ impl Fixture {
     }
 
     fn local(&self, name: &str) -> PathBuf {
-        let path = self.root.join(name);
-        fs::write(&path, "export default async () => ({})\n").unwrap();
-        path
+        fixture_file(self.root.join(name), "export default async () => ({})\n")
     }
 }
 
@@ -193,8 +192,7 @@ fn exact_selection_refuses_tags_ranges_and_ambiguous_package_sources() {
     }
     assert!(selection("simple", true).is_err());
     let f = Fixture::new();
-    let dir = f.root.join("package");
-    fs::create_dir(&dir).unwrap();
+    let dir = fixture_dir(f.root.join("package"));
     fs::write(dir.join("package.json"), r#"{"name":"local","main":"index.js"}"#).unwrap();
     assert_eq!(file_path(&selection(dir.to_str().unwrap(), false).unwrap()), Some(dir));
 }
@@ -203,10 +201,8 @@ fn exact_selection_refuses_tags_ranges_and_ambiguous_package_sources() {
 #[test]
 fn expanded_file_url_does_not_create_an_unmanageable_reference() {
     let f = Fixture::new();
-    let path = (0..4).fold(f.root.clone(), |directory, _| directory.join("é".repeat(60)));
-    fs::create_dir_all(&path).unwrap();
-    let source = path.join("plugin.js");
-    fs::write(&source, "export default async () => ({})\n").unwrap();
+    let path = fixture_tree((0..4).fold(f.root.clone(), |directory, _| directory.join("é".repeat(60))));
+    let source = fixture_file(path.join("plugin.js"), "export default async () => ({})\n");
     let paths = f.paths(&f.project);
     let install = action(ActionKind::Install, "project", source.to_str().unwrap());
     assert!(draft(&paths, &install, None).err().unwrap().contains("too long"));
@@ -238,10 +234,8 @@ fn native_only_references_do_not_expose_credentials_in_rows() {
 #[test]
 fn inherited_project_rows_are_read_only_without_touching_ancestor_config() {
     let f = Fixture::new();
-    let config = f.project.join("opencode.json");
-    fs::write(&config, "{\"plugin\":[\"parent-plugin\"]}").unwrap();
-    let sub = f.project.join("sub");
-    fs::create_dir(&sub).unwrap();
+    let config = fixture_file(f.project.join("opencode.json"), "{\"plugin\":[\"parent-plugin\"]}");
+    let sub = fixture_dir(f.project.join("sub"));
     let paths = f.paths(&sub);
     let selected = row(&paths, "project", "parent-plugin");
     assert!(capabilities(Some(&selected)).iter().any(|c| matches!(c, Capability::Handoff(ActionKind::Remove, _))));
@@ -258,8 +252,7 @@ fn inherited_project_rows_are_read_only_without_touching_ancestor_config() {
 fn redirected_configs_are_never_written() {
     use std::os::unix::fs::symlink;
     let (f, paths) = project();
-    let external = f.other.join("opencode.jsonc");
-    fs::write(&external, "{\"plugin\":[\"other-project\"]}").unwrap();
+    let external = fixture_file(f.other.join("opencode.jsonc"), "{\"plugin\":[\"other-project\"]}");
     symlink(&external, f.project.join("opencode.jsonc")).unwrap();
     let install = action(ActionKind::Install, "project", "benign");
     assert!(draft(&paths, &install, None).is_err());

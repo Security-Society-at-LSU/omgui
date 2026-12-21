@@ -201,8 +201,7 @@ mod tests {
 
     #[tokio::test]
     async fn frame_entry_cannot_escape_its_extension() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sketch");
+        let (tmp, dir) = omgui_fs::testing::temporary_path("sketch");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("sketch.js"), "draw()").unwrap();
         let read = |entry: &str| extension_frame_source(tmp.path().to_str().unwrap().into(), "sketch".into(), entry.into());

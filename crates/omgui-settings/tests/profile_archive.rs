@@ -1,3 +1,4 @@
+use omgui_fs::testing::{fixture_file, fixture_tree};
 use omgui_settings::app::{ActivityBarPlacement, Appearance, Bar, Button, Origin, Place, Profile, ProfileStore, TileDef, TileInstance, TilePresentation};
 use omgui_settings_api::theme::ThemeRef;
 use omgui_util_api::error::Errc;
@@ -13,8 +14,7 @@ fn themes_dir(dir: &tempfile::TempDir) -> PathBuf {
 }
 
 fn rejected_archive(dir: &tempfile::TempDir, store: &ProfileStore, archive: Vec<u8>) -> Errc {
-    let path = dir.path().join("bad.omgui-profile");
-    fs::write(&path, archive).unwrap();
+    let path = fixture_file(dir.path().join("bad.omgui-profile"), archive);
     let err = store.import(&path).unwrap_err();
     let profiles = dir.path().join("profiles");
     assert!(!profiles.exists() || fs::read_dir(profiles).unwrap().next().is_none(), "{err}");
@@ -65,9 +65,7 @@ type Assets<'a> = &'a [(&'a str, &'a [u8])];
 
 #[track_caller]
 fn archive(dir: &tempfile::TempDir, name: &str, entries: Assets<'_>) -> PathBuf {
-    let path = dir.path().join(format!("{name}.omgui-profile"));
-    fs::write(&path, write_archive(entries)).unwrap();
-    path
+    fixture_file(dir.path().join(format!("{name}.omgui-profile")), write_archive(entries))
 }
 
 fn write_archive(entries: Assets<'_>) -> Vec<u8> {
@@ -233,8 +231,7 @@ fn import_theme_collisions_rename_or_reuse() {
     ];
     for &(archive_theme, expected_ref, want_files, kept) in cases {
         let (tmp, store) = store();
-        let themes = themes_dir(&tmp);
-        fs::create_dir_all(&themes).unwrap();
+        let themes = fixture_tree(themes_dir(&tmp));
         for (name, contents) in kept {
             match contents {
                 Some(text) => fs::write(themes.join(name), text).unwrap(),
@@ -275,8 +272,7 @@ fn import_rejects_archives_over_the_limits() {
 #[test]
 fn export_charges_only_written_entries_across_the_profile_and_theme() {
     let (tmp, store, slug) = themed_store("Budget");
-    let fonts = store.dir(&slug).join("fonts");
-    fs::create_dir_all(&fonts).unwrap();
+    let fonts = fixture_tree(store.dir(&slug).join("fonts"));
     fs::File::create(fonts.join("000.ttf")).unwrap().set_len(50 * 1024 * 1024).unwrap();
     for n in 1..=497 {
         fs::write(fonts.join(format!("{n:03}.ttf")), []).unwrap();
@@ -390,10 +386,10 @@ fn export_snapshot_archives_the_live_profile() {
 
 fn folder_theme(tmp: &tempfile::TempDir, id: &str, toml: &[u8], fonts: Assets<'_>) -> PathBuf {
     let folder = themes_dir(tmp).join(id);
-    fs::create_dir_all(folder.join("fonts")).unwrap();
+    let fonts_dir = fixture_tree(folder.join("fonts"));
     fs::write(folder.join("theme.toml"), toml).unwrap();
     for (name, bytes) in fonts {
-        fs::write(folder.join("fonts").join(name), bytes).unwrap();
+        fs::write(fonts_dir.join(name), bytes).unwrap();
     }
     folder
 }

@@ -492,8 +492,7 @@ async fn explicit_direct_writes_change_git_and_non_git_workspaces_without_a_patc
 
 async fn direct_workspace(service: &SandboxService, path: &str, original: &str, content: &str, args: serde_json::Value) {
     let workspace = tempfile::tempdir().unwrap();
-    let existing = workspace.path().join(path);
-    std::fs::write(&existing, original).unwrap();
+    let existing = omgui_fs::testing::fixture_file(workspace.path().join(path), original);
     let (spec, adapter) = scripted_tool(service, &workspace, vec![read(path), write("new.txt", content)]);
     let result = run_task(spec, args).await.unwrap();
     assert!(result.patch.is_none());

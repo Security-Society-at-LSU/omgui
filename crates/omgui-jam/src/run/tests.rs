@@ -199,8 +199,7 @@ fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
     let (dir, store, mut run) = saved_review("Review this.");
     let previous = store.load("lead", "run").unwrap();
     run.edit(|top| top.description = "Edited".into());
-    let graph_path = dir.path().join("lead/run/graph-1.json");
-    std::fs::create_dir(&graph_path).unwrap();
+    let graph_path = omgui_fs::testing::fixture_dir(dir.path().join("lead/run/graph-1.json"));
     assert!(store.save("lead", &run).is_err());
     assert_eq!(store.revision("lead"), 1);
     assert_eq!(store.load("lead", "run").unwrap(), previous);

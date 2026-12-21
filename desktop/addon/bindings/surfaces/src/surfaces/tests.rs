@@ -1,5 +1,6 @@
 use super::*;
 use omgui_base_api::surface::{Modifiers, MouseButton};
+use omgui_fs::testing::fixture_file;
 use omgui_napi::test_host::{expect_invalid, expect_message, response, with_workspace};
 use omgui_surfaces::docs::Fonts;
 use serde_json::{Value, json};
@@ -23,9 +24,7 @@ fn jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
 }
 
 fn picture(dir: &Path, width: u32, pixel: [u8; 4]) -> PathBuf {
-    let image = dir.join("picture.png");
-    std::fs::write(&image, RgbaImage::filled(width, 2, pixel).to_png().unwrap()).unwrap();
-    image
+    fixture_file(dir.join("picture.png"), RgbaImage::filled(width, 2, pixel).to_png().unwrap())
 }
 
 #[test]
@@ -38,19 +37,18 @@ fn a_vnc_uri_is_checked_before_credentials_are_stored() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_session_takes_its_surfaces_with_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = picture(dir.path(), 2, [1, 2, 3, 255]);
-    let lease = Lease::acquire(dir.path().to_str().unwrap().into()).await.unwrap();
-    let surfaces = workspace_with(&lease).await.unwrap();
-    let opened = surfaces.hub.open_document(&image, Some("gone".into())).await.unwrap();
-    assert!(surfaces.hub.opened(&opened.info.uri).is_some());
-    close_owned(&lease, "gone").await;
-    assert!(surfaces.hub.opened(&opened.info.uri).is_none(), "a deleted session leaves no surface open");
-    assert!(surfaces.hub.open_surfaces().is_empty());
-    assert!(surfaces.hub.open_document(&image, Some("gone".into())).await.is_err());
-    assert!(surfaces.hub.open_surfaces().is_empty());
-    drop(lease);
-    omgui_napi::shutdown(dir.path().to_str().unwrap().into()).await.unwrap();
+    with_workspace(async |dir| {
+        let image = picture(Path::new(dir), 2, [1, 2, 3, 255]);
+        let lease = Lease::acquire(dir.into()).await.unwrap();
+        let surfaces = workspace_with(&lease).await.unwrap();
+        let opened = surfaces.hub.open_document(&image, Some("gone".into())).await.unwrap();
+        assert!(surfaces.hub.opened(&opened.info.uri).is_some());
+        close_owned(&lease, "gone").await;
+        assert!(surfaces.hub.opened(&opened.info.uri).is_none(), "a deleted session leaves no surface open");
+        assert!(surfaces.hub.open_surfaces().is_empty());
+        assert!(surfaces.hub.open_document(&image, Some("gone".into())).await.is_err());
+        assert!(surfaces.hub.open_surfaces().is_empty());
+    }).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -66,8 +64,7 @@ async fn an_agent_show_opens_the_document_for_its_session() {
     assert_eq!(opened[0].origin.server(), "docs");
     assert!(surfaces.files.locked().contains_key(&opened[0].info.uri), "the shown file is watched for changes");
 
-    let text = dir.path().join("notes.txt");
-    std::fs::write(&text, "hello").unwrap();
+    let text = fixture_file(dir.path().join("notes.txt"), "hello");
     surfaces.show_agent_file(text, Some("a".into())).await;
     assert_eq!(surfaces.hub.open_surfaces().len(), 1);
 }

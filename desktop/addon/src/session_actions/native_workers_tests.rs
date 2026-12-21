@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+use omgui_fs::testing::{fixture_dir, fixture_tree};
 use omgui_app::Application;
 use omgui_bus_api::NodeKey;
 use omgui_harness_runtime::SessionConfig;
@@ -37,8 +38,7 @@ fn graph(app: &Application, source: &str) -> (Boards, RunStore, String) {
     let data = app.data_dir().join("extensions/jam");
     let boards = Boards::open(data.join("boards")).unwrap();
     let runs = RunStore::open(data.join("runs")).unwrap();
-    let dir = app.data_dir().join("jams");
-    fs::create_dir_all(&dir).unwrap();
+    let dir = fixture_tree(app.data_dir().join("jams"));
     fs::write(dir.join("acceptance.toml"),source).unwrap();
     app.prepare_orchestrated_prompt("lead", &mut omgui_harness_api::Prompt { text: "jammin acceptance".into(), by:"user".into(), ..Default::default() });
     let run = boards.load("lead").unwrap().runs.last().unwrap().id.clone();
@@ -62,8 +62,7 @@ async fn siblings_report_under_distinct_members_and_fan_out_once() {
     let model = std::env::var("OMGUI_BENCH_MODEL").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let d = temp.path();
-    let work = d.join("project");
-    fs::create_dir(&work).unwrap();
+    let work = fixture_dir(d.join("project"));
     let marker = omgui_id::unique("audit");
     fs::write(work.join("audit.txt"), &marker).unwrap();
     let wrapper = d.join("omp");

@@ -893,7 +893,7 @@ pub(crate) async fn profiles_finish_button(data_dir: String, plan_id: String) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use omgui_fs::testing::fixture_dir;
 
     use serde_json::json;
 
@@ -914,8 +914,7 @@ mod tests {
     fn only_locally_created_sessions_authorize_a_shell() {
         let dir = tempfile::tempdir().unwrap();
         let app = Application::open_local(dir.path().into(), omgui_bus_api::NodeKey([1; 32]), "local-node".into()).unwrap();
-        let cwd = dir.path().join("work");
-        fs::create_dir(&cwd).unwrap();
+        let cwd = fixture_dir(dir.path().join("work"));
         let canonical = canonical_workspace(&cwd).unwrap();
 
         insert_session(&app, &cwd, "local", "local", "local-node", None);
@@ -1165,8 +1164,7 @@ mod tests {
     #[tokio::test]
     async fn button_approval_uses_native_context_and_expires_on_edit_or_finish() {
         with_local(async |dir, app| {
-            let cwd = omgui_exec::paths::canonicalize(dir).unwrap().join("work");
-            fs::create_dir(&cwd).unwrap();
+            let cwd = fixture_dir(omgui_exec::paths::canonicalize(dir).unwrap().join("work"));
             insert_session(&app, &cwd, "local", "local", app.node(), None);
             let mut edit = json!({
                 "button": {"id": "inspect", "label": "Inspect", "iconOnly": false, "actions": [

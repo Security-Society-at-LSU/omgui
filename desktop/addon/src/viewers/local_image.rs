@@ -220,6 +220,7 @@ pub(crate) async fn session_path(data_dir: String, id: String, target: String) -
 
 #[cfg(test)]
 mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
     use omgui_core::DomEdit;
     use super::*;
     use omgui_core_api::Draft;
@@ -251,11 +252,9 @@ mod tests {
         use std::fs;
 
         with_local(async |dir, app| {
-            let project = Path::new(dir).join("project");
-            fs::create_dir(&project).unwrap();
+            let project = fixture_dir(Path::new(dir).join("project"));
             fs::write(Path::new(dir).join("outside.png"), PNG).unwrap();
-            let image = project.join("orbit.png");
-            fs::write(&image, PNG).unwrap();
+            let image = fixture_file(project.join("orbit.png"), PNG);
             for (id, node) in [("mine", app.node()), ("remote", "other-owner")] {
                 let session = app.library().create(id).unwrap();
                 let cwd = (attr::CWD, project.to_str().unwrap().into());
@@ -285,17 +284,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn drive_absolute_images_use_the_recorded_root_for_probe_and_read() {
-        use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let parent = omgui_exec::paths::canonicalize(temp.path()).unwrap();
         let scope = parent.join("session");
-        let sibling = parent.join("session-other");
-        fs::create_dir_all(scope.join("images")).unwrap();
-        fs::create_dir(&sibling).unwrap();
-        let inside = scope.join("images/orbit.png");
-        let outside = sibling.join("orbit.png");
-        fs::write(&inside, PNG).unwrap();
-        fs::write(&outside, PNG).unwrap();
+        let images = omgui_fs::testing::fixture_tree(scope.join("images"));
+        let sibling = fixture_dir(parent.join("session-other"));
+        let inside = fixture_file(images.join("orbit.png"), PNG);
+        let outside = fixture_file(sibling.join("orbit.png"), PNG);
 
         let backslash = inside.to_str().unwrap().replace('/', "\\");
         let slash = backslash.replace('\\', "/");
@@ -324,19 +319,15 @@ mod tests {
         use std::fs;
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().canonicalize().unwrap();
-        let scope = parent.join("session");
-        let sibling = parent.join("session-other");
-        fs::create_dir(&scope).unwrap();
-        fs::create_dir(&sibling).unwrap();
+        let scope = fixture_dir(parent.join("session"));
+        let sibling = fixture_dir(parent.join("session-other"));
         let name = Path::new("orbit.png");
-        let outside = sibling.join(name);
-        fs::write(&outside, PNG).unwrap();
+        let outside = fixture_file(sibling.join(name), PNG);
         assert_eq!(probe(Some(&scope), name), Err(Unavailable::Missing));
         assert_eq!(probe(Some(&scope), &outside), Err(Unavailable::Disallowed));
         assert_eq!(probe(Some(&scope), Path::new("../session-other/orbit.png")), Err(Unavailable::Disallowed));
 
-        let absolute = scope.join(name);
-        fs::write(&absolute, PNG).unwrap();
+        let absolute = fixture_file(scope.join(name), PNG);
         assert_eq!(probe(Some(&scope), name), Ok(()));
         for path in [absolute.as_path(), Path::new("./orbit.png")] {
             let (bytes, format, size) = read(Some(&scope), path).unwrap();
@@ -406,10 +397,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let parent = tmp.path().canonicalize().unwrap();
         let scope = parent.join("scope");
-        let outside = parent.join("outside");
-        let sub = scope.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        fs::create_dir(&outside).unwrap();
+        let sub = omgui_fs::testing::fixture_tree(scope.join("sub"));
+        let outside = fixture_dir(parent.join("outside"));
         let name = Path::new("sub/orbit.png");
         fs::write(scope.join(name), PNG).unwrap();
         fs::write(outside.join("orbit.png"), PNG).unwrap();

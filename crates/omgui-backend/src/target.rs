@@ -157,8 +157,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_replaced_cli_loses_its_grant_even_after_a_successful_probe() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("codex");
+        let (dir, exe) = omgui_fs::testing::temporary_path("codex");
         let private = dir.path().join("child");
         let mut config = SessionConfig { delegated_access: Some(AccessLevel::Full), private_dir: Some(private.clone()), ..Default::default() };
         let probe = Probe::default();

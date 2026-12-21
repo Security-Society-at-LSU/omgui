@@ -49,6 +49,7 @@ x11rb = { version = "0.13", features = ["randr"] }
 image = { version = "0.25.10", default-features = false, features = ["ico"] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-mcp = { path = "../omgui-mcp" }
 omgui-exec = { workspace = true, features = ["paths", "process"] }
 proptest.workspace = true

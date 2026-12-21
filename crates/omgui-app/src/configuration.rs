@@ -173,10 +173,8 @@ mod tests {
     #[tokio::test]
     async fn project_context_reads_current_settings_without_replacing_caller_context_or_sharing_with_children() {
         let (dir, app) = app();
-        let projects = dir.path().join("projects");
-        std::fs::create_dir(&projects).unwrap();
-        let path = projects.join("docs.json");
-        std::fs::write(&path, r#"{"instructions":"Old project instructions"}"#).unwrap();
+        let projects = omgui_fs::testing::fixture_dir(dir.path().join("projects"));
+        let path = omgui_fs::testing::fixture_file(projects.join("docs.json"), r#"{"instructions":"Old project instructions"}"#);
         let caller = SessionConfig { project: Some("docs".into()), context: Some("Caller context".into()), ..Default::default() };
         let mut first = caller.clone();
         app.add_project_context(&mut first).await;

@@ -57,8 +57,7 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     fs::hard_link(&exe, &rustup).unwrap();
     assert!(app.trust_rust_analyzer(&root, &exe, &digest).unwrap_err().message.contains("proxy"));
     fs::remove_file(rustup).unwrap();
-    let link_dir = data.join("linked");
-    fs::create_dir(&link_dir).unwrap();
+    let link_dir = omgui_fs::testing::fixture_dir(data.join("linked"));
     let link = link_dir.join("rust-analyzer");
     symlink(&exe, &link).unwrap();
     assert!(app.trust_rust_analyzer(&root, &link, &digest).is_err());
@@ -73,8 +72,7 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     let eligible = session(&app, &adapter, &alias, "routed").await;
     let peer = socket(eligible.lsp_broker.as_ref().unwrap()).await;
     let routed = client(&app, "routed");
-    let nested = root.join("nested");
-    fs::create_dir(&nested).unwrap();
+    let nested = omgui_fs::testing::fixture_dir(root.join("nested"));
     assert_eq!(service.key(&routed, params(&nested)).err().unwrap().code, Errc::PermissionDenied);
     let index = service.key(&routed, params(&root)).unwrap();
     let modified = exe.metadata().unwrap().modified().unwrap();
@@ -98,8 +96,7 @@ async fn trusted_extension_has_its_own_authority_and_shares_only_the_leads_index
     let (app, adapter, exe, digest) = setup(&data);
     let root = data.join("lead-checkout");
     let other = data.join("other-checkout");
-    let admin = root.join(".git/worktrees/other");
-    fs::create_dir_all(&admin).unwrap();
+    let admin = omgui_fs::testing::fixture_tree(root.join(".git/worktrees/other"));
     fs::create_dir(&other).unwrap();
     fs::write(other.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
     fs::write(admin.join("commondir"), "../..\n").unwrap();

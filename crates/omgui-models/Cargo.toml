@@ -19,4 +19,5 @@ tokio.workspace = true
 unicode-segmentation = "1"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

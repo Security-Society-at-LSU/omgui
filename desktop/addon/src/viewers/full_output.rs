@@ -154,8 +154,7 @@ mod tests {
 
         with_local(async |dir, app| {
             let native = app.data_dir().join("first.jsonl");
-            let scoped = app.data_dir().join("first/local");
-            fs::create_dir_all(&scoped).unwrap();
+            let scoped = omgui_fs::testing::fixture_tree(app.data_dir().join("first/local"));
             let output = "more than the preview";
             fs::write(scoped.join("0.log"), output).unwrap();
             let writer = app.library().create("s").unwrap().writer;
@@ -180,8 +179,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(temp.path()).unwrap();
         let native_file = base.join("first.jsonl");
-        let scoped = base.join("first/local");
-        fs::create_dir_all(&scoped).unwrap();
+        let scoped = omgui_fs::testing::fixture_tree(base.join("first/local"));
         let output = "first line\nmissing from preview\nlast line\n";
         let spill = format!("0:{}", output.len());
         let source = Origin { native_file: &native_file, native_id: "first", tool_call: "call-A", spill: &spill };
@@ -195,8 +193,7 @@ mod tests {
         fs::write(scoped.join("9.log"), "not this result").unwrap();
         assert_eq!(read_spill(&source).as_deref(), Some(output));
 
-        let sibling = base.join("other/local");
-        fs::create_dir_all(&sibling).unwrap();
+        let sibling = omgui_fs::testing::fixture_tree(base.join("other/local"));
         fs::write(sibling.join("0.log"), output).unwrap();
         append("other", native_record.clone());
         assert_eq!(read_spill(&source), None);

@@ -146,8 +146,7 @@ mod tests {
 
     #[test]
     fn snapshot_links_the_open_file_even_after_a_worktree_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("index");
+        let (temp, path) = omgui_fs::testing::temporary_path("index");
         let snapshot = temp.path().join("snapshot");
         fs::write(&path, "original").unwrap();
         let file = fs::File::open(&path).unwrap();

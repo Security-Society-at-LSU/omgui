@@ -8,8 +8,7 @@ const GRAPH: &str = "# Preserve exact comments, quotes, and whitespace.\n[[node]
 
 fn project() -> (tempfile::TempDir, Fixture) {
     let (dir, app) = Fixture::temporary();
-    let cwd = dir.path().join("project");
-    fs::create_dir(&cwd).unwrap();
+    let cwd = omgui_fs::testing::fixture_dir(dir.path().join("project"));
     app.host.borrow_mut().cwd = cwd;
     app.host.borrow_mut().overrides = json!({"project_dir":"workflows"});
     (dir, app)
@@ -125,10 +124,8 @@ fn jam_library_rejects_traversal_and_external_symlinks() {
     let (dir, project) = project();
     let original = project.put("routes.toml", GRAPH);
     let jams = original.parent().unwrap();
-    let outside = dir.path().join("outside");
-    fs::create_dir(&outside).unwrap();
-    let foreign = outside.join("alias.toml");
-    fs::write(&foreign, GRAPH).unwrap();
+    let outside = omgui_fs::testing::fixture_dir(dir.path().join("outside"));
+    let foreign = omgui_fs::testing::fixture_file(outside.join("alias.toml"), GRAPH);
     symlink(&foreign, jams.join("alias.toml")).unwrap();
     symlink(&outside, jams.join("external")).unwrap();
     assert_eq!(project.call(json!({"kind": "list"})).unwrap()["names"], json!(["routes"]));

@@ -25,8 +25,7 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     let followup = boards.reply(&root, "lead", &public, "Follow-up").unwrap();
     boards.mark_read(&root, USER, std::slice::from_ref(&public)).unwrap();
 
-    let global = directory.path().join("jams");
-    std::fs::create_dir(&global).unwrap();
+    let global = omgui_fs::testing::fixture_dir(directory.path().join("jams"));
     std::fs::write(global.join("checks.toml"), [
         "[interface]\noutcomes = ['clear']\n".into(),
         source::agent("inspect", "Inspect the draft", &["ready"]),

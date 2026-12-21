@@ -56,8 +56,7 @@ mod tests {
     #[ignore = "requires the local release archive produced by .github/ci/stage-release.sh"]
     fn real_archive_is_accepted_by_the_updater() {
         let archive = std::env::var_os("OMGUI_TEST_RELEASE_ARCHIVE").unwrap();
-        let output = tempfile::tempdir().unwrap();
-        let payload = output.path().join("payload");
+        let (_output, payload) = omgui_fs::testing::temporary_path("payload");
         crate::unpack::unpack(crate::model::ArchiveFormat::TarGz, std::path::Path::new(&archive), &payload).unwrap();
         let version = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
         super::executable(&payload, &version).unwrap();

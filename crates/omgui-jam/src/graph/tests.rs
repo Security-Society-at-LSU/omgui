@@ -391,8 +391,7 @@ fn extra_graph_directories_shadow_each_other_and_the_global_folder_in_order() {
     jams.put("build", NODE);
     jams.put("global-only", NODE);
     for name in ["first", "second"] {
-        let dir = jams.dir.path().join(name);
-        std::fs::create_dir(&dir).unwrap();
+        let dir = omgui_fs::testing::fixture_dir(jams.dir.path().join(name));
         std::fs::write(dir.join("build.toml"), format!("description = '{name}'\n{NODE}")).unwrap();
         jams.roots.extra.push(dir);
     }

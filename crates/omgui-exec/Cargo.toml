@@ -20,4 +20,5 @@ tokio = { workspace = true, optional = true }
 dunce = { version = "1", optional = true }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

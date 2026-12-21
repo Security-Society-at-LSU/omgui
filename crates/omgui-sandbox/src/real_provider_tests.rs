@@ -16,8 +16,7 @@ fn fixture(name: &str) -> PathBuf {
 
 async fn exercise(machine: &Machine, kind: SandboxKind, name: &str) {
     ensure_ready(machine, kind).await.expect("provider prerequisites must be satisfied");
-    let workspace = tempfile::tempdir().unwrap();
-    let original = workspace.path().join("original.txt");
+    let (workspace, original) = omgui_fs::testing::temporary_path("original.txt");
     std::fs::write(&original, b"host baseline\n").unwrap();
     let spec = SandboxSpec { name: name.into(), workspace: workspace.path().into(), env: Vec::new(), options: SandboxOptions::default() };
     let mut sandbox = tokio::time::timeout(Duration::from_secs(30), start(machine, kind, spec)).await.expect("provider start timed out").unwrap();

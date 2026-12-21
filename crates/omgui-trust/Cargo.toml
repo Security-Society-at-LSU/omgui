@@ -28,6 +28,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 data-encoding = "2"
 proptest.workspace = true
 futures.workspace = true

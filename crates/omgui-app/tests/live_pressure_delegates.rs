@@ -28,8 +28,7 @@ impl Drop for Scope {
 #[ignore = "ten real OMP model calls; set OMGUI_BENCH_MODEL and OMGUI_PRESSURE_MODE=enforce"]
 async fn ten_real_omp_delegates_hold_simultaneous_tool_calls() {
     let model = std::env::var("OMGUI_BENCH_MODEL").expect("choose an authenticated OMP model");
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("work");
+    let (dir, cwd) = omgui_fs::testing::temporary_path("work");
     fs::create_dir(&cwd).unwrap();
     fs::write(cwd.join("hold.py"),"import pathlib,sys,time\np=pathlib.Path(__file__).parent\n(p / ('active-'+str(int(sys.argv[1])))).touch()\nt=time.monotonic()\nwhile not (p/'release').exists() and time.monotonic()-t<180:time.sleep(.2)\n").unwrap();
     let Protection::Active(limits) = omgui_workload::init() else {

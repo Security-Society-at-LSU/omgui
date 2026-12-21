@@ -517,8 +517,7 @@ mod tests {
 
     #[test]
     fn guest_paths_round_trip_and_can_be_cleared() {
-        let dir = tempfile::tempdir().unwrap();
-        let disk = dir.path().join("guest disk.raw");
+        let (_dir, disk) = omgui_fs::testing::temporary_path("guest disk.raw");
         let mut changes = edit("  ", &["build"]);
         changes.vm_disk = disk.to_str().unwrap().to_owned();
         let saved = apply(changes).unwrap();
@@ -847,8 +846,7 @@ mod tests {
     }
 
     fn repository(parent: &Path, content: &str) -> PathBuf {
-        let repo = parent.join("repo");
-        std::fs::create_dir(&repo).unwrap();
+        let repo = omgui_fs::testing::fixture_dir(parent.join("repo"));
         git(&repo, &["init", "-q"]);
         std::fs::write(repo.join("tracked.txt"), format!("{content}\n")).unwrap();
         git(&repo, &["add", "."]);

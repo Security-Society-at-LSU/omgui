@@ -76,8 +76,7 @@ async fn checking_a_published_release_discovers_the_app_offer_without_installing
 
 #[tokio::test]
 async fn direct_install_migrates_legacy_data_without_merging_workspaces() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = dir.path().join("loa");
+    let (dir, old) = omgui_fs::testing::temporary_path("loa");
     let new = dir.path().join("omgui");
     let migrate = async |contents: &str| {
         std::fs::create_dir(&old).unwrap();

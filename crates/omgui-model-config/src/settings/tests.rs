@@ -5,10 +5,10 @@ const MODELS: &str = "providers:\n  gw:\n    baseUrl: https://gw.example.com/v1\
 
 fn load() -> (tempfile::TempDir, OmpConfig, ModelsYml, ModelSettings) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.yml"), CONFIG).unwrap();
-    std::fs::write(dir.path().join("models.yml"), MODELS).unwrap();
-    let config = OmpConfig::load(&dir.path().join("config.yml")).unwrap();
-    let models = ModelsYml::load(&dir.path().join("models.yml")).unwrap();
+    let config = omgui_fs::testing::fixture_file(dir.path().join("config.yml"), CONFIG);
+    let models = omgui_fs::testing::fixture_file(dir.path().join("models.yml"), MODELS);
+    let config = OmpConfig::load(&config).unwrap();
+    let models = ModelsYml::load(&models).unwrap();
     let s = read(&config, &models);
     (dir, config, models, s)
 }
@@ -25,8 +25,7 @@ fn field(key: &str, value: FieldValue) -> OverrideField {
 
 #[test]
 fn global_model_edits_keep_scoped_aliases_in_canonical_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     std::fs::write(&path, "enabledModels:\n  - pathPrefixes: [~/shared]\n    pathPrefix: ~/project\n    patterns: [b/*]\n    items: a/*\n").unwrap();
     let mut config = OmpConfig::load(&path).unwrap();
     apply_enabled_models(&mut config, &[ModelToggle { selector: "a/x".into(), enabled: true }]).unwrap();

@@ -63,8 +63,7 @@ fn apply_touches_only_what_the_sandbox_changed() {
 #[cfg(unix)]
 #[test]
 fn copy_back_refuses_a_replaced_workspace_directory() {
-    let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("workspace");
+    let (root, workspace) = omgui_fs::testing::temporary_path("workspace");
     let elsewhere = root.path().join("other");
     std::fs::create_dir_all(workspace.join("nested")).unwrap();
     std::fs::create_dir(&elsewhere).unwrap();
@@ -82,8 +81,7 @@ fn conflict(initial: &[(&str, &str)], (path, edit): (&str, &str), returned: &[(&
     let root = tempfile::tempdir().unwrap();
     let workspace = tree(root.path(), "ws", initial);
     let base = manifest(&workspace, LIMITS).unwrap();
-    let host_file = workspace.join(path);
-    std::fs::write(&host_file, edit).unwrap();
+    let host_file = omgui_fs::testing::fixture_file(workspace.join(path), edit);
     let staging = tree(root.path(), "staging", returned);
     let error = apply(&workspace, &staging, &base).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);

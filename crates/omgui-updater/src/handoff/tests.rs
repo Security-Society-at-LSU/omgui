@@ -8,16 +8,14 @@ use crate::tests::support::{archive, v};
 
 fn stage_active(root: &Path, version: &str, with_exe: bool) {
     let dir = stage::product_dir(root, APP).join(version);
-    let artifacts = dir.join("artifact");
-    std::fs::create_dir_all(&artifacts).unwrap();
+    let artifacts = omgui_fs::testing::fixture_tree(dir.join("artifact"));
     let archive = archive(|add| {
         if with_exe {
             add(&format!("omgui{}", std::env::consts::EXE_SUFFIX), b"fixture", 0o755);
         }
     });
     let artifact_name = "omgui-linux-x64.tar.gz";
-    let artifact = artifacts.join(artifact_name);
-    std::fs::write(&artifact, &archive).unwrap();
+    let artifact = omgui_fs::testing::fixture_file(artifacts.join(artifact_name), &archive);
     crate::unpack::unpack(ArchiveFormat::TarGz, &artifact, &dir.join("payload")).unwrap();
     let manifest = StagedManifest {
         product: APP.into(),
@@ -58,13 +56,11 @@ fn rejects_a_tampered_or_incomplete_staged_payload() {
     let exe = app_handoff(root, &v("0.1.0")).expect("the staged build starts");
     std::fs::write(&exe, b"tampered").unwrap();
     assert_eq!(app_handoff(root, &v("0.1.0")), None, "a rewritten executable is not launched");
-    let extra = exe.parent().unwrap().join("injected");
-    std::fs::write(&extra, b"void 0").unwrap();
+    let extra = omgui_fs::testing::fixture_file(exe.parent().unwrap().join("injected"), b"void 0");
     assert_eq!(app_handoff(root, &v("0.1.0")), None, "an extra payload file is not launched");
 
     stage_active(root, "0.1.1-nightly.10", true);
-    let artifact = stage::product_dir(root, APP).join("0.1.1-nightly.10/artifact/omgui-linux-x64.tar.gz");
-    std::fs::write(&artifact, b"replaced").unwrap();
+    let artifact = omgui_fs::testing::fixture_file(stage::product_dir(root, APP).join("0.1.1-nightly.10/artifact/omgui-linux-x64.tar.gz"), b"replaced");
     assert_eq!(app_handoff(root, &v("0.1.0")), None, "an archive that does not match the manifest is not launched");
     std::fs::remove_file(&artifact).unwrap();
     assert_eq!(app_handoff(root, &v("0.1.0")), None, "a missing archive is not launched");

@@ -29,6 +29,7 @@ schemars = "1"
 scopeguard = "1"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-account-api.workspace = true
 omgui-trust = { path = "../omgui-trust" }
 omgui-mcp = { path = "../omgui-mcp" }

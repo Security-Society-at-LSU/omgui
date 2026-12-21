@@ -2,8 +2,7 @@ use super::*;
 
 #[test]
 fn key_sources_never_carry_values() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("models.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("models.yml");
     std::fs::write(&path, "providers:\n  gw:\n    apiKey: sk-supersecret\n  px:\n    apiKey: '!op read x'\n  ev:\n    apiKey: GW_KEY\n  only-url:\n    baseUrl: https://local.test\n  mistral:\n    discovery: {type: remote}\n  google:\n    apiKey: 12\n").unwrap();
     let models = ModelsYml::load(&path).unwrap();
     let rows: Vec<_> = candidates(&models).collect();

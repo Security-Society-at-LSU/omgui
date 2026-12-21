@@ -165,8 +165,7 @@ fn load_errors_validate_version_slug_and_disk() {
     assert!(store.create_from("x", &Profile::default(), "../nope").unwrap_err().code == Errc::InvalidArgument);
 
     let dir = tempfile::tempdir().unwrap();
-    let blocker = dir.path().join("blocker");
-    fs::write(&blocker, "not a directory").unwrap();
+    let blocker = omgui_fs::testing::fixture_file(dir.path().join("blocker"), "not a directory");
     let store = ProfileStore::new(blocker);
     assert!(store.create("p", &Profile::default()).is_err());
     assert!(store.create_from("q", &Profile::default(), "s").is_err());
@@ -255,11 +254,10 @@ fn create_from_copies_assets_and_keeps_origin() {
 fn create_from_does_not_follow_symlinks() {
     use std::os::unix::fs::symlink;
     let (_dir, store, source) = store_with("source", &complex_profile());
-    let scripts = store.dir(&source).join("scripts");
-    fs::create_dir_all(&scripts).unwrap();
-    let secret = tempfile::tempdir().unwrap();
-    fs::write(secret.path().join("secret.txt"), "top secret").unwrap();
-    symlink(secret.path().join("secret.txt"), scripts.join("leak.txt")).unwrap();
+    let scripts = omgui_fs::testing::fixture_tree(store.dir(&source).join("scripts"));
+    let (_secret, path) = omgui_fs::testing::temporary_path("secret.txt");
+    fs::write(&path, "top secret").unwrap();
+    symlink(path, scripts.join("leak.txt")).unwrap();
     let slug = store.create_from("copy", &Profile::default(), &source).unwrap();
     assert!(!store.dir(&slug).join("scripts/leak.txt").exists(), "symlinks are not copied");
 }

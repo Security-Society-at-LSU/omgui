@@ -135,8 +135,7 @@ fn roles_resolve_through_aliases_and_fallbacks_to_available_models() {
         ("modelRoles:\n  slow: absent/model,openai-codex/gpt-y\n", vec![("slow", gpt)]),
         ("modelRoles:\n  a: '@b'\n  b: '@a'\n", vec![]),
     ];
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     let names = HashMap::from([("anthropic".to_owned(), "Anthropic".to_owned())]);
     for (yaml, expected) in cases {
         std::fs::write(&path, yaml).unwrap();
@@ -151,8 +150,7 @@ fn roles_resolve_through_aliases_and_fallbacks_to_available_models() {
 fn catalog_wire_rows_preserve_names_and_prefer_qualified_matches_then_first_bare_id() {
     use serde_json::json;
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     std::fs::write(&path, "modelRoles:\n  bare: x\n  qualified: first/x\n").unwrap();
     let available: Vec<RpcModel> = serde_json::from_value(json!([
         {"provider": "nested", "id": "first/x"},

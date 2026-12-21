@@ -1,13 +1,12 @@
 use super::*;
+use omgui_fs::testing::{fixture_tree, temporary_path};
 use crate::{Installed, tests::write};
 use serde_json::json;
 use std::fs;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
-    fs::create_dir_all(&plugins).unwrap();
+    let (temp, config) = temporary_path("config");
+    let plugins = fixture_tree(config.join("plugins"));
     (temp, config, plugins)
 }
 
@@ -61,12 +60,10 @@ fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
 
 #[test]
 fn missing_catalogs_keep_other_marketplaces_and_installed_rows() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
+    let (temp, config) = temporary_path("config");
     let plugins = temp.path().join("custom-plugin-cache");
     let cached = temp.path().join("cached");
-    let empty = temp.path().join("empty-cache");
-    fs::create_dir_all(&empty).unwrap();
+    let empty = fixture_tree(temp.path().join("empty-cache"));
     registry(&plugins, json!({
         "alpha@cached": [{"scope": "user", "version": "1.0"}]
     }));
@@ -149,8 +146,7 @@ fn catalog_entries_carry_metadata_and_resolve_sources_inside_the_checkout() {
 fn absolute_catalog_sources_are_shown_but_never_local() {
     let (temp, config, plugins) = fixture();
     let checkout = temp.path().join("checkout");
-    let outside = temp.path().join("outside");
-    fs::create_dir_all(&outside).unwrap();
+    let outside = fixture_tree(temp.path().join("outside"));
     let manifest = json!({"plugins": [{"name": "outside", "source": outside.to_string_lossy()}]});
     write_json(&plugins.join("known_marketplaces.json"), &json!({"market": catalog(&checkout, &manifest)}));
 
@@ -164,8 +160,7 @@ fn absolute_catalog_sources_are_shown_but_never_local() {
 fn catalog_metadata_enriches_every_scope_of_an_installed_plugin() {
     let (temp, config, plugins) = fixture();
     let checkout = temp.path().join("checkout");
-    let project = temp.path().join("project");
-    fs::create_dir_all(&project).unwrap();
+    let project = fixture_tree(temp.path().join("project"));
     registry(&plugins, json!({
         "alpha@market": [
             {"scope": "user", "version": "1.0"},

@@ -371,8 +371,7 @@ fn graph_apply_does_not_approve_a_bundle_invocation_that_changed_after_review() 
     let (dir, jam) = Fixture::with_permissions("ask");
     let cwd = dir.path();
     let folder = install_bundle(cwd, "bundle", "description = 'Bundle under edit'\n");
-    let script = folder.join("check.sh");
-    std::fs::write(&script, "echo bundled\n").unwrap();
+    let script = omgui_fs::testing::fixture_file(folder.join("check.sh"), "echo bundled\n");
     let project = cwd.join("check.sh");
     std::fs::write(&project, "#!/bin/sh\necho project\n").unwrap();
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();

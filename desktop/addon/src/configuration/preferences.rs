@@ -810,6 +810,7 @@ pub(crate) async fn preferences_edit_model_role(data_dir: String, input: String)
 
 #[cfg(test)]
 mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
     use super::*;
     use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
     use serde_json::json;
@@ -817,8 +818,7 @@ mod tests {
     #[tokio::test]
     async fn project_instructions_skip_omp_files_and_write_only_the_chosen_project() {
         with_workspace(async |dir| {
-            let project = canonicalize(dir).unwrap().join("selected");
-            fs::create_dir(&project).unwrap();
+            let project = fixture_dir(canonicalize(dir).unwrap().join("selected"));
             let folder = || Some(project.to_str().unwrap().to_owned());
             fs::write(project.join(".omp"), "untouched").unwrap();
             let list = |folder| preferences_documents(dir.into(), folder, "projectInstructions".into());
@@ -861,9 +861,8 @@ mod tests {
     #[tokio::test]
     async fn settings_preserve_tool_configuration_without_exposing_launch_details() {
         with_workspace(async |dir| {
-            let config = Path::new(dir).join("config.toml");
             let contents = format!("version = {CURRENT_VERSION}\n[mcp_servers.review]\ncommand = 'local-tool'\nargs = ['private']\nenabled = false\n");
-            fs::write(&config, contents).unwrap();
+            let config = fixture_file(Path::new(dir).join("config.toml"), contents);
             let change = |value| json!({"kind": "chatLineLength", "value": value}).to_string();
             let edited = response(preferences_edit_setting(dir.into(), change(480)).await);
             assert_eq!(edited["chatLineLength"], 480);
@@ -888,8 +887,7 @@ mod tests {
     async fn project_and_session_pins_are_independent_even_with_the_same_name() {
         with_workspace(async |dir| {
             let root = Path::new(dir);
-            let folder = root.join("review");
-            fs::create_dir(&folder).unwrap();
+            let folder = fixture_dir(root.join("review"));
             let store = omgui_projects::FileSettingsStore::in_data_dir(root);
             let name = store.register_folder(&folder, &BTreeSet::new()).unwrap();
             set_project_pinned(dir.into(), name.clone(), true).await.unwrap();
@@ -909,8 +907,7 @@ mod tests {
         use omgui_harness::testing::ScriptedAdapter;
         use omgui_harness_runtime::DelegationSupport;
         with_workspace(async |dir| {
-            let config = Path::new(dir).join("config.toml");
-            fs::write(&config, format!("version = {CURRENT_VERSION}\n[interop.harness.opencode]\ntarget = true\nallow_unverified_levels = true\n")).unwrap();
+            fs::write(Path::new(dir).join("config.toml"), format!("version = {CURRENT_VERSION}\n[interop.harness.opencode]\ntarget = true\nallow_unverified_levels = true\n")).unwrap();
             let app = local_app(dir).await;
             let adapter = std::sync::Arc::new(ScriptedAdapter::new("opencode")
                 .with_delegation_support(DelegationSupport::unsupported("not installed")));

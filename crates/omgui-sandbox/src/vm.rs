@@ -82,8 +82,7 @@ mod tests {
 
     #[test]
     fn vm_guest_paths_refuse_missing_files_and_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("guest disk.raw");
+        let (dir, image) = omgui_fs::testing::temporary_path("guest disk.raw");
         assert!(guest_file("Guest disk", &image).is_err());
         assert!(guest_file("Guest disk", dir.path()).is_err());
         assert!(guest_file("Guest disk", Path::new("fixtures/guest.raw")).is_err());

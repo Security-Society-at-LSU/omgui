@@ -118,8 +118,7 @@ mod tests {
     async fn registering_a_folder_does_not_claim_a_history_projects_notes() {
         with_workspace(async |dir| {
             seed_project_history(dir, "Orchard").await;
-            let folder = Path::new(dir).join("Orchard");
-            std::fs::create_dir(&folder).unwrap();
+            let folder = omgui_fs::testing::fixture_dir(Path::new(dir).join("Orchard"));
             let register = || register_note_folder(dir.into(), folder.to_str().unwrap().into());
             let project = register().await.unwrap();
             assert_eq!(project, "Orchard 2");

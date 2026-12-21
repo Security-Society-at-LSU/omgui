@@ -7,8 +7,7 @@ pub(super) const JAM: &str = "[[node]]\nid = 'a'\nrun = ['check.sh']\noutcomes =
 
 #[test]
 fn zipped_folder_or_folder_contents_unpack_into_a_named_jam() {
-    let dir = tempfile::tempdir().unwrap();
-    let jams = dir.path().join("jams");
+    let (dir, jams) = omgui_fs::testing::temporary_path("jams");
     let folder = dir.path().join("anything.zip");
     zip(&folder, &[("ci/ci.jam", JAM, 0o644), ("ci/check.sh", "exit 0\n", 0o755), ("ci/agents/fixer.md", "Fix it.\n", 0o644)]);
     assert_eq!(import_zip(&folder, &jams).unwrap(), "ci");
@@ -30,8 +29,7 @@ fn zipped_folder_or_folder_contents_unpack_into_a_named_jam() {
 
 #[test]
 fn archives_without_a_main_jam_or_with_unsafe_paths_leave_nothing_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let jams = dir.path().join("jams");
+    let (dir, jams) = omgui_fs::testing::temporary_path("jams");
     for (file, entries, message) in [
         ("other.zip", &[("ci/other.jam", JAM, 0o644)][..], "expected <name>/<name>.jam"),
         ("escape.zip", &[("escape/escape.jam", JAM, 0o644), ("../outside.sh", "", 0o644)][..], "not a safe path"),

@@ -11,4 +11,5 @@ serde_json.workspace = true
 syn.workspace = true
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

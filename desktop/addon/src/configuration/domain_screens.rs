@@ -494,6 +494,7 @@ pub(crate) async fn workflow_edit(data_dir: String, revision: String, input: Str
 
 #[cfg(test)]
 mod tests {
+    use omgui_fs::testing::{fixture_dir, fixture_file};
     use super::*;
     use omgui_node_accounts::accounts::with_model_files;
     use crate::runtime::test_host::{expect_message, response};
@@ -504,8 +505,7 @@ mod tests {
     async fn model_settings_detect_external_changes_and_preserve_unreadable_files() {
         with_model_files(async |dir| {
             let before = models_settings_stamp(dir.into(), None).await.unwrap();
-            let config = Path::new(dir).join("config.yml");
-            fs::write(&config, [0xff]).unwrap();
+            let config = fixture_file(Path::new(dir).join("config.yml"), [0xff]);
             let revision = models_settings_stamp(dir.into(), None).await.unwrap();
             assert_ne!(before, revision);
             assert!(models_catalog(dir.into()).await.unwrap_err().reason.starts_with("Read model catalog:"));
@@ -514,8 +514,7 @@ mod tests {
             let error = models_edit(dir.into(), revision, edit.to_string()).await.unwrap_err();
             assert!(error.reason.starts_with("Read model settings:"));
             assert_eq!(fs::read(config).unwrap(), [0xff]);
-            let models = Path::new(dir).join("models.yml");
-            fs::write(&models, "providers: [").unwrap();
+            let models = fixture_file(Path::new(dir).join("models.yml"), "providers: [");
             expect_message(models_refresh(dir.into()).await, "models.yml");
             assert_eq!(fs::read_to_string(models).unwrap(), "providers: [");
         }).await;
@@ -524,8 +523,7 @@ mod tests {
     #[tokio::test]
     async fn disabling_an_agent_invalidates_the_previous_selection() {
         with_model_files(async |dir| {
-            let agents = Path::new(dir).join("agents");
-            fs::create_dir(&agents).unwrap();
+            let agents = fixture_dir(Path::new(dir).join("agents"));
             let text = "---\nname: reviewer\ndescription: Review patches\n---\nCheck the diff.\n";
             fs::write(agents.join("reviewer.md"), text).unwrap();
             let listing = response(agent_definitions(dir.into(), None).await);
@@ -565,9 +563,8 @@ mod tests {
     #[tokio::test]
     async fn workflow_rules_save_preserves_model_assignments_and_rejects_stale_deletion() {
         with_model_files(async |dir| {
-            let config = Path::new(dir).join("config.yml");
             let contents = "modelRoles:\n  DEEP: vendor/model:high\n";
-            fs::write(&config, contents).unwrap();
+            let config = fixture_file(Path::new(dir).join("config.yml"), contents);
             let initial = response(workflow_definitions(dir.into(), None).await);
             let revision = initial["revision"].as_str().unwrap();
             let mut workflow = initial["workflows"][0].clone();
@@ -588,10 +585,8 @@ mod tests {
     async fn project_model_stamp_tracks_project_config_and_folder_remaps() {
         with_model_files(async |dir| {
             let root = Path::new(dir);
-            let checkout = root.join("checkout");
-            let moved = root.join("moved");
-            fs::create_dir(&checkout).unwrap();
-            fs::create_dir(&moved).unwrap();
+            let checkout = fixture_dir(root.join("checkout"));
+            let moved = fixture_dir(root.join("moved"));
             let store = FileSettingsStore::in_data_dir(root);
             let project = store.register_folder(&checkout, &Default::default()).unwrap();
             assert_eq!(project, "checkout");

@@ -326,8 +326,7 @@ server.serve_forever()
         let (name, script) = ("opencode.cmd", format!("@echo off\r\npython \"{}\" %*\r\n", dir.join("fake.py").display()));
         #[cfg(not(windows))]
         let (name, script) = ("opencode", format!("#!/bin/sh\nexec python3 \"{}\" \"$@\"\n", dir.join("fake.py").display()));
-        let path = dir.join(name);
-        std::fs::write(&path, script).unwrap();
+        let path = omgui_fs::testing::fixture_file(dir.join(name), script);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

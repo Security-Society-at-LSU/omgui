@@ -36,11 +36,8 @@ pub fn session_root(
 
 #[cfg(test)]
 pub fn seed_history(dir: &str) -> std::path::PathBuf {
-    let session = std::path::Path::new(dir).join("sessions/s");
-    std::fs::create_dir_all(&session).unwrap();
-    let journal = session.join("journal.loaj");
-    std::fs::write(&journal, include_bytes!("../../../../crates/omgui-bus/tests/fixtures/journal/s/journal.loaj")).unwrap();
-    journal
+    let session = omgui_fs::testing::fixture_tree(std::path::Path::new(dir).join("sessions/s"));
+    omgui_fs::testing::fixture_file(session.join("journal.loaj"), include_bytes!("../../../../crates/omgui-bus/tests/fixtures/journal/s/journal.loaj"))
 }
 
 pub async fn install_local(dir: &str, identity: &NodeIdentity) -> AppHandle {

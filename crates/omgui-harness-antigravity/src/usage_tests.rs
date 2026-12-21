@@ -83,8 +83,7 @@ fn the_fixture_reports_exactly_its_two_model_calls() {
 }
 
 pub(crate) fn recorder(dir: &Path, parent: Option<UsageParent>, version: &str) -> Recorder {
-    let conversations = dir.join("conversations");
-    std::fs::create_dir_all(&conversations).unwrap();
+    let conversations = omgui_fs::testing::fixture_tree(dir.join("conversations"));
     std::fs::create_dir_all(dir.join("agent").join("tokenmunchers")).unwrap();
     let mut recorder = Recorder::at(conversations, dir.join("usage-cursor.json"), Some(dir.join("agent")), parent);
     recorder.set_version(Some(version));
@@ -282,8 +281,7 @@ fn assert_gemini(fixture: &str, expected: [(f64, i64); 2]) {
 #[test]
 fn a_database_that_isnt_agy_format_reports_nothing() {
     let (dir, mut recorder) = usage_fixture();
-    let db = recorder.conversations.join(format!("{CONVERSATION}.db"));
-    std::fs::write(&db, "not a database").unwrap();
+    let db = omgui_fs::testing::fixture_file(recorder.conversations.join(format!("{CONVERSATION}.db")), "not a database");
     assert!(report(&mut recorder, None).is_empty());
 
     std::fs::remove_file(&db).unwrap();

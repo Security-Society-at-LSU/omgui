@@ -133,10 +133,9 @@ pub struct Setup {
 impl Rig {
     pub async fn new(entry: RemoteHost, setup: Setup) -> Self {
         let Setup { unknown_key, accept_keys, approvals, in_place } = setup;
-        let dir = tempfile::tempdir().unwrap();
-        let server = TestServer::start("", dir.path().join("box"), in_place).await;
-        let known_hosts = dir.path().join("known_hosts");
-        std::fs::write(&known_hosts, if unknown_key { "" } else { &server.started.known_line }).unwrap();
+        let (dir, root) = omgui_fs::testing::temporary_path("box");
+        let server = TestServer::start("", root, in_place).await;
+        let known_hosts = omgui_fs::testing::fixture_file(dir.path().join("known_hosts"), if unknown_key { "" } else { &server.started.known_line });
         let queue = Arc::new(PromptQueue::new());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut changes = queue.subscribe();

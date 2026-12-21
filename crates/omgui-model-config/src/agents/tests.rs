@@ -1,3 +1,4 @@
+use omgui_fs::testing::{fixture_dir, fixture_file, fixture_tree, temporary_path};
 use super::*;
 
 const SCOUT: &str = "---\nname: code-scout\ndescription: Read-only research specialist.\nmodel: anthropic/claude-haiku-5-5\nthinkingLevel: low\ntools:\n  - read\n  - grep\n---\n\nYou are Code Scout.\n";
@@ -63,11 +64,10 @@ fn validate_names_each_bad_field() {
 
 #[test]
 fn files_on_disk() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (user, project) = (tmp.path().join("agent/agents"), tmp.path().join("proj"));
-    std::fs::create_dir_all(&user).unwrap();
-    std::fs::create_dir_all(project.join(".omp/agents")).unwrap();
-    for (path, text) in [(user.join("plan.md.disabled"), PLAN), (user.join("broken.md"), "none"), (user.join("notes.txt"), "x"), (project.join(".omp/agents/alpha.md"), "---\nname: alpha\ndescription: d\n---\n")] {
+    let (tmp, project) = temporary_path("proj");
+    let user = fixture_tree(tmp.path().join("agent/agents"));
+    let local = fixture_tree(project.join(".omp/agents"));
+    for (path, text) in [(user.join("plan.md.disabled"), PLAN), (user.join("broken.md"), "none"), (user.join("notes.txt"), "x"), (local.join("alpha.md"), "---\nname: alpha\ndescription: d\n---\n")] {
         std::fs::write(path, text).unwrap();
     }
     let path = write(&user, &parse(SCOUT).unwrap(), Overwrite::No).unwrap();
@@ -95,8 +95,7 @@ fn files_on_disk() {
 #[test]
 fn routing_matches_editor_order_and_parse_failures() {
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("agents");
-    std::fs::create_dir(&dir).unwrap();
+    let dir = fixture_dir(tmp.path().join("agents"));
     for (file, text) in [
         ("a.md.disabled", "---\r\nname: scout\r\n---\r\nhidden"),
         ("b.md", "---\nname: Scout\n---\nvisible"),
@@ -118,14 +117,10 @@ fn routing_matches_editor_order_and_parse_failures() {
 
 #[test]
 fn draft_selection_only_matches_regular_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let ignored = tmp.path().join("agents/ignored.md");
-    let project = tmp.path().join("project");
-    let local = project.join(".omp/agents");
-    std::fs::create_dir_all(&ignored).unwrap();
-    std::fs::create_dir_all(&local).unwrap();
-    let draft = local.join("scout.md.disabled");
-    std::fs::write(&draft, SCOUT).unwrap();
+    let (tmp, project) = temporary_path("project");
+    let ignored = fixture_tree(tmp.path().join("agents/ignored.md"));
+    let local = fixture_tree(project.join(".omp/agents"));
+    let draft = fixture_file(local.join("scout.md.disabled"), SCOUT);
 
     let (selected, complete) = find_path(tmp.path(), Some(&project), |_| true).unwrap();
     assert_eq!(selected, draft);
@@ -140,8 +135,7 @@ fn draft_selection_only_matches_regular_files() {
 
 fn discover_scout() -> (tempfile::TempDir, PathBuf, Discovery) {
     let tmp = tempfile::tempdir().unwrap();
-    let user = tmp.path().join("agents");
-    std::fs::create_dir(&user).unwrap();
+    let user = fixture_dir(tmp.path().join("agents"));
     let path = write(&user, &parse(SCOUT).unwrap(), Overwrite::No).unwrap();
     let before = discover(tmp.path(), None);
     (tmp, path, before)
@@ -165,8 +159,7 @@ fn discovery_does_not_relist_after_a_concurrent_disable() {
 #[test]
 fn replacing_a_discovered_agent_with_a_symlink_cannot_supply_its_body() {
     let (tmp, path, before) = discover_scout();
-    let target = tmp.path().join("other.md");
-    std::fs::write(&target, PLAN).unwrap();
+    let target = omgui_fs::testing::fixture_file(tmp.path().join("other.md"), PLAN);
     std::fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(target, &path).unwrap();
     let (files, broken) = before.load();

@@ -4,8 +4,7 @@ const CONFIG: &str = "# Global\nmodelRoles:\n  default: anthropic/s # day to day
 
 #[test]
 fn edits_touch_only_their_keys_and_save_atomically() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
+    let (_dir, path) = omgui_fs::testing::temporary_path("config.yml");
     std::fs::write(&path, CONFIG).unwrap();
     let mut cfg = OmpConfig::load(&path).unwrap();
     assert_eq!((cfg.model_roles().unwrap()[2].candidates.clone(), cfg.fallback_chain("judge").unwrap()), (vec![Selector::parse("@slow").unwrap()], Some(vec![])));

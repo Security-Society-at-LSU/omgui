@@ -2,8 +2,7 @@ use super::*;
 use crate::tests::write;
 
 fn bundle() -> (tempfile::TempDir, Plugin) {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("bundle");
+    let (dir, root) = omgui_fs::testing::temporary_path("bundle");
     write(&root.join(".claude-plugin/plugin.json"), r#"{"name":"alpha","license":"MIT","repository":"https://example.com/repo","keywords":["a","b"],"lspServers":{"rust":{}}}"#);
     write(&root.join("skills/review/SKILL.md"), "---\nname: review\n---\n");
     write(&root.join("skills/notes.md"), "not a skill\n");

@@ -20,8 +20,7 @@ fn desktop_plugin_wire_distinguishes_empty_components_from_failed_inspection() {
 const CODEX_INSTALLED: &str = r#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team","version":"1.0"}],"available":[]}"#;
 
 async fn codex_listings(available: &str) -> (Listing, Listing) {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("project");
+    let (dir, cwd) = omgui_fs::testing::temporary_path("project");
     write(&cwd.join("installed.json"), CODEX_INSTALLED);
     let script = format!(r#"
 case "$*" in
@@ -103,8 +102,7 @@ fn codex_inventory_skips_leading_warning_lines_and_rejects_trailing_junk() {
 
 #[test]
 fn installed_codex_bundles_are_found_in_its_cache_and_fill_the_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let bundle = dir.path().join("plugins/cache/remote/github/0.1.13");
+    let (dir, bundle) = omgui_fs::testing::temporary_path("plugins/cache/remote/github/0.1.13");
     write(&bundle.join(".codex-plugin/plugin.json"), r#"{"name":"github","description":"Inspect repositories.","author":{"name":"OpenAI"},"homepage":"https://github.com/","interface":{"category":"Developer Tools"}}"#);
     let mut listing = parse_codex(br#"{"installed":[
             {"pluginId":"github@remote","name":"github","marketplaceName":"remote","version":"0.1.13","installed":true,"source":{"source":"remote"}},

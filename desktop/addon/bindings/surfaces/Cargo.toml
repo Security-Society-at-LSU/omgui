@@ -26,6 +26,7 @@ tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 omgui-app-node = { path = "../.." }
 omgui-napi = { path = "../../napi", features = ["testing"] }
 tempfile.workspace = true

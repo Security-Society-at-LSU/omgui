@@ -602,8 +602,7 @@ async fn folder_list_frame_and_entry_caps_work_end_to_end() {
     let entries = guest.node.list_folder(&owner_key, &folder, "").await.unwrap();
     assert_eq!(entries.len(), 8);
 
-    let wide = share.join("wide");
-    std::fs::create_dir(&wide).unwrap();
+    let wide = omgui_fs::testing::fixture_dir(share.join("wide"));
     for i in 0..3 {
         std::fs::write(wide.join(format!("item_{i}_{}.txt", "x".repeat(180))), b"data").unwrap();
     }

@@ -26,8 +26,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_paths_are_rejected_separately_from_a_missing_checkout() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("absent");
+        let (_temp, root) = omgui_fs::testing::temporary_path("absent");
         let root = root.to_str().unwrap();
         expect_reason(project_files(root.into(), vec!["..".into(), "outside".into()], true).await, "Invalid project file path");
         expect_reason(search_project_files(root.into(), "src/../outside".into()).await, "Invalid project file search query");
@@ -40,8 +39,7 @@ mod tests {
     async fn browsing_sorts_folders_first_and_limits_file_previews() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let src = root.join("src");
-        fs::create_dir(&src).unwrap();
+        let src = omgui_fs::testing::fixture_dir(root.join("src"));
         fs::write(root.join("README"), "Intro").unwrap();
         fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
         let data = fs::File::create(src.join("data")).unwrap();

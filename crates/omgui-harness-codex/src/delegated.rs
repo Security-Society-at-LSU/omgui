@@ -188,8 +188,7 @@ mod tests {
     fn projects_table_is_allowed_only_when_it_holds_nothing_but_trust_level() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let config = home.join("config.toml");
-        std::fs::write(&config, "model = \"gpt-5\"\n[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\n").unwrap();
+        let config = omgui_fs::testing::fixture_file(home.join("config.toml"), "model = \"gpt-5\"\n[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\n");
         assert!(check_native_settings(home).is_ok(), "trust_level-only projects table is accepted");
         std::fs::write(&config, "[projects.\x27/Users/me/work\x27]\ntrust_level = \"trusted\"\napproval_policy = \"never\"\n").unwrap();
         assert!(check_native_settings(home).is_err(), "a project entry with any extra key is rejected");

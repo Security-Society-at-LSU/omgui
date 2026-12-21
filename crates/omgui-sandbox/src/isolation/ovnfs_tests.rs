@@ -13,8 +13,7 @@ fn real_ovnfs_checkout_isolated_patch_and_unmount() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
     git_output(root, &["init", "-q"]);
-    let source = root.join("src");
-    fs::create_dir(&source).unwrap();
+    let source = omgui_fs::testing::fixture_dir(root.join("src"));
     let original = source.join("main.txt");
     fs::write(&original, "original\n").unwrap();
     fs::write(root.join(".gitignore"), ".env\n").unwrap();

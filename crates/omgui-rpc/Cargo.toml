@@ -27,5 +27,6 @@ testing = []
 libc = "0.2"
 
 [dev-dependencies]
+omgui-fs = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

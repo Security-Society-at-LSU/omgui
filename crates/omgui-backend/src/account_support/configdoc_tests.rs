@@ -34,8 +34,7 @@ fn removing_an_absent_key_leaves_parent_containers_untouched() {
 #[test]
 fn an_explicit_model_reset_preserves_unrecognized_effort() {
     let fields = ModelFields { effort_key: "effortLevel", efforts: &["high"], default_model: Some("default") };
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let (_dir, path) = omgui_fs::testing::temporary_path("settings.json");
     let raw = r#"{"model":"default","effortLevel":"future"}"#;
     std::fs::write(&path, raw).unwrap();
     fields.write::<JsonDoc>(&path, &ModelSettings::default()).unwrap();

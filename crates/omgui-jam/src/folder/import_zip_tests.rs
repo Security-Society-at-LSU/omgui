@@ -1,8 +1,7 @@
 #[test]
 fn zip_import_preserves_existing_staging_named_jam_and_cleans_up() {
     use tests::{JAM, zip};
-    let dir = tempfile::tempdir().unwrap();
-    let jams = dir.path().join("jams");
+    let (dir, jams) = omgui_fs::testing::temporary_path("jams");
     let sentinel = jams.join(".ci.importing/.ci.importing.jam");
     std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
     std::fs::write(&sentinel, JAM).unwrap();

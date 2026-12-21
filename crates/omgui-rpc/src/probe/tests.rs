@@ -48,8 +48,7 @@ async fn probe_finds_and_runs_a_cmd_shim_on_path() {
 
 #[tokio::test]
 async fn probes_share_concurrent_processes_by_executable_and_args_and_refresh_after() {
-    let dir = tempfile::tempdir().unwrap();
-    let exe = dir.path().join("probe");
+    let (dir, exe) = omgui_fs::testing::temporary_path("probe");
     let root = root(dir.path());
     omgui_exec::exec::write_executable(&exe, format!(r#"#!/bin/sh
 printf 'x' >> "{root}/count-$1"

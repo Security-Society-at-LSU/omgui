@@ -121,8 +121,7 @@ async fn check_damaged_install(config: &UpdaterConfig, refused: impl AsyncFn(Err
         std::fs::write(&path, saved).unwrap();
     }
 
-    let extra = payload.join("resources/app/dist/renderer/injected.js");
-    std::fs::write(&extra, b"void 0").unwrap();
+    let extra = omgui_fs::testing::fixture_file(payload.join("resources/app/dist/renderer/injected.js"), b"void 0");
     refused(Errc::Corrupt, "an extra payload file").await;
     std::fs::remove_file(&extra).unwrap();
 
