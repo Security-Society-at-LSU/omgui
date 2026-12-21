@@ -211,64 +211,53 @@ impl ThemeCatalog {
             }
             themes.sort_by(|a, b| a.id.cmp(&b.id));
         }
-        let ext_of: HashMap<&str, Option<&str>> = themes.iter().map(|t| (t.id.as_str(), t.extends.as_deref())).collect();
-        let base_of: HashMap<&str, Variant> = themes.iter().map(|t| (t.id.as_str(), t.base)).collect();
-        let mut skipped: HashSet<String> = HashSet::new();
-        let mut handled: HashSet<String> = HashSet::new();
-        for t in &themes {
-            if handled.contains(&t.id) || ext_of.get(t.id.as_str()).copied().flatten().is_none() { continue }
-            let mut path: Vec<&str> = vec![t.id.as_str()];
-            let mut cur = ext_of.get(t.id.as_str()).copied().flatten();
-            let mut cycle: Option<Vec<&str>> = None;
-            while let Some(p) = cur {
-                if let Some(pos) = path.iter().position(|x| *x == p) {
-                    let mut c = path[pos..].to_vec();
-                    c.push(p);
-                    cycle = Some(c);
+        let by_id: HashMap<_, _> = themes.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut skipped = HashSet::new();
+        for theme in &themes {
+            if skipped.contains(&theme.id) || theme.extends.is_none() { continue; }
+            let mut path = Vec::new();
+            let mut current = theme;
+            while let Some(parent) = current.extends.as_deref() {
+                path.push(current.id.as_str());
+                if let Some(start) = path.iter().position(|&id| id == parent) {
+                    skipped.extend(path[start..].iter().map(|id| (*id).to_owned()));
+                    path.push(parent);
+                    notices.push(format!("theme cycle: {}", path[start..].join(" -> ")));
                     break;
                 }
-                path.push(p);
-                cur = ext_of.get(p).copied().flatten();
-            }
-            if let Some(c) = cycle {
-                for m in &c { handled.insert((*m).to_owned()); }
-                notices.push(format!("theme cycle: {}", c.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" -> ")));
-                for m in c { skipped.insert(m.to_owned()); }
+                let Some(next) = by_id.get(parent) else { break };
+                current = next;
             }
         }
-        for t in &themes {
-            if skipped.contains(&t.id) { continue }
-            let mut current = t.id.as_str();
-            while let Some(parent) = ext_of.get(current).copied().flatten() {
-                if !base_of.contains_key(parent) || skipped.contains(parent) {
-                    notices.push(format!("theme `{}` skipped: extends `{parent}` not found", t.id));
-                    skipped.insert(t.id.clone());
-                    break;
-                }
-                current = parent;
-            }
-        }
-        for t in &themes {
-            if skipped.contains(&t.id) { continue }
-            let mut depth = 0usize;
-            let mut cur = Some(t.id.as_str());
-            while let Some(id) = cur {
+
+        // Report missing parents before depth errors. A deep chain is still
+        // present when checking descendants for missing parents.
+        let mut too_deep = Vec::new();
+        let mut bases = Vec::new();
+        'themes: for (i, theme) in themes.iter().enumerate() {
+            if skipped.contains(&theme.id) || theme.extends.is_none() { continue; }
+            let mut root = theme;
+            let mut depth = 1;
+            while let Some(parent) = root.extends.as_deref() {
+                let Some(next) = by_id.get(parent).filter(|_| !skipped.contains(parent)) else {
+                    notices.push(format!("theme `{}` skipped: extends `{parent}` not found", theme.id));
+                    skipped.insert(theme.id.clone());
+                    continue 'themes;
+                };
                 depth += 1;
-                if depth > 8 {
-                    notices.push(format!("theme `{}` skipped: extends chain deeper than 8", t.id));
-                    skipped.insert(t.id.clone());
-                    break;
-                }
-                cur = ext_of.get(id).copied().flatten();
+                root = next;
+            }
+            if depth > 8 {
+                too_deep.push(&theme.id);
+            } else {
+                bases.push((i, root.base));
             }
         }
-        let bases: Vec<(usize, Variant)> = themes.iter().enumerate()
-            .filter(|(_, t)| !skipped.contains(&t.id) && t.extends.is_some())
-            .map(|(i, t)| (i, chain_base(&t.id, &ext_of, &base_of)))
-            .collect();
-        for (i, base) in bases {
-            themes[i].base = base;
+        for id in too_deep {
+            notices.push(format!("theme `{id}` skipped: extends chain deeper than 8"));
+            skipped.insert(id.clone());
         }
+        for (i, base) in bases { themes[i].base = base; }
         themes.retain(|t| !skipped.contains(&t.id));
         (Self { themes }, notices)
     }
@@ -298,54 +287,37 @@ fn load_theme(id: &str, path: &Path, shown: &str, folder: Option<PathBuf>, fonts
             return None;
         }
     };
-    let has_base = table.contains_key("base");
-    let has_extends = table.contains_key("extends");
-    if has_base && has_extends {
-        notices.push(format!("theme `{id}` skipped: set `base` or `extends`, not both"));
-        return None;
-    }
-    let extends = if has_extends {
-        match table.get("extends").and_then(toml::Value::as_str) {
-            Some(parent) => {
-                if THEMES.iter().any(|(builtin, ..)| *builtin == parent) {
-                    notices.push(format!("theme `{id}` skipped: `extends` cannot name built-in theme `{parent}`"));
-                    return None;
-                }
-                Some(parent.to_owned())
-            }
-            None => {
-                notices.push(format!("theme `{id}` skipped: `extends` must name another user theme"));
+    let name = table.remove("name");
+    let base = table.remove("base");
+    let extends = match table.remove("extends") {
+        None => None,
+        Some(_) if base.is_some() => {
+            notices.push(format!("theme `{id}` skipped: set `base` or `extends`, not both"));
+            return None;
+        }
+        Some(toml::Value::String(parent)) => {
+            if THEMES.iter().any(|(builtin, ..)| *builtin == parent) {
+                notices.push(format!("theme `{id}` skipped: `extends` cannot name built-in theme `{parent}`"));
                 return None;
             }
+            Some(parent)
         }
-    } else { None };
-    let base = table.get("base").and_then(toml::Value::as_str).and_then(Variant::parse);
+        Some(_) => {
+            notices.push(format!("theme `{id}` skipped: `extends` must name another user theme"));
+            return None;
+        }
+    };
+    let base = base.as_ref().and_then(toml::Value::as_str).and_then(Variant::parse);
     if extends.is_none() && base.is_none() {
         notices.push(format!("theme `{id}` skipped: `base` must be \"dark\" or \"light\", or set `extends`"));
         return None;
     }
-    let name = match table.get("name") {
+    let name = match name {
         Some(toml::Value::String(name)) if !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) => name,
-        Some(_) => { notices.push(format!("theme `{id}` has an invalid display name; using its id")); id }
-        None => id,
-    }.to_owned();
-    table.remove("name");
-    table.remove("base");
-    table.remove("extends");
+        Some(_) => { notices.push(format!("theme `{id}` has an invalid display name; using its id")); id.to_owned() }
+        None => id.to_owned(),
+    };
     Some(UserTheme { id: id.to_owned(), name, base: base.unwrap_or(Variant::Dark), table, fonts, folder, extends })
-}
-
-fn chain_base(id: &str, ext_of: &HashMap<&str, Option<&str>>, base_of: &HashMap<&str, Variant>) -> Variant {
-    let mut seen = HashSet::new();
-    let mut cur = id;
-    while seen.insert(cur) {
-        let base = base_of.get(cur).copied().unwrap_or(Variant::Dark);
-        match ext_of.get(cur).copied().flatten() {
-            Some(p) => cur = p,
-            None => return base,
-        }
-    }
-    Variant::Dark
 }
 
 pub fn asset_paths(dir: &Path, extensions: &[&str]) -> io::Result<Vec<PathBuf>> {
