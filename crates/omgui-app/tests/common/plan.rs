@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{sync::Arc, time::Duration};
 use omgui_bus::SessionWriter;
 use omgui_bus_api::NodeKey;
-use omgui_core_api::{Dom, Draft, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, attr};
+use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, Role, SessionMode, TurnStatus, attr};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_harness_api::{Answer, workspace::AppEvent};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
@@ -90,22 +90,30 @@ pub async fn through(feed: &mut Feed, expected: u64) {
     journal(feed, |seq| seq == expected).await;
 }
 
-pub struct History<'a> {
-    writer: &'a SessionWriter,
+pub struct History<W = Arc<SessionWriter>> {
+    pub writer: W,
     pub root: NodeId,
 }
 
-impl<'a> History<'a> {
-    pub fn new(writer: &'a SessionWriter) -> Self {
-        Self { writer, root: writer.with_dom(|dom| dom.root().unwrap().id) }
+impl<W: AsRef<SessionWriter>> History<W> {
+    pub fn new(writer: W) -> Self {
+        Self { root: writer.as_ref().with_dom(|dom| dom.root().unwrap().id), writer }
+    }
+
+    pub fn commit(&self, draft: Draft) -> Patch {
+        self.writer.as_ref().commit(draft).unwrap()
+    }
+
+    pub fn insert_turn(&self, status: TurnStatus) -> Patch {
+        self.commit(Draft::insert(self.root, ElementKind::Turn, [(attr::STATUS, status)], ""))
     }
 
     pub fn turn(&self, status: TurnStatus) -> NodeId {
-        self.writer.commit(Draft::insert(self.root, ElementKind::Turn, [(attr::STATUS, status)], "")).unwrap().node
+        self.insert_turn(status).node
     }
 
     pub fn message(&self, parent: NodeId, text: impl Into<String>) -> NodeId {
-        self.writer.commit(Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap().node
+        self.commit(Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).node
     }
 
     pub fn entry(&self, status: TurnStatus, text: &str) -> (NodeId, NodeId) {
@@ -120,11 +128,11 @@ impl<'a> History<'a> {
     }
 
     pub fn status(&self, turn: NodeId, status: TurnStatus) {
-        self.writer.commit(Draft::set(turn, attr::STATUS, status)).unwrap();
+        self.commit(Draft::set(turn, attr::STATUS, status));
     }
 
     pub fn edit(&self, message: NodeId, text: &str) {
-        self.writer.commit(Draft::set_text(message, text)).unwrap();
+        self.commit(Draft::set_text(message, text));
     }
 
     pub fn flood(&self, turn: NodeId, status: TurnStatus, count: usize) {
@@ -134,11 +142,11 @@ impl<'a> History<'a> {
     pub fn alternate(&self, message: NodeId, count: usize, noise: Option<NodeId>) {
         for i in 0..count {
             self.edit(message, if i % 2 == 0 { "x" } else { "y" });
-            if let Some(node) = noise { self.writer.commit(Draft::append(node, "x")).unwrap(); }
+            if let Some(node) = noise { self.commit(Draft::append(node, "x")); }
         }
     }
 
     pub fn revise(&self) -> NodeId {
-        self.writer.commit(Draft::insert(self.root, ElementKind::Todo, [(attr::STATE, "in_progress")], "Revise the plan")).unwrap().node
+        self.commit(Draft::insert(self.root, ElementKind::Todo, [(attr::STATE, "in_progress")], "Revise the plan")).node
     }
 }

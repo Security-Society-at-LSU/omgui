@@ -79,13 +79,6 @@ fn decision(parent: NodeId, kind: DecisionKind, request: &str, text: &str) -> Dr
     ], text)
 }
 
-async fn scripted_plan(id: &str) -> (TempDir, Application, Feed) {
-    let (data, app) = application();
-    let feed = app.subscribe();
-    app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
-    (data, app, feed)
-}
-
 async fn waiting(app: &Application, session: &str, kind: DecisionKind, feed: &mut Feed) -> NodeId {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -380,8 +373,10 @@ impl HarnessSession for ReserveOnPlan {
     }
 }
 
+type PendingClose = tokio::sync::oneshot::Receiver<omgui_app::CloseSession>;
+
 async fn start_with_close(app: &Application, adapter: ScriptedAdapter, config: SessionConfig)
-    -> (Arc<dyn HarnessSession>, tokio::sync::oneshot::Receiver<omgui_app::CloseSession>)
+    -> (Arc<dyn HarnessSession>, PendingClose)
 {
     struct Start(ScriptedAdapter, Arc<dyn Fn() + Send + Sync>);
     #[async_trait::async_trait]
@@ -409,6 +404,101 @@ async fn start_with_close(app: &Application, adapter: ScriptedAdapter, config: S
     (running, rx)
 }
 
+struct Plan {
+    id: &'static str,
+    app: Application,
+    data: TempDir,
+}
+
+impl Plan {
+    fn new(id: &'static str) -> Self {
+        let (data, app) = application();
+        Self { id, app, data }
+    }
+
+    fn config(&self) -> SessionConfig {
+        plan_config(&self.data, self.id, Some(SessionMode::Plan))
+    }
+
+    fn advisor(&self, reply: fn(&str) -> &'static str) {
+        self.app.config().edit(|c| c.set_session_hook("scripted", omgui_settings::app::SessionHook::Advisor, true)).unwrap();
+        self.app.configure_session_services(self.data.path().into(), Arc::new(move |_| {
+            (Arc::new(move |_, text| Box::pin(async move { Ok(reply(&text).into()) })), None)
+        }));
+    }
+
+    async fn start(&self) -> Feed {
+        let feed = self.app.subscribe();
+        self.app.start("scripted", self.config()).await.unwrap();
+        feed
+    }
+
+    async fn reserve(&self) -> (Feed, PendingClose) {
+        let feed = self.app.subscribe();
+        let (_, close) = start_with_close(&self.app, ScriptedAdapter::new("scripted"), self.config()).await;
+        (feed, close)
+    }
+
+    fn history(&self) -> History {
+        History::new(self.app.library().live(self.id).unwrap().writer)
+    }
+
+    fn bind(&self, session: Arc<dyn HarnessSession>) {
+        self.app.bind(self.id, session).unwrap();
+    }
+
+    async fn rebind(&self, running: &Arc<dyn HarnessSession>, config: SessionConfig) {
+        self.app.retire(self.id, running).unwrap().await.unwrap();
+        self.app.resume(self.id, config).await.unwrap();
+    }
+
+    async fn advisors(&self, feed: &mut Feed, expected: &[(NodeId, Option<&str>)]) -> Arc<Dom> {
+        for &(turn, note) in expected {
+            journal_node(&self.app, self.id, feed, |n| {
+                n.parent == turn && n.str_attr(attr::BY) == Some("advisor") && note.is_none_or(|text| n.text == text)
+            }).await;
+        }
+        let dom = self.app.snapshot(self.id).unwrap();
+        assert_eq!(dom.iter().filter(|n| n.str_attr(attr::BY) == Some("advisor")).count(), expected.len());
+        dom
+    }
+
+    async fn execute_only_and_shutdown(&self, feed: &mut Feed, expected: &str, case: impl std::fmt::Debug) {
+        let review = waiting(&self.app, self.id, DecisionKind::Plan, feed).await;
+        let dom = self.app.snapshot(self.id).unwrap();
+        assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{case:?}");
+        approve_plan(&self.app, self.id, review).await;
+        fixture::assert_executed(&self.app, self.id, expected);
+        self.app.shutdown().await.unwrap();
+    }
+
+    async fn expect(&self, feed: &mut Feed, expected: &str) -> NodeId {
+        let review = waiting(&self.app, self.id, DecisionKind::Plan, feed).await;
+        assert_eq!(self.app.snapshot(self.id).unwrap().get(review).unwrap().text, expected);
+        review
+    }
+
+    async fn approve_once_and_shutdown(&self, review: NodeId, expected: &str) {
+        approve_plan(&self.app, self.id, review).await;
+        let suffix = format!("\n\n{expected}");
+        assert_eq!(self.app.snapshot(self.id).unwrap().iter().filter(|n| n.is_user_message() && n.text.ends_with(&suffix)).count(), 1);
+        self.app.shutdown().await.unwrap();
+    }
+}
+
+impl History {
+    fn lag(&self, status: TurnStatus, count: usize) -> NodeId {
+        let turn = self.turn(status);
+        self.flood(turn, status, count);
+        turn
+    }
+
+    async fn drain(&self, feed: &mut Feed) {
+        let boundary = self.writer.seq();
+        journal(feed, |seq| seq >= boundary).await;
+    }
+}
+
 #[tokio::test]
 async fn binding_reviews_the_first_completed_plan_at_the_cut_or_in_order_after_it() {
     use TurnStatus::{Done, Running};
@@ -422,41 +512,30 @@ async fn binding_reviews_the_first_completed_plan_at_the_cut_or_in_order_after_i
         (Done, true, 4095, true),
         (Done, true, 4096, true),
     ] {
-        let (data, app) = application();
-        if preexisting && second {
-            app.config().edit(|config| config.set_session_hook("scripted", omgui_settings::app::SessionHook::Advisor, true)).unwrap();
-            app.configure_session_services(data.path().into(), Arc::new(|_| {
-                (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
-            }));
-        }
-        let id = "seed";
-        let config = SessionConfig { app_plan: true, ..plan_config(&data, id, Some(SessionMode::Plan)) };
-        let (Live { writer, .. }, running, _) = seed(&app, &ScriptedAdapter::new("scripted"), config).await;
-        let log = History::new(&writer);
+        let plan = Plan::new("seed");
+        if preexisting && second { plan.advisor(|_| "reviewed"); }
+        let config = SessionConfig { app_plan: true, ..plan.config() };
+        let (Live { writer, .. }, running, _) = seed(&plan.app, &ScriptedAdapter::new("scripted"), config).await;
+        let log = History::new(writer);
         if preexisting { log.propose(initial, "first"); }
-        let mut feed = app.subscribe();
-        app.bind(id, running).unwrap();
+        let mut feed = plan.app.subscribe();
+        plan.bind(running);
         if initial == Running {
-            let close = app.request_close(id).unwrap();
+            let close = plan.app.request_close(plan.id).unwrap();
             tokio::task::yield_now().await;
             drop(close);
         }
-        if filler > 0 {
-            let turn = log.turn(TurnStatus::Cancelled);
-            log.flood(turn, TurnStatus::Cancelled, filler);
-        }
+        if filler > 0 { log.lag(TurnStatus::Cancelled, filler); }
         if !preexisting { log.propose(initial, "first"); }
         let competing = second.then(|| log.propose(Running, "second").0);
-        let review = expect_plan(&app, id, &mut feed, "first").await;
+        let review = plan.expect(&mut feed, "first").await;
         if preexisting && let Some(turn) = competing {
-            journal_node(&app, id, &mut feed, |n| n.parent == turn && n.str_attr(attr::BY) == Some("advisor")).await;
-            let dom = app.snapshot(id).unwrap();
-            assert_eq!(dom.iter().filter(|n| n.str_attr(attr::BY) == Some("advisor")).count(), 1);
+            let dom = plan.advisors(&mut feed, &[(turn, None)]).await;
             assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.id).collect::<Vec<_>>(), [review]);
         }
-        approve_plan(&app, id, review).await;
-        assert!(app.snapshot(id).unwrap().iter().any(|n| n.is_user_message() && n.text.ends_with("\n\nfirst")));
-        app.shutdown().await.unwrap();
+        approve_plan(&plan.app, plan.id, review).await;
+        assert!(plan.app.snapshot(plan.id).unwrap().iter().any(|n| n.is_user_message() && n.text.ends_with("\n\nfirst")));
+        plan.app.shutdown().await.unwrap();
     }
 }
 
@@ -466,46 +545,37 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
     for schedule in ["bound", "late", "rebound", "restored"] {
         for (reverse, second) in [(false, Done), (true, Done), (false, Cancelled)] {
             for fillers in [0, 4096] {
-                let (data, app) = application();
-                let id = "ordered";
-                let config = SessionConfig { app_plan: true, ..plan_config(&data, id, Some(SessionMode::Plan)) };
+                let plan = Plan::new("ordered");
+                let config = SessionConfig { app_plan: true, ..plan.config() };
                 let adapter = ScriptedAdapter::new("scripted");
-                let (Live { writer, .. }, running, _) = seed(&app, &adapter, config.clone()).await;
-                let log = History::new(&writer);
+                let (Live { writer, .. }, running, _) = seed(&plan.app, &adapter, config.clone()).await;
+                let log = History::new(writer);
                 let filler = log.turn(Cancelled);
-                let [a, b] = ["A", "B"].map(|text| {
-                    let (node, _) = log.entry(Running, text);
-                    if text == "A" {
-                        let failed = writer.commit_batch_if_revision(writer.seq(), [
-                            Draft::set(node, attr::STATUS, Done), Draft::remove(NodeId(u64::MAX)),
-                        ]);
-                        assert_eq!(failed.unwrap_err().code, Errc::NotFound);
-                    }
-                    node
-                });
-                let mut feed = app.subscribe();
-                if matches!(schedule, "bound" | "rebound") { app.bind(id, running.clone()).unwrap(); }
+                let (a, _) = log.entry(Running, "A");
+                let failed = log.writer.commit_batch_if_revision(log.writer.seq(), [
+                    Draft::set(a, attr::STATUS, Done), Draft::remove(NodeId(u64::MAX)),
+                ]);
+                assert_eq!(failed.unwrap_err().code, Errc::NotFound);
+                let (b, _) = log.entry(Running, "B");
+                let mut feed = plan.app.subscribe();
+                if matches!(schedule, "bound" | "rebound") { plan.bind(running.clone()); }
                 log.flood(filler, Cancelled, fillers);
                 let mut statuses = [Draft::set(a, attr::STATUS, Done), Draft::set(b, attr::STATUS, second)];
                 if reverse { statuses.reverse(); }
-                writer.commit_batch_if_revision(writer.seq(), statuses).unwrap();
+                log.writer.commit_batch_if_revision(log.writer.seq(), statuses).unwrap();
                 match schedule {
-                    "late" => app.bind(id, running).unwrap(),
-                    "rebound" => {
-                        app.retire(id, &running).unwrap().await.unwrap();
-                        app.resume(id, config).await.unwrap();
-                    }
+                    "late" => plan.bind(running),
+                    "rebound" => plan.rebind(&running, config).await,
                     "restored" => {
                         running.shutdown().await.unwrap();
-                        assert!(app.library().close(id).unwrap());
-                        app.resume(id, config).await.unwrap();
+                        assert!(plan.app.library().close(plan.id).unwrap());
+                        plan.app.resume(plan.id, config).await.unwrap();
                     }
                     _ => {}
                 }
-                assert_eq!(Arc::ptr_eq(&app.library().live(id).unwrap().writer, &writer), schedule != "restored");
+                assert_eq!(Arc::ptr_eq(&plan.app.library().live(plan.id).unwrap().writer, &log.writer), schedule != "restored");
                 let expected = if reverse || schedule == "restored" && second == Done { "B" } else { "A" };
-                execute_only_plan(&app, id, &mut feed, expected, (schedule, reverse, second, fillers)).await;
-                app.shutdown().await.unwrap();
+                plan.execute_only_and_shutdown(&mut feed, expected, (schedule, reverse, second, fillers)).await;
             }
         }
     }
@@ -513,55 +583,42 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
 
 #[tokio::test]
 async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
-    use omgui_core_api::Role;
-    use omgui_settings::app::SessionHook;
     for (statuses, rebind, compete, remove) in [
         (true, false, false, false),
         (false, false, false, false),
         (true, true, true, false),
         (false, false, false, true),
     ] {
-        let (data, app) = application();
-        app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
-        app.configure_session_services(data.path().into(), Arc::new(|_| {
-            (Arc::new(|_, _| Box::pin(async { Ok("unexpected".into()) })), None)
-        }));
-        let id = "split";
-        let config = plan_config(&data, id, Some(SessionMode::Plan));
-        let mut feed = app.subscribe();
-        let running = app.start("scripted", config.clone()).await.unwrap();
-        let writer = app.library().live(id).unwrap().writer;
-        let root = writer.with_dom(|dom| dom.root().unwrap().id);
-        let turn = |status| writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, status)], "")).unwrap();
-        let filler = turn(TurnStatus::Cancelled).node;
-        let noise = writer.commit(Draft::insert(filler, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "")).unwrap().node;
-        let first = turn(TurnStatus::Done);
-        let second = remove.then(|| turn(TurnStatus::Done));
+        let plan = Plan::new("split");
+        plan.advisor(|_| "unexpected");
+        let config = plan.config();
+        let mut feed = plan.app.subscribe();
+        let running = plan.app.start("scripted", config.clone()).await.unwrap();
+        let log = plan.history();
+        let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
+        let first = log.insert_turn(TurnStatus::Done);
+        let second = remove.then(|| log.insert_turn(TurnStatus::Done));
         through(&mut feed, second.as_ref().unwrap_or(&first).seq).await;
         if rebind {
-            app.retire(id, &running).unwrap().await.unwrap();
-            app.resume(id, config).await.unwrap();
+            plan.rebind(&running, config).await;
             journal(&mut feed, |_| true).await;
         }
-        let message = |parent, text| writer.commit(Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text)).unwrap();
-        if let Some(second) = second { writer.commit(Draft::remove(second.node)).unwrap(); }
-        message(first.node, "A");
+        if let Some(second) = second { log.commit(Draft::remove(second.node)); }
+        log.message(first.node, "A");
         for _ in 0..4096 {
-            writer.commit(if statuses { Draft::set(filler, attr::STATUS, TurnStatus::Cancelled) } else { Draft::append(noise, "x") }).unwrap();
+            log.commit(if statuses { Draft::set(filler, attr::STATUS, TurnStatus::Cancelled) } else { Draft::append(noise, "x") });
         }
         if remove {
-            let boundary = writer.seq();
-            journal(&mut feed, |seq| seq >= boundary).await;
-            assert_eq!(open_plan_steps(&app, id), 0);
-            message(turn(TurnStatus::Done).node, "C");
+            log.drain(&mut feed).await;
+            assert_eq!(open_plan_steps(&plan.app, plan.id), 0);
+            log.entry(TurnStatus::Done, "C");
         }
-        if compete { message(turn(TurnStatus::Done).node, "B"); }
-        let review = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        let dom = app.snapshot(id).unwrap();
+        if compete { log.entry(TurnStatus::Done, "B"); }
+        let review = waiting(&plan.app, plan.id, DecisionKind::Plan, &mut feed).await;
+        let dom = plan.app.snapshot(plan.id).unwrap();
         fixture::only_card(&dom, "A");
         assert!(!dom.iter().any(|n| n.str_attr(attr::BY) == Some("advisor")));
-        approve_once(&app, id, review, "A").await;
-        app.shutdown().await.unwrap();
+        plan.approve_once_and_shutdown(review, "A").await;
     }
 }
 
@@ -569,37 +626,34 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
 async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later() {
     use omgui_core_api::{MessageKind, Role};
     for (overflow, initial) in [(false, TurnStatus::Done), (true, TurnStatus::Running)] {
-        let id = "ready";
-        let (_data, app, mut feed) = scripted_plan(id).await;
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
+        let plan = Plan::new("ready");
+        let mut feed = plan.start().await;
+        let log = plan.history();
         let (_, noise) = log.entry(TurnStatus::Cancelled, "");
         let older = log.turn(initial);
         let (_, text) = log.entry(TurnStatus::Done, " ");
-        let hidden = writer.commit(Draft::insert(older, ElementKind::Message, [(attr::ROLE, Role::User)], "later")).unwrap().node;
-        writer.commit(Draft::set(hidden, attr::KIND, MessageKind::Thinking)).unwrap();
+        let hidden = log.commit(Draft::insert(older, ElementKind::Message, [(attr::ROLE, Role::User)], "later")).node;
+        log.commit(Draft::set(hidden, attr::KIND, MessageKind::Thinking));
         if initial == TurnStatus::Running { log.status(older, TurnStatus::Done); }
         tokio::time::timeout(Duration::from_secs(3), async {
             for _ in 0..100 {
-                let through = writer.commit(Draft::append(noise, "x")).unwrap().seq;
+                let through = log.commit(Draft::append(noise, "x")).seq;
                 while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq == through) {}
             }
         }).await.unwrap();
-        assert_eq!(open_plan_steps(&app, id), 1);
+        assert_eq!(open_plan_steps(&plan.app, plan.id), 1);
         if overflow {
-            let filler = log.turn(TurnStatus::Cancelled);
-            log.flood(filler, TurnStatus::Cancelled, 4096);
+            log.lag(TurnStatus::Cancelled, 4096);
             let (removed, _) = log.entry(TurnStatus::Done, "gone");
-            writer.commit(Draft::remove(removed)).unwrap();
+            log.commit(Draft::remove(removed));
         }
         log.status(older, TurnStatus::Done);
-        writer.commit(Draft::set(hidden, attr::ROLE, Role::Assistant)).unwrap();
-        writer.commit(Draft::append(text, "A")).unwrap();
-        writer.commit(Draft::clear(hidden, attr::KIND)).unwrap();
+        log.commit(Draft::set(hidden, attr::ROLE, Role::Assistant));
+        log.commit(Draft::append(text, "A"));
+        log.commit(Draft::clear(hidden, attr::KIND));
         log.edit(hidden, "B");
-        let review = expect_plan(&app, id, &mut feed, "A").await;
-        approve_once(&app, id, review, "A").await;
-        app.shutdown().await.unwrap();
+        let review = plan.expect(&mut feed, "A").await;
+        plan.approve_once_and_shutdown(review, "A").await;
     }
 }
 
@@ -607,23 +661,20 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
 async fn removing_the_trigger_message_keeps_the_ready_turn_in_order() {
     use TurnStatus::{Cancelled, Done, Running};
     for before in [0, 4095, 4096] {
-        let id = "survivor";
-        let (_data, app, mut feed) = scripted_plan(id).await;
+        let plan = Plan::new("survivor");
+        let mut feed = plan.start().await;
         journal(&mut feed, |_| true).await;
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
-        let filler = log.turn(Cancelled);
-        log.flood(filler, Cancelled, before);
+        let log = plan.history();
+        let filler = log.lag(Cancelled, before);
         let (b, _) = log.entry(Running, "B");
         let (a, trigger) = log.entry(Done, " ");
-        writer.commit(Draft::append(trigger, "A1")).unwrap();
+        log.commit(Draft::append(trigger, "A1"));
         log.status(b, Done);
         log.message(a, "A2");
-        writer.commit(Draft::remove(trigger)).unwrap();
+        log.commit(Draft::remove(trigger));
         if before == 4095 { log.status(filler, Cancelled); }
-        let review = expect_plan(&app, id, &mut feed, "A2").await;
-        approve_once(&app, id, review, "A2").await;
-        app.shutdown().await.unwrap();
+        let review = plan.expect(&mut feed, "A2").await;
+        plan.approve_once_and_shutdown(review, "A2").await;
     }
 }
 
@@ -633,27 +684,26 @@ async fn plan_readiness_follows_each_patch_of_an_atomic_batch() {
     use omgui_core_api::Role;
     for batch in [false, true] {
         for append in [false, true] {
-            let id = "batch";
-            let (_data, app, mut feed) = scripted_plan(id).await;
-            let writer = app.library().live(id).unwrap().writer;
-            let log = History::new(&writer);
+            let plan = Plan::new("batch");
+            let mut feed = plan.start().await;
+            let log = plan.history();
             let message = |parent, text| Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text);
             let (drafts, expected) = if append {
-                let m = writer.commit(message(log.turn(Done), "")).unwrap().node;
+                let (_, m) = log.entry(Done, "");
                 (vec![Draft::append(m, "x"), Draft::append(m, "y")], "xy")
             } else {
                 let (a, b) = (log.turn(Running), log.turn(Running));
                 (vec![message(a, "A"), message(b, "B"), Draft::set(b, attr::STATUS, Done), Draft::set(a, attr::STATUS, Done)], "B")
             };
-            let revision = writer.seq();
+            let revision = log.writer.seq();
             through(&mut feed, revision).await;
             if batch {
-                writer.commit_batch_if_revision(revision, drafts).unwrap();
+                log.writer.commit_batch_if_revision(revision, drafts).unwrap();
             } else {
-                for draft in drafts { writer.commit(draft).unwrap(); }
+                for draft in drafts { log.commit(draft); }
             }
-            expect_plan(&app, id, &mut feed, expected).await;
-            app.shutdown().await.unwrap();
+            plan.expect(&mut feed, expected).await;
+            plan.app.shutdown().await.unwrap();
         }
     }
 }
@@ -663,27 +713,26 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
     for late in [false, true] {
         for fillers in [0, 4096] {
             for change in ["unchanged", "failed", "finished", "removed", "edited", "reopened", "atomic reopen", "survivor"] {
-                let (data, app) = application();
-                let id = "legacy";
-                let config = SessionConfig { app_plan: true, ..plan_config(&data, id, Some(SessionMode::Plan)) };
-                let writer = app.library().create(id).unwrap().writer;
+                let plan = Plan::new("legacy");
+                let config = SessionConfig { app_plan: true, ..plan.config() };
+                let writer = plan.app.library().create(plan.id).unwrap().writer;
                 let running: Arc<dyn HarnessSession> = Arc::from(ScriptedAdapter::new("scripted").start(config, writer.clone()).await.unwrap());
                 let dom = writer.with_dom(Dom::clone);
-                let log = History::new(&writer);
+                let log = History::new(writer);
                 let (_, old) = log.entry(TurnStatus::Done, "old");
-                let step = omgui_session::plan::begin(&dom, writer.as_ref()).unwrap();
+                let step = omgui_session::plan::begin(&dom, log.writer.as_ref()).unwrap();
                 let turn = |text| log.entry(TurnStatus::Running, text).0;
                 let filler = log.turn(TurnStatus::Cancelled);
-                let mut feed = app.subscribe();
+                let mut feed = plan.app.subscribe();
                 let bind_early = || {
                     if !late {
-                        app.bind(id, running.clone()).unwrap();
+                        plan.bind(running.clone());
                         log.edit(old, "updated history");
                     }
                 };
                 let reopen = matches!(change, "reopened" | "atomic reopen");
                 if reopen {
-                    writer.commit(Draft::set(step, attr::STATE, "done")).unwrap();
+                    log.commit(Draft::set(step, attr::STATE, "done"));
                 } else if change == "survivor" {
                     log.revise();
                 } else {
@@ -693,21 +742,21 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
                 let b = turn("B");
                 if change == "survivor" {
                     bind_early();
-                    writer.commit(Draft::remove(step)).unwrap();
+                    log.commit(Draft::remove(step));
                 }
                 let legacy = log.revise();
                 let c = (change != "survivor").then(|| turn("C"));
                 if reopen {
                     bind_early();
-                    if change == "reopened" { writer.commit(Draft::set(step, attr::STATE, "in_progress")).unwrap(); }
+                    if change == "reopened" { log.commit(Draft::set(step, attr::STATE, "in_progress")); }
                 }
-                if late { app.bind(id, running).unwrap(); }
-                journal(&mut feed, |seq| seq == writer.seq()).await;
+                if late { plan.bind(running); }
+                journal(&mut feed, |seq| seq == log.writer.seq()).await;
                 log.flood(filler, TurnStatus::Cancelled, fillers);
                 let mut edits = vec![Draft::set(b, attr::STATUS, TurnStatus::Done)];
                 match change {
                     "failed" => {
-                        let result = writer.commit_batch_if_revision(writer.seq(), [Draft::remove(legacy), Draft::remove(legacy)]);
+                        let result = log.writer.commit_batch_if_revision(log.writer.seq(), [Draft::remove(legacy), Draft::remove(legacy)]);
                         assert_eq!(result.unwrap_err().code, Errc::NotFound);
                     }
                     "finished" => edits.push(Draft::set(legacy, attr::STATE, "done")),
@@ -719,10 +768,9 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
                     _ => edits.push(Draft::remove(legacy)),
                 }
                 if let Some(c) = c { edits.push(Draft::set(c, attr::STATUS, TurnStatus::Done)); }
-                writer.commit_batch_if_revision(writer.seq(), edits).unwrap();
+                log.writer.commit_batch_if_revision(log.writer.seq(), edits).unwrap();
                 let expected = if matches!(change, "unchanged" | "failed") { "C" } else { "B" };
-                execute_only_plan(&app, id, &mut feed, expected, (late, fillers, change)).await;
-                app.shutdown().await.unwrap();
+                plan.execute_only_and_shutdown(&mut feed, expected, (late, fillers, change)).await;
             }
         }
     }
@@ -731,39 +779,35 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
 #[tokio::test]
 async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
     for (close, burst) in [(false, 4097), (true, 4097), (true, 0)] {
-        let (data, app) = application();
-        let id = "claimed";
-        let mut feed = app.subscribe();
-        let (_, denied) = start_with_close(&app, ScriptedAdapter::new("scripted"), plan_config(&data, id, Some(SessionMode::Plan))).await;
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
-        let wait = Duration::from_secs(2);
+        let plan = Plan::new("claimed");
+        let (mut feed, denied) = plan.reserve().await;
+        let log = plan.history();
         journal(&mut feed, |_| true).await;
         let (turn, msg) = log.entry(TurnStatus::Cancelled, "");
-        let approval = writer.commit(decision(turn, DecisionKind::Approval, "blocked", "blocked")).unwrap();
-        let manual = app.answer(id, approval.node, decide(if close { answer::DENY } else { answer::ALLOW_ONCE }));
+        let approval = log.commit(decision(turn, DecisionKind::Approval, "blocked", "blocked"));
+        let manual = plan.app.answer(plan.id, approval.node, decide(if close { answer::DENY } else { answer::ALLOW_ONCE }));
         through(&mut feed, approval.seq).await;
-        let reservation = close.then(|| app.request_close(id).unwrap());
+        let reservation = close.then(|| plan.app.request_close(plan.id).unwrap());
         assert_eq!(manual.await.unwrap_err().code, if close { Errc::Closed } else { Errc::PermissionDenied });
         if burst == 0 {
             tokio::task::yield_now().await;
-            assert!(writer.with_dom(|dom| dom.get(approval.node).unwrap().is_waiting_approval()));
+            assert!(log.writer.with_dom(|dom| dom.get(approval.node).unwrap().is_waiting_approval()));
         }
         drop(reservation);
-        for _ in 0..burst { writer.commit(Draft::append(msg, "x")).unwrap(); }
-        let (_, mut writes) = writer.subscribe(omgui_bus::Policy::every_patch(16));
-        drop(tokio::time::timeout(wait, denied).await.unwrap().unwrap());
-        through(&mut feed, writer.seq()).await;
+        for _ in 0..burst { log.commit(Draft::append(msg, "x")); }
+        let (_, mut writes) = log.writer.subscribe(omgui_bus::Policy::every_patch(16));
+        drop(tokio::time::timeout(Duration::from_secs(2), denied).await.unwrap().unwrap());
+        through(&mut feed, log.writer.seq()).await;
         let answers = std::iter::from_fn(|| writes.try_recv()).filter(|event| {
             matches!(event, omgui_bus::Event::Patch(p) if p.node == approval.node && matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == attr::ANSWER))
         });
         assert_eq!(answers.count(), 1);
-        writer.with_dom(|dom| {
+        log.writer.with_dom(|dom| {
             let node = dom.get(approval.node).unwrap();
             assert_eq!(node.attr(attr::ANSWER).unwrap().str_items().collect::<Vec<_>>(), [answer::DENY]);
             assert_eq!(node.str_attr(attr::BY), Some("plan-mode"));
         });
-        app.shutdown().await.unwrap();
+        plan.app.shutdown().await.unwrap();
     }
 }
 
@@ -771,17 +815,13 @@ async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
 async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_turn() {
     use TurnStatus::{Cancelled, Done};
     for before in [0, 4095, 4096] {
-        let (data, app) = application();
-        let id = "retry";
-        let mut feed = app.subscribe();
-        let (_, close) = start_with_close(&app, ScriptedAdapter::new("scripted"), plan_config(&data, id, Some(SessionMode::Plan))).await;
+        let plan = Plan::new("retry");
+        let (mut feed, close) = plan.reserve().await;
         journal(&mut feed, |_| true).await;
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
-        let filler = log.turn(Cancelled);
-        log.flood(filler, Cancelled, before);
+        let log = plan.history();
+        let filler = log.lag(Cancelled, before);
         let m = log.propose(Done, "A1").1;
-        writer.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).unwrap();
+        log.commit(decision(filler, DecisionKind::Approval, "deny", "blocked"));
         log.edit(m, "A2");
         log.propose(Done, "B");
         log.edit(m, "");
@@ -789,8 +829,8 @@ async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_tur
         let close = tokio::time::timeout(Duration::from_secs(2), close).await.unwrap().unwrap();
         log.edit(m, "A3");
         drop(close);
-        expect_plan(&app, id, &mut feed, "A3").await;
-        app.shutdown().await.unwrap();
+        plan.expect(&mut feed, "A3").await;
+        plan.app.shutdown().await.unwrap();
     }
 }
 
@@ -801,32 +841,28 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
     let schedules = [(false, true), (true, true), (true, false)];
     for (before, (close, advisor)) in [0, 4095, 4096].into_iter().flat_map(|n| schedules.map(|s| (n, s))) {
         use std::sync::atomic::Ordering;
-        let (data, app) = application();
-        app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, advisor)).unwrap();
-        let id = "advisor-retry";
-        let mut feed = app.subscribe();
-        let config = plan_config(&data, id, Some(SessionMode::Plan));
-        let reservation = if close {
-            Some(start_with_close(&app, ScriptedAdapter::new("scripted"), config).await.1)
+        let plan = Plan::new("advisor-retry");
+        plan.app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, advisor)).unwrap();
+        let (mut feed, reservation) = if close {
+            let (feed, close) = plan.reserve().await;
+            (feed, Some(close))
         } else {
-            app.start("scripted", config).await.unwrap();
-            None
+            (plan.start().await, None)
         };
         journal(&mut feed, |_| true).await;
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
+        let log = plan.history();
         let filler = log.turn(Cancelled);
         let mut answer = close.then(|| {
-            let question = writer.commit(decision(filler, DecisionKind::Question, "manual", "manual")).unwrap();
-            Box::pin(app.answer(id, question.node, decide(answer::DENY)))
+            let question = log.commit(decision(filler, DecisionKind::Question, "manual", "manual"));
+            Box::pin(plan.app.answer(plan.id, question.node, decide(answer::DENY)))
         });
         if let Some(answer) = &mut answer {
-            through(&mut feed, writer.seq()).await;
+            through(&mut feed, log.writer.seq()).await;
             assert!(futures::poll!(answer).is_pending());
         }
         log.flood(filler, Cancelled, before);
         let (a, m) = log.entry(Running, "A1");
-        let selections = fixture::restore_on_selection(&app, &data, &writer, m);
+        let selections = fixture::restore_on_selection(&plan.app, &plan.data, &log.writer, m);
         log.status(a, Done);
         if advisor { log.edit(m, "A2"); }
         log.entry(Done, "B");
@@ -837,155 +873,124 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
             let close = reservation.await.unwrap();
             tokio::task::yield_now().await;
             assert_eq!(selections.load(Ordering::Relaxed), 0);
-            assert!(!writer.with_dom(|dom| dom.iter().any(|n| n.is_waiting_decision())));
+            assert!(!log.writer.with_dom(|dom| dom.iter().any(|n| n.is_waiting_decision())));
             drop(close);
         }
         let expected = if advisor { "A3" } else { "A1" };
-        let review = expect_plan(&app, id, &mut feed, expected).await;
+        let review = plan.expect(&mut feed, expected).await;
         assert_eq!(selections.load(Ordering::Relaxed), usize::from(advisor));
-        approve_once(&app, id, review, expected).await;
-        app.shutdown().await.unwrap();
+        plan.approve_once_and_shutdown(review, expected).await;
     }
 }
 
 #[tokio::test]
 async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
-    let (data, app) = application();
-    let id = "revise";
-    app.register_adapter(Arc::new(ScriptedAdapter::new("scripted").with_question()), &["always-ask"]);
-    let mut feed = app.subscribe();
-    app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
-    let writer = app.library().live(id).unwrap().writer;
-    let log = History::new(&writer);
+    let plan = Plan::new("revise");
+    plan.app.register_adapter(Arc::new(ScriptedAdapter::new("scripted").with_question()), &["always-ask"]);
+    let mut feed = plan.start().await;
+    let log = plan.history();
     let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
     let (_, a) = log.entry(TurnStatus::Done, "A");
-    let card = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
+    let card = waiting(&plan.app, plan.id, DecisionKind::Plan, &mut feed).await;
     let mut pending = card;
     for rejected in [false, true] {
         if rejected {
-            app.answer(id, card, decide(answer::REJECT)).await.unwrap();
-            pending = waiting(&app, id, DecisionKind::Question, &mut feed).await;
+            plan.app.answer(plan.id, card, decide(answer::REJECT)).await.unwrap();
+            pending = waiting(&plan.app, plan.id, DecisionKind::Question, &mut feed).await;
         }
         for before in [0, 4096] {
             for fragmented in [false, true] {
                 log.flood(filler, TurnStatus::Cancelled, before);
                 log.alternate(a, 256, fragmented.then_some(noise));
-                let boundary = writer.seq();
-                journal(&mut feed, |seq| seq >= boundary).await;
-                let dom = app.snapshot(id).unwrap();
+                log.drain(&mut feed).await;
+                let dom = plan.app.snapshot(plan.id).unwrap();
                 assert_eq!(dom.get(card).unwrap().text, "A");
                 assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.id).collect::<Vec<_>>(), [pending]);
             }
         }
     }
-    let b = writer.with_dom(|dom| dom.get(pending).unwrap().parent);
-    app.answer(id, pending, decide("Red")).await.unwrap();
+    let b = log.writer.with_dom(|dom| dom.get(pending).unwrap().parent);
+    plan.app.answer(plan.id, pending, decide("Red")).await.unwrap();
     log.message(b, "B");
-    let revised = expect_plan(&app, id, &mut feed, "B").await;
-    approve_once(&app, id, revised, "B").await;
-    app.shutdown().await.unwrap();
+    let review = plan.expect(&mut feed, "B").await;
+    plan.approve_once_and_shutdown(review, "B").await;
 }
 
 #[tokio::test]
 async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
     for fillers in [0, 4096] {
         let (data, app, _) = plan_application();
-        let id = "rebind-review";
-        let mut feed = app.subscribe();
-        app.start("omp", plan_config(&data, id, None)).await.unwrap();
-        app.set_mode(id, SessionMode::Plan).await.unwrap();
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
+        let plan = Plan { id: "rebind-review", app, data };
+        let mut feed = plan.app.subscribe();
+        plan.app.start("omp", plan_config(&plan.data, plan.id, None)).await.unwrap();
+        plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
+        let log = plan.history();
         let (_, b) = log.entry(TurnStatus::Done, "B");
-        let first = waiting(&app, id, DecisionKind::Plan, &mut feed).await;
-        writer.commit(Draft::set(first, attr::STATUS, DecisionStatus::Answered)).unwrap();
-        let step = writer.commit(Draft::insert(log.root, ElementKind::Todo,
-            [(attr::STATE, Value::from("in_progress")), (attr::ORIGIN, Value::from("plan"))], "Revise the plan")).unwrap().node;
+        let first = waiting(&plan.app, plan.id, DecisionKind::Plan, &mut feed).await;
+        log.commit(Draft::set(first, attr::STATUS, DecisionStatus::Answered));
+        let step = log.commit(Draft::insert(log.root, ElementKind::Todo,
+            [(attr::STATE, Value::from("in_progress")), (attr::ORIGIN, Value::from("plan"))], "Revise the plan")).node;
         let (_, c) = log.entry(TurnStatus::Done, "C");
-        let current = expect_plan(&app, id, &mut feed, "C").await;
+        let current = plan.expect(&mut feed, "C").await;
         let cancelled = log.turn(TurnStatus::Cancelled);
-        app.retire(id, &app.binding(id).unwrap()).unwrap().await.unwrap();
-        app.resume(id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
+        plan.app.retire(plan.id, &plan.app.binding(plan.id).unwrap()).unwrap().await.unwrap();
+        plan.app.resume(plan.id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
         log.flood(cancelled, TurnStatus::Cancelled, fillers);
         log.edit(b, "B2");
-        let boundary = writer.seq();
-        journal(&mut feed, |seq| seq >= boundary).await;
-        let dom = app.snapshot(id).unwrap();
+        log.drain(&mut feed).await;
+        let dom = plan.app.snapshot(plan.id).unwrap();
         assert!(dom.get(step).is_some());
         assert!(dom.get(c).is_some());
         assert_eq!(dom.iter().filter(|node| node.is_waiting_decision() && node.str_attr(attr::KIND) == Some(DecisionKind::Plan.into()))
             .map(|node| node.id).collect::<Vec<_>>(), [current]);
-        writer.commit(Draft::remove(current)).unwrap();
-        let dom = app.snapshot(id).unwrap();
+        log.commit(Draft::remove(current));
+        let dom = plan.app.snapshot(plan.id).unwrap();
         let cutoff = omgui_session::plan::ReviewWindow::new(&dom);
         assert_eq!(cutoff.last_card(), current);
         assert!(!cutoff.includes(dom.get(b).unwrap().parent));
-        app.shutdown().await.unwrap();
+        plan.app.shutdown().await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_replay() {
-    use omgui_settings::app::SessionHook;
-    let (data, app) = application();
-    app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
-    app.configure_session_services(data.path().into(), Arc::new(|_| {
-        (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
-    }));
-    let id = "denial";
-    let mut feed = app.subscribe();
-    let (_, close) = start_with_close(&app, ScriptedAdapter::new("scripted"), plan_config(&data, id, Some(SessionMode::Plan))).await;
+    let plan = Plan::new("denial");
+    plan.advisor(|_| "reviewed");
+    let (mut feed, close) = plan.reserve().await;
     journal(&mut feed, |_| true).await;
-    let writer = app.library().live(id).unwrap().writer;
-    let log = History::new(&writer);
-    let filler = log.turn(TurnStatus::Running);
-    log.flood(filler, TurnStatus::Running, 4095);
-    let approval = writer.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).unwrap().node;
+    let log = plan.history();
+    let filler = log.lag(TurnStatus::Running, 4095);
+    let approval = log.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).node;
     let (done, _) = log.propose(TurnStatus::Running, "only plan");
     let close = tokio::time::timeout(Duration::from_secs(2), close).await.unwrap().unwrap();
-    assert!(app.library().live(id).is_none());
-    assert!(writer.with_dom(|dom| !dom.get(approval).unwrap().is_waiting_decision()));
+    assert!(plan.app.library().live(plan.id).is_none());
+    assert!(log.writer.with_dom(|dom| !dom.get(approval).unwrap().is_waiting_decision()));
     drop(close);
-    journal_node(&app, id, &mut feed, |n| n.parent == done && n.str_attr(attr::BY) == Some("advisor")).await;
-    let dom = app.snapshot(id).unwrap();
-    assert_eq!(dom.iter().filter(|n| n.str_attr(attr::BY) == Some("advisor")).count(), 1);
+    let dom = plan.advisors(&mut feed, &[(done, None)]).await;
     fixture::only_card(&dom, "only plan");
-    app.shutdown().await.unwrap();
+    plan.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the_control_limit() {
-    use omgui_settings::app::SessionHook;
-    let (data, app) = application();
-    app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
-    app.configure_session_services(data.path().into(), Arc::new(|_| {
-        (Arc::new(|_, text| Box::pin(async move {
-            Ok(if text.contains("before overflow") { "before".into() } else { "after".into() })
-        })), None)
-    }));
-    let id = "reviews";
-    let mut feed = app.subscribe();
-    app.start("scripted", SessionConfig {
-        session_id: id.into(), cwd: data.path().into(), mode: Some(SessionMode::Plan), ..Default::default()
+    let plan = Plan::new("reviews");
+    plan.advisor(|text| if text.contains("before overflow") { "before" } else { "after" });
+    let mut feed = plan.app.subscribe();
+    plan.app.start("scripted", SessionConfig {
+        session_id: plan.id.into(), cwd: plan.data.path().into(), mode: Some(SessionMode::Plan), ..Default::default()
     }).await.unwrap();
     journal(&mut feed, |_| true).await;
-    let writer = app.library().live(id).unwrap().writer;
-    let log = History::new(&writer);
+    let log = plan.history();
     let (before, _) = log.propose(TurnStatus::Running, "before overflow");
-    let filler = log.turn(TurnStatus::Running);
-    log.flood(filler, TurnStatus::Running, 4096);
+    let filler = log.lag(TurnStatus::Running, 4096);
     log.status(filler, TurnStatus::Cancelled);
     let (after, _) = log.propose(TurnStatus::Running, "after overflow");
-    let close = app.request_close(id).unwrap();
+    let close = plan.app.request_close(plan.id).unwrap();
     tokio::task::yield_now().await;
     drop(close);
-    for (turn, note) in [(before, "before"), (after, "after")] {
-        journal_node(&app, id, &mut feed, |n| n.parent == turn && n.str_attr(attr::BY) == Some("advisor") && n.text == note).await;
-    }
-    let dom = app.snapshot(id).unwrap();
-    assert_eq!(dom.iter().filter(|n| n.str_attr(attr::BY) == Some("advisor")).count(), 2);
+    let dom = plan.advisors(&mut feed, &[(before, Some("before")), (after, Some("after"))]).await;
     fixture::only_card(&dom, "before overflow");
-    app.shutdown().await.unwrap();
+    plan.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1006,30 +1011,10 @@ async fn plan_approval_executes_without_a_frontend() {
     app.shutdown().await.unwrap();
 }
 
-async fn execute_only_plan(app: &Application, id: &str, feed: &mut Feed, expected: &str, case: impl std::fmt::Debug) {
-    let review = waiting(app, id, DecisionKind::Plan, feed).await;
-    let dom = app.snapshot(id).unwrap();
-    assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{case:?}");
-    approve_plan(app, id, review).await;
-    fixture::assert_executed(app, id, expected);
-}
-
-async fn expect_plan(app: &Application, id: &str, feed: &mut Feed, expected: &str) -> NodeId {
-    let review = waiting(app, id, DecisionKind::Plan, feed).await;
-    assert_eq!(app.snapshot(id).unwrap().get(review).unwrap().text, expected);
-    review
-}
-
 async fn execute_plan(app: &Application, id: &str, feed: &mut Feed) {
     app.send(id, prompt("write the plan")).await.unwrap();
     let review = waiting(app, id, DecisionKind::Plan, feed).await;
     approve_plan(app, id, review).await;
-}
-
-async fn approve_once(app: &Application, session: &str, review: NodeId, expected: &str) {
-    approve_plan(app, session, review).await;
-    let suffix = format!("\n\n{expected}");
-    assert_eq!(app.snapshot(session).unwrap().iter().filter(|n| n.is_user_message() && n.text.ends_with(&suffix)).count(), 1);
 }
 
 async fn approve_plan(app: &Application, session: &str, review: NodeId) {
