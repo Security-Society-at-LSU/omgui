@@ -115,6 +115,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn start(&mut self, owner: &Inner) {
+        self.spec.enabled = true;
+        if self.run.as_ref().is_some_and(|(_, task)| !task.is_finished()) { return; }
+        let stop = CancellationToken::new();
+        let run = self.shared.clone().supervise(self.spec.clone(), owner.http.clone(), owner.options.clone(), stop.clone());
+        self.run = Some((stop.drop_guard(), tokio::spawn(run)));
+    }
+
     fn cancel(&mut self) -> Option<JoinHandle<()>> {
         self.run.take().map(|(_, task)| task)
     }
@@ -189,18 +197,20 @@ impl Manager {
             events: self.inner.events.clone(),
         });
         let mut entry = Entry { spec, shared, run: None };
-        if entry.spec.enabled {
-            entry.run = Some(self.spawn(&entry));
-        }
+        if entry.spec.enabled { entry.start(&self.inner); }
         servers.insert(entry.spec.name.clone(), entry);
         Ok(())
     }
 
     pub async fn remove(&self, name: &str) -> Result<ServerSpec> {
-        let mut entry = self.inner.servers.locked().remove(name).ok_or_else(|| unknown(name))?;
+        self.remove_if_present(name).await.ok_or_else(|| unknown(name))
+    }
+
+    pub(crate) async fn remove_if_present(&self, name: &str) -> Option<ServerSpec> {
+        let mut entry = self.inner.servers.locked().remove(name)?;
         if let Some(task) = entry.cancel() { let _ = task.await; }
         let _ = self.inner.events.send(Event::Removed { server: name.to_owned() });
-        Ok(entry.spec)
+        Some(entry.spec)
     }
 
     pub async fn replace(&self, name: &str, spec: ServerSpec) -> Result<()> {
@@ -208,19 +218,12 @@ impl Manager {
         if spec.name != name && self.inner.servers.locked().contains_key(&spec.name) {
             return Err(taken(&spec.name));
         }
-        match self.remove(name).await {
-            Err(e) if e.code != Errc::NotFound => Err(e),
-            _ => self.add(spec),
-        }
+        self.remove_if_present(name).await;
+        self.add(spec)
     }
 
     pub fn start(&self, name: &str) -> Result<()> {
-        let mut servers = self.inner.servers.locked();
-        let entry = servers.get_mut(name).ok_or_else(|| unknown(name))?;
-        entry.spec.enabled = true;
-        if entry.run.as_ref().is_none_or(|(_, task)| task.is_finished()) {
-            entry.run = Some(self.spawn(entry));
-        }
+        self.inner.servers.locked().get_mut(name).ok_or_else(|| unknown(name))?.start(&self.inner);
         Ok(())
     }
 
@@ -319,93 +322,70 @@ impl Manager {
     fn shared(&self, server: &str) -> Result<Arc<Shared>> {
         self.inner.servers.locked().get(server).map(|entry| entry.shared.clone()).ok_or_else(|| unknown(server))
     }
-
-    fn spawn(&self, entry: &Entry) -> (DropGuard, JoinHandle<()>) {
-        let stop = CancellationToken::new();
-        let supervisor = Supervisor {
-            spec: entry.spec.clone(),
-            shared: entry.shared.clone(),
-            http: self.inner.http.clone(),
-            options: self.inner.options.clone(),
-            stop: stop.clone(),
-        };
-        (stop.drop_guard(), tokio::spawn(supervisor.run()))
-    }
 }
 
-struct Supervisor {
-    spec: ServerSpec,
-    shared: Arc<Shared>,
-    http: reqwest::Client,
-    options: Options,
-    stop: CancellationToken,
-}
-
-impl Supervisor {
-    async fn run(self) {
+impl Shared {
+    async fn supervise(self: Arc<Self>, spec: ServerSpec, http: reqwest::Client, options: Options, stop: CancellationToken) {
         let mut attempt = 0;
         loop {
-            self.shared.set_status(Status::Starting);
-            let connecting = connect(&self.spec, Client(self.shared.clone()), &self.http, self.options.connect_timeout);
+            self.set_status(Status::Starting);
+            let connecting = connect(&spec, Client(self.clone()), &http, options.connect_timeout);
             let connected = tokio::select! {
-                () = self.stop.cancelled() => break,
+                () = stop.cancelled() => break,
                 connected = connecting => connected,
             };
             let failure = match connected {
                 Ok(connection) => {
                     let started = Instant::now();
-                    let Some(message) = self.serve(connection).await else { break };
-                    if started.elapsed() >= self.options.backoff.max {
+                    let Some(message) = self.serve(connection, &stop).await else { break };
+                    if started.elapsed() >= options.backoff.max {
                         attempt = 0;
                     }
                     message
                 }
                 Err(e) => e.message,
             };
-            self.shared.set_status(Status::Error(failure));
-            let delay = self.options.backoff.delay(attempt);
+            self.set_status(Status::Error(failure));
+            let delay = options.backoff.delay(attempt);
             attempt = attempt.saturating_add(1);
-            tracing::info!(server = self.spec.name, "restarting in {delay:?}");
+            tracing::info!(server = spec.name, "restarting in {delay:?}");
             tokio::select! {
-                () = self.stop.cancelled() => break,
+                () = stop.cancelled() => break,
                 () = tokio::time::sleep(delay) => {}
             }
         }
-        self.shared.set_status(Status::Stopped);
+        self.set_status(Status::Stopped);
     }
 
-    async fn serve(&self, (mut service, stderr): Connection<Client>) -> Option<String> {
+    async fn serve(&self, (mut service, stderr): Connection<Client>, stop: &CancellationToken) -> Option<String> {
         let listed = tokio::select! {
-            () = self.stop.cancelled() => {
-                let _ = service.close().await;
-                return None;
-            }
-            listed = service.list_all_tools() => listed,
+            () = stop.cancelled() => Err(None),
+            listed = service.list_all_tools() => listed.map_err(Some),
         };
         let tools = match listed {
             Ok(tools) => tools,
-            Err(e) => {
+            Err(failure) => {
                 let _ = service.close().await;
-                return Some(format!("listing tools: {e}"));
+                return failure.map(|error| format!("listing tools: {error}"));
             }
         };
-        *self.shared.tools.locked() = tools.into();
-        *self.shared.peer.locked() = Some(service.peer().clone());
-        self.shared.set_status(Status::Running);
+        *self.tools.locked() = tools.into();
+        *self.peer.locked() = Some(service.peer().clone());
+        self.set_status(Status::Running);
 
         let cancel = service.cancellation_token();
         let waiting = service.waiting();
         tokio::pin!(waiting);
         let stopped = tokio::select! {
             _ = &mut waiting => false,
-            () = self.stop.cancelled() => {
+            () = stop.cancelled() => {
                 cancel.cancel();
                 let _ = waiting.await;
                 true
             }
         };
-        *self.shared.peer.locked() = None;
-        *self.shared.tools.locked() = Arc::new([]);
+        *self.peer.locked() = None;
+        *self.tools.locked() = Arc::new([]);
         if stopped {
             return None;
         }

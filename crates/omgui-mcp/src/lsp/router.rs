@@ -94,6 +94,7 @@ impl Router {
     }
 }
 
+#[derive(Default)]
 struct State {
     next: Id,
     initialized: Value,
@@ -111,20 +112,7 @@ struct State {
 
 impl State {
     fn new(root: PathBuf) -> Self {
-        Self {
-            next: 0,
-            initialized: Value::Null,
-            folders: Value::Null,
-            settings: None,
-            peers: VecDeque::new(),
-            documents: Documents::new(root),
-            replay: Replay::default(),
-            pending: HashMap::new(),
-            edits: HashMap::new(),
-            executing: None,
-            commands: VecDeque::new(),
-            upstream: Vec::new(),
-        }
+        Self { documents: Documents::new(root), ..Self::default() }
     }
 
     fn id(&mut self) -> Id {

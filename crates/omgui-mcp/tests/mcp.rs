@@ -164,6 +164,8 @@ async fn crashed_server_restarts_with_its_error_shown() {
     manager.add(fake_spec("fake")).unwrap();
     wait_status(&manager, "fake", running).await;
     let first = call_text(&manager, "fake", "pid", json!({})).await;
+    manager.start("fake").unwrap();
+    assert_eq!(call_text(&manager, "fake", "pid", json!({})).await, first, "starting an active server must retain its supervisor");
     let mut events = manager.events();
     assert!(manager.call_tool("fake", "crash", None, &allow_all).await.is_err());
     let failed = next_event(&mut events, |event| matches!(event, Event::Status { status: Status::Error(_), .. })).await;
@@ -201,6 +203,7 @@ async fn registry_saves_probes_edits_and_imports() {
     assert_eq!(manager.status("two"), Some(Status::Stopped));
     assert!(!store.load().unwrap().mcp_servers["two"].enabled);
     registry.remove("two").await.unwrap();
+    assert_eq!(manager.remove("two").await.unwrap_err().code, Errc::NotFound);
     assert_eq!(registry.set_enabled("two", true).await.unwrap_err().code, Errc::NotFound);
 
     manager.shutdown().await;

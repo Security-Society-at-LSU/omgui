@@ -68,14 +68,12 @@ impl std::fmt::Display for Source {
             Self::Path(path) => write!(formatter, "{}", path.display()),
             Self::Git { url, reference, subdir } => {
                 write!(formatter, "git {url}")?;
-                let details: Vec<String> = [
-                    reference.as_ref().map(|value| format!("ref {value}")),
-                    subdir.as_ref().map(|value| format!("path {value}")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                if details.is_empty() { Ok(()) } else { write!(formatter, " ({})", details.join(", ")) }
+                match (reference, subdir) {
+                    (Some(reference), Some(path)) => write!(formatter, " (ref {reference}, path {path})"),
+                    (Some(reference), None) => write!(formatter, " (ref {reference})"),
+                    (None, Some(path)) => write!(formatter, " (path {path})"),
+                    (None, None) => Ok(()),
+                }
             }
             Self::Npm(package) => write!(formatter, "npm {package}"),
             Self::Other(text) => formatter.write_str(text),
@@ -86,17 +84,6 @@ impl std::fmt::Display for Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ComponentKind { Skill, Command, Agent, Rule, McpServer, Hook, Lsp, Extension }
-
-pub const COMPONENT_KINDS: [ComponentKind; 8] = [
-    ComponentKind::Skill,
-    ComponentKind::Command,
-    ComponentKind::Agent,
-    ComponentKind::Rule,
-    ComponentKind::McpServer,
-    ComponentKind::Hook,
-    ComponentKind::Lsp,
-    ComponentKind::Extension,
-];
 
 impl ComponentKind {
     pub fn label(self) -> &'static str {
@@ -113,7 +100,7 @@ impl ComponentKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Component {
     pub kind: ComponentKind,
     pub name: String,
@@ -355,40 +342,28 @@ fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [
     if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
 }
 
-fn string(value: &serde_json::Value, key: &str) -> Option<String> {
-    value.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+fn field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value[key].as_str().map(str::trim).filter(|text| !text.is_empty())
 }
 
-fn field<'a>(fields: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
-    fields.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+fn string(value: &serde_json::Value, key: &str) -> Option<String> {
+    field(value, key).map(str::to_owned)
 }
 
 fn parse_source(value: &serde_json::Value) -> Option<Source> {
-    use serde_json::Value;
-    match value {
-        Value::String(text) if !text.trim().is_empty() => Some(Source::Path(PathBuf::from(text.trim()))),
-        Value::Object(fields) => {
-            let kind = fields.get("source").and_then(Value::as_str).unwrap_or_default();
-            match kind {
-                "git-subdir" | "git" | "github" => {
-                    let url = field(fields, "url").map(str::to_owned)
-                        .or_else(|| field(fields, "repo").map(|repo| format!("https://github.com/{repo}")))?;
-                    Some(Source::Git {
-                        url,
-                        reference: field(fields, "ref").or_else(|| field(fields, "sha")).or_else(|| field(fields, "commit")).map(str::to_owned),
-                        subdir: field(fields, "path").map(str::to_owned),
-                    })
-                }
-                "npm" => {
-                    let package = field(fields, "package").or_else(|| field(fields, "name"))?;
-                    Some(Source::Npm(package.to_owned()))
-                }
-                "command" => Some(Source::Other("command".into())),
-                "" => None,
-                other => Some(Source::Other(other.to_owned())),
-            }
-        }
-        _ => None,
+    if let Some(text) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+        return Some(Source::Path(text.into()));
+    }
+    let get = |key| string(value, key);
+    match value["source"].as_str()? {
+        "git-subdir" | "git" | "github" => Some(Source::Git {
+            url: get("url").or_else(|| field(value, "repo").map(|repo| format!("https://github.com/{repo}")))?,
+            reference: get("ref").or_else(|| get("sha")).or_else(|| get("commit")),
+            subdir: get("path"),
+        }),
+        "npm" => get("package").or_else(|| get("name")).map(Source::Npm),
+        "" => None,
+        other => Some(Source::Other(other.into())),
     }
 }
 
@@ -482,17 +457,9 @@ fn codex_json(stdout: &[u8]) -> Result<serde_json::Value, String> {
 }
 
 fn codex_installed_rows(list: &serde_json::Value) -> Result<&[serde_json::Value], String> {
-    let Some(rows) = list.get("installed").and_then(serde_json::Value::as_array) else {
-        return Err("Unrecognized Codex plugin list output.".into());
-    };
-    let valid = rows.iter().all(|row| {
-        row.get("pluginId").and_then(serde_json::Value::as_str).is_some_and(|id| !id.trim().is_empty())
-            && row.get("installed").is_some_and(serde_json::Value::is_boolean)
-    });
-    if !valid {
-        return Err("Unrecognized Codex plugin list output.".into());
-    }
-    Ok(rows)
+    list["installed"].as_array().filter(|rows| rows.iter().all(|row| {
+        row["pluginId"].as_str().is_some_and(|id| !id.trim().is_empty()) && row["installed"].is_boolean()
+    })).map(Vec::as_slice).ok_or_else(|| "Unrecognized Codex plugin list output.".into())
 }
 
 fn parse_codex(stdout: &[u8], available: bool) -> Result<Listing, String> {

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use omgui_settings_api::mcp::{McpServer, McpStore};
 use omgui_settings_api::ProjectTools;
-use omgui_util_api::error::{Context, Errc, Result};
+use omgui_util_api::error::{Context, Result};
 use rmcp::model::Tool;
 
 use crate::{Manager, manager::{taken, unknown}};
@@ -90,10 +90,8 @@ impl Registry {
 
     pub async fn remove(&self, name: &str) -> Result<()> {
         self.commit(|specs| position(specs, name).map(|index| drop(specs.remove(index)))).await?;
-        match self.manager.remove(name).await {
-            Err(e) if e.code != Errc::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        self.manager.remove_if_present(name).await;
+        Ok(())
     }
 
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<()> {

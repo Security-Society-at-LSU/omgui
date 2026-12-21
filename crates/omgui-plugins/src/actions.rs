@@ -278,16 +278,11 @@ fn marketplace_source(raw: &str, cwd: &Path) -> Result<String, String> {
         return Err(format!("`{source}` is not a marketplace source. Use ~/directory, not `~` or `~user`."));
     }
     let path = Path::new(source);
-    let first = path.components().next();
-    let relative = matches!(first, Some(Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        || source.starts_with(".\\") || source.starts_with("..\\");
-    if relative {
-        let candidate = match first {
-            Some(Component::CurDir | Component::ParentDir) => cwd.join(path),
-            _ if source.starts_with(".\\") || source.starts_with("..\\") => cwd.join(path),
-            _ => path.to_owned(),
-        };
-        return local_dir(&candidate, source);
+    match path.components().next() {
+        Some(Component::CurDir | Component::ParentDir) => return local_dir(&cwd.join(path), source),
+        _ if source.starts_with(".\\") || source.starts_with("..\\") => return local_dir(&cwd.join(path), source),
+        Some(Component::RootDir | Component::Prefix(_)) => return local_dir(path, source),
+        _ => {}
     }
     if let Some((scheme, rest)) = source.split_once("://") {
         return match scheme.to_ascii_lowercase().as_str() {
@@ -297,8 +292,8 @@ fn marketplace_source(raw: &str, cwd: &Path) -> Result<String, String> {
             other => Err(format!("{other}:// sources are not supported. Use https:// or a local directory.")),
         };
     }
-    if source.starts_with("git@") {
-        let valid = source.split_once(':').is_some_and(|(host, path)| valid_git_host(host.strip_prefix("git@").unwrap_or_default()) && valid_repo_path(path));
+    if let Some(address) = source.strip_prefix("git@") {
+        let valid = address.split_once(':').is_some_and(|(host, path)| valid_host(host) && repo_reference(path.trim_end_matches(".git")));
         return if valid { Ok(source.to_owned()) } else { Err(format!("`{source}` is not a valid git@host:owner/repo address.")) };
     }
     if repo_reference(source) {
@@ -316,32 +311,15 @@ fn valid_url(rest: &str) -> bool {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return false;
+    match authority.rsplit_once(':') {
+        Some((host, port)) => valid_host(host) && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port != 0),
+        None => valid_host(authority),
     }
-    let host = match authority.rsplit_once(':') {
-        Some((host, port)) => {
-            let valid_port = !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
-                && port.parse::<u32>().is_ok_and(|port| (1..=65535).contains(&port));
-            if !valid_port {
-                return false;
-            }
-            host
-        }
-        None => authority,
-    };
-    !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
 }
 
-fn valid_git_host(host: &str) -> bool {
+fn valid_host(host: &str) -> bool {
     !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
-}
-
-fn valid_repo_path(path: &str) -> bool {
-    let path = path.trim_end_matches(".git");
-    let mut parts = path.split('/');
-    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else { return false };
-    valid_repo_part(owner) && valid_repo_part(repo)
 }
 
 fn valid_repo_part(part: &str) -> bool {
@@ -844,23 +822,16 @@ async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Captured {
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
-    let mut error = None;
-    loop {
-        match pipe.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(read) => {
-                let room = OUTPUT_LIMIT as usize - bytes.len();
-                if room > 0 {
-                    bytes.extend_from_slice(&chunk[..read.min(room)]);
-                }
-                truncated |= read > room;
-            }
-            Err(err) => {
-                error = Some(err.to_string());
-                break;
-            }
-        }
-    }
+    let error = loop {
+        let read = match pipe.read(&mut chunk).await {
+            Ok(0) => break None,
+            Ok(read) => read,
+            Err(error) => break Some(error.to_string()),
+        };
+        let keep = read.min(OUTPUT_LIMIT as usize - bytes.len());
+        bytes.extend_from_slice(&chunk[..keep]);
+        truncated |= keep < read;
+    };
     Captured { text: String::from_utf8_lossy(&bytes).into_owned(), truncated, error }
 }
 

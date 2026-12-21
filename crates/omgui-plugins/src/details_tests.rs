@@ -75,11 +75,16 @@ async fn a_missing_bundle_is_unknown_not_empty() {
 #[tokio::test]
 async fn a_malformed_manifest_fails_the_inspection_instead_of_listing_a_partial_bundle() {
     let (_dir, plugin) = bundle();
-    write(&plugin.local.clone().unwrap().join("hooks/hooks.json"), "{not json");
-    let details = details("claude", &plugin).await;
-    let problem = details.components.unwrap_err();
+    let root = plugin.local.as_deref().unwrap();
+    write(&root.join("hooks/hooks.json"), "{not json");
+    let problem = details("claude", &plugin).await.components.unwrap_err();
     assert!(problem.starts_with("Could not fully inspect the bundle:"), "{problem}");
     assert!(problem.contains("hooks/hooks.json"), "{problem}");
+    write(&root.join("package.json"), "[]");
+    let details = details("claude", &plugin).await;
+    let problem = details.components.unwrap_err();
+    assert!(problem.contains("hooks/hooks.json") && problem.contains("package.json"), "expected both inspection errors: {problem}");
+    assert!(details.warnings.iter().any(|warning| warning.starts_with("Starts MCP servers:")));
 }
 
 #[cfg(unix)]

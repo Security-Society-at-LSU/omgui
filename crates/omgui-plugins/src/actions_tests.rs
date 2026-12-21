@@ -36,7 +36,8 @@ fn preview_rejects_unsafe_or_unsupported_sources() {
         "", " -x", "-x", "http://example.com/x", "file:///etc/passwd", "ftp://example.com/x", "not a source",
         "a&b", "a|b", "a>b", "a<b", "a^b", "a!b", "a%b", "a\"b",
         "https://", "https://:80/x", "https://example.com:0/x", "https://example.com:99999/x", "https://example.com:abc/x",
-        "~", "~user",
+        "~", "~user", "https://user@example.com/catalog", "https://example.com:+42/repo",
+        "git@host:a/b/c", "git@host:a/..", "git@host:/b", "git@host:a/.git",
     ] {
         assert!(plan(source, dir.path()).is_err(), "{source}");
     }
@@ -204,6 +205,7 @@ async fn output_capture_keeps_reading_after_the_limit() {
     assert_eq!(captured.text.len(), OUTPUT_LIMIT as usize);
     assert!(captured.truncated);
     assert!(captured.error.is_none());
+    assert!(reader.is_empty(), "the command pipe must be drained through EOF");
 }
 
 mod omp_run {
@@ -248,21 +250,65 @@ mod omp_run {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Row {
+    scope: &'static str,
+    version: &'static str,
+    updated: &'static str,
+    enabled: bool,
+}
+
+const USER: Row = Row { scope: "user", version: "1.0.0", updated: "2026-01-01T00:00:00Z", enabled: true };
+const PROJECT: Row = Row { scope: "project", ..USER };
+const NEW_PROJECT: Row = Row { version: "1.0.1", updated: "2026-01-02T00:00:00Z", ..PROJECT };
+const CHANGED_USER: Row = Row { version: "2.0.0", updated: "2026-01-03T00:00:00Z", ..USER };
+const DISABLED: Row = Row { enabled: false, ..PROJECT };
+const DISABLED_USER: Row = Row { enabled: false, ..USER };
+
 struct Manager {
     harness: &'static str,
     scope: &'static str,
-    list: &'static str,
 }
 
 impl Manager {
-    async fn run(&self, kind: ActionKind, state: &str, body: &str) -> Outcome {
-        let dir = tempfile::tempdir().unwrap();
-        self.run_at(dir.path(), kind, state, body).await
+    fn inventory(&self, dir: &Path, rows: &[Row]) -> String {
+        use serde_json::json;
+        let id = "code-review@team";
+        let rows: Vec<_> = rows.iter().map(|row| {
+            let mut entry = json!({"scope":row.scope,"version":row.version,"lastUpdated":row.updated});
+            match self.harness {
+                "omp" => {
+                    if !row.enabled { entry["enabled"] = false.into(); }
+                    json!({"id":id,"scope":row.scope,"entries":[entry]})
+                }
+                "claude" => {
+                    entry["id"] = id.into();
+                    entry["enabled"] = row.enabled.into();
+                    if row.scope == "project" { entry["projectPath"] = dir.to_string_lossy().replace('\\', "/").into(); }
+                    entry
+                }
+                "codex" => json!({"pluginId":id,"name":id,"marketplaceName":"team","version":row.version,"installed":true,"enabled":true}),
+                _ => unreachable!(),
+            }
+        }).collect();
+        match self.harness {
+            "omp" => format!("{}\n", json!({"npm":[],"marketplace":rows})),
+            "claude" => format!("{}\n", Value::Array(rows)),
+            "codex" => format!("WARNING: ignoring PATH aliases\n{}\n", json!({"installed":rows})),
+            _ => unreachable!(),
+        }
     }
 
-    async fn run_at(&self, dir: &Path, kind: ActionKind, state: &str, body: &str) -> Outcome {
-        std::fs::write(dir.join("state"), state).unwrap();
-        self.script(dir, kind, &format!("{}\n{body}", self.list)).await
+    async fn run(&self, kind: ActionKind, before: &[Row], after: &[Row], body: &str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        self.run_at(dir.path(), kind, before, after, body).await
+    }
+
+    async fn run_at(&self, dir: &Path, kind: ActionKind, before: &[Row], after: &[Row], body: &str) -> Outcome {
+        std::fs::write(dir.join("state"), self.inventory(dir, before)).unwrap();
+        std::fs::write(dir.join("after"), self.inventory(dir, after)).unwrap();
+        let script = format!("if [ \"$1\" = plugin ] && [ \"$2\" = list ]; then cat state; exit 0; fi\ncat after > state\n{body}");
+        self.script(dir, kind, &script).await
     }
 
     async fn list_only(&self, list: &str) -> Outcome {
@@ -286,32 +332,11 @@ impl Manager {
 mod omp_scoped_run {
     use super::*;
 
-    const LIST: &str = r#"if [ "$2" = list ]; then
-  printf '{"npm":[],"marketplace":['
-  first=1
-  tab=$(printf '\t')
-  if [ -f "state" ]; then
-    while IFS="$tab" read -r id scope version updated enabled; do
-      [ -z "$id" ] && continue
-      [ $first -eq 1 ] || printf ','
-      first=0
-      printf '{"id":"%s","scope":"%s","entries":[{"scope":"%s","version":"%s","lastUpdated":"%s"' "$id" "$scope" "$scope" "$version" "$updated"
-      [ "$enabled" = false ] && printf ',"enabled":false'
-      printf '}]}'
-    done < "state"
-  fi
-  printf ']}\n'
-  exit 0
-fi
-"#;
-
-    const CLI: Manager = Manager { harness: "omp", scope: "project", list: LIST };
+    const CLI: Manager = Manager { harness: "omp", scope: "project" };
 
     #[tokio::test]
     async fn install_is_verified_from_the_native_list() {
-        let state = "code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\t\n";
-        let body = r"printf '%s\tproject\t1.0.1\t2026-01-02T00:00:00Z\t\n' 'code-review@team' >> state";
-        let outcome = CLI.run(ActionKind::Install, state, body).await;
+        let outcome = CLI.run(ActionKind::Install, &[USER], &[USER, NEW_PROJECT], "").await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Installed code-review@team at project scope (1.0.1).");
         assert_eq!(outcome.reload.as_deref(), Some(RELOAD_ACTIVE));
@@ -319,8 +344,7 @@ fi
 
     #[tokio::test]
     async fn exit_zero_without_the_change_is_a_failure_even_when_omp_prints_to_stdout() {
-        let state = "code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\t\n";
-        let outcome = CLI.run(ActionKind::Remove, state, "printf '✘ code-review@team is not installed\\n'\nexit 0").await;
+        let outcome = CLI.run(ActionKind::Remove, &[PROJECT], &[PROJECT], "printf '✘ code-review@team is not installed\\n'\nexit 0").await;
         assert!(!outcome.ok);
         assert_eq!(outcome.code, Some(0));
         assert_eq!(outcome.summary, "omp reported success but code-review@team is still installed at project scope. ✘ code-review@team is not installed");
@@ -328,26 +352,21 @@ fi
 
     #[tokio::test]
     async fn disable_is_verified_from_the_enabled_flag() {
-        let state = "code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\t\n";
-        let body = r"printf '%s\tproject\t1.0.0\t2026-01-01T00:00:00Z\tfalse\n' 'code-review@team' > state";
-        let outcome = CLI.run(ActionKind::Disable, state, body).await;
+        let outcome = CLI.run(ActionKind::Disable, &[PROJECT], &[DISABLED], "").await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Disabled code-review@team at project scope.");
     }
 
     #[tokio::test]
     async fn a_change_at_the_other_scope_is_a_failure() {
-        let state = "code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\t\n";
-        let body = r"printf '%s\tuser\t2.0.0\t2026-01-03T00:00:00Z\t\n' 'code-review@team' > state
-printf '%s\tproject\t1.0.1\t2026-01-02T00:00:00Z\t\n' 'code-review@team' >> state";
-        let outcome = CLI.run(ActionKind::Install, state, body).await;
+        let outcome = CLI.run(ActionKind::Install, &[USER], &[CHANGED_USER, NEW_PROJECT], "").await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("the other scope changed unexpectedly"), "{}", outcome.summary);
     }
 
     #[tokio::test]
     async fn a_nonzero_exit_names_the_failed_verb_and_stderr() {
-        let outcome = CLI.run(ActionKind::Install, "", "printf 'boom\\n' >&2\nexit 1").await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], "printf 'boom\\n' >&2\nexit 1").await;
         assert!(!outcome.ok);
         assert_eq!(outcome.code, Some(1));
         assert_eq!(outcome.summary, "omp could not install code-review@team (exit 1). boom");
@@ -368,24 +387,22 @@ printf '%s\tproject\t1.0.1\t2026-01-02T00:00:00Z\t\n' 'code-review@team' >> stat
 
     #[tokio::test]
     async fn disabling_an_already_disabled_plugin_is_a_failure() {
-        let state = "code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\tfalse\n";
-        let outcome = CLI.run(ActionKind::Disable, state, "exit 0").await;
+        let outcome = CLI.run(ActionKind::Disable, &[DISABLED], &[DISABLED], "exit 0").await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("still disabled at project scope"), "{}", outcome.summary);
     }
 
     #[tokio::test]
     async fn updating_a_plugin_that_was_absent_is_a_failure() {
-        let body = r"printf '%s\tproject\t1.0.1\t2026-01-02T00:00:00Z\t\n' 'code-review@team' > state";
-        let outcome = CLI.run(ActionKind::Update, "", body).await;
+        let outcome = CLI.run(ActionKind::Update, &[], &[NEW_PROJECT], "").await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("is still not installed at project scope"), "{}", outcome.summary);
     }
 
     #[tokio::test]
     async fn duplicate_entries_at_the_verified_scope_are_ambiguous() {
-        let state = "code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\t\ncode-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\t\n";
-        let outcome = CLI.run(ActionKind::Disable, state, "exit 0").await;
+        let duplicate = [PROJECT, PROJECT];
+        let outcome = CLI.run(ActionKind::Disable, &duplicate, &duplicate, "exit 0").await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("more than once at project scope"), "{}", outcome.summary);
     }
@@ -402,8 +419,9 @@ printf '%s\tproject\t1.0.1\t2026-01-02T00:00:00Z\t\n' 'code-review@team' >> stat
 
     #[tokio::test]
     async fn truncated_action_output_does_not_replace_native_list_evidence() {
-        let body = "awk 'BEGIN{for(i=0;i<1100000;i++)printf \" \"}'\nprintf 'code-review@team\\tuser\\t1\\tnow\\t\\n' > state";
-        let outcome = Manager { scope: "user", ..CLI }.run(ActionKind::Install, "", body).await;
+        let body = "awk 'BEGIN{for(i=0;i<1100000;i++)printf \" \"}'";
+        let installed = Row { version: "1", updated: "now", ..USER };
+        let outcome = Manager { scope: "user", ..CLI }.run(ActionKind::Install, &[], &[installed], body).await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Installed code-review@team at user scope (1). omp's output exceeded 1 MiB and was truncated.");
     }
@@ -421,42 +439,14 @@ printf '%s\tproject\t1.0.1\t2026-01-02T00:00:00Z\t\n' 'code-review@team' >> stat
 mod claude_run {
     use super::*;
 
-    const LIST: &str = r#"if [ "$2" = list ]; then
-  printf '['
-  first=1
-  tab=$(printf '\t')
-  if [ -f "state" ]; then
-    while IFS="$tab" read -r id scope version updated enabled project; do
-      [ -z "$id" ] && continue
-      [ $first -eq 1 ] || printf ','
-      first=0
-      printf '{"id":"%s","scope":"%s","version":"%s","lastUpdated":"%s","enabled":%s' "$id" "$scope" "$version" "$updated" "$enabled"
-      [ -n "$project" ] && printf ',"projectPath":"%s"' "$project"
-      printf '}'
-    done < "state"
-  fi
-  printf ']\n'
-  exit 0
-fi
-"#;
-
-    const CLI: Manager = Manager { harness: "claude", scope: "project", list: LIST };
+    const CLI: Manager = Manager { harness: "claude", scope: "project" };
 
     fn result(json: &str) -> String { format!("printf '%s\\n' '{json}'") }
 
-    fn project(dir: &Path) -> String { dir.to_string_lossy().replace('\\', "/") }
-
     #[tokio::test]
     async fn install_is_verified_from_the_native_list() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
-        let state = "code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t\n";
-        let body = format!(
-            "printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-review@team' >> state\n{result}",
-            result = result(r#"{"command":"install","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#),
-            b = project
-        );
-        let outcome = CLI.run_at(dir.path(), ActionKind::Install, state, &body).await;
+        let body = result(r#"{"command":"install","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#);
+        let outcome = CLI.run(ActionKind::Install, &[USER], &[USER, NEW_PROJECT], &body).await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Installed code-review@team for Claude Code at project scope (1.0.1).");
         assert_eq!(outcome.reload.as_deref(), Some(RELOAD_CLAUDE));
@@ -465,7 +455,7 @@ fi
     #[tokio::test]
     async fn a_failed_json_outcome_names_the_message_and_code() {
         let body = result(r#"{"command":"install","outcome":"failed","plugin":"code-review@team","scope":"project","message":"Plugin not found","failureCode":"not_found"}"#);
-        let outcome = CLI.run(ActionKind::Install, "", &body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], &body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "Claude Code could not install code-review@team: Plugin not found (not_found)");
     }
@@ -476,7 +466,7 @@ fi
             (result(r#"{"outcome":"failed","message":"refused"}"#), "Claude Code could not install code-review@team: refused"),
             (String::new(), "Claude Code could not install code-review@team (exit 7). detail"),
         ] {
-            let outcome = CLI.run(ActionKind::Install, "", &format!("{body}\nprintf 'detail\\n' >&2\nexit 7")).await;
+            let outcome = CLI.run(ActionKind::Install, &[], &[], &format!("{body}\nprintf 'detail\\n' >&2\nexit 7")).await;
             assert!(!outcome.ok);
             assert_eq!(outcome.code, Some(7));
             assert_eq!(outcome.stderr.trim(), "detail");
@@ -487,90 +477,58 @@ fi
     #[tokio::test]
     async fn a_successful_json_outcome_without_the_change_is_a_failure() {
         let body = result(r#"{"command":"install","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#);
-        let outcome = CLI.run(ActionKind::Install, "", &body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], &body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "Claude Code reported success but code-review@team is still not installed at project scope.");
     }
 
     #[tokio::test]
     async fn disable_is_verified_from_the_scope_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
-        let settings = dir.path().join(".claude").join("settings.json");
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        let state = format!("code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t\ncode-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t{project}\n");
-        let body = format!(
-            "printf '%s' '{{\"enabledPlugins\":{{\"code-review@team\":false}}}}' > '{settings}'
-printf '%s\\tuser\\t1.0.0\\t2026-01-01T00:00:00Z\\tfalse\\t\\ncode-review@team\\tproject\\t1.0.0\\t2026-01-01T00:00:00Z\\tfalse\\t{b}\\n' 'code-review@team' > state
-{result}",
-            settings = settings.to_string_lossy().replace('\\', "/"),
-            result = result(r#"{"command":"disable","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#),
-            b = project
-        );
-        let outcome = CLI.run_at(dir.path(), ActionKind::Disable, &state, &body).await;
+        let outcome = disable(&CLI, &[USER, PROJECT], &[DISABLED_USER, DISABLED]).await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Disabled code-review@team at project scope.");
     }
 
     #[tokio::test]
     async fn removing_the_project_copy_leaves_the_user_copy_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
-        let state = format!("code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t\ncode-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t{project}\n");
-        let body = format!(
-            "printf '%s\\tuser\\t1.0.0\\t2026-01-01T00:00:00Z\\ttrue\\t\\n' 'code-review@team' > state
-{result}",
-            result = result(r#"{"command":"uninstall","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#)
-        );
-        let outcome = CLI.run_at(dir.path(), ActionKind::Remove, &state, &body).await;
+        let body = result(r#"{"command":"uninstall","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#);
+        let outcome = CLI.run(ActionKind::Remove, &[USER, PROJECT], &[USER], &body).await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Removed code-review@team from Claude Code at project scope.");
     }
 
+    async fn disable(cli: &Manager, before: &[Row], after: &[Row]) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = if cli.scope == "user" { "config" } else { ".claude" };
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        if cli.scope == "user" {
+            std::fs::write(dir.path().join(folder).join("settings.json"), br#"{"enabledPlugins":{"code-review@team":true}}"#).unwrap();
+        }
+        let success = serde_json::json!({"command":"disable","outcome":"ok","plugin":"code-review@team","scope":cli.scope,"message":"ok"});
+        let body = format!(r#"printf '%s' '{{"enabledPlugins":{{"code-review@team":false}}}}' > '{folder}/settings.json'
+printf '%s\n' '{success}'"#);
+        cli.run_at(dir.path(), ActionKind::Disable, before, after, &body).await
+    }
+
     #[tokio::test]
     async fn user_scope_disable_is_verified_from_user_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
-        std::fs::create_dir_all(&config).unwrap();
-        let settings = config.join("settings.json");
-        std::fs::write(&settings, br#"{"enabledPlugins":{"code-review@team":true}}"#).unwrap();
-        let state = "code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t\n";
-        let body = format!(
-            "printf '%s' '{{\"enabledPlugins\":{{\"code-review@team\":false}}}}' > '{settings}'
-printf '%s\\tuser\\t1.0.0\\t2026-01-01T00:00:00Z\\tfalse\\t\\n' 'code-review@team' > state
-{result}",
-            settings = settings.to_string_lossy().replace('\\', "/"),
-            result = result(r#"{"command":"disable","outcome":"ok","plugin":"code-review@team","scope":"user","message":"ok"}"#)
-        );
-        let outcome = Manager { scope: "user", ..CLI }.run_at(dir.path(), ActionKind::Disable, state, &body).await;
+        let outcome = disable(&Manager { scope: "user", ..CLI }, &[USER], &[DISABLED_USER]).await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Disabled code-review@team at user scope.");
     }
 
     #[tokio::test]
     async fn a_change_at_another_scope_is_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
-        let state = "code-review@team\tuser\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t\n";
-        let body = format!(
-            "printf '%s\\tuser\\t2.0.0\\t2026-01-03T00:00:00Z\\ttrue\\t\\n' 'code-review@team' > state
-printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-review@team' >> state
-{result}",
-            result = result(r#"{"command":"install","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#),
-            b = project
-        );
-        let outcome = CLI.run_at(dir.path(), ActionKind::Install, state, &body).await;
+        let body = result(r#"{"command":"install","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#);
+        let outcome = CLI.run(ActionKind::Install, &[USER], &[CHANGED_USER, NEW_PROJECT], &body).await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("another scope changed unexpectedly"), "{}", outcome.summary);
     }
 
     #[tokio::test]
     async fn an_up_to_date_update_is_a_success() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
-        let state = format!("code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t{project}\n");
         let body = result(r#"{"command":"update","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok","updateOutcome":"up_to_date","oldVersion":"1.0.0","newVersion":"1.0.0"}"#);
-        let outcome = CLI.run_at(dir.path(), ActionKind::Update, &state, &body).await;
+        let outcome = CLI.run(ActionKind::Update, &[PROJECT], &[PROJECT], &body).await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Already at the latest version (1.0.0).");
     }
@@ -578,21 +536,19 @@ printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-revie
     #[tokio::test]
     async fn lifecycle_preconditions_stop_before_running_claude() {
         let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
         let marker = dir.path().join("spawned");
         let body = "touch spawned";
         let settings = dir.path().join(".claude").join("settings.json");
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(&settings, br#"{"enabledPlugins":{"code-review@team":false}}"#).unwrap();
-        let state = format!("code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\tfalse\t{project}\n");
-        let outcome = CLI.run_at(dir.path(), ActionKind::Disable, &state, body).await;
+        let outcome = CLI.run_at(dir.path(), ActionKind::Disable, &[DISABLED], &[DISABLED], body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "code-review@team is already disabled at project scope.");
         assert!(!marker.exists());
 
         for kind in [ActionKind::Remove, ActionKind::Enable] {
             let dir = tempfile::tempdir().unwrap();
-            let outcome = CLI.run_at(dir.path(), kind, "", "touch spawned").await;
+            let outcome = CLI.run_at(dir.path(), kind, &[], &[], "touch spawned").await;
             assert!(!outcome.ok);
             assert_eq!(outcome.summary, "code-review@team is not installed at project scope.");
             assert!(!dir.path().join("spawned").exists());
@@ -617,11 +573,8 @@ printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-revie
 
     #[tokio::test]
     async fn an_update_without_a_change_is_a_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = project(dir.path());
-        let state = format!("code-review@team\tproject\t1.0.0\t2026-01-01T00:00:00Z\ttrue\t{project}\n");
         let body = result(r#"{"command":"update","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}"#);
-        let outcome = CLI.run_at(dir.path(), ActionKind::Update, &state, &body).await;
+        let outcome = CLI.run(ActionKind::Update, &[PROJECT], &[PROJECT], &body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "Claude Code reported success but code-review@team is still unchanged at project scope.");
     }
@@ -629,7 +582,7 @@ printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-revie
     #[tokio::test]
     async fn an_unreadable_result_line_is_a_failure() {
         let body = "printf '%s\\n' '{not json'";
-        let outcome = CLI.run(ActionKind::Install, "", body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], body).await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("result line is unreadable JSON"), "{}", outcome.summary);
     }
@@ -637,7 +590,7 @@ printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-revie
     #[tokio::test]
     async fn only_the_last_result_line_is_parsed() {
         let body = "printf '%s\\n' '{\"outcome\":\"ok\",\"updateOutcome\":\"up_to_date\"}'\nprintf '%s\\n' '{still not json'";
-        let outcome = CLI.run(ActionKind::Install, "", body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], body).await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("result line is unreadable JSON"), "{}", outcome.summary);
     }
@@ -645,7 +598,7 @@ printf '%s\\tproject\\t1.0.1\\t2026-01-02T00:00:00Z\\ttrue\\t{b}\\n' 'code-revie
     #[tokio::test]
     async fn a_truncated_action_output_is_rejected() {
         let body = "awk 'BEGIN{for(i=0;i<1100000;i++)printf \" \"}'\nexit 0";
-        let outcome = CLI.run(ActionKind::Install, "", body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], body).await;
         assert!(!outcome.ok);
         assert!(outcome.summary.contains("truncated"), "{}", outcome.summary);
     }
@@ -675,24 +628,7 @@ async fn failed_readback_keeps_the_successful_commands_evidence() {
 mod codex_run {
     use super::*;
 
-    const LIST: &str = r#"if [ "$1" = plugin ] && [ "$2" = list ]; then
-  printf 'WARNING: ignoring PATH aliases\n'
-  printf '{"installed":['
-  first=1
-  if [ -f "state" ]; then
-    while IFS= read -r id; do
-      [ -z "$id" ] && continue
-      [ $first -eq 1 ] || printf ','
-      first=0
-      printf '{"pluginId":"%s","name":"%s","marketplaceName":"team","version":"1.0.0","installed":true,"enabled":true}' "$id" "$id"
-    done < "state"
-  fi
-  printf ']}\n'
-  exit 0
-fi
-"#;
-
-    const CLI: Manager = Manager { harness: "codex", scope: "user", list: LIST };
+    const CLI: Manager = Manager { harness: "codex", scope: "user" };
 
     fn codex_planned(kind: ActionKind, target: &str, scope: Option<&str>, cwd: &Path) -> Result<Preview, String> {
         preview(Action { harness: "codex".into(), kind, target: target.into(), scope: scope.map(str::to_owned) }, Path::new("/opt/codex"), cwd)
@@ -761,8 +697,7 @@ fi
 
     #[tokio::test]
     async fn install_is_verified_despite_a_warning_line_before_the_json() {
-        let body = "printf '%s\\n' 'code-review@team' >> state";
-        let outcome = CLI.run(ActionKind::Install, "", body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[USER], "").await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Installed code-review@team for Codex (1.0.0).");
         assert_eq!(outcome.reload.as_deref(), Some(RELOAD_CODEX));
@@ -770,8 +705,7 @@ fi
 
     #[tokio::test]
     async fn remove_is_verified_from_the_same_list() {
-        let body = ": > state";
-        let outcome = CLI.run(ActionKind::Remove, "code-review@team\n", body).await;
+        let outcome = CLI.run(ActionKind::Remove, &[USER], &[], "").await;
         assert!(outcome.ok, "{}", outcome.summary);
         assert_eq!(outcome.summary, "Removed code-review@team from Codex.");
     }
@@ -781,7 +715,7 @@ fi
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("spawned");
         let body = "touch spawned";
-        let outcome = CLI.run_at(dir.path(), ActionKind::Remove, "", body).await;
+        let outcome = CLI.run_at(dir.path(), ActionKind::Remove, &[], &[], body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "code-review@team is not installed in Codex.");
         assert!(!marker.exists());
@@ -792,7 +726,7 @@ fi
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("spawned");
         let body = "touch spawned";
-        let outcome = CLI.run_at(dir.path(), ActionKind::Install, "code-review@team\n", body).await;
+        let outcome = CLI.run_at(dir.path(), ActionKind::Install, &[USER], &[USER], body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.summary, "code-review@team is already installed in Codex.");
         assert!(!marker.exists());
@@ -801,7 +735,7 @@ fi
     #[tokio::test]
     async fn success_without_the_plugin_in_the_list_is_a_failure() {
         let body = "printf '{\"pluginId\":\"code-review@team\"}\\n'\nexit 0";
-        let outcome = CLI.run(ActionKind::Install, "", body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.code, Some(0));
         assert_eq!(outcome.summary, "Codex reported success but code-review@team was not installed.");
@@ -810,7 +744,7 @@ fi
     #[tokio::test]
     async fn a_missing_plugin_exit_names_the_stderr() {
         let body = "printf 'Error: plugin `nope` was not found in marketplace `omgui-test`\\n' >&2\nexit 1";
-        let outcome = CLI.run(ActionKind::Install, "", body).await;
+        let outcome = CLI.run(ActionKind::Install, &[], &[], body).await;
         assert!(!outcome.ok);
         assert_eq!(outcome.code, Some(1));
         assert_eq!(outcome.summary, "Codex could not add code-review@team (exit 1). Error: plugin `nope` was not found in marketplace `omgui-test`");

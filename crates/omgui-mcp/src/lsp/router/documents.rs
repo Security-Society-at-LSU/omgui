@@ -41,6 +41,7 @@ impl Document {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Documents {
     root: PathBuf,
     open: HashMap<PathBuf, Document>,
@@ -248,11 +249,11 @@ impl Documents {
             for file in dirty { self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?; }
             if !self.visible(peer) { return Err(Rejection::Stale); }
         }
-        if params.get("textDocument").is_none() {
+        let Some(item) = params.get_mut("textDocument") else {
             let files: Vec<_> = self.open.keys().cloned().collect();
             for file in files { self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?; }
-        }
-        let Some(item) = params.get_mut("textDocument") else { return Ok(None) };
+            return Ok(None);
+        };
         let file = item["uri"].as_str().and_then(path).ok_or(Rejection::Outside)?;
         self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?;
         let Some(doc) = self.open.get(&file) else { return Ok(None) };
@@ -281,18 +282,11 @@ impl Documents {
     pub(super) fn diagnostic(&self, peer: Id, message: &Value) -> Option<Value> {
         if !self.visible(peer) { return None; }
         let params = &message["params"];
-        let file = path(params["uri"].as_str()?)?;
-        if params["version"].is_number() && !self.open.contains_key(&file) { return None; }
-        let mut version = None;
-        if let Some(doc) = self.open.get(&file) {
-            if params["version"].as_i64().is_some_and(|version| version != doc.version) || !doc.current(peer) {
-                return None;
-            }
-            version = doc.views.get(&peer).map(|view| view.version);
-        }
+        let version = params.get("version").filter(|v| v.is_number());
+        let mapped_version = self.map_version(peer, params["uri"].as_str()?, version)?;
         let mut mapped = message.clone();
-        if params["version"].is_number() {
-            mapped["params"]["version"] = Value::from(version);
+        if version.is_some() {
+            mapped["params"]["version"] = Value::from(mapped_version);
         }
         Some(mapped)
     }
@@ -302,17 +296,17 @@ impl Documents {
             Value::Array(values) => for value in values { self.edits(peer, value)?; },
             Value::Object(map) => {
                 if let Some(changes) = map.get("changes").and_then(Value::as_object) {
-                    for uri in changes.keys() { self.edit_target(peer, uri, None)?; }
+                    for uri in changes.keys() { self.map_version(peer, uri, None)?; }
                 }
                 if let Some(changes) = map.get_mut("documentChanges").and_then(Value::as_array_mut) {
                     for change in changes {
                         if let Some(item) = change.get_mut("textDocument") {
-                            let version = item["version"].as_i64();
-                            let mapped = self.edit_target(peer, item["uri"].as_str()?, version)?;
+                            let version = item.get("version").filter(|v| v.is_i64());
+                            let mapped = self.map_version(peer, item["uri"].as_str()?, version)?;
                             if version.is_some() { item["version"] = Value::from(mapped); }
                         } else {
                             for key in ["uri", "oldUri", "newUri"] {
-                                if let Some(uri) = change[key].as_str() { self.edit_target(peer, uri, None)?; }
+                                if let Some(uri) = change[key].as_str() { self.map_version(peer, uri, None)?; }
                             }
                         }
                     }
@@ -324,10 +318,10 @@ impl Documents {
         Some(())
     }
 
-    fn edit_target(&self, peer: Id, uri: &str, version: Option<i64>) -> Option<Option<i64>> {
+    fn map_version(&self, peer: Id, uri: &str, version: Option<&Value>) -> Option<Option<i64>> {
         let Some(doc) = self.open.get(&path(uri)?) else { return version.is_none().then_some(None) };
         if !doc.current(peer) || doc.author.is_some_and(|author| author != peer)
-            || version.is_some_and(|version| version != doc.version)
+            || version.and_then(Value::as_i64).is_some_and(|version| version != doc.version)
         {
             return None;
         }

@@ -1,6 +1,6 @@
-use super::{Component, ComponentKind, COMPONENT_KINDS, Details, Plugin, read_json};
+use super::{Component, ComponentKind, Details, Plugin, read_json, string as text};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 const UNKNOWN: &str = "Unknown until installed: the bundle is not on this computer.";
@@ -8,97 +8,74 @@ const LIMIT: usize = 1000;
 
 pub async fn details(_harness: &str, plugin: &Plugin) -> Details {
     if let Some(details) = &plugin.native_details { return details.clone() }
-    let plugin = plugin.clone();
-    tokio::task::spawn_blocking(move || inspect(&plugin)).await.unwrap_or_default()
+    let local = plugin.local.clone();
+    tokio::task::spawn_blocking(move || inspect(local.as_deref())).await.unwrap_or_default()
 }
 
-fn inspect(plugin: &Plugin) -> Details {
-    let Some(root) = plugin.local.as_deref().filter(|path| path.is_dir()) else {
+fn collect<T: Default>(item: Result<T, String>, problems: &mut Vec<String>) -> T {
+    item.unwrap_or_else(|problem| {
+        problems.push(problem);
+        T::default()
+    })
+}
+
+fn inspect(local: Option<&Path>) -> Details {
+    let Some(root) = local.filter(|path| path.is_dir()) else {
         return Details { components: Err(UNKNOWN.into()), ..Details::default() };
     };
     let mut details = Details::default();
-    let mut components: BTreeMap<ComponentKind, BTreeSet<String>> = BTreeMap::new();
+    let mut components = BTreeSet::new();
     let mut problems = Vec::new();
 
     for relative in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
-        match object(root, relative) {
-            Ok(Some(manifest)) => {
-                for (label, value) in [("License", text(&manifest, "license")), ("Repository", repository(&manifest)), ("Keywords", keywords(&manifest))] {
-                    if let Some(value) = value && !details.facts.iter().any(|(known, _)| *known == label) { details.facts.push((label, value)) }
-                }
-                for name in named(&manifest, "lspServers") {
-                    components.entry(ComponentKind::Lsp).or_default().insert(name);
-                }
-            }
-            Ok(None) => {}
-            Err(problem) => problems.push(problem),
+        let Some(manifest) = collect(object(root, relative), &mut problems) else { continue };
+        for (label, value) in [("License", text(&manifest, "license")), ("Repository", repository(&manifest)), ("Keywords", keywords(&manifest))] {
+            if let Some(value) = value && !details.facts.iter().any(|(known, _)| *known == label) { details.facts.push((label, value)) }
+        }
+        components.extend(named(&manifest, "lspServers").into_iter().map(|name| Component { kind: ComponentKind::Lsp, name }));
+    }
+    if let Some(apps) = collect(object(root, ".app.json"), &mut problems) {
+        let apps = named(&apps, "apps");
+        if !apps.is_empty() {
+            details.warnings.push(format!("Connects to hosted apps: {}. Codex asks you to sign in to them.", listed(&apps)));
+            details.facts.push(("Hosted apps", apps.join(", ")));
         }
     }
-    match object(root, ".app.json") {
-        Ok(Some(apps)) => {
-            let apps = named(&apps, "apps");
-            if !apps.is_empty() {
-                details.warnings.push(format!("Connects to hosted apps: {}. Codex asks you to sign in to them.", listed(&apps)));
-                details.facts.push(("Hosted apps", apps.join(", ")));
-            }
-        }
-        Ok(None) => {}
-        Err(problem) => problems.push(problem),
-    }
-    match children(root, "skills") {
-        Ok(items) => items.into_iter().filter(|(path, _)| is_file(&path.join("SKILL.md"))).for_each(|(_, name)| {
-            components.entry(ComponentKind::Skill).or_default().insert(name);
-        }),
-        Err(problem) => problems.push(problem),
+    for (path, name) in collect(children(root, "skills"), &mut problems) {
+        if is_file(&path.join("SKILL.md")) { components.insert(Component { kind: ComponentKind::Skill, name }); }
     }
     for (kind, relative) in [(ComponentKind::Command, "commands"), (ComponentKind::Agent, "agents")] {
-        match children(root, relative) {
-            Ok(items) => items.into_iter()
-                .filter(|(path, _)| is_file(path) && path.extension().is_some_and(|extension| extension == "md"))
-                .filter_map(|(path, _)| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
-                .for_each(|name| { components.entry(kind).or_default().insert(name); }),
-            Err(problem) => problems.push(problem),
-        }
-    }
-    match object(root, "hooks/hooks.json") {
-        Ok(Some(hooks)) => {
-            let events = hooks.get("hooks").and_then(Value::as_object).or_else(|| hooks.as_object());
-            for event in events.into_iter().flat_map(|events| events.keys()).filter(|event| !event.is_empty()) {
-                components.entry(ComponentKind::Hook).or_default().insert(event.clone());
+        for (path, _) in collect(children(root, relative), &mut problems) {
+            if is_file(&path) && path.extension().is_some_and(|extension| extension == "md")
+                && let Some(stem) = path.file_stem()
+            {
+                components.insert(Component { kind, name: stem.to_string_lossy().into_owned() });
             }
-            details.warnings.push("Runs hooks: commands execute on harness events.".into());
         }
-        Ok(None) => {}
-        Err(problem) => problems.push(problem),
     }
-    match object(root, ".mcp.json") {
-        Ok(Some(mcp)) => {
-            let servers = mcp.get("mcpServers").and_then(Value::as_object).or_else(|| mcp.as_object());
-            let mut shown = Vec::new();
-            for (name, server) in servers.into_iter().flat_map(|servers| servers.iter()).filter(|(name, _)| !name.is_empty()) {
-                components.entry(ComponentKind::McpServer).or_default().insert(name.clone());
-                shown.push(command_line(name, server));
-            }
-            if !shown.is_empty() { details.warnings.push(format!("Starts MCP servers: {}.", listed(&shown))) }
+    if let Some(hooks) = collect(object(root, "hooks/hooks.json"), &mut problems) {
+        for (name, _) in entries(&hooks, "hooks") {
+            components.insert(Component { kind: ComponentKind::Hook, name: name.clone() });
         }
-        Ok(None) => {}
-        Err(problem) => problems.push(problem),
+        details.warnings.push("Runs hooks: commands execute on harness events.".into());
     }
-    match object(root, "package.json") {
-        Ok(Some(package)) => {
-            let extensions = package.get("omp").and_then(|omp| omp.get("extensions")).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            for extension in extensions.iter().filter_map(extension_name) {
-                components.entry(ComponentKind::Extension).or_default().insert(extension);
-            }
-            if !extensions.is_empty() { details.warnings.push("Loads executable extensions.".into()) }
+    if let Some(mcp) = collect(object(root, ".mcp.json"), &mut problems) {
+        let mut shown = Vec::new();
+        for (name, server) in entries(&mcp, "mcpServers") {
+            components.insert(Component { kind: ComponentKind::McpServer, name: name.clone() });
+            shown.push(command_line(name, server));
         }
-        Ok(None) => {}
-        Err(problem) => problems.push(problem),
+        if !shown.is_empty() { details.warnings.push(format!("Starts MCP servers: {}.", listed(&shown))) }
     }
-    let components: Vec<_> = COMPONENT_KINDS.into_iter()
-        .flat_map(|kind| components.remove(&kind).unwrap_or_default().into_iter().map(move |name| Component { kind, name }))
-        .collect();
-    details.components = if problems.is_empty() { Ok(components) } else { Err(format!("Could not fully inspect the bundle: {}", problems.join("; "))) };
+    if let Some(package) = collect(object(root, "package.json"), &mut problems)
+        && let Some(extensions) = package["omp"]["extensions"].as_array().filter(|items| !items.is_empty())
+    {
+        components.extend(extensions.iter().filter_map(extension_name).map(|name| Component { kind: ComponentKind::Extension, name }));
+        details.warnings.push("Loads executable extensions.".into());
+    }
+    details.components = if problems.is_empty() { Ok(components.into_iter().collect()) } else {
+        Err(format!("Could not fully inspect the bundle: {}", problems.join("; ")))
+    };
     details
 }
 
@@ -123,8 +100,8 @@ fn object(root: &Path, relative: &str) -> Result<Option<Value>, String> {
     }
 }
 
-fn text(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+fn entries<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    value[key].as_object().or_else(|| value.as_object()).into_iter().flatten().filter(|(name, _)| !name.is_empty())
 }
 
 fn repository(manifest: &Value) -> Option<String> {
@@ -152,14 +129,14 @@ fn named(value: &Value, key: &str) -> Vec<String> {
 
 fn command_line(name: &str, server: &Value) -> String {
     let Some(command) = text(server, "command") else { return name.to_owned() };
-    let args: Vec<_> = server.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-    let line = std::iter::once(command).chain(args.into_iter().map(str::to_owned)).collect::<Vec<_>>().join(" ");
+    let args = server["args"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let line = std::iter::once(command.as_str()).chain(args).collect::<Vec<_>>().join(" ");
     format!("{name} ({line})")
 }
 
 fn listed(items: &[String]) -> String {
     const SHOWN: usize = 5;
-    let mut text = items.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
+    let mut text = items[..items.len().min(SHOWN)].join(", ");
     if items.len() > SHOWN { text.push_str(&format!(", and {} more", items.len() - SHOWN)) }
     text
 }
@@ -183,7 +160,6 @@ fn children(root: &Path, relative: &str) -> Result<Vec<(PathBuf, String)>, Strin
         if name.starts_with('.') { continue }
         names.push((entry.path(), name));
     }
-    names.sort_by(|left, right| left.1.cmp(&right.1));
     Ok(names)
 }
 
