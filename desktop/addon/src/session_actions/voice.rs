@@ -377,13 +377,12 @@ fn collect(events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceSta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, with_workspace};
+    use crate::runtime::test_host::{expect_message, with_local};
     use serde_json::{Value, json};
 
     #[tokio::test]
     async fn an_unavailable_session_ends_without_audio_and_only_its_token_can_read_the_failure() {
-        with_workspace(async |dir| {
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, _| {
             let session = "missing";
             let token = "0123456789abcdef0123456789abcdef";
             assert!(!voice_available(dir.into(), session.into()).await.unwrap());
@@ -402,8 +401,7 @@ mod tests {
             assert_eq!(status["phase"], "ended");
             assert_eq!(status["started"], false);
             assert!(status["error"].as_str().unwrap().contains("unavailable"));
-            let error = voice_mute(dir.into(), session.into(), token.into(), true).await.unwrap_err();
-            assert!(error.reason.contains("not connected"));
+            expect_message(voice_mute(dir.into(), session.into(), token.into(), true).await, "not connected");
             let raw = voice_stop(dir.into(), session.into(), token.into()).await.unwrap().unwrap();
             assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["error"], status["error"]);
             CAPTURE.locked().take();

@@ -306,12 +306,12 @@ async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
 
     #[tokio::test]
     async fn a_reattached_tile_can_finish_reading_and_dismiss_an_exited_shell() {
         with_workspace(async |dir| {
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            local_app(dir).await;
             let id = (1_u64 << 53) + 1;
             let mut output = Output::default();
             output.push("first\nlast é\n".as_bytes());
@@ -335,21 +335,18 @@ mod tests {
             assert_eq!(page["cursor"], 14);
             assert_eq!(page["truncated"], false);
             assert_eq!(remote_shell_read(dir.into(), id.into(), -1).await.unwrap_err().status, napi::Status::InvalidArg);
-            let error = remote_shell_write(dir.into(), id.into(), "input\r".into()).await.unwrap_err();
-            assert!(error.reason.contains("isn't connected"));
+            expect_message(remote_shell_write(dir.into(), id.into(), "input\r".into()).await, "isn't connected");
             let error = remote_shell_write(dir.into(), id.into(), "é".repeat(MAX_INPUT / 2 + 1)).await.unwrap_err();
             assert_eq!(error.status, napi::Status::InvalidArg);
 
             remote_shell_close(dir.into(), id.into()).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), stop.closed()).await.expect("shell reader was cancelled");
             assert_eq!(response(remote_shell_state(dir.into()).await)["shells"], json!([]));
-            assert!(remote_shell_read(dir.into(), id.into(), 0).await.unwrap_err().reason.contains("closed"));
-            let error = remote_shell_answer_host_key(dir.into(), "1".into(), true).await.unwrap_err();
-            assert!(error.reason.contains("no longer waiting"));
+            expect_message(remote_shell_read(dir.into(), id.into(), 0).await, "closed");
+            expect_message(remote_shell_answer_host_key(dir.into(), "1".into(), true).await, "no longer waiting");
 
             omgui_napi::shutdown(dir.into()).await.unwrap();
-            let error = remote_shell_open(dir.into(), "build".into()).await.unwrap_err();
-            assert!(error.reason.contains("shut down"));
+            expect_message(remote_shell_open(dir.into(), "build".into()).await, "shut down");
         }).await;
     }
 

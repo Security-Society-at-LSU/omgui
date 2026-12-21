@@ -1,6 +1,6 @@
 use super::*;
 use omgui_trust::{GrantId, PublicKey, Scope};
-use crate::runtime::test_host::{install_local, response, with_workspace};
+use crate::runtime::test_host::{local_app, response, with_workspace};
 use serde_json::json;
 
 #[tokio::test]
@@ -39,16 +39,19 @@ async fn previewing_an_mcp_server_neither_registers_it_nor_reserves_its_name() {
     }).await;
 }
 
+#[track_caller]
+fn expect_reason<T: std::fmt::Debug>(result: napi::Result<T>, reason: &str) {
+    assert_eq!(result.unwrap_err().reason, reason);
+}
+
 #[tokio::test]
 async fn stale_server_actions_and_imports_cannot_register_servers() {
     with_workspace(async |dir| {
-        install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        local_app(dir).await;
         let error = tools_server_action(dir.into(), "docs".into(), "stop".into()).await.unwrap_err();
         assert!(error.reason.starts_with("docs:"));
-        let error = tools_import_scan(dir.into(), "removed".into()).await.unwrap_err();
-        assert_eq!(error.reason, "Project not found");
-        let error = tools_import_submit(dir.into(), 1, vec![0]).await.unwrap_err();
-        assert_eq!(error.reason, "Scan for servers again");
+        expect_reason(tools_import_scan(dir.into(), "removed".into()).await, "Project not found");
+        expect_reason(tools_import_submit(dir.into(), 1, vec![0]).await, "Scan for servers again");
         let view = response(tools_snapshot(dir.into(), String::new(), None).await);
         assert!(!view["servers"].as_array().unwrap().iter().any(|server| server["name"] == "docs"));
     }).await;
@@ -57,39 +60,35 @@ async fn stale_server_actions_and_imports_cannot_register_servers() {
 #[tokio::test]
 async fn rejected_host_edits_leave_no_host_or_trust_question() {
     with_workspace(async |dir| {
-        install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        local_app(dir).await;
         let form = json!({"alias":"build", "hostname":"build.invalid", "user":"", "port":"65536"});
         let rejected = response(tools_add_host(dir.into(), form.to_string()).await);
         assert_eq!(rejected["errors"]["port"], BAD_PORT);
         let limits = json!({"readOnly":false, "commands":true, "autoApprove":false, "allowedPaths":["/srv", "/srv"]});
-        let error = tools_save_limits(dir.into(), "build".into(), limits.to_string()).await.unwrap_err();
-        assert_eq!(error.reason, "path is already allowed");
-        let error = tools_remove_host(dir.into(), "build".into()).await.unwrap_err();
-        assert_eq!(error.reason, "build isn't a Remote host");
+        expect_reason(tools_save_limits(dir.into(), "build".into(), limits.to_string()).await, "path is already allowed");
+        expect_reason(tools_remove_host(dir.into(), "build".into()).await, "build isn't a Remote host");
         assert_eq!(response(tools_audit(dir.into(), "build".into()).await), json!([]));
         assert_eq!(response(tools_host_prompts(dir.into()).await), json!([]));
-        let error = tools_answer_host_prompt(dir.into(), "1".into(), "Trust".into()).await.unwrap_err();
-        assert_eq!(error.reason, "This host question is no longer waiting");
+        expect_reason(tools_answer_host_prompt(dir.into(), "1".into(), "Trust".into()).await,
+            "This host question is no longer waiting");
 
         omgui_napi::shutdown(dir.into()).await.unwrap();
-        let error = tools_import_ssh_hosts(dir.into()).await.unwrap_err();
-        assert_eq!(error.reason, "The desktop workspace has shut down");
+        expect_reason(tools_import_ssh_hosts(dir.into()).await, "The desktop workspace has shut down");
     }).await;
 }
 
 #[tokio::test]
 async fn cancelled_marketplace_plans_cannot_be_run() {
     with_workspace(async |dir| {
-        install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
-        let error = tools_plugins(dir.into(), OMP.into(), "removed".into(), true).await.unwrap_err();
-        assert_eq!(error.reason, "Project not found");
-        let error = tools_plugin_details(dir.into(), OMP.into(), String::new(), "review@team".into(), None).await.unwrap_err();
-        assert_eq!(error.reason, "Refresh the plugins and try again");
+        local_app(dir).await;
+        expect_reason(tools_plugins(dir.into(), OMP.into(), "removed".into(), true).await, "Project not found");
+        expect_reason(tools_plugin_details(dir.into(), OMP.into(), String::new(), "review@team".into(), None).await,
+            "Refresh the plugins and try again");
 
         let action = json!({"harness":OMP, "kind":"addMarketplace", "target":"owner/catalog"});
         let mut bad = action.clone();
         bad["kind"] = json!("AddMarketplace");
-        assert_eq!(tools_plugin_preview(dir.into(), String::new(), bad.to_string()).await.unwrap_err().reason, "Invalid plugin action");
+        expect_reason(tools_plugin_preview(dir.into(), String::new(), bad.to_string()).await, "Invalid plugin action");
         let plan = response(tools_plugin_preview(dir.into(), String::new(), action.to_string()).await);
         assert_eq!(plan["kind"], "addMarketplace");
         assert!(plan["command"].as_str().unwrap().contains("plugin marketplace add"));
@@ -97,8 +96,7 @@ async fn cancelled_marketplace_plans_cannot_be_run() {
         tools_plugin_cancel(dir.into(), id).await.unwrap();
         let runtime = Lease::acquire(dir.into()).await.unwrap().tools();
         assert!(!runtime.preview.locked().contains_key(&u64::from(id)));
-        let error = tools_plugin_run(dir.into(), id).await.unwrap_err();
-        assert_eq!(error.reason, "Plan the plugin action again");
+        expect_reason(tools_plugin_run(dir.into(), id).await, "Plan the plugin action again");
     }).await;
 }
 

@@ -143,9 +143,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_worker_cannot_claim_grants_or_keep_them_after_revocation() {
-        use crate::runtime::test_host::{install_local, with_workspace};
-        with_workspace(async |dir| {
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        use crate::runtime::test_host::with_local;
+        with_local(async |dir, _| {
             let data = std::path::Path::new(dir);
             let input = json!({"id":"feed","title":"Feed","source":"function view(){return ui.text('Feed')}",
                 "sessionRead":false,"permissions":["sessions.read"]});

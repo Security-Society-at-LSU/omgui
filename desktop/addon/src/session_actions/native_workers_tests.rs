@@ -173,24 +173,17 @@ to = 'consume'
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[tokio::test]
 async fn native_jam_cancellation_revokes_board_mutations_before_the_worker_acknowledges_start() {
-    use omgui_harness::testing::FakeProcess;
+    use omgui_harness::testing::{FakeProcess, reply};
     use super::session_tests::until;
 
-    let directory = tempfile::tempdir().unwrap();
-    let d = directory.path();
-    let omp = FakeProcess::install(d, r#"> {"type":"ready"}
+    let mut script = String::from(r#"> {"type":"ready"}
 jam > {"type":"ready","protocolVersion":1,"supportsJamWorkers":true,"jamWorkerAccess":["read-only"]}
-< set_event_filter filter
-> {"type":"response","id":"{{filter}}","command":"set_event_filter","success":true,"data":{}}
-< set_subagent_subscription sub
-> {"type":"response","id":"{{sub}}","command":"set_subagent_subscription","success":true,"data":{}}
-< set_ask_dialog ask
-> {"type":"response","id":"{{ask}}","command":"set_ask_dialog","success":true,"data":{}}
-< set_host_tools tools
-> {"type":"response","id":"{{tools}}","command":"set_host_tools","success":true,"data":{}}
-< get_state state
-> {"type":"response","id":"{{state}}","command":"get_state","success":true,"data":{"sessionId":"owner"}}
-< live_stop voice
+"#);
+    for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog", "set_host_tools"] {
+        script.push_str(&reply(command, "{}"));
+    }
+    script.push_str(&reply("get_state", r#"{"sessionId":"owner"}"#));
+    script.push_str(r#"< live_stop voice
 > {"type":"response","id":"{{voice}}","command":"live_stop","success":false,"error":"Unknown command"}
 jam < start_jam_worker start
 jam > {"type":"host_tool_call","id":"allowed","jamAttemptId":"{{start_attempt}}","toolName":"board_post","arguments":{"title":"Before cancelling","content":"Active worker"}}
@@ -203,7 +196,9 @@ jam < cancel_jam_worker cancel
 jam > {"type":"response","id":"{{cancel}}","command":"cancel_jam_worker","success":true,"data":{"workerId":"test-worker","state":"cancelled"}}
 await-file exit-owner
 exit 1
-"#).unwrap();
+"#);
+    let (directory, omp) = FakeProcess::temporary(&script).unwrap();
+    let d = directory.path();
     std::fs::write(d.join("version"), "omp/19.4.4\n").unwrap();
     let app = application(d, omp.executable());
     tokio::time::timeout(Duration::from_secs(6), app.start("omp", lead(d.to_owned(), None))).await.unwrap_or_else(|_| {

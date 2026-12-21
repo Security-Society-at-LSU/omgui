@@ -126,16 +126,15 @@ fn read_spill(source: &Origin<'_>) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
+    use crate::runtime::test_host::session_root;
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
     use omgui_core_api::{CallStatus, schema::native_attr::OMP_FULL_OUTPUT};
     use serde_json::json;
 
     fn bash_call(w: &DomWriter<'_>, session: &str, owner: &str, native_id: &str, native_file: &str) -> (NodeId, NodeId) {
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::HARNESS, omgui_core_api::Value::from("omp")), (attr::ID, session.into()), (attr::NODE, owner.into()),
-            (attr::NATIVE_ID, native_id.into()), (OMP_SESSION_FILE, native_file.into()), (attr::CREATED, 1i64.into()),
-        ], "").unwrap();
+        let native = [(attr::NATIVE_ID, native_id.into()), (OMP_SESSION_FILE, native_file.into())];
+        let root = w.commit(session_root(session, "omp", owner, 1, native)).unwrap();
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
         let call = w.insert(turn, ElementKind::Call, [
             (attr::TOOL, "bash"), (attr::CALL_ID, "call-A"), (attr::STATUS, CallStatus::Done.as_str()),
@@ -157,10 +156,9 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn reading_a_result_requires_both_the_local_journal_and_its_native_record() {
-        use crate::runtime::test_host::{install_local, with_workspace};
+        use crate::runtime::test_host::with_local;
 
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let native = app.data_dir().join("first.jsonl");
             let scoped = app.data_dir().join("first/local");
             fs::create_dir_all(&scoped).unwrap();

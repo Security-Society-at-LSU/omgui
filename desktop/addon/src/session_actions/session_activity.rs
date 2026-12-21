@@ -391,18 +391,11 @@ mod tests {
     use omgui_core_api::writer::DomWriter;
     use super::*;
     use omgui_core_api::{Draft, ElementKind};
-    use omgui_napi::test_host::response;
-
-    fn session(w: DomWriter<'_>, id: &str, harness: &str, node: &str) -> NodeId {
-        w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, id.into()), (attr::HARNESS, harness.into()),
-            (attr::NODE, node.into()), (attr::CREATED, omgui_core_api::Value::Int(1)),
-        ], "").unwrap()
-    }
+    use crate::runtime::test_host::{response, session_root, with_workspace};
 
     #[tokio::test]
     async fn reading_snapshots_does_not_initialize_missing_session_storage() {
-        omgui_napi::test_host::with_workspace(async |dir| {
+        with_workspace(async |dir| {
             for read in [
                 session_activity(dir.into(), "missing".into()).await,
                 session_timeline(dir.into(), "missing".into(), None).await,
@@ -422,7 +415,7 @@ mod tests {
         let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
         let journal = app.library().create("shared").unwrap();
         let w = DomWriter::new(&*journal.writer).at(1);
-        let root = session(w, "shared", "omp", "local");
+        let root = w.commit(session_root("shared", "omp", "local", 1, [])).unwrap();
         w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
         let peer = "peer:peer-a:shared";
         let err = session_timeline(data_dir.clone(), peer.to_owned(), None).await.unwrap_err();
@@ -441,7 +434,7 @@ mod tests {
         let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
         let journal = app.library().create("source").unwrap();
         let w = DomWriter::new(&*journal.writer).at(10);
-        let root = session(w, "source", "codex", "local");
+        let root = w.commit(session_root("source", "codex", "local", 1, [])).unwrap();
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
         let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "shell")], "").unwrap();
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "inspect").unwrap();
@@ -506,7 +499,7 @@ mod tests {
     fn sanitize_readonly_transcript_clears_working_decisions_and_composer_activity() {
         let sink = MemorySink::new();
         let w = DomWriter::new(&sink).at(0);
-        let root = session(w, "child", "omp", "n");
+        let root = w.commit(session_root("child", "omp", "n", 1, [])).unwrap();
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
         w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello").unwrap();
 

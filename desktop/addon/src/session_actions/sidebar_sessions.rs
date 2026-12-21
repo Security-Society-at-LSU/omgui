@@ -198,7 +198,7 @@ async fn import_session(data_dir: String, native_path: String) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, response, seed_history, with_workspace};
+    use crate::runtime::test_host::{expect_message, local_app, response, seed_history, with_local, with_workspace};
     use serde_json::json;
     use std::path::Path;
 
@@ -208,7 +208,7 @@ mod tests {
 
         with_workspace(async |dir| {
             seed_history(dir);
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            let app = local_app(dir).await;
             let store = FileSettingsStore::in_data_dir(Path::new(dir));
             let checkout = tempfile::tempdir().unwrap();
             let project = store.register_folder(checkout.path(), &Default::default()).unwrap();
@@ -225,7 +225,7 @@ mod tests {
             let root = app.snapshot("s").unwrap().root().unwrap().id;
             app.library().commit("s", Draft::set(root, attr::CWD, path.as_str())).unwrap();
             let access = || session_project_root(dir.into(), "s".into(), Some(true), None);
-            assert!(access().await.unwrap_err().reason.contains("unavailable"));
+            expect_message(access().await, "unavailable");
             app.library().commit("s", Draft::set(root, attr::NODE, app.node())).unwrap();
             assert_eq!(access().await.unwrap(), path);
             let selected = |project| session_project_root(dir.into(), "s".into(), None, project);
@@ -237,19 +237,19 @@ mod tests {
             let nested = tempfile::tempdir_in(dir).unwrap();
             let other = store.register_folder(nested.path(), &Default::default()).unwrap();
             move_session(dir.into(), "s".into(), Some(other.clone())).await.unwrap();
-            assert!(access().await.unwrap_err().reason.contains("no longer matches"));
+            expect_message(access().await, "no longer matches");
             assert_eq!(selected(Some(project.clone())).await.unwrap_err().reason, moved);
-            assert!(selected(Some(other.clone())).await.unwrap_err().reason.contains("no longer matches"));
+            expect_message(selected(Some(other.clone())).await, "no longer matches");
             let nested = omgui_exec::paths::canonicalize(nested.path()).unwrap();
             app.library().commit("s", Draft::set(root, attr::CWD, nested.to_str().unwrap())).unwrap();
             for project in [None, Some(other)] {
                 assert_eq!(selected(project).await.unwrap(), nested.to_str().unwrap());
             }
-            assert!(access().await.unwrap_err().reason.contains("unavailable"));
+            expect_message(access().await, "unavailable");
 
             move_session(dir.into(), "s".into(), None).await.unwrap();
             assert!(response(crate::configuration::list_sessions(dir.into()).await)[0]["project"].is_null());
-            assert!(selected(None).await.unwrap_err().reason.contains("unavailable"));
+            expect_message(selected(None).await, "unavailable");
             checkout.close().unwrap();
             let missing = project_session_folder(dir.into(), project).await.unwrap();
             assert_eq!(missing.folder, Some(path));
@@ -259,15 +259,14 @@ mod tests {
 
     #[tokio::test]
     async fn imported_history_exports_native_ids_and_local_xml_without_launching_a_session() {
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let input = Path::new(dir).join("chat.jsonl");
             std::fs::write(&input, concat!(
                 "{\"type\":\"session\",\"version\":3,\"id\":\"original\"}\n",
                 "{\"type\":\"message\",\"id\":\"first\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"A & B\"}}\n",
             )).unwrap();
             let input = input.to_str().unwrap();
-            assert!(import_session(dir.into(), input.into()).await.unwrap_err().reason.contains("can't import"));
+            expect_message(import_session(dir.into(), input.into()).await, "can't import");
             let omp = omgui_app::HARNESSES.find("omp").unwrap();
             let env = omgui_harness_runtime::registry::HarnessEnv { node: app.node().to_owned(), omp_dir: app.data_dir().join("omp"), ..Default::default() };
             app.register_adapter((omp.build)(&env, None), &[]);
@@ -278,19 +277,18 @@ mod tests {
             assert_eq!(rows[0]["bound"], false);
             assert_eq!(response(omgui_node_sessions::transcript(dir.into(), id.clone()).await)["messages"][0]["text"], "A & B");
 
-            let folder = Path::new(dir).join("exports");
-            let native = folder.join("chat.jsonl");
-            assert_eq!(session_export_extension(dir.into(), id.clone(), false).await.unwrap(), "jsonl");
-            export_session(dir.into(), id.clone(), native.to_str().unwrap().into(), false).await.unwrap();
-            let text = std::fs::read_to_string(native).unwrap();
+            let export = async |xml, extension: &str| {
+                let path = Path::new(dir).join("exports").join(format!("chat.{extension}"));
+                assert_eq!(session_export_extension(dir.into(), id.clone(), xml).await.unwrap(), extension);
+                export_session(dir.into(), id.clone(), path.to_str().unwrap().into(), xml).await.unwrap();
+                std::fs::read_to_string(path).unwrap()
+            };
+            let text = export(false, "jsonl").await;
             let mut entries = text.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
             assert_eq!(entries.next().unwrap()["id"], "original");
             assert_eq!(entries.next().unwrap()["message"]["content"], "A & B");
 
-            let xml = folder.join("chat.xml");
-            assert_eq!(session_export_extension(dir.into(), id.clone(), true).await.unwrap(), "xml");
-            export_session(dir.into(), id.clone(), xml.to_str().unwrap().into(), true).await.unwrap();
-            let text = std::fs::read_to_string(xml).unwrap();
+            let text = export(true, "xml").await;
             let doc = roxmltree::Document::parse(&text).unwrap();
             assert_eq!(doc.root_element().attribute("id"), Some(id.as_str()));
             assert!(doc.descendants().any(|node| node.has_tag_name("message") && node.text() == Some("A & B")));
@@ -301,7 +299,7 @@ mod tests {
     async fn history_discovered_after_empty_read_is_not_a_running_session() {
         with_workspace(async |dir| {
             assert_eq!(response(crate::configuration::list_sessions(dir.into()).await), json!([]));
-            assert!(omgui_node_sessions::transcript(dir.into(), "s".into()).await.unwrap_err().reason.contains("doesn't exist"));
+            expect_message(omgui_node_sessions::transcript(dir.into(), "s".into()).await, "doesn't exist");
             assert!(std::fs::read_dir(dir).unwrap().next().is_none());
 
             seed_history(dir);
@@ -313,7 +311,7 @@ mod tests {
                 message["role"] == "assistant" && message["text"] == "tok0-0 tok0-1 tok0-2 tok0-3 tok0-4 "
             }));
             assert_eq!(chat["working"], false);
-            assert!(omgui_node_sessions::interrupt(dir.into(), "s".into()).await.unwrap_err().reason.contains("isn't running"));
+            expect_message(omgui_node_sessions::interrupt(dir.into(), "s".into()).await, "isn't running");
         }).await;
     }
 
@@ -330,7 +328,7 @@ mod tests {
 
             std::fs::write(journal, b"not a journal").unwrap();
             assert_eq!(response(crate::configuration::list_sessions(dir.into()).await), json!([]));
-            assert!(omgui_node_sessions::transcript(dir.into(), "s".into()).await.unwrap_err().reason.contains("Read transcript"));
+            expect_message(omgui_node_sessions::transcript(dir.into(), "s".into()).await, "Read transcript");
             seed_history(dir);
             assert_eq!(response(crate::configuration::list_sessions(dir.into()).await)[0]["id"], "s");
         }).await;
@@ -342,7 +340,7 @@ mod tests {
 
         with_workspace(async |dir| {
             seed_history(dir);
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            local_app(dir).await;
             rename_session(dir.into(), "s".into(), "  Review  ".into()).await.unwrap();
             assert_eq!(response(crate::configuration::list_sessions(dir.into()).await)[0]["title"], "Review");
             for id in ["s", "other"] {
@@ -367,10 +365,9 @@ mod tests {
 
     #[test]
     fn rejects_relative_and_empty_transfer_paths() {
-        assert!(parse_transfer_path("", "bad").is_err());
-        assert!(parse_transfer_path("   ", "bad").is_err());
-        assert!(parse_transfer_path("relative/session.jsonl", "bad").is_err());
-        assert!(parse_transfer_path("/tmp/ok\0.jsonl", "bad").is_err());
+        for invalid in ["", "   ", "relative/session.jsonl", "/tmp/ok\0.jsonl"] {
+            assert!(parse_transfer_path(invalid, "bad").is_err(), "{invalid:?}");
+        }
         let valid = if cfg!(windows) { r"C:\sessions\out.jsonl" } else { "/tmp/out.jsonl" };
         assert_eq!(parse_transfer_path(valid, "bad").unwrap(), Path::new(valid));
         let spaced = format!("{valid} ");

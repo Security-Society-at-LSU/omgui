@@ -35,7 +35,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_trust_review_and_revocation_round_trip_without_an_open_session() {
-        use crate::runtime::test_host::{install_local, response, with_workspace};
+        use crate::runtime::test_host::{local_app, response, with_workspace};
         use sha2::{Digest, Sha256};
         with_workspace(async |dir| {
             let status = async || response(process_manager_rust_status(dir.into()).await);
@@ -52,7 +52,7 @@ mod tests {
             }
             let digest = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
             let initial = status().await;
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            local_app(dir).await;
             let result = process_manager_rust_trust(dir.into(), workspace.into(), exe.display().to_string(), digest).await;
             if std::env::var_os("OMGUI_BROKER_RUST_ANALYZER").is_some() {
                 assert!(result.is_err());

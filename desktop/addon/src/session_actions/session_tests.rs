@@ -3,7 +3,7 @@ use omgui_node_sessions::transcript;
 use crate::runtime::AppHandle;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 use crate::maintenance::updates;
-use crate::runtime::test_host::{install_local, response, with_workspace};
+use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
 use crate::session_actions::session_activity::*;
 use crate::session_actions::session_controls::{session_controls, session_controls_set};
 use omgui_harness_api::{Capabilities, ModelSwitch};
@@ -25,7 +25,7 @@ pub(super) async fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
 }
 
 async fn desktop(dir: &str) -> AppHandle {
-    let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+    let app = local_app(dir).await;
     ConfigStore::in_dir(app.data_dir()).edit(|config| {
         for entry in omgui_app::HARNESSES.entries.iter().filter(|entry| !entry.traits.server_url) {
             config.harness.executables.insert(entry.id.into(), Path::new(dir).join(entry.id));
@@ -42,18 +42,21 @@ async fn launch(dir: &str) -> String {
     start_session(dir.into(), "codex".into(), dir.into(), None, None).await.unwrap()
 }
 
+async fn with_session(run: impl AsyncFnOnce(&str, AppHandle, String)) {
+    with_workspace(async |dir| {
+        let app = desktop(dir).await;
+        run(dir, app, launch(dir).await).await;
+    }).await;
+}
+
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 #[tokio::test]
 async fn updates_restore_refuses_live_bindings_without_ending_the_session() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
-        let error = updates::updates_restore_app(dir.into(), "0.0.1".into()).await.unwrap_err();
-        assert!(error.reason.contains("Close active sessions"), "{error}");
+    with_session(async |dir, app, id| {
+        expect_message(updates::updates_restore_app(dir.into(), "0.0.1".into()).await, "Close active sessions");
         assert!(!app.bindings().is_empty());
         app.close(&id, false).await.unwrap();
-        let error = updates::updates_restore_app(dir.into(), "0.0.1".into()).await.unwrap_err();
-        assert!(error.reason.contains("Restore previous desktop version"), "{error}");
+        expect_message(updates::updates_restore_app(dir.into(), "0.0.1".into()).await, "Restore previous desktop version");
     }).await;
 }
 
@@ -132,7 +135,7 @@ async fn withdrawing_a_queued_attachment_does_not_answer_or_replay_the_pending_q
         let reply = async || answer(dir.into(), id.clone(), decision.into(), vec!["Blue".into()], None).await;
         reply().await.unwrap();
         assert_eq!(chat().await["decisions"], json!([]));
-        assert!(reply().await.unwrap_err().reason.contains("no longer waiting"));
+        expect_message(reply().await, "no longer waiting");
         assert_eq!(adapter.seen().prompts, ["choose"]);
     }).await;
 }
@@ -145,9 +148,7 @@ fn photo() -> Vec<u8> {
 
 #[tokio::test]
 async fn sent_image_keys_are_scoped_to_the_owning_journal() {
-    with_workspace(async |dir| {
-        let _app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, _app, id| {
         let other = launch(dir).await;
         let png = photo();
         let sent = send_prompt(dir.into(), id.clone(), "photo".into(), vec![png.clone()], vec![], None).await.unwrap();
@@ -163,20 +164,19 @@ async fn sent_image_keys_are_scoped_to_the_owning_journal() {
 
 #[tokio::test]
 async fn turn_ids_cannot_be_used_as_job_handles_or_malformed_branch_points() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, app, id| {
         app.send(&id, Prompt { text: "summarize".into(), ..Prompt::default() }).await.unwrap();
         let tree = response(session_tree(dir.into(), id.clone()).await);
         let row = tree["rows"].as_array().unwrap().iter().find(|row| row["kind"] == "turn").unwrap();
         let turn = row["turnNodeId"].as_u64().unwrap();
         let activity = response(session_activity(dir.into(), id.clone()).await);
         assert_eq!(activity["jobs"], json!([]));
-        assert!(session_job_stop(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Job not found"));
-        assert!(session_agent_transcript(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Subagent job not found"));
-        assert!(session_agent_transcript_preview(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Subagent job not found"));
+        expect_message(session_job_stop(dir.into(), id.clone(), turn.to_string()).await, "Job not found");
+        expect_message(session_agent_transcript(dir.into(), id.clone(), turn.to_string()).await, "Subagent job not found");
+        expect_message(session_agent_transcript_preview(dir.into(), id.clone(), turn.to_string()).await,
+            "Subagent job not found");
         assert_eq!(session_agent_transcript_preview(dir.into(), id.clone(), format!("0{turn}")).await.unwrap_err().status, Status::InvalidArg);
-        assert!(session_agent_detach(dir.into(), id.clone(), turn.to_string()).await.unwrap_err().reason.contains("Subagent not found"));
+        expect_message(session_agent_detach(dir.into(), id.clone(), turn.to_string()).await, "Subagent not found");
         let bad = format!("0{turn}");
         assert_eq!(session_tree_fork(dir.into(), id.clone(), bad.clone()).await.unwrap_err().status, Status::InvalidArg);
         assert_eq!(session_tree_rewind(dir.into(), id.clone(), bad).await.unwrap_err().status, Status::InvalidArg);
@@ -195,8 +195,8 @@ async fn turn_ids_cannot_be_used_as_job_handles_or_malformed_branch_points() {
 #[tokio::test]
 async fn subagent_transcripts_follow_delegated_sessions_and_recorded_references() {
     with_workspace(async |dir| {
-        let missing = session_agent_transcript_preview(dir.into(), "local".into(), "1".into()).await.unwrap_err();
-        assert!(missing.reason.contains("Session local doesn't exist"), "{}", missing.reason);
+        expect_message(session_agent_transcript_preview(dir.into(), "local".into(), "1".into()).await,
+            "Session local doesn't exist");
         let app = desktop(dir).await;
         let id = launch(dir).await;
         let child = launch(dir).await;
@@ -225,24 +225,19 @@ async fn subagent_transcripts_follow_delegated_sessions_and_recorded_references(
             (unshared, "Delegated subagent session is unavailable"),
             (unknown, "No transcript is available"),
         ] {
-            let error = preview(&node).await.unwrap_err();
-            assert!(error.reason.contains(reason), "{}", error.reason);
+            expect_message(preview(&node).await, reason);
         }
     }).await;
 }
 
 #[tokio::test]
 async fn side_questions_cannot_start_or_cancel_work_in_closed_history() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, app, id| {
         app.close(&id, false).await.unwrap();
         let before = response(session_btw(dir.into(), id.clone()).await);
         assert_eq!(before["bound"], false);
-        let ask = session_btw_ask(dir.into(), id.clone(), "Still there?".into(), None).await.unwrap_err();
-        assert!(ask.reason.contains("Send a message first"));
-        let cancel = session_btw_cancel(dir.into(), id.clone(), None).await.unwrap_err();
-        assert!(cancel.reason.contains("isn't running"));
+        expect_message(session_btw_ask(dir.into(), id.clone(), "Still there?".into(), None).await, "Send a message first");
+        expect_message(session_btw_cancel(dir.into(), id.clone(), None).await, "isn't running");
         assert_eq!(response(session_btw(dir.into(), id).await), before);
     }).await;
 }
@@ -269,9 +264,7 @@ async fn archived_jam_reads_legacy_boards_without_activating_or_migrating() {
 
 #[tokio::test]
 async fn jam_snapshot_changes_after_a_post_but_not_a_library_read() {
-    with_workspace(async |dir| {
-        desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, _, id| {
         Lease::acquire(dir.into()).await.unwrap().application().unwrap().extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
         let snapshot = async |known| response(jam_snapshot(dir.into(), id.clone(), known, None, None, None).await);
         let first = snapshot(None).await;

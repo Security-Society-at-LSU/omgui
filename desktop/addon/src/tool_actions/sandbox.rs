@@ -511,10 +511,10 @@ pub(crate) async fn sandbox_run_apply(data_dir: String, run: u32) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
     use omgui_bus_api::NodeKey;
     use omgui_harness_api::{Answer, Prompt, SessionState};
-    use omgui_core_api::{Dom, Draft, ElementKind, PatchSink, Value};
+    use omgui_core_api::{Dom, Draft, PatchSink, Value};
     use omgui_core_api::{NodeId, writer::DomWriter};
     use omgui_sandbox::isolation::CheckoutIdentity;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -623,8 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_tile_reviews_a_patch_on_demand_and_keeps_it_after_a_refused_apply() {
-        with_workspace(async |dir| {
-            install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, _| {
             let lease = Lease::acquire(dir.into()).await.unwrap();
             let local = desktop_status(ProviderStatus { kind: SandboxKind::Local, availability: Availability::Ready, detail: "ready".into() });
             lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Arc::from([local]));
@@ -647,8 +646,7 @@ mod tests {
             assert_eq!(row["removed"], 1);
             assert!(row.get("patch").is_none() && row.get("finalMessage").is_none());
 
-            let error = sandbox_run_apply(dir.into(), 7).await.unwrap_err();
-            assert!(error.reason.contains("workspace is gone"));
+            expect_message(sandbox_run_apply(dir.into(), 7).await, "workspace is gone");
             let detail = response(sandbox_run_detail(dir.into(), 7).await);
             assert_eq!(detail["pending"], true);
             assert_eq!(detail["applied"], false);
@@ -687,8 +685,7 @@ mod tests {
             sandbox_save(dir.into(), access.to_string(), base()).await.unwrap();
             let saved = external.replace("false", "true");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
-            let stale = sandbox_save(dir.into(), image.to_string(), base()).await.unwrap_err();
-            assert!(stale.reason.contains("Sandbox settings changed"));
+            expect_message(sandbox_save(dir.into(), image.to_string(), base()).await, "Sandbox settings changed");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
 
             let mut guest = access.clone();
@@ -912,9 +909,7 @@ mod tests {
     fn delegated_child_and_plan_roots_are_blocked() {
         let session = |attrs: Vec<(&'static str, Value)>| -> Dom {
             let sink = omgui_core::MemorySink::new();
-            let mut all = vec![(attr::ID, Value::Str("parent".into())), (attr::HARNESS, Value::Str("omp".into())), (attr::NODE, Value::Str("host".into())), (attr::CREATED, Value::Int(0))];
-            all.extend(attrs);
-            sink.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, all, "")).unwrap();
+            sink.commit(session_root("parent", "omp", "host", 0, attrs)).unwrap();
             sink.dom()
         };
         let blocked = |dom: &Dom| blocked_root(dom.root().unwrap());

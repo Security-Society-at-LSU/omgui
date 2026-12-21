@@ -313,10 +313,10 @@ pub(crate) use tests::seed_project_history;
 mod tests {
     use super::*;
     use crate::configuration::preferences::{list_project_pins, set_project_pinned};
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, install_local, local_app, response, with_local, with_workspace};
     pub(crate) async fn seed_project_history(dir: &str, project: &str) -> crate::runtime::AppHandle {
         crate::runtime::test_host::seed_history(dir);
-        let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        let app = local_app(dir).await;
         let root = app.snapshot("s").unwrap().root().unwrap().id;
         app.library().commit("s", omgui_core_api::Draft::set(root, omgui_core_api::attr::PROJECT, project)).unwrap();
         app
@@ -375,21 +375,19 @@ mod tests {
 
     #[tokio::test]
     async fn folder_repair_only_replaces_the_missing_folder_the_user_reviewed() {
-        with_workspace(async |dir| {
-            install_local(dir, &NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, _| {
             let original = tempfile::tempdir_in(dir).unwrap();
             let replacement = tempfile::tempdir_in(dir).unwrap();
             let path = original.path().to_str().unwrap();
             let name = create_project(dir.into(), "  Orchard ".into(), path.into(), "Keep tests green.  ".into()).await.unwrap();
-            let duplicate = create_project(dir.into(), "Orchard".into(), path.into(), String::new()).await.unwrap_err();
-            assert!(duplicate.reason.contains("already exists"));
+            expect_message(create_project(dir.into(), "Orchard".into(), path.into(), String::new()).await, "already exists");
             let initial = response(project_overview(dir.into(), name.clone()).await);
             assert_eq!(initial["name"], "Orchard");
             let saved = initial["cwd"].as_str().unwrap();
             let repair = |expected| repair_project_folder(dir.into(), name.clone(), expected, replacement.path().to_str().unwrap().into());
-            assert!(repair(Some(saved.into())).await.unwrap_err().reason.contains("available again"));
+            expect_message(repair(Some(saved.into())).await, "available again");
             original.close().unwrap();
-            assert!(repair(None).await.unwrap_err().reason.contains("folder changed"));
+            expect_message(repair(None).await, "folder changed");
             let fixed = repair(Some(saved.into())).await.unwrap();
             assert_eq!(Path::new(&fixed), omgui_exec::paths::canonicalize(replacement.path()).unwrap());
             let current = response(project_overview(dir.into(), name).await);
@@ -414,8 +412,8 @@ mod tests {
             let now = omgui_util_api::time::now_ms();
             let grant = grants.issue(&owner, peer.public_key(), spec, now - 120_000).unwrap();
             let rename = || rename_project(dir.into(), project.clone(), "Private".into());
-            assert!(rename().await.unwrap_err().reason.contains("Revoke peer grants"));
-            assert!(delete_project(dir.into(), project.clone()).await.unwrap_err().reason.contains("Revoke peer grants"));
+            expect_message(rename().await, "Revoke peer grants");
+            expect_message(delete_project(dir.into(), project.clone()).await, "Revoke peer grants");
             grants.revoke(&owner.public_key(), &grant.id, now).unwrap();
             rename().await.unwrap();
             assert_eq!(response(list_projects(dir.into()).await)[0]["name"], "Private");

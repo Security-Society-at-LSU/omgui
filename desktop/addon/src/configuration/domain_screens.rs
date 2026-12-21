@@ -507,7 +507,7 @@ pub(crate) async fn workflow_edit(data_dir: String, revision: String, input: Str
 mod tests {
     use super::*;
     use omgui_node_accounts::accounts::with_model_files;
-    use omgui_napi::test_host::response;
+    use crate::runtime::test_host::{expect_message, expect_message, response};
     use omgui_projects::FileSettingsStore;
     use omgui_projects::model::ProjectSettings;
 
@@ -527,7 +527,7 @@ mod tests {
             assert_eq!(fs::read(config).unwrap(), [0xff]);
             let models = Path::new(dir).join("models.yml");
             fs::write(&models, "providers: [").unwrap();
-            assert!(models_refresh(dir.into()).await.unwrap_err().reason.contains("models.yml"));
+            expect_message(models_refresh(dir.into()).await, "models.yml");
             assert_eq!(fs::read_to_string(models).unwrap(), "providers: [");
         }).await;
     }
@@ -550,8 +550,7 @@ mod tests {
             assert_eq!(updated["selected"], disabled["id"]);
             assert_ne!(updated["selected"], base["id"]);
             let delete = json!({"kind": "delete", "base": base});
-            let error = agent_definition_edit(dir.into(), None, delete.to_string()).await.unwrap_err();
-            assert!(error.reason.contains("Changed on disk"));
+            expect_message(agent_definition_edit(dir.into(), None, delete.to_string()).await, "Changed on disk");
             assert_eq!(fs::read_to_string(agents.join("reviewer.md.disabled")).unwrap(), text);
 
             fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
@@ -590,8 +589,7 @@ mod tests {
             let saved = response(workflow_edit(dir.into(), revision.into(), save.to_string()).await);
             assert_ne!(saved["revision"], revision);
             let delete = json!({"kind": "delete", "role": "DEEP"});
-            let error = workflow_edit(dir.into(), revision.into(), delete.to_string()).await.unwrap_err();
-            assert!(error.reason.contains("Changed on disk"));
+            expect_message(workflow_edit(dir.into(), revision.into(), delete.to_string()).await, "Changed on disk");
             assert_eq!(fs::read_to_string(config).unwrap(), contents);
             assert_eq!(fs::read_to_string(Path::new(dir).join("RULES.md")).unwrap(), text);
         }).await;

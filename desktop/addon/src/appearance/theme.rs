@@ -31,7 +31,7 @@ pub(crate) async fn theme_edit(data_dir: String, json: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::{response, with_workspace};
+    use crate::runtime::test_host::{expect_message, expect_message, response, with_workspace};
 
     #[tokio::test]
     async fn saving_and_deleting_a_theme_invalidates_the_renderers_revision() {
@@ -45,10 +45,9 @@ mod tests {
             assert_eq!(saved["active"], "test-paper");
             assert!(saved["choices"].as_array().unwrap().iter().any(|c| c["id"] == "test-paper" && c["name"] == "Paper"));
             let revision = saved["revision"].as_str().unwrap();
-            let error = theme_edit(dir.into(), r#"{"kind":"delete","id":"../test-paper"}"#.into()).await.unwrap_err();
-            assert!(error.reason.contains("Invalid user theme ID"));
-            let error = theme_edit(dir.into(), "é".repeat(EDIT_BYTES / 2 + 1)).await.unwrap_err();
-            assert!(error.reason.contains("too large"));
+            expect_message(theme_edit(dir.into(), r#"{"kind":"delete","id":"../test-paper"}"#.into()).await,
+                "Invalid user theme ID");
+            expect_message(theme_edit(dir.into(), "é".repeat(EDIT_BYTES / 2 + 1)).await, "too large");
             assert!(response(theme_read(dir.into(), false, Some(revision.into())).await).is_null());
 
             theme_edit(dir.into(), r#"{"kind":"delete","id":"test-paper"}"#.into()).await.unwrap();

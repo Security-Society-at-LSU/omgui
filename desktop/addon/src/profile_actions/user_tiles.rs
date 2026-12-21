@@ -127,9 +127,9 @@ fn messages(dom: &Dom) -> Vec<Message<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
     use omgui_core_api::writer::DomWriter;
-    use omgui_core_api::{TurnStatus, Value as Attr};
+    use omgui_core_api::TurnStatus;
 
     const INSTANCE: &str = "user:memo:00000000-0000-4000-8000-000000000001";
     const SOURCE: &str = "function view() { return ui.text('Memo') }";
@@ -149,7 +149,7 @@ mod tests {
             let other = "user:memo:00000000-0000-4000-8000-000000000002";
             assert_eq!(response(user_tile_state(dir.into(), other.into(), revision.into(), None).await)["saved"], Value::Null);
             save_user_tile(dir.into(), definition(&SOURCE.replace("Memo", "Revised"))).await.unwrap();
-            assert!(save(7).await.unwrap_err().reason.contains("definition changed"));
+            expect_message(save(7).await, "definition changed");
             let refreshed = user_tiles(dir.into(), Some(catalog["revision"].as_str().unwrap().into())).await.unwrap().unwrap();
             let refreshed: Value = serde_json::from_str(&refreshed).unwrap();
             let next = refreshed["definitions"][0]["revision"].as_str().unwrap();
@@ -159,14 +159,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_reviewed_tile_can_read_visible_messages() {
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let writer = app.library().create("chat").unwrap().writer;
             let w = DomWriter::new(&*writer).at(1);
-            let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                (attr::ID, Attr::from("chat")), (attr::HARNESS, "omp".into()),
-                (attr::NODE, app.node().into()), (attr::CREATED, 1i64.into()),
-            ], "").unwrap();
+            let root = w.commit(session_root("chat", "omp", app.node(), 1, [])).unwrap();
             let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
             w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::KIND, "thinking")], "hidden").unwrap();
             w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "answer").unwrap();
@@ -183,7 +179,7 @@ mod tests {
             grant_user_tile(dir.into(), "memo".into(), false, None).await.unwrap();
             assert_eq!(response(read().await)["snapshot"], Value::Null);
             save_user_tile(dir.into(), definition(&SOURCE.replace("Memo", "Changed"))).await.unwrap();
-            assert!(grant(Some(review)).await.unwrap_err().reason.contains("changed after review"));
+            expect_message(grant(Some(review)).await, "changed after review");
         }).await;
     }
 }

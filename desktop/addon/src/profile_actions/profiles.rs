@@ -953,27 +953,18 @@ mod tests {
     use super::*;
     use std::fs;
 
-    use omgui_core_api::IntoAttrs;
     use serde_json::json;
 
-    use crate::runtime::test_host::{install_local, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
 
-    fn root_attrs(id: &str, node: &str, cwd: &Path) -> omgui_core_api::Attrs {
-        let attrs: [(&str, Value); 5] = [
-            (attr::ID, id.into()),
-            (attr::HARNESS, "omp".into()),
-            (attr::NODE, node.into()),
-            (attr::CREATED, 1i64.into()),
-            (attr::CWD, cwd.to_string_lossy().into_owned().into()),
-        ];
-        attrs.into_attrs()
-    }
-
-    fn insert_session(app: &Application, id: &str, attrs: omgui_core_api::Attrs) -> Arc<omgui_bus::SessionWriter> {
+    fn insert_session(
+        app: &Application, cwd: &Path, id: &str, recorded_id: &str, node: &str, access: Option<&str>,
+    ) -> Arc<omgui_bus::SessionWriter> {
         let writer = app.library().create(id).unwrap().writer;
-        writer
-            .commit_if_revision(0, omgui_core_api::Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, ""))
-            .unwrap();
+        let cwd = (attr::CWD, cwd.to_string_lossy().into_owned().into());
+        let delegated = access.map(|mode| (attr::DELEGATED_ACCESS, Value::from(mode)));
+        let root = session_root(recorded_id, "omp", node, 1, [cwd].into_iter().chain(delegated));
+        writer.commit_if_revision(0, root).unwrap();
         writer
     }
 
@@ -985,19 +976,17 @@ mod tests {
         fs::create_dir(&cwd).unwrap();
         let canonical = canonical_workspace(&cwd).unwrap();
 
-        insert_session(&app, "local", root_attrs("local", "local-node", &cwd));
+        insert_session(&app, &cwd, "local", "local", "local-node", None);
         let trusted = session_workspace(dir.path(), Some(&app), "local").expect("a local session is trusted");
         assert_eq!(trusted.cwd, canonical);
 
-        let writer = insert_session(&app, "imported", root_attrs("native-id", "", &cwd));
+        let writer = insert_session(&app, &cwd, "imported", "native-id", "", None);
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
         writer.commit_if_revision(1, omgui_core_api::Draft::set(root, attr::ID, "imported")).unwrap();
         writer.commit_if_revision(2, omgui_core_api::Draft::set(root, attr::NODE, "local-node")).unwrap();
         assert!(session_workspace(dir.path(), Some(&app), "imported").is_none());
 
-        let mut delegated = root_attrs("delegated", "local-node", &cwd);
-        delegated.insert(attr::DELEGATED_ACCESS.into(), "read".into());
-        insert_session(&app, "delegated", delegated);
+        insert_session(&app, &cwd, "delegated", "delegated", "local-node", Some("read"));
         assert!(session_workspace(dir.path(), Some(&app), "delegated").is_none());
 
         assert!(session_workspace(dir.path(), Some(&app), "missing").is_none());
@@ -1069,8 +1058,7 @@ mod tests {
         with_workspace(async |dir| {
             let add = json!({"kind": "add", "id": "pinned", "place": "composer"});
             profiles_save_bar(dir.into(), add.to_string()).await.unwrap();
-            let duplicate = profiles_save_bar(dir.into(), add.to_string()).await.unwrap_err();
-            assert!(duplicate.reason.contains("already exists"));
+            expect_message(profiles_save_bar(dir.into(), add.to_string()).await, "already exists");
 
             let mut edit = json!({
                 "button": {"id": "browse", "label": " Files ", "iconOnly": false, "actions": [{"kind": "open", "value": "files"}]},
@@ -1097,7 +1085,7 @@ mod tests {
             let remove = json!({"kind": "remove", "id": "pinned"});
             let removed = response(profiles_save_bar(dir.into(), remove.to_string()).await);
             assert_eq!(removed["active"]["bars"], json!([]));
-            assert!(profiles_save_bar(dir.into(), remove.to_string()).await.unwrap_err().reason.contains("does not exist"));
+            expect_message(profiles_save_bar(dir.into(), remove.to_string()).await, "does not exist");
         }).await;
     }
 
@@ -1165,7 +1153,7 @@ mod tests {
             let prepared = response(prepare("run").await);
             assert_eq!(prepared["origin"], "imported");
             assert_eq!(prepared["actions"], json!([{"kind":"notify","value":"offline"},{"kind":"copy","value":"ok"}]));
-            assert!(prepare("old").await.unwrap_err().reason.contains("Legacy"));
+            expect_message(prepare("old").await, "Legacy");
         }).await;
     }
 
@@ -1198,7 +1186,7 @@ mod tests {
             let folder = PathBuf::from(profiles_active_folder(dir.into()).await.unwrap());
             assert_eq!(folder, Path::new(dir).join("profiles").join("desk"));
             assert!(folder.join("profile.toml").is_file());
-            assert!(profiles_delete(dir.into(), "desk".into()).await.unwrap_err().reason.contains("is active"));
+            expect_message(profiles_delete(dir.into(), "desk".into()).await, "is active");
 
             let layout = json!({
                 "main": {"split": "row", "ratio": 0.5, "a": {"tabs": ["chat"]}, "b": {"tabs": ["files"]}},
@@ -1208,12 +1196,11 @@ mod tests {
             let saved = response(profiles_save_layout(dir.into(), layout.to_string()).await);
             assert_eq!(saved["active"]["layout"]["hidden"][0]["besideEnd"], "files");
             assert_eq!(saved["active"]["layout"]["windows"][0]["tab"], "terminal");
-            let mut invalid = layout.clone();
-            invalid["windows"][0]["unknown"] = json!(true);
-            assert_eq!(profiles_save_layout(dir.into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
-            let mut invalid = layout;
-            invalid["windows"][0]["width"] = json!(0);
-            assert_eq!(profiles_save_layout(dir.into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
+            for (field, value) in [("unknown", json!(true)), ("width", json!(0))] {
+                let mut invalid = layout.clone();
+                invalid["windows"][0][field] = value;
+                assert_eq!(profiles_save_layout(dir.into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
+            }
 
             let path = Path::new(dir).join("desk.omgui-profile");
             let exported = response(profiles_export(dir.into(), "desk".into(), native_display(&path)).await);
@@ -1235,11 +1222,10 @@ mod tests {
 
     #[tokio::test]
     async fn button_approval_uses_native_context_and_expires_on_edit_or_finish() {
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let cwd = omgui_exec::paths::canonicalize(dir).unwrap().join("work");
             fs::create_dir(&cwd).unwrap();
-            insert_session(app.as_ref(), "local", root_attrs("local", app.node(), &cwd));
+            insert_session(&app, &cwd, "local", "local", app.node(), None);
             let mut edit = json!({
                 "button": {"id": "inspect", "label": "Inspect", "iconOnly": false, "actions": [
                     {"kind":"notify", "value":"local", "when":"session"},
@@ -1263,19 +1249,17 @@ mod tests {
                 {"kind": "shell", "value": "echo approved"}
             ]));
             let id = prepared["id"].as_str().unwrap();
-            assert!(prepare("local").await.unwrap_err().reason.contains("already running"));
-            let wrong_kind = profiles_run_button_shell(dir.into(), id.into(), 0).await.unwrap_err();
-            assert!(wrong_kind.reason.contains("not a prepared shell command"));
+            expect_message(prepare("local").await, "already running");
+            expect_message(profiles_run_button_shell(dir.into(), id.into(), 0).await, "not a prepared shell command");
             profiles_finish_button(dir.into(), id.into()).await.unwrap();
-            assert!(profiles_run_button_shell(dir.into(), id.into(), 2).await.unwrap_err().reason.contains("no longer waiting"));
+            expect_message(profiles_run_button_shell(dir.into(), id.into(), 2).await, "no longer waiting");
 
             let pending = response(prepare("local").await);
             let pending_id = pending["id"].as_str().unwrap();
             edit["previousId"] = json!("inspect");
             edit["button"]["actions"] = json!([{"kind":"notify", "value":"changed"}]);
             profiles_save_button(dir.into(), edit.to_string()).await.unwrap();
-            let revoked = profiles_run_button_shell(dir.into(), pending_id.into(), 2).await.unwrap_err();
-            assert!(revoked.reason.contains("no longer current"));
+            expect_message(profiles_run_button_shell(dir.into(), pending_id.into(), 2).await, "no longer current");
             let updated = response(prepare("local").await);
             assert_eq!(updated["actions"], json!([{"kind": "notify", "value": "changed"}]));
         }).await;

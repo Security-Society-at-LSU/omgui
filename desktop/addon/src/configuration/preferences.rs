@@ -853,7 +853,7 @@ pub(crate) async fn preferences_edit_model_role(data_dir: String, input: String)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{response, with_workspace};
+    use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
     use serde_json::json;
 
     #[tokio::test]
@@ -883,8 +883,8 @@ mod tests {
         with_workspace(async |dir| {
             let project = canonicalize(dir).unwrap();
             let folder = || Some(project.to_str().unwrap().to_owned());
-            let error = preferences_documents(dir.into(), Some("relative".into()), "rules".into()).await.unwrap_err();
-            assert!(error.reason.contains("project folder must be absolute"));
+            expect_message(preferences_documents(dir.into(), Some("relative".into()), "rules".into()).await,
+                "project folder must be absolute");
 
             let key = json!({"kind": "rules", "scope": "project", "name": "review.md"});
             let create = json!({"key": key, "text": "First\r\n"});
@@ -893,8 +893,7 @@ mod tests {
             let saved = response(preferences_edit_rule(dir.into(), folder(), edit.to_string()).await);
             assert_ne!(created["revision"], saved["revision"]);
             let delete = json!({"key": key, "revision": created["revision"]});
-            let error = preferences_edit_rule(dir.into(), folder(), delete.to_string()).await.unwrap_err();
-            assert!(error.reason.contains("changed on disk"));
+            expect_message(preferences_edit_rule(dir.into(), folder(), delete.to_string()).await, "changed on disk");
             let read = response(preferences_read_document(dir.into(), folder(), key.to_string()).await);
             assert_eq!(read["text"], "Second\r\nLine\r\n");
             assert_eq!(read["revision"], saved["revision"]);
@@ -910,8 +909,7 @@ mod tests {
             let change = |value| json!({"kind": "chatLineLength", "value": value}).to_string();
             let edited = response(preferences_edit_setting(dir.into(), change(480)).await);
             assert_eq!(edited["chatLineLength"], 480);
-            let error = preferences_edit_setting(dir.into(), change(481)).await.unwrap_err();
-            assert!(error.reason.contains("between 20 and 480"));
+            expect_message(preferences_edit_setting(dir.into(), change(481)).await, "between 20 and 480");
             assert_eq!(response(preferences_settings(dir.into()).await)["chatLineLength"], 480);
             let tools = response(preferences_tools(dir.into()).await);
             assert_eq!(tools, json!({"servers": [{"name": "review", "enabled": false}], "remoteHosts": []}));
@@ -950,13 +948,12 @@ mod tests {
 
     #[tokio::test]
     async fn saved_opt_ins_remain_visible_and_clearable_after_the_probe_fails() {
-        use crate::runtime::test_host::install_local;
         use omgui_harness::testing::ScriptedAdapter;
         use omgui_harness_runtime::DelegationSupport;
         with_workspace(async |dir| {
             let config = Path::new(dir).join("config.toml");
             fs::write(&config, format!("version = {CURRENT_VERSION}\n[interop.harness.opencode]\ntarget = true\nallow_unverified_levels = true\n")).unwrap();
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+            let app = local_app(dir).await;
             let adapter = std::sync::Arc::new(ScriptedAdapter::new("opencode")
                 .with_delegation_support(DelegationSupport::unsupported("not installed")));
             app.register_adapter(adapter, &[]);

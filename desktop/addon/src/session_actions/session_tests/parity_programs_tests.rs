@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use super::{desktop, jam_action, jam_library, launch, response, until, with_workspace};
+use super::{jam_action, jam_library, response, until, with_session};
 use omgui_jam::run::{NodeState, RunStatus, RunStore};
 use serde_json::json;
 use std::{fs, path::Path, process::Command};
@@ -12,9 +12,7 @@ fn alive(pid: &str) -> bool {
 
 #[tokio::test]
 async fn jam_persists_reviewed_program_output_and_cancels_a_live_program() {
-    with_workspace(async |dir| {
-        desktop(dir).await;
-        let session = launch(dir).await;
+    with_session(async |dir, _, session| {
         let lease = crate::runtime::Lease::acquire(dir.into()).await.unwrap();
         let app = lease.application().unwrap();
         let call = |action: &str, mut payload: serde_json::Value| {
@@ -67,9 +65,7 @@ to = 'next'
 
 #[tokio::test]
 async fn cancel_kills_a_running_program() {
-    with_workspace(async |dir| {
-        let app = desktop(dir).await;
-        let id = launch(dir).await;
+    with_session(async |dir, app, id| {
         crate::runtime::Lease::acquire(dir.into()).await.unwrap().load().await.unwrap()
             .extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
         let library = async |request: serde_json::Value| {

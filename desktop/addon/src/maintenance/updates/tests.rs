@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::test_host::{response, with_workspace};
+use crate::runtime::test_host::{expect_message, expect_message, response, with_workspace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -19,8 +19,7 @@ async fn stale_desktop_actions_cannot_stage_install_or_request_a_restart() {
         for error in [download, install] {
             assert!(error.reason.contains(if ELECTRON_RELEASE_SUPPORTED { "no longer available" } else { "available only" }));
         }
-        let error = updates_install(dir.into(), APP.into(), expected.into()).await.unwrap_err();
-        assert!(error.reason.contains("desktop restart flow"));
+        expect_message(updates_install(dir.into(), APP.into(), expected.into()).await, "desktop restart flow");
         let error = updates_install(dir.into(), "unknown".into(), expected.into()).await.unwrap_err();
         assert_eq!(error.reason, "Unknown update product");
         assert!(updates_app_handoff(dir.into()).await.unwrap().is_none());
@@ -33,10 +32,8 @@ async fn corrupted_settings_stop_discovery_and_are_not_overwritten_by_a_channel_
     with_workspace(async |dir| {
         let store = ConfigStore::in_dir(Path::new(dir));
         std::fs::write(store.path(), "[updater").unwrap();
-        let error = updates_check(dir.into()).await.unwrap_err();
-        assert!(error.reason.contains("Load update settings"));
-        let error = updates_set_channel(dir.into(), "nightly".into()).await.unwrap_err();
-        assert!(error.reason.contains("Save app update channel"));
+        expect_message(updates_check(dir.into()).await, "Load update settings");
+        expect_message(updates_set_channel(dir.into(), "nightly".into()).await, "Save app update channel");
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), "[updater");
     }).await;
 }

@@ -237,14 +237,13 @@ pub(crate) async fn session_path(data_dir: String, id: String, target: String) -
 mod tests {
     use omgui_core::DomEdit;
     use super::*;
-    use omgui_core_api::{Draft, ElementKind};
+    use omgui_core_api::Draft;
+    use crate::runtime::test_host::session_root;
 
     #[test]
     fn journal_root_requires_local_identity_and_the_requested_session() {
         let mut dom = Dom::new();
-        let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session,
-            [(attr::ID, omgui_core_api::Value::from("session-a")), (attr::NODE, "owner".into()),
-                (attr::HARNESS, "codex".into()), (attr::CREATED, 1i64.into())], ""), 1).unwrap().node;
+        let root = dom.commit(session_root("session-a", "codex", "owner", 1, []), 1).unwrap().node;
         assert_eq!(local_root(&dom, "session-a", "owner"), None);
         let folder = if cfg!(windows) { "C:\\workspace" } else { "/workspace" };
         dom.commit(Draft::set(root, attr::CWD, folder), 2).unwrap();
@@ -262,12 +261,11 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn image_requests_follow_the_recorded_local_session_and_recheck_the_file() {
-        use crate::runtime::test_host::{install_local, with_workspace};
+        use crate::runtime::test_host::with_local;
         use omgui_core_api::PatchSink;
         use std::fs;
 
-        with_workspace(async |dir| {
-            let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
+        with_local(async |dir, app| {
             let project = Path::new(dir).join("project");
             fs::create_dir(&project).unwrap();
             fs::write(Path::new(dir).join("outside.png"), PNG).unwrap();
@@ -275,11 +273,8 @@ mod tests {
             fs::write(&image, PNG).unwrap();
             for (id, node) in [("mine", app.node()), ("remote", "other-owner")] {
                 let session = app.library().create(id).unwrap();
-                session.writer.commit_at(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                    (attr::ID, omgui_core_api::Value::from(id)), (attr::NODE, node.into()),
-                    (attr::HARNESS, "codex".into()), (attr::CREATED, 1i64.into()),
-                    (attr::CWD, project.to_str().unwrap().into()),
-                ], ""), 1).unwrap();
+                let cwd = (attr::CWD, project.to_str().unwrap().into());
+                session.writer.commit_at(session_root(id, "codex", node, 1, [cwd]), 1).unwrap();
                 app.library().close(id).unwrap();
             }
 

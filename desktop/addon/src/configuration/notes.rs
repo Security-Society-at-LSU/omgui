@@ -112,7 +112,7 @@ async fn save_project_note(data_dir: String, project: String, base_revision: Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{response, with_workspace};
+    use crate::runtime::test_host::{expect_message, expect_message, response, with_workspace};
     use crate::configuration::sidebar_projects::seed_project_history;
     use serde_json::json;
 
@@ -130,7 +130,7 @@ mod tests {
 
             let history = response(load_project_note(dir.into(), "Orchard".into()).await);
             let wrong = save_project_note(dir.into(), project.clone(), history["revision"].as_str().unwrap().into(), "Private".into(), true);
-            assert!(wrong.await.unwrap_err().reason.contains("changed on disk"));
+            expect_message(wrong.await, "changed on disk");
             let load = || load_project_note(dir.into(), project.clone());
             let empty = response(load().await);
             assert_eq!(empty["text"], "");
@@ -142,7 +142,7 @@ mod tests {
             let private = response(save(&empty, "Keep the seeds", false).await);
             let shared = response(save(&private, "Keep the seeds", true).await);
             assert_ne!(private["revision"], shared["revision"]);
-            assert!(save(&private, "Lost update", false).await.unwrap_err().reason.contains("changed on disk"));
+            expect_message(save(&private, "Lost update", false).await, "changed on disk");
             let current = response(load().await);
             assert_eq!(current["text"], "Keep the seeds");
             assert_eq!(current["shared"], true);

@@ -169,10 +169,10 @@ impl ButtonPlans {
 mod tests {
     use super::*;
 
-    fn spec(commands: &[Option<&str>]) -> PlanSpec {
+    fn spec(button: &str, commands: &[Option<&str>]) -> PlanSpec {
         PlanSpec {
             profile: "default".into(),
-            button: "run".into(),
+            button: button.into(),
             digest: [0; 32],
             origin: Origin::Local,
             cwd: Some(PathBuf::from("/work")),
@@ -182,28 +182,20 @@ mod tests {
         }
     }
 
-    fn named(mut spec: PlanSpec, button: &str) -> PlanSpec {
-        spec.button = button.into();
-        spec
-    }
-
     fn error<T>(result: Result<T, String>) -> String {
-        match result {
-            Err(error) => error,
-            Ok(_) => panic!("expected an error"),
-        }
+        result.err().expect("expected an error")
     }
 
     #[test]
     fn shell_actions_run_once_and_only_the_prepared_text() {
         let plans = ButtonPlans::default();
-        let (id, plan) = plans.insert(spec(&[Some("echo one"), Some("echo two")])).unwrap();
+        let (id, plan) = plans.insert(spec("run", &[Some("echo one"), Some("echo two")])).unwrap();
         assert_eq!(plan.claim(0).unwrap(), "echo one");
         plan.release();
         assert!(error(plan.claim(0)).contains("already ran"));
         assert!(error(plan.claim(2)).contains("not a prepared shell command"));
 
-        let (_id, serial) = plans.insert(named(spec(&[Some("echo one"), Some("echo two")]), "serial")).unwrap();
+        let (_id, serial) = plans.insert(spec("serial", &[Some("echo one"), Some("echo two")])).unwrap();
         assert_eq!(serial.claim(0).unwrap(), "echo one");
         assert!(error(serial.claim(1)).contains("still running"), "one shell at a time");
         serial.release();
@@ -219,7 +211,7 @@ mod tests {
     #[test]
     fn failed_runs_stop_and_cannot_reuse_an_action() {
         let plans = ButtonPlans::default();
-        let (_id, plan) = plans.insert(spec(&[Some("echo one"), Some("echo two")])).unwrap();
+        let (_id, plan) = plans.insert(spec("run", &[Some("echo one"), Some("echo two")])).unwrap();
         assert_eq!(plan.claim(0).unwrap(), "echo one");
         plan.fail();
         assert!(plan.is_cancelled());
@@ -229,7 +221,7 @@ mod tests {
     #[test]
     fn expired_plans_are_rejected_and_dropped() {
         let expired = || {
-            let mut plan = spec(&[Some("echo one")]);
+            let mut plan = spec("run", &[Some("echo one")]);
             plan.ttl = Duration::ZERO;
             plan
         };
@@ -242,35 +234,35 @@ mod tests {
         assert!(error(plan.claim(0)).contains("expired"));
         let plans = ButtonPlans::default();
         plans.insert(expired()).unwrap();
-        assert!(plans.insert(spec(&[None])).is_ok(), "expired plans never block a new one");
+        assert!(plans.insert(spec("run", &[None])).is_ok(), "expired plans never block a new one");
     }
 
     #[test]
     fn plans_are_bounded_and_unique_per_button() {
         let plans = ButtonPlans::default();
-        assert!(plans.insert(spec(&[None])).is_ok());
-        assert!(error(plans.insert(spec(&[None]))).contains("already running"));
+        assert!(plans.insert(spec("run", &[None])).is_ok());
+        assert!(error(plans.insert(spec("run", &[None]))).contains("already running"));
 
         let mut ids = Vec::new();
         for index in 1..MAX_PLANS {
-            ids.push(plans.insert(named(spec(&[None]), &format!("run-{index}"))).unwrap().0);
+            ids.push(plans.insert(spec(&format!("run-{index}"), &[None])).unwrap().0);
         }
-        let message = error(plans.insert(named(spec(&[None]), "overflow")));
+        let message = error(plans.insert(spec("overflow", &[None])));
         assert!(message.contains("Too many"), "{message}");
 
         plans.finish(&ids[0]);
-        assert!(plans.insert(named(spec(&[None]), "after-finish")).is_ok());
+        assert!(plans.insert(spec("after-finish", &[None])).is_ok());
     }
 
     #[test]
     fn closing_the_workspace_cancels_everything() {
         let plans = ButtonPlans::default();
-        let (id, plan) = plans.insert(spec(&[Some("echo one")])).unwrap();
+        let (id, plan) = plans.insert(spec("run", &[Some("echo one")])).unwrap();
         plans.close_all();
         assert!(plan.is_cancelled());
         let late = plan.cancel_receiver();
         assert!(*late.borrow(), "cancellation is sticky for a late subscriber");
         assert!(error(plans.get(&id)).contains("no longer waiting"));
-        assert!(error(plans.insert(named(spec(&[None]), "new"))).contains("shut down"));
+        assert!(error(plans.insert(spec("new", &[None]))).contains("shut down"));
     }
 }
