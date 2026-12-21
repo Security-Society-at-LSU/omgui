@@ -19,12 +19,11 @@ fn invalid_persisted_jam_settings_name_the_setting() {
         ("digest_interval_secs", "86401", "1 and 86400"),
         ("first_prompt_titles", "101", "0 and 100"),
     ] {
-        let settings: JamSettings = toml::from_str(&format!("{key} = {value}")).unwrap();
-        let overrides: JamOverrides = toml::from_str(&format!("{key} = {value}")).unwrap();
+        let input = format!("{key} = {value}");
+        let settings: JamSettings = toml::from_str(&input).unwrap();
+        let overrides: JamOverrides = toml::from_str(&input).unwrap();
         let error = settings.validate().unwrap_err();
-        let override_error = validate_jam_overrides(&overrides).unwrap_err();
-        assert_eq!(override_error.code, error.code);
-        assert_eq!(override_error.message, error.message);
+        assert_eq!(validate_jam_overrides(&overrides).unwrap_err(), error);
         assert_eq!(error.code, Errc::InvalidArgument);
         assert!(error.message.contains(&format!("jam.{key}")) && error.message.contains(reason), "{}", error.message);
     }

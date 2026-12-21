@@ -33,9 +33,7 @@ pub fn save_source_as(
             }
         }
     } else { into.to_owned() };
-    let entry = format!("{name}.{JAM_EXT}");
-    let standalone = format!("{name}.toml");
-    let standalone = into.join(standalone);
+    let standalone = into.join(format!("{name}.toml"));
     let dest = into.join(name);
     fs::create_dir_all(&into).map_err(|e| at(&into, e))?;
     fs::create_dir(&dest).map_err(|e| at(&dest, e))?;
@@ -47,7 +45,7 @@ pub fn save_source_as(
             Err(e) => return Err(at(&standalone, e)),
         }
         let entry = if let Some(source) = &source {
-            let entry = dest.join(entry);
+            let entry = dest.join(format!("{name}.{JAM_EXT}"));
             fs::create_dir(&entry).map_err(|e| at(&entry, e))?;
             copy_assets(source, &dest, origin.file_name())?;
             entry
@@ -71,16 +69,14 @@ pub fn save_source_as(
         Ok(()) if source.is_none() => fs::remove_dir(&dest).map_err(|e| at(&dest, e)),
         Err(error) if cleanup => {
             let removed = if source.is_some() { fs::remove_dir_all(&dest) } else { fs::remove_dir(&dest) };
-            match removed {
-                Ok(()) => Err(error),
-                Err(e) => Err(format!("{error}; could not remove {}: {e}", dest.display())),
-            }
+            removed.map_err(|e| format!("{error}; could not remove {}: {e}", dest.display()))?;
+            Err(error)
         },
         ok => ok,
     }
 }
 
-pub(crate) fn at(path: &Path, error: io::Error) -> String { format!("{}: {error}", path.display()) }
+pub(crate) fn at(path: &Path, error: impl std::fmt::Display) -> String { format!("{}: {error}", path.display()) }
 
 fn copy_assets(source: &Path, dest: &Path, skip: Option<&OsStr>) -> Result<(), String> {
     for child in fs::read_dir(source).map_err(|e| at(source, e))? {
@@ -103,59 +99,57 @@ fn copy_assets(source: &Path, dest: &Path, skip: Option<&OsStr>) -> Result<(), S
 }
 
 pub fn import_zip(zip: &Path, into: &Path) -> Result<String, String> {
-    let at = |error: &dyn std::fmt::Display| format!("{}: {error}", zip.display());
-    let file = std::fs::File::open(zip).map_err(|e| at(&e))?;
-    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| at(&e))?;
-    if archive.len() > MAX_ENTRIES { return Err(at(&format!("more than {MAX_ENTRIES} entries"))); }
+    let file = fs::File::open(zip).map_err(|e| at(zip, e))?;
+    let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| at(zip, e))?;
+    if archive.len() > MAX_ENTRIES { return Err(at(zip, format_args!("more than {MAX_ENTRIES} entries"))); }
     let mut paths = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
-        let entry = archive.by_index(index).map_err(|e| at(&e))?;
-        let name = entry.name().map_err(|e| at(&e))?.into_owned();
-        if entry.is_symlink() { return Err(at(&format!("{name} is a symlink"))); }
-        paths.push(entry.enclosed_name().ok_or_else(|| at(&format!("{name} is not a safe path")))?);
+        let entry = archive.by_index(index).map_err(|e| at(zip, e))?;
+        let name = entry.name().map_err(|e| at(zip, e))?;
+        if entry.is_symlink() { return Err(at(zip, format_args!("{name} is a symlink"))); }
+        paths.push(entry.enclosed_name().ok_or_else(|| at(zip, format_args!("{name} is not a safe path")))?);
     }
     let stem = zip.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-    let (name, prefix) = layout(&paths, stem).ok_or_else(|| at(&format!(
+    let (name, prefix) = layout(&paths, stem).ok_or_else(|| at(zip, format_args!(
         "expected <name>/<name>.{JAM_EXT}, or {stem}.{JAM_EXT} at the top of the archive")))?;
-    let dest = into.join(&name);
+    let dest = into.join(name);
     if dest.exists() || into.join(format!("{name}.toml")).exists() {
         return Err(format!("A jam named {name:?} already exists in {}.", into.display()));
     }
-    std::fs::create_dir_all(into).map_err(|e| format!("{}: {e}", into.display()))?;
-    let staging = tempfile::tempdir_in(into).map_err(|e| format!("{}: {e}", into.display()))?;
+    fs::create_dir_all(into).map_err(|e| at(into, e))?;
+    let staging = tempfile::tempdir_in(into).map_err(|e| at(into, e))?;
     let payload = staging.path().join("payload");
-    std::fs::create_dir(&payload).map_err(|e| format!("{}: {e}", payload.display()))?;
+    fs::create_dir(&payload).map_err(|e| at(&payload, e))?;
     let mut total = 0u64;
     for (index, path) in paths.iter().enumerate() {
-        let Ok(relative) = path.strip_prefix(&prefix) else { continue };
+        let Ok(relative) = path.strip_prefix(prefix) else { continue };
         if relative.as_os_str().is_empty() { continue; }
         let target = payload.join(relative);
-        let mut entry = archive.by_index(index).map_err(|e| at(&e))?;
-        let fail = |error: std::io::Error| format!("{}: {error}", target.display());
+        let mut entry = archive.by_index(index).map_err(|e| at(zip, e))?;
+        let fail = |error: io::Error| at(&target, error);
         if entry.is_dir() {
-            std::fs::create_dir_all(&target).map_err(fail)?;
+            fs::create_dir_all(&target).map_err(fail)?;
             continue;
         }
-        if let Some(parent) = target.parent() { std::fs::create_dir_all(parent).map_err(fail)?; }
-        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(fail)?;
-        let copied = std::io::copy(&mut (&mut entry).take(MAX_BYTES - total + 1), &mut out).map_err(fail)?;
-        total += copied;
-        if total > MAX_BYTES { return Err(at(&format!("unpacks to more than {} MiB", MAX_BYTES / (1024 * 1024)))); }
+        if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(fail)?; }
+        let mut out = fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(fail)?;
+        total += io::copy(&mut (&mut entry).take(MAX_BYTES - total + 1), &mut out).map_err(fail)?;
+        if total > MAX_BYTES { return Err(at(zip, format_args!("unpacks to more than {} MiB", MAX_BYTES / (1024 * 1024)))); }
         out.flush().map_err(fail)?;
         crate::platform::restore_executable(&target, || entry.unix_mode()).map_err(fail)?;
     }
-    std::fs::rename(&payload, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(name)
+    fs::rename(&payload, &dest).map_err(|e| at(&dest, e))?;
+    Ok(name.to_owned())
 }
 
-fn layout(paths: &[PathBuf], stem: &str) -> Option<(String, PathBuf)> {
+fn layout<'a>(paths: &'a [PathBuf], stem: &'a str) -> Option<(&'a str, &'a Path)> {
     let mut tops = paths.iter().filter_map(|path| path.components().next());
     let first = tops.next()?.as_os_str();
     if tops.all(|top| top.as_os_str() == first) && let Some(name) = first.to_str().filter(|name| valid_name(name)) {
         let main = Path::new(name).join(format!("{name}.{JAM_EXT}"));
-        if paths.contains(&main) { return Some((name.to_owned(), PathBuf::from(name))); }
+        if paths.contains(&main) { return Some((name, Path::new(name))); }
     }
-    (valid_name(stem) && paths.contains(&PathBuf::from(format!("{stem}.{JAM_EXT}")))).then(|| (stem.to_owned(), PathBuf::new()))
+    (valid_name(stem) && paths.contains(&PathBuf::from(format!("{stem}.{JAM_EXT}")))).then_some((stem, Path::new("")))
 }
 
 #[cfg(test)]

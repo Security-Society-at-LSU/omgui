@@ -1,6 +1,6 @@
 use super::*;
 
-fn zip(path: &Path, entries: &[(&str, &str, u32)]) {
+pub(super) fn zip(path: &Path, entries: &[(&str, &str, u32)]) {
     let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
     for &(name, text, mode) in entries {
         writer.start_file(name, zip::write::SimpleFileOptions::default().unix_permissions(mode)).unwrap();
@@ -9,7 +9,7 @@ fn zip(path: &Path, entries: &[(&str, &str, u32)]) {
     writer.finish().unwrap();
 }
 
-const JAM: &str = "[[node]]\nid = 'a'\nrun = ['check.sh']\noutcomes = ['ok']\n";
+pub(super) const JAM: &str = "[[node]]\nid = 'a'\nrun = ['check.sh']\noutcomes = ['ok']\n";
 
 #[test]
 fn zipped_folder_or_folder_contents_unpack_into_a_named_jam() {
@@ -51,18 +51,20 @@ fn archives_without_a_main_jam_or_with_unsafe_paths_leave_nothing_behind() {
     assert!(std::fs::read_dir(&jams).map_or(true, |mut entries| entries.next().is_none()));
 }
 
-fn saved_graph(folder: &Path) -> Graph {
-    fs::create_dir_all(folder).unwrap();
+fn saved_graph() -> (tempfile::TempDir, Graph) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("original");
+    fs::create_dir(&folder).unwrap();
     let entry = folder.join("original.jam");
     fs::write(&entry, JAM).unwrap();
-    graph::parse(&entry, "description = 'Saved edit'\n").unwrap()
+    let graph = graph::parse(&entry, "description = 'Saved edit'\n").unwrap();
+    (dir, graph)
 }
 
 #[test]
 fn save_bundle_refuses_existing_configs_in_either_format() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, graph) = saved_graph();
     let jams = dir.path();
-    let graph = saved_graph(&jams.join("original"));
     let standalone = jams.join("flat.toml");
     let folder = jams.join("bundled");
     fs::create_dir(&folder).unwrap();
@@ -80,11 +82,9 @@ fn save_bundle_refuses_existing_configs_in_either_format() {
 
 #[test]
 fn save_bundle_rejects_entry_asset_collision_and_removes_its_directory() {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, graph) = saved_graph();
     let jams = dir.path();
-    let original = jams.join("original");
-    let graph = saved_graph(&original);
-    let asset = original.join("copied.jam");
+    let asset = graph.path.with_file_name("copied.jam");
     fs::write(&asset, "sibling graph").unwrap();
     let unrelated = jams.join("keep.toml");
     fs::write(&unrelated, "unrelated config").unwrap();
@@ -102,10 +102,9 @@ fn save_bundle_rejects_entry_asset_collision_and_removes_its_directory() {
 fn save_bundle_rejects_symlink_assets_and_nested_destinations() {
     use std::os::unix::fs::symlink;
 
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, graph) = saved_graph();
     let jams = dir.path();
-    let original = jams.join("original");
-    let graph = saved_graph(&original);
+    let original = graph.path.parent().unwrap();
     let outside = jams.join("outside.txt");
     fs::write(&outside, "not a bundle asset").unwrap();
     symlink(&outside, original.join("external")).unwrap();
@@ -116,7 +115,7 @@ fn save_bundle_rejects_symlink_assets_and_nested_destinations() {
     assert_eq!(fs::read_to_string(&outside).unwrap(), "not a bundle asset");
 
     let alias = jams.join("alias");
-    symlink(&original, &alias).unwrap();
+    symlink(original, &alias).unwrap();
     let error = save_as(&graph, &alias.join("new-root"), "copied").unwrap_err();
     assert!(error.contains("inside its source folder"), "{error}");
     assert!(!original.join("new-root").exists());

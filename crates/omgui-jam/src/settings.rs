@@ -32,12 +32,6 @@ pub struct JamOverrides {
 
 pub const JAM_MAX_DEPTH: usize = 8;
 
-const JAM_PROJECT_DIR: &str = ".omp/jams";
-const JAM_PERMISSIONS: &str = "ask";
-const JAM_DIGEST_ITEMS: usize = 10;
-const JAM_DIGEST_INTERVAL_SECS: u64 = 600;
-const JAM_FIRST_PROMPT_TITLES: usize = 20;
-
 pub fn jam_overrides_empty(value: &JamOverrides) -> bool { *value == JamOverrides::default() }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,8 +61,8 @@ static DEFAULTS: std::sync::LazyLock<JamSettings> = std::sync::LazyLock::new(Jam
 impl Default for JamSettings {
     fn default() -> Self {
         Self {
-            permissions: JAM_PERMISSIONS.into(),
-            project_dir: JAM_PROJECT_DIR.into(),
+            permissions: "ask".into(),
+            project_dir: ".omp/jams".into(),
             graph_dirs: Vec::new(),
             model: None,
             effort: None,
@@ -76,11 +70,26 @@ impl Default for JamSettings {
             concurrency: None,
             max_live: None,
             max_depth: Self::DEFAULT_MAX_DEPTH,
-            digest_items: JAM_DIGEST_ITEMS,
-            digest_interval_secs: JAM_DIGEST_INTERVAL_SECS,
-            first_prompt_titles: JAM_FIRST_PROMPT_TITLES,
+            digest_items: 10,
+            digest_interval_secs: 600,
+            first_prompt_titles: 20,
         }
     }
+}
+
+fn invalid(key: impl std::fmt::Display, reason: impl std::fmt::Display) -> Error {
+    omgui_util_api::error::err(Errc::InvalidArgument, format!("`jam.{key}` {reason}"))
+}
+
+fn check_range<T: Ord + std::fmt::Display>(key: &str, value: T, bounds: std::ops::RangeInclusive<T>) -> Result<()> {
+    if !bounds.contains(&value) {
+        return Err(invalid(key, format_args!("must be between {} and {}", bounds.start(), bounds.end())));
+    }
+    Ok(())
+}
+
+pub fn validate_jam_overrides(overrides: &JamOverrides) -> Result<()> {
+    DEFAULTS.validate_with(overrides)
 }
 
 impl JamSettings {
@@ -105,17 +114,7 @@ impl JamSettings {
             first_prompt_titles: overrides.first_prompt_titles.unwrap_or(self.first_prompt_titles),
         }
     }
-}
 
-fn invalid(key: impl Into<String>, reason: impl Into<String>) -> Error {
-    omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` {}", key.into(), reason.into()))
-}
-
-pub fn validate_jam_overrides(overrides: &JamOverrides) -> Result<()> {
-    DEFAULTS.validate_with(overrides)
-}
-
-impl JamSettings {
     pub fn validate(&self) -> Result<()> {
         self.validate_with(&JamOverrides::default())
     }
@@ -123,46 +122,37 @@ impl JamSettings {
     fn validate_with(&self, overrides: &JamOverrides) -> Result<()> {
         let path = overrides.project_dir.as_deref().unwrap_or(&self.project_dir);
         if path.as_os_str().is_empty() || !path.components().all(|part| matches!(part, Component::CurDir | Component::Normal(_))) {
-            return Err(invalid("jam.project_dir", "must be a non-empty project-relative path without `..`"));
+            return Err(invalid("project_dir", "must be a non-empty project-relative path without `..`"));
         }
         for (i, path) in overrides.graph_dirs.as_deref().unwrap_or(&self.graph_dirs).iter().enumerate() {
             if !path.is_absolute() && path.strip_prefix("~").is_err() {
-                return Err(invalid(format!("jam.graph_dirs[{i}]"), "must be an absolute path or start with `~/`"));
+                return Err(invalid(format_args!("graph_dirs[{i}]"), "must be an absolute path or start with `~/`"));
             }
         }
         if let Some(model) = overrides.model.as_deref().or(self.model.as_deref()) {
-            Selector::parse(model).map_err(|error| invalid("jam.model", error.message))?;
+            Selector::parse(model).map_err(|error| invalid("model", error.message))?;
         }
         if let Some(effort) = overrides.effort.as_deref().or(self.effort.as_deref())
             && !THINKING_LEVELS.contains(&effort)
         {
-            return Err(invalid("jam.effort", format!("unknown thinking level `{effort}`")));
+            return Err(invalid("effort", format_args!("unknown thinking level `{effort}`")));
         }
         let timeout = overrides.program_timeout_secs.unwrap_or(self.program_timeout_secs);
         if timeout == 0 || timeout > u64::MAX / 1000 {
-            return Err(invalid("jam.program_timeout_secs", "must be a positive timeout in seconds representable in milliseconds"));
+            return Err(invalid("program_timeout_secs", "must be a positive timeout in seconds representable in milliseconds"));
         }
-        if !(1..=86_400).contains(&overrides.digest_interval_secs.unwrap_or(self.digest_interval_secs)) {
-            return Err(invalid("jam.digest_interval_secs", "must be between 1 and 86400"));
-        }
+        check_range("digest_interval_secs", overrides.digest_interval_secs.unwrap_or(self.digest_interval_secs), 1..=86_400)?;
         for (key, n) in [
-            ("jam.concurrency", overrides.concurrency.or(self.concurrency)),
-            ("jam.max_live", overrides.max_live.or(self.max_live)),
+            ("concurrency", overrides.concurrency.or(self.concurrency)),
+            ("max_live", overrides.max_live.or(self.max_live)),
         ] {
             if n == Some(0) {
                 return Err(invalid(key, "must be at least 1"));
             }
         }
-        for (key, n, min, max) in [
-            ("jam.max_depth", overrides.max_depth.unwrap_or(self.max_depth), 1, JAM_MAX_DEPTH),
-            ("jam.digest_items", overrides.digest_items.unwrap_or(self.digest_items), 1, 50),
-            ("jam.first_prompt_titles", overrides.first_prompt_titles.unwrap_or(self.first_prompt_titles), 0, 100),
-        ] {
-            if !(min..=max).contains(&n) {
-                return Err(invalid(key, format!("must be between {min} and {max}")));
-            }
-        }
-        Ok(())
+        check_range("max_depth", overrides.max_depth.unwrap_or(self.max_depth), 1..=JAM_MAX_DEPTH)?;
+        check_range("digest_items", overrides.digest_items.unwrap_or(self.digest_items), 1..=50)?;
+        check_range("first_prompt_titles", overrides.first_prompt_titles.unwrap_or(self.first_prompt_titles), 0..=100)
     }
 }
 
