@@ -13,7 +13,7 @@ use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SessionMode, Value as V, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{Node, NodeId};
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
@@ -383,13 +383,11 @@ struct OrdinaryFork<'a> {
 impl<'a> OrdinaryFork<'a> {
     fn read(dom: &'a Dom) -> Result<Option<Self>> {
         let Some(value) = dom.root().and_then(|root| root.attr(ORDINARY_FORK_ATTR)) else { return Ok(None) };
-        if let Some([source, cursor]) = value.as_list()
-            && let (Some(source), Some(cursor)) = (source.as_str(), cursor.as_str())
-            && !source.is_empty()
-        {
-            return Ok(Some(Self { source, cursor: (!cursor.is_empty()).then_some(cursor) }));
+        match value.as_list() {
+            Some([V::Str(source), V::Str(cursor)]) if !source.is_empty() =>
+                Ok(Some(Self { source, cursor: (!cursor.is_empty()).then_some(cursor) })),
+            _ => fail(Errc::Parse, "Invalid Claude fork lineage"),
         }
-        fail(Errc::Parse, "Invalid Claude fork lineage")
     }
 
     fn pending(&self, dom: &Dom) -> Result<bool> {
@@ -410,18 +408,22 @@ impl<'a> OrdinaryFork<'a> {
         args
     }
 
+    fn drafts(&self, dom: &Dom, root: &Node) -> Result<Vec<Draft>> {
+        let owner = root.str_attr(attr::ID).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork identity"))?;
+        let mut drafts = vec![self.record(root.id), Draft::set(root.id, FORK_OWNER_ATTR, owner)];
+        drafts.extend([attr::NATIVE_ID, RECOVERY_FORK_ATTR, REWIND_RESET_ATTR, RESUME_AT_ATTR].into_iter()
+            .filter(|key| root.attr(key).is_some()).map(|key| Draft::clear(root.id, key)));
+        drafts.extend(fork_todos(dom, root.id));
+        Ok(drafts)
+    }
+
     fn from_prefix(dom: &'a Dom) -> Result<Self> {
         if let Some(fork) = Self::read(dom)? && fork.pending(dom)? { return Ok(fork) }
         let source = dom.root().and_then(|root| root.str_attr(attr::NATIVE_ID))
             .ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the session has no Claude Code session id"))?;
-        let cursor = dom.iter().filter(|node| confirmed_message(node)).filter_map(|node| {
-            let id = match node.kind {
-                ElementKind::Message => node.str_attr(attr::ID),
-                ElementKind::Call | ElementKind::Result => node.str_attr(UUID_ATTR),
-                _ => None,
-            }?;
-            Some((cursor_order(node), id))
-        }).max_by_key(|(order, _)| *order).map(|(_, id)| id);
+        let cursor = dom.iter().filter(|node| confirmed_message(node))
+            .filter_map(|node| native_cursor(node).map(|id| (cursor_order(node), id)))
+            .max_by_key(|(order, _)| *order).map(|(_, id)| id);
         Ok(Self { source, cursor })
     }
 }
@@ -450,6 +452,14 @@ fn resume_cursor(dom: &Dom) -> Option<&str> {
     dom.root()?.str_attr(RESUME_AT_ATTR).filter(|cursor| uuid::Uuid::parse_str(cursor).is_ok())
 }
 
+fn native_cursor(node: &Node) -> Option<&str> {
+    match node.kind {
+        ElementKind::Message => node.str_attr(attr::ID),
+        ElementKind::Call | ElementKind::Result => node.str_attr(UUID_ATTR),
+        _ => None,
+    }
+}
+
 fn rewind_checkpoint(prefix: &Dom) -> Option<(Uuid, Uuid)> {
     let root = prefix.root()?;
     let source = Uuid::parse_str(root.str_attr(attr::NATIVE_ID)?).ok()?;
@@ -462,11 +472,7 @@ fn rewind_checkpoint(prefix: &Dom) -> Option<(Uuid, Uuid)> {
         ElementKind::Call | ElementKind::Result => true,
         _ => false,
     }).max_by_key(|node| cursor_order(node))?;
-    let cursor = match node.kind {
-        ElementKind::Message => node.str_attr(attr::ID)?,
-        _ => node.str_attr(UUID_ATTR)?,
-    };
-    Some((source, Uuid::parse_str(cursor).ok()?))
+    Some((source, Uuid::parse_str(native_cursor(node)?).ok()?))
 }
 
 #[async_trait]
@@ -594,28 +600,21 @@ impl Adapter for ClaudeAdapter {
 
     fn prepare_fork(&self, dom: &Dom) -> Result<Vec<Draft>> {
         let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork root"))?;
-        let fork = OrdinaryFork::from_prefix(dom)?;
-        let owner = root.str_attr(attr::ID).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "Missing Claude fork identity"))?;
-        let mut drafts = vec![fork.record(root.id), Draft::set(root.id, FORK_OWNER_ATTR, owner)];
-        drafts.extend([attr::NATIVE_ID, RECOVERY_FORK_ATTR, REWIND_RESET_ATTR, RESUME_AT_ATTR].into_iter()
-            .filter(|key| root.attr(key).is_some()).map(|key| Draft::clear(root.id, key)));
-        drafts.extend(fork_todos(dom, root.id));
-        Ok(drafts)
+        OrdinaryFork::from_prefix(dom)?.drafts(dom, root)
     }
 
     async fn fork(&self, mut config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         target::inherit(&mut config, dom)?;
         let fork = OrdinaryFork::from_prefix(dom)?;
         let mut staged_todos = None;
-        if dom.root().is_some_and(|root| root.attr(attr::NATIVE_ID).is_some()) {
+        if let Some(root) = dom.root().filter(|root| root.attr(attr::NATIVE_ID).is_some()) {
             let writer = DomWriter::new(&*sink);
-            let mut todos = Vec::new();
-            for draft in self.prepare_fork(dom)? {
+            let todos = staged_todos.insert(Vec::new());
+            for draft in fork.drafts(dom, root)? {
                 let inserts_todo = matches!(&draft, Draft::Insert { kind: ElementKind::Todo, .. });
                 let node = writer.commit(draft)?;
                 if inserts_todo { todos.push(node); }
             }
-            staged_todos = Some(todos);
         }
         let mut mapper = Mapper::attach(sink, dom)?.expect_fork_init(fork.source);
         if let Some(todos) = staged_todos { mapper.use_fork_todos(todos); }
