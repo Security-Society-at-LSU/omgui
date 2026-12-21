@@ -51,13 +51,11 @@ impl ToolScope {
                         && root.attr(attr::DELEGATED_ACCESS).is_none()
                 })
             }));
-            if !session_matches || current != self.policy || !binding.is_some_and(|binding| {
-                binding.harness() == self.harness && binding.state() != SessionState::Closed
-            }) {
-                return Err(omgui_util_api::error::err(Errc::PermissionDenied,
-                    "Workspace tools no longer match the session or project settings. Reconnect this session to refresh them."));
-            }
-            Ok(())
+            let stale = !session_matches || current != self.policy || binding.is_none_or(|binding| {
+                binding.harness() != self.harness || binding.state() == SessionState::Closed
+            });
+            Errc::PermissionDenied.reject_if(stale,
+                "Workspace tools no longer match the session or project settings. Reconnect this session to refresh them.")
         }).await.map_err(omgui_task::join_error)?
     }
 }

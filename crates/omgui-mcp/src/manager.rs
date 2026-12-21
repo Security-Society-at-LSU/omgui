@@ -271,7 +271,7 @@ impl Manager {
             .collect()
     }
 
-    pub(crate) fn catalog<R>(&self, project: impl Fn(&ServerSpec, Status, Arc<[Tool]>) -> R) -> Vec<R> {
+    pub fn catalog<R>(&self, project: impl Fn(&ServerSpec, Status, Arc<[Tool]>) -> R) -> Vec<R> {
         self.inner.servers.locked().values().map(|entry| {
             let tools = entry.shared.tools.locked().clone();
             let status = entry.shared.status.borrow().clone();

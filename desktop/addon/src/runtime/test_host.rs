@@ -12,11 +12,6 @@ pub fn seed_history(dir: &str) -> std::path::PathBuf {
     journal
 }
 
-#[cfg(test)]
-pub fn sessions(library: Arc<omgui_session::library::Library>, data: PathBuf, node: String) -> AppHandle {
-    Arc::new(Application::new(library, data, node))
-}
-
 pub async fn install_local(dir: &str, identity: &NodeIdentity) -> AppHandle {
     let lease = Lease::acquire(dir.into()).await.unwrap();
     let key = identity.public_key();

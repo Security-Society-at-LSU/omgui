@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
 use crate::runtime::Lease;
-use omgui_napi::{Operation, blocking, invalid, operation_error};
+use omgui_napi::{Operation, blocking, invalid, invalid_if, operation_error};
 use crate::tool_actions::Tools;
 
 const ROW_CHARS: usize = 160;
@@ -62,14 +62,8 @@ struct HostPublication {
 
 struct SessionEndpoint {
     id: u64,
+    _cleanup: omgui_task::OwnedTask,
     _host: HttpHost,
-    cleanup: tokio::task::AbortHandle,
-}
-
-impl Drop for SessionEndpoint {
-    fn drop(&mut self) {
-        self.cleanup.abort();
-    }
 }
 
 pub struct SessionToolsLaunch {
@@ -238,8 +232,7 @@ impl Runtime {
             loop {
                 match events.recv().await {
                     Ok(AppEvent::Closed { session }) if session == cleanup_session => break,
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 }
             }
@@ -247,7 +240,7 @@ impl Runtime {
                 runtime.remove_endpoint(&cleanup_session, id);
             }
         });
-        endpoints.insert(session.to_owned(), SessionEndpoint { id, _host: host, cleanup: cleanup.abort_handle() });
+        endpoints.insert(session.to_owned(), SessionEndpoint { id, _host: host, _cleanup: omgui_task::OwnedTask::new(cleanup) });
         Ok((spec, SessionToolsLaunch { runtime: Arc::clone(self), session: session.to_owned(), id, committed: false }))
     }
 
@@ -278,7 +271,7 @@ fn encode<T: Serialize>(value: T) -> Result<String> {
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
-    if json.len() > MAX_REQUEST { return Err(invalid("Tools request is too large")); }
+    invalid_if(json.len() > MAX_REQUEST, "Tools request is too large")?;
     serde_json::from_str(json).map_err(|e| invalid(format!("Invalid tools request: {e}")))
 }
 
@@ -419,29 +412,30 @@ fn peers<'a>(issued: &[IssuedRecord], servers: &'a [ServerRow], hosts: &BTreeMap
         }
     }
     scopes.into_iter().map(|(key, (name, scopes))| {
-        let may = |action: Right, resource: &dyn Fn(&Resource) -> bool| scopes.iter().any(|scope| scope.actions.contains(&action) && resource(&scope.resource));
-        let may_ssh = |action: Right, host: &str| scopes.iter().any(|scope| scope.actions.contains(&action)
-            && matches!(&scope.resource, Resource::Ssh { host: granted } if granted.as_str() == host));
-        let builtin = may(Right::Drive, &|resource| matches!(resource, Resource::Session { .. } | Resource::Prompt { .. } | Resource::Project { .. } | Resource::FutureSessions { .. }));
-        let tools = servers.iter().filter(|_| builtin).flat_map(|server| server.tools.iter().map(move |tool| (server, tool))).filter(|(server, tool)| {
-            if server.name == omgui_remote::SERVER_NAME {
-                hosts.iter().any(|(host, policy)| {
-                    let paths = !policy.allowed_paths.is_empty();
-                    if tool.name == omgui_remote::REMOTE_BASH {
-                        policy.commands && !policy.read_only && may_ssh(Right::Exec, host)
-                    } else if tool.name == omgui_remote::REMOTE_FILE {
-                        paths && (may_ssh(Right::Read, host) || (!policy.read_only && may_ssh(Right::Write, host)))
-                    } else {
-                        false
-                    }
-                })
-            } else if tool.name.starts_with(SURFACE_TOOL) {
-                let action = if tool.name == "surface_screenshot" { Right::View } else { Right::Drive };
-                let prefix = format!("surface://{}/", server.name);
-                may(action, &|resource| matches!(resource, Resource::Surface { uri } if uri.starts_with(&prefix)))
-            } else { true }
-        });
-        let tools = tools.map(|(server, tool)| (server.name.as_str(), tool.name.as_str())).collect();
+        let builtin = scopes.iter().any(|scope| scope.actions.contains(&Right::Drive)
+            && matches!(scope.resource, Resource::Session { .. } | Resource::Prompt { .. } | Resource::Project { .. } | Resource::FutureSessions { .. }));
+        let mut tools = Vec::new();
+        for server in servers.iter().filter(|_| builtin) {
+            for tool in &server.tools {
+                let allowed = if server.name == omgui_remote::SERVER_NAME {
+                    scopes.iter().any(|scope| {
+                        let Resource::Ssh { host } = &scope.resource else { return false };
+                        let Some(policy) = hosts.get(host) else { return false };
+                        match tool.name.as_str() {
+                            omgui_remote::REMOTE_BASH => policy.commands && !policy.read_only && scope.actions.contains(&Right::Exec),
+                            omgui_remote::REMOTE_FILE => !policy.allowed_paths.is_empty()
+                                && (scope.actions.contains(&Right::Read) || (!policy.read_only && scope.actions.contains(&Right::Write))),
+                            _ => false,
+                        }
+                    })
+                } else if tool.name.starts_with(SURFACE_TOOL) {
+                    let action = if tool.name == "surface_screenshot" { Right::View } else { Right::Drive };
+                    scopes.iter().any(|scope| scope.actions.contains(&action) && matches!(&scope.resource, Resource::Surface { uri }
+                        if uri.strip_prefix("surface://").and_then(|rest| rest.strip_prefix(server.name.as_str())).is_some_and(|path| path.starts_with('/'))))
+                } else { true };
+                if allowed { tools.push((server.name.as_str(), tool.name.as_str())); }
+            }
+        }
         PeerRow { key, name, builtin, tools }
     }).collect()
 }
@@ -472,34 +466,27 @@ fn load_omp_tools(runtime: &Arc<Runtime>, config: &Config, data_dir: &Path) {
     });
 }
 
-fn harness_group(runtime: &Runtime, settings: &ProjectTools, harness: Option<&str>) -> Group<'static> {
+fn builtin_catalog(runtime: &Runtime, settings: &ProjectTools, harness: Option<&str>) -> (Group<'static>, Vec<ServerRow>) {
+    let state = runtime.omp_tools.locked();
+    let listing = match &*state {
+        OmpTools::Ready(_, result) => Some(result.as_deref()),
+        _ => None,
+    };
     let title = harness.map_or_else(|| "Harness tools".to_owned(), |id| format!("Harness tools · {}", harness_label(id)));
     let (tools, note) = match harness {
         None => (Vec::new(), Some("No harness is available".to_owned())),
-        Some(OMP) => match &*runtime.omp_tools.locked() {
-            OmpTools::Ready(_, Ok(tools)) => (tools.iter().map(|(name, about)| tool_row(settings, "", name.clone(), about.clone())).collect(), None),
-            OmpTools::Ready(_, Err(error)) => (Vec::new(), Some(format!("Can't read omp's tools: {error}"))),
+        Some(OMP) => match listing {
+            Some(Ok(tools)) => (tools.iter().map(|(name, about)| tool_row(settings, "", name.clone(), about.clone())).collect(), None),
+            Some(Err(error)) => (Vec::new(), Some(format!("Can't read omp's tools: {error}"))),
             _ => (Vec::new(), Some("Reading omp's tools…".to_owned())),
         },
         Some(id) => (Vec::new(), Some(format!("{} doesn't report its built in tools to the app", harness_label(id)))),
     };
-    Group { key: "harness", title, tools, note }
-}
-
-fn hosted_servers(runtime: &Runtime, settings: &ProjectTools) -> Vec<ServerRow> {
-    const BRIDGE_NOTE: Option<&str> = Some("Desktop sessions don't use this bridge.");
-    let remote = omgui_remote::TOOL_DESCRIPTIONS.into_iter()
-        .map(|(name, about)| tool_row(settings, omgui_remote::SERVER_NAME, name.to_owned(), first_line(about, ROW_CHARS))).collect();
-    let (status, error) = match runtime.remote.get() {
-        Some(Ok(_)) => ("running", None),
-        Some(Err(error)) => ("error", Some(error.clone())),
-        None => ("stopped", None),
-    };
-    let state = runtime.omp_tools.locked();
-    let (omp_status, omp_error, described) = match &*state {
-        OmpTools::Ready(_, Ok(tools)) => ("running", None, tools.as_slice()),
-        OmpTools::Ready(_, Err(error)) => ("error", Some(error.clone()), Default::default()),
-        _ => ("stopped", None, Default::default()),
+    let group = Group { key: "harness", title, tools, note };
+    let (omp_status, omp_error, described) = match listing {
+        Some(Ok(tools)) => ("running", None, tools),
+        Some(Err(error)) => ("error", Some(error.clone()), Default::default()),
+        None => ("stopped", None, Default::default()),
     };
     let bridge = omgui_mcp::bridge::SERVER_NAME;
     let omp_tools = omgui_mcp::bridge::DEFAULT_TOOLS.iter().map(|name| {
@@ -507,14 +494,22 @@ fn hosted_servers(runtime: &Runtime, settings: &ProjectTools) -> Vec<ServerRow> 
         tool_row(settings, bridge, (*name).to_owned(), about)
     }).collect();
     drop(state);
-    vec![
+    let remote = omgui_remote::TOOL_DESCRIPTIONS.into_iter()
+        .map(|(name, about)| tool_row(settings, omgui_remote::SERVER_NAME, name.to_owned(), first_line(about, ROW_CHARS))).collect();
+    let (status, error) = match runtime.remote.get() {
+        Some(Ok(_)) => ("running", None),
+        Some(Err(error)) => ("error", Some(error.clone())),
+        None => ("stopped", None),
+    };
+    let servers = vec![
         ServerRow {
             name: omgui_remote::SERVER_NAME.to_owned(), transport: String::new(), status, error, hosted: true, surface: false,
             note: Some("Served to sessions that can take remote tools; every call still follows the host's limits and asks you."),
             tools: remote,
         },
-        ServerRow { name: bridge.to_owned(), transport: "omgui-bridge omp-bridge".to_owned(), status: omp_status, error: omp_error, hosted: true, surface: false, note: BRIDGE_NOTE, tools: omp_tools },
-    ]
+        ServerRow { name: bridge.to_owned(), transport: "omgui-bridge omp-bridge".to_owned(), status: omp_status, error: omp_error, hosted: true, surface: false, note: Some("Desktop sessions don't use this bridge."), tools: omp_tools },
+    ];
+    (group, servers)
 }
 
 fn issued_grants(data_dir: &Path) -> std::result::Result<Vec<IssuedRecord>, String> {
@@ -529,12 +524,11 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
     let lease = Lease::acquire(data_dir).await?;
     let runtime = lease.tools();
     let registry = runtime.mcp_registry(lease.data_dir()).await;
-    if harness.as_deref() == Some(OMP) {
-        let config = load_config(lease.data_dir())?;
-        load_omp_tools(&runtime, &config, lease.data_dir());
-    }
     blocking(move || {
         let mut config = load_config(lease.data_dir())?;
+        if harness.as_deref() == Some(OMP) {
+            load_omp_tools(&runtime, &config, lease.data_dir());
+        }
         let project = tool_project(&lease, &config, project)?;
         let settings = config.projects.remove(&project).unwrap_or_default();
         let mut projects: BTreeSet<_> = config.projects.into_keys().collect();
@@ -544,27 +538,25 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
         projects.insert(project.clone());
         projects.remove("");
         let statuses = runtime.sandbox_statuses(&config.sandbox);
+        let (harness, mut servers) = builtin_catalog(&runtime, &settings, harness.as_deref());
         let groups = [
-            harness_group(&runtime, &settings, harness.as_deref()),
+            harness,
             Group { key: "app", title: "App tools".to_owned(), tools: vec![sandbox_tool(&settings, statuses.as_deref().unwrap_or_default())], note: None },
         ];
-        let mut servers = hosted_servers(&runtime, &settings);
-        let servers_error = match registry {
-            Ok(registry) => {
-                servers.extend(registry.manager().view(&omgui_mcp::allow_all).into_iter().map(|view| {
-                    let (status, error) = status(view.status);
-                    let name = view.spec.name;
-                    ServerRow {
-                        surface: view.tools.iter().any(|tool| tool.tool.name.starts_with(SURFACE_TOOL)),
-                        tools: view.tools.iter().map(|tool| tool_row(&settings, &name, tool.tool.name.to_string(),
-                            first_line(tool.tool.description.as_deref().unwrap_or_default(), ROW_CHARS))).collect(),
-                        transport: transport_label(&view.spec.transport), status, error, hosted: false, note: None, name,
-                    }
-                }));
-                None
-            }
-            Err(error) => Some(error),
-        };
+        let servers_error = registry.inspect(|registry| {
+            let catalog = registry.manager().catalog(|spec, status, tools| {
+                (spec.name.clone(), transport_label(&spec.transport), status, tools)
+            });
+            servers.extend(catalog.into_iter().map(|(name, transport, state, entries)| {
+                let (status, error) = status(state);
+                let tools: Vec<_> = entries.iter().map(|tool| tool_row(&settings, &name, tool.name.to_string(),
+                    first_line(tool.description.as_deref().unwrap_or_default(), ROW_CHARS))).collect();
+                ServerRow {
+                    surface: tools.iter().any(|tool| tool.name.starts_with(SURFACE_TOOL)),
+                    tools, transport, status, error, hosted: false, note: None, name,
+                }
+            }));
+        }).err();
         let (peers, peers_error) = match issued_grants(lease.data_dir()) {
             Ok(issued) => (peers(&issued, &servers, &config.remote_hosts, omgui_util_api::time::now_ms()), None),
             Err(error) => (Vec::new(), Some(format!("Can't read the grants: {error}"))),
@@ -664,11 +656,11 @@ pub(crate) async fn tools_add_server(data_dir: String, form: String, apply: bool
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ImportRow { index: usize, app: &'static str, file: String, name: String, exists: bool }
+struct ImportRow<'a> { index: usize, app: &'static str, file: std::borrow::Cow<'a, str>, name: &'a str, exists: bool }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Scanned { scan: u64, entries: Vec<ImportRow>, errors: Vec<String> }
+struct Scanned<'a> { scan: u64, entries: Vec<ImportRow<'a>>, errors: Vec<String> }
 
 fn app_label(app: import::App) -> &'static str {
     match app { import::App::Claude => ".claude", import::App::Cursor => ".cursor", import::App::Codex => ".codex" }
@@ -683,17 +675,20 @@ pub(crate) async fn tools_import_scan(data_dir: String, project: String) -> Resu
     let (found, errors) = blocking(move || {
         let home = omgui_exec::paths::home().ok_or_else(|| Error::from_reason("Can't find the home folder"))?;
         let project = if project.is_empty() { None } else { project_folder(&lease, &project)?.filter(|folder| folder != &home) };
-        let (found, errors) = import::scan(&import::defaults(&home, project.as_deref()));
+        let (mut found, errors) = import::scan(&import::defaults(&home, project.as_deref()));
         let mut notes: Vec<String> = errors.iter().map(|error| format!("{}: {}", error.file.display(), error.message)).collect();
-        notes.extend(found.iter().filter_map(|entry| entry.spec.as_ref().err().map(|reason| format!("{} in {}: {reason}", entry.name, entry.file.display()))));
-        Ok((found.into_iter().filter(|entry| entry.spec.is_ok()).collect::<Vec<_>>(), notes))
+        found.retain(|entry| entry.spec.as_ref().inspect_err(|reason| {
+            notes.push(format!("{} in {}: {reason}", entry.name, entry.file.display()));
+        }).is_ok());
+        Ok((found, notes))
     }).await?;
     let scan = runtime.next();
     let entries = found.iter().enumerate().map(|(index, entry)| ImportRow {
-        index, app: app_label(entry.app), file: entry.file.display().to_string(), name: entry.name.clone(), exists: names.contains(&entry.name),
+        index, app: app_label(entry.app), file: entry.file.to_string_lossy(), name: &entry.name, exists: names.contains(&entry.name),
     }).collect();
+    let view = encode(Scanned { scan, entries, errors });
     *runtime.imports.locked() = Some((scan, found));
-    encode(Scanned { scan, entries, errors })
+    view
 }
 
 #[derive(Serialize)]
@@ -813,7 +808,7 @@ pub(crate) async fn tools_import_ssh_hosts(data_dir: String) -> Result<String> {
     }).await
 }
 
-fn valid_alias(alias: &str) -> Result<()> { if word(alias, 255) { Ok(()) } else { Err(invalid("Invalid host alias")) } }
+fn valid_alias(alias: &str) -> Result<()> { invalid_if(!word(alias, 255), "Invalid host alias") }
 
 #[napi]
 pub(crate) async fn tools_remove_host(data_dir: String, alias: String) -> Result<()> {
@@ -903,10 +898,9 @@ pub(crate) async fn tools_answer_host_prompt(data_dir: String, id: String, value
     let id: u64 = id.parse().ok().filter(|id| *id > 0).ok_or_else(|| invalid("Invalid host question"))?;
     if value != host_prompts::TRUST && value != host_prompts::REJECT { return Err(invalid("Invalid host question answer")); }
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.application().ok_or_else(|| Error::from_reason("This host question is no longer waiting"))?;
-    if !app.pending_host_prompts().iter().any(|entry| entry.id == id && matches!(&entry.prompt, Prompt::HostKey(_))) {
-        return Err(Error::from_reason("This host question is no longer waiting"));
-    }
+    let app = lease.application().filter(|app| app.pending_host_prompts().iter()
+        .any(|entry| entry.id == id && matches!(&entry.prompt, Prompt::HostKey(_))))
+        .ok_or_else(|| Error::from_reason("This host question is no longer waiting"))?;
     app.answer_host_prompt(id, &value).await.operation("Answer host question")
 }
 
@@ -1014,7 +1008,7 @@ fn find_plugin(listings: &Listings, id: &'static str, cwd: &Path, plugin: &str, 
         .find(|row| row.id == plugin && row.scope.as_deref() == scope).cloned()
 }
 
-fn plugin_text(value: &str) -> Result<()> { if text(value, 1024) { Ok(()) } else { Err(invalid("Invalid plugin name")) } }
+fn plugin_text(value: &str) -> Result<()> { invalid_if(!text(value, 1024), "Invalid plugin name") }
 
 #[napi]
 pub(crate) async fn tools_plugin_details(data_dir: String, harness: String, project: String, plugin: String, scope: Option<String>) -> Result<String> {
@@ -1061,9 +1055,8 @@ pub(crate) async fn tools_plugin_preview(data_dir: String, project: String, acti
     let lease = Lease::acquire(data_dir).await?;
     let runtime = lease.tools();
     if runtime.running.load(Ordering::Acquire) { return Err(Error::from_reason("Another plugin action is running")); }
-    if project.is_empty() && matches!(action.scope.as_deref(), Some("project" | "local")) {
-        return Err(invalid("Choose a project before planning a project-scoped action."));
-    }
+    invalid_if(project.is_empty() && matches!(action.scope.as_deref(), Some("project" | "local")),
+        "Choose a project before planning a project-scoped action.")?;
     let runtime_for_preview = runtime.clone();
     let (project, preview) = blocking(move || {
         let cwd = plugin_cwd(&lease, &project)?;

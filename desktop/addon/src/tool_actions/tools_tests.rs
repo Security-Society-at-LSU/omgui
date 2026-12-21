@@ -235,15 +235,21 @@ fn host_cards_show_only_host_key_questions_and_offer_only_trust_or_reject() {
 fn peers_see_only_tools_their_live_grants_cover() {
     let drive = Scope::new(Resource::Session { id: "s".into() }, [Right::Drive]).unwrap();
     let read_build = Scope::new(Resource::Ssh { host: "build".into() }, [Right::Read]).unwrap();
+    let screenshot = Scope::new(Resource::Surface { uri: "surface://docs/1".into() }, [Right::View]).unwrap();
     let issued = [
         record(1, vec![drive.clone(), read_build], None, None),
+        record(1, vec![screenshot], None, None),
         record(2, vec![drive.clone()], Some(5), None),
         record(3, vec![drive], None, Some(1)),
     ];
-    let servers = [server(omgui_remote::SERVER_NAME, &[omgui_remote::REMOTE_BASH, omgui_remote::REMOTE_FILE]), server("git", &["status"])];
-    let hosts = BTreeMap::from([("build".to_owned(), RemoteHost {
-        host: "build".into(), user: None, port: None, proxy_jump: None, allowed_paths: vec!["/srv".into()], read_only: true, commands: false, auto_approve: false,
-    })]);
+    let servers = [
+        server(omgui_remote::SERVER_NAME, &[omgui_remote::REMOTE_BASH, omgui_remote::REMOTE_FILE]),
+        server("git", &["status"]),
+        server("doc", &["surface_screenshot"]),
+        server("docs", &["surface_screenshot", "surface_click"]),
+    ];
+    let build = RemoteHost { allowed_paths: vec!["/srv".into()], ..omgui_remote::remote_host("build".into()) };
+    let hosts = BTreeMap::from([("build".to_owned(), build)]);
     let peers = peers(&issued, &servers, &hosts, 10);
     assert_eq!(peers.len(), 1, "expired and revoked grants don't count");
     assert!(peers[0].builtin);
@@ -251,6 +257,7 @@ fn peers_see_only_tools_their_live_grants_cover() {
     assert_eq!(peers[0].tools, [
         (omgui_remote::SERVER_NAME, omgui_remote::REMOTE_FILE),
         ("git", "status"),
+        ("docs", "surface_screenshot"),
     ]);
 }
 
@@ -262,10 +269,12 @@ fn peer_remote_tool_visibility_follows_host_policy() {
         let drive = Scope::new(Resource::Session { id: "s".into() }, [Right::Drive]).unwrap();
         let ssh = Scope::new(Resource::Ssh { host: host.into() }, actions.iter().copied()).unwrap();
         let issued = [record(1, vec![drive, ssh], None, None)];
-        let hosts = BTreeMap::from([(host.to_owned(), RemoteHost {
-            host: "build.invalid".into(), user: None, port: None, proxy_jump: None,
-            allowed_paths: paths.iter().map(|path| (*path).to_owned()).collect(), read_only, commands, auto_approve: false,
-        })]);
+        let mut build = omgui_remote::remote_host("build.invalid".into());
+        build.allowed_paths = paths.iter().map(|path| (*path).to_owned()).collect();
+        build.read_only = read_only;
+        build.commands = commands;
+        let unrelated = RemoteHost { allowed_paths: vec!["/".into()], read_only: false, commands: true, ..omgui_remote::remote_host("other".into()) };
+        let hosts = BTreeMap::from([(host.to_owned(), build), ("other".into(), unrelated)]);
         let rows = peers(&issued, &servers, &hosts, 10);
         let visible = |tool: &str| rows[0].tools.iter().any(|(server, name)| *server == omgui_remote::SERVER_NAME && *name == tool);
         assert_eq!((visible(omgui_remote::REMOTE_BASH), visible(omgui_remote::REMOTE_FILE)), (bash, file),
