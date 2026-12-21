@@ -9,7 +9,7 @@ pub enum AudioCommand {
     MuteLive(bool),
 }
 
-pub type AudioRequest = std::pin::Pin<Box<dyn std::future::Future<Output = Result<AudioResponse>> + Send>>;
+pub type AudioRequest = crate::BoxFuture<Result<AudioResponse>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AudioResponse {

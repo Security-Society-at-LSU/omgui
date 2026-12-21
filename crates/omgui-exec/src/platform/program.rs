@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 pub(crate) fn git_sh() -> Option<PathBuf> {
-    let near_git = crate::program::which("git").map(|git| git.ancestors().skip(1).take(3).map(Path::to_path_buf).collect::<Vec<_>>()).unwrap_or_default();
-    let installs = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"].into_iter()
+    if let Some(sh) = crate::program::which("git").and_then(|git| git.ancestors().skip(1).take(3).find_map(sh_in_git_root)) {
+        return Some(sh);
+    }
+    let mut installs = ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"].into_iter()
         .filter_map(std::env::var_os).map(|dir| PathBuf::from(dir).join("Git"))
         .chain(std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs").join("Git")));
-    near_git.into_iter().chain(installs).find_map(|root| sh_in_git_root(&root))
+    installs.find_map(|root| sh_in_git_root(&root))
 }
 
 #[cfg(windows)]
@@ -27,28 +29,18 @@ pub(crate) fn first_executable(base: &Path, _: Option<&OsStr>, _: bool) -> Optio
 
 #[cfg(windows)]
 pub(crate) fn first_executable(base: &Path, pathext: Option<&OsStr>, searched: bool) -> Option<PathBuf> {
-    let has_ext = base.extension().is_some();
-    if has_ext && is_executable(base) {
-        return Some(base.to_path_buf());
+    if base.extension().is_some() {
+        if is_executable(base) { return Some(base.to_owned()); }
+        if !searched { return None; }
     }
-    if searched || !has_ext {
-        let exts = pathext
-            .map(|p| p.to_string_lossy().into_owned())
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
-        for ext in exts.split(';').map(str::trim).filter(|e| !e.is_empty()) {
-            let mut name = base.as_os_str().to_owned();
-            if !ext.starts_with('.') {
-                name.push(".");
-            }
-            name.push(ext.to_ascii_lowercase());
-            let candidate = PathBuf::from(name);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    let exts = pathext.map(OsStr::to_string_lossy).filter(|p| !p.trim().is_empty());
+    exts.as_deref().unwrap_or(".COM;.EXE;.BAT;.CMD").split(';').map(str::trim).filter(|e| !e.is_empty()).find_map(|ext| {
+        let mut name = base.as_os_str().to_owned();
+        if !ext.starts_with('.') { name.push("."); }
+        name.push(ext.to_ascii_lowercase());
+        let candidate = PathBuf::from(name);
+        is_executable(&candidate).then_some(candidate)
+    })
 }
 
 pub fn is_executable(file: &Path) -> bool {

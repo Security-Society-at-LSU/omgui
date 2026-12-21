@@ -2,9 +2,9 @@ use napi::{Error, Result};
 use napi_derive::napi;
 
 #[cfg(any(target_os = "linux", windows))]
-use omgui_project_files::Root;
-#[cfg(any(target_os = "linux", windows))]
-use std::path::Path;
+use {omgui_project_files::Root, std::io};
+#[cfg(windows)]
+use std::io::Read;
 #[cfg(target_os = "linux")]
 use {
     rustix::fs::{AtFlags, CWD, OFlags, linkat},
@@ -17,21 +17,24 @@ pub struct DiffProjectRoot {
     root: Option<Root>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[napi]
 impl DiffProjectRoot {
-    fn root(&self) -> Result<&Root> {
-        self.root.as_ref().ok_or_else(|| Error::from_reason("The project directory is closed."))
+    #[napi]
+    pub fn close(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        { self.root = None; }
     }
-}
 
-#[cfg(any(target_os = "linux", windows))]
-fn confined<T>(result: std::io::Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::from_reason(format!(
-            "Git metadata and files must be stored inside the project without redirects: {error}"
-        ))),
+    #[cfg(any(target_os = "linux", windows))]
+    fn confined<T>(&self, access: impl FnOnce(&Root) -> io::Result<T>) -> Result<Option<T>> {
+        let root = self.root.as_ref().ok_or_else(|| Error::from_reason("The project directory is closed."))?;
+        match access(root) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::from_reason(format!(
+                "Git metadata and files must be stored inside the project without redirects: {error}"
+            ))),
+        }
     }
 }
 
@@ -40,21 +43,11 @@ fn confined<T>(result: std::io::Result<T>) -> Result<Option<T>> {
 impl DiffProjectRoot {
     #[napi]
     pub fn open(&self, segments: Vec<String>, directory: bool) -> Result<Option<i32>> {
-        let root = self.root()?;
-        confined(if directory {
+        self.confined(|root| if directory {
             root.open_relative(&segments, OFlags::RDONLY | OFlags::DIRECTORY).map(IntoRawFd::into_raw_fd)
         } else {
             root.file(&segments).map(IntoRawFd::into_raw_fd)
         })
-    }
-}
-
-#[napi]
-impl DiffProjectRoot {
-    #[napi]
-    pub fn close(&mut self) {
-        #[cfg(any(target_os = "linux", windows))]
-        { self.root = None; }
     }
 }
 
@@ -71,19 +64,18 @@ pub struct DiffProjectEntry {
 impl DiffProjectRoot {
     #[napi]
     pub fn directory(&self, segments: Vec<String>) -> Result<bool> {
-        Ok(confined(self.root()?.open_relative(&segments, true))?.is_some())
+        Ok(self.confined(|root| root.open_relative(&segments, true))?.is_some())
     }
 
     #[napi]
     pub fn list(&self, segments: Vec<String>, limit: u32) -> Result<Vec<DiffProjectEntry>> {
-        let entries = confined(self.root()?.diff_entries(&segments, limit as usize))?.unwrap_or_default();
+        let entries = self.confined(|root| root.diff_entries(&segments, limit as usize))?.unwrap_or_default();
         Ok(entries.into_iter().map(|(name, directory, link)| DiffProjectEntry { name, directory, link }).collect())
     }
 
     #[napi]
     pub async fn read(&self, segments: Vec<String>, limit: u32) -> Result<Option<napi::bindgen_prelude::Buffer>> {
-        use std::io::Read;
-        let Some(file) = confined(self.root()?.open_relative(&segments, false))? else { return Ok(None) };
+        let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(None) };
         omgui_napi::blocking(move || {
             let mut bytes = Vec::new();
             file.take(u64::from(limit) + 1).read_to_end(&mut bytes)?;
@@ -96,8 +88,7 @@ impl DiffProjectRoot {
 
     #[napi]
     pub async fn snapshot(&self, segments: Vec<String>, target: String, remaining: u32) -> Result<u32> {
-        use std::io::{Read, copy};
-        let Some(file) = confined(self.root()?.open_relative(&segments, false))? else { return Ok(0) };
+        let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(0) };
         omgui_napi::blocking(move || {
             let limit = u64::from(remaining);
             let too_large = || Error::from_reason("This repository exceeds the diff snapshot copy limit.");
@@ -105,7 +96,7 @@ impl DiffProjectRoot {
                 return Err(too_large());
             }
             let mut output = std::fs::File::create_new(target)?;
-            let copied = copy(&mut file.take(limit + 1), &mut output)?;
+            let copied = io::copy(&mut file.take(limit + 1), &mut output)?;
             if copied > limit { return Err(too_large()); }
             Ok(copied as u32)
         }).await
@@ -116,7 +107,7 @@ impl DiffProjectRoot {
 pub fn open_diff_project_root(root: String) -> Result<DiffProjectRoot> {
     #[cfg(any(target_os = "linux", windows))]
     {
-        let root = Root::open(Path::new(&root))
+        let root = Root::open(root.as_ref())
             .map_err(|error| Error::from_reason(format!("Could not open the project without redirects: {error}")))?;
         Ok(DiffProjectRoot { root: Some(root) })
     }

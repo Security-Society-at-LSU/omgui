@@ -1,4 +1,4 @@
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Errc, Result, err, fail};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AccessLevel {
@@ -21,28 +21,20 @@ impl AccessLevel {
     }
 
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "read-only" | "plan" => Ok(Self::ReadOnly),
-            "ask" => Ok(Self::Ask),
-            "edits" => Ok(Self::Edits),
-            "full" => Ok(Self::Full),
-            _ => Err(Error { code: Errc::InvalidArgument, message: "unknown_access_level".into() }),
+        if value == "plan" {
+            return Ok(Self::ReadOnly);
         }
+        Self::ALL.into_iter().find(|level| level.as_str() == value)
+            .ok_or_else(|| err(Errc::InvalidArgument, "unknown_access_level"))
     }
 
     pub fn for_child(self, requested: Option<Self>, supported: &[Self]) -> Result<Self> {
-        let Some(limit) = requested else {
-            return supported.iter().copied().filter(|level| *level <= self).max()
-                .ok_or_else(|| Error { code: Errc::Unsupported, message: "target_access_unsupported".into() });
-        };
-        if limit > self {
-            return Err(Error { code: Errc::InvalidArgument, message: "access_escalation_denied".into() });
+        match requested {
+            Some(level) if level > self => return fail(Errc::InvalidArgument, "access_escalation_denied"),
+            Some(level) => supported.contains(&level).then_some(level),
+            None => supported.iter().copied().filter(|level| *level <= self).max(),
         }
-        if supported.contains(&limit) {
-            Ok(limit)
-        } else {
-            Err(Error { code: Errc::Unsupported, message: "target_access_unsupported".into() })
-        }
+        .ok_or_else(|| err(Errc::Unsupported, "target_access_unsupported"))
     }
 
     pub fn can_cancel(self, subtree: impl IntoIterator<Item = Self>) -> bool {

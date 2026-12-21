@@ -1,5 +1,6 @@
 use crate::{Package, Problems, names::Names};
 use proc_macro2::Span;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
@@ -7,12 +8,14 @@ use syn::visit::{self, Visit};
 use syn::{Expr, Item, Lit, Meta, TraitItem, UseTree, Visibility};
 
 pub fn check(package: &Package, path: &Path, problems: &mut Problems) {
-    Checker { package, problems, scopes: Vec::new(), sources: Vec::new(), generics: Vec::new() }
+    let roots = package.dependencies.iter().filter(|dep| dep.kind.is_none())
+        .map(|dep| dep.rename.as_ref().unwrap_or(&dep.name).replace('-', "_")).collect();
+    Checker { roots, problems, scopes: Vec::new(), sources: Vec::new(), generics: Vec::new() }
         .file(path, path.parent().unwrap());
 }
 
 struct Checker<'a> {
-    package: &'a Package,
+    roots: HashSet<String>,
     problems: &'a mut Problems,
     scopes: Vec<Names>,
     generics: Vec<syn::Ident>,
@@ -35,12 +38,11 @@ impl Checker<'_> {
     }
 
     fn module(&mut self, items: &[Item], directory: &Path, attr_dir: &Path) {
-        self.scopes.push(Names::new(self.package, items));
+        self.scopes.push(Names::new(items));
         for item in items {
             let Item::Mod(module) = item else {
-                let count = self.generics.len();
                 self.visit_item(item);
-                self.generics.truncate(count);
+                self.generics.clear();
                 continue;
             };
             if let Some(token) = module.unsafety {
@@ -49,15 +51,10 @@ impl Checker<'_> {
             let name = module.ident.to_string();
             let child = directory.join(name.trim_start_matches("r#"));
             let custom = module.attrs.iter().find_map(|attr| {
-                if attr.path().is_ident("path")
-                    && let Meta::NameValue(value) = &attr.meta
-                    && let Expr::Lit(expr) = &value.value
-                    && let Lit::Str(path) = &expr.lit
-                {
-                    Some(attr_dir.join(path.value()))
-                } else {
-                    None
-                }
+                let Meta::NameValue(value) = &attr.meta else { return None };
+                let Expr::Lit(expr) = &value.value else { return None };
+                let Lit::Str(path) = &expr.lit else { return None };
+                value.path.is_ident("path").then(|| attr_dir.join(path.value()))
             });
             if let Some((_, items)) = &module.content {
                 let dir = custom.as_ref().unwrap_or(&child);
@@ -73,20 +70,16 @@ impl Checker<'_> {
         self.scopes.pop();
     }
 
-    fn reject(&mut self, span: Span, message: &str) {
+    fn reject(&mut self, span: Span, message: impl Into<String>) {
         self.problems.report(self.sources.last().unwrap(), span.start().line, message);
     }
 
     fn check_path(&mut self, path: &syn::Path) {
         let root = &path.segments[0].ident;
-        if self.generics.contains(root) {
-            return;
-        }
-        let names = self.scopes.last().unwrap();
-        let name = names.resolve(path);
-        if !names.known(&name) {
-            self.problems.report(self.sources.last().unwrap(), root.span().start().line,
-                format!("type path {name} is outside this crate and its declared dependencies"));
+        if !self.generics.contains(root)
+            && let Some(name) = self.scopes.last().unwrap().unknown_path(path, &self.roots)
+        {
+            self.reject(root.span(), format!("type path {name} is outside this crate and its declared dependencies"));
         }
     }
 
@@ -107,14 +100,13 @@ impl Checker<'_> {
 impl<'ast> Visit<'ast> for Checker<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         let message = match item {
-            Item::Struct(_) | Item::Enum(_) | Item::Type(_) | Item::Const(_) => return visit::visit_item(self, item),
             Item::Trait(t) if t.unsafety.is_some() => "unsafe traits are forbidden",
-            Item::Trait(_) => return visit::visit_item(self, item),
             Item::Use(i) if !matches!(i.vis, Visibility::Public(_)) => return,
             Item::Use(i) if i.leading_colon.is_none() && self.local(&i.tree, self.scopes.len() - 1) => return,
             Item::Use(_) => "pub use must re-export a declaration from this crate",
             Item::Impl(block) if block.unsafety.is_some() => "unsafe impls are forbidden",
-            Item::Fn(_) | Item::Impl(_) => return visit::visit_item(self, item),
+            Item::Struct(_) | Item::Enum(_) | Item::Type(_) | Item::Const(_)
+            | Item::Trait(_) | Item::Fn(_) | Item::Impl(_) => return visit::visit_item(self, item),
             Item::Static(_) => "static items are forbidden",
             Item::ForeignMod(_) | Item::ExternCrate(_) => "extern items are forbidden",
             Item::Macro(item) if item.mac.path.is_ident("include") => "include! is forbidden",
@@ -137,7 +129,7 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     }
 
     fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
-        if ty.qself.is_none() || ty.qself.as_ref().is_some_and(|q| q.position > 0) {
+        if ty.qself.as_ref().is_none_or(|q| q.position > 0) {
             self.check_path(&ty.path);
         }
         visit::visit_type_path(self, ty);

@@ -1,9 +1,9 @@
 use std::fmt;
 
-use omgui_util_api::error::Result;
+use omgui_util_api::error::{Errc, Error, Result, err};
 
-pub fn invalid(field: &str, reason: impl fmt::Display) -> omgui_util_api::error::Error {
-    omgui_util_api::error::err(omgui_util_api::error::Errc::InvalidArgument, format!("invalid value for {field}: {reason}"))
+pub fn invalid(field: &str, reason: impl fmt::Display) -> Error {
+    err(Errc::InvalidArgument, format!("invalid value for {field}: {reason}"))
 }
 
 pub const EFFORTS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -60,31 +60,27 @@ impl Selector {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let (name, thinking) = match self {
-            Self::Model { model, thinking } => (model, thinking),
-            Self::Role { role, thinking } => {
-                validate_role_name(role)?;
-                (role, thinking)
+        match self {
+            Self::Role { role, .. } => validate_role_name(role)?,
+            Self::Model { model, .. } if model.is_empty() || model.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',') => {
+                return Err(invalid("selector", format!("`{model}` must be non-empty without spaces or commas")));
             }
-        };
-        if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',') {
-            return Err(invalid("selector", format!("`{name}` must be non-empty without spaces or commas")));
+            Self::Model { .. } => {}
         }
-        match thinking {
-            Some(level) if !THINKING_LEVELS.contains(&level.as_str()) => Err(invalid("selector", format!("unknown thinking level `{level}`"))),
-            _ => Ok(()),
+        if let Some(level) = self.thinking().filter(|level| !THINKING_LEVELS.contains(level)) {
+            return Err(invalid("selector", format!("unknown thinking level `{level}`")));
         }
+        Ok(())
     }
 }
 
 impl fmt::Display for Selector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (prefix, name, thinking) = match self {
-            Self::Model { model, thinking } => ("", model, thinking),
-            Self::Role { role, thinking } => ("@", role, thinking),
-        };
-        write!(f, "{prefix}{name}")?;
-        thinking.as_ref().map_or(Ok(()), |t| write!(f, ":{t}"))
+        match self {
+            Self::Model { model, .. } => f.write_str(model)?,
+            Self::Role { role, .. } => write!(f, "@{role}")?,
+        }
+        self.thinking().map_or(Ok(()), |t| write!(f, ":{t}"))
     }
 }
 

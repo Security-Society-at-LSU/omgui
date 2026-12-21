@@ -4,9 +4,9 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use rustix::fs::{AtFlags, Dev, Dir, FileType, Mode, OFlags, fstat, fstatfs, getpath, open, openat, statat};
+use rustix::fs::{AtFlags, Dev, FileType, Mode, OFlags, fstat, fstatfs, getpath, open, openat, statat};
 
-use crate::{EntryKind, Listing, valid_path};
+use crate::valid_path;
 
 const NO_LINKS: OFlags = OFlags::NOFOLLOW_ANY.union(OFlags::CLOEXEC);
 const MAX_LOOKUP_BYTES: usize = 1023;
@@ -34,27 +34,21 @@ impl Root {
         Ok(getpath(&self.fd)?)
     }
 
-    fn directory(&self, segments: &[String]) -> io::Result<OwnedFd> {
+    pub(super) fn directory(&self, segments: &[String]) -> io::Result<OwnedFd> {
         if !valid_path(segments, false) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS;
-        let mut dir: Option<OwnedFd> = None;
-        let mut piece = String::new();
-        for (index, name) in segments.iter().enumerate() {
-            if !piece.is_empty() {
-                piece.push('/');
-            }
-            piece.push_str(name);
-            if segments.get(index + 1).is_none_or(|next| piece.len() + 1 + next.len() > MAX_LOOKUP_BYTES) {
-                dir = Some(openat(dir.as_ref().unwrap_or(&self.fd), piece.as_str(), flags, Mode::empty())?);
-                piece.clear();
-            }
+        let path = super::unix::relative_path(segments);
+        let mut rest = path.as_str();
+        let mut parent = None;
+        while rest.len() > MAX_LOOKUP_BYTES {
+            let end = rest.as_bytes()[..=MAX_LOOKUP_BYTES].iter()
+                .rposition(|&c| c == b'/').ok_or(io::ErrorKind::InvalidInput)?;
+            parent = Some(openat(parent.as_ref().unwrap_or(&self.fd), &rest[..end], flags, Mode::empty())?);
+            rest = &rest[end + 1..];
         }
-        let dir = match dir {
-            Some(dir) => dir,
-            None => openat(&self.fd, ".", flags, Mode::empty())?,
-        };
+        let dir = openat(parent.as_ref().unwrap_or(&self.fd), rest, flags, Mode::empty())?;
         if fstat(&dir)?.st_dev != self.id.0 {
             return Err(io::ErrorKind::CrossesDevices.into());
         }
@@ -92,33 +86,6 @@ impl Root {
         self.check_inside(&parent, parents.len())?;
         Ok(File::from(file))
     }
-
-    pub(crate) fn list(&self, segments: &[String], remaining: &mut usize) -> io::Result<Listing> {
-        let mut dir = Dir::new(self.directory(segments)?)?;
-        let mut listing = Listing::default();
-        while let Some(entry) = dir.read() {
-            if !listing.visit(remaining) {
-                break;
-            }
-            let entry = entry?;
-            let name = entry.file_name();
-            let Ok(text) = name.to_str() else { continue };
-            let file_type = match entry.file_type() {
-                FileType::Unknown => {
-                    let Ok(stat) = statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) else { continue };
-                    FileType::from_raw_mode(stat.st_mode)
-                }
-                file_type => file_type,
-            };
-            let kind = match file_type {
-                FileType::Directory => EntryKind::Directory,
-                FileType::RegularFile => EntryKind::File,
-                _ => continue,
-            };
-            listing.add(text, kind);
-        }
-        Ok(listing)
-    }
 }
 
 #[cfg(test)]
@@ -126,32 +93,11 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use std::path::Path;
-    use std::{fs, io::Read, os::unix::fs::symlink};
+    use std::{fs, io::Read};
 
     use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 
     use super::Root;
-
-    #[test]
-    fn opened_root_is_not_retargeted_when_its_name_is_replaced_with_a_link() {
-        let fixture = tempfile::tempdir().unwrap();
-        let base = fixture.path().canonicalize().unwrap();
-        let registered = base.join("project");
-        let outside = base.join("outside");
-        fs::create_dir(&registered).unwrap();
-        fs::create_dir(&outside).unwrap();
-        fs::write(registered.join("file.txt"), "Project content").unwrap();
-        fs::write(outside.join("file.txt"), "Outside content").unwrap();
-
-        let root = Root::open(&registered).unwrap();
-        fs::rename(&registered, base.join("renamed")).unwrap();
-        symlink(outside, &registered).unwrap();
-
-        let mut text = String::new();
-        root.file(&["file.txt".to_owned()]).unwrap().read_to_string(&mut text).unwrap();
-        assert_eq!(text, "Project content");
-        assert!(Root::open(&registered).is_err());
-    }
 
     #[test]
     fn a_directory_moved_outside_the_root_after_opening_is_refused() {

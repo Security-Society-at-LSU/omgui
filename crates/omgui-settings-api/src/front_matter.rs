@@ -13,19 +13,15 @@ pub fn split_front_matter(text: &str) -> Result<FrontMatter<'_>> {
     let Some(open) = lines.next().filter(|l| l.trim_end() == "---") else {
         return fail(Errc::Parse, "agent file: the first line must be `---`");
     };
-    let crlf = open.ends_with("\r\n");
-    let (mut offset, mut front, mut close) = (open.len(), String::new(), None);
-    for line in lines {
-        offset += line.len();
-        if line.trim_end() == "---" {
-            close = Some(line);
-            break;
+    let mut offset = open.len();
+    for close in lines {
+        if close.trim_end() == "---" {
+            let crlf = open.ends_with("\r\n");
+            let front = &text[open.len()..offset];
+            let front = if crlf { front.replace("\r\n", "\n") } else { front.to_owned() };
+            return Ok(FrontMatter { open, close, crlf, front, body: &text[offset + close.len()..] });
         }
-        front.push_str(line);
+        offset += close.len();
     }
-    let Some(close) = close else {
-        return fail(Errc::Parse, "agent file: the frontmatter is not closed by a `---` line");
-    };
-    let front = if crlf { front.replace("\r\n", "\n") } else { front };
-    Ok(FrontMatter { open, close, crlf, front, body: &text[offset..] })
+    fail(Errc::Parse, "agent file: the frontmatter is not closed by a `---` line")
 }

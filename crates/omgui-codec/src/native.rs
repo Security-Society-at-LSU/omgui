@@ -42,5 +42,5 @@ pub fn walk(dir: &Path, depth: usize, keep: &dyn Fn(&str) -> bool) -> Vec<PathBu
 }
 
 pub fn parent_name(path: &Path) -> Option<String> {
-    path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned())
+    Some(path.parent()?.file_name()?.to_string_lossy().into_owned())
 }

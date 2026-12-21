@@ -9,22 +9,18 @@ pub fn confine(root: &Path, rel: &Path) -> io::Result<PathBuf> {
         return Err(escape());
     }
     let joined = root.join(rel.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>());
-    let (mut existing, mut missing) = (joined.as_path(), Vec::new());
-    let real = loop {
+    for existing in joined.ancestors() {
         match canonicalize(existing) {
-            Ok(real) => break real,
-            Err(err) if err.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(existing).is_err() => {
-                missing.extend(existing.file_name());
-                existing = existing.parent().ok_or_else(escape)?;
+            Ok(mut real) if real.starts_with(&root) => {
+                real.extend(joined.strip_prefix(existing).map_err(|_| escape())?.components());
+                return Ok(real);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(escape()),
-            Err(err) => return Err(err),
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            Err(_) if fs::symlink_metadata(existing).is_err() => continue,
+            _ => return Err(escape()),
         }
-    };
-    if !real.starts_with(&root) {
-        return Err(escape());
     }
-    Ok(missing.into_iter().rev().fold(real, |path, name| path.join(name)))
+    Err(escape())
 }
 
 pub fn tool_home(var: &str, user_home: &Path, dir: &str) -> PathBuf {

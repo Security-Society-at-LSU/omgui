@@ -1,10 +1,9 @@
-use crate::BtwRecord;
+use crate::{BoxFuture, BtwRecord};
 use omgui_core_api::NodeId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 pub type CloseHook = Arc<dyn Fn() -> BoxFuture<()> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -98,24 +98,21 @@ impl Scope {
 }
 
 pub fn folder_ancestors(path: &str) -> Option<Vec<String>> {
-    use std::path::{Component, Path, PathBuf};
-    if path.split(std::path::is_separator).any(|part| part == ".") {
+    use std::path::{Component, Path};
+    let absolute = Path::new(path);
+    if !absolute.is_absolute() || path.split(std::path::is_separator).any(|part| part == ".") {
         return None;
     }
-    let path = Path::new(path);
     let mut out = Vec::new();
     let mut current = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
-            Component::RootDir | Component::Normal(_) => {
-                current.push(component.as_os_str());
-                out.push(current.to_string_lossy().into_owned());
-            }
-            Component::CurDir | Component::ParentDir => return None,
+    for component in absolute.components() {
+        if matches!(component, Component::CurDir | Component::ParentDir) { return None; }
+        current.push(component.as_os_str());
+        if !matches!(component, Component::Prefix(_)) {
+            out.push(current.to_string_lossy().into_owned());
         }
     }
-    path.is_absolute().then_some(out)
+    Some(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

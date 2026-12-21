@@ -1,57 +1,43 @@
 use super::api;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Layer {
+enum Layer<'a> {
     Contract,
     Primitive,
-    Internal(&'static str),
-    Domain(&'static str),
-    Binding(&'static str),
+    Internal(&'a str),
+    Domain(&'a str),
+    Binding(&'a str),
     Root,
 }
 
-fn layer(name: &str) -> Option<Layer> {
+fn layer(name: &str) -> Option<Layer<'_>> {
     use Layer::*;
-    Some(match name {
-        name if api(name) => Contract,
-        "omgui-app" | "omgui-app-node" => Root,
+    if api(name) {
+        return Some(Contract);
+    }
+    Some(match name.strip_prefix("omgui-")? {
+        "app" | "app-node" => Root,
+        "fs" | "exec" | "workload" | "id" | "task" | "time" | "tls" | "ssh" | "net"
+        | "core" | "bus" | "journal" | "tools" | "harness-runtime" | "napi" => Primitive,
+        "acp" | "backend" | "codec" | "engine" | "rpc" => Internal("providers"),
 
-        "omgui-fs" | "omgui-exec" => Primitive,
-        "omgui-workload" => Primitive,
-        "omgui-id" | "omgui-task" => Primitive,
-        "omgui-time" => Primitive,
-        "omgui-tls" | "omgui-ssh" | "omgui-net" => Primitive,
-        "omgui-core" | "omgui-bus" | "omgui-journal" => Primitive,
-        "omgui-tools" => Primitive,
-        "omgui-harness-runtime" => Primitive,
-        "omgui-napi" => Primitive,
+        "plugins" | "harness" | "harness-antigravity" | "harness-claude" | "harness-codex"
+        | "harness-omp" | "harness-omp2" | "harness-opencode" => Domain("providers"),
+        "api-lint" => Domain("lint"),
+        "ci-features" => Domain("ci"),
+        "model-config" => Domain("models"),
+        "project-files" => Domain("projects"),
+        "sandbox-stub" => Domain("sandbox"),
+        "session-view" => Domain("session"),
+        owner @ ("jam" | "mcp" | "models" | "p2p" | "projects" | "remote" | "sandbox"
+        | "session" | "settings" | "surfaces" | "theme" | "trust" | "updater") => Domain(owner),
 
-        "omgui-acp" | "omgui-backend" | "omgui-codec" | "omgui-engine" | "omgui-rpc" => Internal("providers"),
-
-        "omgui-api-lint" => Domain("lint"),
-        "omgui-ci-features" => Domain("ci"),
-        "omgui-plugins" | "omgui-harness" | "omgui-harness-antigravity" | "omgui-harness-claude"
-        | "omgui-harness-codex" | "omgui-harness-omp" | "omgui-harness-omp2" | "omgui-harness-opencode" => Domain("providers"),
-        "omgui-jam" => Domain("jam"),
-        "omgui-mcp" => Domain("mcp"),
-        "omgui-models" | "omgui-model-config" => Domain("models"),
-        "omgui-p2p" => Domain("p2p"),
-        "omgui-projects" | "omgui-project-files" => Domain("projects"),
-        "omgui-remote" => Domain("remote"),
-        "omgui-sandbox" | "omgui-sandbox-stub" => Domain("sandbox"),
-        "omgui-session" | "omgui-session-view" => Domain("session"),
-        "omgui-settings" => Domain("settings"),
-        "omgui-surfaces" => Domain("surfaces"),
-        "omgui-theme" => Domain("theme"),
-        "omgui-trust" => Domain("trust"),
-        "omgui-updater" => Domain("updater"),
-
-        "omgui-node-accounts" => Binding("models"),
-        "omgui-node-files" => Binding("projects"),
-        "omgui-node-peers" => Binding("p2p"),
-        "omgui-node-sessions" => Binding("session"),
-        "omgui-node-settings" => Binding("settings"),
-        "omgui-node-surfaces" => Binding("surfaces"),
+        "node-accounts" => Binding("models"),
+        "node-files" => Binding("projects"),
+        "node-peers" => Binding("p2p"),
+        "node-sessions" => Binding("session"),
+        "node-settings" => Binding("settings"),
+        "node-surfaces" => Binding("surfaces"),
         _ => return None,
     })
 }
@@ -84,31 +70,32 @@ pub(super) fn check_primitives(packages: &[super::Package], problems: &mut super
     }
 }
 
-pub(super) fn private_edge(from: &str, to: &str) -> bool {
-    use Layer::*;
-    match (layer(from), layer(to)) {
-        (Some(Root), _) => false,
-        (Some(Domain(owner) | Binding(owner) | Internal(owner)), Some(Internal(target))) => owner != target,
-        (_, Some(Internal(_))) => true,
-        (Some(Domain("providers") | Internal("providers")), Some(Domain("providers"))) => to.starts_with("omgui-harness-"),
-        _ => false,
-    }
+#[derive(PartialEq, Eq)]
+pub(super) enum Rule {
+    Allowed,
+    Forbidden,
+    Private,
 }
 
-pub(super) fn forbidden_edge(from: &str, to: &str) -> bool {
+pub(super) fn rule(from: &str, to: &str) -> Rule {
     use Layer::*;
+    use Rule::*;
     if (from.starts_with("omgui-node-") && matches!(to, "omgui-app" | "omgui-harness"))
         || (from.starts_with("omgui-harness-") && to == "omgui-harness") {
-        return true;
+        return Forbidden;
     }
     match (layer(from), layer(to)) {
-        (None, _) | (_, None) => true,
-        (_, Some(Contract)) | (Some(Root), _) => false,
-        (Some(Contract), _) => true,
-        (_, Some(Primitive)) => false,
-        (_, Some(Internal(_))) => private_edge(from, to),
-        (Some(Domain("providers")), Some(Domain("providers"))) => true,
-        (Some(Domain(owner) | Binding(owner)), Some(Domain(target))) => owner != target,
-        _ => true,
+        (Some(Root), Some(_)) => Allowed,
+        (Some(Domain(owner) | Binding(owner) | Internal(owner)), Some(Internal(target))) if owner == target => Allowed,
+        (_, Some(Internal(_))) => Private,
+        (None, _) | (_, None) => Forbidden,
+        (_, Some(Contract)) => Allowed,
+        (Some(Contract), _) => Forbidden,
+        (_, Some(Primitive)) => Allowed,
+        (Some(Domain("providers") | Internal("providers")), Some(Domain("providers"))) => {
+            if to.starts_with("omgui-harness-") { Private } else { Forbidden }
+        }
+        (Some(Domain(owner) | Binding(owner)), Some(Domain(target))) if owner == target => Allowed,
+        _ => Forbidden,
     }
 }

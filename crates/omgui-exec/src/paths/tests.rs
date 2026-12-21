@@ -27,3 +27,17 @@ fn confines_paths_and_resolves_symlinks() {
         assert_eq!(confine(dir.path(), Path::new(rel)).ok(), ok.map(|p| root.join(p)), "{rel}");
     }
 }
+
+#[test]
+fn confines_missing_files_under_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir(root.join("inside")).unwrap();
+    std::os::unix::fs::symlink("inside", root.join("valid")).unwrap();
+    std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+    std::os::unix::fs::symlink("..", root.join("outside")).unwrap();
+    assert_eq!(confine(&root, Path::new("valid/a/b")).unwrap(), root.join("inside/a/b"));
+    for path in ["dangling", "dangling/a", "outside/a"] {
+        assert_eq!(confine(&root, Path::new(path)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+}

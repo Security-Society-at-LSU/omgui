@@ -8,20 +8,14 @@ pub async fn fetch_history(program: &Path) -> Result<Usage, String> {
     parse(&omp(program, &args, "Could not read recorded usage from omp.").await?)
 }
 
-fn window_id<'a>(window: &'a str, id: &str) -> &'a str {
-    if ["5h", "5 hour", "5 hours"].iter().any(|label| window.eq_ignore_ascii_case(label)) {
-        "5h"
-    } else if ["7d", "7 day", "7 days"].iter().any(|label| window.eq_ignore_ascii_case(label)) {
-        "7d"
-    } else if window.is_empty() {
-        match id.rsplit(':').next() {
-            Some("5h") => "5h",
-            Some("7d") => "7d",
-            _ => window,
-        }
-    } else {
-        window
+fn window_id<'a>(window: &'a str, id: &'a str) -> &'a str {
+    if window.is_empty() {
+        return id.rsplit(':').next().filter(|s| matches!(*s, "5h" | "7d")).unwrap_or_default();
     }
+    for aliases in [["5h", "5 hour", "5 hours"], ["7d", "7 day", "7 days"]] {
+        if aliases.iter().any(|label| window.eq_ignore_ascii_case(label)) { return aliases[0]; }
+    }
+    window
 }
 
 fn parse(json: &str) -> Result<Usage, String> {
@@ -40,7 +34,6 @@ fn parse(json: &str) -> Result<Usage, String> {
     for ((provider, _account), windows) in accounts {
         let email = windows.values().filter_map(|(at, entry)| Some((*at, email_in(entry["email"].as_str()?)?)))
             .max_by_key(|(at, _)| *at).map(|(_, email)| email);
-        let (label, email) = account_identity(email, []);
         let limits = windows.into_iter().map(|(id, (at, entry))| {
             report.generated_at = report.generated_at.max(at);
             let window = window_id(entry["windowLabel"].as_str().and_then(display_text).unwrap_or_default(), id);
@@ -53,9 +46,8 @@ fn parse(json: &str) -> Result<Usage, String> {
                 stale: false,
             }
         }).collect();
-        provider_entry(&mut report.providers, provider).accounts.push(Account {
-            label, email, source: AccountSource::Report, reset_target: None, reset_reported_at: None, limits, resets: (0, 0),
-        });
+        let account = Account::identified(AccountSource::Report, limits, account_identity(email, []));
+        provider_entry(&mut report.providers, provider, None).accounts.push(account);
     }
     Ok(report)
 }

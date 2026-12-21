@@ -2,23 +2,21 @@ mod platform;
 pub use platform::pipe;
 
 use futures::future::BoxFuture;
-use omgui_bus_api::NodeKey;
-use omgui_bus_api::trust::TlsVerifySigner;
-use omgui_util_api::error::{Errc, Error, Result, fail};
-use omgui_workload::{Owner, track_tokio};
+use omgui_bus_api::{NodeKey, trust::TlsVerifySigner};
+use omgui_util_api::error::{Errc, Result, err, fail};
 use omgui_util_api::{LockExt, RwLockExt};
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::ChildStdin;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, broadcast, oneshot};
+use tokio::time::timeout;
 
 const MAX_FRAME: usize = 16 << 20;
 const EVENT_CAPACITY: usize = 8192;
@@ -31,70 +29,48 @@ pub type BoxWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 pub type Handler = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
 pub fn find_netd() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("OMGUI_NETD") {
-        let path = PathBuf::from(path);
-        if path.is_file() { return Some(path); }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            let path = dir.join(platform::NETD);
-            if path.is_file() { return Some(path); }
-        }
-    omgui_exec::program::which("omgui-netd")
+    let beside_exe = || Some(std::env::current_exe().ok()?.parent()?.join(platform::NETD));
+    std::env::var("OMGUI_NETD").ok().map(PathBuf::from).filter(|p| p.is_file())
+        .or_else(|| beside_exe().filter(|p| p.is_file()))
+        .or_else(|| omgui_exec::program::which("omgui-netd"))
 }
 
-fn rpc_error(code: &str, msg: &str) -> Error {
-    omgui_util_api::error::err(map_code(code), msg.to_string())
-}
-
-fn map_code(code: &str) -> Errc {
-    const ALL: &[Errc] = &[Errc::PermissionDenied, Errc::InvalidArgument, Errc::NotFound, Errc::Closed, Errc::Busy, Errc::Io,
-                          Errc::Timeout, Errc::Unsupported, Errc::Internal, Errc::Auth, Errc::AlreadyExists, Errc::Cancelled,
-                          Errc::Locked, Errc::Conflict, Errc::Corrupt, Errc::Protocol, Errc::Rejected, Errc::Parse, Errc::Unknown];
-    ALL.iter().find(|v| format!("{v:?}") == code).copied().unwrap_or(Errc::Internal)
-}
-
-async fn write_frame(w: &mut BoxWriter, frame: &Value) -> Result<()> {
-    let body = serde_json::to_vec(frame)?;
-    if body.len() > MAX_FRAME {
-        return fail(Errc::Protocol, format!("control frame too large: {} bytes", body.len()));
-    }
-    let mut buf = Vec::with_capacity(body.len() + 4);
-    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&body);
-    w.write_all(&buf).await?; w.flush().await?;
-    Ok(())
-}
-
-async fn read_frame(r: &mut BoxReader) -> Result<Value> {
-    let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: &Value) -> Result<()> {
+    let mut buf = vec![0; 4];
+    serde_json::to_writer(&mut buf, frame)?;
+    let len = buf.len() - 4;
     if len > MAX_FRAME {
         return fail(Errc::Protocol, format!("control frame too large: {len} bytes"));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    serde_json::from_slice(&buf).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("bad control frame: {e}")))
+    buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    w.write_all(&buf).await?;
+    w.flush().await.map_err(Into::into)
+}
+
+async fn read_frame(r: &mut BoxReader) -> Option<Value> {
+    let len = r.read_u32().await.ok()? as usize;
+    if len > MAX_FRAME { return None; }
+    let mut buf = vec![0; len];
+    r.read_exact(&mut buf).await.ok()?;
+    serde_json::from_slice(&buf).ok()
 }
 
 struct ClientInner {
     endpoint: String,
-    write: tokio::sync::Mutex<BoxWriter>,
+    write: AsyncMutex<BoxWriter>,
     next_id: AtomicU64,
-    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
     events: broadcast::Sender<Event>,
     handlers: RwLock<HashMap<String, Handler>>,
     pubkey: NodeKey,
-    child: std::sync::Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
-    stdin: std::sync::Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
+    stdin: Mutex<Option<ChildStdin>>,
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
         self.stdin.locked().take();
-        let mut child = self.child.locked().take();
-        if let Some(child) = child.as_mut() {
+        if let Some(mut child) = self.child.locked().take() {
             let deadline = Instant::now() + Duration::from_millis(250);
             while Instant::now() < deadline && !matches!(child.try_wait(), Ok(Some(_))) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -104,43 +80,36 @@ impl Drop for ClientInner {
     }
 }
 
-fn handle_frame(this: &Arc<ClientInner>, frame: Value) {
-    if let Some(name) = frame.get("event").and_then(Value::as_str) {
-        let ev = Event { name: name.to_string(), data: frame.get("data").cloned().unwrap_or(Value::Null) };
-        let _ = this.events.send(ev);
-        return;
-    }
-    if frame.get("method").is_some() {
-        let id = frame.get("id").cloned().unwrap_or(Value::Null);
-        let method = frame.get("method").and_then(Value::as_str).unwrap_or_default().to_string();
-        let params = frame.get("params").cloned().unwrap_or(Value::Null);
-        let handler = this.handlers.read_ok().get(&method).cloned();
-        let this = this.clone();
+fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
+    if let Some(name) = frame["event"].as_str().map(str::to_owned) {
+        let _ = client.events.send(Event { name, data: frame["data"].take() });
+    } else if let Some(method) = frame.get("method") {
+        let method = method.as_str().unwrap_or_default().to_owned();
+        let handler = client.handlers.read_ok().get(&method).cloned();
+        let id = frame["id"].take();
+        let params = frame["params"].take();
         tokio::spawn(async move {
             let result = match handler {
                 Some(h) => h(params).await,
-                None => Err(omgui_util_api::error::err(Errc::Unsupported, format!("method not found: {method}"))),
+                None => fail(Errc::Unsupported, format!("method not found: {method}")),
             };
-            let frame = match result {
+            let reply = match result {
                 Ok(value) => json!({"id": id, "result": value}),
-                Err(e) => json!({"id": id, "error": {"code": format!("{:?}", e.code), "msg": e.message}}),
+                Err(e) => json!({"id": id, "error": {"code": e.code, "msg": e.message}}),
             };
-            let mut w = this.write.lock().await;
-            let _ = write_frame(&mut w, &frame).await;
+            let _ = write_frame(client.write.lock().await, &reply).await;
         });
-        return;
+    } else if let Some(id) = frame["id"].as_u64()
+        && let Some(tx) = client.pending.locked().remove(&id) {
+        let result = match frame.get("error") {
+            Some(e) => {
+                let code = serde_json::from_value(json!(e["code"].as_str())).unwrap_or(Errc::Internal);
+                fail(code, e["msg"].as_str().unwrap_or_default())
+            }
+            None => Ok(frame["result"].take()),
+        };
+        let _ = tx.send(result);
     }
-    if let Some(id) = frame.get("id").and_then(Value::as_u64)
-        && let Some(tx) = this.pending.locked().remove(&id) {
-            let result = match frame.get("error") {
-                Some(err) => Err(rpc_error(
-                    err.get("code").and_then(Value::as_str).unwrap_or("Internal"),
-                    err.get("msg").and_then(Value::as_str).unwrap_or_default(),
-                )),
-                None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
-            };
-            let _ = tx.send(result);
-        }
 }
 
 pub struct NetdClient {
@@ -165,19 +134,17 @@ async fn connect_auth(
     key: &[u8],
     what: &str,
 ) -> Result<pipe::Stream> {
-    let mut stream = pipe::connect_retry(endpoint, Duration::from_secs(5), abort)
-        .await
-        .map_err(|e| omgui_util_api::error::err(Errc::Io, format!("connecting to daemon at {endpoint}: {e}")))?;
-    let mut auth = Vec::with_capacity(1 + key.len());
-    auth.push(tag);
-    auth.extend_from_slice(key);
-    stream.write_all(&auth).await.map_err(|e| omgui_util_api::error::err(Errc::Io, format!("authenticating {what}: {e}")))?;
-    let mut ack = [0u8; 1];
-    match tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut ack)).await {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let mut stream = pipe::connect_retry(endpoint, LIMIT, abort).await
+        .map_err(|e| err(Errc::Io, format!("connecting to daemon at {endpoint}: {e}")))?;
+    stream.write_all(&[std::slice::from_ref(&tag), key].concat()).await
+        .map_err(|e| err(Errc::Io, format!("authenticating {what}: {e}")))?;
+    let mut ack = [0];
+    match timeout(LIMIT, stream.read_exact(&mut ack)).await {
         Ok(Ok(_)) if ack[0] == 1 => Ok(stream),
-        Ok(Ok(_)) => Err(omgui_util_api::error::err(Errc::Auth, format!("{what} rejected (ack {:02x})", ack[0]))),
-        Ok(Err(e)) => Err(omgui_util_api::error::err(Errc::Io, format!("{what} ack: {e}"))),
-        Err(_) => Err(omgui_util_api::error::err(Errc::Timeout, format!("{what} ack timed out"))),
+        Ok(Ok(_)) => fail(Errc::Auth, format!("{what} rejected (ack {:02x})", ack[0])),
+        Ok(Err(e)) => fail(Errc::Io, format!("{what} ack: {e}")),
+        Err(_) => fail(Errc::Timeout, format!("{what} ack timed out")),
     }
 }
 
@@ -188,60 +155,53 @@ impl NetdClient {
         let endpoint = pipe::new_endpoint();
         let mut cmd = omgui_exec::exec::command(exe, &[], &[], None);
         cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        let cmd = track_tokio(cmd, Owner::Job("OMGUI network companion".into()))?;
-        let mut cmd = cmd.wrapped();
-        platform::daemon_tree(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| omgui_util_api::error::err(Errc::Io, format!("spawning {exe:?}: {e}")))?;
-        let mut stdin = child.stdin().take().ok_or_else(|| omgui_util_api::error::err(Errc::Io, "daemon stdin unavailable"))?;
+        let mut cmd = omgui_exec::exec::job_tree(cmd, "OMGUI network companion".into())?;
+        let mut child = cmd.spawn().map_err(|e| err(Errc::Io, format!("spawning {exe:?}: {e}")))?;
+        let mut stdin = child.stdin().take().ok_or_else(|| err(Errc::Io, "daemon stdin unavailable"))?;
         let stderr_tail = platform::stderr_tail(child.stderr().take())?;
         let mut line = serde_json::to_vec(&json!({"pipe": endpoint, "secret": secret_hex}))?;
         line.push(b'\n');
-        if let Err(e) = stdin.write_all(&line).await {
-            return Err(omgui_util_api::error::err(Errc::Io, daemon_detail(&stderr_tail, &format!("writing bootstrap to daemon: {e}"))));
-        }
+        stdin.write_all(&line).await
+            .map_err(|e| err(Errc::Io, daemon_detail(&stderr_tail, &format!("writing bootstrap to daemon: {e}"))))?;
         let abort = || match child.try_wait() {
             Ok(None) => None,
             Ok(Some(_)) => Some(daemon_detail(&stderr_tail, "daemon exited")),
             Err(e) => Some(format!("waiting on daemon: {e}")),
         };
         let stream = connect_auth(&endpoint, abort, 1, &secret, "control").await?;
-        let (read_half, write_half) = pipe::split_stream(stream);
-        let (event_tx, _) = broadcast::channel(EVENT_CAPACITY);
+        let (mut read, write) = pipe::split_stream(stream);
         let inner = Arc::new(ClientInner {
             endpoint,
-            write: tokio::sync::Mutex::new(write_half),
+            write: AsyncMutex::new(write),
             next_id: AtomicU64::new(1),
-            pending: std::sync::Mutex::new(HashMap::new()),
-            events: event_tx,
-            handlers: RwLock::new(HashMap::new()),
+            pending: Mutex::default(),
+            events: broadcast::channel(EVENT_CAPACITY).0,
+            handlers: RwLock::default(),
             pubkey: signer.public_key(),
-            child: std::sync::Mutex::new(Some(child)),
-            stdin: std::sync::Mutex::new(Some(stdin)),
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(Some(stdin)),
         });
-        let client = Arc::new(NetdClient { inner: inner.clone() });
+        let weak = Arc::downgrade(&inner);
+        let client = Arc::new(NetdClient { inner });
         client.register_handler("auth.sign_tls_verify", Arc::new(move |params| {
             let signer = signer.clone();
             Box::pin(async move {
-                let b64 = params.get("transcript_b64").and_then(Value::as_str)
-                    .ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "auth.sign_tls_verify: missing transcript_b64"))?;
+                let b64 = params["transcript_b64"].as_str()
+                    .ok_or_else(|| err(Errc::InvalidArgument, "auth.sign_tls_verify: missing transcript_b64"))?;
                 let transcript = data_encoding::BASE64.decode(b64.as_bytes())
-                    .map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("auth.sign_tls_verify: bad base64: {e}")))?;
+                    .map_err(|e| err(Errc::Parse, format!("auth.sign_tls_verify: bad base64: {e}")))?;
                 Ok(json!({"sig_b64": data_encoding::BASE64.encode(&signer.sign_tls13_verify(&transcript)?)}))
             })
         }));
-        let weak = Arc::downgrade(&inner);
         tokio::spawn(async move {
-            let mut read = read_half;
-            loop {
-                let Ok(frame) = read_frame(&mut read).await else { break };
-                let Some(this) = weak.upgrade() else { break };
-                handle_frame(&this, frame);
+            while let Some(frame) = read_frame(&mut read).await {
+                let Some(inner) = weak.upgrade() else { return };
+                handle_frame(inner, frame);
             }
-            if let Some(this) = weak.upgrade() {
-                let pending = std::mem::take(&mut *this.pending.locked());
-                let error = omgui_util_api::error::err(Errc::Closed, "control channel closed".to_string());
-                for (_, tx) in pending {
-                    let _ = tx.send(Err(error.clone()));
+            if let Some(inner) = weak.upgrade() {
+                let pending = std::mem::take(&mut *inner.pending.locked());
+                for tx in pending.into_values() {
+                    let _ = tx.send(fail(Errc::Closed, "control channel closed"));
                 }
             }
         });
@@ -252,19 +212,13 @@ impl NetdClient {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.inner.pending.locked().insert(id, tx);
-        if let Err(e) = {
-            let mut w = self.inner.write.lock().await;
-            write_frame(&mut w, &json!({"id": id, "method": method, "params": params})).await
-        } {
-            self.inner.pending.locked().remove(&id);
-            return Err(omgui_util_api::error::err(e.code, format!("calling {method}: {}", e.message)));
-        }
-        match rx.await {
-            Ok(Ok(value)) => serde_json::from_value(value)
-                .map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("decoding {method} result: {e}"))),
-            Ok(Err(e)) => Err(e),
-            Err(_) => fail(Errc::Closed, format!("control channel closed while calling {method}")),
-        }
+        write_frame(self.inner.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
+            .map_err(|e| {
+                self.inner.pending.locked().remove(&id);
+                err(e.code, format!("calling {method}: {e}"))
+            })?;
+        let value = rx.await.map_err(|_| err(Errc::Closed, format!("control channel closed while calling {method}")))??;
+        serde_json::from_value(value).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }
 
     pub fn register_handler(&self, method: &str, handler: Handler) { self.inner.handlers.write_ok().insert(method.to_string(), handler); }
@@ -281,7 +235,7 @@ impl NetdClient {
         self.inner.stdin.locked().take();
         let child = self.inner.child.locked().take();
         if let Some(mut child) = child
-            && tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+            && timeout(Duration::from_secs(1), child.wait()).await.is_err() {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
             }
@@ -297,8 +251,8 @@ pub struct NetdSlot(Arc<SlotInner>);
 
 #[derive(Default)]
 struct SlotInner {
-    state: std::sync::Mutex<Option<Arc<NetdClient>>>,
-    gate: tokio::sync::Mutex<()>,
+    state: Mutex<Option<Arc<NetdClient>>>,
+    gate: AsyncMutex<()>,
 }
 
 impl std::fmt::Debug for NetdSlot {
@@ -315,7 +269,7 @@ impl NetdSlot {
                 _ => {}
             }
         }
-        let exe = find_netd().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "omgui-netd executable not found"))?;
+        let exe = find_netd().ok_or_else(|| err(Errc::NotFound, "omgui-netd executable not found"))?;
         let client = NetdClient::spawn(&exe, signer).await?;
         *self.0.state.locked() = Some(client.clone());
         Ok(client)
@@ -325,8 +279,6 @@ impl NetdSlot {
 
     pub async fn shutdown(&self) {
         let client = self.0.state.locked().take();
-        if let Some(client) = client {
-            client.shutdown().await;
-        }
+        if let Some(client) = client { client.shutdown().await; }
     }
 }

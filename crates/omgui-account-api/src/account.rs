@@ -1,4 +1,4 @@
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_util_api::error::{Errc, Result, fail};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,9 +66,8 @@ pub enum LoginUpdate {
 
 pub trait UrlOpener: Send + Sync {
     fn open_url(&self, url: &str) -> Result<()>;
-    fn open_path(&self, path: &Path) -> Result<()> {
-        let _ = path;
-        Err(Error { code: Errc::Unsupported, message: "this opener does not open local paths".into() })
+    fn open_path(&self, _path: &Path) -> Result<()> {
+        fail(Errc::Unsupported, "this opener does not open local paths")
     }
 }
 

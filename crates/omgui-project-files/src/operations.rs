@@ -1,5 +1,5 @@
 use super::Root;
-use crate::{Entry, EntryKind, Listing, MAX_PATH_BYTES, MAX_SCANNED, ProjectFiles, SearchLimit, SearchResult, read_text, to_json};
+use crate::{Entry, EntryKind, MAX_PATH_BYTES, MAX_SCANNED, ProjectFiles, SearchLimit, SearchResult, read_text, to_json};
 use std::collections::{BinaryHeap, VecDeque};
 
 const MAX_SEARCH_SCANNED: usize = 8192;
@@ -9,25 +9,42 @@ pub const MAX_SEARCH_RESULTS: usize = 64;
 
 pub(super) fn inspect_root(root: &Root, segments: &[String], read: bool) -> String {
     let result = if read {
-        root.file(segments).and_then(read_text).unwrap_or(ProjectFiles::Inaccessible)
+        root.file(segments).and_then(read_text)
     } else {
         let mut remaining = MAX_SCANNED;
-        root.list(segments, &mut remaining).map(Listing::finish).unwrap_or(if segments.is_empty() {
-            ProjectFiles::Unavailable
-        } else {
-            ProjectFiles::Inaccessible
-        })
+        root.list(segments, &mut remaining).map(ProjectFiles::Directory)
     };
-    to_json(&result)
+    to_json(&result.unwrap_or(if segments.is_empty() { ProjectFiles::Unavailable } else { ProjectFiles::Inaccessible }))
+}
+
+fn rank(path: &str, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let path = path.to_lowercase();
+    let name = path.rsplit('/').next()?;
+    if name == query || path == query {
+        Some(0)
+    } else if name.starts_with(query) || path.starts_with(query) {
+        Some(1)
+    } else {
+        path.contains(query).then_some(2)
+    }
+}
+
+fn skip_directory(name: &str, path: &str, scope: Option<&str>) -> bool {
+    matches!(name, ".git" | ".hg" | ".svn" | "node_modules" | ".venv" | "__pycache__")
+        || path == "target"
+        || scope.is_some_and(|folder| folder.split('/').zip(path.to_lowercase().split('/')).any(|(a, b)| a != b))
 }
 
 pub(super) fn search_root(root: &Root, query: &str) -> String {
     let query = query.to_lowercase();
-    let scoped_folder = query.rsplit_once('/').map(|(folder, _)| folder);
+    let scope = query.rsplit_once('/').map(|(folder, _)| folder);
     let mut pending = VecDeque::<Vec<String>>::from([Vec::new()]);
     let mut directories_left = MAX_SEARCH_DIRECTORIES - 1;
     let mut remaining = MAX_SEARCH_SCANNED;
-    let mut matches = BinaryHeap::<(u8, String)>::new();
+    let mut matches = BinaryHeap::new();
     let mut traversal_limited = false;
     let mut results_limited = false;
 
@@ -36,7 +53,7 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
             traversal_limited = true;
             break;
         }
-        let mut listing = match root.list(&segments, &mut remaining) {
+        let listing = match root.list(&segments, &mut remaining) {
             Ok(listing) => listing,
             Err(_) if segments.is_empty() => return to_json(&SearchResult::Unavailable),
             Err(_) => {
@@ -45,74 +62,33 @@ pub(super) fn search_root(root: &Root, query: &str) -> String {
             }
         };
         traversal_limited |= listing.truncated;
-        listing.sort();
-        let mut path = segments.join("/");
-        if !path.is_empty() {
-            path.push('/');
+        let mut prefix = segments.join("/");
+        if !prefix.is_empty() {
+            prefix.push('/');
         }
-        let prefix_len = path.len();
-
         for Entry { name, kind } in listing.entries {
-            if kind == EntryKind::Directory {
-                if matches!(name.as_str(), ".git" | ".hg" | ".svn" | "node_modules" | ".venv" | "__pycache__")
-                    || (segments.is_empty() && name == "target")
-                {
-                    continue;
-                }
-                if let Some(folder) = scoped_folder {
-                    path.truncate(prefix_len);
-                    path.push_str(&name);
-                    let directory = path.to_lowercase();
-                    if directory != folder
-                        && !folder.strip_prefix(directory.as_str()).is_some_and(|tail| tail.starts_with('/'))
-                        && !directory.strip_prefix(folder).is_some_and(|tail| tail.starts_with('/'))
-                    {
-                        continue;
-                    }
-                }
-                if directories_left == 0 || segments.len() == MAX_SEARCH_DEPTH || prefix_len + name.len() + 1 > MAX_PATH_BYTES {
-                    traversal_limited = true;
-                } else {
-                    directories_left -= 1;
-                    let mut child = Vec::with_capacity(segments.len() + 1);
-                    child.extend(segments.iter().cloned());
-                    child.push(name);
-                    pending.push_back(child);
-                }
+            let path = format!("{prefix}{name}");
+            if kind == EntryKind::Directory && skip_directory(&name, &path, scope) {
                 continue;
             }
-            if prefix_len + name.len() + 1 > MAX_PATH_BYTES {
+            if path.len() >= MAX_PATH_BYTES {
                 traversal_limited = true;
-                continue;
-            }
-
-            path.truncate(prefix_len);
-            path.push_str(&name);
-            let rank = if query.is_empty() {
-                0
-            } else {
-                let folded = path.to_lowercase();
-                let basename = folded.rsplit('/').next().unwrap_or(&folded);
-                if basename == query || folded == query {
-                    0
-                } else if basename.starts_with(&query) || folded.starts_with(&query) {
-                    1
-                } else if folded.contains(&query) {
-                    2
-                } else {
+            } else if kind == EntryKind::Directory {
+                if directories_left == 0 || segments.len() == MAX_SEARCH_DEPTH {
+                    traversal_limited = true;
                     continue;
                 }
-            };
-            if matches.len() == MAX_SEARCH_RESULTS {
-                results_limited = true;
-                if matches.peek().is_some_and(|(worst_rank, worst_path)| {
-                    (rank, path.as_str()) >= (*worst_rank, worst_path.as_str())
-                }) {
-                    continue;
+                directories_left -= 1;
+                let mut child = segments.clone();
+                child.push(name);
+                pending.push_back(child);
+            } else if let Some(rank) = rank(&path, &query) {
+                matches.push((rank, path));
+                if matches.len() > MAX_SEARCH_RESULTS {
+                    results_limited = true;
+                    matches.pop();
                 }
-                matches.pop();
             }
-            matches.push((rank, path.clone()));
         }
     }
 

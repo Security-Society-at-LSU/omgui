@@ -20,7 +20,7 @@ pub const UNAVAILABLE: &str = r#"{"status":"unavailable"}"#;
 enum ProjectFiles {
     Unavailable,
     Inaccessible,
-    Directory { entries: Vec<Entry>, truncated: bool },
+    Directory(Listing),
     Text { text: String },
     Binary,
     TooLarge,
@@ -51,9 +51,10 @@ enum EntryKind {
     File,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Listing {
     entries: Vec<Entry>,
+    #[serde(skip)]
     scanned: usize,
     truncated: bool,
 }
@@ -75,13 +76,9 @@ impl Listing {
         }
     }
 
-    fn sort(&mut self) {
+    fn sorted(mut self) -> Self {
         self.entries.sort_unstable_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
-    }
-
-    fn finish(mut self) -> ProjectFiles {
-        self.sort();
-        ProjectFiles::Directory { entries: self.entries, truncated: self.truncated }
+        self
     }
 }
 

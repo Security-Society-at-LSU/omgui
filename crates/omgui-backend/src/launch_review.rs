@@ -1,7 +1,7 @@
 use std::{fs, io::{self, Read}, path::{Path, PathBuf}};
 
 use omgui_harness_api::LaunchReviewFile;
-use omgui_util_api::error::{Errc, Result};
+use omgui_util_api::error::{Errc, Error, Result, err};
 
 pub fn review(cwd: &Path, project_files: &[&str]) -> Result<Vec<LaunchReviewFile>> {
     let mut files = Vec::new();
@@ -14,35 +14,37 @@ pub fn review(cwd: &Path, project_files: &[&str]) -> Result<Vec<LaunchReviewFile
 
 pub fn visit(cwd: &Path, project_files: &[&str], mut found: impl FnMut(usize, PathBuf, fs::Metadata) -> Result<()>) -> Result<()> {
     if crate::platform::reparse_components(cwd) {
-        return Err(omgui_util_api::error::err(Errc::InvalidArgument, format!("{} isn't a plain folder; a delegated launch won't run a linked or special startup file", cwd.display())));
+        return Err(special(cwd, true));
     }
     let cwd = omgui_exec::paths::canonicalize(cwd)?;
+    fn parent(name: &str) -> Option<&Path> {
+        Path::new(name).parent().filter(|dir| !dir.as_os_str().is_empty())
+    }
     for (level, ancestor) in cwd.ancestors().enumerate() {
-        let mut checked_dir = None;
-        let mut dir_exists = false;
-        for relative in project_files.iter().copied().map(Path::new) {
-            let dir = relative.parent().filter(|dir| !dir.as_os_str().is_empty());
-            if dir != checked_dir {
-                dir_exists = match dir {
-                    Some(dir) => entry(&ancestor.join(dir), true)?.is_some(),
-                    None => true,
-                };
-                checked_dir = dir;
+        for group in project_files.chunk_by(|a, b| parent(a) == parent(b)) {
+            if let Some(dir) = parent(group[0]) && entry(&ancestor.join(dir), true)?.is_none() {
+                continue;
             }
-            if dir.is_some() && !dir_exists { continue; }
-            let path = ancestor.join(relative);
-            if let Some(meta) = entry(&path, false)? { found(level, path, meta)?; }
+            for relative in group {
+                let path = ancestor.join(relative);
+                if let Some(meta) = entry(&path, false)? { found(level, path, meta)?; }
+            }
         }
     }
     Ok(())
 }
 
+fn special(path: &Path, directory: bool) -> Error {
+    let kind = if directory { "folder" } else { "file" };
+    err(Errc::InvalidArgument, format!("{} isn't a plain {kind}; a delegated launch won't run a linked or special startup file", path.display()))
+}
+
 fn entry(path: &Path, directory: bool) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !crate::platform::is_linked(&meta) && (if directory { meta.is_dir() } else { meta.is_file() }) => Ok(Some(meta)),
-        Ok(_) => Err(omgui_util_api::error::err(Errc::InvalidArgument, format!("{} isn't a plain {}; a delegated launch won't run a linked or special startup file", path.display(), if directory { "folder" } else { "file" }))),
+        Ok(_) => Err(special(path, directory)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(omgui_util_api::error::err(Errc::Io, format!("{}: {err}", path.display()))),
+        Err(e) => Err(err(Errc::Io, format!("{}: {e}", path.display()))),
     }
 }
 
@@ -50,13 +52,13 @@ fn entry(path: &Path, directory: bool) -> Result<Option<fs::Metadata>> {
 const REVIEW_LIMIT: u64 = 64 * 1024;
 
 fn content(path: &Path, meta: &fs::Metadata) -> Result<String> {
-    let too_large = |size: u64| omgui_util_api::error::err(Errc::InvalidArgument, format!("{} is {size} bytes; a startup file shown for approval must be at most 64 KiB", path.display()));
+    let too_large = |size: u64| err(Errc::InvalidArgument, format!("{} is {size} bytes; a startup file shown for approval must be at most 64 KiB", path.display()));
     if meta.len() > REVIEW_LIMIT { return Err(too_large(meta.len())); }
     let mut bytes = Vec::new();
     fs::File::open(path).and_then(|file| file.take(REVIEW_LIMIT + 1).read_to_end(&mut bytes))
-        .map_err(|err| omgui_util_api::error::err(Errc::Io, format!("{}: {err}", path.display())))?;
+        .map_err(|e| err(Errc::Io, format!("{}: {e}", path.display())))?;
     if bytes.len() as u64 > REVIEW_LIMIT { return Err(too_large(bytes.len() as u64)); }
-    String::from_utf8(bytes).map_err(|_| omgui_util_api::error::err(Errc::Parse, format!("{} isn't valid UTF-8", path.display())))
+    String::from_utf8(bytes).map_err(|_| err(Errc::Parse, format!("{} isn't valid UTF-8", path.display())))
 }
 
 #[cfg(test)]
@@ -71,11 +73,8 @@ mod tests {
         let cwd = root.path().join("project");
         fs::create_dir_all(cwd.join(".claude")).unwrap();
         fs::create_dir(root.path().join(".codex")).unwrap();
-        for (base, path) in [
-            (&cwd, ".claude/settings.json"), (&cwd, ".claude/settings.local.json"), (&cwd, "CLAUDE.md"),
-            (&cwd, "AGENTS.md"), (&cwd, ".mcp.json"), (&root.path().to_path_buf(), ".codex/config.toml"),
-            (&root.path().to_path_buf(), ".codex/hooks.json"),
-        ] {
+        for path in FILES.iter().copied().chain(["CLAUDE.md", "AGENTS.md"]) {
+            let base = if path.starts_with(".codex/") { root.path() } else { &cwd };
             fs::write(base.join(path), path).unwrap();
         }
         let found = review(&cwd, FILES).unwrap();
@@ -99,34 +98,26 @@ mod tests {
         assert!(review(root.path(), FILES).unwrap_err().message.contains("at most 64 KiB"));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn refuses_linked_settings_files_and_directories() {
-        use std::os::unix::fs::symlink;
-
         let root = tempfile::tempdir().unwrap();
         let real = root.path().join("real");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("settings.json"), "{}").unwrap();
-        symlink(&real, root.path().join(".claude")).unwrap();
-        assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain folder"));
-        fs::remove_file(root.path().join(".claude")).unwrap();
-        symlink(real.join("settings.json"), root.path().join(".mcp.json")).unwrap();
-        assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain file"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn refuses_junctioned_settings_directories() {
-        let root = tempfile::tempdir().unwrap();
-        let real = root.path().join("real");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("settings.json"), "{}").unwrap();
         let link = root.path().join(".claude");
-        let status = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap();
-        assert!(status.success());
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("settings.json"), "{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap().success());
         assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain folder"));
+        #[cfg(windows)]
         fs::remove_dir(&link).unwrap();
-        fs::remove_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(real.join("settings.json"), root.path().join(".mcp.json")).unwrap();
+            assert!(review(root.path(), FILES).unwrap_err().message.contains("isn't a plain file"));
+        }
     }
 }

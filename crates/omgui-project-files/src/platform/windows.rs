@@ -64,7 +64,10 @@ impl Root {
         Ok(Self(parents))
     }
 
-    fn target(&self, segments: &[String], directory: bool) -> io::Result<File> {
+    pub fn open_relative(&self, segments: &[String], directory: bool) -> io::Result<File> {
+        if !valid_path(segments, !directory) {
+            return invalid();
+        }
         let Some((last, ancestors)) = segments.split_last() else {
             return self.0.last().unwrap().try_clone();
         };
@@ -77,19 +80,12 @@ impl Root {
     }
 
     pub(crate) fn file(&self, segments: &[String]) -> io::Result<File> {
-        self.target(segments, false)
-    }
-
-    pub fn open_relative(&self, segments: &[String], directory: bool) -> io::Result<File> {
-        if !valid_path(segments, !directory) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        self.target(segments, directory)
+        self.open_relative(segments, false)
     }
 
     pub(crate) fn list(&self, segments: &[String], remaining: &mut usize) -> io::Result<Listing> {
         let mut listing = Listing::default();
-        enumerate(self.target(segments, true)?, |name, directory, redirect| {
+        enumerate(self.open_relative(segments, true)?, |name, directory, redirect| {
             if !listing.visit(remaining) {
                 return Ok(false);
             }
@@ -98,7 +94,7 @@ impl Root {
             }
             Ok(true)
         })?;
-        Ok(listing)
+        Ok(listing.sorted())
     }
 
     pub fn diff_entries(&self, segments: &[String], limit: usize) -> io::Result<Vec<(String, bool, bool)>> {
@@ -204,7 +200,7 @@ fn enumerate(file: File, mut visit: impl FnMut(Option<String>, bool, bool) -> io
             if next == 0 {
                 break;
             }
-            entry = &entry[next..];
+            entry = entry.get(next..).ok_or(io::ErrorKind::InvalidInput)?;
         }
     }
 }

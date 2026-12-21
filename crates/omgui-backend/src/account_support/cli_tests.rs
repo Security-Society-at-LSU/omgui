@@ -3,9 +3,10 @@ use crate::account_support::fake_program;
 
 #[test]
 fn splits_lines_strips_escapes_and_spots_prompts() {
-    let mut lines = LineSplitter::default();
-    assert_eq!(lines.push("\u{1b}[1mOpening\u{1b}[0m https://auth.example/x?y=1.\r\nPaste code"), vec![Line::Text("Opening https://auth.example/x?y=1.".into())]);
-    assert_eq!(lines.push(" here: "), vec![Line::Prompt("Paste code here:".into())]);
+    let mut lines = LoginOutput::default();
+    assert_eq!(lines.push("\u{1b}[1mOpening\u{1b}[0m https://auth.example/x?y=1.\r\nPaste code"), vec![LoginUpdate::Url { url: "https://auth.example/x?y=1".into(), launch_url: None, instructions: None }]);
+    assert_eq!(lines.push(" here: "), vec![LoginUpdate::Prompt { message: "Paste code here:".into(), placeholder: None }]);
+    assert_eq!(lines.push("\u{1b}[1mResult\u{1b}[0m\n"), vec![LoginUpdate::Progress("Result".into())]);
     assert_eq!(first_url("Opening https://auth.example/x?y=1."), Some("https://auth.example/x?y=1"));
 }
 
@@ -47,5 +48,13 @@ async fn relays_a_newline_terminated_code_prompt() {
         LoginUpdate::Url { url: "https://example.test/login".into(), launch_url: None, instructions: None },
         LoginUpdate::Prompt { message: "Paste the authorization code and press Enter:".into(), placeholder: None },
         LoginUpdate::Succeeded { account: None },
+    ]);
+}
+
+#[tokio::test]
+async fn includes_unterminated_stderr_in_the_exit_failure() {
+    assert_eq!(login("printf 'access denied' >&2\nexit 3", vec![]).await, [
+        LoginUpdate::Progress("access denied".into()),
+        LoginUpdate::Failed("login exited with code 3: access denied".into()),
     ]);
 }

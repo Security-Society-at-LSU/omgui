@@ -20,9 +20,20 @@ impl Killer {
     }
 }
 
-#[cfg(unix)]
 pub(super) fn command(argv: &[String]) -> io::Result<sys::Command> {
     let (program, args) = argv.split_first().ok_or_else(|| io::Error::other("empty argv"))?;
+    #[cfg(windows)]
+    let program = if program == "/bin/sh" && args.first().is_some_and(|arg| arg == "-c") {
+        if let [_, script, _] = args {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = sys::Command::new("cmd");
+            cmd.args(["/S", "/C"]).raw_arg(format!("\"{script}\""));
+            return Ok(cmd);
+        }
+        omgui_exec::program::posix_sh().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this request needs Git for Windows (sh.exe)"))?
+    } else {
+        std::path::PathBuf::from(program)
+    };
     let mut cmd = sys::Command::new(program);
     cmd.args(args);
     Ok(cmd)
@@ -36,9 +47,6 @@ pub(super) fn spawn(mut cmd: sys::Command) -> io::Result<Spawned> {
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     Ok(Spawned { proc: child, killer, stdin, stdout, stderr })
 }
-
-#[cfg(unix)]
-pub(super) fn wait(proc: &mut Proc, _: &Killer) -> io::Result<sys::ExitStatus> { proc.wait() }
 
 #[cfg(unix)]
 pub(super) fn exit_signal(status: &sys::ExitStatus) -> Option<i32> { status.signal() }
@@ -55,29 +63,16 @@ impl Killer {
     pub(super) fn kill(&self) {
         let _ = self.0.locked().start_kill();
     }
-}
 
-#[cfg(windows)]
-pub(super) fn command(argv: &[String]) -> io::Result<sys::Command> {
-    use std::os::windows::process::CommandExt;
-    match argv {
-        [sh, c, script, _] if sh == "/bin/sh" && c == "-c" => {
-            let mut cmd = sys::Command::new("cmd");
-            cmd.args(["/S", "/C"]).raw_arg(format!("\"{script}\""));
-            Ok(cmd)
+    pub(super) fn wait(&mut self) -> io::Result<sys::ExitStatus> {
+        loop {
+            let status = self.0.locked().try_wait()?;
+            if let Some(status) = status {
+                self.kill();
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        [sh, c, rest @ ..] if sh == "/bin/sh" && c == "-c" => {
-            let sh = omgui_exec::program::posix_sh().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this request needs Git for Windows (sh.exe)"))?;
-            let mut cmd = sys::Command::new(sh);
-            cmd.arg("-c").args(rest);
-            Ok(cmd)
-        }
-        [program, args @ ..] => {
-            let mut cmd = sys::Command::new(program);
-            cmd.args(args);
-            Ok(cmd)
-        }
-        [] => Err(io::Error::other("empty argv")),
     }
 }
 
@@ -87,18 +82,6 @@ pub(super) fn spawn(cmd: sys::Command) -> io::Result<Spawned> {
     let (stdin, stdout, stderr) = (child.stdin().take(), child.stdout().take(), child.stderr().take());
     let killer = Killer(Arc::new(Mutex::new(child)));
     Ok(Spawned { proc: killer.clone(), killer, stdin, stdout, stderr })
-}
-
-#[cfg(windows)]
-pub(super) fn wait(proc: &mut Proc, killer: &Killer) -> io::Result<sys::ExitStatus> {
-    let status = loop {
-        if let Some(status) = proc.0.locked().try_wait()? {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(5));
-    };
-    killer.kill();
-    Ok(status)
 }
 
 #[cfg(not(unix))]

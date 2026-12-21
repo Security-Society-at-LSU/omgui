@@ -1,4 +1,3 @@
-use crate::Package;
 use std::collections::{HashMap, HashSet};
 use syn::{Item, Path, UseTree};
 
@@ -6,17 +5,11 @@ use syn::{Item, Path, UseTree};
 pub struct Names {
     pub local: HashSet<String>,
     imports: HashMap<String, String>,
-    roots: HashSet<String>,
 }
 
 impl Names {
-    pub fn new(package: &Package, items: &[Item]) -> Self {
+    pub fn new(items: &[Item]) -> Self {
         let mut names = Self::default();
-        for dep in &package.dependencies {
-            if dep.kind.is_none() {
-                names.roots.insert(dep.rename.as_ref().unwrap_or(&dep.name).replace('-', "_"));
-            }
-        }
         for item in items {
             let ident = match item {
                 Item::Struct(i) => &i.ident,
@@ -55,30 +48,24 @@ impl Names {
         self.imports.insert(local, path);
     }
 
-    pub fn resolve(&self, path: &Path) -> String {
-        let mut segments = path.segments.iter();
-        let first = segments.next().unwrap().ident.to_string();
-        let mut name = if path.leading_colon.is_some() {
-            first
-        } else if self.local.contains(&first) {
-            format!("self::{first}")
-        } else if let Some(full) = self.imports.get(&first) {
-            match full.split_once("::") {
-                Some((root, _)) if self.local.contains(root) => format!("self::{full}"),
-                _ => full.clone(),
-            }
-        } else {
-            first
+    pub fn unknown_path(&self, path: &Path, roots: &HashSet<String>) -> Option<String> {
+        let mut segments = path.segments.iter().map(|segment| segment.ident.to_string());
+        let first = segments.next()?;
+        let head = match self.imports.get(&first) {
+            _ if path.leading_colon.is_some() => first,
+            _ if self.local.contains(&first) => return None,
+            Some(import) if import.split_once("::").is_some_and(|(root, _)| self.local.contains(root)) => return None,
+            Some(import) => import.clone(),
+            None => first,
         };
-        for segment in segments {
-            name.push_str("::");
-            name.push_str(&segment.ident.to_string());
+        let root = match head.split_once("::") {
+            Some((root, _)) => root,
+            None if path.segments.len() == 1 => return None,
+            None => head.as_str(),
+        };
+        if roots.contains(root) || matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc") {
+            return None;
         }
-        name
-    }
-
-    pub fn known(&self, name: &str) -> bool {
-        let Some((root, _)) = name.split_once("::") else { return true };
-        self.roots.contains(root) || matches!(root, "crate" | "self" | "super" | "Self" | "std" | "core" | "alloc")
+        Some(std::iter::once(head).chain(segments).collect::<Vec<_>>().join("::"))
     }
 }

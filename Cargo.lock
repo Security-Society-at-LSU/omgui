@@ -3171,7 +3171,6 @@ dependencies = [
  "omgui-harness-runtime",
  "omgui-rpc",
  "omgui-util-api",
- "omgui-workload",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3742,7 +3741,6 @@ dependencies = [
  "omgui-model-config",
  "omgui-settings-api",
  "omgui-util-api",
- "omgui-workload",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3775,7 +3773,6 @@ dependencies = [
  "omgui-id",
  "omgui-trust",
  "omgui-util-api",
- "omgui-workload",
  "process-wrap",
  "serde",
  "serde_json",
@@ -4256,7 +4253,6 @@ dependencies = [
 name = "omgui-tools"
 version = "0.1.0"
 dependencies = [
- "futures",
  "omgui-tools-api",
  "omgui-util-api",
  "schemars",

@@ -1,4 +1,4 @@
-use omgui_core_api::{Dom, ElementKind as K, Node, attr};
+use omgui_core_api::{Dom, ElementKind as K, Node, NodeId, attr};
 use std::collections::HashMap;
 
 pub fn is_harness_root_todo(root: &Node, node: &Node) -> bool {
@@ -34,23 +34,18 @@ pub fn current_todos(dom: &Dom) -> Vec<&Node> {
             todos.extend(dom.children_of_kind(node.id, K::Todo).filter(|node| node.str_attr(attr::TODO_SERIES).is_some()));
         }
     }
-    if claude {
-        retain_latest_series(&mut todos, |node| {
-            if node.parent == root.id { None } else { node.str_attr(attr::TODO_SERIES) }
-        });
-    }
-    todos
+    if claude { latest_per_series(todos, Some(root.id)) } else { todos }
 }
 
 pub fn latest_todos(dom: &Dom) -> Vec<&Node> {
-    let mut todos = dom.iter().filter(|node| node.kind == K::Todo).collect();
-    retain_latest_series(&mut todos, |node| node.str_attr(attr::TODO_SERIES));
-    todos
+    latest_per_series(dom.iter().filter(|node| node.kind == K::Todo).collect(), None)
 }
 
-fn retain_latest_series<'a>(todos: &mut Vec<&'a Node>, series_of: impl Fn(&'a Node) -> Option<&'a str>) {
+fn latest_per_series<'a>(mut todos: Vec<&'a Node>, exempt_parent: Option<NodeId>) -> Vec<&'a Node> {
+    let series_of = |node: &'a Node| node.str_attr(attr::TODO_SERIES).filter(|_| Some(node.parent) != exempt_parent);
     let latest: HashMap<_, _> = todos.iter().filter_map(|&node| Some((series_of(node)?, node.id))).collect();
     if !latest.is_empty() {
         todos.retain(|node| series_of(node).is_none_or(|series| latest.get(series) == Some(&node.id)));
     }
+    todos
 }

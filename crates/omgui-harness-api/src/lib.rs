@@ -11,16 +11,16 @@ pub use availability::{Availability, AvailabilityStatus};
 pub use editor_files::DraftAttachments;
 pub use capabilities::{Capabilities, CapsBuilder, ContextDelivery, Feature, ModelSwitch};
 use omgui_base_api::delegation::AccessLevel;
-use omgui_core_api::{Dom, NodeId, TodoState, attr};
-use omgui_util_api::error::{Errc, Error, Result};
+use omgui_core_api::{Dom, Node, NodeId, TodoState, attr};
+use omgui_util_api::error::{Errc, Error, Result, err};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::future::Future;
 use std::path::PathBuf;
-use std::pin::Pin;
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 pub fn unsupported(harness: &str, what: &str) -> Error {
-    Error { code: Errc::Unsupported, message: format!("{harness} doesn't support {what}") }
+    err(Errc::Unsupported, format!("{harness} doesn't support {what}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +99,7 @@ pub struct BtwRecord {
 
 impl BtwRecord {
     pub fn running(&self) -> bool {
-        self.follow_ups.last().map_or(self.status.as_str(), |turn| turn.status.as_str()) == "running"
+        self.follow_ups.last().map_or(&self.status, |turn| &turn.status) == "running"
     }
 }
 
@@ -175,6 +175,10 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    pub fn model_text_from_message(node: &Node) -> Cow<'_, str> {
+        model_text_with_context(&node.text, node.str_attr(attr::APP_CONTEXT))
+    }
+
     pub fn model_text(&self) -> Cow<'_, str> {
         model_text_with_context(&self.text, self.context.as_deref())
     }
@@ -326,8 +330,8 @@ pub enum RecoveredInput {
     Shell { command: String, exclude: bool },
 }
 
-pub type NoticeSender = Box<dyn FnOnce(Prompt) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send>;
+pub type NoticeSender = Box<dyn FnOnce(Prompt) -> BoxFuture<Result<()>> + Send>;
 pub enum NoticeAdmission {
     Ready(NoticeSender),
-    Wait(Pin<Box<dyn Future<Output = ()> + Send>>),
+    Wait(BoxFuture<()>),
 }

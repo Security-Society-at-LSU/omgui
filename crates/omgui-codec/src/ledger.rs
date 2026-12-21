@@ -1,8 +1,7 @@
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobStatus, MessageStatus, Role, TurnStatus, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobStatus, MessageStatus, NodeId, Role, TurnStatus, attr};
 use omgui_util_api::error::Result;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -22,18 +21,14 @@ pub enum EndEvent<'a, K> {
 }
 
 pub fn cancel_stale(dom: &Dom, w: &DomWriter) -> Result<()> {
-    for node in dom.root().into_iter().flat_map(|root| dom.descendants(root.id)) {
-        let status = node.str_attr(attr::STATUS).unwrap_or_default();
-        match node.kind {
-            E::Message if status == "streaming" => w.set(node.id, attr::STATUS, MessageStatus::Cancelled)?,
-            E::Turn if node.is_open_turn() => w.close(node.id, TurnStatus::Cancelled)?,
-            E::Call if matches!(status, "running" | "pending") => w.close(node.id, CallStatus::Cancelled)?,
-            E::Decision if status == "waiting" => w.close(node.id, DecisionStatus::Cancelled)?,
-            E::Job if status == "running" => w.close(node.id, JobStatus::Cancelled)?,
-            _ => {}
-        }
-    }
-    Ok(())
+    dom.iter().try_for_each(|node| match (node.kind, node.str_attr(attr::STATUS)) {
+        (E::Message, Some("streaming")) => w.set(node.id, attr::STATUS, MessageStatus::Cancelled),
+        (E::Turn, _) if node.is_open_turn() => w.close(node.id, TurnStatus::Cancelled),
+        (E::Call, Some("running" | "pending")) => w.close(node.id, CallStatus::Cancelled),
+        (E::Decision, Some("waiting")) => w.close(node.id, DecisionStatus::Cancelled),
+        (E::Job, Some("running")) => w.close(node.id, JobStatus::Cancelled),
+        _ => Ok(()),
+    })
 }
 
 #[derive(Debug)]
@@ -50,16 +45,14 @@ impl<K: Hash + Eq> TurnLedger<K> {
 
     pub fn from_dom(dom: &Dom) -> Self {
         let session = dom.root().map_or(omgui_core_api::DOCUMENT, |root| root.id);
-        let turn = dom.children_of_kind(session, E::Turn).last().filter(|t| t.is_open_turn()).map(|turn| OpenTurn {
-            node: turn.id,
-            open: HashMap::new(),
-            waiting: dom
-                .descendants(turn.id)
-                .filter(|n| n.is_waiting_decision())
-                .map(|n| n.id)
-                .collect(),
-        });
-        Self { session, turn, closed: false }
+        let mut ledger = Self::new(session);
+        if let Some(turn) = dom.children_of_kind(session, E::Turn).last().filter(|t| t.is_open_turn()) {
+            ledger.adopt(turn.id);
+            for decision in dom.descendants(turn.id).filter(|n| n.is_waiting_decision()) {
+                ledger.wait(decision.id);
+            }
+        }
+        ledger
     }
 
     pub fn state(&self) -> SessionState {
@@ -100,7 +93,7 @@ impl<K: Hash + Eq> TurnLedger<K> {
     }
 
     pub fn get(&self, key: &K) -> Option<NodeId> {
-        self.turn.as_ref()?.open.get(key).copied()
+        self.turn()?.open.get(key).copied()
     }
 
     pub fn take(&mut self, key: &K) -> Option<NodeId> {
@@ -121,10 +114,10 @@ impl<K: Hash + Eq> TurnLedger<K> {
 
     pub fn end_turn(&mut self, w: &DomWriter, status: TurnStatus, mut hook: impl FnMut(EndEvent<'_, K>)) -> Result<()> {
         let Some(turn) = self.turn.take() else { return Ok(()) };
-        let failed = status == TurnStatus::Error;
-        for (key, node) in &turn.open {
-            w.set(*node, attr::STATUS, if failed { CallStatus::Error } else { CallStatus::Cancelled })?;
-            hook(EndEvent::Child { key, node: *node });
+        let child_status = if status == TurnStatus::Error { CallStatus::Error } else { CallStatus::Cancelled };
+        for (key, &node) in &turn.open {
+            w.set(node, attr::STATUS, child_status)?;
+            hook(EndEvent::Child { key, node });
         }
         for decision in turn.waiting {
             w.close(decision, DecisionStatus::Cancelled)?;

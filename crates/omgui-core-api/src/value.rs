@@ -2,16 +2,6 @@ use crate::NodeId;
 use crate::patch::Attrs;
 use serde::{Deserialize, Serialize};
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum ValueType {
-    Bool,
-    Int,
-    Float,
-    Str,
-    Bytes,
-    List,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Bool(bool),
@@ -24,6 +14,9 @@ pub enum Value {
 
 macro_rules! variants {
     ($($variant:ident($ty:ty) => $as:ident -> $out:ty, |$v:ident| $get:expr;)*) => {
+        #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+        pub enum ValueType { $($variant),* }
+
         impl Value {
             pub fn value_type(&self) -> ValueType {
                 match self { $(Value::$variant(_) => ValueType::$variant),* }

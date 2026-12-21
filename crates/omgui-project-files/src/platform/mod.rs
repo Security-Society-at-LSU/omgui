@@ -1,57 +1,57 @@
-#[cfg(not(target_os = "macos"))]
-use crate::{UNAVAILABLE, valid_path, valid_search_query};
-#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 
+use crate::{UNAVAILABLE, valid_path, valid_search_query};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 #[cfg(target_os = "linux")]
-#[path = "linux.rs"]
-mod native;
+mod linux;
 #[cfg(windows)]
-#[path = "windows.rs"]
-mod native;
+mod windows;
 #[cfg(target_os = "macos")]
-#[path = "macos.rs"]
-mod native;
-#[cfg(any(target_os = "linux", windows))]
-pub use native::Root;
+mod macos;
+#[cfg(target_os = "linux")]
+pub use linux::Root;
+#[cfg(windows)]
+pub use windows::Root;
 #[cfg(target_os = "macos")]
-use native::Root;
+use macos::Root;
 
 #[cfg(target_os = "macos")]
 pub mod helper;
 #[cfg(target_os = "macos")]
 pub mod sandbox;
-#[cfg(target_os = "macos")]
-pub use helper::{inspect, search};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "../operations.rs"]
 mod operations;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use operations::{inspect_root, search_root};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use operations::MAX_SEARCH_RESULTS;
 
-#[cfg(any(target_os = "linux", windows))]
 pub fn inspect(root: &Path, segments: &[String], read: bool) -> Option<String> {
     valid_path(segments, read).then(|| {
-        Root::open(root).map_or_else(|_| UNAVAILABLE.to_owned(), |root| inspect_root(&root, segments, read))
+        #[cfg(any(target_os = "linux", windows))]
+        let result = Root::open(root).ok().map(|root| operations::inspect_root(&root, segments, read));
+        #[cfg(target_os = "macos")]
+        let result = helper::ask::<crate::ProjectFiles>(&helper::Request::Inspect {
+            root: root.to_owned(), segments: segments.to_vec(), read,
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let result = None;
+        result.unwrap_or_else(|| UNAVAILABLE.to_owned())
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn inspect(_: &Path, segments: &[String], read: bool) -> Option<String> {
-    valid_path(segments, read).then(|| UNAVAILABLE.to_owned())
-}
-
-#[cfg(any(target_os = "linux", windows))]
 pub fn search(root: &Path, query: &str) -> Option<String> {
     valid_search_query(query).then(|| {
-        Root::open(root).map_or_else(|_| UNAVAILABLE.to_owned(), |root| search_root(&root, query))
+        #[cfg(any(target_os = "linux", windows))]
+        let result = Root::open(root).ok().map(|root| operations::search_root(&root, query));
+        #[cfg(target_os = "macos")]
+        let result = helper::ask::<crate::SearchResult>(&helper::Request::Search {
+            root: root.to_owned(), query: query.to_owned(),
+        });
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let result = None;
+        result.unwrap_or_else(|| UNAVAILABLE.to_owned())
     })
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn search(_: &Path, query: &str) -> Option<String> {
-    valid_search_query(query).then(|| UNAVAILABLE.to_owned())
 }

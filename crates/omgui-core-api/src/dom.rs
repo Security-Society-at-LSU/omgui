@@ -76,8 +76,7 @@ impl Dom {
     }
 
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let ids = self.get(id).map_or(&[][..], |n| &n.children);
-        ids.iter().filter_map(|c| self.get(*c))
+        self.get(id).into_iter().flat_map(|n| &n.children).filter_map(|&c| self.get(c))
     }
 
     pub fn children_of_kind(&self, id: NodeId, kind: ElementKind) -> impl Iterator<Item = &Node> {
@@ -98,11 +97,6 @@ impl Dom {
     }
 
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let mut next = self.get(id).map(|n| n.parent);
-        std::iter::from_fn(move || {
-            let node = self.get(next?)?;
-            next = Some(node.parent);
-            Some(node)
-        })
+        std::iter::successors(self.get(id), |n| self.get(n.parent)).skip(1)
     }
 }

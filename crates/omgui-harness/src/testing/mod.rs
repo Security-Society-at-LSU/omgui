@@ -4,13 +4,9 @@ pub use scripted::{ScriptedAdapter, Seen};
 
 use omgui_codec::native::NativeCodec;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, Draft, Patch, PatchSink, TextUpdate};
-use omgui_core_api::NodeId;
+use omgui_core_api::{Dom, Draft, NodeId, Patch, PatchSink, TextUpdate};
 use omgui_util_api::error::Result;
-use std::collections::BTreeMap;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, time::Duration};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -20,20 +16,12 @@ pub struct WatchSink {
 }
 
 impl PatchSink for WatchSink {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
-
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
-        let patch = self.inner.commit_at(draft, ts)?;
-        self.seq.send_replace(patch.seq);
-        Ok(patch)
+        self.inner.commit_at(draft, ts).inspect(|patch| { self.seq.send_replace(patch.seq); })
     }
 
     fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
-        let seq = self.inner.reconcile_text_at(node, update, ts)?;
-        if let Some(seq) = seq { self.seq.send_replace(seq); }
-        Ok(seq)
+        Ok(self.inner.reconcile_text_at(node, update, ts)?.inspect(|&seq| { self.seq.send_replace(seq); }))
     }
 }
 
@@ -74,15 +62,14 @@ impl FakeProcess {
     pub fn install(dir: &Path, script: &str) -> io::Result<Self> {
         let dir = std::path::absolute(dir)?;
         let executable = dir.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(dir.join("script"), script)?;
-        std::fs::write(dir.join("version"), "19.0.0\n")?;
+        fs::write(dir.join("script"), script)?;
+        fs::write(dir.join("version"), "19.0.0\n")?;
         let fixture = env!("OMGUI_FAKE_HARNESS");
-        if !executable.is_file() {
-            match std::fs::hard_link(fixture, &executable) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(_) => { std::fs::copy(fixture, &executable)?; }
-            }
+        if !executable.is_file()
+            && let Err(error) = fs::hard_link(fixture, &executable)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            fs::copy(fixture, &executable)?;
         }
         Ok(Self { dir, executable })
     }
@@ -91,13 +78,16 @@ impl FakeProcess {
         &self.executable
     }
 
+    fn read(&self, log: &str) -> String {
+        fs::read_to_string(self.dir.join(log)).unwrap_or_default()
+    }
+
     pub fn args(&self) -> Vec<String> {
-        std::fs::read_to_string(self.dir.join("args")).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default()
+        self.read("args").lines().map(str::to_owned).collect()
     }
 
     pub fn env(&self) -> BTreeMap<String, String> {
-        let text = std::fs::read_to_string(self.dir.join("env")).unwrap_or_default();
-        text.lines().filter_map(|line| line.split_once('=').map(|(key, value)| (key.to_owned(), value.to_owned()))).collect()
+        self.read("env").lines().filter_map(|line| line.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
     }
 
     pub fn received(&self) -> Vec<serde_json::Value> {
@@ -109,8 +99,7 @@ impl FakeProcess {
     }
 
     fn received_on(&self, log: &str) -> Vec<serde_json::Value> {
-        let text = std::fs::read_to_string(self.dir.join(log)).unwrap_or_default();
-        text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        self.read(log).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
     }
 }
 

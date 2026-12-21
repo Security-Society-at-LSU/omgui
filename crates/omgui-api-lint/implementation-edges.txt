@@ -74,7 +74,6 @@ omgui-backend -> omgui-exec
 omgui-backend -> omgui-fs
 omgui-backend -> omgui-harness-runtime
 omgui-backend -> omgui-rpc
-omgui-backend -> omgui-workload
 omgui-bus -> omgui-core
 omgui-bus -> omgui-fs
 omgui-codec -> omgui-journal
@@ -158,10 +157,8 @@ omgui-model-config -> omgui-fs
 omgui-models -> omgui-exec
 omgui-models -> omgui-fs
 omgui-models -> omgui-model-config
-omgui-models -> omgui-workload
 omgui-net -> omgui-exec
 omgui-net -> omgui-id
-omgui-net -> omgui-workload
 omgui-node-accounts -> omgui-id
 omgui-node-accounts -> omgui-models
 omgui-node-accounts -> omgui-napi

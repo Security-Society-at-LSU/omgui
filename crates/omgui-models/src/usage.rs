@@ -5,7 +5,6 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use omgui_workload::{Owner, track_tokio};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -56,7 +55,7 @@ pub struct Limit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountSource { Report, UnlinkedReport, SignedIn, UnlinkedSignIn }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Email(String);
 
 impl fmt::Debug for Email {
@@ -76,7 +75,11 @@ pub struct Account {
 
 impl Account {
     pub fn new(source: AccountSource, limits: Vec<Limit>) -> Self {
-        Self { label: "Email unavailable".to_owned(), email: None, source, reset_target: None, reset_reported_at: None, limits, resets: (0, 0) }
+        Self::identified(source, limits, account_identity(None, []))
+    }
+
+    fn identified(source: AccountSource, limits: Vec<Limit>, (label, email): (String, Option<Email>)) -> Self {
+        Self { label, email, source, reset_target: None, reset_reported_at: None, limits, resets: (0, 0) }
     }
 }
 
@@ -100,34 +103,28 @@ pub fn parse(json: &str) -> Result<Usage, String> {
     if !root["reports"].is_array() && !root["accountsWithoutUsage"].is_array() {
         return Err("omp did not return a usage report.".to_owned());
     }
-    let mut providers: Vec<Provider> = Vec::new();
-    for report in root["reports"].as_array().into_iter().flatten() {
+    let generated_at = root["generatedAt"].as_i64().unwrap_or_default();
+    let mut providers = Vec::new();
+    let reports = root["reports"].as_array().into_iter().flatten().map(|r| (r, AccountSource::Report));
+    let signed_in = root["accountsWithoutUsage"].as_array().into_iter().flatten().map(|r| (r, AccountSource::SignedIn));
+    for (report, source) in reports.chain(signed_in) {
         let id = report["provider"].as_str().and_then(display_text).unwrap_or("unknown");
-        let accounts = &mut provider_entry(&mut providers, id).accounts;
-        let meta = &report["metadata"];
-        let (label, email) = report_identity(meta);
-        let reset_target = ResetTarget::from_credential(id, &meta["credentialId"]);
-        let reported_at = report["fetchedAt"].as_i64().filter(|&at| at > 0);
-        let limits = report["limits"].as_array().into_iter().flatten().map(|l| {
-            let window = l["window"]["id"].as_str().and_then(display_text).unwrap_or("");
-            let fallback = if window.is_empty() { "Limit" } else { window };
-            Limit { label: l["label"].as_str().and_then(display_text).unwrap_or(fallback).into(), window: window.into(), fraction: used_fraction(&l["amount"]), resets_at: l["window"]["resetsAt"].as_i64(), reported_at, stale: false }
-        });
-        let credits = &report["resetCredits"];
-        accounts.push(Account { label, email, source: AccountSource::Report, reset_target,
-            reset_reported_at: if report.get("fetchedAt").is_some() {
-                report["fetchedAt"].as_i64().filter(|&at| at > 0)
-            } else {
-                root["generatedAt"].as_i64().filter(|&at| at > 0)
-            },
-            limits: limits.collect(), resets: (credits["availableCount"].as_u64().unwrap_or(0), credits["redeemableCount"].as_u64().unwrap_or(0)) });
-    }
-    for account in root["accountsWithoutUsage"].as_array().into_iter().flatten() {
-        let id = account["provider"].as_str().and_then(display_text).unwrap_or("unknown");
-        let accounts = &mut provider_entry(&mut providers, id).accounts;
-        let (label, email) = report_identity(account);
-        let reset_target = ResetTarget::from_credential(id, &account["credentialId"]);
-        accounts.push(Account { label, email, source: AccountSource::SignedIn, reset_target, reset_reported_at: None, limits: Vec::new(), resets: (0, 0) });
+        let meta = if source == AccountSource::Report { &report["metadata"] } else { report };
+        let mut account = Account::identified(source, Vec::new(), report_identity(meta));
+        account.reset_target = ResetTarget::from_credential(id, &meta["credentialId"]);
+        if source == AccountSource::Report {
+            let reported_at = report["fetchedAt"].as_i64().filter(|&at| at > 0);
+            account.reset_reported_at = if report.get("fetchedAt").is_some() { reported_at } else { (generated_at > 0).then_some(generated_at) };
+            let credits = &report["resetCredits"];
+            account.resets = (credits["availableCount"].as_u64().unwrap_or(0), credits["redeemableCount"].as_u64().unwrap_or(0));
+            account.limits = report["limits"].as_array().into_iter().flatten().map(|l| {
+                let window = l["window"]["id"].as_str().and_then(display_text);
+                let label = l["label"].as_str().and_then(display_text).or(window).unwrap_or("Limit");
+                Limit { label: label.into(), window: window.unwrap_or_default().into(), fraction: used_fraction(&l["amount"]),
+                    resets_at: l["window"]["resetsAt"].as_i64(), reported_at, stale: false }
+            }).collect();
+        }
+        provider_entry(&mut providers, id, None).accounts.push(account);
     }
     for p in &mut providers {
         let Some(windows) = root["capacity"].get(&p.id).and_then(Value::as_array) else { continue };
@@ -140,16 +137,17 @@ pub fn parse(json: &str) -> Result<Usage, String> {
         }).collect();
         p.capacity = (!parts.is_empty()).then(|| parts.join(" · "));
     }
-    Ok(Usage { generated_at: root["generatedAt"].as_i64().unwrap_or_default(), providers, report_error: None })
+    Ok(Usage { generated_at, providers, report_error: None })
 }
 
 fn decode(json: &str) -> Result<Value, String> {
     serde_json::from_str(json).map_err(|error| format!("omp usage printed invalid JSON at line {}, column {}.", error.line(), error.column()))
 }
 
-fn provider_entry<'a>(providers: &'a mut Vec<Provider>, id: &str) -> &'a mut Provider {
+fn provider_entry<'a>(providers: &'a mut Vec<Provider>, id: &str, service: Option<String>) -> &'a mut Provider {
     let index = providers.iter().position(|p| p.id == id).unwrap_or_else(|| {
-        providers.push(Provider { id: id.into(), name: provider_name(id), accounts: Vec::new(), capacity: None });
+        let name = service.filter(|s| display_text(s).is_some()).unwrap_or_else(|| provider_name(id));
+        providers.push(Provider { id: id.into(), name, accounts: Vec::new(), capacity: None });
         providers.len() - 1
     });
     &mut providers[index]
@@ -213,20 +211,14 @@ fn email_in(value: &str) -> Option<&str> {
 
 fn mask_email(email: &str) -> String {
     fn initial(part: &str) -> &str {
-        let mut characters = part.graphemes(true);
-        let Some(first) = characters.next() else { return "" };
-        if characters.next().is_some() && first.starts_with(char::is_alphanumeric) { first } else { "" }
+        part.graphemes(true).next().filter(|s| s.len() < part.len() && s.starts_with(char::is_alphanumeric)).unwrap_or("")
     }
     let (local, domain) = email.split_once('@').expect("validated mailbox");
-    let base = local.split_once('+').map_or(local, |(base, _)| base);
-    let (hidden, suffix) = domain.rsplit_once('.').map_or((domain, ""), |(prefix, suffix)| {
-        if suffix.len() <= 24 && suffix.chars().all(char::is_alphabetic) {
-            (prefix, &domain[prefix.len()..])
-        } else {
-            (domain, "")
-        }
-    });
-    let first_domain_label = hidden.split('.').next().unwrap_or(hidden);
+    let suffix = domain.rsplit_once('.')
+        .filter(|(_, tld)| tld.len() <= 24 && tld.chars().all(char::is_alphabetic))
+        .map_or("", |(prefix, _)| &domain[prefix.len()..]);
+    let base = local.split('+').next().unwrap_or_default();
+    let first_domain_label = domain.split('.').next().unwrap_or_default();
     format!("{}•••@{}•••{suffix}", initial(base), initial(first_domain_label))
 }
 
@@ -246,15 +238,15 @@ fn used_fraction(amount: &Value) -> Option<f32> {
 }
 
 fn provider_name(id: &str) -> String {
-    let known = match id { "anthropic" => "Anthropic", "openai-codex" => "OpenAI Codex", "openai" => "OpenAI", "google" => "Google", "gemini" => "Gemini", _ => "" };
-    if !known.is_empty() { return known.into(); }
+    if id == "openai" { return "OpenAI".into(); }
+    if id == "openai-codex" { return "OpenAI Codex".into(); }
     let mut chars = id.chars();
     chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
 async fn omp(program: &Path, args: &[String], failure: &str) -> Result<String, String> {
     let command = omgui_exec::exec::command(program, args, &[], None);
-    let command = track_tokio(command, Owner::Job(format!("OMP {} {}", args[0], args[1]))).map_err(|_| failure.to_owned())?;
+    let command = omgui_exec::exec::track_job(command, format!("OMP {} {}", args[0], args[1])).map_err(|_| failure.to_owned())?;
     tokio::time::timeout(Duration::from_secs(30), omgui_exec::exec::run_checked(command))
         .await.map_err(|_| failure.to_owned())?.map_err(|_| failure.to_owned())
 }

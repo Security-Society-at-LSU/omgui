@@ -6,7 +6,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-omgui-workload.workspace = true
 omgui-base-api.workspace = true
 omgui-harness-api.workspace = true
 omgui-account-api.workspace = true

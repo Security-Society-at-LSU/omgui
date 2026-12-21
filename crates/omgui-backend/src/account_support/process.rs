@@ -1,6 +1,5 @@
 use omgui_account_api::CommandSpec;
 use omgui_util_api::error::{Context, Result};
-use omgui_workload::{Owner, track_tokio};
 use tokio::process::Child;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,18 +14,16 @@ pub fn command(spec: &CommandSpec) -> tokio::process::Command {
 }
 
 pub async fn output(spec: &CommandSpec) -> Result<ProcessOutput> {
-    let command = command(spec);
     let context = || format!("running {}", spec.program_name());
-    let mut command = track_tokio(command, Owner::Job(format!("{} account command", spec.program_name()))).with_context(context)?;
+    let mut command = omgui_exec::exec::track_job(command(spec), format!("{} account command", spec.program_name())).with_context(context)?;
     let out = omgui_exec::exec::output(&mut command).await.with_context(context)?;
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     Ok(ProcessOutput { code: out.status.code(), stdout: text(out.stdout), stderr: text(out.stderr) })
 }
 
 pub fn spawn(spec: &CommandSpec) -> Result<Child> {
-    let command = command(spec);
     let context = || format!("starting {}", spec.program_name());
-    let mut command = track_tokio(command, Owner::Job(format!("{} sign-in", spec.program_name()))).with_context(context)?;
+    let mut command = omgui_exec::exec::track_job(command(spec), format!("{} sign-in", spec.program_name())).with_context(context)?;
     omgui_rpc::proc::spawn(&mut command).with_context(context)
 }
 

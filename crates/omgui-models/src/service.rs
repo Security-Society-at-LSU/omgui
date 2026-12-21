@@ -18,7 +18,6 @@ use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, V
 use omgui_model_config::workflows::{Workflow, WorkflowFiles, WorkflowSnapshot};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
-use omgui_workload::{Owner, track_tokio};
 use tokio::sync::OnceCell;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -75,20 +74,16 @@ pub async fn subscription_accounts(rpc: &dyn OmpRpc<Extra>, harnesses: &[Arc<Acc
 async fn omp_subscription_accounts(rpc: &dyn OmpRpc<Extra>) -> Vec<SubscriptionAccount> {
     let deadline = Instant::now() + ACCOUNT_LOOKUP_TIMEOUT;
     let Ok(Ok(providers)) = timeout_at(deadline, rpc.get_login_providers()).await else { return Vec::new() };
-    let accounts = join_all(providers.into_iter().filter(|provider| provider.authenticated).map(|provider| async move {
-        let Ok(Ok(accounts)) = timeout_at(deadline, rpc.get_logout_accounts(&provider.id)).await else { return None };
-        Some((provider, accounts))
-    })).await;
-    accounts.into_iter().flatten().flat_map(|(provider, accounts)| {
-        accounts.into_iter().filter_map(move |account| {
-            (account.provider == provider.id && account.kind == "oauth").then(|| SubscriptionAccount {
-                provider: account.provider,
-                service: provider.name.clone(),
-                account: (!account.label.trim().is_empty()).then_some(account.label),
-                credential_id: Some(account.credential_id),
-            })
-        })
-    }).collect()
+    let authenticated = providers.into_iter().filter(|p| p.authenticated);
+    join_all(authenticated.map(|provider| async move {
+        let Ok(Ok(accounts)) = timeout_at(deadline, rpc.get_logout_accounts(&provider.id)).await else { return Vec::new() };
+        accounts.into_iter().filter(|a| a.provider == provider.id && a.kind == "oauth").map(|account| SubscriptionAccount {
+            provider: account.provider,
+            service: provider.name.clone(),
+            account: (!account.label.trim().is_empty()).then_some(account.label),
+            credential_id: Some(account.credential_id),
+        }).collect()
+    })).await.into_iter().flatten().collect()
 }
 
 pub struct SettingsLoad {
@@ -151,8 +146,6 @@ impl std::fmt::Debug for Backend {
     }
 }
 
-type LoginTarget = (Box<Login>, Option<Arc<Account>>);
-
 impl Backend {
     pub fn new(parts: Parts) -> Self {
         Self(Arc::new(Inner {
@@ -176,19 +169,15 @@ impl Backend {
     }
 
     pub async fn save_workflow(&self, workflow: &Workflow, previous_role: Option<&str>, snapshot: &WorkflowSnapshot) -> Result<()> {
-        WorkflowFiles::new(&self.files().await?).save(workflow, previous_role, snapshot, self.validator()).await
+        WorkflowFiles::new(&self.files().await?).save(workflow, previous_role, snapshot, self.0.parts.validator.as_ref()).await
     }
 
     pub async fn delete_workflow(&self, role: &str, snapshot: &WorkflowSnapshot) -> Result<()> {
-        WorkflowFiles::new(&self.files().await?).delete(role, snapshot, self.validator()).await
+        WorkflowFiles::new(&self.files().await?).delete(role, snapshot, self.0.parts.validator.as_ref()).await
     }
 
-    fn validator(&self) -> &dyn SettingsValidator<serde_json::Value> {
-        self.0.parts.validator.as_ref()
-    }
-
-    fn harness(&self, id: &str) -> Result<&Arc<Account>> {
-        self.0.parts.harnesses.iter().find(|h| h.id() == id).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown harness {id}")))
+    fn harness(&self, id: &str) -> Result<&Account> {
+        self.0.parts.harnesses.iter().map(Arc::as_ref).find(|h| h.id() == id).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("unknown harness {id}")))
     }
 
     async fn refresh_login_providers(&self) -> Result<Vec<LoginProvider>> {
@@ -205,31 +194,22 @@ impl Backend {
     }
 
     pub async fn providers(&self) -> Vec<ProviderEntry> {
-        let mut entries = Vec::new();
-        match self.refresh_login_providers().await {
+        let omp = |id, name, auth, removal| ProviderEntry { key: ProviderKey::new(OMP, id), name, auth, removal, harness_name: OMP.into() };
+        let mut entries = match self.refresh_login_providers().await {
             Ok(mut providers) => {
                 let rank = |p: &LoginProvider| if p.authenticated { 0 } else if p.available { 1 } else { 2 };
-                providers.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-                entries.extend(providers.into_iter().map(|provider| ProviderEntry {
-                    removal: Removal::Listed,
-                    key: ProviderKey::new(OMP, &provider.id),
-                    name: provider.name,
-                    harness_name: OMP.to_owned(),
-                    auth: match (provider.authenticated, provider.available) {
-                        (true, _) => Auth::Login { signed_in: true, account: None },
-                        (false, true) => Auth::Login { signed_in: false, account: None },
-                        (false, false) => Auth::Unavailable { reason: "omp offers no sign in for this provider now".into() },
-                    },
-                }));
+                providers.sort_by_cached_key(|p| (rank(p), p.name.to_lowercase()));
+                providers.into_iter().map(|p| {
+                    let auth = if p.authenticated || p.available {
+                        Auth::Login { signed_in: p.authenticated, account: None }
+                    } else {
+                        Auth::Unavailable { reason: "omp offers no sign in for this provider now".into() }
+                    };
+                    omp(p.id, p.name, auth, Removal::Listed)
+                }).collect()
             }
-            Err(error) => entries.push(ProviderEntry {
-                removal: Removal::Unsupported,
-                key: ProviderKey::new(OMP, OMP),
-                name: OMP.into(),
-                harness_name: OMP.to_owned(),
-                auth: Auth::Unavailable { reason: error.message },
-            }),
-        }
+            Err(error) => vec![omp(OMP.into(), OMP.into(), Auth::Unavailable { reason: error.message }, Removal::Unsupported)],
+        };
         entries.extend(self.api_key_rows().await);
         for harness in &self.0.parts.harnesses {
             let (auth, removal) = match harness.sign_in_state().await {
@@ -252,19 +232,17 @@ impl Backend {
     async fn api_key_rows(&self) -> Vec<ProviderEntry> {
         let Ok(files) = self.files().await else { return Vec::new() };
         let Ok(models) = ModelsYml::load(&files.models()) else { return Vec::new() };
-        let oauth: Vec<String> = self.0.login_providers.locked().iter().map(|p| p.id.clone()).collect();
-        let source = |provider: &str| keys::credential_source(&models, provider, keys::builtin_environment_names(provider), &keys::env_present);
-        let custom = models.providers().into_iter().filter(|e| (e.api_key.is_some() || e.base_url.is_some()) && !oauth.contains(&e.id)).map(|e| e.id);
-        let builtin = keys::listed_builtins().filter(|p| !oauth.iter().any(|id| id.as_str() == *p) && models.provider(p).is_none() && matches!(source(p), KeySource::Environment(_))).map(str::to_owned);
-        custom
-            .chain(builtin)
-            .map(|provider| {
-                let source = source(provider.as_str());
-                let configured_via = source.configured_via();
-                let instructions = keys::key_instructions(&provider, &source, keys::builtin_environment_names(&provider));
-                ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, &provider), name: provider, harness_name: "omp API keys".to_owned(), auth: Auth::ApiKey { configured_via, instructions } }
-            })
-            .collect()
+        let oauth: Vec<_> = self.0.login_providers.locked().iter().map(|p| p.id.clone()).collect();
+        let custom = models.providers().into_iter().filter(|e| e.api_key.is_some() || e.base_url.is_some()).map(|e| (e.id, false));
+        let builtin = keys::listed_builtins().filter(|p| models.provider(p).is_none()).map(|p| (p.to_owned(), true));
+        custom.chain(builtin).filter_map(|(provider, builtin)| {
+            if oauth.contains(&provider) { return None; }
+            let names = keys::builtin_environment_names(&provider);
+            let source = keys::credential_source(&models, &provider, names, &keys::env_present);
+            if builtin && !matches!(source, KeySource::Environment(_)) { return None; }
+            let auth = Auth::ApiKey { configured_via: source.configured_via(), instructions: keys::key_instructions(&provider, &source, names) };
+            Some(ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, &provider), name: provider, harness_name: "omp API keys".into(), auth })
+        }).collect()
     }
 
     pub fn login(&self, key: ProviderKey) -> UnboundedReceiver<LoginUpdate> {
@@ -276,28 +254,22 @@ impl Backend {
             logins.insert(key.clone(), control_tx);
         }
         let backend = self.clone();
-        tokio::spawn(async move { backend.run_login(key, controls, updates).await });
+        tokio::spawn(async move {
+            if let Err(error) = backend.run_login(&key, controls, &updates).await {
+                let _ = updates.send(LoginUpdate::Failed(error.message));
+            }
+        });
         update_rx
     }
 
-    fn login_strategy(&self, key: &ProviderKey) -> Result<LoginTarget> {
-        let unsupported = |e: &dyn std::fmt::Display| omgui_util_api::error::err(Errc::Unsupported, e.to_string());
-        if key.harness == OMP {
+    async fn run_login(&self, key: &ProviderKey, mut controls: UnboundedReceiver<LoginControl>, updates: &UnboundedSender<LoginUpdate>) -> Result<()> {
+        let (strategy, harness) = if key.harness == OMP {
             let known = self.0.login_providers.locked().iter().find(|p| p.id == key.provider).cloned();
             let provider = known.unwrap_or_else(|| LoginProvider { id: key.provider.clone(), name: key.provider.clone(), available: true, authenticated: false });
-            return Ok((self.0.parts.omp_account.login_provider(provider).map_err(|e| unsupported(&e))?, None));
-        }
-        let harness = self.harness(&key.harness)?.clone();
-        Ok((harness.login(LoginKind::Browser).map_err(|e| unsupported(&e))?, Some(harness)))
-    }
-
-    async fn run_login(&self, key: ProviderKey, mut controls: UnboundedReceiver<LoginControl>, updates: UnboundedSender<LoginUpdate>) {
-        let (strategy, harness) = match self.login_strategy(&key) {
-            Ok(found) => found,
-            Err(error) => {
-                let _ = updates.send(LoginUpdate::Failed(error.message));
-                return;
-            }
+            (self.0.parts.omp_account.login_provider(provider)?, None)
+        } else {
+            let harness = self.harness(&key.harness)?;
+            (harness.login(LoginKind::Browser)?, Some(harness))
         };
         let (control_tx, control_rx) = mpsc::channel(16);
         let (update_tx, mut update_rx) = mpsc::channel(16);
@@ -313,7 +285,7 @@ impl Backend {
         let forward_updates = async {
             while let Some(mut update) = update_rx.recv().await {
                 if matches!(update, LoginUpdate::Succeeded { .. })
-                    && let Some(harness) = &harness
+                    && let Some(harness) = harness
                     && !matches!(harness.sign_in_state().await, SignInState::SignedIn { .. })
                 {
                     update = LoginUpdate::Failed(format!("{} still reports no sign in", harness.name()));
@@ -322,6 +294,7 @@ impl Backend {
             }
         };
         tokio::join!(run, forward_updates);
+        Ok(())
     }
 
     pub fn submit_input(&self, key: &ProviderKey, text: String) {
@@ -367,7 +340,7 @@ impl Backend {
                     return fail(Errc::InvalidArgument, "The active sign in changed. Check the account again");
                 }
                 let process = omgui_exec::exec::command(&command.program, &command.args, &command.env, command.current_dir.as_deref());
-                let process = track_tokio(process, Owner::Job(format!("{} sign-out", key.harness)))?;
+                let process = omgui_exec::exec::track_job(process, format!("{} sign-out", key.harness))?;
                 if let Err(error) = omgui_exec::exec::run_checked(process).await {
                     return fail(Errc::Io, format!("`{}` failed: {error}", command_line(&command)));
                 }
@@ -380,12 +353,10 @@ impl Backend {
         }
     }
 
-    fn logout_command(&self, key: &ProviderKey) -> Result<(&Arc<Account>, CommandSpec)> {
+    fn logout_command(&self, key: &ProviderKey) -> Result<(&Account, CommandSpec)> {
         let harness = self.harness(&key.harness)?;
-        match harness.logout_command() {
-            Some(command) => Ok((harness, command)),
-            None => fail(Errc::Unsupported, format!("{} has no sign out", harness.name())),
-        }
+        let command = harness.logout_command().ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("{} has no sign out", harness.name())))?;
+        Ok((harness, command))
     }
 
     pub async fn prepare_catalog(&self, force: bool) -> Result<()> {
@@ -407,7 +378,7 @@ impl Backend {
         }
         if stamp.models.is_some() && (force || current.as_ref().is_none_or(|(old, result)| result.is_err() || old.models != stamp.models)) {
             let models = ModelsYml::load(&files.models())?;
-            if let Err(error) = models.validate(self.validator()).await {
+            if let Err(error) = models.validate(self.0.parts.validator.as_ref()).await {
                 if error.code == Errc::Rejected { *current = Some((stamp, Err(error.clone()))); }
                 return Err(error);
             }
@@ -417,28 +388,24 @@ impl Backend {
         Ok(())
     }
 
+    async fn available_models(&self) -> Result<Vec<RpcModel>> {
+        self.prepare_catalog(false).await?;
+        self.0.parts.rpc.get_available_models().await
+    }
+
     pub async fn catalog(&self) -> Result<Catalog> {
         let config = OmpConfig::load(&self.files().await?.config())?;
-        self.prepare_catalog(false).await?;
-        let available = self.0.parts.rpc.get_available_models().await?;
-        catalog(&available, &config, &self.provider_names().await)
+        catalog(&self.available_models().await?, &config, &self.provider_names().await)
     }
 
     pub async fn load_settings(&self, documents: SettingsDocuments, section: Section) -> SettingsLoad {
-        let (available, catalog_error) = if matches!(section, Section::All | Section::Models | Section::Providers) {
-            let result = match self.prepare_catalog(false).await {
-                Ok(()) => self.0.parts.rpc.get_available_models().await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(models) => (models, None),
-                Err(error) => (Vec::new(), Some(error.to_string())),
-            }
-        } else {
-            (Vec::new(), None)
+        let available = match section {
+            Section::All | Section::Models | Section::Providers => self.available_models().await,
+            _ => Ok(Vec::new()),
         };
+        let catalog_error = available.as_ref().err().map(ToString::to_string);
         let names = if matches!(section, Section::All | Section::Providers) { self.provider_names().await } else { HashMap::new() };
-        let mut settings = settings::settings(&documents.config, &documents.models, &available, &names, section);
+        let mut settings = settings::settings(&documents.config, &documents.models, available.as_deref().unwrap_or_default(), &names, section);
         if matches!(section, Section::All | Section::Harnesses) {
             settings.harnesses = self.harness_models();
         }
@@ -451,25 +418,20 @@ impl Backend {
         let err = |location: &str, message: String| vec![ValidationError { location: location.into(), message }];
         let SettingsDocuments { mut config, mut models, .. } = loaded.documents;
         let edited = settings::apply_settings(&mut config, &mut models, &loaded.settings, &settings)?;
-        let (mut harness_edits, mut errors) = (Vec::new(), Vec::new());
-        for after in &settings.harnesses {
-            let (Some(before), Ok(harness)) = (loaded.settings.harnesses.iter().find(|b| b.harness == after.harness), self.harness(&after.harness)) else { continue };
-            if before == after {
-                continue;
-            }
-            match check_harness_model(harness.as_ref(), after) {
-                Ok(()) => harness_edits.push((harness, before, after)),
-                Err(message) => errors.push(ValidationError { location: harness.name().into(), message }),
-            }
-        }
-        if !errors.is_empty() {
-            return Err(errors);
-        }
+        let harness_edits: Vec<_> = settings.harnesses.iter().filter_map(|after| {
+            let before = loaded.settings.harnesses.iter().find(|b| b.harness == after.harness)?;
+            (before != after).then_some((self.harness(&after.harness).ok()?, before, after))
+        }).collect();
+        let errors: Vec<_> = harness_edits.iter().filter_map(|&(harness, _, after)| {
+            let message = check_harness_model(harness, after).err()?;
+            Some(ValidationError { location: harness.name().into(), message })
+        }).collect();
+        if !errors.is_empty() { return Err(errors); }
         if edited.config {
-            config.validate(self.validator()).await.map_err(|e| err("config.yml", e.to_string()))?;
+            config.validate(self.0.parts.validator.as_ref()).await.map_err(|e| err("config.yml", e.to_string()))?;
         }
         if edited.models {
-            models.validate(self.validator()).await.map_err(|e| err("models.yml", e.to_string()))?;
+            models.validate(self.0.parts.validator.as_ref()).await.map_err(|e| err("models.yml", e.to_string()))?;
         }
         if edited.config {
             config.save().map_err(|e| err("config.yml", e.to_string()))?;
@@ -478,7 +440,7 @@ impl Backend {
             models.save().map_err(|e| err("models.yml", e.to_string()))?;
         }
         for (harness, before, after) in harness_edits {
-            write_harness_model(harness.as_ref(), before, after).map_err(|message| err(harness.name(), message))?;
+            write_harness_model(harness, before, after).map_err(|e| err(harness.name(), e.to_string()))?;
         }
         let files = self.files().await.map_err(|e| err("Model settings", e.to_string()))?;
         let documents = SettingsDocuments::read(&files).map_err(|e| vec![e])?;
@@ -516,15 +478,15 @@ fn check_harness_model(harness: &Account, after: &HarnessModel) -> Result<(), St
     Ok(())
 }
 
-fn write_harness_model(harness: &Account, before: &HarnessModel, after: &HarnessModel) -> Result<(), String> {
-    let mut settings = harness.read_model().map_err(|e| e.to_string())?;
+fn write_harness_model(harness: &Account, before: &HarnessModel, after: &HarnessModel) -> Result<()> {
+    let mut settings = harness.read_model()?;
     if before.model != after.model {
         settings.model = (!after.model.is_empty()).then(|| after.model.clone());
     }
     if before.effort != after.effort {
         settings.effort = (!after.effort.is_empty()).then(|| after.effort.clone());
     }
-    harness.write_model(&settings).map_err(|e| e.to_string())
+    harness.write_model(&settings)
 }
 
 fn command_credential(account: Option<&str>, command: &CommandSpec) -> Credential {

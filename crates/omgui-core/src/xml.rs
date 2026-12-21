@@ -1,5 +1,5 @@
-use omgui_core_api::{Dom, ElementKind, NodeId, SCHEMA_VERSION, Value};
-use base64::Engine as _;
+use omgui_core_api::{Dom, SCHEMA_VERSION, Value};
+use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::fmt::{self, Write};
 
@@ -9,96 +9,63 @@ pub fn to_string(dom: &Dom) -> String {
     out
 }
 
-enum Step {
-    Open(NodeId, usize),
-    Close(ElementKind, usize),
-}
-
 fn write(dom: &Dom, out: &mut impl Write) -> fmt::Result {
     out.write_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
     writeln!(out, "<!-- omgui session dom: schema {SCHEMA_VERSION}, seq {}, next nid {} -->", dom.seq(), dom.next_id())?;
-    let mut scratch = String::new();
-    let mut stack: Vec<Step> = dom.root().map(|n| Step::Open(n.id, 0)).into_iter().collect();
-    while let Some(step) = stack.pop() {
-        let (id, depth) = match step {
-            Step::Close(kind, depth) => {
-                writeln!(out, "{:w$}</{kind}>", "", w = depth * 2)?;
-                continue;
-            }
-            Step::Open(id, depth) => (id, depth),
-        };
-        let Some(node) = dom.get(id) else { continue };
-        write!(out, "{:w$}<{} nid=\"{}\"", "", node.kind, node.id, w = depth * 2)?;
+    let mut stack: Vec<_> = dom.root().map(|node| (node, 0, false)).into_iter().collect();
+    while let Some((node, indent, closing)) = stack.pop() {
+        write!(out, "{:indent$}", "")?;
+        if closing {
+            writeln!(out, "</{}>", node.kind)?;
+            continue;
+        }
+        write!(out, "<{} nid=\"{}\"", node.kind, node.id)?;
         for (name, value) in &node.attrs {
             out.write_char(' ')?;
             write_name(out, name)?;
-            if let Value::Str(text) = value {
-                out.write_str("=\"")?;
-                escape(out, text, true)?;
-            } else {
-                write!(out, ".{}=\"", suffix(value))?;
-                scratch.clear();
-                format_value(&mut scratch, value);
-                escape(out, &scratch, true)?;
-            }
+            write_value(out, value, Context::Attribute)?;
             out.write_char('"')?;
         }
-        match (node.children.is_empty(), node.text.is_empty()) {
-            (true, true) => out.write_str("/>\n")?,
-            (true, false) => {
-                out.write_char('>')?;
-                escape(out, &node.text, false)?;
-                writeln!(out, "</{}>", node.kind)?;
-            }
-            (false, _) => {
-                out.write_char('>')?;
-                escape(out, &node.text, false)?;
-                out.write_char('\n')?;
-                stack.push(Step::Close(node.kind, depth));
-                stack.extend(node.children.iter().rev().map(|&id| Step::Open(id, depth + 1)));
-            }
+        if node.children.is_empty() && node.text.is_empty() {
+            out.write_str("/>\n")?;
+            continue;
+        }
+        out.write_char('>')?;
+        escape(out, &node.text, Context::Text)?;
+        if node.children.is_empty() {
+            writeln!(out, "</{}>", node.kind)?;
+        } else {
+            out.write_char('\n')?;
+            stack.push((node, indent, true));
+            stack.extend(node.children.iter().rev().filter_map(|&id| dom.get(id)).map(|child| (child, indent + 2, false)));
         }
     }
     Ok(())
 }
 
-fn suffix(value: &Value) -> &'static str {
+fn write_value(out: &mut impl Write, value: &Value, context: Context) -> fmt::Result {
+    let nested = matches!(context, Context::List);
+    let prefix = |suffix| if nested { "" } else { suffix };
     match value {
-        Value::Bool(_) => "bool",
-        Value::Int(_) => "int",
-        Value::Float(_) => "float",
-        Value::Str(_) => "str",
-        Value::Bytes(_) => "bytes",
-        Value::List(_) => "list",
-    }
-}
-
-fn format_value(buf: &mut String, value: &Value) {
-    match value {
-        Value::Bool(v) => buf.push_str(if *v { "true" } else { "false" }),
-        Value::Int(v) => drop(write!(buf, "{v}")),
-        Value::Float(v) => drop(write!(buf, "{v:?}")),
-        Value::Bytes(v) => BASE64.encode_string(v, buf),
+        Value::Bool(v) => write!(out, "{}{v}", prefix(".bool=\"")),
+        Value::Int(v) => write!(out, "{}{v}", prefix(".int=\"")),
+        Value::Float(v) => write!(out, "{}{v:?}", prefix(".float=\"")),
+        Value::Bytes(v) if nested => write!(out, "bytes({})", Base64Display::new(v, &BASE64)),
+        Value::Bytes(v) => write!(out, ".bytes=\"{}", Base64Display::new(v, &BASE64)),
         Value::Str(v) => {
-            buf.push('\'');
-            buf.push_str(&v.replace('\\', "\\\\").replace('\'', "\\'"));
-            buf.push('\'');
+            out.write_str(if nested { "'" } else { "=\"" })?;
+            escape(out, v, context)?;
+            out.write_str(if nested { "'" } else { "" })
         }
         Value::List(items) => {
-            buf.push('[');
+            write!(out, "{}[", prefix(".list=\""))?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    buf.push_str(", ");
+                    out.write_str(", ")?;
                 }
-                if let Value::Bytes(bytes) = item {
-                    buf.push_str("bytes(");
-                    BASE64.encode_string(bytes, buf);
-                    buf.push(')');
-                } else {
-                    format_value(buf, item);
-                }
+                write_value(out, item, Context::List)?;
             }
-            buf.push(']');
+            out.write_char(']')
         }
     }
 }
@@ -119,15 +86,19 @@ fn write_name(out: &mut impl Write, name: &str) -> fmt::Result {
     Ok(())
 }
 
-fn escape(out: &mut impl Write, text: &str, in_attr: bool) -> fmt::Result {
+enum Context { Text, Attribute, List }
+
+fn escape(out: &mut impl Write, text: &str, context: Context) -> fmt::Result {
     let mut start = 0;
     for (i, b) in text.bytes().enumerate() {
         let named = match b {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
-            b'"' if in_attr => "&quot;",
-            b'\n' | b'\t' if !in_attr => continue,
+            b'"' if !matches!(context, Context::Text) => "&quot;",
+            b'\\' if matches!(context, Context::List) => "\\\\",
+            b'\'' if matches!(context, Context::List) => "\\'",
+            b'\n' | b'\t' if matches!(context, Context::Text) => continue,
             0..=0x1F | 0x7F => "",
             _ => continue,
         };

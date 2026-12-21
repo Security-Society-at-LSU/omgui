@@ -9,11 +9,8 @@ pub fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(crate) fn validate_component(name: &std::ffi::OsStr) -> io::Result<()> {
-    if cfg!(windows) && name.as_encoded_bytes().contains(&b':') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "drive or alternate stream in path"));
-    }
-    Ok(())
+pub(crate) fn has_drive_or_stream(name: &std::ffi::OsStr) -> bool {
+    cfg!(windows) && name.as_encoded_bytes().contains(&b':')
 }
 
 #[test]

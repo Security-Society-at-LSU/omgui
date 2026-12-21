@@ -1,13 +1,5 @@
-use crate::fail;
 use omgui_core_api::{ElementKind, Value, schema::{ElementSpec, EXTENSION_PREFIX, TEXT}};
-use omgui_util_api::error::{Errc, Result};
-
-fn unknown(spec: &ElementSpec, name: &str) -> Result<()> {
-    match spec.open || name.starts_with(EXTENSION_PREFIX) {
-        true => Ok(()),
-        false => fail(Errc::InvalidArgument, format!("<{}> has no attribute `{name}`", spec.kind)),
-    }
-}
+use omgui_util_api::error::{Errc, Result, fail};
 
 fn required(kind: ElementKind, name: &str) -> Result<()> {
     fail(Errc::InvalidArgument, format!("<{kind}> requires attribute `{name}`"))
@@ -24,7 +16,7 @@ pub fn validate_insert<'a>(
         return fail(Errc::InvalidArgument, format!("<{kind}> can't sit under {under}"));
     }
     for (name, value) in attrs.clone() {
-        validate_attr(spec, name, value)?;
+        validate_attr(spec, name, Some(value))?;
     }
     match spec.attrs.iter().find(|a| a.required && !attrs.clone().into_iter().any(|(n, _)| n == a.name)) {
         Some(missing) => required(kind, missing.name),
@@ -33,22 +25,23 @@ pub fn validate_insert<'a>(
 }
 
 pub fn validate_set(kind: ElementKind, name: &str, value: Option<&Value>) -> Result<()> {
-    let spec = kind.spec();
-    match (name == TEXT, value) {
-        (true, None | Some(Value::Str(_))) => Ok(()),
-        (true, Some(_)) => fail(Errc::InvalidArgument, format!("`{TEXT}` takes a string")),
-        (false, Some(value)) => validate_attr(spec, name, value),
-        (false, None) => match spec.attr(name) {
-            Some(a) if a.required => required(kind, a.name),
-            Some(_) => Ok(()),
-            None => unknown(spec, name),
-        },
+    match (name, value) {
+        (TEXT, None | Some(Value::Str(_))) => Ok(()),
+        (TEXT, _) => fail(Errc::InvalidArgument, format!("`{TEXT}` takes a string")),
+        _ => validate_attr(kind.spec(), name, value),
     }
 }
 
-fn validate_attr(spec: &ElementSpec, name: &str, value: &Value) -> Result<()> {
+fn validate_attr(spec: &ElementSpec, name: &str, value: Option<&Value>) -> Result<()> {
     let kind = spec.kind;
-    let Some(attr) = spec.attr(name) else { return unknown(spec, name) };
+    let attr = match spec.attr(name) {
+        Some(attr) => attr,
+        None if spec.open || name.starts_with(EXTENSION_PREFIX) => return Ok(()),
+        None => return fail(Errc::InvalidArgument, format!("<{kind}> has no attribute `{name}`")),
+    };
+    let Some(value) = value else {
+        return if attr.required { required(kind, name) } else { Ok(()) };
+    };
     let got = value.value_type();
     if got != attr.ty {
         return fail(Errc::InvalidArgument, format!("<{kind} {name}> expects {:?}, got {got:?}", attr.ty));
