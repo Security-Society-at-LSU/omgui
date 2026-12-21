@@ -77,7 +77,7 @@ struct ShapeContext<'a> {
     sources: [Option<&'a Node>; 2],
     placeholder: Option<&'a Placeholder>,
     map: &'a Map,
-    raw: &'a RawXfrm,
+    extent: (f64, f64),
     group_fill: &'a Fill,
 }
 
@@ -98,64 +98,45 @@ pub(crate) struct Map {
     ty: f64,
 }
 
-#[derive(Copy, Clone, Debug, Default)]
-pub(crate) struct RawXfrm {
-    x: f64,
-    y: f64,
-    cx: f64,
-    cy: f64,
-    rot: f64,
-    flip_h: bool,
-    flip_v: bool,
-    child: Option<(f64, f64, f64, f64)>,
-}
-
-pub(crate) fn raw_xfrm(xfrm: &Node) -> RawXfrm {
-    let pair = |name: &str, a: &str, b: &str| xfrm.child(name).map(|n| (n.num(a).unwrap_or(0.0), n.num(b).unwrap_or(0.0)));
-    let (x, y) = pair("off", "x", "y").unwrap_or_default();
-    let (cx, cy) = pair("ext", "cx", "cy").unwrap_or_default();
-    let child = pair("chOff", "x", "y").zip(pair("chExt", "cx", "cy")).map(|((a, b), (c, d))| (a, b, c, d));
-    RawXfrm {
-        x,
-        y,
-        cx,
-        cy,
-        rot: xfrm.num("rot").unwrap_or(0.0) / 60_000.0,
-        flip_h: xfrm.flag("flipH").unwrap_or(false),
-        flip_v: xfrm.flag("flipV").unwrap_or(false),
-        child,
-    }
+struct Placement {
+    xfrm: Xfrm,
+    extent: (f64, f64),
+    children: Map,
 }
 
 impl Map {
-    pub const ROOT: Self = Self { sx: 1.0 / EMU_PER_POINT, sy: 1.0 / EMU_PER_POINT, tx: 0.0, ty: 0.0 };
+    const ROOT: Self = Self { sx: 1.0 / EMU_PER_POINT, sy: 1.0 / EMU_PER_POINT, tx: 0.0, ty: 0.0 };
 
-    pub fn xfrm(&self, r: &RawXfrm) -> Xfrm {
-        Xfrm {
-            x: (self.tx + self.sx * r.x) as f32,
-            y: (self.ty + self.sy * r.y) as f32,
-            width: (self.sx * r.cx) as f32,
-            height: (self.sy * r.cy) as f32,
-            rotation: r.rot as f32,
-            flip_h: r.flip_h,
-            flip_v: r.flip_v,
-        }
-    }
-
-    pub fn group(&self, r: &RawXfrm) -> Self {
-        let (chx, chy, chcx, chcy) = r.child.unwrap_or((r.x, r.y, r.cx, r.cy));
-        let kx = if chcx > 0.0 { r.cx / chcx } else { 1.0 };
-        let ky = if chcy > 0.0 { r.cy / chcy } else { 1.0 };
-        Self {
-            sx: self.sx * kx,
-            sy: self.sy * ky,
-            tx: self.tx + self.sx * (r.x - chx * kx),
-            ty: self.ty + self.sy * (r.y - chy * ky),
-        }
-    }
-
-    fn offset(&self, r: &RawXfrm) -> Self {
-        Self { tx: self.tx + self.sx * r.x, ty: self.ty + self.sy * r.y, ..*self }
+    fn place(&self, node: Option<&Node>, group: bool) -> Placement {
+        let pair = |name, a, b| node?.child(name).map(|n| (n.num(a).unwrap_or_default(), n.num(b).unwrap_or_default()));
+        let (x, y) = pair("off", "x", "y").unwrap_or_default();
+        let (w, h) = pair("ext", "cx", "cy").unwrap_or_default();
+        let tx = self.tx + self.sx * x;
+        let ty = self.ty + self.sy * y;
+        let xfrm = Xfrm {
+            x: tx as f32,
+            y: ty as f32,
+            width: (self.sx * w) as f32,
+            height: (self.sy * h) as f32,
+            rotation: (node.and_then(|n| n.num("rot")).unwrap_or_default() / 60_000.0) as f32,
+            flip_h: node.and_then(|n| n.flag("flipH")).unwrap_or_default(),
+            flip_v: node.and_then(|n| n.flag("flipV")).unwrap_or_default(),
+        };
+        let children = if group {
+            let child = pair("chOff", "x", "y").zip(pair("chExt", "cx", "cy"));
+            let ((ox, oy), (cw, ch)) = child.unwrap_or(((x, y), (w, h)));
+            let kx = if cw > 0.0 { w / cw } else { 1.0 };
+            let ky = if ch > 0.0 { h / ch } else { 1.0 };
+            Self {
+                sx: self.sx * kx,
+                sy: self.sy * ky,
+                tx: self.tx + self.sx * (x - ox * kx),
+                ty: self.ty + self.sy * (y - oy * ky),
+            }
+        } else {
+            Self { tx, ty, ..*self }
+        };
+        Placement { xfrm, extent: (w, h), children }
     }
 }
 
@@ -464,23 +445,21 @@ impl Loader<'_, '_> {
             "grpSp" => node.path(&["grpSpPr", "xfrm"]),
             _ => node.path(&["spPr", "xfrm"]),
         };
-        let raw = own_xfrm
-            .or_else(|| sources.iter().rev().flatten().find_map(|n| n.path(&["spPr", "xfrm"])))
-            .map(raw_xfrm)
-            .unwrap_or_default();
+        let xfrm = own_xfrm.or_else(|| sources.iter().rev().flatten().find_map(|n| n.path(&["spPr", "xfrm"])));
+        let placement = map.place(xfrm, node.name == "grpSp");
         let name = c_nv.and_then(|c| c.attr("name")).unwrap_or_default().to_owned();
         let kind = match node.name.as_str() {
             "grpSp" => {
                 let pr = node.child("grpSpPr");
                 let fill = pr.and_then(|p| self.fill_in(s, s.colors, p, group_fill)).unwrap_or_else(|| group_fill.clone());
-                ElementKind::Group(self.tree(s, node, &map.group(&raw), &fill)?)
+                ElementKind::Group(self.tree(s, node, &placement.children, &fill)?)
             }
-            "graphicFrame" => match self.graphic_frame(s, node, map, &raw, &name)? {
+            "graphicFrame" => match self.graphic_frame(s, node, map, &placement, &name)? {
                 Some(kind) => kind,
                 None => return Ok(None),
             },
             _ => {
-                let context = ShapeContext { sources, placeholder: placeholder.as_ref(), map, raw: &raw, group_fill };
+                let context = ShapeContext { sources, placeholder: placeholder.as_ref(), map, extent: placement.extent, group_fill };
                 self.shape(s, node, context)
             }
         };
@@ -489,7 +468,7 @@ impl Loader<'_, '_> {
             name,
             origin: s.origin,
             hidden: c_nv.and_then(|c| c.flag("hidden")).unwrap_or(false),
-            xfrm: map.xfrm(&raw),
+            xfrm: placement.xfrm,
             placeholder,
             link: c_nv.and_then(|c| c.child("hlinkClick")).and_then(|h| self.link(s, h)),
             kind,
@@ -497,11 +476,11 @@ impl Loader<'_, '_> {
     }
 
     fn shape(&mut self, s: &Scope<'_>, node: &Node, context: ShapeContext<'_>) -> ElementKind {
-        let ShapeContext { sources, placeholder, map, raw, group_fill } = context;
+        let ShapeContext { sources, placeholder, map, extent, group_fill } = context;
         let props = [sources[0], sources[1], Some(node)].map(|n| n?.child("spPr"));
         let style = node.child("style");
         let appearance = |loader: &mut Self| {
-            let geometry = props.iter().rev().flatten().find_map(|p| geometry(p, raw)).unwrap_or_else(rect_geometry);
+            let geometry = props.iter().rev().flatten().find_map(|p| geometry(p, extent)).unwrap_or_else(rect_geometry);
             let line = loader.line(s, style, props.iter().flatten().filter_map(|p| p.child("ln")));
             (geometry, line, loader.shadow(s, style, &props))
         };
@@ -538,7 +517,7 @@ impl Loader<'_, '_> {
                 color: font.and_then(|r| s.colors.color_in(r)),
                 ..Default::default()
             });
-            body.rect = node.child("txXfrm").map(|t| map.xfrm(&raw_xfrm(t)));
+            body.rect = node.child("txXfrm").map(|t| map.place(Some(t), false).xfrm);
             body
         });
         ElementKind::Shape(ShapeElement { geometry, fill, line, shadow, text, connector: node.name == "cxnSp" })
@@ -672,7 +651,7 @@ impl Loader<'_, '_> {
         }
     }
 
-    fn graphic_frame(&mut self, s: &Scope<'_>, node: &Node, map: &Map, raw: &RawXfrm, name: &str) -> Result<Option<ElementKind>> {
+    fn graphic_frame(&mut self, s: &Scope<'_>, node: &Node, map: &Map, placement: &Placement, name: &str) -> Result<Option<ElementKind>> {
         let Some(data) = node.path(&["graphic", "graphicData"]) else { return Ok(None) };
         if let Some(tbl) = data.child("tbl") {
             return Ok(Some(ElementKind::Table(self.table(s, tbl))));
@@ -687,7 +666,7 @@ impl Loader<'_, '_> {
             };
         }
         if let Some(ids) = data.child("relIds") {
-            return self.smart_art(s, ids, map, raw, name);
+            return self.smart_art(s, ids, &placement.children, name);
         }
         if let Some(ole) = data.find("oleObj") {
             let prog = ole.attr("progId").unwrap_or("object");
@@ -696,14 +675,14 @@ impl Loader<'_, '_> {
             };
             self.notice(format!("OLE object {name} ({prog}) is shown as its preview picture"));
             return Ok(Some(self.shape(s, pic, ShapeContext {
-                sources: [None, None], placeholder: None, map, raw, group_fill: &Fill::default(),
+                sources: [None, None], placeholder: None, map, extent: placement.extent, group_fill: &Fill::default(),
             })));
         }
         let uri = data.attr("uri").unwrap_or("unknown");
         self.skip(format!("{name}: graphic {uri} is not drawn"))
     }
 
-    fn smart_art(&mut self, s: &Scope<'_>, ids: &Node, map: &Map, raw: &RawXfrm, name: &str) -> Result<Option<ElementKind>> {
+    fn smart_art(&mut self, s: &Scope<'_>, ids: &Node, map: &Map, name: &str) -> Result<Option<ElementKind>> {
         let data = ids.rel_attr("dm").and_then(|id| s.rels.part(id)).map(|part| self.xml(part)).transpose()?.flatten();
         let drawing = data.and_then(|d| s.rels.part(d.find("dataModelExt")?.attr("relId")?));
         let drawing = drawing.or_else(|| {
@@ -721,7 +700,7 @@ impl Loader<'_, '_> {
         let inner = Scope { rels: &rels, ..*s };
         let empty = Node::default();
         let tree = root.find("spTree").unwrap_or(&empty);
-        Ok(Some(ElementKind::Group(self.tree(&inner, tree, &map.offset(raw), &Fill::None)?)))
+        Ok(Some(ElementKind::Group(self.tree(&inner, tree, map, &Fill::None)?)))
     }
 
     pub fn link(&self, s: &Scope<'_>, h: &Node) -> Option<LinkTarget> {
@@ -798,7 +777,7 @@ fn rect_geometry() -> Geometry {
     Geometry::Preset { name: "rect".into(), adjust: Vec::new() }
 }
 
-fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
+fn geometry(sp_pr: &Node, (w, h): (f64, f64)) -> Option<Geometry> {
     if let Some(p) = sp_pr.child("prstGeom") {
         let adjust = p
             .items("avLst", "gd")
@@ -810,7 +789,6 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
         return Some(Geometry::Preset { name: p.attr("prst").unwrap_or("rect").to_owned(), adjust });
     }
     let c = sp_pr.child("custGeom")?;
-    let (w, h) = (raw.cx, raw.cy);
     let mut guides = builtin_guides(w, h);
     for list in ["avLst", "gdLst"] {
         for g in c.items(list, "gd") {

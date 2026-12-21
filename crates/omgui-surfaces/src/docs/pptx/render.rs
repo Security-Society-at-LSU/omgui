@@ -916,22 +916,17 @@ fn draw_text_line(ctx: &Ctx, px: &mut PixmapMut, line: &TextLine, ts: Transform,
 fn draw_error(ctx: &Ctx, pixmap: &mut Pixmap, opts: &RenderOpts, error: &str) {
     let size = opts.typography.slide;
     let max = ctx.pres.size.width - 72.0;
-    let family = "Liberation Sans";
-    let mut lines: Vec<String> = Vec::new();
-    for word in error.split_whitespace() {
-        match lines.last_mut() {
-            Some(last) if text_layout::measure(ctx.fonts, family, false, size, &format!("{last} {word}")) <= max => {
-                last.push(' ');
-                last.push_str(word);
-            }
-            _ => lines.push(word.to_owned()),
-        }
-    }
+    let labels = text_layout::Labels::new(ctx.fonts, "Liberation Sans");
     let ts = Transform::from_scale(ctx.scale, ctx.scale);
     let mut y = 36.0;
-    for text in lines {
-        let style = text_layout::LabelStyle { family, bold: false, size, color: opts.palette.text };
-        let line = text_layout::label(ctx.fonts, &text, (36.0, y), style);
+    let mut words = error.split_whitespace().peekable();
+    while let Some(first) = words.next() {
+        let mut text = first.to_owned();
+        while let Some(word) = words.next_if(|w| labels.measure(size, text.chars().chain([' ']).chain(w.chars())) <= max) {
+            text.push(' ');
+            text.push_str(word);
+        }
+        let line = labels.line(&text, (36.0, y), size, opts.palette.text);
         y += line.height;
         text_layout::draw_line(&mut pixmap.as_mut(), &line, ts, 1.0);
     }

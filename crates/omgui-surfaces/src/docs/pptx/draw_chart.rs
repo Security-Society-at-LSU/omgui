@@ -16,7 +16,7 @@ struct Pen<'a, 'p> {
     px: &'a mut PixmapMut<'p>,
     ts: Transform,
     alpha: f32,
-    fonts: &'a Fonts,
+    labels: text_layout::Labels,
     text_scale: f32,
 }
 
@@ -64,22 +64,17 @@ impl Pen<'_, '_> {
     }
 
     fn text_width(&self, text: &str) -> f32 {
-        text_layout::measure(self.fonts, FONT, false, LABEL * self.text_scale, text)
-    }
-
-    fn label(&self, text: &str, size: f32, color: Color) -> text_layout::Line {
-        let style = text_layout::LabelStyle { family: FONT, bold: false, size: size * self.text_scale, color };
-        text_layout::label(self.fonts, text, (0.0, 0.0), style)
+        self.labels.measure(LABEL * self.text_scale, text.chars())
     }
 
     fn text(&mut self, text: &str, (x, y): (f32, f32), (ax, ay): (f32, f32), size: f32, color: Color) {
-        let line = self.label(text, size, color);
+        let line = self.labels.line(text, (0.0, 0.0), size * self.text_scale, color);
         let (dx, dy) = (x - line.width * ax, y - line.height * ay);
         text_layout::draw_line(self.px, &line, self.ts.pre_translate(dx, dy), self.alpha);
     }
 
     fn line_height(&self, size: f32) -> f32 {
-        self.label("Ag", size, TEXT).height
+        self.labels.height(size * self.text_scale)
     }
 }
 
@@ -128,7 +123,7 @@ fn point_color(s: &Series, i: usize) -> Color {
 
 pub(crate) fn draw(px: &mut PixmapMut, chart: &Chart, w: f32, h: f32, fonts: &Fonts, ts: Transform, alpha: f32) {
     let text_scale = chart.text_size.unwrap_or(10.0).clamp(4.0, 72.0) / 10.0;
-    let mut pen = Pen { px, ts, alpha, fonts, text_scale };
+    let mut pen = Pen { px, ts, alpha, labels: text_layout::Labels::new(fonts, FONT), text_scale };
     let (mut l, mut t, mut r, mut b) = (PAD, PAD, w - PAD, h - PAD);
     if let Some(title) = &chart.title {
         pen.text(title, (w / 2.0, t), (0.5, 0.0), TITLE, TEXT);
