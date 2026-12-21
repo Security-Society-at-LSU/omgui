@@ -77,12 +77,12 @@ impl Surfaces {
         let page = if opened.info.mode == SurfaceMode::Document {
             let paper = self.paper(opened, None).await?;
             render(move || {
-                preview_page(paper.pages.as_ref(), &fonts, EDGE).map_err(surface_error("Preview the page"))
+                preview_page(paper.pages.as_ref(), &fonts, EDGE).operation("Preview the page")
             }).await?
         } else {
             let viewer = self.viewers.locked().get(&opened.info.uri).cloned();
             let shown = match viewer {
-                Some(viewer) => blocking(move || viewer.encoded().map_err(surface_error("Read the picture"))).await?,
+                Some(viewer) => blocking(move || viewer.encoded().operation("Read the picture")).await?,
                 None => None,
             };
             let picture = match shown {
@@ -90,7 +90,7 @@ impl Surfaces {
                 None if matches!(opened.origin, Origin::Mcp(_)) => return Err(invalid("This surface has no preview")),
                 None => tokio::time::timeout(Duration::from_secs(5), opened.surface.screenshot()).await
                     .map_err(|_| invalid("Capturing the surface timed out"))?
-                    .map_err(surface_error("Capture the surface"))?,
+                    .operation("Capture the surface")?,
             };
             render(move || {
                 let reader = image::ImageReader::new(std::io::Cursor::new(&picture)).with_guessed_format()
@@ -104,7 +104,7 @@ impl Surfaces {
                 if width > MAX_EDGE || height > MAX_EDGE || u64::from(width) * u64::from(height) > MAX_PAGE_PIXELS as u64 {
                     return Err(invalid("Surface picture is too large"));
                 }
-                preview_bytes(name, &picture, &fonts, EDGE).map_err(surface_error("Preview the surface"))
+                preview_bytes(name, &picture, &fonts, EDGE).operation("Preview the surface")
             }).await?
         };
         Ok(SurfacePreview::from_page(page, uri))
@@ -166,7 +166,7 @@ pub(crate) async fn surfaces_open_session_file(data_dir: String, session: String
         .map(|(uri, _)| uri.clone())
         .collect();
     let name = file.path.file_name().and_then(|s| s.to_str()).ok_or_else(missing)?;
-    let opened = surfaces.hub.open_document_bytes(name, bytes, Some(session.clone())).await.map_err(surface_error("Open the document"))?;
+    let opened = surfaces.hub.open_document_bytes(name, bytes, Some(session.clone())).await.operation("Open the document")?;
     let entry = surfaces.opened_entry(&opened, Some(&session))?;
     surfaces.snapshots.locked().insert(opened.info.uri, file);
     for uri in stale {

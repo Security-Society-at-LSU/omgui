@@ -96,7 +96,7 @@ pub async fn run(case: &Case) -> CaseEvidence {
     ev
 }
 
-fn install_candidate(case: &Case, version: &str) -> impl Drop {
+fn install_candidate(case: &Case, version: &str) -> impl Drop + use<> {
     let antigravity = case.harness == Harness::Antigravity;
     install_profile(Profile {
         harness: case.harness.id(),
