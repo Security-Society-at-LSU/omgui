@@ -264,15 +264,8 @@ fn read_document(path: &Path) -> Io<Document> {
     Ok(Document { revision: Some(digest(&text)), text })
 }
 
-pub fn digest(value: impl AsRef<[u8]>) -> String { hex_digest(Sha256::digest(value)) }
-
-pub(super) fn hex_digest(bytes: impl IntoIterator<Item = u8>) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    hex
+pub fn digest(value: impl AsRef<[u8]>) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(value))
 }
 
 #[derive(Deserialize)]

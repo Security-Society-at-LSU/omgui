@@ -436,12 +436,7 @@ fn fingerprint(profile: &ActiveProfile, imported: bool, def: &TileDef, source: &
 }
 
 fn hex(hash: Sha256) -> String {
-    use std::fmt::Write as _;
-    let mut encoded = String::with_capacity(FINGERPRINT_LEN);
-    for byte in hash.finalize() {
-        write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    encoded
+    data_encoding::HEXLOWER.encode(&hash.finalize())
 }
 
 fn grant_revision(revision: &str, meta: &Metadata) -> String {

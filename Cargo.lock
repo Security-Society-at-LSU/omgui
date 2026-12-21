@@ -3099,6 +3099,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "ctor",
+ "data-encoding",
  "futures",
  "image",
  "mermaid-rs-renderer",
@@ -3874,6 +3875,7 @@ dependencies = [
 name = "omgui-node-settings"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "omgui-ext-api",
  "omgui-fs",
  "omgui-settings",

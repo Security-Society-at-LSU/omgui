@@ -49,7 +49,7 @@ fn revision(project: &str, shared: bool, file: &Snapshot) -> String {
     hash.update(project.as_bytes());
     hash.update([u8::from(shared), u8::from(file.contents().is_some())]);
     if let Some(bytes) = file.contents() { hash.update(bytes); }
-    super::preferences::hex_digest(hash.finalize())
+    data_encoding::HEXLOWER.encode(&hash.finalize())
 }
 
 #[derive(Serialize)]

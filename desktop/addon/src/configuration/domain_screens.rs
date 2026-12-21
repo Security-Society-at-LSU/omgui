@@ -22,7 +22,7 @@ use crate::configuration::sidebar_projects::resolve_project_session_folder;
 use omgui_node_accounts::accounts::models_backend;
 use crate::runtime::Lease;
 use omgui_napi::{blocking, Operation, operation_error};
-use super::preferences::{digest, hex_digest, omp_executable, path_id};
+use super::preferences::{digest, omp_executable, path_id};
 
 static SETTINGS_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static AGENT_EDIT: Mutex<()> = Mutex::new(());
@@ -319,7 +319,7 @@ fn routing_stamp(discovery: &agents::Discovery) -> Option<String> {
         hash_path(&mut hash, path);
         crate::platform::configuration::hash_routing_metadata(&mut hash, meta)?;
     }
-    Some(hex_digest(hash.finalize()))
+    Some(data_encoding::HEXLOWER.encode(&hash.finalize()))
 }
 
 #[cfg(not(test))]
@@ -449,7 +449,7 @@ pub(crate) fn file_revision<const N: usize>(files: [&omgui_fs::Snapshot; N]) -> 
         hash.update(content.len().to_le_bytes());
         hash.update(content);
     }
-    hex_digest(hash.finalize())
+    data_encoding::HEXLOWER.encode(&hash.finalize())
 }
 
 fn workflow_json(items: Vec<Workflow>, revision: String) -> Result<String> {
