@@ -615,10 +615,7 @@ impl Mapper {
         let tool = take_string(&mut part, "tool").unwrap_or_default();
         let mut missing = Json::Null;
         let state = part.get_mut("state").unwrap_or(&mut missing);
-        let raw = take_string(state, "raw");
-        let title = take_string(state, "title");
-        let output = take_string(state, "output");
-        let error = take_string(state, "error");
+        let [raw, title, output, error] = ["raw", "title", "output", "error"].map(|key| take_string(state, key));
         let (status, output) = match str_at(state, "/status").unwrap_or("pending") {
             "pending" => (CallStatus::Pending, None),
             "running" => (CallStatus::Running, None),

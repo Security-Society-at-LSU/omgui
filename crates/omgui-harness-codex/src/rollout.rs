@@ -33,13 +33,10 @@ fn format_error(line: usize, detail: impl std::fmt::Display) -> Error {
 }
 
 fn take_str(obj: &mut Obj, key: &str) -> Option<String> {
-    match obj.remove(key)? {
-        Json::String(s) => Some(s),
-        other => {
-            obj.insert(key.to_owned(), other);
-            None
-        }
-    }
+    let (key, value) = obj.remove_entry(key)?;
+    if let Json::String(text) = value { return Some(text) }
+    obj.insert(key, value);
+    None
 }
 
 fn is_text_part(part: &Obj) -> bool {
@@ -289,14 +286,17 @@ impl Importer<'_> {
     fn output(&mut self, mut l: Line) -> Result<bool> {
         let Some(call) = take_str(&mut l.payload, "call_id").and_then(|id| self.calls.get_mut(&id)) else { return Ok(false) };
         let mut attrs = Attrs::new();
-        let text = match l.payload.get("output") {
+        let text = match l.payload.get_mut("output") {
             Some(Json::String(_)) => take_str(&mut l.payload, "output").unwrap_or_default(),
             Some(Json::Array(_)) => {
                 let (text, lengths) = take_parts(&mut l.payload, &["output"], "");
                 attrs.push((X_PARTS, Value::List(lengths)));
                 text
             }
-            Some(other) => canonical(other.clone()),
+            Some(other) => {
+                other.sort_all_objects();
+                other.to_string()
+            }
             None => String::new(),
         };
         let is_error = l.metadata().and_then(|x| x.get("is_error")).and_then(Json::as_bool) == Some(true);

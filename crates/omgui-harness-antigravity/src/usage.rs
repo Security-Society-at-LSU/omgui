@@ -100,7 +100,7 @@ enum Job {
 fn start_worker(cursor_path: PathBuf, agent_dir: PathBuf, parent: Option<UsageParent>) -> Option<Sender<Job>> {
     let (tx, jobs) = mpsc::channel();
     std::thread::Builder::new().name("omgui-antigravity-usage".into()).spawn(move || {
-        let next = std::fs::read(&cursor_path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let next = omgui_fs::read_json(&cursor_path).ok().flatten().unwrap_or_default();
         let mut state = State { cursor_path, agent_dir, parent, next, warned: HashSet::new() };
         for job in jobs {
             match job {

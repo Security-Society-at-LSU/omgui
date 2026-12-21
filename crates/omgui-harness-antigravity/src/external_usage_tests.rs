@@ -49,8 +49,7 @@ fn lines_append_and_carry_the_optional_session() {
     let parent = omgui_harness_api::UsageParent { session_id: "session".into(), session_file: Some(PathBuf::from("sessions/one.jsonl")) };
     let owned = Call { parent: Some(&parent), ..call() };
     append(dir.path(), &owned).unwrap();
-    let text = std::fs::read_to_string(dir.path().join("tokenmunchers").join("external-usage.jsonl")).unwrap();
-    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines = crate::usage::tests::lines(dir.path());
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0], json!({ "v": 1, "source": "agy", "id": "conversation:1", "provider": "google-antigravity", "model": "gemini", "ts": 1_700_000_000_000_i64, "input_tokens": 10, "output_tokens": 2, "cache_read_tokens": 3 }));
     assert_eq!(lines[1]["session_id"], "session");

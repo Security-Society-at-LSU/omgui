@@ -9,27 +9,16 @@ fn current_todos_promote_retained_legacy_acp_rows_without_touching_plan_rows() {
     let sink = MemorySink::new();
     let w = DomWriter::new(&sink);
     let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
-    let plan = w.insert(root, E::Todo, [(attr::ORIGIN, "plan"), (X_PRIORITY, "high")], "Plan note").unwrap();
-    let ambiguous = w.insert(root, E::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
-    let legacy = w.insert(root, E::Todo, [(X_PRIORITY, "high")], "Compile").unwrap();
     let temp = tempfile::tempdir().unwrap();
     let config = SessionConfig { cwd: temp.path().into(), ..Default::default() };
-    let resume = || AcpMapper::resume(&sink.dom(), &config).unwrap();
-    let mut mapper = resume();
-    mapper.update(&w, &json!({"sessionUpdate": "plan", "entries": [
-        {"content": "Compile", "status": "completed"}, {"content": "Review", "status": "pending"}
-    ]})).unwrap();
-
-    let dom = sink.dom();
-    let owned: Vec<_> = dom.children_of_kind(root, E::Todo).filter(|todo| todo.str_attr(attr::ORIGIN) == Some("harness")).collect();
-    let [first, second] = owned.as_slice() else { panic!("expected two harness todos, got {}", owned.len()) };
-    assert_eq!((first.id, first.str_attr(attr::STATE), first.attr(X_PRIORITY)), (legacy, Some("done"), None));
-    assert_eq!(second.text, "Review");
-
-    resume().update(&w, &json!({"sessionUpdate": "plan", "entries": []})).unwrap();
-    let dom = sink.dom();
-    let remaining: Vec<_> = dom.children_of_kind(root, E::Todo).map(|todo| (todo.id, todo.text.as_str())).collect();
-    assert_eq!(remaining, [(plan, "Plan note"), (ambiguous, "Anonymous note")]);
+    omgui_harness_runtime::check_legacy_todos(&w, root, X_PRIORITY, (X_PRIORITY, "high"), None, "done", |clear| {
+        let mut mapper = AcpMapper::resume(&sink.dom(), &config).unwrap();
+        let entries = if clear { json!([]) } else { json!([
+            {"content": "Compile", "status": "completed"}, {"content": "Review", "status": "pending"}
+        ]) };
+        mapper.update(&w, &json!({"sessionUpdate": "plan", "entries": entries})).unwrap();
+        sink.dom()
+    });
 }
 
 fn session() -> (tempfile::TempDir, MemorySink, AcpMapper) {

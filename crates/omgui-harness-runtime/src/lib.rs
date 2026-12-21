@@ -481,3 +481,22 @@ pub fn insert_root(w: &DomWriter, harness: &str, config: &SessionConfig) -> Resu
     attrs.extend(config.mode.map(|mode| (attr::MODE, mode.into())));
     w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")
 }
+
+#[cfg(feature = "testing")]
+pub fn check_legacy_todos(
+    w: &DomWriter, root: NodeId, priority: &str, legacy_attr: (&str, &str), state: Option<&str>, expected_state: &str, sync: impl Fn(bool) -> Dom,
+) {
+    let plan = w.insert(root, ElementKind::Todo, [(attr::ORIGIN, "plan"), (priority, "high")], "Plan note").unwrap();
+    let ambiguous = w.insert(root, ElementKind::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
+    let attrs = std::iter::once(legacy_attr).chain(state.map(|value| (attr::STATE, value)));
+    let legacy = w.insert(root, ElementKind::Todo, attrs, "Compile").unwrap();
+    let dom = sync(false);
+    let owned: Vec<_> = dom.children_of_kind(root, ElementKind::Todo).filter(|todo| todo.str_attr(attr::ORIGIN) == Some("harness")).collect();
+    let [first, second] = owned.as_slice() else { panic!("expected two harness todos, got {}", owned.len()) };
+    assert_eq!((first.id, first.str_attr(attr::STATE), first.attr(legacy_attr.0)), (legacy, Some(expected_state), None));
+    assert_eq!(second.text, "Review");
+
+    let dom = sync(true);
+    let remaining: Vec<_> = dom.children_of_kind(root, ElementKind::Todo).map(|todo| (todo.id, todo.text.as_str())).collect();
+    assert_eq!(remaining, [(plan, "Plan note"), (ambiguous, "Anonymous note")]);
+}
