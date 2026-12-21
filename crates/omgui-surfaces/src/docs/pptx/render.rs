@@ -164,13 +164,14 @@ fn reveal_polygon(rect: (f32, f32, f32, f32), reveal: &Reveal) -> Vec<(f32, f32)
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
     let extent = (fx.abs() * w + fy.abs() * h) / 2.0;
     let threshold = extent - reveal.progress.clamp(0.0, 1.0) * 2.0 * extent;
-    let inside = |p: (f32, f32)| (p.0 - cx) * fx + (p.1 - cy) * fy >= threshold;
     let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+    let projection = corners.map(|(x, y)| (x - cx) * fx + (y - cy) * fy);
     let mut out = Vec::new();
     for i in 0..4 {
-        let (a, b) = (corners[i], corners[(i + 1) % 4]);
-        let (da, db) = ((a.0 - cx) * fx + (a.1 - cy) * fy - threshold, (b.0 - cx) * fx + (b.1 - cy) * fy - threshold);
-        if inside(a) {
+        let next = (i + 1) % 4;
+        let (a, b) = (corners[i], corners[next]);
+        let (da, db) = (projection[i] - threshold, projection[next] - threshold);
+        if projection[i] >= threshold {
             out.push(a);
         }
         if (da >= 0.0) != (db >= 0.0) {
@@ -184,7 +185,7 @@ fn reveal_polygon(rect: (f32, f32, f32, f32), reveal: &Reveal) -> Vec<(f32, f32)
 fn reveal_mask(width: u32, height: u32, rect: (f32, f32, f32, f32), reveal: &Reveal, ts: Transform) -> Option<Mask> {
     let mut mask = Mask::new(width, height)?;
     let poly = reveal_polygon(rect, reveal);
-    if poly.len() >= 3 && let Some(path) = polyline(&poly, true) {
+    if poly.len() >= 3 && let Some(path) = polyline(poly, true) {
         mask.fill_path(&path, FillRule::Winding, true, ts);
     }
     Some(mask)
@@ -325,21 +326,21 @@ fn draw_elements(ctx: &Ctx, px: &mut PixmapMut, elements: &[Element], parent: Tr
         let Some((st, xf, slide_ts)) = placement(ctx, e, parent) else { continue };
         let alpha = st.opacity.clamp(0.0, 1.0);
         let translucent = alpha < 0.999 && !matches!(e.kind, ElementKind::Picture(_));
+        let mut text = None;
         if translucent || st.reveal.is_some() {
             let clip = st.reveal.as_ref().map(|reveal| Clip { rect: (xf.x, xf.y, xf.width, xf.height), reveal, ts: slide_ts });
-            let inner = if translucent { 1.0 } else { alpha };
-            let outer = if translucent { alpha } else { 1.0 };
+            let (inner, outer) = if translucent { (1.0, alpha) } else { (alpha, 1.0) };
             draw_layered(px, element_bounds(ctx, e, &xf, slide_ts), outer, clip, |layer, shift| {
-                draw_element(ctx, layer, e, &xf, shift.pre_concat(slide_ts), inner);
+                text = draw_element(ctx, layer, e, &xf, shift.pre_concat(slide_ts), inner);
             });
         } else {
-            draw_element(ctx, px, e, &xf, slide_ts, alpha);
+            text = draw_element(ctx, px, e, &xf, slide_ts, alpha);
         }
-        draw_animated_paragraphs(ctx, px, e, &xf, parent);
+        draw_animated_paragraphs(ctx, px, e, &xf, parent, text);
     }
 }
 
-fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, parent: Transform) {
+fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, parent: Transform, mut cached: Option<(bool, TextLayout)>) {
     let ElementKind::Shape(shape) = &e.kind else { return };
     let Some(text) = &shape.text else { return };
     let mut layout = None;
@@ -351,6 +352,9 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
         let (layout, local) = layout.get_or_insert_with(|| {
             let local = element_transform(xf, false);
             let (_, mirrored) = text_space(parent.pre_concat(local), xf.width);
+            if let Some((flip, layout)) = cached.take() && (flip == mirrored || text.rect.is_some()) {
+                return (layout, local);
+            }
             let rect = text_rect(text, xf, mirrored, || outline(&shape.geometry, xf.width, xf.height).text);
             (text_layout::layout(text, rect, ctx.fonts), local)
         });
@@ -360,31 +364,26 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
         let lines = &layout.lines[start..];
         let lines = &lines[..lines.partition_point(|l| l.para == para)];
         let alpha = st.opacity.clamp(0.0, 1.0);
-        match &st.reveal {
-            Some(reveal) => {
-                let Some((rect, ink)) = text_bounds(lines) else { continue };
-                let bounds = device_rect(&layout_ts, ink, 2.0);
-                draw_layered(px, bounds, alpha, Some(Clip { rect, reveal, ts: layout_ts }), |layer, shift| {
-                    for line in lines {
-                        draw_text_line(ctx, layer, line, shift.pre_concat(layout_ts), 1.0);
-                    }
-                });
+        let paint = |px: &mut PixmapMut, ts, opacity| {
+            for line in lines {
+                draw_text_line(ctx, px, line, ts, opacity);
             }
-            None => {
-                for line in lines {
-                    draw_text_line(ctx, px, line, layout_ts, alpha);
-                }
-            }
+        };
+        if let Some(reveal) = &st.reveal {
+            let Some((rect, ink)) = text_bounds(lines) else { continue };
+            let bounds = device_rect(&layout_ts, ink, 2.0);
+            draw_layered(px, bounds, alpha, Some(Clip { rect, reveal, ts: layout_ts }), |layer, shift| {
+                paint(layer, shift.pre_concat(layout_ts), 1.0);
+            });
+        } else {
+            paint(px, layout_ts, alpha);
         }
     }
 }
 
-fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32) {
-    if let ElementKind::Group(children) = &e.kind {
-        return draw_elements(ctx, px, children, slide_ts.pre_concat(element_transform(xf, true)));
-    }
+fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32) -> Option<(bool, TextLayout)> {
     let (w, h) = (xf.width, xf.height);
-    let ts = slide_ts.pre_concat(element_transform(xf, false));
+    let ts = slide_ts.pre_concat(element_transform(xf, matches!(e.kind, ElementKind::Group(_))));
     let space = PaintSpace { size: (w, h), ts, alpha };
     match &e.kind {
         ElementKind::Shape(shape) => {
@@ -398,6 +397,7 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
                 for line in layout.lines.iter().filter(|l| (ctx.para_state)(e.id, l.para).is_none()) {
                     draw_text_line(ctx, px, line, layout_ts, alpha);
                 }
+                return Some((mirrored, layout));
             }
         }
         ElementKind::Picture(pic) => {
@@ -411,8 +411,9 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
         }
         ElementKind::Table(table) => draw_table(ctx, px, table, space),
         ElementKind::Chart(chart) => draw_chart::draw(px, chart, w, h, ctx.fonts, ts, alpha),
-        ElementKind::Group(_) => {}
+        ElementKind::Group(children) => draw_elements(ctx, px, children, ts),
     }
+    None
 }
 
 fn outline(geometry: &Geometry, w: f32, h: f32) -> Outline {
@@ -471,31 +472,25 @@ fn fill_path(ctx: &Ctx, px: &mut PixmapMut, path: &Path, rule: FillRule, fill: &
 
 fn with_paint(ctx: &Ctx, fill: &Fill, size: (f32, f32), ts: Transform, alpha: f32, f: impl FnOnce(&Paint)) {
     let (w, h) = size;
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
-    match fill {
-        Fill::None => {}
-        Fill::Solid(c) => {
-            paint.set_color(sk_color(*c, alpha));
-            f(&paint);
-        }
+    let tile;
+    let pixmap;
+    let shader = match fill {
+        Fill::None => return,
+        Fill::Solid(c) => Shader::SolidColor(sk_color(*c, alpha)),
         Fill::Gradient(g) => {
-            if let Some(shader) = gradient_shader(g, w, h, ts, alpha) {
-                paint.shader = shader;
-                f(&paint);
-            }
+            let Some(shader) = gradient_shader(g, w, h, ts, alpha) else { return };
+            shader
         }
         Fill::Pattern { preset, foreground, background } => {
-            let tile = pattern_tile(preset, *foreground, *background);
-            paint.shader = Pattern::new(tile.as_ref(), SpreadMode::Repeat, FilterQuality::Nearest, alpha, Transform::from_scale(0.75, 0.75));
-            f(&paint);
+            tile = pattern_tile(preset, *foreground, *background);
+            Pattern::new(tile.as_ref(), SpreadMode::Repeat, FilterQuality::Nearest, alpha, Transform::from_scale(0.75, 0.75))
         }
         Fill::Image(img) => {
             let dev = device_scale(&ts);
-            let Some(pixmap) = image_pixmap(ctx.pres, img, (w * dev).ceil() as u32, (h * dev).ceil() as u32) else {
-                paint.set_color(sk_color(Color([217, 217, 217, 255]), alpha));
-                f(&paint);
-                return;
+            let Some(image) = image_pixmap(ctx.pres, img, (w * dev).ceil() as u32, (h * dev).ceil() as u32) else {
+                return f(&text_layout::paint(Color([217, 217, 217, 255]), alpha));
             };
+            pixmap = image;
             let (iw, ih) = (pixmap.width() as f32, pixmap.height() as f32);
             let (l, t, r, b) = img.crop;
             let shader_ts = if img.tile {
@@ -508,10 +503,10 @@ fn with_paint(ctx: &Ctx, fill: &Fill, size: (f32, f32), ts: Transform, alpha: f3
                 Transform::from_scale(w / sw, h / sh).pre_translate(-l * iw, -t * ih)
             };
             let spread = if img.tile { SpreadMode::Repeat } else { SpreadMode::Pad };
-            paint.shader = Pattern::new(pixmap.as_ref().as_ref(), spread, FilterQuality::Bilinear, alpha * img.alpha, shader_ts);
-            f(&paint);
+            Pattern::new(pixmap.as_ref().as_ref(), spread, FilterQuality::Bilinear, alpha * img.alpha, shader_ts)
         }
-    }
+    };
+    f(&Paint { shader, anti_alias: true, ..Paint::default() });
 }
 
 fn upright(ts: &Transform, w: f32, h: f32) -> Transform {
@@ -569,9 +564,10 @@ fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Pixmap {
         [15, 47, 7, 39, 13, 45, 5, 37],
         [63, 31, 55, 23, 61, 29, 53, 21],
     ];
+    let percent = preset.strip_prefix("pct").and_then(|p| p.parse::<u32>().ok());
     let bit = |x: usize, y: usize| -> bool {
         let (d, s) = ((x + 8 - y) % 8, (x + y) % 8);
-        if let Some(pct) = preset.strip_prefix("pct").and_then(|p| p.parse::<u32>().ok()) {
+        if let Some(pct) = percent {
             return u32::from(BAYER[y][x]) < pct * 64 / 100;
         }
         match preset {
@@ -585,8 +581,7 @@ fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Pixmap {
             "dkVert" => x % 4 < 2,
             "dashHorz" => y == 0 && x < 4,
             "dashVert" => x == 0 && y < 4,
-            "dnDiag" => d.is_multiple_of(4),
-            "ltDnDiag" => d.is_multiple_of(4),
+            "dnDiag" | "ltDnDiag" => d.is_multiple_of(4),
             "dkDnDiag" => d % 4 < 2,
             "wdDnDiag" => d < 3,
             "upDiag" | "ltUpDiag" => s.is_multiple_of(4),
@@ -619,12 +614,8 @@ fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Pixmap {
     };
     let mut tile = Pixmap::new(8, 8).expect("8x8");
     let (f, b) = (sk_color(fg, 1.0).premultiply().to_color_u8(), sk_color(bg, 1.0).premultiply().to_color_u8());
-    for y in 0..8 {
-        for x in 0..8 {
-            let c = if bit(x, y) { f } else { b };
-            let i = (y * 8 + x) * 4;
-            tile.data_mut()[i..i + 4].copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-        }
+    for (i, pixel) in tile.pixels_mut().iter_mut().enumerate() {
+        *pixel = if bit(i % 8, i / 8) { f } else { b };
     }
     tile
 }
@@ -706,12 +697,9 @@ fn image_pixmap(pres: &Presentation, fill: &ImageFill, want_w: u32, want_h: u32)
 fn draw_play_badge(px: &mut PixmapMut, media: &Media, w: f32, h: f32, ts: Transform, alpha: f32) {
     let r = (w.min(h) * 0.12).clamp(8.0, 30.0);
     let (cx, cy) = (w / 2.0, h / 2.0);
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
-    paint.set_color(sk_color(Color([0, 0, 0, 150]), alpha));
     if let Some(circle) = PathBuilder::from_circle(cx, cy, r) {
-        px.fill_path(&circle, &paint, FillRule::Winding, ts, None);
+        px.fill_path(&circle, &text_layout::paint(Color([0, 0, 0, 150]), alpha), FillRule::Winding, ts, None);
     }
-    paint.set_color(sk_color(Color([255, 255, 255, 255]), alpha));
     let points: &[(f32, f32)] = match media.kind {
         MediaKind::Video => &[(cx - r * 0.35, cy - r * 0.5), (cx + r * 0.55, cy), (cx - r * 0.35, cy + r * 0.5)],
         MediaKind::Audio => &[
@@ -719,14 +707,13 @@ fn draw_play_badge(px: &mut PixmapMut, media: &Media, w: f32, h: f32, ts: Transf
             (cx + r * 0.2, cy + r * 0.55), (cx - r * 0.25, cy + r * 0.2), (cx - r * 0.55, cy + r * 0.2),
         ],
     };
-    if let Some(path) = polyline(points, true) {
-        px.fill_path(&path, &paint, FillRule::Winding, ts, None);
+    if let Some(path) = polyline(points.iter().copied(), true) {
+        px.fill_path(&path, &text_layout::paint(Color([255; 4]), alpha), FillRule::Winding, ts, None);
     }
 }
 
-fn dash_pattern(dash: &Dash, cap: LineCap) -> Option<Vec<f32>> {
-    let round = cap != LineCap::Flat;
-    let pattern: Vec<f32> = match dash {
+fn dash_pattern(line: &Line) -> Option<StrokeDash> {
+    let mut pattern: Vec<f32> = match &line.dash {
         Dash::Solid => return None,
         Dash::Custom(pairs) => pairs.iter().flat_map(|&(d, s)| [d, s]).collect(),
         Dash::Preset(name) => match name.as_str() {
@@ -743,13 +730,22 @@ fn dash_pattern(dash: &Dash, cap: LineCap) -> Option<Vec<f32>> {
             _ => return None,
         },
     };
-    Some(pattern.iter().enumerate().map(|(i, v)| if round { if i % 2 == 0 { (v - 1.0).max(0.01) } else { v + 1.0 } } else { v.max(0.01) }).collect())
+    let unit = line.width.max(0.75);
+    for [dash, gap] in pattern.as_chunks_mut::<2>().0 {
+        if line.cap == LineCap::Flat {
+            *dash = (*dash).max(0.01) * unit;
+            *gap = (*gap).max(0.01) * unit;
+        } else {
+            *dash = (*dash - 1.0).max(0.01) * unit;
+            *gap = (*gap + 1.0) * unit;
+        }
+    }
+    StrokeDash::new(pattern, 0.0)
 }
 
 fn stroke_style(line: &Line) -> Stroke {
-    let width = line.width.max(0.0);
-    let mut stroke = Stroke {
-        width,
+    Stroke {
+        width: line.width.max(0.0),
         line_cap: match line.cap {
             LineCap::Flat => tiny_skia::LineCap::Butt,
             LineCap::Round => tiny_skia::LineCap::Round,
@@ -764,14 +760,8 @@ fn stroke_style(line: &Line) -> Stroke {
             LineJoin::Miter(limit) if limit > 0.0 => limit,
             _ => 4.0,
         },
-        dash: None,
-    };
-    if let Some(pattern) = dash_pattern(&line.dash, line.cap)
-        && pattern.len() % 2 == 0
-    {
-        stroke.dash = StrokeDash::new(pattern.iter().map(|v| v * width.max(0.75)).collect(), 0.0);
+        dash: dash_pattern(line),
     }
-    stroke
 }
 
 fn end_size(v: &str) -> f32 {
@@ -831,7 +821,7 @@ fn arrowhead(end: &LineEnd, tip: Point, d: Point, line_width: f32) -> Option<(Pa
         _ => return None,
     };
     let filled = end.kind != "arrow";
-    Some((polyline(points, filled)?, filled))
+    Some((polyline(points.iter().copied(), filled)?, filled))
 }
 
 fn pullback(end: Option<&LineEnd>, line_width: f32) -> f32 {
@@ -873,29 +863,30 @@ fn box_blur(pixmap: &mut Pixmap, radius: usize) {
     }
     let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
     let data = pixmap.data_mut();
-    let mut line: Vec<u32> = Vec::new();
-    let mut pass = |data: &mut [u8], len: usize, count: usize, index: &dyn Fn(usize, usize) -> usize| {
+    let div = (2 * radius + 1) as u32;
+    let mut line: Vec<u8> = Vec::with_capacity(w.max(h));
+    let mut pass = |len: usize, count: usize, stride: usize, pitch: usize| {
         for k in 0..count {
             for c in 0..4 {
+                let index = |i: usize| (k * pitch + i * stride) * 4 + c;
                 line.clear();
-                line.extend((0..len).map(|i| u32::from(data[index(k, i) * 4 + c])));
-                let div = (2 * radius + 1) as u32;
-                let mut sum: u32 = 0;
-                let at = |i: isize| if i < 0 || i as usize >= len { 0 } else { line[i as usize] };
-                for i in -(radius as isize)..=radius as isize {
-                    sum += at(i);
-                }
+                line.extend((0..len).map(|i| data[index(i)]));
+                let mut sum: u32 = line.iter().take(radius + 1).copied().map(u32::from).sum();
                 for i in 0..len {
-                    data[index(k, i) * 4 + c] = (sum / div) as u8;
-                    sum += at(i as isize + radius as isize + 1);
-                    sum -= at(i as isize - radius as isize);
+                    data[index(i)] = (sum / div) as u8;
+                    if i + radius + 1 < len {
+                        sum += u32::from(line[i + radius + 1]);
+                    }
+                    if i >= radius {
+                        sum -= u32::from(line[i - radius]);
+                    }
                 }
             }
         }
     };
     for _ in 0..3 {
-        pass(data, w, h, &|row, i| row * w + i);
-        pass(data, h, w, &|col, i| i * w + col);
+        pass(w, h, 1, w);
+        pass(h, w, w, 1);
     }
 }
 
@@ -920,19 +911,16 @@ fn draw_shadow(ctx: &Ctx, px: &mut PixmapMut, outline: &Outline, style: &Outline
     }
     let Some(mut layer) = Pixmap::new(bw.max(1), bh.max(1)) else { return };
     let local = Transform::from_translate(-bx, -by).pre_concat(ts);
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
     let [r, g, b, _] = shadow.color.0;
-    paint.set_color_rgba8(r, g, b, 255);
+    let paint = text_layout::paint(Color([r, g, b, 255]), 1.0);
+    let stroke = line.filter(|l| !matches!(l.fill, Fill::None)).map(stroke_style);
     for sp in &outline.paths {
         if sp.fill && filled {
             let rule = if sp.even_odd { FillRule::EvenOdd } else { FillRule::Winding };
             layer.fill_path(&sp.path, &paint, rule, local, None);
         }
-        if sp.stroke
-            && let Some(l) = line
-            && !matches!(l.fill, Fill::None)
-        {
-            layer.stroke_path(&sp.path, &paint, &stroke_style(l), local, None);
+        if sp.stroke && let Some(stroke) = &stroke {
+            layer.stroke_path(&sp.path, &paint, stroke, local, None);
         }
     }
     box_blur(&mut layer, (blur / 2.0 / 1.7).round() as usize);
@@ -1026,7 +1014,7 @@ fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, space: PaintSpace) {
         let edges = [((x, y), (x, y + h)), ((x + w, y), (x + w, y + h)), ((x, y), (x + w, y)), ((x, y + h), (x + w, y + h))];
         for (border, (a, b)) in cell.borders.iter().zip(edges) {
             let Some(line) = border else { continue };
-            if let Some(path) = polyline(&[a, b], false) {
+            if let Some(path) = polyline([a, b], false) {
                 stroke_path(ctx, px, &path, line, (w, h), ts, alpha);
             }
         }

@@ -27,17 +27,14 @@ impl Pen<'_, '_> {
         text_layout::fill_rect(self.px, (x, y, w, h), c, self.alpha, self.ts);
     }
 
-    fn polyline(&mut self, points: &[(f32, f32)], width: f32, c: Color, close: bool, fill: bool) {
-        if points.len() < 2 {
-            return;
-        }
+    fn path(&mut self, points: impl IntoIterator<Item = (f32, f32)>, close: bool, fill: Option<Color>, edge: Option<(f32, Color)>) {
         let Some(path) = super::geometry::polyline(points, close) else { return };
-        let paint = text_layout::paint(c, self.alpha);
-        if fill {
-            self.px.fill_path(&path, &paint, FillRule::Winding, self.ts, None);
-        } else {
+        if let Some(c) = fill {
+            self.px.fill_path(&path, &text_layout::paint(c, self.alpha), FillRule::Winding, self.ts, None);
+        }
+        if let Some((width, c)) = edge {
             let stroke = Stroke { width, line_join: tiny_skia::LineJoin::Round, line_cap: tiny_skia::LineCap::Round, ..Stroke::default() };
-            self.px.stroke_path(&path, &paint, &stroke, self.ts, None);
+            self.px.stroke_path(&path, &text_layout::paint(c, self.alpha), &stroke, self.ts, None);
         }
     }
 
@@ -55,7 +52,9 @@ impl Pen<'_, '_> {
             if let Some(point) = point {
                 markers.push(point);
             } else if series.line {
-                self.polyline(&markers[start..], 2.25, series.color, false, false);
+                if markers.len() - start >= 2 {
+                    self.path(markers[start..].iter().copied(), false, None, Some((2.25, series.color)));
+                }
                 start = markers.len();
             }
         }
@@ -192,8 +191,8 @@ pub(crate) fn draw(px: &mut PixmapMut, chart: &Chart, w: f32, h: f32, fonts: &Fo
 
 fn draw_pie(pen: &mut Pen, plot: &ChartPlot, doughnut: bool, (l, t, r, b): (f32, f32, f32, f32)) {
     let Some(series) = plot.series.first() else { return };
-    let values: Vec<f64> = series.values.iter().map(|v| v.unwrap_or(0.0).max(0.0)).collect();
-    let total: f64 = values.iter().sum();
+    let values = series.values.iter().map(|v| v.unwrap_or(0.0).max(0.0));
+    let total: f64 = values.clone().sum();
     if total <= 0.0 {
         return;
     }
@@ -202,22 +201,17 @@ fn draw_pie(pen: &mut Pen, plot: &ChartPlot, doughnut: bool, (l, t, r, b): (f32,
     let inner = if doughnut { radius * 0.5 } else { 0.0 };
     let mut angle = -PI / 2.0;
     let at = |a: f32, rad: f32| (cx + rad * a.cos(), cy + rad * a.sin());
-    for (i, v) in values.iter().enumerate() {
-        let sweep = (*v / total) as f32 * 2.0 * PI;
+    for (i, v) in values.enumerate() {
+        let sweep = (v / total) as f32 * 2.0 * PI;
         if sweep <= 0.0 {
             continue;
         }
         let steps = ((sweep / (PI / 90.0)).ceil() as usize).max(2);
-        let mut pts: Vec<(f32, f32)> = (0..=steps).map(|k| at(angle + sweep * k as f32 / steps as f32, radius)).collect();
-        if doughnut {
-            pts.extend((0..=steps).rev().map(|k| at(angle + sweep * k as f32 / steps as f32, inner)));
-        } else {
-            pts.push((cx, cy));
-        }
-        pen.polyline(&pts, 0.0, point_color(series, i), true, true);
-        pen.polyline(&pts, 0.75, Color([255, 255, 255, 255]), true, false);
+        let arc = |r| (0..=steps).map(move |k| at(angle + sweep * k as f32 / steps as f32, r));
+        let points = arc(radius).chain(arc(inner).rev().take(if doughnut { steps + 1 } else { 1 }));
+        pen.path(points, true, Some(point_color(series, i)), Some((0.75, Color([255; 4]))));
         let (lx, ly) = at(angle + sweep / 2.0, if doughnut { (radius + inner) / 2.0 } else { radius * 0.65 });
-        pen.text(&format_value(*v, false), (lx, ly), (0.5, 0.5), LABEL, Color([64, 64, 64, 255]));
+        pen.text(&format_value(v, false), (lx, ly), (0.5, 0.5), LABEL, Color([64, 64, 64, 255]));
         angle += sweep;
     }
 }
@@ -354,9 +348,9 @@ fn draw_category(pen: &mut Pen, chart: &Chart, (l, t, r, b): (f32, f32, f32, f32
                 let mut base = vec![0.0f64; ncat];
                 for s in &p.series {
                     let tops: Vec<f64> = (0..ncat).map(|c| norm(c, s.values.get(c).copied().flatten().unwrap_or(0.0)) + if stacked { base[c] } else { 0.0 }).collect();
-                    let mut pts: Vec<(f32, f32)> = tops.iter().enumerate().map(|(c, v)| point(c, *v)).collect();
-                    pts.extend((0..ncat).rev().map(|c| point(c, if stacked { base[c] } else { 0.0 })));
-                    pen.polyline(&pts, 0.0, s.color, true, true);
+                    let top = tops.iter().enumerate().map(|(c, v)| point(c, *v));
+                    let bottom = base.iter().enumerate().rev().map(|(c, v)| point(c, *v));
+                    pen.path(top.chain(bottom), true, Some(s.color), None);
                     if stacked {
                         base = tops;
                     }
@@ -431,14 +425,13 @@ fn draw_radar(pen: &mut Pen, plot: &ChartPlot, (l, t, r, b): (f32, f32, f32, f32
     };
     let mut v = step;
     while v <= vmax + 1e-9 {
-        let ring: Vec<(f32, f32)> = (0..ncat).map(|c| at(c, v)).collect();
-        pen.polyline(&ring, 0.75, GRID, true, false);
+        pen.path((0..ncat).map(|c| at(c, v)), true, None, Some((0.75, GRID)));
         v += step;
     }
     let categories = plot.series.first().map(|s| s.categories.as_slice()).unwrap_or_default();
     for c in 0..ncat {
         let end = at(c, vmax);
-        pen.polyline(&[(cx, cy), end], 0.75, GRID, false, false);
+        pen.path([(cx, cy), end], false, None, Some((0.75, GRID)));
         if let Some(name) = categories.get(c) {
             let (dx, dy) = (end.0 - cx, end.1 - cy);
             let anchor = |d: f32| if d.abs() < 1.0 { 0.5 } else if d > 0.0 { 0.0 } else { 1.0 };
@@ -447,8 +440,8 @@ fn draw_radar(pen: &mut Pen, plot: &ChartPlot, (l, t, r, b): (f32, f32, f32, f32
         }
     }
     for s in &plot.series {
-        let pts: Vec<(f32, f32)> = (0..ncat).map(|c| at(c, s.values.get(c).copied().flatten().unwrap_or(0.0))).collect();
-        pen.polyline(&pts, 2.25, s.color, true, false);
+        let points = (0..ncat).map(|c| at(c, s.values.get(c).copied().flatten().unwrap_or(0.0)));
+        pen.path(points, true, None, Some((2.25, s.color)));
     }
 }
 

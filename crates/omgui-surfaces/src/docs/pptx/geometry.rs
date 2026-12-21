@@ -130,15 +130,19 @@ impl Pb {
         self.z()
     }
 
-    fn lines(&mut self, points: &[(f32, f32)]) -> &mut Self {
-        for (i, &(x, y)) in points.iter().enumerate() {
-            if i == 0 { self.m(x, y) } else { self.l(x, y) };
+    fn lines(&mut self, points: impl IntoIterator<Item = (f32, f32)>) -> &mut Self {
+        let mut points = points.into_iter();
+        if let Some((x, y)) = points.next() {
+            self.m(x, y);
+            for (x, y) in points {
+                self.l(x, y);
+            }
         }
         self
     }
 
     fn poly(&mut self, points: &[(f32, f32)]) -> &mut Self {
-        self.lines(points).z()
+        self.lines(points.iter().copied()).z()
     }
 
     fn finish(self) -> Option<Path> {
@@ -178,27 +182,31 @@ pub(super) fn append_mapped(pb: &mut PathBuilder, path: &Path, map: impl Fn(Poin
     }
 }
 
-pub(super) fn polyline(points: &[(f32, f32)], close: bool) -> Option<Path> {
-    let mut pb = Pb::new();
-    pb.lines(points);
+fn line_path(points: impl IntoIterator<Item = (f32, f32)>, close: bool) -> Pb {
+    let points = points.into_iter();
+    let n = points.size_hint().0;
+    let mut path = Pb { pb: PathBuilder::with_capacity(n + usize::from(close), n), ..Pb::new() };
+    path.lines(points);
     if close {
-        pb.z();
+        path.z();
     }
-    pb.finish()
+    path
+}
+
+pub(super) fn polyline(points: impl IntoIterator<Item = (f32, f32)>, close: bool) -> Option<Path> {
+    line_path(points, close).finish()
 }
 
 fn polygon(points: &[(f32, f32)]) -> Pb {
-    let mut path = Pb::new();
-    path.poly(points);
-    path
+    line_path(points.iter().copied(), true)
 }
 
 fn sub(pb: Pb, fill: bool, stroke: bool) -> Option<SubPath> {
     Some(SubPath { path: pb.finish()?, fill, stroke, even_odd: false, shade: 1.0 })
 }
 
-fn shaded(pb: Pb, shade: f32) -> Option<SubPath> {
-    sub(pb, true, false).map(|s| SubPath { shade, ..s })
+fn shaded(pb: Pb, shade: f32, stroke: bool) -> Option<SubPath> {
+    sub(pb, true, stroke).map(|s| SubPath { shade, ..s })
 }
 
 fn even_odd(pb: Pb) -> Option<SubPath> {
@@ -208,40 +216,44 @@ fn even_odd(pb: Pb) -> Option<SubPath> {
 #[derive(Copy, Clone)]
 enum Corner {
     Square,
-    Round(f32),
-    Snip(f32),
+    Round,
+    Snip,
 }
 
-fn corner_rect(w: f32, h: f32, corners: [Corner; 4]) -> Pb {
+fn corner_rect(w: f32, h: f32, corners: [(Corner, f32); 4], tip: Option<(f32, f32)>) -> Pb {
+    let [(_, tl), (_, tr), (_, br), (_, bl)] = corners;
+    let sides = [
+        (corners[1], 270.0, (w - tr, 0.0), (w, tr)),
+        (corners[2], 0.0, (w, h - br), (w - br, h)),
+        (corners[3], 90.0, (bl, h), (0.0, h - bl)),
+        (corners[0], 180.0, (0.0, tl), (tl, 0.0)),
+    ];
+    let wedge = tip.and_then(|tip| wedge(w, h, tip));
     let mut pb = Pb::new();
-    let size = |c: Corner| match c {
-        Corner::Square => 0.0,
-        Corner::Round(r) | Corner::Snip(r) => r,
-    };
-    let [tl, tr, br, bl] = corners;
-    pb.m(size(tl), 0.0).l(w - size(tr), 0.0);
-    let corner = |pb: &mut Pb, c: Corner, start_angle: f32, end: (f32, f32)| match c {
-        Corner::Square => {}
-        Corner::Round(r) => {
-            pb.arc(r, r, start_angle, 90.0);
+    pb.m(tl, 0.0);
+    for (i, ((corner, r), angle, start, end)) in sides.into_iter().enumerate() {
+        if let Some((_, points)) = wedge.filter(|(side, _)| *side == i) {
+            for (x, y) in points {
+                pb.l(x, y);
+            }
         }
-        Corner::Snip(_) => {
-            pb.l(end.0, end.1);
+        pb.l(start.0, start.1);
+        match corner {
+            Corner::Square => {}
+            Corner::Round => {
+                pb.arc(r, r, angle, 90.0);
+            }
+            Corner::Snip => {
+                pb.l(end.0, end.1);
+            }
         }
-    };
-    corner(&mut pb, tr, 270.0, (w, size(tr)));
-    pb.l(w, h - size(br));
-    corner(&mut pb, br, 0.0, (w - size(br), h));
-    pb.l(size(bl), h);
-    corner(&mut pb, bl, 90.0, (0.0, h - size(bl)));
-    pb.l(0.0, size(tl));
-    corner(&mut pb, tl, 180.0, (size(tl), 0.0));
+    }
     pb.z();
     pb
 }
 
 fn star(w: f32, h: f32, n: usize, inner: f32) -> (Pb, (f32, f32, f32, f32)) {
-    let mut points: Vec<(f32, f32)> = (0..2 * n)
+    let points: Vec<(f32, f32)> = (0..2 * n)
         .map(|i| {
             let a = -PI / 2.0 + PI * i as f32 / n as f32;
             let r = if i % 2 == 0 { 1.0 } else { inner };
@@ -251,13 +263,10 @@ fn star(w: f32, h: f32, n: usize, inner: f32) -> (Pb, (f32, f32, f32, f32)) {
     let (min_x, max_x) = points.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
     let (min_y, max_y) = points.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
     let map = |(x, y): (f32, f32)| ((x - min_x) / (max_x - min_x) * w, (y - min_y) / (max_y - min_y) * h);
-    for p in &mut points {
-        *p = map(*p);
-    }
     let r = inner * std::f32::consts::FRAC_1_SQRT_2;
     let (l, t) = map((-r, -r));
     let (rr, b) = map((r, r));
-    (polygon(&points), (l, t, rr, b))
+    (line_path(points.into_iter().map(map), true), (l, t, rr, b))
 }
 
 fn wedge(w: f32, h: f32, tip: (f32, f32)) -> Option<(usize, [(f32, f32); 3])> {
@@ -275,57 +284,18 @@ fn wedge(w: f32, h: f32, tip: (f32, f32)) -> Option<(usize, [(f32, f32); 3])> {
     })
 }
 
-fn wedge_rect(w: f32, h: f32, tip: (f32, f32), r: f32) -> Pb {
-    let side = wedge(w, h, tip);
-    let at = |s: usize| side.filter(|(i, _)| *i == s).map(|(_, p)| p);
-    let mut pb = Pb::new();
-    pb.m(r, 0.0);
-    if let Some(p) = at(0) {
-        pb.l(p[0].0, p[0].1).l(p[1].0, p[1].1).l(p[2].0, p[2].1);
-    }
-    pb.l(w - r, 0.0);
-    if r > 0.0 {
-        pb.arc(r, r, 270.0, 90.0);
-    }
-    if let Some(p) = at(1) {
-        pb.l(p[0].0, p[0].1).l(p[1].0, p[1].1).l(p[2].0, p[2].1);
-    }
-    pb.l(w, h - r);
-    if r > 0.0 {
-        pb.arc(r, r, 0.0, 90.0);
-    }
-    if let Some(p) = at(2) {
-        pb.l(p[0].0, p[0].1).l(p[1].0, p[1].1).l(p[2].0, p[2].1);
-    }
-    pb.l(r, h);
-    if r > 0.0 {
-        pb.arc(r, r, 90.0, 90.0);
-    }
-    if let Some(p) = at(3) {
-        pb.l(p[0].0, p[0].1).l(p[1].0, p[1].1).l(p[2].0, p[2].1);
-    }
-    pb.l(0.0, r);
-    if r > 0.0 {
-        pb.arc(r, r, 180.0, 90.0);
-    }
-    pb.z();
-    pb
-}
-
 fn normalize_sweep(st: f32, end: f32) -> f32 {
     let sw = (end - st).rem_euclid(360.0);
     if sw == 0.0 { 360.0 } else { sw }
 }
 
-fn smooth(points: &[(f32, f32)]) -> Pb {
-    let mut pb = Pb::new();
+fn smooth(pb: &mut Pb, points: &[(f32, f32)]) {
     pb.m(points[0].0, points[0].1);
     let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
     for i in 1..points.len() - 1 {
         let end = if i + 1 == points.len() - 1 { points[i + 1] } else { mid(points[i], points[i + 1]) };
         pb.q(points[i], end);
     }
-    pb
 }
 
 fn compose<const N: usize>(paths: [Option<SubPath>; N], text: (f32, f32, f32, f32)) -> Outline {
@@ -348,12 +318,13 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
     let rectangle = || polygon(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]);
     let k = std::f32::consts::FRAC_1_SQRT_2;
     let inscribed = (hc - wd2 * k, vc - hd2 * k, hc + wd2 * k, vc + hd2 * k);
+    let mut pb = Pb::new();
     match name {
         "rect" | "flowChartProcess" => one(rectangle(), full),
         "roundRect" | "flowChartAlternateProcess" => {
             let r = if name == "roundRect" { ss * adj("adj", 0.16667).clamp(0.0, 0.5) } else { ss / 6.0 };
             let i = r * 0.29289;
-            one(corner_rect(w, h, [Corner::Round(r); 4]), (i, i, w - i, h - i))
+            one(corner_rect(w, h, [(Corner::Round, r); 4], None), (i, i, w - i, h - i))
         }
         "round1Rect" | "round2SameRect" | "round2DiagRect" | "snip1Rect" | "snip2SameRect" | "snip2DiagRect" | "snipRoundRect" => {
             let (a1, a2) = match name {
@@ -363,20 +334,20 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
                 _ => (adj("adj1", 0.16667), adj("adj2", 0.16667)),
             };
             let (r1, r2) = (ss * a1.clamp(0.0, 0.5), ss * a2.clamp(0.0, 0.5));
-            let pick = |r: f32, round: bool| if r <= 0.0 { Corner::Square } else if round { Corner::Round(r) } else { Corner::Snip(r) };
+            let square = (Corner::Square, 0.0);
+            let pick = |r: f32, round: bool| if r <= 0.0 { square } else if round { (Corner::Round, r) } else { (Corner::Snip, r) };
             let round = name.starts_with("round");
             let (a, b) = (pick(r1, round), pick(r2, round));
             let corners = match name {
-                "round1Rect" | "snip1Rect" => [Corner::Square, a, Corner::Square, Corner::Square],
+                "round1Rect" | "snip1Rect" => [square, a, square, square],
                 "round2SameRect" | "snip2SameRect" => [a, a, b, b],
                 "round2DiagRect" | "snip2DiagRect" => [a, b, a, b],
-                _ => [pick(r1, true), b, Corner::Square, Corner::Square],
+                _ => [pick(r1, true), b, square, square],
             };
             let i = r1.max(r2) * 0.29289;
-            one(corner_rect(w, h, corners), (i, i, w - i, h - i))
+            one(corner_rect(w, h, corners, None), (i, i, w - i, h - i))
         }
         "ellipse" | "flowChartConnector" => {
-            let mut pb = Pb::new();
             pb.ellipse(0.0, 0.0, w, h);
             one(pb, inscribed)
         }
@@ -406,9 +377,8 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             let diamond = polygon(&[(hc, 0.0), (w, vc), (hc, h), (0.0, vc)]);
             let text = (w / 4.0, h / 4.0, w * 3.0 / 4.0, h * 3.0 / 4.0);
             if name == "flowChartSort" {
-                let mut line = Pb::new();
-                line.m(0.0, vc).l(w, vc);
-                compose([sub(diamond, true, true), sub(line, false, true)], text)
+                pb.m(0.0, vc).l(w, vc);
+                compose([sub(diamond, true, true), sub(pb, false, true)], text)
             } else {
                 one(diamond, text)
             }
@@ -485,11 +455,11 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             let tip = (hc + w * adj("adj1", -0.20833), vc + h * adj("adj2", 0.625));
             let r = if name == "wedgeRoundRectCallout" { ss * adj("adj3", 0.16667) } else { 0.0 };
             let i = r * 0.29289;
-            one(wedge_rect(w, h, tip, r), (i, i, w - i, h - i))
+            let corner = if r > 0.0 { Corner::Round } else { Corner::Square };
+            one(corner_rect(w, h, [(corner, r); 4], Some(tip)), (i, i, w - i, h - i))
         }
         "wedgeEllipseCallout" => {
             let tip = (hc + w * adj("adj1", -0.20833), vc + h * adj("adj2", 0.625));
-            let mut pb = Pb::new();
             let (dx, dy) = ((tip.0 - hc) / wd2, (tip.1 - vc) / hd2);
             if dx * dx + dy * dy <= 1.0 {
                 pb.ellipse(0.0, 0.0, w, h);
@@ -504,7 +474,6 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
         }
         "cloud" | "cloudCallout" => {
             let n = 10;
-            let mut pb = Pb::new();
             let pt = |t: f32, r: f32| (hc + wd2 * r * t.cos(), vc + hd2 * r * t.sin());
             let step = 2.0 * PI / n as f32;
             let (r0, rc) = (0.86, 1.1);
@@ -519,7 +488,6 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
         }
         "heart" => {
             let (dx1, dx2, y1) = (w * 49.0 / 48.0, w * 10.0 / 48.0, -h / 3.0);
-            let mut pb = Pb::new();
             pb.m(hc, h / 4.0);
             pb.c((hc + dx2, y1), (hc + dx1, h / 4.0), (hc, h));
             pb.c((hc - dx1, h / 4.0), (hc - dx2, y1), (hc, h / 4.0));
@@ -536,7 +504,6 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
         "sun" => {
             let a = adj("adj", 0.25).clamp(0.125, 0.46875);
             let rc = 0.5 - a * 0.9;
-            let mut pb = Pb::new();
             pb.ellipse(hc - wd2 * rc * 2.0, vc - hd2 * rc * 2.0, hc + wd2 * rc * 2.0, vc + hd2 * rc * 2.0);
             for k in 0..8 {
                 let t = (k as f32 * 45.0).to_radians();
@@ -549,18 +516,15 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
         }
         "moon" => {
             let g = ss * adj("adj", 0.5);
-            let mut pb = Pb::new();
             pb.m(w, 0.0).arc(w, hd2, 270.0, -180.0).arc(w - g, hd2, 90.0, 180.0).z();
             one(pb, (g * 0.3, h / 4.0, g * 0.9, h * 3.0 / 4.0))
         }
         "donut" => {
             let d = ss * adj("adj", 0.25);
-            let mut pb = Pb::new();
             pb.ellipse(0.0, 0.0, w, h).ellipse(d, d, w - d, h - d);
             compose([even_odd(pb)], inscribed)
         }
         "flowChartOr" | "flowChartSummingJunction" => {
-            let mut pb = Pb::new();
             pb.ellipse(0.0, 0.0, w, h);
             let mut lines = Pb::new();
             if name == "flowChartOr" {
@@ -574,7 +538,6 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
         "noSmoking" => {
             let d = ss * adj("adj", 0.1875);
             let (rx, ry) = (wd2 - d, hd2 - d);
-            let mut pb = Pb::new();
             pb.ellipse(0.0, 0.0, w, h);
             let len = (w * w + h * h).sqrt().max(1e-6);
             let n = (-h / len, w / len);
@@ -598,20 +561,9 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             }
             compose([even_odd(pb)], inscribed)
         }
-        "blockArc" => {
-            let (st, end) = (ang("adj1", 180.0 * 60000.0), ang("adj2", 0.0));
-            let d = ss * adj("adj3", 0.25);
-            let sw = normalize_sweep(st, end);
-            let (iw, ih) = ((wd2 - d).max(0.0), (hd2 - d).max(0.0));
-            let mut pb = Pb::new();
-            let p0 = on_ellipse(hc, vc, wd2, hd2, st);
-            pb.m(p0.0, p0.1).arc(wd2, hd2, st, sw);
-            let p1 = on_ellipse(hc, vc, iw, ih, st + sw);
-            pb.l(p1.0, p1.1).arc(iw, ih, st + sw, -sw).z();
-            one(pb, full)
-        }
-        "arc" | "chord" | "pie" => {
+        "blockArc" | "arc" | "chord" | "pie" => {
             let (d1, d2) = match name {
+                "blockArc" => (180.0, 0.0),
                 "arc" => (270.0, 0.0),
                 "chord" => (45.0, 270.0),
                 _ => (0.0, 270.0),
@@ -619,9 +571,14 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             let (st, end) = (ang("adj1", d1 * 60000.0), ang("adj2", d2 * 60000.0));
             let sw = normalize_sweep(st, end);
             let p0 = on_ellipse(hc, vc, wd2, hd2, st);
-            let mut pb = Pb::new();
             pb.m(p0.0, p0.1).arc(wd2, hd2, st, sw);
-            if name == "arc" {
+            if name == "blockArc" {
+                let d = ss * adj("adj3", 0.25);
+                let (iw, ih) = ((wd2 - d).max(0.0), (hd2 - d).max(0.0));
+                let p1 = on_ellipse(hc, vc, iw, ih, st + sw);
+                pb.l(p1.0, p1.1).arc(iw, ih, st + sw, -sw).z();
+                one(pb, full)
+            } else if name == "arc" {
                 let mut fill = pb.clone();
                 fill.l(hc, vc).z();
                 compose([sub(fill, true, false), sub(pb, false, true)], inscribed)
@@ -641,26 +598,19 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
         }
         "can" | "flowChartMagneticDisk" => {
             let y = if name == "can" { ss * adj("adj", 0.25) / 2.0 } else { h / 6.0 };
-            let mut body = Pb::new();
-            body.m(0.0, y).l(0.0, h - y).arc(wd2, y, 180.0, -180.0).l(w, y).arc(wd2, y, 0.0, -180.0).z();
+            pb.m(0.0, y).l(0.0, h - y).arc(wd2, y, 180.0, -180.0).l(w, y).arc(wd2, y, 0.0, -180.0).z();
             let mut top = Pb::new();
             top.ellipse(0.0, 0.0, w, 2.0 * y);
-            let top_fill = top.clone();
             let lighter = if name == "can" { 1.2 } else { 1.0 };
-            compose([
-                sub(body, true, true),
-                shaded(top_fill, lighter),
-                sub(top, false, true),
-            ], (0.0, 2.0 * y, w, h - y))
+            compose([sub(pb, true, true), shaded(top, lighter, true)], (0.0, 2.0 * y, w, h - y))
         }
         "cube" => {
             let d = ss * adj("adj", 0.25);
             let front = polygon(&[(0.0, d), (w - d, d), (w - d, h), (0.0, h)]);
             let top = polygon(&[(0.0, d), (d, 0.0), (w, 0.0), (w - d, d)]);
             let right = polygon(&[(w - d, d), (w, 0.0), (w, h - d), (w - d, h)]);
-            let mut outline = Pb::new();
-            outline.poly(&[(0.0, d), (d, 0.0), (w, 0.0), (w, h - d), (w - d, h), (0.0, h)]).m(0.0, d).l(w - d, d).l(w, 0.0).m(w - d, d).l(w - d, h);
-            compose([sub(front, true, false), shaded(top, 1.2), shaded(right, 0.8), sub(outline, false, true)], (0.0, d, w - d, h))
+            pb.poly(&[(0.0, d), (d, 0.0), (w, 0.0), (w, h - d), (w - d, h), (0.0, h)]).m(0.0, d).l(w - d, d).l(w, 0.0).m(w - d, d).l(w - d, h);
+            compose([sub(front, true, false), shaded(top, 1.2, false), shaded(right, 0.8, false), sub(pb, false, true)], (0.0, d, w - d, h))
         }
         "bevel" => {
             let d = ss * adj("adj", 0.125);
@@ -668,22 +618,20 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             outline.poly(&[(d, d), (w - d, d), (w - d, h - d), (d, h - d)]).m(0.0, 0.0).l(d, d).m(w, 0.0).l(w - d, d).m(w, h).l(w - d, h - d).m(0.0, h).l(d, h - d);
             compose([
                 sub(polygon(&[(d, d), (w - d, d), (w - d, h - d), (d, h - d)]), true, false),
-                shaded(polygon(&[(0.0, 0.0), (w, 0.0), (w - d, d), (d, d)]), 1.2),
-                shaded(polygon(&[(w, 0.0), (w, h), (w - d, h - d), (w - d, d)]), 0.8),
-                shaded(polygon(&[(w, h), (0.0, h), (d, h - d), (w - d, h - d)]), 0.6),
-                shaded(polygon(&[(0.0, h), (0.0, 0.0), (d, d), (d, h - d)]), 1.1),
+                shaded(polygon(&[(0.0, 0.0), (w, 0.0), (w - d, d), (d, d)]), 1.2, false),
+                shaded(polygon(&[(w, 0.0), (w, h), (w - d, h - d), (w - d, d)]), 0.8, false),
+                shaded(polygon(&[(w, h), (0.0, h), (d, h - d), (w - d, h - d)]), 0.6, false),
+                shaded(polygon(&[(0.0, h), (0.0, 0.0), (d, d), (d, h - d)]), 1.1, false),
                 sub(outline, false, true),
             ], (d, d, w - d, h - d))
         }
         "flowChartTerminator" => {
             let r = (w * 3475.0 / 21600.0).min(hd2);
-            let mut pb = Pb::new();
             pb.m(r, 0.0).l(w - r, 0.0).arc(r, hd2, 270.0, 180.0).l(r, h).arc(r, hd2, 90.0, 180.0).z();
             one(pb, (w * 1018.0 / 21600.0, h * 3163.0 / 21600.0, w * 20582.0 / 21600.0, h * 18437.0 / 21600.0))
         }
         "flowChartDocument" => {
             let s = |x: f32, y: f32| (x / 21600.0 * w, y / 21600.0 * h);
-            let mut pb = Pb::new();
             pb.m(0.0, 0.0).l(w, 0.0).l(s(21600.0, 17322.0).0, s(21600.0, 17322.0).1);
             pb.c(s(10800.0, 17322.0), s(10800.0, 23922.0), s(0.0, 20172.0)).z();
             one(pb, (0.0, 0.0, w, h * 17322.0 / 21600.0))
@@ -711,7 +659,6 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             poly(&[(w / 5.0, 0.0), (w, 0.0), (w, h), (0.0, h), (0.0, h / 5.0)], (0.0, h / 5.0, w, h))
         }
         "flowChartPunchedTape" => {
-            let mut pb = Pb::new();
             let a = h / 10.0;
             pb.m(0.0, a).c((w / 4.0, a * 3.0), (w / 4.0, -a), (hc, a)).c((w * 3.0 / 4.0, a * 3.0), (w * 3.0 / 4.0, -a), (w, a));
             pb.l(w, h - a).c((w * 3.0 / 4.0, h - a * 3.0), (w * 3.0 / 4.0, h + a), (hc, h - a)).c((w / 4.0, h - a * 3.0), (w / 4.0, h + a), (0.0, h - a)).z();
@@ -721,7 +668,6 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             poly(&[(0.0, 0.0), (w, 0.0), (hc, vc), (w, h), (0.0, h), (hc, vc)], (w / 4.0, h / 4.0, w * 3.0 / 4.0, h * 3.0 / 4.0))
         }
         "flowChartDelay" => {
-            let mut pb = Pb::new();
             pb.m(0.0, 0.0).l(hc, 0.0).arc(wd2, hd2, 270.0, 180.0).l(0.0, h).z();
             one(pb, (0.0, h * 0.15, w * 0.85, h * 0.85))
         }
@@ -729,45 +675,40 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
             let button = rectangle();
             let d = ss * 0.375;
             let p = |x: f32, y: f32| (hc + x * d, vc + y * d);
-            let mut icon = Pb::new();
             match &name["actionButton".len()..] {
-                "ForwardNext" => {
-                    icon.poly(&[p(-0.75, -0.75), p(0.75, 0.0), p(-0.75, 0.75)]);
-                }
-                "BackPrevious" => {
-                    icon.poly(&[p(0.75, -0.75), p(-0.75, 0.0), p(0.75, 0.75)]);
-                }
-                "Beginning" => {
-                    icon.poly(&[p(0.75, -0.75), p(-0.4, 0.0), p(0.75, 0.75)]).poly(&[p(-0.75, -0.75), p(-0.55, -0.75), p(-0.55, 0.75), p(-0.75, 0.75)]);
-                }
-                "End" => {
-                    icon.poly(&[p(-0.75, -0.75), p(0.4, 0.0), p(-0.75, 0.75)]).poly(&[p(0.55, -0.75), p(0.75, -0.75), p(0.75, 0.75), p(0.55, 0.75)]);
+                kind @ ("ForwardNext" | "BackPrevious" | "Beginning" | "End") => {
+                    let dir = if matches!(kind, "ForwardNext" | "End") { 1.0 } else { -1.0 };
+                    let stop = matches!(kind, "Beginning" | "End");
+                    let tip = if stop { 0.4 } else { 0.75 };
+                    pb.poly(&[p(-0.75 * dir, -0.75), p(tip * dir, 0.0), p(-0.75 * dir, 0.75)]);
+                    if stop {
+                        let (l, r) = if dir > 0.0 { (0.55, 0.75) } else { (-0.75, -0.55) };
+                        pb.poly(&[p(l, -0.75), p(r, -0.75), p(r, 0.75), p(l, 0.75)]);
+                    }
                 }
                 "Home" => {
-                    icon.poly(&[p(0.0, -0.75), p(0.75, 0.0), p(0.5, 0.0), p(0.5, 0.75), p(-0.5, 0.75), p(-0.5, 0.0), p(-0.75, 0.0)]);
+                    pb.poly(&[p(0.0, -0.75), p(0.75, 0.0), p(0.5, 0.0), p(0.5, 0.75), p(-0.5, 0.75), p(-0.5, 0.0), p(-0.75, 0.0)]);
                 }
                 "Information" | "Help" => {
-                    icon.ellipse(hc - 0.75 * d, vc - 0.75 * d, hc + 0.75 * d, vc + 0.75 * d);
+                    pb.ellipse(hc - 0.75 * d, vc - 0.75 * d, hc + 0.75 * d, vc + 0.75 * d);
                 }
                 "Return" => {
-                    icon.poly(&[p(0.75, -0.6), p(0.75, 0.6), p(-0.4, 0.6), p(-0.4, 0.75), p(-0.75, 0.4), p(-0.4, 0.05), p(-0.4, 0.2), p(0.35, 0.2), p(0.35, -0.6)]);
+                    pb.poly(&[p(0.75, -0.6), p(0.75, 0.6), p(-0.4, 0.6), p(-0.4, 0.75), p(-0.75, 0.4), p(-0.4, 0.05), p(-0.4, 0.2), p(0.35, 0.2), p(0.35, -0.6)]);
                 }
                 "Document" => {
-                    icon.poly(&[p(-0.55, -0.75), p(0.25, -0.75), p(0.55, -0.45), p(0.55, 0.75), p(-0.55, 0.75)]);
+                    pb.poly(&[p(-0.55, -0.75), p(0.25, -0.75), p(0.55, -0.45), p(0.55, 0.75), p(-0.55, 0.75)]);
                 }
                 "Sound" => {
-                    icon.poly(&[p(-0.75, -0.25), p(-0.3, -0.25), p(0.2, -0.75), p(0.2, 0.75), p(-0.3, 0.25), p(-0.75, 0.25)]);
+                    pb.poly(&[p(-0.75, -0.25), p(-0.3, -0.25), p(0.2, -0.75), p(0.2, 0.75), p(-0.3, 0.25), p(-0.75, 0.25)]);
                 }
                 "Movie" => {
-                    icon.poly(&[p(-0.75, -0.45), p(0.35, -0.45), p(0.35, -0.15), p(0.75, -0.45), p(0.75, 0.45), p(0.35, 0.15), p(0.35, 0.45), p(-0.75, 0.45)]);
+                    pb.poly(&[p(-0.75, -0.45), p(0.35, -0.45), p(0.35, -0.15), p(0.75, -0.45), p(0.75, 0.45), p(0.35, 0.15), p(0.35, 0.45), p(-0.75, 0.45)]);
                 }
                 _ => {}
             }
-            let icon_line = icon.clone();
-            compose([sub(button, true, true), shaded(icon, 0.6), sub(icon_line, false, true)], full)
+            compose([sub(button, true, true), shaded(pb, 0.6, true)], full)
         }
         "line" | "straightConnector1" => {
-            let mut pb = Pb::new();
             pb.m(0.0, 0.0).l(w, h);
             compose([sub(pb, false, true)], full)
         }
@@ -780,22 +721,16 @@ pub(crate) fn preset(name: &str, adjust: &[(String, f64)], w: f32, h: f32) -> Ou
                 "4" => &[(0.0, 0.0), (w * a1, 0.0), (w * a1, h * a2), (w, h * a2), (w, h)],
                 _ => &[(0.0, 0.0), (w * a1, 0.0), (w * a1, h * a2), (w * a3, h * a2), (w * a3, h), (w, h)],
             };
-            let pb = if name.starts_with("bent") {
-                let mut pb = Pb::new();
-                pb.lines(points);
-                pb
+            if name.starts_with("bent") {
+                pb.lines(points.iter().copied());
             } else if name == "curvedConnector2" {
-                let mut pb = Pb::new();
                 pb.m(0.0, 0.0).c((w / 2.0, 0.0), (w, h / 2.0), (w, h));
-                pb
             } else if name == "curvedConnector3" {
                 let x1 = w * a1;
-                let mut pb = Pb::new();
                 pb.m(0.0, 0.0).c((x1 / 2.0, 0.0), (x1, h / 4.0), (x1, vc)).c((x1, h * 3.0 / 4.0), ((w + x1) / 2.0, h), (w, h));
-                pb
             } else {
-                smooth(points)
-            };
+                smooth(&mut pb, points);
+            }
             compose([sub(pb, false, true)], full)
         }
         _ => Outline { known: false, ..one(rectangle(), full) },
