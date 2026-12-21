@@ -243,10 +243,14 @@ async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches
         }
     });
     let (mut replica, mut peer) = writer.subscribe(Policy::every_patch(4));
+    let (_, mut lagged) = writer.subscribe(Policy::every_patch(0));
     assert_eq!(seed, replica.seq());
     writer.commit_batch_if_revision(seed, [draft(3), draft(4)]).unwrap();
     assert_eq!(writer.commit_if_revision(seed, draft(5)).unwrap_err().code, Errc::Conflict);
     assert_eq!(changes.recv().await.unwrap(), [4, 5]);
+    assert!(matches!(lagged.recv().await, Some(Event::Patch(p)) if p.seq == 4));
+    assert_eq!(lagged.recv().await, Some(Event::Lagged { resync_from: 5 }));
+    assert_eq!(lagged.recv().await, None);
     writer.commit(draft(5)).unwrap();
     writer.close();
     assert_eq!(changes.recv().await.unwrap(), [6]);
@@ -430,6 +434,8 @@ fn committed_batch_keeps_sequences_available_for_replay_and_fork() {
         assert_eq!(fork.load_at(seq).unwrap(), replay(&patches, seq));
         assert_eq!(fork.load().unwrap().root().unwrap().str_attr(attr::ID), Some(id.as_str()));
     }
+    let (fork, initialized, ()) = journal.fork_initialized_owned(7, "initialized", |_| Ok((vec![draft(7)], ()))).unwrap();
+    assert_eq!(initialized, fork.load().unwrap());
     journal.close().unwrap();
     flip(&path, bytes.len() as u64 - 1);
     let repaired = store.open("s").unwrap();

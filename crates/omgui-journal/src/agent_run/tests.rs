@@ -20,9 +20,7 @@ fn encode_is_sparse_compact_and_zero_preserving() {
 #[test]
 fn decode_tolerates_unknown_and_missing_fields() {
     let parsed: RunDetails = serde_json::from_str(r#"{"index":2,"futureField":true}"#).unwrap();
-    assert_eq!(parsed.index, Some(2));
-    assert_eq!(parsed.activity, None);
-    assert_eq!(parsed.retry, None);
+    assert_eq!(parsed, RunDetails { index: Some(2), ..Default::default() });
 }
 
 #[test]
@@ -52,12 +50,9 @@ fn transcript_ref_prefers_native_session_file_then_legacy_session() {
 fn merge_applies_only_reported_fields() {
     let mut base = RunDetails { description: Some("d".into()), index: Some(1), pending: Some(true), recent_tools: vec![RunTool { name: "old".into(), ..Default::default() }], result: Some(RunResult { output: Some("partial".into()), ..Default::default() }), ..Default::default() };
     let incoming = RunDetails { description: None, index: Some(2), recent_tools: Vec::new(), recent_output: vec!["line".into()], pending: Some(false), ..Default::default() };
+    let expected = RunDetails { index: Some(2), recent_output: vec!["line".into()], pending: Some(false), ..base.clone() };
     base.merge(incoming);
-    assert_eq!(base.description.as_deref(), Some("d"));
-    assert_eq!(base.index, Some(2));
-    assert_eq!(base.pending, Some(false));
-    assert_eq!(base.recent_tools[0].name, "old");
-    assert_eq!(base.recent_output, ["line"]);
+    assert_eq!(base, expected);
 }
 
 #[test]
@@ -74,19 +69,15 @@ fn merge_replaces_nested_retries_whole_and_merges_result_fieldwise() {
         ..Default::default()
     });
     assert_eq!(base.retry, Some(retry));
-    let result = base.result.unwrap();
-    assert_eq!(result.output.as_deref(), Some("partial"));
-    assert_eq!(result.truncated, Some(true));
-    assert_eq!(result.error.as_deref(), Some("boom"));
-    assert_eq!(result.aborted, Some(true));
+    assert_eq!(base.result, Some(RunResult {
+        output: Some("partial".into()), truncated: Some(true), error: Some("boom".into()), aborted: Some(true), ..Default::default()
+    }));
 }
 
 #[test]
 fn merge_replaces_result_whole_when_baseline_has_none() {
     let mut base = RunDetails::default();
     let incoming = RunDetails { result: Some(RunResult { output: Some("done".into()), isolated: Some(true), ..Default::default() }), ..Default::default() };
-    base.merge(incoming);
-    let result = base.result.unwrap();
-    assert_eq!(result.output.as_deref(), Some("done"));
-    assert_eq!(result.isolated, Some(true));
+    base.merge(incoming.clone());
+    assert_eq!(base, incoming);
 }

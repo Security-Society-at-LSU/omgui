@@ -6,8 +6,8 @@ use omgui_core_api::NodeId;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Result, fail};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
-use tokio::sync::{Notify, watch};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::watch;
 
 type ApplyChanges<T, C, E> = fn(&mut T, &mut C, &Dom, &[Patch], &mut [(u64, E)]);
 
@@ -33,11 +33,10 @@ pub struct WriterConfig {
 }
 
 pub struct SessionWriter {
-    session: SessionId,
-    owner: NodeKey,
-    local: NodeKey,
-    authorize: Arc<dyn Authorize>,
     inner: Mutex<Inner>,
+    session: SessionId,
+    is_writer: bool,
+    authorize: Arc<dyn Authorize>,
 }
 
 enum Observation<'a> {
@@ -49,29 +48,39 @@ enum Observation<'a> {
 
 type Observer = Box<dyn FnMut(Observation<'_>) -> bool + Send>;
 
-pub struct Changes<T>(watch::Receiver<Mutex<Option<T>>>);
+type Publisher<T> = watch::Sender<Mutex<Option<T>>>;
+pub struct Changes<T> { rx: watch::Receiver<Mutex<Option<T>>> }
+
+fn channel<T>(initial: T) -> (Publisher<T>, Changes<T>) {
+    let (tx, rx) = watch::channel(Mutex::new(Some(initial)));
+    (tx, Changes { rx })
+}
+
+fn pending<T>(state: &mut Mutex<Option<T>>) -> Option<&mut T> {
+    state.get_mut().unwrap_or_else(PoisonError::into_inner).as_mut()
+}
 
 impl<T> Drop for Changes<T> {
     fn drop(&mut self) {
-        let pending = self.0.borrow().locked().take();
+        let pending = self.rx.borrow().locked().take();
         drop(pending);
     }
 }
 
 impl<T: Default> Changes<T> {
     pub async fn recv(&mut self) -> Option<T> {
-        self.0.changed().await.ok()?;
-        self.0.borrow_and_update().locked().as_mut().map(std::mem::take)
+        self.rx.changed().await.ok()?;
+        self.rx.borrow_and_update().locked().as_mut().map(std::mem::take)
     }
 }
 
 struct Inner {
+    subs: Vec<(Policy, Publisher<VecDeque<Event>>)>,
+    observers: Vec<Observer>,
     dom: Dom,
     projection_revision: u64,
     projection_neutral: Option<fn(&Patch) -> bool>,
     persist: Box<dyn Persist>,
-    subs: Vec<Weak<Queue>>,
-    observers: Vec<Observer>,
     closed: bool,
 }
 
@@ -80,7 +89,7 @@ impl SessionWriter {
         let WriterConfig { session, owner, local, dom, persist, authorize } = config;
         let projection_revision = dom.seq();
         let inner = Inner { dom, projection_revision, projection_neutral: None, persist, subs: Vec::new(), observers: Vec::new(), closed: false };
-        Self { session, owner, local, authorize, inner: Mutex::new(inner) }
+        Self { session, is_writer: owner == local, authorize, inner: Mutex::new(inner) }
     }
 
     pub fn with_projection_filter(mut self, is_neutral: fn(&Patch) -> bool) -> Self {
@@ -89,7 +98,7 @@ impl SessionWriter {
     }
 
     pub fn session(&self) -> &SessionId { &self.session }
-    pub fn is_writer(&self) -> bool { self.owner == self.local }
+    pub fn is_writer(&self) -> bool { self.is_writer }
     pub fn seq(&self) -> u64 { self.inner.locked().dom.seq() }
     pub fn with_dom<R>(&self, read: impl FnOnce(&Dom) -> R) -> R { read(&self.inner.locked().dom) }
 
@@ -98,15 +107,17 @@ impl SessionWriter {
         read(&inner.dom, inner.projection_revision)
     }
 
-    pub fn into_dom(mut self) -> Dom {
-        std::mem::take(&mut self.inner.get_mut().unwrap_or_else(PoisonError::into_inner).dom)
-    }
+    pub fn into_dom(self) -> Dom { self.inner.into_inner().unwrap_or_else(PoisonError::into_inner).dom }
 
     pub fn subscribe(&self, policy: Policy) -> (Dom, Subscription) {
         let mut inner = self.inner.locked();
-        let queue = Arc::new(Queue::new(policy, inner.closed));
-        if !inner.closed { inner.subs.push(Arc::downgrade(&queue)); }
-        (inner.dom.clone(), Subscription { queue })
+        let capacity = policy.capacity.max(1);
+        let (tx, rx) = channel(VecDeque::with_capacity(capacity.min(1024) + 1));
+        if !inner.closed {
+            inner.subs.retain(|(_, sender)| !sender.is_closed());
+            inner.subs.push((Policy { capacity, ..policy }, tx));
+        }
+        (inner.dom.clone(), Subscription(rx))
     }
 
     pub fn watch<S, C: Send + 'static, T: Default + Send + 'static, E: Send + 'static>(&self, seed: impl FnOnce(&Dom) -> (S, C),
@@ -114,16 +125,16 @@ impl SessionWriter {
     {
         let mut inner = self.inner.locked();
         let (initial, mut cursor) = seed(&inner.dom);
-        let (tx, rx) = watch::channel(Mutex::new(Some(T::default())));
+        let (tx, rx) = channel(T::default());
         let sender = tx.clone();
         inner.observe(project, move || !tx.is_closed(), move |dom, patches, events| {
-            sender.send_modify(|batch| {
-                if let Some(batch) = batch.get_mut().unwrap_or_else(PoisonError::into_inner) {
+            sender.send_modify(|state| {
+                if let Some(batch) = pending(state) {
                     apply(batch, &mut cursor, dom, patches, events);
                 }
             });
         });
-        (initial, Changes(rx))
+        (initial, rx)
     }
 
     pub fn track<E: Send + 'static>(&self, project: fn(&Dom, &Patch) -> Option<E>,
@@ -172,7 +183,12 @@ impl SessionWriter {
         inner.write(patch).map(drop)
     }
 
-    pub fn close(&self) { self.inner.locked().shut() }
+    pub fn close(&self) {
+        let mut inner = self.inner.locked();
+        inner.closed = true;
+        inner.subs.clear();
+        inner.observers.clear();
+    }
 
     fn writable(&self, expected: Option<u64>) -> Result<std::sync::MutexGuard<'_, Inner>> {
         let inner = self.inner.locked();
@@ -215,15 +231,6 @@ impl Inner {
         self.write(self.dom.prepare(draft, ts))
     }
 
-    fn shut(&mut self) {
-        self.closed = true;
-        for queue in self.subs.drain(..).filter_map(|weak| weak.upgrade()) {
-            queue.state.locked().closed = true;
-            queue.notify.notify_one();
-        }
-        self.observers.clear();
-    }
-
     fn write(&mut self, patch: Patch) -> Result<Patch> {
         self.dom.check(&patch)?;
         self.persist.append(&patch).context("journal write")?;
@@ -239,16 +246,12 @@ impl Inner {
         }
         if self.subs.is_empty() { return patch; }
         let shared = Arc::new(patch);
-        self.subs.retain(|weak| weak.upgrade().is_some_and(|queue| queue.push(&shared)));
+        self.subs.retain(|(policy, tx)| enqueue(tx, *policy, &shared));
         Arc::unwrap_or_clone(shared)
     }
 }
 
 impl PatchSink for SessionWriter {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
-
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         self.writable(None)?.commit(draft, ts)
     }
@@ -258,10 +261,6 @@ impl PatchSink for SessionWriter {
         let Some(draft) = omgui_core::sink::text_draft(update, &inner.dom, node)? else { return Ok(None) };
         Ok(Some(inner.commit(draft, ts)?.seq))
     }
-}
-
-impl Drop for SessionWriter {
-    fn drop(&mut self) { self.inner.get_mut().unwrap_or_else(PoisonError::into_inner).shut() }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -291,51 +290,23 @@ pub enum Event {
     Lagged { resync_from: u64 },
 }
 
-struct Queue {
-    state: Mutex<QueueState>,
-    notify: Notify,
-    policy: Policy,
-}
-
-struct QueueState {
-    items: VecDeque<Event>,
-    lagged: Option<u64>,
-    closed: bool,
-}
-
-impl Queue {
-    fn new(policy: Policy, closed: bool) -> Self {
-        let policy = Policy { capacity: policy.capacity.max(1), ..policy };
-        let items = VecDeque::with_capacity(policy.capacity.min(1024));
-        Self { state: Mutex::new(QueueState { items, lagged: None, closed }), notify: Notify::new(), policy }
-    }
-
-    fn push(&self, patch: &Arc<Patch>) -> bool {
-        let mut state = self.state.locked();
-        if self.policy.coalesce_appends
+fn enqueue(tx: &Publisher<VecDeque<Event>>, policy: Policy, patch: &Arc<Patch>) -> bool {
+    let mut active = false;
+    tx.send_if_modified(|state| {
+        let Some(items) = pending(state) else { return false };
+        if policy.coalesce_appends
             && let Op::Append { text } = &patch.op
-            && let Some(last) = state.items.back_mut()
+            && let Some(last) = items.back_mut()
             && coalesce(last, patch, text)
         {
-            return true;
+            active = true;
+            return false;
         }
-        let taken = state.items.len() < self.policy.capacity;
-        if taken {
-            state.items.push_back(Event::Patch(Arc::clone(patch)));
-        } else {
-            state.closed = true;
-            state.lagged = Some(patch.seq);
-        }
-        drop(state);
-        self.notify.notify_one();
-        taken
-    }
-
-    fn take(&self) -> (Option<Event>, bool) {
-        let mut state = self.state.locked();
-        let event = state.items.pop_front().or_else(|| state.lagged.take().map(|resync_from| Event::Lagged { resync_from }));
-        (event, state.closed)
-    }
+        active = items.len() < policy.capacity;
+        items.push_back(if active { Event::Patch(Arc::clone(patch)) } else { Event::Lagged { resync_from: patch.seq } });
+        items.len() == 1
+    });
+    active
 }
 
 fn coalesce(last: &mut Event, patch: &Patch, text: &str) -> bool {
@@ -356,20 +327,17 @@ fn coalesce(last: &mut Event, patch: &Patch, text: &str) -> bool {
     }
 }
 
-pub struct Subscription {
-    queue: Arc<Queue>,
-}
+pub struct Subscription(Changes<VecDeque<Event>>);
 
 impl Subscription {
-    pub fn try_recv(&mut self) -> Option<Event> { self.queue.take().0 }
+    pub fn try_recv(&mut self) -> Option<Event> {
+        self.0.rx.borrow_and_update().locked().as_mut()?.pop_front()
+    }
 
     pub async fn recv(&mut self) -> Option<Event> {
         loop {
-            match self.queue.take() {
-                (Some(event), _) => return Some(event),
-                (None, true) => return None,
-                (None, false) => self.queue.notify.notified().await,
-            }
+            if let Some(event) = self.try_recv() { return Some(event); }
+            self.0.rx.changed().await.ok()?;
         }
     }
 }

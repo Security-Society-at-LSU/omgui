@@ -511,7 +511,7 @@ impl Journal {
 
     pub fn fork(&self, at_seq: u64, new_session_id: &str) -> Result<Journal> {
         validate_session_id(new_session_id)?;
-        self.fork_into(at_seq, new_session_id, None)
+        self.fork_into(at_seq, new_session_id, None).map(|(journal, _)| journal)
     }
 
     pub fn fork_initialized<T>(&self, at_seq: u64, new_session_id: &str,
@@ -526,8 +526,7 @@ impl Journal {
         validate_session_id(new_session_id)?;
         let root = self.live()?.dir.parent().unwrap_or(Path::new(".")).to_owned();
         let staging = tempfile::Builder::new().prefix(".fork-").tempdir_in(&root).with_context(|| root.display())?;
-        let fork = self.fork_into(at_seq, new_session_id, Some(staging.path()))?;
-        let mut dom = fork.load()?;
+        let (fork, mut dom) = self.fork_into(at_seq, new_session_id, Some(staging.path()))?;
         let (drafts, prepared) = initialize(&dom)?;
         let ts = now_ms();
         for draft in drafts {
@@ -551,21 +550,23 @@ impl Journal {
         Ok(())
     }
 
-    fn fork_into(&self, at_seq: u64, new_session_id: &str, staging_root: Option<&Path>) -> Result<Journal> {
+    fn fork_into(&self, at_seq: u64, new_session_id: &str, staging_root: Option<&Path>) -> Result<(Journal, Dom)> {
         let src = self.live()?;
         let mut dom = src.load_at(at_seq)?;
         let (at_record, cut, copied_seq, partial_frame) = if at_seq == 0 {
             (None, src.data_start, 0, Vec::new())
         } else {
-            let mut at = src.reader_at(at_seq)?;
-            at.expect(at_seq)?;
-            if at.queued.is_empty() {
-                (Some(at.record), at.offset, at_seq, Vec::new())
-            } else {
-                let (offset, first_seq) = at.record;
-                let mut frame = Patches::new(&src.path, offset, at.offset, first_seq)?;
-                let prefix = (first_seq..=at_seq).map(|seq| frame.expect(seq)).collect::<Result<_>>()?;
-                (None, offset, first_seq - 1, prefix)
+            let mut at = src.reader_before(at_seq)?;
+            loop {
+                let first = at.expect(at_seq)?;
+                let last = first.seq + at.queued.len() as u64;
+                if last == at_seq { break (Some(at.record), at.offset, at_seq, Vec::new()); }
+                if last > at_seq {
+                    let before = first.seq - 1;
+                    let prefix = std::iter::once(first).chain(at.queued).take((at_seq - before) as usize).collect();
+                    break (None, at.record.0, before, prefix);
+                }
+                at.finish_frame();
             }
         };
         let dir = staging_root.or_else(|| src.dir.parent()).unwrap_or(Path::new(".")).join(new_session_id);
@@ -598,14 +599,12 @@ impl Journal {
             }
             if out.last_seq > 0 { out.write_snapshot(&dom) } else { out.sync() }
         })();
-        match filled {
-            Ok(()) => Ok(fork),
-            Err(e) => {
-                drop(fork);
-                let _ = fs::remove_dir_all(&dir);
-                Err(e)
-            }
+        if let Err(error) = filled {
+            drop(fork);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error);
         }
+        Ok((fork, dom))
     }
 }
 
@@ -828,7 +827,7 @@ impl Inner {
         Ok(dom)
     }
 
-    fn reader_at(&self, seq: u64) -> Result<Patches> {
+    fn reader_before(&self, seq: u64) -> Result<Patches> {
         if seq > self.last_seq + 1 {
             return fail(Errc::InvalidArgument, format!("seq {seq} is past the last patch {}", self.last_seq));
         }
@@ -839,7 +838,11 @@ impl Inner {
         } else {
             self.snapshots.iter().rev().find(|s| s.seq < seq).map_or((self.data_start, 1), |s| (s.offset, s.seq + 1))
         };
-        let mut reader = Patches::new(&self.path, offset, self.end, next)?;
+        Patches::new(&self.path, offset, self.end, next)
+    }
+
+    fn reader_at(&self, seq: u64) -> Result<Patches> {
+        let mut reader = self.reader_before(seq)?;
         while reader.next_seq < seq { reader.expect(seq)?; }
         Ok(reader)
     }
