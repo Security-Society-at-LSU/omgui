@@ -75,6 +75,9 @@ fn trailing_aborts_resume_at_the_last_kept_message() {
     };
     assert_eq!(trim(&[&message("kept"), &stop(STOP, "stop")]).as_deref(), Some("kept"));
     assert_eq!(trim(&[&message("kept"), &denial, &stop(TOOL_STOP, "stop")]).as_deref(), Some("kept"));
+    let mut blocks = stop(STOP, "stop");
+    blocks["message"]["content"] = json!([{"type":"text","text":TOOL_STOP},{"type":"text","text":STOP}]);
+    assert_eq!(trim(&[&message("kept"), &denial, &blocks]).as_deref(), Some("kept"));
     assert_eq!(trim(&[&stop(STOP, "stop")]), None);
     assert_eq!(trim(&[&message("kept"), &denial]), None);
     assert_eq!(trim(&[&message("kept"), &synthetic]), None);

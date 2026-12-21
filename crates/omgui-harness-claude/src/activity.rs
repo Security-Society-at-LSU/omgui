@@ -29,8 +29,7 @@ pub(super) struct Deadline {
 
 #[derive(Default)]
 pub(super) struct Activity {
-    turn: Option<NodeId>,
-    stall: Option<Instant>,
+    stall: Option<(NodeId, Instant)>,
     retry: Option<(NodeId, Instant)>,
 }
 
@@ -40,15 +39,16 @@ impl Activity {
             *self = Self::default();
             return None;
         };
-        if self.turn != Some(turn) {
-            *self = Self { turn: Some(turn), ..Self::default() };
-        }
         let now = Instant::now();
-        if progress || self.stall.is_none() {
-            self.stall = Some(now + STALL_LIMIT);
-        }
+        let stall = match self.stall {
+            Some((old, at)) if old == turn => if progress { now + STALL_LIMIT } else { at },
+            _ => {
+                self.retry = None;
+                now + STALL_LIMIT
+            }
+        };
+        self.stall = Some((turn, stall));
         self.retry = retry.map(|id| self.retry.filter(|(old, _)| *old == id).unwrap_or((id, now + RETRY_LIMIT)));
-        let stall = self.stall.expect("a running turn has a watchdog deadline");
         let (at, failure) = match self.retry {
             Some((_, retry)) if retry <= stall => (retry, Failure::RetryExpired),
             _ => (stall, Failure::Stalled),

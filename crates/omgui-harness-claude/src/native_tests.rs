@@ -12,7 +12,13 @@ fn claude_native_import_projects_only_confirmed_todo_and_task_results() {
         "toolUseResult":output
     });
     let lines = [
+        json!({"type":"system","opaque":true}),
         prompt("First turn"),
+        json!({"type":"assistant","uuid":"thought","message":{"model":"claude","content":[
+            {"type":"thinking","thinking":"draft","signature":"signed"},
+            {"type":"text","text":"answer","extra":42},
+            {"type":"text","text":false}
+        ]}}),
         call("todo", "TodoWrite", json!({"todos":[{"content":"Unconfirmed input","status":"pending"}]})),
         result("todo", "Updated", json!({"newTodos":[
             {"content":"Confirmed first","status":"completed"},{"content":"Confirmed second","status":"pending"}

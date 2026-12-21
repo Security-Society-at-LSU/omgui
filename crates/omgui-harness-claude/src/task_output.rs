@@ -1,3 +1,4 @@
+use crate::workflow::safe_id;
 use crate::platform::{open_output, owned_directory, task_directory};
 use omgui_harness_runtime::SessionConfig;
 use std::io;
@@ -23,13 +24,7 @@ pub(super) struct Chunk {
 }
 
 pub(super) fn suffix(text: &str, limit: usize) -> &str {
-    let mut start = text.len().saturating_sub(limit);
-    while !text.is_char_boundary(start) { start += 1; }
-    &text[start..]
-}
-
-pub(super) fn safe_component(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    &text[text.ceil_char_boundary(text.len().saturating_sub(limit))..]
 }
 
 pub(super) struct Root {
@@ -45,7 +40,7 @@ impl Root {
     }
 
     pub fn read(&self, session: &str, task: &str, final_read: bool, previous: Option<&Cursor>) -> io::Result<Chunk> {
-        if !safe_component(session) || !safe_component(task) {
+        if !safe_id(session) || !safe_id(task) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let base = self.directory.parent().ok_or(io::ErrorKind::NotFound)?.canonicalize()?;
@@ -56,9 +51,8 @@ impl Root {
         let suffix = Path::new(session).join("tasks").join(format!("{task}.output"));
         let primary = root.join(&self.project).join(&suffix);
         match read_contained(&primary, final_read, previous) {
-            result @ Ok(_) => return result,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
+            result => return result,
         }
         let mut found = None;
         for project in std::fs::read_dir(&root)? {

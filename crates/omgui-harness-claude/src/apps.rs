@@ -83,15 +83,15 @@ async fn servers(writer: &Writer) -> Result<Vec<Value>> {
     }
 }
 
-fn name_part(name: &str) -> String {
+fn name_part(name: &str) -> impl Iterator<Item = char> {
     name.encode_utf16().map(|unit| match u8::try_from(unit) {
         Ok(c) if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') => char::from(c),
         _ => '_',
-    }).collect()
+    })
 }
 
 fn prefix(server: &str) -> String {
-    let normalized = name_part(server);
+    let normalized: String = name_part(server).collect();
     let normalized = if server.starts_with("claude.ai ") {
         normalized.split('_').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("_")
     } else {
@@ -108,20 +108,14 @@ fn unambiguous(servers: &[Value], server: &str) -> bool {
     })
 }
 
-fn connected(servers: &[Value]) -> impl Iterator<Item = (&str, &[Value])> {
-    servers.iter().filter(|row| row["status"] == "connected").filter_map(|row| {
-        let server = row["name"].as_str()?;
-        (server != HOST_SERVER).then_some((server, row["tools"].as_array()?.as_slice()))
-    })
-}
-
 fn find_tool<'a>(servers: &'a [Value], full_name: &str) -> Option<(&'a str, &'a Value)> {
-    let mut matches = connected(servers).flat_map(|(server, tools)| {
-        let prefix = prefix(server);
-        tools.iter().filter_map(move |tool| {
-            (format!("{prefix}{}", name_part(tool["name"].as_str()?)) == full_name).then_some((server, tool))
-        })
-    });
+    let mut matches = servers.iter().filter(|row| row["status"] == "connected").filter_map(|row| {
+        let server = row["name"].as_str().filter(|name| *name != HOST_SERVER)?;
+        let wanted = full_name.strip_prefix(&prefix(server))?;
+        Some(row["tools"].as_array()?.iter().filter_map(move |tool| {
+            name_part(tool["name"].as_str()?).eq(wanted.chars()).then_some((server, tool))
+        }))
+    }).flatten();
     let (server, tool) = matches.next()?;
     (matches.next().is_none() && unambiguous(servers, server)).then_some((server, tool))
 }
@@ -196,7 +190,8 @@ pub(super) async fn call<F: Future<Output = Result<Value>>>(
         "A disabled tool rule may cover this MCP tool")?;
     let work = async {
         let servers = servers(writer).await?;
-        let full_name = format!("{}{}", prefix(&app.server), name_part(tool));
+        let mut full_name = prefix(&app.server);
+        full_name.extend(name_part(tool));
         if !find_tool(&servers, &full_name).is_some_and(|(server, row)| server == app.server && row["name"] == tool && app_callable(row)) {
             return fail(Errc::Rejected, "The tool is unavailable to this MCP app");
         }

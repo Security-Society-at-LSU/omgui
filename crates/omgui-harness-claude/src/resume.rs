@@ -138,8 +138,7 @@ async fn read_tail(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
     if !before.is_file() {
         return None;
     }
-    let length = before.len().min(limit);
-    let offset = before.len() - length;
+    let offset = before.len().saturating_sub(limit);
     let start = offset.saturating_sub(1);
     file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
     let mut tail = vec![0; (before.len() - start) as usize];
@@ -163,7 +162,6 @@ fn scan(tail: &[u8], clipped: bool, id: Uuid, known: &HashSet<&str>, mut resume_
     };
     let mut trailing = true;
     let mut tool_stop = false;
-    let mut trimmed = false;
     let mut unseen = false;
     for row in lines
         .rsplit(|&byte| byte == b'\n')
@@ -191,16 +189,12 @@ fn scan(tail: &[u8], clipped: bool, id: Uuid, known: &HashSet<&str>, mut resume_
                 Row::Stop | Row::ToolStop => {
                     audit.interrupted = true;
                     tool_stop |= kind == Row::ToolStop;
-                    trimmed = true;
                     continue;
                 }
-                Row::ToolDenial if tool_stop => {
-                    trimmed = true;
-                    continue;
-                }
+                Row::ToolDenial if tool_stop => continue,
                 _ => {
                     audit.failed_reply = kind == Row::FailedReply && !audit.interrupted;
-                    audit.trim = (kind == Row::Message && trimmed).then(|| uuid.to_string());
+                    audit.trim = (kind == Row::Message && audit.interrupted).then(|| uuid.to_string());
                     trailing = false;
                 }
             }
@@ -235,21 +229,15 @@ fn classify(row: &Value) -> Option<Row> {
         "user" if content.is_string() => Some(content.as_str().and_then(stop_kind).unwrap_or(Row::Message)),
         "user" => {
             let blocks = content.as_array()?;
-            let stop_block = |block: &Value| {
-                if block["type"] == "text" {
-                    block["text"].as_str().and_then(stop_kind)
-                } else {
-                    None
-                }
-            };
-            if !blocks.is_empty() && blocks.iter().all(|block| stop_block(block).is_some()) {
-                let tool_stop = blocks.iter().any(|block| stop_block(block) == Some(Row::ToolStop));
-                return Some(if tool_stop { Row::ToolStop } else { Row::Stop });
-            }
-            let denial = !blocks.is_empty()
-                && blocks.iter().all(|block| {
-                    block["type"] == "tool_result" && block["is_error"] == true && block["content"].as_str().is_some_and(|text| text.starts_with(DENIAL))
-                });
+            if blocks.is_empty() { return Some(Row::Message); }
+            let stopped = blocks.iter().try_fold(Row::Stop, |kind, block| {
+                if block["type"] != "text" { return None; }
+                Some(if stop_kind(block["text"].as_str()?)? == Row::ToolStop { Row::ToolStop } else { kind })
+            });
+            if stopped.is_some() { return stopped; }
+            let denial = blocks.iter().all(|block| {
+                block["type"] == "tool_result" && block["is_error"] == true && block["content"].as_str().is_some_and(|text| text.starts_with(DENIAL))
+            });
             Some(if denial { Row::ToolDenial } else { Row::Message })
         }
         _ => None,

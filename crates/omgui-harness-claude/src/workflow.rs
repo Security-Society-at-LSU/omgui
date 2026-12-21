@@ -40,7 +40,7 @@ impl Workflow {
         for row in frame["workflow_progress"].as_array().into_iter().flatten().filter(|row| row["type"] == "workflow_agent") {
             let (Some(index), Some(label), Some(status)) = (row["index"].as_u64(), row["label"].as_str(), status(row)) else { continue };
             let title = format!("{} · {label}", self.title);
-            let attempt = row["attempt"].as_u64().or_else(|| self.members.get(&index).map(|member| member.attempt)).unwrap_or(1);
+            let attempt = row["attempt"].as_u64();
             let member = match self.members.entry(index) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -50,10 +50,13 @@ impl Workflow {
                         (attr::CANCELLABLE, false.into()), (attr::STATUS, ui_status.into())];
                     attrs.extend(self.run.as_deref().map(|run| (RUN, run.into())));
                     let node = writer.insert(self.scope, ElementKind::Job, attrs, "")?;
-                    entry.insert(Member { node, title: title.clone(), attempt, state: status, shown: ui_status, ..Member::default() })
+                    entry.insert(Member {
+                        node, title: title.clone(), attempt: attempt.unwrap_or(1), state: status, shown: ui_status,
+                        started: None, agent: None, prompt: String::new(), result: String::new(),
+                    })
                 }
             };
-            member.update(writer, row, title, attempt, status, self.status)?;
+            member.update(writer, row, title, attempt.unwrap_or(member.attempt), status, self.status)?;
         }
         Ok(())
     }
@@ -91,13 +94,6 @@ struct Member {
     agent: Option<String>,
     prompt: String,
     result: String,
-}
-
-impl Default for Member {
-    fn default() -> Self {
-        Self { node: omgui_core_api::DOCUMENT, title: String::new(), attempt: 1, state: JobStatus::Running, shown: JobStatus::Running,
-            started: None, agent: None, prompt: String::new(), result: String::new() }
-    }
 }
 
 impl Member {
@@ -203,12 +199,7 @@ impl Snapshot {
         let root = insert_root(&writer, HARNESS, &SessionConfig { session_id: id, ..Default::default() })?;
         writer.set(root, attr::TITLE, self.title)?;
         if !self.prompt.is_empty() || !self.result.is_empty() {
-            let status = match self.status {
-                JobStatus::Done => TurnStatus::Done,
-                JobStatus::Error => TurnStatus::Error,
-                JobStatus::Cancelled => TurnStatus::Cancelled,
-                _ => TurnStatus::Running,
-            };
+            let status = TurnStatus::parse(self.status.as_str()).unwrap_or(TurnStatus::Running);
             let turn = writer.insert(root, ElementKind::Turn, [(attr::STATUS, status)], "")?;
             for (role, message) in [(Role::User, self.prompt), (Role::Assistant, self.result)].into_iter().filter(|(_, text)| !text.is_empty()) {
                 writer.insert(turn, ElementKind::Message, [(attr::ROLE, V::from(role)), (attr::STATUS, MessageStatus::Done.into())], message)?;
