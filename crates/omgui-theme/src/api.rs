@@ -237,10 +237,8 @@ fn checked_value(key: &str, input: &str) -> Result<Value> {
             _ => Value::String(input.to_owned()),
         }
     };
-    let mut layer = toml::Table::new();
-    layer.insert(key.to_owned(), authored.clone());
     let mut trial = (*crate::builtin_tokens(Variant::Dark)).clone();
-    if let Some(err) = trial.apply_table(&layer).first() {
+    if let Some(err) = trial.apply_table_traced([(key, &authored)], None, |_, _| {}).first() {
         return fail(Errc::InvalidArgument, format!("Invalid theme override: {err}"));
     }
     Ok(authored)
@@ -336,7 +334,9 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
             }
             ThemeCommand::Plain { value } => {
                 let base = if value { false } else {
-                    ThemeCatalog::scan(&dir).0.resolve(&Appearance { theme: appearance.theme.clone(), ..Appearance::default() }, preferred).0.window.plain
+                    let id = appearance.theme.as_str();
+                    let catalog = ThemeCatalog::scan(&dir).0;
+                    ThemeCatalog::resolve_theme(id, &catalog.theme_chain(id), preferred, |_, _, _| {}).0.window.plain
                 };
                 crate::set_override(&mut appearance.overrides, "window.plain", (value || base).then_some(Value::Boolean(value)));
             }

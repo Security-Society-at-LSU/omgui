@@ -46,10 +46,14 @@ fn scan(dir: &Path) -> ThemeCatalog {
 }
 
 #[track_caller]
-fn assert_saved(dir: &Path, profile: &Appearance, before: &TokenSet) -> ThemeCatalog {
+fn round_trip(dir: &Path, name: &str, before: &Appearance, variant: Variant, sizing: bool) -> (ThemeCatalog, Appearance) {
     let catalog = scan(dir);
-    assert_eq!(&resolve(&catalog, profile, Variant::Dark), before);
-    catalog
+    let expected = resolve(&catalog, before, variant);
+    let (id, after) = catalog.save_as_theme(dir, name, before, variant, sizing, false).unwrap();
+    assert_eq!(after.theme.as_str(), id);
+    let reloaded = scan(dir);
+    assert_eq!(resolve(&reloaded, &after, variant), expected);
+    (reloaded, after)
 }
 
 #[test]
@@ -229,10 +233,7 @@ fn save_as_theme_round_trips() {
         line.height = 1.4
     "##;
     let before = appearance("dark", overrides);
-    let catalog = ThemeCatalog::default();
-    let set_before = resolve(&catalog, &before, Variant::Dark);
-    let (slug, after) = catalog.save_as_theme(dir.path(), "My Cool Theme", &before, Variant::Dark, false, false).unwrap();
-    assert_eq!(slug, "my-cool-theme");
+    let (_, after) = round_trip(dir.path(), "My Cool Theme", &before, Variant::Dark, false);
     assert_eq!(after.theme.as_str(), "my-cool-theme");
     for kind in ["color", "radius", "alpha", "style"] {
         assert!(!after.overrides.contains_key(kind), "{kind} still present: {:?}", after.overrides);
@@ -240,26 +241,19 @@ fn save_as_theme_round_trips() {
     for kind in ["text", "scale", "line"] {
         assert!(after.overrides.contains_key(kind), "{kind} missing: {:?}", after.overrides);
     }
-    assert_saved(dir.path(), &after, &set_before);
     let dir2 = tempfile::tempdir().unwrap();
     write_theme(dir2.path(), "solarized", "name = \"Solarized\"\nbase = \"light\"\ncolor.accent = \"#ff0000\"\ncolor.hover = \"#00ff00\"\nradius.card = 12\n");
-    let catalog = scan(dir2.path());
     let user = appearance("solarized", r##"
         color.accent = "#123456"
         style.button.primary.base.bg = "ok"
     "##);
-    let set_user = resolve(&catalog, &user, Variant::Light);
-    let (slug2, after2) = catalog.save_as_theme(dir2.path(), "User Save", &user, Variant::Light, false, false).unwrap();
-    assert_eq!(slug2, "user-save");
+    let (_, after2) = round_trip(dir2.path(), "User Save", &user, Variant::Light, false);
     assert_eq!(after2.theme.as_str(), "user-save");
     assert!(after2.overrides.is_empty(), "{:?}", after2.overrides);
-    let saved = saved_table(dir2.path(), &slug2);
+    let saved = saved_table(dir2.path(), after2.theme.as_str());
     assert_eq!(saved.get("color.accent"), Some(&toml::Value::String("#123456".into())), "override wins over the source theme's key");
     assert_eq!(saved.get("color.hover"), Some(&toml::Value::String("#00ff00".into())), "source theme's untouched key survives");
     assert_eq!(saved.get("radius.card"), Some(&toml::Value::Integer(12)), "source theme's untouched key survives");
-    let catalog = scan(dir2.path());
-    let set_user_after = resolve(&catalog, &after2, Variant::Light);
-    assert_eq!(set_user_after, set_user);
 }
 
 #[test]
@@ -527,12 +521,11 @@ fn save_preserves_cross_layer_precedence() {
     "##);
     let set_before = resolve(&catalog, &before, Variant::Dark);
     assert_eq!(set_before.color(ColorRole::Accent), builtin_tokens(Variant::Dark).color(ColorRole::Ok).scale_alpha(0.5), "uses theme-layer ok and preserves alpha");
-    let (slug, after) = catalog.save_as_theme(dir.path(), "Prec Save", &before, Variant::Dark, true, false).unwrap();
-    let saved = saved_table(dir.path(), &slug);
+    let (_, after) = round_trip(dir.path(), "Prec Save", &before, Variant::Dark, true);
+    let saved = saved_table(dir.path(), after.theme.as_str());
     assert!(after.overrides.is_empty(), "{:?}", after.overrides);
     assert_eq!(override_value(&saved, "font.title.family").and_then(toml::Value::as_str), Some("Inter"));
     assert_eq!(override_value(&saved, "font.ui"), None);
-    assert_saved(dir.path(), &after, &set_before);
 }
 
 #[test]
@@ -545,11 +538,8 @@ fn save_removes_quoted_and_nested_override_forms() {
         weight = "bold"
     "##;
     let before = appearance("dark", overrides);
-    let catalog = ThemeCatalog::default();
-    let set_before = resolve(&catalog, &before, Variant::Dark);
-    let (_, after) = catalog.save_as_theme(dir.path(), "Quoted", &before, Variant::Dark, true, false).unwrap();
+    let (_, after) = round_trip(dir.path(), "Quoted", &before, Variant::Dark, true);
     assert!(after.overrides.is_empty(), "{:?}", after.overrides);
-    assert_saved(dir.path(), &after, &set_before);
 }
 
 #[test]
@@ -619,36 +609,32 @@ fn export_table_round_trips() {
 fn save_as_theme_can_include_fonts_and_sizing() {
     let dir = tempfile::tempdir().unwrap();
     let before = appearance("dark", RICH);
-    let catalog = ThemeCatalog::default();
-    let set_before = resolve(&catalog, &before, Variant::Dark);
-    let (id, after) = catalog.save_as_theme(dir.path(), "Everything", &before, Variant::Dark, true, false).unwrap();
+    let (catalog, after) = round_trip(dir.path(), "Everything", &before, Variant::Dark, true);
+    let id = after.theme.as_str();
     assert!(after.overrides.is_empty(), "{:?}", after.overrides);
-    let saved = saved_table(dir.path(), &id);
+    let saved = saved_table(dir.path(), id);
     for k in ["font.heading.family", "text.body", "space.m", "scale.text", "layout.nav.width", "line.prose", "line.height", "color.accent"] {
         assert!(override_value(&saved, k).is_some(), "{k} missing from {saved:?}");
     }
-    let catalog = assert_saved(dir.path(), &after, &set_before);
-    assert_eq!(catalog.theme_value(&id, "space.m"), Some(toml::Value::Integer(10)));
-    assert_eq!(catalog.theme_value(&id, "space.l"), None);
+    assert_eq!(catalog.theme_value(id, "space.m"), Some(toml::Value::Integer(10)));
+    assert_eq!(catalog.theme_value(id, "space.l"), None);
 }
 #[test]
 fn save_without_sizing_keeps_theme_sizing_and_profile_overrides() {
     let dir = tempfile::tempdir().unwrap();
     write_theme(dir.path(), "sized", "name = \"Sized\"\nbase = \"dark\"\ntext.body = 17\nscale.text = 1.2\nfont.title = \"Georgia\"\ncolor.accent = \"#123456\"\n");
-    let catalog = scan(dir.path());
     let before = appearance("sized", r##"
         text.body = 20
         font.ui = "Inter"
     "##);
-    let set_before = resolve(&catalog, &before, Variant::Dark);
-    let (slug, after) = catalog.save_as_theme(dir.path(), "Sized Save", &before, Variant::Dark, false, false).unwrap();
-    let saved = saved_table(dir.path(), &slug);
+    let (catalog, after) = round_trip(dir.path(), "Sized Save", &before, Variant::Dark, false);
+    let slug = after.theme.as_str();
+    let saved = saved_table(dir.path(), slug);
     assert_eq!(override_value(&saved, "text.body"), Some(&toml::Value::Integer(17)));
     assert_eq!(override_value(&saved, "scale.text"), Some(&toml::Value::Float(1.2)));
     assert!(after.overrides.contains_key("text"), "{:?}", after.overrides);
     assert!(after.overrides.contains_key("font"), "{:?}", after.overrides);
-    let catalog = assert_saved(dir.path(), &after, &set_before);
-    let on_its_own = resolve(&catalog, &appearance(&slug, ""), Variant::Dark);
+    let on_its_own = resolve(&catalog, &appearance(slug, ""), Variant::Dark);
     assert_eq!(font_name(on_its_own.font(TextRole::Title)), Some("Georgia"));
     assert_eq!(on_its_own.font(TextRole::Body), &DEFAULT_FONT);
 }
@@ -953,6 +939,7 @@ fn extends_validation_rejects_missing_parent_depth_reserved_and_both() {
         assert!(!catalog.user_themes().iter().any(|t| t.id == id), "unexpected theme {id}");
     }
     assert!(catalog.user_themes().iter().any(|t| t.id == "deep8"), "depth 8 chain is allowed");
+    assert_eq!(catalog.theme_children("deep1"), ["deep2", "deep3", "deep4", "deep5", "deep6", "deep7", "deep8"]);
 }
 
 #[test]

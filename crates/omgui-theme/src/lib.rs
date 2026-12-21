@@ -128,30 +128,34 @@ impl ThemeCatalog {
         preferred: Variant,
         mut declared: impl FnMut(&TokenSet, Option<&UserTheme>, &str),
     ) -> (TokenSet, Vec<Error>) {
-        let mut errors = Vec::new();
         let id = a.theme.as_str();
-        let chain = self.theme_chain(id);
-        let mut set = if let Some(theme) = chain.last() {
-            let mut base = (*builtin::tokens(theme.base)).clone();
-            base.fonts = chain.iter().flat_map(|t| &t.fonts).cloned().collect();
-            base.fonts.sort_unstable();
-            base.fonts.dedup();
-            for t in chain {
-                errors.extend(base.apply_table_traced(&t.table, t.folder.as_deref(), |set, key| declared(set, Some(t), key)));
-            }
-            base
-        } else {
-            let variant = match THEMES.iter().find(|(tid, ..)| *tid == id) {
-                Some((_, _, offered)) if !offered.contains(&preferred) => offered[0],
-                Some(_) => preferred,
-                None => {
-                    errors.push(omgui_util_api::error::err(Errc::NotFound, format!("unknown theme `{id}`")));
-                    preferred
-                }
-            };
-            (*builtin::tokens(variant)).clone()
-        };
+        let (mut set, mut errors) = Self::resolve_theme(id, &self.theme_chain(id), preferred, &mut declared);
         errors.extend(set.apply_table_traced(&a.overrides, None, |set, key| declared(set, None, key)));
+        (set, errors)
+    }
+
+    fn resolve_theme(
+        id: &str,
+        chain: &[&UserTheme],
+        preferred: Variant,
+        mut declared: impl FnMut(&TokenSet, Option<&UserTheme>, &str),
+    ) -> (TokenSet, Vec<Error>) {
+        let mut errors = Vec::new();
+        let variant = chain.last().map_or_else(|| match THEMES.iter().find(|(tid, ..)| *tid == id) {
+            Some((_, _, offered)) if !offered.contains(&preferred) => offered[0],
+            Some(_) => preferred,
+            None => {
+                errors.push(omgui_util_api::error::err(Errc::NotFound, format!("unknown theme `{id}`")));
+                preferred
+            }
+        }, |t| t.base);
+        let mut set = (*builtin::tokens(variant)).clone();
+        set.fonts = chain.iter().flat_map(|t| &t.fonts).cloned().collect();
+        set.fonts.sort_unstable();
+        set.fonts.dedup();
+        for &t in chain {
+            errors.extend(set.apply_table_traced(&t.table, t.folder.as_deref(), |set, key| declared(set, Some(t), key)));
+        }
         (set, errors)
     }
 }

@@ -439,9 +439,9 @@ impl TokenSet {
         self.apply_table_traced(t, None, |_, _| {})
     }
 
-    pub(super) fn apply_table_traced<'a>(
+    pub(super) fn apply_table_traced<'a, K: AsRef<str>>(
         &mut self,
-        t: impl IntoIterator<Item = (&'a String, &'a toml::Value)>,
+        t: impl IntoIterator<Item = (K, &'a toml::Value)>,
         folder: Option<&Path>,
         mut declared: impl FnMut(&Self, &str),
     ) -> Vec<Error> {
@@ -728,10 +728,10 @@ impl TokenSet {
         out
     }
 
-    pub(super) fn export_styles(&self, baseline: Option<&Self>) -> toml::Table {
+    pub(super) fn export_styles(&self, baseline: Option<&HashMap<StyleKey, StyleStates>>) -> toml::Table {
         let mut style = toml::Table::new();
         for (key, states) in &self.styles {
-            let base = baseline.and_then(|t| t.styles.get(key));
+            let base = baseline.and_then(|styles| styles.get(key));
             for (i, spec) in states.0.iter().enumerate() {
                 let Some(spec) = spec else { continue };
                 let inherited = base.and_then(|s| s.0[i].as_ref());
@@ -947,9 +947,10 @@ fn parse_weight(value: &toml::Value) -> Option<Weight> {
     Some(WEIGHTS[((n + 50) / 100 - 1) as usize].0)
 }
 
-pub(super) fn visit<'a>(prefix: &str, t: impl IntoIterator<Item = (&'a String, &'a toml::Value)>, leaf: &mut impl FnMut(String, &'a toml::Value)) {
+pub(super) fn visit<'a, K: AsRef<str>>(prefix: &str, t: impl IntoIterator<Item = (K, &'a toml::Value)>, leaf: &mut impl FnMut(String, &'a toml::Value)) {
     for (k, v) in t {
-        let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        let k = k.as_ref();
+        let key = if prefix.is_empty() { k.to_owned() } else { format!("{prefix}.{k}") };
         match v {
             toml::Value::Table(inner) if key != "window.glass" => visit(&key, inner, leaf),
             v => leaf(key, v),
