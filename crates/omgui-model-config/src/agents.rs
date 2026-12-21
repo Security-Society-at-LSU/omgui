@@ -6,7 +6,7 @@ use omgui_fs::write_atomic;
 
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::THINKING_LEVELS;
-use super::yaml::{Yaml, YamlDocument, items, ystr, ystrs};
+use super::yaml::{Yaml, YamlDocument, ystr, ystrs};
 
 const MAX_NAME_LEN: usize = 64;
 
@@ -82,8 +82,7 @@ impl AgentDefinition {
     }
 
     fn list_key(&self, key: &str) -> Option<Vec<String>> {
-        let value @ (Yaml::Array(_) | Yaml::String(_)) = self.front.get(&[key])? else { return None };
-        Some(items(value).iter().filter_map(Yaml::as_str).map(str::to_owned).collect())
+        Some(self.front.strings(&[key])?.map(str::to_owned).collect())
     }
 }
 
@@ -279,21 +278,23 @@ pub fn validate(def: &AgentDefinition, known_tools: &[String], known_agents: &[S
     if def.description().trim().is_empty() {
         push("description", "description is required".into());
     }
-    for tool in def.tools().unwrap_or_default().iter().filter(|t| !known_tools.is_empty() && !known_tools.contains(t)) {
-        push("tools", format!("unknown tool '{tool}'"));
-    }
-    for spawn in def.spawns().unwrap_or_default() {
-        if spawn == name {
-            push("spawns", "an agent cannot spawn itself".into());
-        } else if !known_agents.is_empty() && !known_agents.contains(&spawn) {
-            push("spawns", format!("unknown agent '{spawn}'"));
+    for (key, kind, known) in [("tools", "tool", known_tools), ("spawns", "agent", known_agents)] {
+        for item in def.front.strings(&[key]).into_iter().flatten() {
+            if key == "spawns" && item == name {
+                push(key, "an agent cannot spawn itself".into());
+            } else if !known.is_empty() && !known.iter().any(|entry| entry == item) {
+                push(key, format!("unknown {kind} '{item}'"));
+            }
         }
     }
     if let Some(level) = def.thinking_level().filter(|l| !THINKING_LEVELS.contains(l)) {
         push("thinkingLevel", format!("unknown thinking level '{level}'"));
     }
-    if def.model().is_some_and(|m| m.entries().is_empty() || m.entries().iter().any(|m| m.trim().is_empty())) {
-        push("model", "model entries must not be empty".into());
+    if let Some(models) = def.front.strings(&["model"]) {
+        let mut models = models.peekable();
+        if models.peek().is_none() || models.any(|m| m.trim().is_empty()) {
+            push("model", "model entries must not be empty".into());
+        }
     }
     errors
 }

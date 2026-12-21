@@ -8,7 +8,7 @@ use super::models_yml::{APIS, ApiKeySetting, ModelsYml, api_key};
 pub use super::models_yml::{AuthMode, is_env_var_name, is_provider_id};
 type RpcModel = omgui_account_api::rpc::ModelInfo<serde_json::Map<String, serde_json::Value>>;
 use omgui_settings_api::selector::split_model;
-use super::yaml::{Yaml, ymap, ystr};
+use super::yaml::{Yaml, entries, ymap, ystr};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ModelSettings {
@@ -144,15 +144,12 @@ fn read_field(kind: FieldKind, value: &Yaml) -> Option<FieldValue> {
 }
 
 fn overrides(models: &ModelsYml) -> Vec<ModelOverride> {
-    let overrides = models.providers().filter_map(|(id, p)| Some((id, p["modelOverrides"].as_hash()?)));
-    overrides
-        .flat_map(|(id, map)| {
-            map.iter().filter_map(move |(model, o)| {
-                let fields = OVERRIDE_FIELDS.iter().filter_map(|&(key, kind)| Some(OverrideField { key: key.into(), value: read_field(kind, &o[key])? }));
-                Some(ModelOverride { selector: format!("{id}/{}", model.as_str()?), fields: fields.collect() })
-            })
+    models.providers().flat_map(|(id, provider)| {
+        entries(&provider["modelOverrides"]).map(move |(model, fields)| {
+            let fields = OVERRIDE_FIELDS.iter().filter_map(|&(key, kind)| Some(OverrideField { key: key.into(), value: read_field(kind, &fields[key])? }));
+            ModelOverride { selector: format!("{id}/{model}"), fields: fields.collect() }
         })
-        .collect()
+    }).collect()
 }
 
 fn custom_providers(models: &ModelsYml) -> Vec<CustomProvider> {
@@ -256,14 +253,13 @@ fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[Mo
         };
         let old = old_fields.unwrap_or_default();
         let new = new_fields.unwrap_or_default();
-        for &(key, _) in &OVERRIDE_FIELDS {
-            if old.iter().any(|f| f.key == key) && !new.iter().any(|f| f.key == key) {
-                changed |= tried(errors, &at, models.doc.remove(&["providers", provider, "modelOverrides", model, key]));
-            }
-        }
-        for field in new.iter().filter(|f| !old.contains(f)) {
-            let path = ["providers", provider, "modelOverrides", model, field.key.as_str()];
-            changed |= tried(errors, &at, field_yaml(&field.key, &field.value).and_then(|v| models.doc.set(&path, v)).map(|()| true));
+        let removed = OVERRIDE_FIELDS.iter().filter_map(|&(key, _)| {
+            (old.iter().any(|f| f.key == key) && !new.iter().any(|f| f.key == key)).then_some((key, Ok(None)))
+        });
+        let updated = new.iter().filter(|f| !old.contains(f)).map(|f| (f.key.as_str(), field_yaml(&f.key, &f.value).map(Some)));
+        for (key, value) in removed.chain(updated) {
+            let path = ["providers", provider, "modelOverrides", model, key];
+            changed |= tried(errors, &at, value.and_then(|v| models.doc.update(&path, v)));
         }
     }
     changed
@@ -284,33 +280,29 @@ fn apply_custom_providers(models: &mut ModelsYml, before: &[CustomProvider], aft
 }
 
 fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, new: &CustomProvider) -> Result<()> {
-    let refuse = |what: &str| fail(Errc::InvalidArgument, what.to_owned());
+    let invalid = Errc::InvalidArgument;
     let changed = |f: fn(&CustomProvider) -> &str| old.is_none_or(|old| f(old) != f(new));
     let text = |s: &str| (!s.is_empty()).then(|| ystr(s));
-    if !is_provider_id(&new.id) {
-        return refuse("a provider id is letters, digits, `-`, `_` or `.`");
-    }
+    invalid.reject_if(!is_provider_id(&new.id), "a provider id is letters, digits, `-`, `_` or `.`")?;
     let mut edits: Vec<(&str, Option<Yaml>)> = Vec::new();
     if changed(|p| &p.base_url) {
-        if !new.base_url.is_empty() && !omgui_util_api::text::is_http_url(&new.base_url) {
-            return refuse("the base URL must be an http or https URL");
-        }
+        invalid.reject_if(!new.base_url.is_empty() && !omgui_util_api::text::is_http_url(&new.base_url),
+            "the base URL must be an http or https URL")?;
         edits.push(("baseUrl", text(&new.base_url)));
     }
     if changed(|p| &p.api) {
         if !new.api.is_empty() && !APIS.contains(&new.api.as_str()) {
-            return refuse(&format!("`{}` is not an api omp knows", new.api));
+            return fail(invalid, format!("`{}` is not an api omp knows", new.api));
         }
         edits.push(("api", text(&new.api)));
     }
-    if new.auth == AuthMode::ApiKey && new.api_key.is_none() && !new.models.is_empty() {
-        return refuse("API key: enter an environment variable name such as LOCAL_API_KEY, or choose None or OAuth");
-    }
+    invalid.reject_if(new.auth == AuthMode::ApiKey && new.api_key.is_none() && !new.models.is_empty(),
+        "API key: enter an environment variable name such as LOCAL_API_KEY, or choose None or OAuth")?;
     if old.and_then(|p| p.api_key.as_ref()) != new.api_key.as_ref() {
         let key = match &new.api_key {
             Some(ApiKeySetting::EnvVar(name)) if new.auth == AuthMode::ApiKey && is_env_var_name(name) => Some(ystr(name.as_str())),
             None => None,
-            _ => return refuse("API key: enter only an environment variable name such as LOCAL_API_KEY, never a secret"),
+            _ => return fail(invalid, "API key: enter only an environment variable name such as LOCAL_API_KEY, never a secret"),
         };
         edits.push(("apiKey", key));
     }
@@ -318,9 +310,8 @@ fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, n
         edits.push(("auth", Some(ystr(new.auth.as_str()))));
     }
     if old.is_none_or(|old| old.models != new.models) {
-        if new.models.iter().any(|m| m.trim().is_empty() || m.contains(char::is_control)) {
-            return refuse("model ids must not be empty");
-        }
+        invalid.reject_if(new.models.iter().any(|m| m.trim().is_empty() || m.contains(char::is_control)),
+            "model ids must not be empty")?;
         let kept = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec).map(Vec::as_slice).unwrap_or_default();
         let entry = |id: &String| kept.iter().find(|m| m["id"].as_str() == Some(id.as_str())).cloned().unwrap_or_else(|| ymap([("id", ystr(id.as_str()))]));
         let list: Vec<Yaml> = new.models.iter().map(entry).collect();

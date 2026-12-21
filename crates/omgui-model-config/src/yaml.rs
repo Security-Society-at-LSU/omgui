@@ -30,6 +30,15 @@ impl YamlDocument {
     pub fn text(&self) -> &str { &self.text }
     pub fn get(&self, path: &[&str]) -> Option<&Yaml> { get_path(&self.root, path) }
 
+    pub(crate) fn entries(&self, path: &[&str]) -> impl Iterator<Item = (&str, &Yaml)> {
+        self.get(path).into_iter().flat_map(entries)
+    }
+
+    pub(crate) fn strings(&self, path: &[&str]) -> Option<impl Iterator<Item = &str>> {
+        let value @ (Yaml::Array(_) | Yaml::String(_)) = self.get(path)? else { return None };
+        Some(items(value).iter().filter_map(Yaml::as_str))
+    }
+
     pub fn set(&mut self, path: &[&str], value: Yaml) -> Result<()> {
         self.put(path, Some(value))
     }
@@ -46,13 +55,9 @@ impl YamlDocument {
         if path.is_empty() { return Err(unsupported(&self.what, "empty key path")); }
         if self.get(path) == value.as_ref() { return Ok(value.is_some()); }
         let mut expected = self.root.clone();
-        let text = if let Some(value) = value {
-            model_set(&mut expected, path, value, &self.what)?;
-            self.edit(path, Some(&expected))?
-        } else {
-            let depth = model_remove(&mut expected, path);
-            self.edit(&path[..depth], None)?
-        };
+        let setting = value.is_some();
+        let depth = patch(&mut expected, path, 0, value, &self.what)?;
+        let text = self.edit(&path[..depth], setting.then_some(&expected))?;
         match load_root(&text, &self.what) {
             Ok(parsed) if parsed == expected => {
                 self.text = text;
@@ -84,33 +89,21 @@ fn get_path<'a>(root: &'a Yaml, path: &[&str]) -> Option<&'a Yaml> {
     path.iter().try_fold(root, |node, key| node.as_hash()?.get(&ystr(*key)))
 }
 
-fn model_set(mut node: &mut Yaml, path: &[&str], value: Yaml, what: &str) -> Result<()> {
-    for (depth, key) in path.iter().enumerate() {
-        if node.is_null() { *node = Yaml::Hash(Hash::new()); }
-        let map = node.as_mut_hash().ok_or_else(|| unsupported(what, format!("`{}` is not a mapping", path[..depth].join("."))))?;
-        let k = ystr(*key);
-        if depth + 1 == path.len() || !map.contains_key(&k) {
-            let nested = path[depth + 1..].iter().rev().fold(value, |child, &name| ymap([(name, child)]));
-            map.replace(k, nested);
-            return Ok(());
-        }
-        node = map.get_mut(&k).expect("existing parent");
-    }
-    Ok(())
-}
-
-fn model_remove(node: &mut Yaml, path: &[&str]) -> usize {
-    let map = node.as_mut_hash().expect("existing key path");
-    let key = ystr(path[0]);
-    if path.len() > 1 {
-        let child = map.get_mut(&key).expect("existing parent");
-        let depth = model_remove(child, &path[1..]);
-        if !child.as_hash().is_some_and(Hash::is_empty) {
-            return 1 + depth;
-        }
+fn patch(node: &mut Yaml, path: &[&str], depth: usize, value: Option<Yaml>, what: &str) -> Result<usize> {
+    if node.is_null() { *node = Yaml::Hash(Hash::new()); }
+    let map = node.as_mut_hash().ok_or_else(|| unsupported(what, format!("`{}` is not a mapping", path[..depth].join("."))))?;
+    let key = ystr(path[depth]);
+    let next = depth + 1;
+    if next < path.len() && let Some(child) = map.get_mut(&key) {
+        let target = patch(child, path, next, value, what)?;
+        if !child.as_hash().is_some_and(Hash::is_empty) { return Ok(target); }
+    } else if let Some(value) = value {
+        let nested = path[next..].iter().rev().fold(value, |child, &name| ymap([(name, child)]));
+        map.replace(key, nested);
+        return Ok(path.len());
     }
     map.remove(&key);
-    1
+    Ok(next)
 }
 
 fn is_content(line: &str) -> bool { !line.trim().is_empty() && !line.trim_start_matches(' ').starts_with('#') }
@@ -144,8 +137,8 @@ fn locate<'a>(lines: &[(usize, &'a str)], region: Range<usize>, key: &str, what:
         }
         let (name, head_len) = parse_key(line, indent)
             .ok_or_else(|| unsupported(what, format!("line {} has a key form the editor does not handle", i + 1)))?;
-        let (inline, comment) = split_comment(&line[head_len..]);
-        let scalar = inline.starts_with(['|', '>']);
+        let tail = &line[head_len..];
+        let scalar = tail.trim_start().starts_with(['|', '>']);
         insert = i + 1;
         for (j, &(_, text)) in lines.iter().enumerate().take(region.end).skip(insert) {
             if text.trim().is_empty() { continue; }
@@ -157,6 +150,7 @@ fn locate<'a>(lines: &[(usize, &'a str)], region: Range<usize>, key: &str, what:
             }
         }
         if name == key && found.is_none() {
+            let (inline, comment) = split_comment(tail);
             found = Some(Entry { lines: i..insert, indent, head: &line[..head_len], inline, comment });
         }
         i = insert;
@@ -213,7 +207,7 @@ impl YamlDocument {
             } else {
                 out.push_str(entry.head);
             }
-            render_value(&mut out, value, entry.comment, entry.indent, unit, newline);
+            render_value(&mut out, value, entry.comment, entry.indent, unit, newline, false);
             if insert || text[..end].ends_with('\n') { out.push_str(newline); }
             out.push_str(&text[end..]);
             return Ok(out);
@@ -283,40 +277,27 @@ fn render_inline(value: &Yaml) -> Option<String> {
 
 fn render_key(key: &Yaml) -> String { render_inline(key).unwrap_or_else(|| "null".into()) }
 
-fn render_value(out: &mut String, value: &Yaml, comment: Option<&str>, indent: usize, unit: usize, newline: &str) {
+fn render_value(out: &mut String, value: &Yaml, comment: Option<&str>, indent: usize, unit: usize, newline: &str, after_dash: bool) {
     let inline = render_inline(value);
     for part in inline.as_deref().into_iter().chain(comment) {
         out.push(' ');
         out.push_str(part);
     }
-    if inline.is_none() {
-        render_block(out, value, indent + unit, unit, newline, false);
-    }
-}
-
-fn render_block(out: &mut String, value: &Yaml, indent: usize, unit: usize, newline: &str, after_dash: bool) {
+    if inline.is_some() { return; }
+    if after_dash { out.push(' '); }
+    let indent = indent + if after_dash { 2 } else { unit };
     let pad = format!("{newline}{}", " ".repeat(indent));
-    match value {
-        Yaml::Hash(map) => {
-            for (i, (key, value)) in map.iter().enumerate() {
-                if i > 0 || !after_dash { out.push_str(&pad); }
-                out.push_str(&render_key(key));
-                out.push(':');
-                render_value(out, value, None, indent, unit, newline);
-            }
+    let pairs = value.as_hash().into_iter().flatten().map(|(k, v)| (Some(k), v));
+    let items = value.as_vec().into_iter().flatten().map(|v| (None, v));
+    for (i, (key, child)) in pairs.chain(items).enumerate() {
+        if i > 0 || !after_dash { out.push_str(&pad); }
+        if let Some(key) = key {
+            out.push_str(&render_key(key));
+            out.push(':');
+        } else {
+            out.push('-');
         }
-        Yaml::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 || !after_dash { out.push_str(&pad); }
-                out.push_str("- ");
-                if let Some(s) = render_inline(item) {
-                    out.push_str(&s);
-                } else {
-                    render_block(out, item, indent + 2, unit, newline, true);
-                }
-            }
-        }
-        _ => unreachable!("only nonempty collections use block style"),
+        render_value(out, child, None, indent, unit, newline, key.is_none());
     }
 }
 
@@ -338,6 +319,10 @@ fn plain_safe(s: &str) -> bool {
         return false;
     }
     matches!(Yaml::from_str(s), Yaml::String(_))
+}
+
+pub(crate) fn entries(value: &Yaml) -> impl Iterator<Item = (&str, &Yaml)> {
+    value.as_hash().into_iter().flatten().filter_map(|(key, value)| Some((key.as_str()?, value)))
 }
 
 pub(crate) fn items(value: &Yaml) -> &[Yaml] {

@@ -50,8 +50,7 @@ impl ModelsYml {
     pub async fn validate(&self, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> { validator.check_models(self.doc.text()).await }
 
     pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Yaml)> {
-        self.doc.get(&["providers"]).and_then(Yaml::as_hash).into_iter().flatten()
-            .filter_map(|(key, value)| Some((key.as_str()?, value)))
+        self.doc.entries(&["providers"])
     }
 }
 

@@ -80,9 +80,8 @@ impl OmpConfig {
     }
 
     pub fn model_roles(&self) -> Result<Vec<RoleAssignment>> {
-        let Some(map) = self.doc.get(&["modelRoles"]).and_then(Yaml::as_hash) else { return Ok(Vec::new()) };
-        map.iter()
-            .filter_map(|(k, v)| Some((k.as_str()?, v.as_str()?)))
+        self.doc.entries(&["modelRoles"])
+            .filter_map(|(role, value)| Some((role, value.as_str()?)))
             .map(|(role, value)| {
                 let candidates = value.split(',').filter(|s| !s.trim().is_empty()).map(Selector::parse).collect::<Result<_>>()?;
                 Ok(RoleAssignment { role: role.to_owned(), candidates })
@@ -114,8 +113,7 @@ impl OmpConfig {
     }
 
     pub fn role_names(&self) -> impl Iterator<Item = &str> {
-        [self.doc.get(&["modelRoles"]), self.doc.get(&["retry", "fallbackChains"])]
-            .into_iter().flatten().filter_map(Yaml::as_hash).flat_map(|map| map.keys().filter_map(Yaml::as_str))
+        self.doc.entries(&["modelRoles"]).chain(self.doc.entries(&["retry", "fallbackChains"])).map(|(role, _)| role)
     }
 
     pub fn editable_candidates(&self, role: &str) -> Result<Vec<Selector>> {
@@ -134,8 +132,8 @@ impl OmpConfig {
     }
 
     pub fn fallback_chain(&self, role: &str) -> Result<Option<Vec<Selector>>> {
-        let Some(value @ (Yaml::Array(_) | Yaml::String(_))) = self.doc.get(&["retry", "fallbackChains", role]) else { return Ok(None) };
-        items(value).iter().filter_map(Yaml::as_str).map(Selector::parse).collect::<Result<_>>().map(Some)
+        self.doc.strings(&["retry", "fallbackChains", role])
+            .map(|values| values.map(Selector::parse).collect()).transpose()
     }
 
     pub fn set_fallback_chain(&mut self, role: &str, fallbacks: &[Selector]) -> Result<()> {

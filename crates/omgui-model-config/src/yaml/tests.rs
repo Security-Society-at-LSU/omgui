@@ -23,6 +23,9 @@ fn edits_preserve_layout() {
         ("\"a\\\"b\": 'ignore # here' # keep\r\nx: 1", &["a\"b"], Some(ystr("done")), "\"a\\\"b\": done # keep\r\nx: 1".into()),
         ("x: 1\ny:\n   nested: 1\n", &["x"], Some(Yaml::Array(vec![ystrs(["a", "b"])])), "x:\n   - - a\n     - b\ny:\n   nested: 1\n".into()),
         ("p:\n   m: 1\n   n: 2\n", &["p", "m"], None, "p:\n   n: 2\n".into()),
+        ("a:\n  b:\n    c: 1\n  keep: yes\n", &["a", "b", "c"], None, "a:\n  keep: yes\n".into()),
+        ("x: [] # keep\r\n", &["x"], Some(Yaml::Array(vec![ymap([("k", ystrs(["item"]))]), ystrs(["last"])])),
+            "x: # keep\r\n  - k:\r\n      - item\r\n  - - last\r\n".into()),
     ];
     for (input, path, value, expected) in cases {
         let mut d = YamlDocument::parse(input, "x").unwrap();
@@ -52,6 +55,8 @@ fn unsupported_edits_do_not_change_the_document() {
     assert_eq!(doc.remove(&[]).unwrap_err().code, Errc::Unsupported);
     assert_eq!(doc.remove(&["branch", "key"]).unwrap_err().code, Errc::Unsupported);
     assert_eq!(doc.set(&["branch", "key"], ystr("new")).unwrap_err().code, Errc::Unsupported);
+    let error = doc.set(&["keep", "nested"], ystr("invalid")).unwrap_err();
+    assert_eq!(error.message, "cannot edit x: `keep` is not a mapping");
     assert_eq!(doc.text(), input);
     assert_eq!(doc.get(&["branch", "key"]), Some(&ystr("value")));
 }
