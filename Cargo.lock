@@ -3430,6 +3430,7 @@ dependencies = [
  "omgui-time",
  "omgui-util-api",
  "omgui-workload",
+ "prost",
  "rusqlite",
  "serde_json",
  "tempfile",

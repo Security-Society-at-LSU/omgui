@@ -41,6 +41,10 @@ fn str_at<'a>(value: &'a Json, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
+fn array_at<'a>(value: &'a Json, key: &str) -> &'a [Json] {
+    value.get(key).and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
 fn canonical(mut value: Json) -> String {
     value.sort_all_objects();
     value.to_string()
@@ -318,8 +322,7 @@ fn listed_model(entry: &Json) -> Option<HarnessModel> {
     }
     let id = entry.get("model").or_else(|| entry.get("id")).and_then(Json::as_str)?.to_owned();
     let name = entry.get("displayName").and_then(Json::as_str).unwrap_or(&id).to_owned();
-    let levels = entry.get("supportedReasoningEfforts").and_then(Json::as_array).into_iter().flatten();
-    let efforts = levels.filter_map(|level| level.get("reasoningEffort").unwrap_or(level).as_str().map(str::to_owned)).collect();
+    let efforts = array_at(entry, "supportedReasoningEfforts").iter().filter_map(|level| level.get("reasoningEffort").unwrap_or(level).as_str().map(str::to_owned)).collect();
     Some(HarnessModel { id, name, provider: "openai".to_owned(), efforts })
 }
 

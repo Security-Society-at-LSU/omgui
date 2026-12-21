@@ -235,29 +235,16 @@ fn field<'a>(bytes: &mut &'a [u8]) -> Result<(u64, Value<'a>), ()> {
 }
 
 fn varint(bytes: &mut &[u8]) -> Result<u64, ()> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *bytes.split_off_first().ok_or(())?;
-        if shift == 63 && byte > 1 {
-            return Err(());
-        }
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(value);
-        }
-    }
-    Err(())
+    let input = *bytes;
+    prost::encoding::decode_varint(bytes).map_err(|_| *bytes = &input[input.len().min(10)..])
 }
 
 const LIVE_USAGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn parse_live(json: &str) -> Option<Vec<QuotaLimit>> {
     let root = serde_json::from_str::<serde_json::Value>(json).ok()?;
-    if root.get("status").is_some_and(|status| status.as_str() != Some("SUCCESS")) {
-        return None;
-    }
     let command = root.get("command")?;
-    if command.get("name").is_some_and(|name| name.as_str() != Some("usage")) {
+    if root.get("status").is_some_and(|status| status != "SUCCESS") || command.get("name").is_some_and(|name| name != "usage") {
         return None;
     }
     let groups = command.get("data")?.get("groups")?.as_array()?;

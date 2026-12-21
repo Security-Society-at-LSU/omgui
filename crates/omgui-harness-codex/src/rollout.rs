@@ -233,19 +233,19 @@ impl Importer<'_> {
     }
 
     fn message(&mut self, mut l: Line, thinking: bool) -> Result<bool> {
-        let injected = l.payload.get("content").and_then(Json::as_array).is_some_and(|parts| {
+        let injected = || l.payload.get("content").and_then(Json::as_array).is_some_and(|parts| {
             let mut texts = parts.iter().filter_map(|p| str_at(p, "text")).peekable();
             texts.peek().is_some() && texts.all(|t| INJECTED.iter().any(|prefix| t.starts_with(prefix)))
         });
-        let (text, lengths) = match thinking {
-            true => take_parts(&mut l.payload, &["summary", "content"], REASONING),
-            false => take_parts(&mut l.payload, &["content"], ""),
-        };
         let role = match l.payload.get("role").and_then(Json::as_str) {
             _ if thinking => Role::Assistant,
             Some("assistant") => Role::Assistant,
-            Some("user") if !injected => Role::User,
+            Some("user") if !injected() => Role::User,
             _ => Role::System,
+        };
+        let (text, lengths) = match thinking {
+            true => take_parts(&mut l.payload, &["summary", "content"], REASONING),
+            false => take_parts(&mut l.payload, &["content"], ""),
         };
         let id = take_str(&mut l.payload, "id");
         let parent = self.turn_for(role == Role::User, role == Role::Assistant)?;
@@ -474,31 +474,36 @@ impl Exporter<'_> {
 
     fn node(&mut self, node: &Node) -> Result<()> {
         let at = node.int_attr(X_LINE);
-        match node.kind {
-            E::Session => {
-                self.session(node, at)?;
-                self.dom.children(node.id).try_for_each(|child| self.node(child))
-            }
-            E::Turn => self.turn(node, at),
-            E::Message => self.message(node, at),
-            E::Call => self.call(node, at),
+        let line = match node.kind {
+            E::Session => self.session(node)?,
+            E::Turn => return self.turn(node, at),
+            E::Message => self.message(node)?,
+            E::Call => return self.call(node, at),
             E::Compaction => {
                 self.stamp(node, attr::CREATED);
                 let mut line = self.line_or(node, "compacted", || json!({}))?;
                 insert(payload_mut(&mut line), "message", node.text.as_str());
-                self.push_line(at, line);
-                Ok(())
+                line
             }
-            E::Usage => self.usage(node, at),
+            E::Usage => match residual(node, X_CODEX)? {
+                Some(line) => line,
+                None if self.dom.get(node.parent).is_some_and(|p| p.kind == E::Turn) => self.usage(node),
+                None => return Ok(()),
+            },
             E::Ext if at.is_some() && node.str_attr(attr::HARNESS) == Some(HARNESS) => {
                 self.push(at, node.text.clone());
-                Ok(())
+                return Ok(());
             }
-            _ => Ok(()),
+            _ => return Ok(()),
+        };
+        self.push_line(at, line);
+        if node.kind == E::Session {
+            self.dom.children(node.id).try_for_each(|child| self.node(child))?;
         }
+        Ok(())
     }
 
-    fn session(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
+    fn session(&self, node: &Node) -> Result<Obj> {
         let id = node.str_attr(attr::NATIVE_ID).or(node.str_attr(attr::ID)).unwrap_or_default();
         let mut line = self.line_or(node, "session_meta", || {
             json!({
@@ -511,8 +516,7 @@ impl Exporter<'_> {
         if let Some(cwd) = node.str_attr(attr::CWD) {
             insert(payload, "cwd", cwd);
         }
-        self.push_line(at, line);
-        Ok(())
+        Ok(line)
     }
 
     fn turn(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
@@ -555,7 +559,7 @@ impl Exporter<'_> {
         Ok(())
     }
 
-    fn message(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
+    fn message(&self, node: &Node) -> Result<Obj> {
         let thinking = node.is_thinking();
         let mut line = match residual(node, X_CODEX)? {
             Some(mut line) => {
@@ -579,8 +583,7 @@ impl Exporter<'_> {
         if let Some(id) = node.str_attr(attr::ID) {
             insert(payload_mut(&mut line), "id", id);
         }
-        self.push_line(at, line);
-        Ok(())
+        Ok(line)
     }
 
     fn call(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
@@ -645,14 +648,7 @@ impl Exporter<'_> {
         Ok(())
     }
 
-    fn usage(&mut self, node: &Node, at: Option<i64>) -> Result<()> {
-        if let Some(line) = residual(node, X_CODEX)? {
-            self.push_line(at, line);
-            return Ok(());
-        }
-        if !self.dom.get(node.parent).is_some_and(|p| p.kind == E::Turn) {
-            return Ok(());
-        }
+    fn usage(&self, node: &Node) -> Obj {
         let mut usage = json!({ "reasoning_output_tokens": 0 });
         for (_, key, name) in mapper::TOKEN_COUNTERS {
             usage[key] = match (name, node.int_attr(name)) {
@@ -661,13 +657,14 @@ impl Exporter<'_> {
                 (_, value) => value.unwrap_or(0),
             }.into();
         }
-        let info = json!({ "total_token_usage": usage, "last_token_usage": usage, "model_context_window": null });
-        let mut line = self.line_of("event_msg", json!({ "type": "token_count", "info": info, "rate_limits": null }));
+        let mut event = json!({ "type": "token_count", "info": { "model_context_window": null }, "rate_limits": null });
+        event["info"]["total_token_usage"] = usage.clone();
+        event["info"]["last_token_usage"] = usage;
+        let mut line = self.line_of("event_msg", event);
         if node.str_attr(USAGE_MODE) == Some(UsageMode::Cumulative.as_str()) {
             insert(&mut line, OMGUI_KEY, json!({ "usage_mode": UsageMode::Cumulative.as_str() }));
         }
-        self.push_line(at, line);
-        Ok(())
+        line
     }
 }
 

@@ -1,4 +1,4 @@
-use super::{HARNESS, canonical, str_at};
+use super::{HARNESS, array_at, canonical, str_at};
 use omgui_rpc::rpc::id_key;
 use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result};
 use omgui_harness_runtime::insert_root;
@@ -132,17 +132,13 @@ pub(super) fn call_status(item: &Json, exit: Option<i64>) -> Option<CallStatus> 
 }
 
 fn reasoning_text(item: &Json) -> String {
-    let parts = ["summary", "content"].iter().filter_map(|k| item.get(*k)?.as_array()).flatten();
+    let parts = ["summary", "content"].into_iter().flat_map(|k| array_at(item, k));
     parts.filter_map(Json::as_str).collect::<Vec<_>>().join("\n\n")
 }
 
 fn change_line(change: &Json) -> String {
     let kind = change.get("kind").and_then(|k| str_at(k, "type")).unwrap_or("update");
     format!("{kind} {}", str_at(change, "path").unwrap_or_default())
-}
-
-fn changes(item: &Json) -> impl Iterator<Item = &Json> {
-    item.get("changes").and_then(Json::as_array).into_iter().flatten()
 }
 
 fn content_text(items: Option<&mut Json>) -> String {
@@ -177,20 +173,24 @@ impl Mapper {
     pub fn attach(dom: &Dom, w: &DomWriter) -> Result<Self> {
         let Some(root) = dom.root().filter(|r| r.kind == E::Session) else { return fail(Errc::Parse, "the DOM has no <session> root") };
         let mut mapper = Self::new(root.id, root.str_attr(attr::MODEL).map(str::to_owned));
-        let mut covered = 0;
+        let mut covered = None;
         for child in dom.children(root.id) {
             match child.kind {
                 E::Turn => mapper.turns.push(child.id),
                 E::Todo if is_harness_root_todo(root, child) => mapper.todos.push(child.id),
                 E::Compaction => {
                     if let Some(last) = child.attr(attr::COVERS).and_then(Value::as_list).and_then(<[_]>::last).and_then(Value::as_int) {
-                        covered = mapper.turns.iter().position(|t| Value::from(*t).as_int() == Some(last)).map_or(0, |p| p + 1);
+                        covered = Some((mapper.turns.len(), last));
                     }
                 }
                 _ => {}
             }
         }
-        mapper.turns.drain(..covered);
+        if let Some((len, last)) = covered
+            && let Some(end) = mapper.turns[..len].iter().position(|t| Value::from(*t).as_int() == Some(last))
+        {
+            mapper.turns.drain(..=end);
+        }
         omgui_codec::ledger::cancel_stale(dom, w)?;
         Ok(mapper)
     }
@@ -205,16 +205,16 @@ impl Mapper {
 
     pub fn begin_turn(&mut self, prompt: &Prompt, w: &DomWriter) -> Result<()> {
         Errc::Busy.reject_if(self.ledger.turn().is_some(), "a turn is already running")?;
-        let node = self.ledger.begin(w, Some(prompt))?;
-        self.opened(node, None, true, w)
+        self.open_turn(Some(prompt), w).map(drop)
     }
 
-    fn opened(&mut self, node: NodeId, id: Option<&str>, prompted: bool, w: &DomWriter) -> Result<()> {
+    fn open_turn(&mut self, prompt: Option<&Prompt>, w: &DomWriter) -> Result<NodeId> {
+        let node = self.ledger.begin(w, prompt)?;
         w.set(node, attr::STARTED, now_ms())?;
         self.turns.push(node);
-        (self.turn_id, self.prompted, self.usage) = (None, prompted, None);
+        (self.turn_id, self.prompted, self.usage) = (None, prompt.is_some(), None);
         self.items.clear();
-        id.map_or(Ok(()), |id| self.turn_accepted(id, w))
+        Ok(node)
     }
 
     pub fn turn_accepted(&mut self, id: &str, w: &DomWriter) -> Result<()> {
@@ -265,15 +265,15 @@ impl Mapper {
     }
 
     fn ensure_turn(&mut self, turn_id: Option<&str>, w: &DomWriter) -> Result<NodeId> {
-        if let Some(node) = self.matching_turn(turn_id) {
-            if let Some(id) = turn_id {
-                self.turn_accepted(id, w)?;
-            }
-            return Ok(node);
+        let node = if let Some(node) = self.matching_turn(turn_id) {
+            node
+        } else {
+            self.end_turn(TurnStatus::Done, None, w)?;
+            self.open_turn(None, w)?
+        };
+        if let Some(id) = turn_id {
+            self.turn_accepted(id, w)?;
         }
-        self.end_turn(TurnStatus::Done, None, w)?;
-        let node = self.ledger.begin(w, None)?;
-        self.opened(node, turn_id, false, w)?;
         Ok(node)
     }
 
@@ -352,7 +352,7 @@ impl Mapper {
             "commandExecution" => ("exec_command".into(), Some(s("command").into()), json!({ "command": s("command"), "cwd": item.get("cwd") })),
             "fileChange" => {
                 let mut paths = Vec::new();
-                for change in changes(item) {
+                for change in array_at(item, "changes") {
                     paths.extend(str_at(change, "path"));
                     diff.push_str(&change_line(change));
                     diff.push('\n');
@@ -440,8 +440,7 @@ impl Mapper {
             turn
         } else {
             self.prompted = true;
-            let content = item.get("content").and_then(Json::as_array).into_iter().flatten();
-            let text = content.filter_map(|i| str_at(i, "text")).collect::<Vec<_>>().join("\n");
+            let text = array_at(item, "content").iter().filter_map(|i| str_at(i, "text")).collect::<Vec<_>>().join("\n");
             let attrs = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::ID, id)];
             w.insert(turn, E::Message, attrs, text)?
         };
@@ -457,7 +456,7 @@ impl Mapper {
         let exit_code = item.get("exitCode").and_then(Json::as_i64).filter(|_| str_at(&item, "type") == Some("commandExecution"));
         let (output, status) = match str_at(&item, "type").unwrap_or_default() {
             "commandExecution" => (text(item.get_mut("aggregatedOutput")), CallStatus::Done),
-            "fileChange" => (Some(changes(&item).map(change_line).collect::<Vec<_>>().join("\n")), CallStatus::Done),
+            "fileChange" => (Some(array_at(&item, "changes").iter().map(change_line).collect::<Vec<_>>().join("\n")), CallStatus::Done),
             "mcpToolCall" => match text(item.pointer_mut("/error/message")) {
                 Some(message) => (Some(message), CallStatus::Error),
                 None => (Some(content_text(item.pointer_mut("/result/content"))), CallStatus::Done),
@@ -497,7 +496,7 @@ impl Mapper {
     fn agent_jobs(&mut self, call: NodeId, item: &Json, w: &DomWriter) -> Result<()> {
         let Some(parent) = self.ledger.active() else { return Ok(()) };
         let spawn = str_at(item, "tool") == Some("spawnAgent");
-        for thread in item.get("receiverThreadIds").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
+        for thread in array_at(item, "receiverThreadIds").iter().filter_map(Json::as_str) {
             let state = item.get("agentsStates").and_then(|s| s.get(thread)).and_then(|s| str_at(s, "status"));
             let status = match state {
                 Some("completed" | "shutdown") => JobStatus::Done,
@@ -668,14 +667,14 @@ impl Mapper {
 
     fn user_input(&mut self, id: Json, params: &mut Json, w: &DomWriter) -> Result<Option<Reply>> {
         let target = self.decision_target(params, w)?;
-        let questions = params.get("questions").and_then(Json::as_array).map_or(&[][..], Vec::as_slice);
+        let questions = array_at(params, "questions");
         if questions.is_empty() {
             return Ok(Some(Reply::Result { id, result: json!({ "answers": {} }) }));
         }
         let group = Arc::<str>::from(id_key(&id));
         self.groups.insert(group.clone(), InputGroup { rpc_id: id.clone(), waiting: questions.len(), answers: Map::new() });
         for question in questions {
-            let options = question.get("options").and_then(Json::as_array).into_iter().flatten();
+            let options = array_at(question, "options").iter();
             let mut attrs: Attrs = vec![(attr::OPTIONS, Value::List(options.filter_map(|o| str_at(o, "label")).map(Value::from).collect()))];
             attrs.extend(str_at(question, "header").map(|h| (attr::TITLE, h.into())));
             let text = str_at(question, "question").unwrap_or_default().to_owned();

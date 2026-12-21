@@ -12,7 +12,13 @@ fn varints_are_little_endian_and_bounded() {
     assert!(bytes.is_empty());
     assert_eq!(varint(&mut &[0x80][..]), Err(()));
     assert_eq!(varint(&mut &[0xff; 10][..]), Err(()));
-    assert_eq!(varint(&mut &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02][..]), Err(()));
+    let overflow = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x80, 0x00, 0x01];
+    assert_eq!(varint(&mut &overflow[..10]), Err(()));
+    let mut bytes = &overflow[..];
+    assert_eq!(varint(&mut bytes), Err(()));
+    assert_eq!(bytes, &[0x80, 0x00, 0x01]);
+    assert_eq!(varint(&mut bytes), Ok(0));
+    assert_eq!(bytes, &[0x01]);
     assert_eq!(varint(&mut &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01][..]), Ok(u64::MAX));
 }
 
