@@ -105,20 +105,7 @@ pub(super) fn paragraph_props(level: u32) -> ParaProps {
 }
 
 pub(super) fn run_props(size: f32, font: String, color: Color) -> RunProps {
-    RunProps {
-        size,
-        bold: false,
-        italic: false,
-        underline: None,
-        strike: None,
-        baseline: 0.0,
-        caps: None,
-        font,
-        color,
-        highlight: None,
-        spacing: 0.0,
-        link: None,
-    }
+    RunProps { size, font, color, ..RunProps::default() }
 }
 
 fn list_properties<'a>(list: &'a Node, level: &str) -> [Option<&'a Node>; 2] {

@@ -2,7 +2,7 @@ use crate::docs::Rgba;
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, PxScaleFont, ScaleFont, point};
 use std::path::{Path, PathBuf};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Color(pub [u8; 4]);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,10 +178,6 @@ impl Canvas {
         Self(Rgba::filled(width, height, background.0))
     }
 
-    pub fn height(&self) -> u32 {
-        self.0.height
-    }
-
     fn blend(&mut self, x: i64, y: i64, color: Color, coverage: f32) {
         if x < 0 || y < 0 || x >= i64::from(self.0.width) || y >= i64::from(self.0.height) {
             return;
@@ -220,23 +216,6 @@ impl Canvas {
         self.fill_rect(x, y + h - t, w, t, color);
         self.fill_rect(x, y, t, h, color);
         self.fill_rect(x + w - t, y, t, h, color);
-    }
-
-    pub fn blit(&mut self, image: &Rgba, x: f32, y: f32, w: f32, h: f32) {
-        if image.width == 0 || image.height == 0 || w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        let (x0, x1) = Self::span(x, w, self.0.width);
-        let (y0, y1) = Self::span(y, h, self.0.height);
-        for py in y0..y1 {
-            let sy = (((py as f32 + 0.5 - y) / h * image.height as f32) as u32).min(image.height - 1);
-            for px in x0..x1 {
-                let sx = (((px as f32 + 0.5 - x) / w * image.width as f32) as u32).min(image.width - 1);
-                let i = (sy as usize * image.width as usize + sx as usize) * 4;
-                let s = &image.data[i..i + 4];
-                self.blend(px, py, Color([s[0], s[1], s[2], 255]), f32::from(s[3]) / 255.0);
-            }
-        }
     }
 
     pub fn draw_text(&mut self, fonts: &Fonts, style: TextStyle, x: f32, y: f32, text: &str) -> f32 {

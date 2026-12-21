@@ -254,8 +254,7 @@ fn used_cells<T: CellType>(range: &Range<T>) -> impl Iterator<Item = Pos> + '_ {
 
 fn parse_range(range: &str) -> Result<Area> {
     let (a, b) = range.split_once(':').unwrap_or((range, range));
-    let a = parse_cell(a)?;
-    Ok(include(Area::new(a, a), parse_cell(b)?))
+    Ok(Area::new(parse_cell(a)?, parse_cell(b)?))
 }
 
 fn parse_cell(text: &str) -> Result<Pos> {

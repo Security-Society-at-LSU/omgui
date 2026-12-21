@@ -94,7 +94,7 @@ fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
             from: node.child("from").and_then(|f| colors.color_in(f)),
             to: node.child("to").and_then(|f| colors.color_in(f)),
             by: node.child("by").and_then(|b| b.children.first()).map(|c| {
-                c.attrs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+                super::join_text(c.attrs.iter().map(|(k, v)| format!("{k}={v}")), " ")
             }),
         },
         _ => return None,

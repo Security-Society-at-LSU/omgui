@@ -97,13 +97,11 @@ impl DocxDoc {
     }
 
     pub fn text(&self) -> String {
-        (self.outline.blocks.iter())
-            .map(|block| match block {
-                Block::Paragraph(p) => Cow::Borrowed(p.text.as_str()),
-                Block::Table(t) => Cow::Owned(table_text(t)),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let blocks = self.outline.blocks.iter().map(|block| match block {
+            Block::Paragraph(p) => Cow::Borrowed(p.text.as_str()),
+            Block::Table(t) => Cow::Owned(table_text(t)),
+        });
+        super::join_text(blocks, "\n")
     }
 
     fn draw_op(&self, canvas: &mut Canvas, fonts: &Fonts, scale: f32, opts: &RenderOpts, op: &Op) {
@@ -187,7 +185,7 @@ fn draw_segment(canvas: &mut Canvas, fonts: &Fonts, style: TextStyle, x: f32, y:
 }
 
 fn table_text(table: &Table) -> String {
-    table.rows.iter().map(|row| row.join("\t")).collect::<Vec<_>>().join("\n")
+    super::join_text(table.rows.iter().map(|row| row.join("\t")), "\n")
 }
 
 fn section_geometry(section: &docx_rs::SectionProperty) -> (PageSize, Margins) {

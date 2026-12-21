@@ -13,14 +13,15 @@ mod timing;
 mod xml;
 
 use crate::docs::raster::Fonts;
-use crate::docs::{DataQuery, PageAnimation, PageLink, PageSize, Paged, RenderOpts, Result, Rgba, TextBox, json, page_at};
+use crate::docs::{DataQuery, PageAnimation, PageLink, PageSize, Paged, RenderOpts, Result, Rgba, TextBox, join_text, json, page_at};
 use model::{Element, ElementKind, LinkTarget, Presentation, SlideModel};
 use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct PptxDoc {
-    model: Presentation,
-    slides: Vec<Slide>,
+    model: Arc<Presentation>,
+    slides: Arc<OnceLock<Vec<Slide>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -86,18 +87,8 @@ fn shape_view(e: &Element) -> Option<Shape> {
         }
         ElementKind::Picture(p) => (ShapeKind::Picture, Vec::new(), p.fill.image.clone()),
         ElementKind::Table(t) => {
-            let rows = t
-                .rows
-                .iter()
-                .map(|row| {
-                    let cells: Vec<String> = row
-                        .cells
-                        .iter()
-                        .map(|c| text_paragraphs(&c.text).filter(|p| !p.trim().is_empty()).collect::<Vec<_>>().join(" "))
-                        .collect();
-                    cells.join(" | ")
-                })
-                .collect();
+            let cell = |c: &model::TableCell| join_text(text_paragraphs(&c.text).filter(|p| !p.trim().is_empty()), " ");
+            let rows = t.rows.iter().map(|r| join_text(r.cells.iter().map(cell), " | ")).collect();
             (ShapeKind::Table, rows, None)
         }
         ElementKind::Chart(c) => (ShapeKind::Chart, c.title.iter().cloned().collect(), None),
@@ -127,7 +118,7 @@ fn slide_view(model: &Presentation, slide: &SlideModel) -> Slide {
         let placeholder = shape.placeholder.as_deref();
         let lines = shape.paragraphs.iter().filter(|p| !p.trim().is_empty());
         if title.is_none() && matches!(placeholder, Some("title" | "ctrTitle")) {
-            title = Some(lines.map(String::as_str).collect::<Vec<_>>().join("\n"));
+            title = Some(join_text(lines, "\n"));
         } else if matches!(shape.kind, ShapeKind::Text | ShapeKind::Table) && placeholder != Some("sldNum") {
             body.extend(lines.cloned());
         }
@@ -148,9 +139,12 @@ fn slide_view(model: &Presentation, slide: &SlideModel) -> Slide {
 
 impl PptxDoc {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let model = parse::parse_presentation(bytes)?;
-        let slides = model.slides.iter().map(|s| slide_view(&model, s)).collect();
-        Ok(Self { model, slides })
+        let model = Arc::new(parse::parse_presentation(bytes)?);
+        Ok(Self { model, slides: Arc::default() })
+    }
+
+    fn slides(&self) -> &[Slide] {
+        self.slides.get_or_init(|| self.model.slides.iter().map(|s| slide_view(&self.model, s)).collect())
     }
 
     pub fn model(&self) -> &Presentation {
@@ -159,7 +153,7 @@ impl PptxDoc {
 
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for slide in &self.slides {
+        for slide in self.slides() {
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -186,9 +180,9 @@ impl Paged for PptxDoc {
 
     fn query(&self, query: &DataQuery) -> Option<Result<serde_json::Value>> {
         Some(match query {
-            DataQuery::Text { page: Some(index) } => page_at(&self.slides, *index).and_then(json),
+            DataQuery::Text { page: Some(index) } => page_at(self.slides(), *index).and_then(json),
             DataQuery::Text { page: None } => json(&self.text()),
-            DataQuery::Slides => json(&self.slides),
+            DataQuery::Slides => json(self.slides()),
             _ => return None,
         })
     }

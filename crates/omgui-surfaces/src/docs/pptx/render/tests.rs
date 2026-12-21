@@ -21,9 +21,9 @@ pub(super) fn shape(id: u32, xfrm: Xfrm, fill: Fill, text: Option<TextBody>) -> 
     }
 }
 
-pub(super) fn deck(elements: Vec<Element>) -> (Presentation, SlideModel) {
+pub(super) fn deck(elements: Vec<Element>) -> (Arc<Presentation>, SlideModel) {
     let slide = SlideModel { elements, ..SlideModel::default() };
-    (Presentation { size: PageSize { width: 200.0, height: 100.0 }, slides: Vec::new(), sections: Vec::new(), media: HashMap::new() }, slide)
+    (Arc::new(Presentation { size: PageSize { width: 200.0, height: 100.0 }, slides: Vec::new(), sections: Vec::new(), media: HashMap::new() }), slide)
 }
 
 pub(super) fn xf(x: f32, y: f32, w: f32, h: f32) -> Xfrm {
@@ -86,4 +86,15 @@ fn text_boxes_follow_layout_and_paragraph_states() {
     let page = second(ShapeState { offset: (50.0, 0.0), ..ShapeState::default() });
     let ink = |x: u32, y: u32| page.has_ink(x..x + 36, y..y + 19);
     assert!(ink(30, 15) && !ink(80, 15) && !ink(30, 36) && ink(80, 36));
+}
+
+#[test]
+fn media_cache_keys_are_local_to_their_deck() {
+    let cache = Mutex::default();
+    let (first, _) = deck(Vec::new());
+    let (second, _) = deck(Vec::new());
+    assert_eq!(cached(&first, &cache, 0, true, || Some(1)).as_deref(), Some(&1));
+    assert_eq!(cached(&first, &cache, 0, true, || panic!()).as_deref(), Some(&1));
+    drop(first);
+    assert_eq!(cached(&second, &cache, 0, true, || Some(2)).as_deref(), Some(&2));
 }

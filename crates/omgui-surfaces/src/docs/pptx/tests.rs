@@ -106,7 +106,7 @@ fn a_presentation_round_trips_to_slides_shapes_text_and_pixels() {
         doc.text(),
         "Slide 1\nQuarterly results & plans\nRevenue up\nCosts\ndown\nNotes: Speaker notes here\n\nSlide 2\nSecond\n"
     );
-    let shapes = &doc.slides[0].shapes;
+    let shapes = &doc.slides()[0].shapes;
     let geometry: Vec<_> = shapes
         .iter()
         .map(|s| (s.id, s.name.as_str(), s.kind, s.x.round(), s.y.round(), s.width.round(), s.height.round()))
@@ -294,7 +294,7 @@ fn masters_layouts_and_theme_resolve_into_slides() {
     let swapped = shape(&hidden.elements[0]);
     assert_eq!(swapped.text.as_ref().unwrap().paragraphs[0].runs[0].props.color, rgb(0xFAFAFA));
     assert_eq!(doc.model.sections.iter().map(|s| (s.name.as_str(), s.slides.clone())).collect::<Vec<_>>(), [("Intro", vec![0]), ("Backup", vec![1])]);
-    assert_eq!((doc.slides[0].section.as_deref(), doc.slides[1].hidden), (Some("Intro"), true));
+    assert_eq!((doc.slides()[0].section.as_deref(), doc.slides()[1].hidden), (Some("Intro"), true));
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn groups_tables_charts_smartart_and_media_resolve() {
     let south = &plot.series[1];
     assert_eq!((south.name.as_deref(), south.color, south.point_colors.clone()), (Some("South"), rgb(0xFF0000), vec![rgb(0xFF0000), rgb(0x00FF00)]));
     assert_eq!(chart.axes.iter().map(|a| (a.kind.as_str(), a.deleted)).collect::<Vec<_>>(), [("catAx", false), ("valAx", true)]);
-    assert_eq!(doc.slides[0].shapes.iter().find(|s| s.kind == ShapeKind::Chart).map(|s| s.paragraphs.clone()), Some(vec!["Sales".to_owned()]));
+    assert_eq!(doc.slides()[0].shapes.iter().find(|s| s.kind == ShapeKind::Chart).map(|s| s.paragraphs.clone()), Some(vec!["Sales".to_owned()]));
 
     let ElementKind::Group(nodes) = &elements[3].kind else { panic!("smartart") };
     assert_eq!((nodes[0].xfrm.x, nodes[0].xfrm.y, nodes[0].xfrm.width), (410.0, 120.0, 100.0));
@@ -449,7 +449,7 @@ fn a_broken_slide_becomes_an_error_page_and_unsupported_content_is_listed() {
     assert!(doc.notices(0).is_empty());
     let broken_notices = doc.notices(1);
     assert!(broken_notices.len() == 1 && broken_notices[0].starts_with("slide could not be read: invalid PPTX file: ppt/slides/slide2.xml"), "{broken_notices:?}");
-    assert!(doc.slides[1].error.is_some() && doc.model.slides[1].elements.is_empty());
+    assert!(doc.slides()[1].error.is_some() && doc.model.slides[1].elements.is_empty());
     assert_eq!(
         doc.notices(2),
         [

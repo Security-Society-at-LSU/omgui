@@ -238,6 +238,17 @@ pub struct TextBox {
     pub text: String,
 }
 
+fn join_text(lines: impl Iterator<Item = impl AsRef<str>>, separator: &str) -> String {
+    let mut text = String::new();
+    for (i, line) in lines.enumerate() {
+        if i > 0 {
+            text.push_str(separator);
+        }
+        text.push_str(line.as_ref());
+    }
+    text
+}
+
 pub(crate) fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value> {
     Ok(serde_json::to_value(value)?)
 }

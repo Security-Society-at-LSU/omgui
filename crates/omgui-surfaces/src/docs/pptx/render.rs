@@ -8,7 +8,7 @@ use crate::docs::{RenderOpts, Result, Rgba, TextBox, request};
 use omgui_util_api::LockExt;
 use resvg::usvg;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Mask, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap,
     PixmapMut, PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
@@ -30,14 +30,14 @@ struct OutlineStyle<'a> {
 }
 
 struct Ctx<'a> {
-    pres: &'a Presentation,
+    pres: &'a Arc<Presentation>,
     fonts: &'a Fonts,
     scale: f32,
     frame: &'a Frame,
 }
 
 pub(crate) fn render_slide(
-    pres: &Presentation,
+    pres: &Arc<Presentation>,
     slide: &SlideModel,
     scale: f32,
     fonts: &Fonts,
@@ -93,17 +93,21 @@ pub(crate) fn notices(slide: &SlideModel) -> Vec<String> {
     out
 }
 
-fn into_rgba(pixmap: Pixmap) -> Rgba {
-    let (width, height) = (pixmap.width(), pixmap.height());
-    let mut data = pixmap.take();
+fn convert_alpha(data: &mut [u8], map: impl Fn(u16, u16) -> u8) {
     for px in data.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a != 0 && a != 255 {
+        let a = u16::from(px[3]);
+        if a != 255 {
             for c in &mut px[..3] {
-                *c = ((u16::from(*c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8;
+                *c = map(u16::from(*c), a);
             }
         }
     }
+}
+
+fn into_rgba(pixmap: Pixmap) -> Rgba {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let mut data = pixmap.take();
+    convert_alpha(&mut data, |c, a| (c * 255 + a / 2).checked_div(a).unwrap_or(c).min(255) as u8);
     Rgba { width, height, data }
 }
 
@@ -276,10 +280,8 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
     let shadow_pad = |s: Option<&Shadow>| s.map_or(0.0, |s| s.blur * dev + s.distance * ctx.scale);
     let outline_bounds = |outline: Outline, line: Option<&Line>, shadow: Option<&Shadow>| {
         let pad = line_pad(line) + shadow_pad(shadow) + 2.0;
-        outline.paths.into_iter().filter_map(|sp| sp.path.transform(ts)).fold(None, |acc, p| {
-            let b = p.bounds();
-            union(acc, Rect::from_ltrb(b.left() - pad, b.top() - pad, b.right() + pad, b.bottom() + pad))
-        })
+        outline.paths.into_iter().filter_map(|sp| sp.path.transform(ts))
+            .fold(None, |acc, p| union(acc, p.bounds().outset(pad, pad)))
     };
     let mut bounds = device_rect(&ts, (0.0, 0.0, w, h), 2.0);
     match &e.kind {
@@ -611,31 +613,10 @@ fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Pixmap {
     tile
 }
 
-type Fingerprint = (usize, usize, u64);
-type MediaCache<K, V> = Mutex<HashMap<K, Option<Arc<V>>>>;
-static IMAGES: LazyLock<MediaCache<(Fingerprint, u32, u32), Pixmap>> = LazyLock::new(Mutex::default);
-static SVGS: LazyLock<MediaCache<Fingerprint, usvg::Tree>> = LazyLock::new(Mutex::default);
+type MediaCache<K, V> = Mutex<HashMap<K, (Weak<Presentation>, Option<Arc<V>>)>>;
+static IMAGES: LazyLock<MediaCache<(usize, u32, u32), Pixmap>> = LazyLock::new(Mutex::default);
+static SVGS: LazyLock<MediaCache<usize, usvg::Tree>> = LazyLock::new(Mutex::default);
 const CACHE_ENTRIES: usize = 96;
-
-fn fingerprint(data: &[u8]) -> Fingerprint {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in data.iter().take(64).chain(data.iter().rev().take(64)) {
-        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-    }
-    (data.as_ptr() as usize, data.len(), hash)
-}
-
-fn premultiplied(width: u32, height: u32, mut data: Vec<u8>) -> Option<Pixmap> {
-    for px in data.as_chunks_mut::<4>().0 {
-        let a = u16::from(px[3]);
-        if a != 255 {
-            for c in &mut px[..3] {
-                *c = ((u16::from(*c) * a + 127) / 255) as u8;
-            }
-        }
-    }
-    Pixmap::from_vec(data, IntSize::from_wh(width, height)?)
-}
 
 fn decode_raster(data: &[u8]) -> Option<Pixmap> {
     let img = ::image::load_from_memory(data).ok()?;
@@ -646,11 +627,15 @@ fn decode_raster(data: &[u8]) -> Option<Pixmap> {
     };
     let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
-    premultiplied(w, h, rgba.into_raw())
+    let mut data = rgba.into_raw();
+    convert_alpha(&mut data, |c, a| ((c * a + 127) / 255) as u8);
+    Pixmap::from_vec(data, IntSize::from_wh(w, h)?)
 }
 
-fn cached<K: Eq + std::hash::Hash, V>(cache: &MediaCache<K, V>, key: K, cache_errors: bool, load: impl FnOnce() -> Option<V>) -> Option<Arc<V>> {
-    if let Some(hit) = cache.locked().get(&key) {
+fn cached<K: Eq + std::hash::Hash, V>(
+    pres: &Arc<Presentation>, cache: &MediaCache<K, V>, key: K, cache_errors: bool, load: impl FnOnce() -> Option<V>,
+) -> Option<Arc<V>> {
+    if let Some((owner, hit)) = cache.locked().get(&key) && owner.as_ptr() == Arc::as_ptr(pres) {
         return hit.clone();
     }
     let value = load().map(Arc::new);
@@ -659,21 +644,21 @@ fn cached<K: Eq + std::hash::Hash, V>(cache: &MediaCache<K, V>, key: K, cache_er
         if cache.len() >= CACHE_ENTRIES {
             cache.clear();
         }
-        cache.insert(key, value.clone());
+        cache.insert(key, (Arc::downgrade(pres), value.clone()));
     }
     value
 }
 
-fn image_pixmap(pres: &Presentation, fill: &ImageFill, want_w: u32, want_h: u32) -> Option<Arc<Pixmap>> {
+fn image_pixmap(pres: &Arc<Presentation>, fill: &ImageFill, want_w: u32, want_h: u32) -> Option<Arc<Pixmap>> {
     if let Some(svg) = fill.svg.as_ref().and_then(|k| pres.media.get(k)) {
-        let id = fingerprint(svg);
-        let tree = cached(&SVGS, id, true, || {
+        let id = svg.as_ptr() as usize;
+        let tree = cached(pres, &SVGS, id, true, || {
             let options = usvg::Options { fontdb: text_layout::font_db(), ..usvg::Options::default() };
             usvg::Tree::from_data(svg, &options).ok()
         });
         if let Some(tree) = tree {
             let (w, h) = (want_w.clamp(1, 4096), want_h.clamp(1, 4096));
-            return cached(&IMAGES, (id, w, h), false, || {
+            return cached(pres, &IMAGES, (id, w, h), false, || {
                 let mut pixmap = Pixmap::new(w, h)?;
                 let size = tree.size();
                 resvg::render(&tree, Transform::from_scale(w as f32 / size.width(), h as f32 / size.height()), &mut pixmap.as_mut());
@@ -682,7 +667,7 @@ fn image_pixmap(pres: &Presentation, fill: &ImageFill, want_w: u32, want_h: u32)
         }
     }
     let data = pres.media.get(fill.image.as_ref()?)?;
-    cached(&IMAGES, (fingerprint(data), 0, 0), true, || decode_raster(data))
+    cached(pres, &IMAGES, (data.as_ptr() as usize, 0, 0), true, || decode_raster(data))
 }
 
 fn draw_play_badge(px: &mut PixmapMut, media: &Media, w: f32, h: f32, ts: Transform, alpha: f32) {

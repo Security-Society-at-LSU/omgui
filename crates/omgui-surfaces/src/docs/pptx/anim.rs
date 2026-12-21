@@ -159,15 +159,10 @@ fn supported(b: &Behavior) -> bool {
     }
 }
 
-struct Builder<'a> {
-    effects: Vec<Effect<'a>>,
-    step: usize,
-}
-
-impl<'a> Builder<'a> {
+impl<'a> SlideAnimation<'a> {
     fn new_effect(&mut self, c: &'a CommonTime, begin: f32) -> usize {
         self.effects.push(Effect {
-            step: self.step,
+            step: self.plans.len(),
             common: c,
             begin,
             end: begin,
@@ -227,9 +222,7 @@ impl<'a> Builder<'a> {
             }
         }
     }
-}
 
-impl<'a> SlideAnimation<'a> {
     pub fn new(pres: &Presentation, slide: &'a SlideModel) -> Self {
         let mut anim = Self { size: (pres.size.width, pres.size.height), ..Self::default() };
         let Some(root) = slide.timing.as_ref().and_then(|t| t.root.as_ref()) else { return anim };
@@ -244,31 +237,28 @@ impl<'a> SlideAnimation<'a> {
         sequences(root, &mut main, &mut seqs, false);
         for seq in seqs {
             let trigger = seq.common.start.iter().find_map(|c| c.target.as_ref()).map_or_else(|| "a shape".to_owned(), |t| anim.name(t.shape));
-            let mut builder = Builder { effects: Vec::new(), step: 0 };
             for child in &seq.children {
-                builder.walk(child, 0.0, None, None);
+                anim.walk(child, 0.0, None, None);
             }
-            for e in builder.effects.iter().filter(|e| e.common.preset_class.is_some() || e.media) {
+            for e in std::mem::take(&mut anim.effects).iter().filter(|e| e.common.preset_class.is_some() || e.media) {
                 anim.interactive.push(format!("{} on click of {trigger} (not animated)", anim.describe(e)));
             }
         }
         let Some(main) = main else { return anim };
-        let mut builder = Builder { effects: Vec::new(), step: 0 };
-        for (step, click) in main.children.iter().enumerate() {
-            builder.step = step;
+        for click in &main.children {
+            let first = anim.effects.len();
             let (auto, end) = match click {
                 TimeNode::Par(c) | TimeNode::Excl(c) => {
                     let delay = delay(&c.common);
                     let start = delay.unwrap_or(0.0);
-                    let end = c.children.iter().fold(start, |end, child| end.max(builder.walk(child, start, None, None)));
+                    let end = c.children.iter().fold(start, |end, child| end.max(anim.walk(child, start, None, None)));
                     (delay.is_some(), end)
                 }
-                node => (false, builder.walk(node, 0.0, None, None)),
+                node => (false, anim.walk(node, 0.0, None, None)),
             };
+            anim.effects[first..].sort_by(|a, b| a.begin.partial_cmp(&b.begin).unwrap_or(std::cmp::Ordering::Equal));
             anim.plans.push(Plan { auto, duration: end });
         }
-        anim.effects = builder.effects;
-        anim.effects.sort_by(|a, b| (a.step, a.begin).partial_cmp(&(b.step, b.begin)).unwrap_or(std::cmp::Ordering::Equal));
         anim
     }
 
@@ -327,11 +317,8 @@ impl<'a> SlideAnimation<'a> {
                     acc.entry(key).or_default().base.visible = false;
                 }
             }
-        }
-        drop(seen);
-        for e in self.effects.iter().take_while(|e| e.step <= step) {
             let t = if e.step < step { f32::INFINITY } else { elapsed_ms as f32 };
-            if t <= e.begin {
+            if e.step > step || t <= e.begin {
                 continue;
             }
             if e.common.preset_class == Some(PresetClass::Entrance) {
@@ -574,7 +561,7 @@ fn eval(src: &str, vars: &Vars, dollar: Option<f32>) -> Option<f32> {
         return None;
     }
     let mut parser = Expr { rest: src, depth: 0, vars, dollar };
-    let v = parser.sum()?;
+    let v = parser.expression(false)?;
     parser.rest.trim_ascii_start().is_empty().then_some(v)
 }
 
@@ -593,28 +580,20 @@ impl Expr<'_> {
         true
     }
 
-    fn sum(&mut self) -> Option<f32> {
-        let mut v = self.product()?;
+    fn expression(&mut self, product: bool) -> Option<f32> {
+        let term = |parser: &mut Self| if product { parser.factor(true) } else { parser.expression(true) };
+        let mut v = term(self)?;
         loop {
-            if self.eat('+') {
-                v += self.product()?;
-            } else if self.eat('-') {
-                v -= self.product()?;
-            } else {
-                return Some(v);
-            }
-        }
-    }
-
-    fn product(&mut self) -> Option<f32> {
-        let mut v = self.factor(true)?;
-        loop {
-            if self.eat('*') {
-                v *= self.factor(true)?;
-            } else if self.eat('/') {
-                v /= self.factor(true)?;
-            } else if self.eat('%') {
-                v %= self.factor(true)?;
+            if !product && self.eat('+') {
+                v += term(self)?;
+            } else if !product && self.eat('-') {
+                v -= term(self)?;
+            } else if product && self.eat('*') {
+                v *= term(self)?;
+            } else if product && self.eat('/') {
+                v /= term(self)?;
+            } else if product && self.eat('%') {
+                v %= term(self)?;
             } else {
                 return Some(v);
             }
@@ -642,7 +621,7 @@ impl Expr<'_> {
 
     fn atom(&mut self) -> Option<f32> {
         if self.eat('(') {
-            let v = self.sum()?;
+            let v = self.expression(false)?;
             return self.eat(')').then_some(v);
         }
         if self.eat('$') {
@@ -671,10 +650,10 @@ impl Expr<'_> {
                 if !self.eat('(') {
                     return None;
                 }
-                let a = self.sum()?;
+                let a = self.expression(false)?;
                 let mut second = None;
                 while self.eat(',') {
-                    second.get_or_insert(self.sum()?);
+                    second.get_or_insert(self.expression(false)?);
                 }
                 if !self.eat(')') {
                     return None;

@@ -355,7 +355,7 @@ pub enum Field {
     Other(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunProps {
     pub size: f32,
     pub bold: bool,

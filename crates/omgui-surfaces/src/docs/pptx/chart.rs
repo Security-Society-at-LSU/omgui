@@ -42,15 +42,12 @@ pub(crate) fn parse_chart(root: &Node, colors: Colors<'_>) -> Chart {
 
 fn rich_text(title: &Node) -> String {
     let Some(rich) = title.path(&["tx", "rich"]) else { return String::new() };
-    rich.all("p")
-        .map(|p| {
-            let mut ts = Vec::new();
-            p.descendants("t", &mut ts);
-            ts.iter().map(|t| t.text.as_str()).collect::<String>()
-        })
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let paragraphs = rich.all("p").map(|p| {
+        let mut ts = Vec::new();
+        p.descendants("t", &mut ts);
+        ts.iter().map(|t| t.text.as_str()).collect::<String>()
+    });
+    super::join_text(paragraphs.filter(|s| !s.is_empty()), " ")
 }
 
 fn val<'a>(n: &'a Node, name: &str) -> Option<&'a str> {

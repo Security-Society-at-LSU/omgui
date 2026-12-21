@@ -207,7 +207,7 @@ pub(crate) struct Glyph {
     pub ch: char,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Seg {
     pub font: Option<FontRef>,
     pub size: f32,
@@ -225,10 +225,7 @@ pub(crate) struct Seg {
 
 impl Seg {
     fn new(font: Option<FontRef>, size: f32, color: Color, x: f32) -> Self {
-        Self {
-            font, size, color, x, width: 0.0, glyphs: Vec::new(),
-            underline: 0, strike: 0, rise: 0.0, highlight: None, bullet: false, image: None,
-        }
+        Self { font, size, color, x, ..Self::default() }
     }
 
     fn matches_font(&self, other: Option<&FontRef>, check_style: bool) -> bool {
