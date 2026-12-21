@@ -1,13 +1,13 @@
 #[path = "common/plan.rs"]
 mod fixture;
-use fixture::{Feed, History, decide, journal, local, plan_config, scripted, seed, through};
+use fixture::{Feed, History, Plan, decide, journal, local, plan_config, scripted, through};
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use omgui_app::Application;
 use omgui_harness_api::workspace::{AppEvent, PromptMode, QueuedDelivery};
-use omgui_session::{library::Live, workspace::PromptDelivery};
+use omgui_session::workspace::PromptDelivery;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Answer, Availability, Capabilities, DeliveryError, Feature, ModelSwitch, Prompt};
@@ -280,7 +280,7 @@ async fn a_retired_observer_cannot_publish_over_a_replacement_on_the_same_writer
     let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
     let first = app.start("scripted", config.clone()).await.unwrap();
     let writer = app.library().live(id).unwrap().writer;
-    let log = History::new(&writer);
+    let log = History::new(writer.clone());
     let turn = log.turn(TurnStatus::Running);
     tokio::task::yield_now().await;
     let close = app.request_close(id).unwrap();
@@ -404,22 +404,7 @@ async fn start_with_close(app: &Application, adapter: ScriptedAdapter, config: S
     (running, rx)
 }
 
-struct Plan {
-    id: &'static str,
-    app: Application,
-    data: TempDir,
-}
-
 impl Plan {
-    fn new(id: &'static str) -> Self {
-        let (data, app) = application();
-        Self { id, app, data }
-    }
-
-    fn config(&self) -> SessionConfig {
-        plan_config(&self.data, self.id, Some(SessionMode::Plan))
-    }
-
     fn advisor(&self, reply: fn(&str) -> &'static str) {
         self.app.config().edit(|c| c.set_session_hook("scripted", omgui_settings::app::SessionHook::Advisor, true)).unwrap();
         self.app.configure_session_services(self.data.path().into(), Arc::new(move |_| {
@@ -427,29 +412,10 @@ impl Plan {
         }));
     }
 
-    async fn start(&self) -> Feed {
-        let feed = self.app.subscribe();
-        self.app.start("scripted", self.config()).await.unwrap();
-        feed
-    }
-
     async fn reserve(&self) -> (Feed, PendingClose) {
         let feed = self.app.subscribe();
-        let (_, close) = start_with_close(&self.app, ScriptedAdapter::new("scripted"), self.config()).await;
+        let (_, close) = start_with_close(&self.app, ScriptedAdapter::new("scripted"), self.config(Some(SessionMode::Plan))).await;
         (feed, close)
-    }
-
-    fn history(&self) -> History {
-        History::new(self.app.library().live(self.id).unwrap().writer)
-    }
-
-    fn bind(&self, session: Arc<dyn HarnessSession>) {
-        self.app.bind(self.id, session).unwrap();
-    }
-
-    async fn rebind(&self, running: &Arc<dyn HarnessSession>, config: SessionConfig) {
-        self.app.retire(self.id, running).unwrap().await.unwrap();
-        self.app.resume(self.id, config).await.unwrap();
     }
 
     async fn advisors(&self, feed: &mut Feed, expected: &[(NodeId, Option<&str>)]) -> Arc<Dom> {
@@ -468,7 +434,7 @@ impl Plan {
         let dom = self.app.snapshot(self.id).unwrap();
         assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{case:?}");
         approve_plan(&self.app, self.id, review).await;
-        fixture::assert_executed(&self.app, self.id, expected);
+        self.assert_executed(expected);
         self.app.shutdown().await.unwrap();
     }
 
@@ -492,11 +458,6 @@ impl History {
         self.flood(turn, status, count);
         turn
     }
-
-    async fn drain(&self, feed: &mut Feed) {
-        let boundary = self.writer.seq();
-        journal(feed, |seq| seq >= boundary).await;
-    }
 }
 
 #[tokio::test]
@@ -512,11 +473,9 @@ async fn binding_reviews_the_first_completed_plan_at_the_cut_or_in_order_after_i
         (Done, true, 4095, true),
         (Done, true, 4096, true),
     ] {
-        let plan = Plan::new("seed");
+        let plan = Plan::new(1, "seed");
         if preexisting && second { plan.advisor(|_| "reviewed"); }
-        let config = SessionConfig { app_plan: true, ..plan.config() };
-        let (Live { writer, .. }, running, _) = seed(&plan.app, &ScriptedAdapter::new("scripted"), config).await;
-        let log = History::new(writer);
+        let (log, running, _) = plan.seed(Some(SessionMode::Plan)).await;
         if preexisting { log.propose(initial, "first"); }
         let mut feed = plan.app.subscribe();
         plan.bind(running);
@@ -545,11 +504,9 @@ async fn the_same_live_writer_keeps_completion_order_without_a_binding() {
     for schedule in ["bound", "late", "rebound", "restored"] {
         for (reverse, second) in [(false, Done), (true, Done), (false, Cancelled)] {
             for fillers in [0, 4096] {
-                let plan = Plan::new("ordered");
-                let config = SessionConfig { app_plan: true, ..plan.config() };
-                let adapter = ScriptedAdapter::new("scripted");
-                let (Live { writer, .. }, running, _) = seed(&plan.app, &adapter, config.clone()).await;
-                let log = History::new(writer);
+                let plan = Plan::new(1, "ordered");
+                let config = SessionConfig { app_plan: true, ..plan.config(Some(SessionMode::Plan)) };
+                let (log, running, _) = plan.seed(Some(SessionMode::Plan)).await;
                 let filler = log.turn(Cancelled);
                 let (a, _) = log.entry(Running, "A");
                 let failed = log.writer.commit_batch_if_revision(log.writer.seq(), [
@@ -589,12 +546,10 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
         (true, true, true, false),
         (false, false, false, true),
     ] {
-        let plan = Plan::new("split");
+        let plan = Plan::new(1, "split");
         plan.advisor(|_| "unexpected");
-        let config = plan.config();
-        let mut feed = plan.app.subscribe();
-        let running = plan.app.start("scripted", config.clone()).await.unwrap();
-        let log = plan.history();
+        let config = plan.config(Some(SessionMode::Plan));
+        let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
         let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
         let first = log.insert_turn(TurnStatus::Done);
         let second = remove.then(|| log.insert_turn(TurnStatus::Done));
@@ -626,9 +581,8 @@ async fn a_done_turn_waits_for_plan_text_across_polls_and_lag() {
 async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later() {
     use omgui_core_api::{MessageKind, Role};
     for (overflow, initial) in [(false, TurnStatus::Done), (true, TurnStatus::Running)] {
-        let plan = Plan::new("ready");
-        let mut feed = plan.start().await;
-        let log = plan.history();
+        let plan = Plan::new(1, "ready");
+        let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
         let (_, noise) = log.entry(TurnStatus::Cancelled, "");
         let older = log.turn(initial);
         let (_, text) = log.entry(TurnStatus::Done, " ");
@@ -661,10 +615,9 @@ async fn first_ready_message_wins_even_when_an_older_done_turn_gets_text_later()
 async fn removing_the_trigger_message_keeps_the_ready_turn_in_order() {
     use TurnStatus::{Cancelled, Done, Running};
     for before in [0, 4095, 4096] {
-        let plan = Plan::new("survivor");
-        let mut feed = plan.start().await;
+        let plan = Plan::new(1, "survivor");
+        let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
         journal(&mut feed, |_| true).await;
-        let log = plan.history();
         let filler = log.lag(Cancelled, before);
         let (b, _) = log.entry(Running, "B");
         let (a, trigger) = log.entry(Done, " ");
@@ -684,9 +637,8 @@ async fn plan_readiness_follows_each_patch_of_an_atomic_batch() {
     use omgui_core_api::Role;
     for batch in [false, true] {
         for append in [false, true] {
-            let plan = Plan::new("batch");
-            let mut feed = plan.start().await;
-            let log = plan.history();
+            let plan = Plan::new(1, "batch");
+            let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
             let message = |parent, text| Draft::insert(parent, ElementKind::Message, [(attr::ROLE, Role::Assistant)], text);
             let (drafts, expected) = if append {
                 let (_, m) = log.entry(Done, "");
@@ -713,8 +665,8 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
     for late in [false, true] {
         for fillers in [0, 4096] {
             for change in ["unchanged", "failed", "finished", "removed", "edited", "reopened", "atomic reopen", "survivor"] {
-                let plan = Plan::new("legacy");
-                let config = SessionConfig { app_plan: true, ..plan.config() };
+                let plan = Plan::new(1, "legacy");
+                let config = SessionConfig { app_plan: true, ..plan.config(Some(SessionMode::Plan)) };
                 let writer = plan.app.library().create(plan.id).unwrap().writer;
                 let running: Arc<dyn HarnessSession> = Arc::from(ScriptedAdapter::new("scripted").start(config, writer.clone()).await.unwrap());
                 let dom = writer.with_dom(Dom::clone);
@@ -779,7 +731,7 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
 #[tokio::test]
 async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
     for (close, burst) in [(false, 4097), (true, 4097), (true, 0)] {
-        let plan = Plan::new("claimed");
+        let plan = Plan::new(1, "claimed");
         let (mut feed, denied) = plan.reserve().await;
         let log = plan.history();
         journal(&mut feed, |_| true).await;
@@ -815,7 +767,7 @@ async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
 async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_turn() {
     use TurnStatus::{Cancelled, Done};
     for before in [0, 4095, 4096] {
-        let plan = Plan::new("retry");
+        let plan = Plan::new(1, "retry");
         let (mut feed, close) = plan.reserve().await;
         journal(&mut feed, |_| true).await;
         let log = plan.history();
@@ -841,13 +793,13 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
     let schedules = [(false, true), (true, true), (true, false)];
     for (before, (close, advisor)) in [0, 4095, 4096].into_iter().flat_map(|n| schedules.map(|s| (n, s))) {
         use std::sync::atomic::Ordering;
-        let plan = Plan::new("advisor-retry");
+        let plan = Plan::new(1, "advisor-retry");
         plan.app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, advisor)).unwrap();
         let (mut feed, reservation) = if close {
             let (feed, close) = plan.reserve().await;
             (feed, Some(close))
         } else {
-            (plan.start().await, None)
+            (plan.start(Some(SessionMode::Plan)).await.1, None)
         };
         journal(&mut feed, |_| true).await;
         let log = plan.history();
@@ -862,7 +814,7 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
         }
         log.flood(filler, Cancelled, before);
         let (a, m) = log.entry(Running, "A1");
-        let selections = fixture::restore_on_selection(&plan.app, &plan.data, &log.writer, m);
+        let selections = plan.restore_on_selection(&log.writer, m);
         log.status(a, Done);
         if advisor { log.edit(m, "A2"); }
         log.entry(Done, "B");
@@ -885,10 +837,9 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
 
 #[tokio::test]
 async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
-    let plan = Plan::new("revise");
+    let plan = Plan::new(1, "revise");
     plan.app.register_adapter(Arc::new(ScriptedAdapter::new("scripted").with_question()), &["always-ask"]);
-    let mut feed = plan.start().await;
-    let log = plan.history();
+    let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
     let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
     let (_, a) = log.entry(TurnStatus::Done, "A");
     let card = waiting(&plan.app, plan.id, DecisionKind::Plan, &mut feed).await;
@@ -919,8 +870,8 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
 #[tokio::test]
 async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
     for fillers in [0, 4096] {
-        let (data, app, _) = plan_application();
-        let plan = Plan { id: "rebind-review", app, data };
+        let (data, app, adapter) = plan_application();
+        let plan = Plan { id: "rebind-review", app, adapter, data };
         let mut feed = plan.app.subscribe();
         plan.app.start("omp", plan_config(&plan.data, plan.id, None)).await.unwrap();
         plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
@@ -933,8 +884,7 @@ async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
         let (_, c) = log.entry(TurnStatus::Done, "C");
         let current = plan.expect(&mut feed, "C").await;
         let cancelled = log.turn(TurnStatus::Cancelled);
-        plan.app.retire(plan.id, &plan.app.binding(plan.id).unwrap()).unwrap().await.unwrap();
-        plan.app.resume(plan.id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
+        plan.rebind(&plan.app.binding(plan.id).unwrap(), SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await;
         log.flood(cancelled, TurnStatus::Cancelled, fillers);
         log.edit(b, "B2");
         log.drain(&mut feed).await;
@@ -954,7 +904,7 @@ async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
 
 #[tokio::test]
 async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_replay() {
-    let plan = Plan::new("denial");
+    let plan = Plan::new(1, "denial");
     plan.advisor(|_| "reviewed");
     let (mut feed, close) = plan.reserve().await;
     journal(&mut feed, |_| true).await;
@@ -973,7 +923,7 @@ async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_re
 
 #[tokio::test]
 async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the_control_limit() {
-    let plan = Plan::new("reviews");
+    let plan = Plan::new(1, "reviews");
     plan.advisor(|text| if text.contains("before overflow") { "before" } else { "after" });
     let mut feed = plan.app.subscribe();
     plan.app.start("scripted", SessionConfig {

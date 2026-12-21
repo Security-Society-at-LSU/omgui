@@ -1,7 +1,7 @@
 use super::*;
 
-async fn catch_up(writer: &SessionWriter, feed: &mut Feed) {
-    let boundary = writer.seq();
+async fn catch_up(log: &History, feed: &mut Feed) {
+    let boundary = log.writer.seq();
     while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= boundary) {}
 }
 
@@ -27,16 +27,15 @@ async fn only_a_still_permitted_head_can_spend_an_answer_wait() {
 }
 
 async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
-    let started = start(11, "handoff", Some(SessionMode::Plan)).await;
-    let Started { id, app, writer, mut feed, running, .. } = started;
-    let log = History::new(&writer);
+    let plan = Plan::new(11, "handoff");
+    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
     let propose = |text| log.propose(if change == "remove B" { TurnStatus::Done } else { TurnStatus::Running }, text);
-    let first = locked(&app, id, &running).await;
+    let first = plan.answers(&running).lock_owned().await;
     let (a, ma) = propose("A1");
     if change != "remove A" {
         log.edit(ma, "");
         if schedule == "split" {
-            through(&mut feed, writer.seq()).await;
+            through(&mut feed, log.writer.seq()).await;
         }
     } else if schedule == "split" {
         tokio::task::yield_now().await;
@@ -49,18 +48,15 @@ async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
         log.edit(ma, "A2");
     }
     let first = if schedule == "rebind" {
-        let retiring = app.retire(id, &running).unwrap();
-        drop(first);
-        retiring.await.unwrap();
-        resume_locked(&app, id, &writer).await
+        plan.rebind_locked(&running, first, &log, || {}).await
     } else { first };
     tokio::task::yield_now().await;
     let second = pass_answers(first, || {
-        writer.commit(match change {
+        log.commit(match change {
             "remove A" => Draft::remove(a),
             "remove B" => Draft::remove(b),
             _ => Draft::set_text(ma, ""),
-        }).unwrap();
+        });
     }).await;
     let guard = if change == "remove A" {
         let mut third = Box::pin(Answers::mutex(&second).clone().lock_owned());
@@ -68,15 +64,14 @@ async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
         drop(second);
         third.await
     } else { second };
-    let early = writer.with_dom(|dom| dom.iter().any(waiting));
+    let early = log.has_waiting();
     if restore {
         let (msg, text) = if change == "remove A" { (mb, "B3") } else { (ma, "A3") };
         log.edit(msg, text);
     }
     drop(guard);
-    let (card, text) = card(&writer, &mut feed).await;
-    approve_and_check(&app, id, card, &text).await;
-    app.shutdown().await.unwrap();
+    let (card, text) = log.card(&mut feed).await;
+    plan.approve_and_shutdown(card, &text).await;
     (early, text)
 }
 
@@ -90,41 +85,36 @@ async fn a_completed_blank_wait_survives_step_exposure_and_rebinding() {
 }
 
 async fn successor(change: &str, split: bool) {
-    let started = start(12, "successor", Some(SessionMode::Plan)).await;
-    let Started { id, app, writer, mut feed, running, .. } = started;
-    let log = History::new(&writer);
+    let plan = Plan::new(12, "successor");
+    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
     let propose = |text| log.propose(TurnStatus::Running, text);
-    let first = locked(&app, id, &running).await;
+    let first = plan.answers(&running).lock_owned().await;
     let (_, a) = propose("A1");
     log.edit(a, "");
     let step = (change == "expose").then(|| log.revise());
-    catch_up(&writer, &mut feed).await;
+    catch_up(&log, &mut feed).await;
     let (b, _) = propose("B");
     if let Some(step) = step {
         if split { tokio::task::yield_now().await; }
-        writer.commit(Draft::remove(step)).unwrap();
+        log.commit(Draft::remove(step));
     }
     tokio::task::yield_now().await;
     let second = pass_answers(first, || {}).await;
-    assert!(!writer.with_dom(|dom| dom.iter().any(waiting)));
+    assert!(!log.has_waiting());
     if step.is_none() { log.edit(a, "A2"); }
     let second = if split && step.is_none() {
-        let retiring = app.retire(id, &running).unwrap();
-        drop(second);
-        retiring.await.unwrap();
-        resume_locked(&app, id, &writer).await
+        plan.rebind_locked(&running, second, &log, || {}).await
     } else { second };
     tokio::task::yield_now().await;
     let third = pass_answers(second, || {
-        if change == "remove" { writer.commit(Draft::remove(b)).unwrap(); }
+        if change == "remove" { log.commit(Draft::remove(b)); }
         if change == "reblank" { log.edit(a, ""); }
     }).await;
     log.edit(a, "A3");
     drop(third);
-    while !writer.with_dom(|dom| dom.iter().any(waiting)) { feed.recv().await.unwrap(); }
+    while !log.has_waiting() { feed.recv().await.unwrap(); }
     let expected = if change == "remove" { "A2" } else { "B" };
-    check_only_plan(&app, id, expected).await;
-    app.shutdown().await.unwrap();
+    plan.check_only_and_shutdown(expected).await;
 }
 
 #[tokio::test]
@@ -133,34 +123,27 @@ async fn a_withdrawn_rank_cannot_borrow_a_removed_wake_before_an_advisor() {
     use std::sync::atomic::Ordering;
 
     for schedule in ["together", "split", "parked"] {
-        let (data, app, _) = scripted(13);
-        app.config().edit(|cfg| cfg.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
-        let id = "advisor";
-        let mut feed = app.subscribe();
-        let running = app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
-        let writer = app.library().live(id).unwrap().writer;
-        let log = History::new(&writer);
+        let plan = Plan::new(13, "advisor");
+        plan.app.config().edit(|cfg| cfg.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
+        let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
         let (a, text) = log.entry(TurnStatus::Done, "A2");
         log.status(a, TurnStatus::Cancelled);
-        let boundary = writer.seq();
-        journal(&mut feed, |seq| seq >= boundary).await;
-        let selections = fixture::restore_on_selection(&app, &data, &writer, text);
-        let guard = locked(&app, id, &running).await;
+        log.drain(&mut feed).await;
+        let selections = plan.restore_on_selection(&log.writer, text);
+        let guard = plan.answers(&running).lock_owned().await;
         let (b, _) = log.entry(TurnStatus::Done, "B");
         if schedule == "parked" { tokio::task::yield_now().await; }
-        writer.commit(Draft::remove(b)).unwrap();
+        log.commit(Draft::remove(b));
         if schedule == "split" {
-            let boundary = writer.seq();
-            journal(&mut feed, |seq| seq >= boundary).await;
+            log.drain(&mut feed).await;
         }
         log.status(log.turn(TurnStatus::Running), TurnStatus::Done);
         log.status(a, TurnStatus::Done);
         drop(guard);
-        card(&writer, &mut feed).await;
-        let dom = app.snapshot(id).unwrap();
+        log.card(&mut feed).await;
+        let dom = plan.app.snapshot(plan.id).unwrap();
         assert_eq!(selections.load(Ordering::Relaxed), 2);
-        approve_and_check(&app, id, fixture::only_card(&dom, "A3"), "A3").await;
-        app.shutdown().await.unwrap();
+        plan.approve_and_shutdown(fixture::only_card(&dom, "A3"), "A3").await;
     }
 }
 
@@ -179,19 +162,18 @@ async fn reinstatement_keeps_rank_but_cannot_pass_an_advisor_or_denial() {
 
 async fn reinstated(effect: &str, parked: bool) -> String {
     use omgui_settings::app::SessionHook;
-    let started = start(14, "reinstated", Some(SessionMode::Plan)).await;
-    let Started { id, app, writer, mut feed, running, adapter, data } = started;
-    let log = History::new(&writer);
+    let plan = Plan::new(14, "reinstated");
+    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
     let a = log.turn(if effect == "advisor" { TurnStatus::Running } else { TurnStatus::Done });
-    catch_up(&writer, &mut feed).await;
-    let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
+    catch_up(&log, &mut feed).await;
+    let serial = plan.answers(&running);
     let first = serial.clone().lock_owned().await;
     let text = log.message(a, "A2");
     let advisor = matches!(effect, "advisor" | "empty advisor");
     if advisor {
-        app.config().edit(|cfg| cfg.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
-        let edit = writer.clone();
-        app.configure_session_services(data.path().into(), Arc::new(move |_| {
+        plan.app.config().edit(|cfg| cfg.set_session_hook("scripted", SessionHook::Advisor, true)).unwrap();
+        let edit = log.writer.clone();
+        plan.app.configure_session_services(plan.data.path().into(), Arc::new(move |_| {
             edit.commit(Draft::set_text(text, "A3")).unwrap();
             (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
         }));
@@ -214,21 +196,21 @@ async fn reinstated(effect: &str, parked: bool) -> String {
         assert_eq!(serial.try_lock().is_err(), parked);
     }
     let card = loop {
-        if let Some(card) = writer.with_dom(|dom| {
+        if let Some(card) = log.writer.with_dom(|dom| {
             if dom.iter().any(|n| n.is_waiting_approval()) { return None; }
             dom.iter().find(|n| n.is_waiting_decision() && plan::is_app_plan(dom, n.id)).map(|n| (n.id, n.text.clone()))
         }) { break card; }
         feed.recv().await.unwrap();
     };
     if effect == "denial" {
-        writer.with_dom(|dom| assert!(dom.iter().any(|n| n.str_attr(attr::BY) == Some("plan-mode")
+        log.writer.with_dom(|dom| assert!(dom.iter().any(|n| n.str_attr(attr::BY) == Some("plan-mode")
             && n.attr(attr::ANSWER).unwrap().str_items().eq([answer::DENY]))));
     }
-    app.answer(id, card.0, fixture::decide(answer::APPROVE)).await.unwrap();
-    let prompts = adapter.seen().prompts;
+    plan.app.answer(plan.id, card.0, fixture::decide(answer::APPROVE)).await.unwrap();
+    let prompts = plan.adapter.seen().prompts;
     assert_eq!(prompts.len(), if effect == "denial" { 2 } else { 1 });
     assert!(prompts.last().unwrap().ends_with(&format!("\n\n{}", card.1)));
-    app.shutdown().await.unwrap();
+    plan.app.shutdown().await.unwrap();
     card.1
 }
 
@@ -242,12 +224,11 @@ async fn a_drain_between_adjacent_plan_wakes_cannot_change_the_approved_prompt()
 }
 
 async fn adjacent_wakes(restore_b: bool, early: bool) {
-    let started = start(15, "adjacent", Some(SessionMode::Plan)).await;
-    let Started { id, app, writer, mut feed, running, .. } = started;
-    let log = History::new(&writer);
-    catch_up(&writer, &mut feed).await;
+    let plan = Plan::new(15, "adjacent");
+    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+    catch_up(&log, &mut feed).await;
     let propose = |text| log.propose(TurnStatus::Done, text);
-    let first = locked(&app, id, &running).await;
+    let first = plan.answers(&running).lock_owned().await;
     let (a, ma) = propose("A");
     if !restore_b { log.edit(ma, ""); }
     let (b, mb) = propose("B2");
@@ -255,7 +236,7 @@ async fn adjacent_wakes(restore_b: bool, early: bool) {
         log.status(b, TurnStatus::Cancelled);
         propose("C");
         if early { tokio::task::yield_now().await; }
-        writer.commit(Draft::remove(a)).unwrap();
+        log.commit(Draft::remove(a));
     } else {
         if early { tokio::task::yield_now().await; }
         propose("C");
@@ -269,11 +250,10 @@ async fn adjacent_wakes(restore_b: bool, early: bool) {
         drop(second);
         "B2"
     } else {
-        let _guard = pass_answers(second, || { writer.commit(Draft::remove(b)).unwrap(); }).await;
+        let _guard = pass_answers(second, || { log.commit(Draft::remove(b)); }).await;
         log.edit(ma, "A3");
         "C"
     };
-    while !writer.with_dom(|dom| dom.iter().any(waiting)) { feed.recv().await.unwrap(); }
-    check_only_plan(&app, id, expected).await;
-    app.shutdown().await.unwrap();
+    while !log.has_waiting() { feed.recv().await.unwrap(); }
+    plan.check_only_and_shutdown(expected).await;
 }

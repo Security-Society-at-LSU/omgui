@@ -6,7 +6,7 @@ use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, Role, Se
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_harness_api::{Answer, workspace::AppEvent};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
-use omgui_session::{library::Live, plan};
+use omgui_session::plan;
 use tempfile::TempDir;
 
 use super::Application;
@@ -39,24 +39,6 @@ pub fn only_card(dom: &Dom, expected: &str) -> NodeId {
     card.id
 }
 
-pub fn assert_executed(app: &Application, id: &str, text: &str) {
-    let dom = app.snapshot(id).unwrap();
-    let mut prompts = dom.iter().filter(|n| n.is_user_message());
-    assert!(prompts.next().unwrap().text.ends_with(&format!("\n\n{text}")));
-    assert!(prompts.next().is_none());
-}
-
-pub fn restore_on_selection(app: &Application, data: &TempDir, writer: &Arc<SessionWriter>, message: NodeId) -> Arc<AtomicUsize> {
-    let restore = writer.clone();
-    let selections = Arc::new(AtomicUsize::new(0));
-    let count = selections.clone();
-    app.configure_session_services(data.path().into(), Arc::new(move |_| {
-        if count.fetch_add(1, Ordering::Relaxed) == 0 { restore.commit(Draft::set_text(message, "A3")).unwrap(); }
-        (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
-    }));
-    selections
-}
-
 pub fn plan_config(data: &TempDir, id: &str, mode: Option<SessionMode>) -> SessionConfig {
     SessionConfig {
         session_id: id.into(), cwd: data.path().into(), approval_mode: Some("always-ask".into()), mode,
@@ -64,11 +46,68 @@ pub fn plan_config(data: &TempDir, id: &str, mode: Option<SessionMode>) -> Sessi
     }
 }
 
-pub async fn seed(app: &Application, adapter: &dyn Adapter, config: SessionConfig) -> (Live, Arc<dyn HarnessSession>, NodeId) {
-    let live = app.library().create(&config.session_id).unwrap();
-    let running = adapter.start(config, live.writer.clone()).await.unwrap();
-    let step = plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref()).unwrap();
-    (live, Arc::from(running), step)
+pub struct Plan {
+    pub id: &'static str,
+    pub app: Application,
+    pub adapter: ScriptedAdapter,
+    pub data: TempDir,
+}
+
+impl Plan {
+    pub fn new(key: u8, id: &'static str) -> Self {
+        let (data, app, adapter) = scripted(key);
+        Self { id, app, adapter, data }
+    }
+
+    #[track_caller]
+    pub fn assert_executed(&self, text: &str) {
+        let dom = self.app.snapshot(self.id).unwrap();
+        let mut prompts = dom.iter().filter(|n| n.is_user_message());
+        assert!(prompts.next().unwrap().text.ends_with(&format!("\n\n{text}")));
+        assert!(prompts.next().is_none());
+    }
+
+    pub fn restore_on_selection(&self, writer: &Arc<SessionWriter>, message: NodeId) -> Arc<AtomicUsize> {
+        let restore = writer.clone();
+        let selections = Arc::new(AtomicUsize::new(0));
+        let count = selections.clone();
+        self.app.configure_session_services(self.data.path().into(), Arc::new(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 { restore.commit(Draft::set_text(message, "A3")).unwrap(); }
+            (Arc::new(|_, _| Box::pin(async { Ok("reviewed".into()) })), None)
+        }));
+        selections
+    }
+
+    pub fn config(&self, mode: Option<SessionMode>) -> SessionConfig {
+        plan_config(&self.data, self.id, mode)
+    }
+
+    pub async fn start(&self, mode: Option<SessionMode>) -> (History, Feed, Arc<dyn HarnessSession>) {
+        let feed = self.app.subscribe();
+        let running = self.app.start("scripted", self.config(mode)).await.unwrap();
+        (self.history(), feed, running)
+    }
+
+    pub async fn seed(&self, mode: Option<SessionMode>) -> (History, Arc<dyn HarnessSession>, NodeId) {
+        let config = SessionConfig { app_plan: true, ..self.config(mode) };
+        let live = self.app.library().create(self.id).unwrap();
+        let running = self.adapter.start(config, live.writer.clone()).await.unwrap();
+        let step = plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref()).unwrap();
+        (History::new(live.writer), Arc::from(running), step)
+    }
+
+    pub fn history(&self) -> History {
+        History::new(self.app.library().live(self.id).unwrap().writer)
+    }
+
+    pub fn bind(&self, session: Arc<dyn HarnessSession>) {
+        self.app.bind(self.id, session).unwrap();
+    }
+
+    pub async fn rebind(&self, running: &Arc<dyn HarnessSession>, config: SessionConfig) {
+        self.app.retire(self.id, running).unwrap().await.unwrap();
+        self.app.resume(self.id, config).await.unwrap();
+    }
 }
 
 pub async fn observe<T>(feed: &mut Feed, inspect: impl Fn() -> Option<T>) -> T {
@@ -90,18 +129,24 @@ pub async fn through(feed: &mut Feed, expected: u64) {
     journal(feed, |seq| seq == expected).await;
 }
 
-pub struct History<W = Arc<SessionWriter>> {
-    pub writer: W,
+pub struct History {
+    pub writer: Arc<SessionWriter>,
     pub root: NodeId,
 }
 
-impl<W: AsRef<SessionWriter>> History<W> {
-    pub fn new(writer: W) -> Self {
-        Self { root: writer.as_ref().with_dom(|dom| dom.root().unwrap().id), writer }
+impl History {
+    pub fn new(writer: Arc<SessionWriter>) -> Self {
+        Self { root: writer.with_dom(|dom| dom.root().unwrap().id), writer }
     }
 
+    pub async fn drain(&self, feed: &mut Feed) {
+        let boundary = self.writer.seq();
+        journal(feed, |seq| seq >= boundary).await;
+    }
+
+    #[track_caller]
     pub fn commit(&self, draft: Draft) -> Patch {
-        self.writer.as_ref().commit(draft).unwrap()
+        self.writer.commit(draft).unwrap()
     }
 
     pub fn insert_turn(&self, status: TurnStatus) -> Patch {
