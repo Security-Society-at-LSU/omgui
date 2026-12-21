@@ -12,7 +12,7 @@ fn names(parts: &[Part]) -> Vec<&str> {
 fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
     let slide = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:p="urn:p" xmlns:a="urn:a"><p:cSld><a:t xml:space="preserve"> Q&amp;A  </a:t><a:t> </a:t><a:off x="1"  y="2"/><a:e></a:e></p:cSld></p:sld>"#;
-    let pptx = zip_parts(&[
+    let pptx = zip_parts([
         ("[Content_Types].xml", b"<Types/>".to_vec()),
         ("_rels/.rels", rels(&[("rId1", "officeDocument", "ppt/presentation.xml")])),
         ("ppt/presentation.xml", format!(r#"<p:presentation xmlns:p="urn:p" {R}><p:sldIdLst><p:sldId id="256" r:id="rId3"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#).into_bytes()),
@@ -60,7 +60,7 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
     assert_eq!(part_text(Format::Pptx, &pptx, "ppt/media/image1.png").unwrap_err().code, Errc::InvalidArgument);
     assert_eq!(part_text(Format::Pptx, &pptx, "ppt/slides/slide9.xml").unwrap_err().code, Errc::NotFound);
 
-    let docx = zip_parts(&[
+    let docx = zip_parts([
         ("_rels/.rels", rels(&[("rId1", "officeDocument", "word/document.xml")])),
         ("word/styles.xml", b"<s/>".to_vec()),
         ("word/_rels/document.xml.rels", rels(&[])),
@@ -72,7 +72,7 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
     assert_eq!(part_for_page(Format::Docx, &docx, 3).as_deref(), Some("word/document.xml"));
     assert_eq!(page_for_part(Format::Docx, &docx, "word/document.xml"), Some(0));
 
-    let xlsx = zip_parts(&[
+    let xlsx = zip_parts([
         ("_rels/.rels", rels(&[("rId1", "officeDocument", "xl/workbook.xml")])),
         ("xl/workbook.xml", format!(r#"<workbook {R}><sheets><sheet name="B" sheetId="2" r:id="rId2"/><sheet name="C" sheetId="3" r:id="rId3"/><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#).into_bytes()),
         ("xl/_rels/workbook.xml.rels", rels(&[("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "worksheets/sheet2.xml"),
@@ -89,12 +89,16 @@ fn ooxml_parts_are_ordered_paged_and_pretty_printed() {
     assert_eq!(part_for_page(Format::Xlsx, &xlsx, 2), None);
 
     let huge = format!("<w:document xmlns:w=\"urn:w\"><w:t>{}</w:t></w:document>", "x".repeat(MAX_TEXT));
-    let docx = zip_parts(&[("word/document.xml", huge.into_bytes())]);
+    assert_oversized_part(huge);
+    assert!(!has_source(Format::Png) && has_source(Format::Pdf));
+    assert_eq!(parts(Format::Png, b"").unwrap_err().code, Errc::InvalidArgument);
+}
+
+fn assert_oversized_part(xml: String) {
+    let docx = zip_parts([("word/document.xml", xml.into_bytes())]);
     let error = part_text(Format::Docx, &docx, "word/document.xml").unwrap_err();
     assert_eq!(error.code, Errc::InvalidArgument);
     assert!(error.message.contains("8 MiB"), "{error}", error = error.message);
-    assert!(!has_source(Format::Png) && has_source(Format::Pdf));
-    assert_eq!(parts(Format::Png, b"").unwrap_err().code, Errc::InvalidArgument);
 }
 
 #[test]
@@ -105,10 +109,7 @@ fn pretty_printing_deep_nesting_is_bounded() {
     let xml = format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
     let out = pretty_xml(&xml).unwrap();
     assert!(out.len() <= MAX_TEXT + 2 * n + 8, "{}", out.len());
-    let docx = zip_parts(&[("word/document.xml", xml.into_bytes())]);
-    let error = part_text(Format::Docx, &docx, "word/document.xml").unwrap_err();
-    assert_eq!(error.code, Errc::InvalidArgument);
-    assert!(error.message.contains("8 MiB"), "{error}", error = error.message);
+    assert_oversized_part(xml);
 }
 
 pub(crate) fn tiny_pdf() -> Vec<u8> {

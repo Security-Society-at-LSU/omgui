@@ -38,17 +38,18 @@ fn shape_states_groups_and_gradients_apply() {
     let opts = RenderOpts::default();
     let (pres, slide) = deck(vec![shape(1, xf(10.0, 10.0, 20.0, 20.0), Fill::Solid(RED), None)]);
     let none = |_: u32, _: usize| None;
-    let base = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &none).unwrap();
+    let draw = |state: ShapeState| render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| state, &none).unwrap();
+    let base = draw(ShapeState::default());
     assert_eq!(base.pixel(20, 20), Some([255, 0, 0, 255]));
-    let moved = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState { offset: (100.0, 0.0), ..ShapeState::default() }, &none).unwrap();
+    let moved = draw(ShapeState { offset: (100.0, 0.0), ..ShapeState::default() });
     assert_eq!((moved.pixel(20, 20), moved.pixel(120, 20)), (Some([255, 255, 255, 255]), Some([255, 0, 0, 255])));
-    let faded = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState { opacity: 0.5, ..ShapeState::default() }, &none).unwrap();
+    let faded = draw(ShapeState { opacity: 0.5, ..ShapeState::default() });
     let [r, g, _, _] = faded.pixel(20, 20).unwrap();
     assert!(r == 255 && (120..=135).contains(&g), "{g}");
-    let big = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState { scale: (2.0, 2.0), ..ShapeState::default() }, &none).unwrap();
+    let big = draw(ShapeState { scale: (2.0, 2.0), ..ShapeState::default() });
     assert_eq!(big.pixel(2, 2), Some([255, 0, 0, 255]));
     let reveal = Some(Reveal { progress: 0.5, from: (-1.0, 0.0) });
-    let wiped = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState { reveal, ..ShapeState::default() }, &none).unwrap();
+    let wiped = draw(ShapeState { reveal, ..ShapeState::default() });
     assert_eq!((wiped.pixel(12, 20), wiped.pixel(27, 20)), (Some([255, 0, 0, 255]), Some([255, 255, 255, 255])));
     let child = shape(2, xf(0.0, 0.0, 20.0, 20.0), Fill::Solid(RED), None);
     let group = Element { id: 3, kind: ElementKind::Group(vec![child]), xfrm: Xfrm { flip_h: true, ..xf(0.0, 0.0, 100.0, 20.0) }, ..shape(3, xf(0.0, 0.0, 0.0, 0.0), Fill::Solid(RED), None) };
@@ -77,13 +78,13 @@ fn text_boxes_follow_layout_and_paragraph_states() {
     assert!((boxes[0].x - 30.0).abs() < 0.01 && (boxes[0].y - 15.0).abs() < 0.01 && (boxes[0].width - 36.0).abs() < 0.01);
     assert!((boxes[1].y - 35.0).abs() < 0.01);
     let opts = RenderOpts::default();
-    let para = |_: u32, i: usize| (i == 1).then(|| ShapeState { visible: false, ..ShapeState::default() });
-    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &para).unwrap();
-    let ink = |y0: u32, y1: u32| (y0..y1).any(|y| (30..70).any(|x| page.pixel(x, y).is_some_and(|p| p[0] < 128)));
-    assert!(ink(15, 35) && !ink(36, 55));
+    let second = |state: ShapeState| {
+        render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &|_, i| (i == 1).then_some(state)).unwrap()
+    };
+    let page = second(ShapeState { visible: false, ..ShapeState::default() });
+    assert!(page.has_ink(30..70, 15..35) && !page.has_ink(30..70, 36..55));
 
-    let shifted = |_: u32, i: usize| (i == 1).then(|| ShapeState { offset: (50.0, 0.0), ..ShapeState::default() });
-    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &shifted).unwrap();
-    let ink = |x: u32, y: u32| (x..x + 36).any(|i| (y..y + 19).any(|j| page.pixel(i, j).is_some_and(|p| p[0] < 128)));
+    let page = second(ShapeState { offset: (50.0, 0.0), ..ShapeState::default() });
+    let ink = |x: u32, y: u32| page.has_ink(x..x + 36, y..y + 19);
     assert!(ink(30, 15) && !ink(80, 15) && !ink(30, 36) && ink(80, 36));
 }

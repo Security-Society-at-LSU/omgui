@@ -1,10 +1,12 @@
 use std::io::{Cursor, Write};
 
-pub(crate) fn zip_parts(parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
+pub(in crate::docs) type ZipPart = (&'static str, Vec<u8>);
+
+pub(in crate::docs) fn zip_parts(parts: impl IntoIterator<Item = ZipPart>) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in parts {
-        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(data).unwrap();
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
     }
     zip.finish().unwrap().into_inner()
 }

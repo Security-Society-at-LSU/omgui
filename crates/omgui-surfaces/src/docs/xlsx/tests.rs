@@ -80,7 +80,7 @@ fn a_workbook_round_trips_to_sheets_cells_and_a_grid() {
     let size = PageSize { width: ROW_HEADER_WIDTH + 5.0 * COLUMN_WIDTH, height: 5.0 * ROW_HEIGHT };
     assert_eq!(doc.page_size(1).unwrap(), size);
     let image = doc.render_page(1, 1.0, &Fonts::none()).unwrap();
-    let dark = |x: u32, y: u32| (y..y + 18).any(|py| (x..x + 62).any(|px| image.pixel(px, py).is_some_and(|p| p[0] < 128)));
+    let dark = |x: u32, y: u32| image.has_ink(x..x + 62, y..y + 18);
     assert!(!dark(41, 21) && dark(233, 61));
     assert_ne!(image.pixel(ROW_HEADER_WIDTH as u32 + 3, 3), Some([255; 4]));
     assert_eq!(doc.render_page(2, 1.0, &Fonts::none()).unwrap_err().code, Errc::InvalidArgument);

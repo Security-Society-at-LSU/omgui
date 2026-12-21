@@ -9,21 +9,29 @@ fn para(text: &str) -> docx_rs::Paragraph {
     docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_text(text))
 }
 
-#[test]
-fn body_typography_changes_layout_without_changing_headings() {
-    let cell = TableCell::new().add_paragraph(para("table text"));
-    let mut source = Docx::new()
+fn document() -> Docx {
+    Docx::new()
         .page_size(8000, 10000)
         .page_margin(PageMargin::new().top(1440).left(1440).right(1440).bottom(1440))
         .add_style(Style::new("Heading1", StyleType::Paragraph).name("heading 1"))
+}
+
+fn pack(doc: Docx) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    doc.build().pack(&mut bytes).unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn body_typography_changes_layout_without_changing_headings() {
+    let cell = TableCell::new().add_paragraph(para("table text"));
+    let mut source = document()
         .add_paragraph(para("Heading").style("Heading1"))
         .add_table(docx_rs::Table::new(vec![TableRow::new(vec![cell])]));
     for _ in 0..25 {
         source = source.add_paragraph(para("Body text with enough words to wrap at a larger size."));
     }
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    source.build().pack(&mut bytes).unwrap();
-    let doc = DocxDoc::parse(bytes.get_ref()).unwrap();
+    let doc = DocxDoc::parse(&pack(source)).unwrap();
     let mut opts = RenderOpts::default();
     opts.typography.body = 24.0;
     let pages = layout(&doc.outline, doc.page, doc.margins, &Fonts::none(), opts.typography.body);
@@ -40,10 +48,7 @@ static DOCUMENT: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
     };
     let item = |text: &str, l: usize| para(text).numbering(NumberingId::new(2), IndentLevel::new(l));
     let cell = |text: &str| TableCell::new().add_paragraph(para(text));
-    let docx = Docx::new()
-        .page_size(8000, 10000)
-        .page_margin(PageMargin::new().top(1440).left(1440).right(1440).bottom(1440))
-        .add_style(Style::new("Heading1", StyleType::Paragraph).name("heading 1"))
+    let docx = document()
         .add_style(Style::new("Base", StyleType::Paragraph).bold().underline("single"))
         .add_style(Style::new("Custom", StyleType::Paragraph).name("heading 2").based_on("Base").italic())
         .add_abstract_numbering(
@@ -52,8 +57,7 @@ static DOCUMENT: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
         .add_numbering(Numbering::new(2, 5))
         .add_paragraph(para("Intro").style("Heading1"))
         .add_paragraph(
-            docx_rs::Paragraph::new()
-                .add_run(docx_rs::Run::new().add_text("plain "))
+            para("plain ")
                 .add_run(docx_rs::Run::new().add_text("strong").bold())
                 .add_run(docx_rs::Run::new().add_text(" em").italic().underline("single").add_tab().add_text("x")),
         )
@@ -64,9 +68,7 @@ static DOCUMENT: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
         .add_paragraph(para("Details").style("Custom").page_break_before(true))
         .add_paragraph(docx_rs::Paragraph::new().add_run(docx_rs::Run::new().add_break(BreakType::Page)))
         .add_paragraph(para("Deep").style("Heading3"));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    docx.build().pack(&mut bytes).unwrap();
-    bytes.into_inner()
+    pack(docx)
 });
 
 proptest! {
@@ -105,8 +107,7 @@ fn a_document_round_trips_to_outline_text_pages_and_pixels() {
     assert_eq!((doc.page_count(), doc.page_size(0).unwrap()), (3, PageSize { width: 400.0, height: 500.0 }));
     let image = doc.render_page(0, 2.0, &Fonts::none()).unwrap();
     assert_eq!((image.width, image.height), (800, 1000));
-    let dark = |x0: u32, y0: u32, x1, y1| (y0..y1).any(|y| (x0..x1).any(|x| image.pixel(x, y).is_some_and(|p| p[0] < 128)));
-    assert!(dark(144, 144, 344, 210) && !dark(0, 0, 800, 140) && !dark(0, 0, 140, 1000));
+    assert!(image.has_ink(144..344, 144..210) && !image.has_ink(0..800, 0..140) && !image.has_ink(0..140, 0..1000));
     assert_eq!(doc.render_page(3, 1.0, &Fonts::none()).unwrap_err().code, omgui_util_api::error::Errc::InvalidArgument);
     assert_eq!(DocxDoc::parse(b"not a zip").unwrap_err().code, omgui_util_api::error::Errc::Parse);
 }
