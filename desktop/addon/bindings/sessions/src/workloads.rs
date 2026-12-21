@@ -7,7 +7,7 @@ use napi::{Error, Result, Status};
 use napi_derive::napi;
 use crate::SessionHandle;
 use omgui_harness_api::SessionState;
-use omgui_core_api::{CallStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus, attr};
+use omgui_core_api::{CallStatus, Dom, ElementKind, MessageStatus, TurnStatus, attr};
 use omgui_session::rewind::recovery_block;
 use omgui_util_api::LockExt;
 use omgui_id::random_hex;
@@ -193,18 +193,8 @@ fn clean_title(dom: &Dom, session_id: &str) -> Option<String> {
     omgui_core_api::session::title(dom).filter(|title| title != session_id)
 }
 
-fn newest_first<'a>(dom: &'a Dom, node: &'a Node) -> impl Iterator<Item = &'a Node> {
-    node.children
-        .iter()
-        .rev()
-        .filter_map(|id| dom.get(*id))
-}
-
 fn dom_activity(dom: &Dom) -> (GroupStatus, String) {
-    let Some(turn) = dom
-        .root()
-        .and_then(|root| newest_first(dom, root).find(|node| node.kind == ElementKind::Turn))
-    else {
+    let Some(turn) = crate::latest_turn(dom) else {
         return (GroupStatus::Idle, "Idle".into());
     };
     match turn.str_attr(attr::STATUS).and_then(TurnStatus::parse) {
@@ -212,7 +202,7 @@ fn dom_activity(dom: &Dom) -> (GroupStatus, String) {
         Some(TurnStatus::Waiting) => return (GroupStatus::Waiting, "Waiting for input".into()),
         _ => return (GroupStatus::Idle, "Idle".into()),
     }
-    let label = newest_first(dom, turn).find_map(|node| match node.kind {
+    let label = turn.children.iter().rev().filter_map(|id| dom.get(*id)).find_map(|node| match node.kind {
         ElementKind::Call
             if node.str_attr(attr::STATUS).and_then(CallStatus::parse)
                 == Some(CallStatus::Running) =>
@@ -229,11 +219,7 @@ fn dom_activity(dom: &Dom) -> (GroupStatus, String) {
             if node.str_attr(attr::STATUS).and_then(MessageStatus::parse)
                 == Some(MessageStatus::Streaming) =>
         {
-            Some(if node.is_thinking() {
-                THINKING_LABEL.to_owned()
-            } else {
-                WORKING_LABEL.to_owned()
-            })
+            Some(if node.is_thinking() { THINKING_LABEL } else { WORKING_LABEL }.to_owned())
         }
         _ => None,
     });
@@ -474,10 +460,8 @@ pub(crate) async fn process_manager_snapshot(data_dir: String) -> Result<String>
 pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String) -> Result<()> {
     let id = parse_group_id(&group_id)?;
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease
-        .app()
-        .cloned()
-        .ok_or_else(|| Error::from_reason("No active workspace sessions are running"))?;
+    let app = lease.app().ok_or_else(|| Error::from_reason("No active workspace sessions are running"))?;
+    let running_app = app.clone();
     let (session_id, binding) = blocking(move || {
         let snapshot = omgui_workload::snapshot();
         let group = active_group_from_snapshot(&snapshot, id)?;
@@ -495,23 +479,18 @@ pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String
                 "Multiple workload groups share this session; interrupt it from chat or stop a specific group",
             ));
         }
-        if let Ok(dom) = app.snapshot(session_id)
+        if let Ok(dom) = running_app.snapshot(session_id)
             && recovery_block(&dom).ok().flatten().is_some()
         {
             return Err(Error::from_reason(
                 "Resolve the pending recovery on this session before interrupting",
             ));
         }
-        let binding = app
-            .binding(session_id)
-            .ok_or_else(|| crate::not_running(session_id))?;
+        let binding = running_app.binding(session_id).ok_or_else(|| crate::not_running(session_id))?;
         Ok((session_id.clone(), binding))
     })
     .await?;
-    let running_app = lease
-        .app()
-        .ok_or_else(|| Error::from_reason("No active workspace sessions are running"))?;
-    running_app
+    app
         .interrupt_bound(&session_id, &binding)
         .await
         .map_err(|error| operation_error("Interrupt workload", error))
@@ -646,7 +625,6 @@ mod tests {
     use omgui_napi::test_host::with_workspace;
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
-    use omgui_core_api::Value as Attr;
     use omgui_workload::{
         PressureReadings, PressureSignals, PressureThresholds, PressureTransition,
     };
@@ -788,52 +766,37 @@ mod tests {
         }).await;
     }
 
+    fn usage(tasks: u64, memory: u64, cpu_usec: u64) -> Usage {
+        Usage { tasks, memory, resident: memory / 2, cpu_usec, ..Usage::default() }
+    }
+
+    fn group(id: u64, owner: Owner, usage: Usage) -> Group {
+        Group { id, owner, usage, paused: false }
+    }
+
+    fn session(title: Option<&str>, state: SessionState, status: GroupStatus, detail: &str) -> SessionMeta {
+        SessionMeta {
+            title: title.map(str::to_owned),
+            live_state: Some(state),
+            dom_status: Some((status, detail.into())),
+            ..SessionMeta::default()
+        }
+    }
+
     #[test]
     fn maps_snapshot_groups_labels_controls_and_sorted_order() {
+        let job = Usage {
+            memory_throttles: 1,
+            #[cfg(windows)]
+            memory_limit_hits: 2,
+            ..usage(3, 4096, 100_000)
+        };
+        let mut terminal = group(20, Owner::Terminal { id: 4, label: "repo".into() }, usage(1, 1024, 50_000));
+        terminal.paused = true;
         let groups = vec![
-            Group {
-                id: 30,
-                owner: Owner::Job("MCP: git".into()),
-                usage: Usage {
-                    tasks: 3,
-                    memory: 4096,
-                    resident: 2048,
-                    cpu_usec: 100_000,
-                    task_limit_hits: 0,
-                    memory_throttles: 1,
-                    #[cfg(windows)]
-                    memory_limit_hits: 2,
-                    oom_kills: 0,
-                },
-                paused: false,
-            },
-            Group {
-                id: 10,
-                owner: Owner::Session("s1".into()),
-                usage: Usage {
-                    tasks: 2,
-                    memory: 8192,
-                    resident: 4096,
-                    cpu_usec: 500_000,
-                    ..Usage::default()
-                },
-                paused: false,
-            },
-            Group {
-                id: 20,
-                owner: Owner::Terminal {
-                    id: 4,
-                    label: "repo".into(),
-                },
-                usage: Usage {
-                    tasks: 1,
-                    memory: 1024,
-                    resident: 512,
-                    cpu_usec: 50_000,
-                    ..Usage::default()
-                },
-                paused: true,
-            },
+            group(30, Owner::Job("MCP: git".into()), job),
+            group(10, Owner::Session("s1".into()), usage(2, 8192, 500_000)),
+            terminal,
         ];
         let snapshot = Snapshot {
             protection: Protection::Active(Limits {
@@ -843,28 +806,15 @@ mod tests {
                 cpu_percent: 400,
             }),
             total: Usage {
-                tasks: 6,
-                memory: 13312,
-                resident: 6656,
-                cpu_usec: 650_000,
-                task_limit_hits: 0,
-                memory_throttles: 1,
+                memory_throttles: job.memory_throttles,
                 #[cfg(windows)]
-                memory_limit_hits: 2,
-                oom_kills: 0,
+                memory_limit_hits: job.memory_limit_hits,
+                ..usage(6, 13312, 650_000)
             },
             groups,
         };
-        let mut sessions = HashMap::new();
-        sessions.insert(
-            "s1".into(),
-            SessionMeta {
-                title: Some("Fix parser".into()),
-                live_state: Some(SessionState::Running),
-                dom_status: Some((GroupStatus::Working, "cargo test…".into())),
-                ..SessionMeta::default()
-            },
-        );
+        let active = session(Some("Fix parser"), SessionState::Running, GroupStatus::Working, "cargo test…");
+        let sessions = HashMap::from([("s1".into(), active)]);
         let report = build_report(
             2_500,
             1_700_000_002_500,
@@ -879,6 +829,9 @@ mod tests {
             "limits": {"tasks": 8192, "memoryHigh": 10_000_000, "memoryMax": 12_000_000, "cpuPercent": 400}
         }));
         assert_eq!(wire["total"]["cpuUsec"], 650_000);
+        assert_eq!(wire["total"]["resident"], 6656);
+        assert_eq!(wire["groups"][0]["usage"]["memory"], 8192);
+        assert_eq!(wire["groups"][1]["usage"]["tasks"], 1);
         let usage = &wire["groups"][2]["usage"];
         assert_eq!(usage["memoryThrottles"], 1);
         assert_eq!(usage.get("memoryLimitHits").and_then(serde_json::Value::as_u64), cfg!(windows).then_some(2));
@@ -912,33 +865,14 @@ mod tests {
     fn duplicate_session_groups_and_rewind_blocks_disable_scoped_interrupt() {
         let groups = [(1, "dup"), (2, "dup"), (3, "blocked")]
             .into_iter()
-            .map(|(id, session)| Group {
-                id,
-                owner: Owner::Session(session.into()),
-                usage: Usage { tasks: 1, ..Usage::default() },
-                paused: false,
-            })
+            .map(|(id, session)| group(id, Owner::Session(session.into()), usage(1, 0, 0)))
             .collect();
-        let mut sessions = HashMap::new();
-        sessions.insert(
-            "dup".into(),
-            SessionMeta {
-                title: None,
-                live_state: Some(SessionState::Running),
-                dom_status: Some((GroupStatus::Working, "Working…".into())),
-                ..SessionMeta::default()
-            },
-        );
-        sessions.insert(
-            "blocked".into(),
-            SessionMeta {
-                title: Some("Rewinding".into()),
-                live_state: Some(SessionState::Idle),
-                rewind_blocked: true,
-                dom_status: Some((GroupStatus::Idle, "Idle".into())),
-                ..SessionMeta::default()
-            },
-        );
+        let mut blocked = session(Some("Rewinding"), SessionState::Idle, GroupStatus::Idle, "Idle");
+        blocked.rewind_blocked = true;
+        let sessions = HashMap::from([
+            ("dup".into(), session(None, SessionState::Running, GroupStatus::Working, "Working…")),
+            ("blocked".into(), blocked),
+        ]);
         let snapshot = Snapshot {
             protection: Protection::Active(Limits::default()),
             total: Usage::default(),
@@ -962,19 +896,7 @@ mod tests {
     fn derives_session_title_and_activity_from_dom() {
         let sink = MemorySink::new();
         let w = DomWriter::new(&sink).at(1);
-        let root = w
-            .insert(
-                omgui_core_api::DOCUMENT,
-                ElementKind::Session,
-                [
-                    (attr::ID, Attr::from("s-dom")),
-                    (attr::HARNESS, "omp".into()),
-                    (attr::NODE, "local".into()),
-                    (attr::CREATED, 1i64.into()),
-                ],
-                "",
-            )
-            .unwrap();
+        let root = crate::test_root(&w, "s-dom", "omp", "local");
         let turn = w
             .insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")
             .unwrap();

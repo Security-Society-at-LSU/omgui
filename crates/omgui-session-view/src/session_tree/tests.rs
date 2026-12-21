@@ -118,4 +118,16 @@ fn project_session_tree_marks_current_path_and_turn_ids() {
     assert!(snap.rows[2].is_current && snap.rows[2].on_path);
     assert_eq!(snap.rows[3].kind, SessionTreeRowKind::Turn);
     assert_eq!(snap.rows[3].turn_node_id, Some(20));
+    assert!(!snap.rows[3].has_children);
+    assert!(snap.rows[2].has_children);
+}
+
+#[test]
+fn forks_at_different_revisions_of_one_turn_share_a_single_marker() {
+    let family = vec![
+        info("root", None, &[(10, 1, "one"), (20, 5, "two")]),
+        info("later", Some(("root", 4)), &[]),
+        info("earlier", Some(("root", 2)), &[]),
+    ];
+    assert_eq!(outline(family, "root"), ["S root*", "  T one", "  F one", "    S earlier", "    S later", "  T two"]);
 }

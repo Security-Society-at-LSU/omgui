@@ -52,8 +52,7 @@ impl Stream {
     pub fn start(writer: &SessionWriter) -> (Dom, Self) {
         let (dom, subscription) = writer.subscribe(Policy::every_patch(256));
         let root = dom.root();
-        let turn = root.and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last())
-            .filter(|turn| turn.is_open_turn());
+        let turn = crate::latest_turn(&dom).filter(|turn| turn.is_open_turn());
         let tail_turn = turn.filter(|turn| root.and_then(|r| r.children.last()) == Some(&turn.id)).map(|t| t.id);
         let message = turn.and_then(|turn| {
             let last = dom.children_of_kind(turn.id, ElementKind::Message).last()?;

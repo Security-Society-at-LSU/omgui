@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use omgui_session::library::Library;
 use omgui_harness_api::Attachment;
-use omgui_core_api::{Dom, ElementKind, Node, Role, Value, attr, schema::native_attr};
+use omgui_core_api::{Node, Value, schema::native_attr};
 use omgui_fs::sync_dir;
 
 pub const MAX_IMAGES: u32 = 8;
@@ -60,19 +60,9 @@ pub(crate) fn keys(node: &Node) -> Option<&[Value]> {
 }
 
 pub fn recorded(library: &Library, session: &str, key: &str) -> Option<bool> {
-    if let Some(live) = library.live(session) {
-        return Some(live.writer.with_dom(|dom| recorded_in_dom(dom, session, key)));
-    }
-    library.load(session).ok().map(|dom| recorded_in_dom(&dom, session, key))
-}
-
-fn recorded_in_dom(dom: &Dom, session: &str, key: &str) -> bool {
-    dom.root().and_then(|root| root.str_attr(attr::ID)) == Some(session)
-        && dom.iter().any(|node| {
-            node.kind == ElementKind::Message
-                && node.str_attr(attr::ROLE) == Some(Role::User.as_str())
-                && keys(node).is_some_and(|keys| keys.iter().any(|entry| entry.as_str() == Some(key)))
-        })
+    crate::recorded_attachment(library, session, |node| {
+        keys(node).is_some_and(|keys| keys.iter().any(|entry| entry.as_str() == Some(key)))
+    })
 }
 
 pub fn read(data_dir: &Path, session: &str, key: &str) -> io::Result<Vec<u8>> {

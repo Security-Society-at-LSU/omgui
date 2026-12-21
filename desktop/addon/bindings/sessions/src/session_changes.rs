@@ -86,8 +86,7 @@ impl Changes {
 async fn watch_session_changes(data_dir: String, cursor: Option<String>, wait_ms: u32) -> Result<String> {
     let feed = {
         let lease = Lease::acquire(data_dir).await?;
-        let changes = lease.state().resource::<Changes>();
-        let mut current = changes.observer.locked();
+        let mut current = lease.changes.observer.locked();
         let observer = current.get_or_insert_with(|| Observer::new(lease.data_dir()));
         if let Some(app) = lease.app() { observer.attach(app); }
         Arc::clone(&observer.feed)
@@ -344,6 +343,7 @@ async fn observe(root: PathBuf, feed: Arc<Feed>, mut attach: oneshot::Receiver<b
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use omgui_core_api::{ElementKind, TurnStatus, attr, writer::DomWriter};
 
     fn library(dir: &Path) -> Arc<Library> {
         omgui_app_node::local_test_sessions(dir.to_str().unwrap()).library().clone()
@@ -355,16 +355,11 @@ mod tests {
 
     #[tokio::test]
     async fn streams_only_visible_assistant_text_until_a_correction_or_gap() {
-        use omgui_core_api::writer::DomWriter;
-        use omgui_core_api::{ElementKind, TurnStatus, Value as Attr, attr};
-
         let dir = tempfile::tempdir().unwrap();
         let library = library(dir.path());
         let writer = library.create("s").unwrap().writer;
         let w = DomWriter::new(&*writer).at(1);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, Attr::from("s")), (attr::HARNESS, "omp".into()), (attr::NODE, "fixture".into()), (attr::CREATED, 1i64.into()),
-        ], "").unwrap();
+        let root = crate::test_root(&w, "s", "omp", "fixture");
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         let feed = Feed::new();
         let start = || {
@@ -447,18 +442,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_delegated_tab_and_parent_stream_independently() {
-        use omgui_core_api::writer::DomWriter;
-        use omgui_core_api::{ElementKind, TurnStatus, Value as Attr, attr};
-
         let dir = tempfile::tempdir().unwrap();
         let library = library(dir.path());
         let feed = Feed::new();
         let start = |id: &str| {
             let writer = library.create(id).unwrap().writer;
             let w = DomWriter::new(&*writer).at(1);
-            let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-                (attr::ID, Attr::from(id)), (attr::HARNESS, "omp".into()), (attr::NODE, "fixture".into()), (attr::CREATED, 1i64.into()),
-            ], "").unwrap();
+            let root = crate::test_root(&w, id, "omp", "fixture");
             let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
             let (snapshot, token) = feed.subscribe(&library, id, true).unwrap();
             let message = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::STATUS, "streaming")], id).unwrap();

@@ -17,26 +17,6 @@ pub enum AgentPresence {
     Asleep,
 }
 
-impl AgentPresence {
-    pub const ALL: [Self; 3] = [Self::Live, Self::Idle, Self::Asleep];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Live => "Live",
-            Self::Idle => "Idle",
-            Self::Asleep => "Asleep",
-        }
-    }
-
-    pub const fn empty_label(self) -> &'static str {
-        match self {
-            Self::Live => "No live agents",
-            Self::Idle => "No idle agents",
-            Self::Asleep => "No asleep agents",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildSessionState {
     Busy,
@@ -257,14 +237,6 @@ pub fn jobs(dom: &Dom, kind: JobKind) -> impl Iterator<Item = &Node> {
     dom.iter().filter(move |n| job_kind(n) == Some(kind))
 }
 
-pub fn running_jobs(dom: &Dom, kind: JobKind) -> impl Iterator<Item = &Node> {
-    dom.iter().filter(move |job| {
-        running_job(job)
-            && job.str_attr(attr::KIND) == Some(kind.as_str())
-            && !job_detached(job)
-    })
-}
-
 pub fn recent_jobs(dom: &Dom, kind: JobKind) -> Vec<&Node> {
     let mut v: Vec<_> = jobs(dom, kind).collect();
     v.reverse();
@@ -321,19 +293,6 @@ pub fn resolve_agent_presence(
     }
 }
 
-pub fn order_agents_for_presence<'a>(
-    agents: &[(&'a Node, AgentPresence)],
-    presence: AgentPresence,
-) -> Vec<(&'a Node, bool)> {
-    let mut shown: Vec<_> = agents
-        .iter()
-        .filter(|(_, p)| *p == presence)
-        .map(|&(job, p)| (job, p == AgentPresence::Live))
-        .collect();
-    shown.sort_by_key(|&(job, live)| !live || job.bool_attr(attr::WAITING_FOR_INPUT) == Some(true));
-    shown
-}
-
 pub fn clip_text(s: &str, max: usize) -> Option<String> {
     s.char_indices().nth(max).map(|(i, _)| format!("{}…", &s[..i]))
 }
@@ -349,14 +308,6 @@ pub fn format_duration(ms: i64) -> String {
         1_000..60_000 => format!("{}s", ms / 1000),
         60_000..3_600_000 => format!("{}m {}s", ms / 60_000, ms % 60_000 / 1000),
         _ => format!("{}h {}m", ms / 3_600_000, ms % 3_600_000 / 60_000),
-    }
-}
-
-pub fn format_count(n: i64) -> String {
-    match n.unsigned_abs() {
-        ..1_000 => n.to_string(),
-        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
-        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
     }
 }
 
@@ -423,11 +374,12 @@ pub fn agent_activity_text(job: &Node, details: Option<&RunDetails>) -> Option<S
 }
 
 pub fn parent_call_tool<'a>(dom: &'a Dom, job: &Node) -> Option<&'a str> {
-    job.int_attr(attr::CALL)
-        .and_then(|id| u64::try_from(id).ok())
-        .and_then(|id| dom.get(NodeId(id)))
-        .filter(|n| n.kind == ElementKind::Call)
-        .and_then(|n| attr_of(n, attr::TOOL))
+    attr_of(linked_call(dom, job)?, attr::TOOL)
+}
+
+pub fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
+    let id = NodeId(node.int_attr(attr::CALL)?.try_into().ok()?);
+    dom.get(id).filter(|call| call.kind == ElementKind::Call)
 }
 
 pub fn parent_agent_label<'a>(dom: &'a Dom, job: &Node, has_details: bool) -> Option<&'a str> {
@@ -443,26 +395,6 @@ pub fn parent_agent_label<'a>(dom: &'a Dom, job: &Node, has_details: bool) -> Op
         })
         .max_by_key(|n| n.id)
         .map(job_label)
-}
-
-pub fn has_agent_details(dom: &Dom, job: &Node, details: Option<&RunDetails>, usage: Option<&Node>) -> bool {
-    details.is_some()
-        || usage.is_some()
-        || parent_call_tool(dom, job).is_some()
-        || transcript_ref(job).is_some()
-        || [
-            attr::ID,
-            attr::AGENT,
-            attr::MODEL,
-            attr::CURRENT_TOOL,
-            attr::CONTEXT_TOKENS,
-            attr::CONTEXT_WINDOW,
-            attr::WAITING_FOR_INPUT,
-            attr::EXIT_CODE,
-            attr::TRUNCATED,
-        ]
-        .into_iter()
-        .any(|key| job.attr(key).is_some())
 }
 
 #[derive(Default)]
@@ -551,10 +483,6 @@ pub fn project_agent_details(
     now_ms: i64,
 ) -> Option<AgentDetailsView> {
     let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
-    if !has_agent_details(dom, job, details, usage) {
-        return None;
-    }
-
     let mut sections = Vec::new();
     let mut identity = SectionBuilder::default();
     identity.field("Run ID", attr_of(job, attr::ID));
@@ -835,8 +763,7 @@ pub fn project_session_activity(
                 can_stop: !detached && can_stop_job(job),
                 output: job.text.clone(),
                 output_preview: output_preview(&job.text),
-                full_output: job.int_attr(attr::CALL).and_then(|id| u64::try_from(id).ok())
-                    .and_then(|id| dom.get(NodeId(id))).and_then(|call| full_output_ref(dom, call)),
+                full_output: linked_call(dom, job).and_then(|call| full_output_ref(dom, call)),
             }
         })
         .collect();

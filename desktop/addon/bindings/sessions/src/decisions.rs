@@ -70,9 +70,7 @@ impl<'a> Pending<'a> {
         if let Some(input) = self.node.str_attr("x-claude-decision-input") {
             append("Tool arguments:\n", Some(input));
         } else {
-            let call = self.node.int_attr(attr::CALL)
-                .and_then(|id| dom.get(NodeId(id.try_into().ok()?)))
-                .filter(|node| node.kind == ElementKind::Call)
+            let call = omgui_session_view::session_activity::linked_call(dom, self.node)
                 .or_else(|| dom.ancestors(self.node.id).find(|node| node.kind == ElementKind::Call));
             if let Some(call) = call {
                 for input in dom.children_of_kind(call.id, ElementKind::Input) {

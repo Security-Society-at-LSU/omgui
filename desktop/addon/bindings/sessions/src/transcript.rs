@@ -15,6 +15,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 
 use crate::{sent_files, sent_images};
+use omgui_session_view::session_activity::{clip_text, linked_call as explicit_call};
 
 pub fn project(dom: &Dom) -> Value {
     project_transcript(dom, false)
@@ -75,11 +76,7 @@ fn project_transcript(dom: &Dom, include_compactions: bool) -> Value {
     if let Some((_, _, kind, detail)) = current_activity {
         let mut activity = serde_json::json!({ "kind": kind });
         if let Some(detail) = detail.and_then(summary_line) {
-            let mut chars = detail.chars();
-            let mut preview: String = chars.by_ref().take(160).collect();
-            if chars.next().is_some() {
-                preview.push('…');
-            }
+            let preview = clip_text(detail, 160).unwrap_or_else(|| detail.to_owned());
             activity["detail"] = Value::String(preview);
         }
         view.insert("composerActivity".into(), activity);
@@ -213,9 +210,7 @@ impl<'a> ApprovalLookup<'a> {
 }
 
 fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
-    let call = |id| dom.get(id).filter(|node| node.kind == ElementKind::Call);
-    node.int_attr(attr::CALL).and_then(|id| call(NodeId(id.try_into().ok()?)))
-        .or_else(|| call(node.parent))
+    explicit_call(dom, node).or_else(|| dom.get(node.parent).filter(|n| n.kind == ElementKind::Call))
 }
 
 fn collect_approvals<'a>(dom: &'a Dom) -> ApprovalLookup<'a> {
@@ -679,9 +674,7 @@ fn is_shell(node: &Node) -> bool { node.str_attr(attr::KIND).and_then(JobKind::p
 
 fn mirrors_shell_call(dom: &Dom, job: &Node) -> bool {
     if !is_shell(job) { return false }
-    if let Some(call) = job.int_attr(attr::CALL) {
-        return u64::try_from(call).ok().and_then(|id| dom.get(NodeId(id))).is_some_and(|node| node.kind == ElementKind::Call);
-    }
+    if job.int_attr(attr::CALL).is_some() { return explicit_call(dom, job).is_some(); }
     if dom.get(job.parent).is_some_and(|parent| parent.kind == ElementKind::Call) { return true }
     if dom.root().and_then(|root| root.str_attr(attr::HARNESS)) != Some("omp") { return false }
     job.str_attr(attr::ID).is_some_and(|id| dom.children_of_kind(job.parent, ElementKind::Call).any(|call| call.str_attr(attr::CALL_ID) == Some(id)))
@@ -745,10 +738,7 @@ mod tests {
 
     fn session_fixture(harness: &str) -> (MemorySink, NodeId) {
         let sink = MemorySink::new();
-        let writer = DomWriter::new(&sink).at(1);
-        let root = writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, Attr::from("local")), (attr::HARNESS, harness.into()), (attr::NODE, "fixture".into()), (attr::CREATED, 1i64.into()),
-        ], "").unwrap();
+        let root = crate::test_root(&DomWriter::new(&sink).at(1), "local", harness, "fixture");
         (sink, root)
     }
 

@@ -15,6 +15,31 @@ use omgui_napi::{self as workspace, blocking, operation_error, validate_session_
 use serde_json::Value;
 use session_changes::Changes;
 
+use omgui_core_api::{Dom, ElementKind, Node, attr};
+use omgui_session::library::Library;
+
+fn recorded_attachment(library: &Library, session: &str, references: impl Fn(&Node) -> bool) -> Option<bool> {
+    let recorded = |dom: &Dom| {
+        dom.root().and_then(|root| root.str_attr(attr::ID)) == Some(session)
+            && dom.iter().any(|node| node.is_user_message() && references(node))
+    };
+    match library.live(session) {
+        Some(live) => Some(live.writer.with_dom(recorded)),
+        None => library.load(session).ok().map(|dom| recorded(&dom)),
+    }
+}
+
+fn latest_turn(dom: &Dom) -> Option<&Node> {
+    dom.root()?.children.iter().rev().filter_map(|id| dom.get(*id)).find(|node| node.kind == ElementKind::Turn)
+}
+
+#[cfg(test)]
+fn test_root(writer: &omgui_core_api::writer::DomWriter<'_>, id: &str, harness: &str, node: &str) -> omgui_core_api::NodeId {
+    writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+        (attr::ID, omgui_core_api::Value::from(id)), (attr::HARNESS, harness.into()), (attr::NODE, node.into()), (attr::CREATED, 1i64.into()),
+    ], "").unwrap()
+}
+
 pub type SessionHandle = Arc<dyn omgui_session::services::Sessions>;
 type OpenHistory = fn(&workspace::Lease) -> Result<Option<SessionHandle>>;
 static OPEN_HISTORY: OnceLock<OpenHistory> = OnceLock::new();
@@ -104,7 +129,7 @@ pub async fn transcript(data_dir: String, id: String) -> Result<String> {
             projected["commands"] = commands;
         }
         if binding.as_ref().is_some_and(|binding| binding.state() == omgui_harness_api::SessionState::Running)
-            && let Some(turn) = dom.root().and_then(|root| dom.children_of_kind(root.id, omgui_core_api::ElementKind::Turn).last())
+            && let Some(turn) = latest_turn(&dom)
                 .filter(|turn| turn.str_attr(omgui_core_api::attr::STATUS) == Some(omgui_core_api::TurnStatus::Running.as_str()))
         {
             projected["activeTurn"] = Value::String(turn.id.0.to_string());
