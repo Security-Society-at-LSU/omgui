@@ -184,6 +184,14 @@ fn shell_job_references_its_tool_call() {
     assert_eq!(job.attr(attr::CALL), Some(&Value::from(call.id)));
 }
 
+fn select(mapper: &mut Mapper, sink: &MemorySink, id: &str, title: &str, options: &[&str]) -> NodeId {
+    let event = Incoming::from_json(json!({
+        "type": "extension_ui_request", "id": id, "method": "select", "title": title, "options": options,
+    }));
+    mapper.apply(Input::Frame(event), &DomWriter::new(sink)).unwrap();
+    mapper.open.decisions[id]
+}
+
 #[test]
 fn tool_approval_links_only_an_exact_unique_running_call() {
     let (sink, mut mapper) = setup();
@@ -191,12 +199,8 @@ fn tool_approval_links_only_an_exact_unique_running_call() {
     mapper.tool_start(&w, "first", "delegate", None, None).unwrap();
     let first = mapper.open.calls["first"];
     let approval = |mapper: &mut Mapper, id: &str, title: &str| {
-        let event = Incoming::from_json(json!({
-            "type": "extension_ui_request", "id": id, "method": "select", "title": title,
-            "options": ["Approve", "Deny"],
-        }));
-        mapper.apply(Input::Frame(event), &w).unwrap();
-        sink.with_dom(|dom| dom.get(mapper.open.decisions[id]).unwrap().attr(attr::CALL).cloned())
+        let node = select(mapper, &sink, id, title, &["Approve", "Deny"]);
+        sink.with_dom(|dom| dom.get(node).unwrap().attr(attr::CALL).cloned())
     };
     assert_eq!(approval(&mut mapper, "exact", "Allow tool: delegate\nArguments: {}"), Some(first.into()));
     assert_eq!(approval(&mut mapper, "wrong", "Allow tool: delegate_extra"), None);
@@ -215,8 +219,8 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
     let apply = |mapper: &mut Mapper, value: Json| mapper.apply(Input::Frame(Incoming::from_json(value)), &w).unwrap();
-    let decision = |mapper: &Mapper, id: &str| {
-        let node_id = mapper.open.decisions[id];
+    let decision = |mapper: &mut Mapper, id: &str, title: &str, options: &[&str]| {
+        let node_id = select(mapper, &sink, id, title, options);
         sink.with_dom(|dom| Decision::from_node(dom, dom.get(node_id).unwrap()).unwrap())
     };
 
@@ -224,11 +228,7 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
         &mut mapper,
         json!({"type":"tool_execution_start","toolCallId":"r1","toolName":"read","args":{"path":"/workspace/proj/src/main.rs","sel":"L10-L40"}}),
     );
-    apply(
-        &mut mapper,
-        json!({"type":"extension_ui_request","id":"d-read-1","method":"select","title":"Allow tool: read\nPath: /workspace/proj","options":["Approve Once","Approve read for this session","Deny"]}),
-    );
-    let d1 = decision(&mapper, "d-read-1");
+    let d1 = decision(&mut mapper, "d-read-1", "Allow tool: read\nPath: /workspace/proj", &["Approve Once","Approve read for this session","Deny"]);
     assert_eq!(d1.tool.as_deref(), Some("read"));
     assert_eq!(d1.target.as_deref(), Some("/workspace/proj/src/main.rs"));
     assert_eq!(d1.summary(), "read: /workspace/proj/src/main.rs", "the notification names the file, not the folder");
@@ -239,22 +239,14 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
         &mut mapper,
         json!({"type":"tool_execution_update","toolCallId":"r2","args":{"path":"/workspace/proj/Cargo.toml","offset":1,"limit":20}}),
     );
-    apply(
-        &mut mapper,
-        json!({"type":"extension_ui_request","id":"d-read-2","method":"select","title":"Allow tool: read\nFolder: /workspace/proj","options":["Approve","Deny"]}),
-    );
-    let d2 = decision(&mapper, "d-read-2");
+    let d2 = decision(&mut mapper, "d-read-2", "Allow tool: read\nFolder: /workspace/proj", &["Approve","Deny"]);
     assert_eq!(d2.target.as_deref(), Some("/workspace/proj/Cargo.toml"));
 
     apply(
         &mut mapper,
         json!({"type":"tool_execution_start","toolCallId":"s1","toolName":"surface_open_file","args":{"path":"/workspace/proj/out.pdf"}}),
     );
-    apply(
-        &mut mapper,
-        json!({"type":"extension_ui_request","id":"d-surface","method":"select","title":"Allow tool: surface_open_file","options":["Approve Once","Deny"]}),
-    );
-    let ds = decision(&mapper, "d-surface");
+    let ds = decision(&mut mapper, "d-surface", "Allow tool: surface_open_file", &["Approve Once","Deny"]);
     assert_eq!(ds.tool.as_deref(), Some("surface_open_file"));
     assert_eq!(ds.target.as_deref(), Some("/workspace/proj/out.pdf"));
 
@@ -262,114 +254,62 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
         &mut mapper,
         json!({"type":"tool_execution_start","toolCallId":"r3","toolName":"read","args":{"path":"/workspace/proj/secret.rs"}}),
     );
-    apply(
-        &mut mapper,
-        json!({"type":"extension_ui_request","id":"d-ambiguous","method":"select","title":"Allow tool: read\nPath: /workspace/proj","options":["Approve","Deny"]}),
-    );
-    let d_amb = decision(&mapper, "d-ambiguous");
+    let d_amb = decision(&mut mapper, "d-ambiguous", "Allow tool: read\nPath: /workspace/proj", &["Approve","Deny"]);
     assert_eq!((d_amb.tool, d_amb.target), (None, None));
 
     apply(&mut mapper, json!({"type":"tool_execution_end","toolCallId":"s1","result":"shown","isError":false}));
-    apply(
-        &mut mapper,
-        json!({"type":"extension_ui_request","id":"d-unlinked","method":"select","title":"Allow tool: surface_open_file","options":["Approve","Deny"]}),
-    );
-    let d_unlinked = decision(&mapper, "d-unlinked");
+    let d_unlinked = decision(&mut mapper, "d-unlinked", "Allow tool: surface_open_file", &["Approve","Deny"]);
     assert_eq!((d_unlinked.tool, d_unlinked.target), (None, None));
+}
+
+fn approval_checks() -> impl FnMut(&str, &str, &[&str], &str, Option<(&str, &str)>) {
+    let (sink, mut mapper) = setup();
+    move |id, title, labels, once, grant| {
+        let node = select(&mut mapper, &sink, id, title, labels);
+        let mut choices = vec![(answer::ALLOW_ONCE, once)];
+        if let Some((_, label)) = grant {
+            choices.push((answer::ALLOW_SESSION, label));
+        }
+        choices.push((answer::DENY, "Deny"));
+        sink.with_dom(|dom| {
+            let card = dom.get(node).unwrap();
+            let options = card.attr(attr::OPTIONS).unwrap().str_items().collect::<Vec<_>>();
+            assert_eq!(options, choices.iter().map(|(key, _)| *key).collect::<Vec<_>>(), "{id}");
+            assert_eq!(card.str_attr(attr::SESSION_SCOPE), grant.map(|(scope, _)| scope), "{id}");
+        });
+        for (key, label) in choices {
+            let answer = Answer { values: vec![key.into()], ..Answer::default() };
+            let reply = mapper.reply(node, &answer).unwrap();
+            assert_eq!(reply.response, UiResponse::Value { id: id.into(), value: label.into() }, "{id}: {key}");
+        }
+    }
 }
 
 #[test]
 fn cached_file_approvals_offer_a_remembered_session_choice() {
-    let (sink, mut mapper) = setup();
-    let w = DomWriter::new(&sink);
-    let ask = |mapper: &mut Mapper, id: &str, title: &str, options: Vec<&str>| {
-        let event = Incoming::from_json(json!({
-            "type": "extension_ui_request", "id": id, "method": "select", "title": title,
-            "options": options,
-        }));
-        mapper.apply(Input::Frame(event), &w).unwrap();
-        let node = mapper.open.decisions[id];
-        sink.with_dom(|dom| {
-            let card = dom.get(node).unwrap();
-            let options = card.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>();
-            (options, card.str_attr(attr::SESSION_SCOPE).map(str::to_owned))
-        })
-    };
-    let value = |mapper: &Mapper, id: &str| -> UiResponse {
-        let answer = Answer { values: vec![answer::ALLOW_SESSION.into()], ..Answer::default() };
-        mapper.reply(mapper.open.decisions[id], &answer).unwrap().response
-    };
-
-    let remembered = ask(&mut mapper, "cached", "Allow tool: read\nPath: /workspace/proj", vec![
+    let mut check = approval_checks();
+    let read = "Allow tool: read\nPath: /workspace/proj";
+    check("cached", read, &[
         "Approve Directory: /workspace/proj", "Always Approve Directory: /workspace/proj",
         "Approve File", "Always Approve File", "Approve Once", "Deny",
-    ]);
-    assert_eq!(remembered.0, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY], "the card offers the session grant");
-    assert_eq!(remembered.1.as_deref(), Some("file"), "the narrower file grant is what would be remembered");
-    assert_eq!(value(&mapper, "cached"), UiResponse::Value { id: "cached".into(), value: "Approve File".into() },
-        "the reply is omp's session-scoped grant label, not its global one");
-
-    let folder = ask(&mut mapper, "folder", "Allow tool: read\nPath: /workspace/proj", vec![
+    ], "Approve Once", Some(("file", "Approve File")));
+    check("folder", read, &[
         "Approve Directory: /workspace/proj", "Always Approve Directory: /workspace/proj", "Approve Once", "Deny",
-    ]);
-    assert_eq!(folder.0, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
-    assert_eq!(folder.1.as_deref(), Some("directory: /workspace/proj"), "the card names the folder it would remember");
-    assert_eq!(value(&mapper, "folder"), UiResponse::Value { id: "folder".into(), value: "Approve Directory: /workspace/proj".into() });
-
-    let tool = ask(&mut mapper, "tool", "Allow tool: bash\nCommand: pwd", vec!["Approve Once", "Approve bash for this session", "Deny"]);
-    assert_eq!(tool.0, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
-    assert_eq!(tool.1.as_deref(), Some("tool"));
-
-    let global = ask(&mut mapper, "global", "Allow tool: read", vec!["Approve Once", "Always Approve File", "Deny"]);
-    assert_eq!(global, (vec![answer::ALLOW_ONCE.to_owned(), answer::DENY.to_owned()], None));
-
-    let unknown = ask(&mut mapper, "unknown", "Allow tool: read", vec!["Approve Document", "Approve Once", "Deny"]);
-    assert_eq!((unknown.0, unknown.1), (vec![answer::ALLOW_ONCE.to_owned(), answer::DENY.to_owned()], None));
+    ], "Approve Once", Some(("directory: /workspace/proj", "Approve Directory: /workspace/proj")));
+    check("tool", "Allow tool: bash\nCommand: pwd", &["Approve Once", "Approve bash for this session", "Deny"],
+        "Approve Once", Some(("tool", "Approve bash for this session")));
+    check("global", "Allow tool: read", &["Approve Once", "Always Approve File", "Deny"], "Approve Once", None);
+    check("unknown", "Allow tool: read", &["Approve Document", "Approve Once", "Deny"], "Approve Once", None);
 }
 
 #[test]
 fn a_bare_approve_is_the_target_grant_only_when_approve_once_is_offered() {
-    let (sink, mut mapper) = setup();
-    let w = DomWriter::new(&sink);
-    let ask = |mapper: &mut Mapper, id: &str, title: &str, options: Vec<&str>| {
-        let event = Incoming::from_json(json!({
-            "type": "extension_ui_request", "id": id, "method": "select", "title": title,
-            "options": options,
-        }));
-        mapper.apply(Input::Frame(event), &w).unwrap();
-        let node = mapper.open.decisions[id];
-        sink.with_dom(|dom| {
-            let card = dom.get(node).unwrap();
-            let options = card.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>();
-            (options, card.str_attr(attr::SESSION_SCOPE).map(str::to_owned))
-        })
-    };
-    let reply = |mapper: &Mapper, id: &str, choice: &str| -> UiResponse {
-        let answer = Answer { values: vec![choice.into()], ..Answer::default() };
-        mapper.reply(mapper.open.decisions[id], &answer).unwrap().response
-    };
-
-    let full = ask(&mut mapper, "full", "Allow tool: read\nPath: /workspace/proj", vec![
-        "Approve File", "Approve Directory: src",
-        "Always Approve File", "Always Approve Directory: src",
-        "Approve Once", "Deny",
-    ]);
-    assert_eq!(full.0, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
-    assert_eq!(full.1.as_deref(), Some("file"));
-    assert_eq!(reply(&mapper, "full", answer::ALLOW_ONCE), UiResponse::Value { id: "full".into(), value: "Approve Once".into() },
-        "Allow once never sends a grant label");
-    assert_eq!(reply(&mapper, "full", answer::ALLOW_SESSION), UiResponse::Value { id: "full".into(), value: "Approve File".into() });
-
-    let target = ask(&mut mapper, "target", "Allow tool: read", vec!["Approve", "Always Approve", "Approve Once", "Deny"]);
-    assert_eq!(target.0, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
-    assert_eq!(target.1.as_deref(), Some("target"));
-    assert_eq!(reply(&mapper, "target", answer::ALLOW_ONCE), UiResponse::Value { id: "target".into(), value: "Approve Once".into() },
-        "the one-shot answer is `Approve Once`, not the bare grant label");
-    assert_eq!(reply(&mapper, "target", answer::ALLOW_SESSION), UiResponse::Value { id: "target".into(), value: "Approve".into() });
-
-    let plain = ask(&mut mapper, "plain", "Allow tool: bash", vec!["Approve", "Deny"]);
-    assert_eq!((plain.0, plain.1), (vec![answer::ALLOW_ONCE.to_owned(), answer::DENY.to_owned()], None));
-    assert_eq!(reply(&mapper, "plain", answer::ALLOW_ONCE), UiResponse::Value { id: "plain".into(), value: "Approve".into() });
+    let mut check = approval_checks();
+    check("full", "Allow tool: read\nPath: /workspace/proj", &[
+        "Approve File", "Approve Directory: src", "Always Approve File", "Always Approve Directory: src", "Approve Once", "Deny",
+    ], "Approve Once", Some(("file", "Approve File")));
+    check("target", "Allow tool: read", &["Approve", "Always Approve", "Approve Once", "Deny"], "Approve Once", Some(("target", "Approve")));
+    check("plain", "Allow tool: bash", &["Approve", "Deny"], "Approve", None);
 }
 
 #[test]
@@ -378,12 +318,7 @@ fn stopping_omp_settles_a_waiting_approval_with_a_reason() {
     let w = DomWriter::new(&sink);
     let args = json!({"path": "/workspace/proj/README.md"});
     mapper.tool_start(&w, "r1", "read", Some(&args), None).unwrap();
-    let event = json!({
-        "type": "extension_ui_request", "id": "d1", "method": "select",
-        "title": "Allow tool: read\nPath: /workspace/proj", "options": ["Approve Once", "Deny"],
-    });
-    mapper.apply(Input::Frame(Incoming::from_json(event)), &w).unwrap();
-    let decision = mapper.open.decisions["d1"];
+    let decision = select(&mut mapper, &sink, "d1", "Allow tool: read\nPath: /workspace/proj", &["Approve Once", "Deny"]);
 
     mapper.settle(&w).unwrap();
 

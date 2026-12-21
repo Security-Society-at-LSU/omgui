@@ -289,25 +289,20 @@ impl Mapper {
     }
 
     pub fn apply(&mut self, input: Input, w: &DomWriter) -> Result<Vec<Reply>> {
-        let reply = match input {
+        match input {
             Input::Sent { id, prompt } => {
                 self.pending = Some(PendingPrompt { id, prompt, first_target: None, later_targets: VecDeque::new() });
-                None
             }
-            Input::Frame(Incoming::Event(event)) => self.event(w, &event).map(|()| None)?,
-            Input::Frame(Incoming::Ui(request)) => match self.auto_reply(&request) {
-                Some(response) => Some(Reply { response, steer: None }),
-                None => self.ui(w, &request).map(|()| None)?,
-            },
-            Input::Frame(Incoming::Audio(_) | Incoming::Exited { .. }) => None,
-        };
-        Ok(reply.into_iter().collect())
-    }
-
-    pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
-        let reply = self.reply(decision, answer)?;
-        self.answered(w, decision, answer)?;
-        Ok(Some(reply))
+            Input::Frame(Incoming::Event(event)) => self.event(w, &event)?,
+            Input::Frame(Incoming::Ui(request)) => {
+                if request.is_dialog() && let Some(value) = self.open.typed.take() && let UiRequest::Input { id, .. } = request {
+                    return Ok(vec![Reply { response: UiResponse::Value { id, value }, steer: None }]);
+                }
+                self.ui(w, request)?;
+            }
+            Input::Frame(Incoming::Audio(_) | Incoming::Exited { .. }) => {}
+        }
+        Ok(Vec::new())
     }
 
     pub fn titled(mut self, titled: bool) -> Self {
@@ -955,9 +950,9 @@ impl Mapper {
         Ok(Some(job))
     }
 
-    fn ui(&mut self, w: &DomWriter, request: &UiRequest) -> Result<()> {
+    fn ui(&mut self, w: &DomWriter, request: UiRequest) -> Result<()> {
         if !request.is_dialog() {
-            return match request {
+            return match &request {
                 UiRequest::Cancel { target_id, .. } => match self.open.decisions.get(target_id).copied() {
                     Some(id) => {
                         self.open.requests.remove(&id);
@@ -968,18 +963,11 @@ impl Mapper {
                 },
                 UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", &json!({"level":notify_type,"message":message,"source":"extension"})),
                 UiRequest::SetStatus { status_key, status_text, .. } => {
-                    let key = format!("s:{status_key}");
-                    match status_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(text) => { self.status_items.insert(key, text.to_owned()); }
-                        None => { self.status_items.remove(&key); }
-                    }
-                    self.sync_status(w)
+                    self.set_status(w, format!("s:{status_key}"), status_text.as_deref().unwrap_or_default().trim().to_owned())
                 }
                 UiRequest::SetWidget { widget_key, widget_lines, .. } => {
-                    let key = format!("w:{widget_key}");
                     let joined = widget_lines.as_deref().unwrap_or_default().iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                    if joined.is_empty() { self.status_items.remove(&key); } else { self.status_items.insert(key, joined); }
-                    self.sync_status(w)
+                    self.set_status(w, format!("w:{widget_key}"), joined)
                 }
                 UiRequest::SetTitle { title, .. } => {
                     self.titled = true;
@@ -994,10 +982,10 @@ impl Mapper {
         let mut default_values: Vec<String> = Vec::new();
         let mut fields_schema: Option<String> = None;
         let mut session_scope: Option<String> = None;
-        let (kind, title, body, options, multi, timeout) = match request {
+        let (kind, title, body, options, multi, timeout) = match &request {
             UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match Approval::of(options) {
                 Some(approval) => {
-                    session_scope = approval.scope.as_ref().map(SessionScope::journal);
+                    session_scope = approval.scope();
                     (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title.clone(), approval.answers(), false, *timeout)
                 }
                 None => {
@@ -1048,7 +1036,7 @@ impl Mapper {
         }
         let node = self.insert(w, turn, K::Decision, attrs, body)?;
         self.open.decisions.insert(request.id().to_owned(), node);
-        self.open.requests.insert(node, request.clone());
+        self.open.requests.insert(node, request);
         self.ledger.wait(node);
         w.set(turn, attr::STATUS, TurnStatus::Waiting)
     }
@@ -1062,7 +1050,12 @@ impl Mapper {
         matching.next().is_none().then_some(call)
     }
 
-    fn sync_status(&self, w: &DomWriter) -> Result<()> {
+    fn set_status(&mut self, w: &DomWriter, key: String, value: String) -> Result<()> {
+        if value.is_empty() {
+            self.status_items.remove(&key);
+        } else {
+            self.status_items.insert(key, value);
+        }
         let text = self.status_items.values().map(String::as_str).collect::<Vec<_>>().join(" · ");
         if text.is_empty() { w.clear(self.session(), attr::STATUS) } else { w.set(self.session(), attr::STATUS, text.as_str()) }
     }
@@ -1096,7 +1089,9 @@ impl Mapper {
         let steer = reason.filter(|_| approval && first == Some(answer::DENY)).map(|reason| format!("I denied that tool call: {reason}"));
         Ok(Reply { response, steer })
     }
-    fn answered(&mut self, w: &DomWriter, id: NodeId, answer: &Answer) -> Result<()> {
+
+    pub fn answer(&mut self, id: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
+        let reply = self.reply(id, answer)?;
         w.answer(id, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.ledger.answered(id);
         self.turn().iter().try_for_each(|turn| w.set(*turn, attr::STATUS, TurnStatus::Running))?;
@@ -1108,14 +1103,7 @@ impl Mapper {
         {
             self.open.typed = Some(value.clone());
         }
-        Ok(())
-    }
-
-    fn auto_reply(&mut self, request: &UiRequest) -> Option<UiResponse> {
-        match (request, request.is_dialog().then(|| self.open.typed.take()).flatten()) {
-            (UiRequest::Input { id, .. }, Some(value)) => Some(UiResponse::Value { id: id.clone(), value }),
-            _ => None,
-        }
+        Ok(Some(reply))
     }
 
     pub fn acknowledge_prompt(&mut self, w: &DomWriter, id: &str, agent_invoked: Option<bool>) -> Result<()> {
@@ -1125,7 +1113,7 @@ impl Mapper {
         let Some(pending) = self.take_pending(id) else { return Ok(()) };
         let target = if agent_invoked == Some(true) { pending.target_for(true) } else { pending.first_target };
         let PendingPrompt { id, prompt, .. } = pending;
-        if let Some(target @ (PromptTarget::Start { .. } | PromptTarget::Steer { .. })) = target {
+        if let Some(target) = target.filter(|target| target.invokes_agent()) {
             let delivery = target.delivery();
             let turn = delivery.turn();
             self.journal_prompt(w, turn, &prompt, Some(target.index()))?;
@@ -1136,10 +1124,7 @@ impl Mapper {
                 self.delivered.insert(id, delivery);
             }
         } else {
-            let local_output = match target {
-                Some(PromptTarget::LocalOutput(turn)) => Some(turn),
-                _ => None,
-            };
+            let local_output = target.map(|target| target.delivery().turn());
             self.queued.push_back(QueuedPrompt { id, prompt, local_output });
         }
         Ok(())
@@ -1517,27 +1502,7 @@ fn ask_answers(questions: &[AskQuestion], values: &[String]) -> Option<Vec<AskAn
 struct Approval<'a> {
     once: &'a str,
     session: Option<&'a str>,
-    scope: Option<SessionScope<'a>>,
-    deny: &'a str,
     options: &'a [String],
-}
-
-enum SessionScope<'a> {
-    File,
-    Target,
-    Directory(&'a str),
-    Tool,
-}
-
-impl SessionScope<'_> {
-    fn journal(&self) -> String {
-        match self {
-            SessionScope::File => "file".to_owned(),
-            SessionScope::Target => "target".to_owned(),
-            SessionScope::Directory(label) => format!("directory: {label}"),
-            SessionScope::Tool => "tool".to_owned(),
-        }
-    }
 }
 
 impl<'a> Approval<'a> {
@@ -1546,21 +1511,27 @@ impl<'a> Approval<'a> {
         if deny != "Deny" {
             return None;
         }
-        let approve_once = rest.iter().find(|o| *o == "Approve Once");
-        let bare = rest.iter().find(|o| *o == "Approve");
-        let once = approve_once.or(bare)?;
-        let target = if approve_once.is_some() { bare } else { None };
-        let file = rest.iter().find(|o| o.as_str() == "Approve File");
-        let directory = rest.iter().find_map(|o| o.as_str().strip_prefix("Approve Directory: ").map(|label| (o, label)));
-        let tool = rest.iter().find(|o| o.starts_with("Approve ") && o.ends_with(" for this session"));
-        let (session, scope) = match (file, target, directory, tool) {
-            (Some(file), ..) => (Some(file.as_str()), Some(SessionScope::File)),
-            (None, Some(target), _, _) => (Some(target.as_str()), Some(SessionScope::Target)),
-            (None, None, Some((directory, label)), _) => (Some(directory.as_str()), Some(SessionScope::Directory(label))),
-            (None, None, None, Some(tool)) => (Some(tool.as_str()), Some(SessionScope::Tool)),
-            (None, None, None, None) => (None, None),
-        };
-        Some(Self { once, session, scope, deny, options })
+        let labels = rest.iter().map(String::as_str);
+        let once = labels.clone().find(|&s| s == "Approve Once");
+        let bare = labels.clone().find(|&s| s == "Approve");
+        let single_use = once.or(bare)?;
+        // A bare Approve grants the target only if a separate one-shot option exists.
+        let session = labels.clone().find(|&s| s == "Approve File")
+            .or(once.and(bare))
+            .or_else(|| labels.clone().find(|s| s.starts_with("Approve Directory: ")))
+            .or_else(|| labels.clone().find(|s| s.starts_with("Approve ") && s.ends_with(" for this session")));
+        Some(Self { once: single_use, session, options })
+    }
+
+    fn scope(&self) -> Option<String> {
+        Some(match self.session? {
+            "Approve File" => "file".into(),
+            "Approve" => "target".into(),
+            label => match label.strip_prefix("Approve Directory: ") {
+                Some(path) => format!("directory: {path}"),
+                None => "tool".into(),
+            },
+        })
     }
 
     fn answers(&self) -> Vec<String> {
@@ -1572,7 +1543,7 @@ impl<'a> Approval<'a> {
         match answer {
             answer::ALLOW_ONCE => Some(self.once),
             answer::ALLOW_SESSION => self.session,
-            answer::DENY => Some(self.deny),
+            answer::DENY => Some("Deny"),
             other => self.options.iter().find(|o| *o == other).map(String::as_str),
         }
     }

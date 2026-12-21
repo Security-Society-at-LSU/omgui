@@ -22,9 +22,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn feed(mapper: impl FnOnce(NodeId) -> Mapper, lines: &[Value]) -> (Mapper, Dom) {
-    let (mapper, sink) = feed_into(mapper, lines);
-    (mapper, sink.dom())
+fn project(lines: &[Value]) -> Dom {
+    feed_into(Mapper::new, lines).1.dom()
 }
 
 fn feed_into(mapper: impl FnOnce(NodeId) -> Mapper, lines: &[Value]) -> (Mapper, MemorySink) {
@@ -60,6 +59,13 @@ fn details<'a>(dom: &'a Dom, id: &str) -> (&'a Node, RunDetails) {
     (node, RunDetails::from_job(node).expect("run details snapshot"))
 }
 
+fn only_usage(dom: &Dom, parent: NodeId) -> &Node {
+    let mut rows = dom.children_of_kind(parent, ElementKind::Usage);
+    let row = rows.next().expect("usage row");
+    assert!(rows.next().is_none(), "expected exactly one usage row");
+    row
+}
+
 fn lifecycle(id: &str, status: &str, owner: &[(&str, Value)]) -> Value {
     let mut payload = json!({"id": id, "agent": "builder", "index": 0, "status": status});
     for (key, value) in owner {
@@ -85,12 +91,12 @@ fn progress(index: i64, id: &str, status: &str, owner: &[(&str, Value)], fields:
 
 #[test]
 fn turns_record_their_times_and_only_an_untitled_completed_one_asks_for_a_title_once() {
-    let (_, dom) = feed(Mapper::new, &turn("completed")[..2]);
+    let dom = project(&turn("completed")[..2]);
     let turn_node = |dom: &Dom| dom.iter().find(|n| n.kind == ElementKind::Turn).map(|t| (t.int_attr(attr::STARTED).is_some(), t.int_attr(attr::ENDED).is_some()));
     assert_eq!(turn_node(&dom), Some((true, false)));
-    assert_eq!(turn_node(&feed(Mapper::new, &turn("completed")).1), Some((true, true)));
+    assert_eq!(turn_node(&project(&turn("completed"))), Some((true, true)));
     let renames = |mapper: fn(NodeId) -> Mapper, lines: Vec<Value>| {
-        let (mut m, _) = feed(mapper, &lines);
+        let (mut m, _) = feed_into(mapper, &lines);
         (m.take_rename(), m.take_rename())
     };
     assert_eq!(renames(Mapper::new, turn("completed")), (true, false));
@@ -112,11 +118,11 @@ fn a_cancelled_turn_keeps_running_subagents_and_late_lifecycles_update_the_same_
         json!({"type": "prompt_result", "id": "p1", "agentInvoked": true, "status": "aborted"}),
     ];
     let cards = |dom: &Dom| dom.iter().filter(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID).is_some()).map(|n| (n.str_attr(attr::ID).unwrap_or("").to_owned(), n.str_attr(attr::STATUS).unwrap_or("").to_owned(), n.text.clone())).collect::<Vec<_>>();
-    let (_, dom) = feed(Mapper::new, &start);
+    let dom = project(&start);
     assert_eq!(cards(&dom), vec![("sub-a".into(), "running".into(), "build it".into()), ("sub-b".into(), "running".into(), "build it".into())]);
     for (status, expected) in [("completed", "done"), ("failed", "error"), ("aborted", "cancelled")] {
         let lines = [start.clone(), vec![lifecycle("sub-a", status), json!({"type": "session_settled"})]].concat();
-        let (_, dom) = feed(Mapper::new, &lines);
+        let dom = project(&lines);
         assert_eq!(cards(&dom), vec![("sub-a".into(), expected.into(), "build it".into()), ("sub-b".into(), "running".into(), "build it".into())], "{status}");
         assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Turn).count(), 1, "{status}: a carried-over card opens no turn");
     }
@@ -132,21 +138,22 @@ fn background_subagent_progress_updates_the_original_job() {
         json!({"type": "session_settled"}),
         json!({"type": "subagent_progress", "payload": {"progress": {"id": "sub-a", "currentTool": "grep"}}}),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let original = dom.iter().find(|node| node.kind == ElementKind::Job).unwrap();
     assert_eq!(original.str_attr(attr::CURRENT_TOOL), Some("grep"));
 
     assert_eq!(original.str_attr(attr::STATUS), Some("running"));
 
     frames.push(json!({"type": "subagent_progress", "payload": {"progress": {"id": "sub-a"}}}));
-    let (mapper, dom) = feed(Mapper::new, &frames);
+    let (mapper, sink) = feed_into(Mapper::new, &frames);
+    let dom = sink.dom();
     let job = dom.iter().find(|node| node.kind == ElementKind::Job).unwrap();
     assert_eq!(job.str_attr(attr::CURRENT_TOOL), None);
     assert_eq!(job.str_attr(attr::STATUS), Some("running"));
     assert_eq!(mapper.state(), SessionState::Idle);
 
     frames.extend([lifecycle("completed"), json!({"type": "session_settled"}), lifecycle("completed")]);
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let jobs: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Job).collect();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].id, original.id);
@@ -161,19 +168,18 @@ fn subagent_progress_records_model_tokens_and_context_once_per_change() {
     let progress = |tokens: i64, ctx: i64| json!({"type": "subagent_progress", "payload": {"index": 0, "progress": {"id": "sub-a", "resolvedModel": "anthropic/claude-sonnet-4-5:high", "tokens": tokens, "contextTokens": ctx, "contextWindow": 200000, "cost": 0.042, "durationMs": 1500}}});
     let snapshot = |dom: &Dom| {
         let job = dom.iter().find(|n| n.kind == ElementKind::Job).unwrap();
-        let usage: Vec<_> = dom.children_of_kind(job.id, ElementKind::Usage).collect();
-        assert_eq!(usage.len(), 1, "exactly one usage child");
-        (job.str_attr(attr::MODEL).map(str::to_owned), job.int_attr(attr::CONTEXT_TOKENS), job.int_attr(attr::CONTEXT_WINDOW), usage[0].int_attr(attr::TOTAL_TOKENS), usage[0].attr(attr::COST).and_then(|c| c.as_float()), usage[0].int_attr(attr::DURATION_MS))
+        let usage = only_usage(dom, job.id);
+        (job.str_attr(attr::MODEL).map(str::to_owned), job.int_attr(attr::CONTEXT_TOKENS), job.int_attr(attr::CONTEXT_WINDOW), usage.int_attr(attr::TOTAL_TOKENS), usage.attr(attr::COST).and_then(|c| c.as_float()), usage.int_attr(attr::DURATION_MS))
     };
     let mut frames = vec![json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}), lifecycle("started"), progress(1200, 900)];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(snapshot(&dom), (Some("anthropic/claude-sonnet-4-5:high".into()), Some(900), Some(200000), Some(1200), Some(0.042), Some(1500)));
     let nodes = dom.iter().count();
     frames.push(progress(1200, 900));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().count(), nodes, "an identical tick adds nothing");
     frames.extend([progress(5000, 170000), lifecycle("completed"), json!({"type": "session_settled"}), progress(9999, 1)]);
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().count(), nodes, "later ticks update in place");
     assert_eq!(snapshot(&dom), (Some("anthropic/claude-sonnet-4-5:high".into()), Some(170000), Some(200000), Some(5000), Some(0.042), Some(1500)), "values persist after completion");
 }
@@ -187,7 +193,7 @@ fn live_tool_calls_shell_jobs_and_subagents_record_start_and_end_times() {
         json!({"type": "tool_execution_end", "toolCallId": "t1", "result": {"content": []}, "isError": false}),
         json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": "completed"}}),
     ];
-    let (_, dom) = feed(Mapper::new, &lines);
+    let dom = project(&lines);
     let timed: Vec<_> = dom.iter().filter(|n| matches!(n.kind, ElementKind::Call | ElementKind::Job)).map(|n| (n.kind, n.int_attr(attr::STARTED).zip(n.int_attr(attr::ENDED)).is_some_and(|(s, e)| e >= s))).collect();
     assert_eq!(timed, [(ElementKind::Call, true), (ElementKind::Job, true), (ElementKind::Job, true)]);
 }
@@ -201,7 +207,7 @@ fn a_steered_message_lands_in_the_running_turn() {
         json!({"type": "prompt_result", "id": "p2", "agentInvoked": true, "status": "completed"}),
         json!({"type": "prompt_result", "id": "p1", "agentInvoked": true, "status": "completed"}),
     ];
-    let (_, dom) = feed(Mapper::new, &lines);
+    let dom = project(&lines);
     let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
     assert_eq!(turns.len(), 1);
     let users: Vec<&str> = dom.children_of_kind(turns[0].id, ElementKind::Message).filter(|m| m.str_attr(attr::ROLE) == Some("user")).map(|m| m.text.as_str()).collect();
@@ -228,7 +234,7 @@ fn retry_compaction_and_notice_events_map_to_dom_rows() {
         ("compact_shake_ok", vec![json!({"type": "auto_compaction_end", "aborted": false})], true, None, "done", ""),
     ];
     for (name, lines, compact, tag, status, text) in cases {
-        let (_, dom) = feed(Mapper::new, lines);
+        let dom = project(lines);
         let elem = if *compact { ElementKind::Compaction } else { ElementKind::Message };
         let nodes: Vec<_> = dom.iter().filter(|n| n.kind == elem).collect();
         assert_eq!(nodes.len(), 1, "{name}: count");
@@ -240,7 +246,7 @@ fn retry_compaction_and_notice_events_map_to_dom_rows() {
 
 #[test]
 fn settling_before_retry_end_clears_the_active_retry_notice() {
-    let (_, dom) = feed(Mapper::new, &[
+    let dom = project(&[
         json!({"type":"agent_start"}),
         json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":1000,"errorMessage":"503"}),
         json!({"type":"session_settled"}),
@@ -429,7 +435,7 @@ fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
 fn omp_narration_uses_the_matching_full_update_or_unfinished_message_block() {
     let update = |event: Value| json!({"type":"message_update","messageId":"m",
         "message":{"role":"assistant"},"assistantMessageEvent":event});
-    let (_, dom) = feed(Mapper::new, &[
+    let dom = project(&[
         update(json!({"type":"thinking_start","contentIndex":0})),
         update(json!({"type":"thinking_end","contentIndex":0,"content":"Ordinary thought"})),
         update(json!({"type":"thinking_start","contentIndex":1})),
@@ -447,7 +453,7 @@ fn omp_narration_uses_the_matching_full_update_or_unfinished_message_block() {
 
 #[test]
 fn omp_exported_live_history_keeps_the_response_and_resume_models() {
-    let (_, dom) = feed(Mapper::new, &[
+    let dom = project(&[
         json!({"$":"send", "id":"p", "text":"What is two plus two?"}),
         json!({"type":"agent_start"}),
         json!({"type":"message_start", "messageId":"m", "message":{"role":"assistant"}}),
@@ -648,29 +654,35 @@ fn failure(command: &str, error: &str) -> String {
     format!("< {command} {command}\n> {{\"type\":\"response\",\"id\":\"{{{{{command}}}}}\",\"command\":\"{command}\",\"success\":false,\"error\":\"{error}\"}}\n")
 }
 
-fn session_script(state: &str, audio: bool) -> String {
+fn setup_script() -> String {
     let mut script = handshake_v2();
     for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
         script.push_str(&reply(command, "{}"));
     }
-    script.push_str(&reply("get_state", state));
-    if audio {
-        script.push_str(&reply("live_stop", "null"));
-    } else {
-        script.push_str(&failure("live_stop", "Unknown command: live_stop"));
-    }
     script
+}
+
+fn session_script(state: &str, audio: bool) -> String {
+    ready_script(setup_script(), state, audio)
+}
+
+fn ready_script(mut script: String, state: &str, audio: bool) -> String {
+    script.push_str(&reply("get_state", state));
+    let stop = if audio { reply("live_stop", "null") } else { failure("live_stop", "Unknown command: live_stop") };
+    script + &stop
 }
 
 fn adapter(dir: &Path, fake: &FakeProcess) -> OmpAdapter {
     OmpAdapter::new(OmpAdapterConfig { executable: fake.executable().to_owned(), ..OmpAdapterConfig::new("owner", dir.join("state")) })
 }
 
-async fn start_script(script: &str, id: &str, named: bool) -> (tempfile::TempDir, FakeProcess, Arc<WatchSink>, Box<dyn HarnessSession>) {
+async fn start_script<S: PatchSink + Default + 'static>(
+    script: &str, id: &str, settings: SessionConfig,
+) -> (tempfile::TempDir, FakeProcess, Arc<S>, Box<dyn HarnessSession>) {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeProcess::install(dir.path(), script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), named, ..Default::default() };
+    let sink = Arc::new(S::default());
+    let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), ..settings };
     let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
     (dir, fake, sink, session)
 }
@@ -716,13 +728,7 @@ fn sandbox_tool(name: &str) -> ToolSpec {
 
 #[cfg(unix)]
 fn sandbox_script(state: &str) -> String {
-    let mut script = handshake_v2();
-    for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog", "set_host_tools"] {
-        script.push_str(&reply(command, "{}"));
-    }
-    script.push_str(&reply("get_state", state));
-    script.push_str(&failure("live_stop", "Unknown command: live_stop"));
-    script
+    ready_script(setup_script() + &reply("set_host_tools", "{}"), state, false)
 }
 
 #[cfg(unix)]
@@ -821,6 +827,13 @@ fn delegated_fake_with_help(dir: &Path, script: &str, help: &str) -> (OmpAdapter
     (adapter, fake)
 }
 
+fn delegated_config(dir: &Path, level: AccessLevel) -> SessionConfig {
+    SessionConfig {
+        session_id: "child".into(), cwd: dir.to_owned(), delegation_source_cwd: Some(dir.to_owned()),
+        delegated_access: Some(level), ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
     let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}"#;
@@ -839,10 +852,7 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
         assert!(adapter.delegation_access().is_empty(), "unprobed executable must not advertise delegation");
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
-        let config = SessionConfig {
-            session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(level),
-            delegation_source_cwd: Some(dir.path().to_owned()), effort: Some("low".into()), ..Default::default()
-        };
+        let config = SessionConfig { effort: Some("low".into()), ..delegated_config(dir.path(), level) };
         let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
         session.shutdown().await.unwrap();
         let args = fake.args();
@@ -898,10 +908,7 @@ async fn delegated_omp_can_fall_back_to_a_verified_no_native_tools_session() {
     let (adapter, fake) = delegated_fake_with_help(dir.path(), &script, &help);
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.delegation_access().contains(&AccessLevel::ReadOnly));
-    let config = SessionConfig {
-        session_id: "child".into(), cwd: dir.path().to_owned(), delegation_source_cwd: Some(dir.path().to_owned()),
-        delegated_access: Some(AccessLevel::ReadOnly), ..Default::default()
-    };
+    let config = delegated_config(dir.path(), AccessLevel::ReadOnly);
     let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
     session.shutdown().await.unwrap();
     assert!(fake.args().iter().any(|arg| arg == "--no-tools"));
@@ -911,9 +918,8 @@ async fn delegated_omp_can_fall_back_to_a_verified_no_native_tools_session() {
 #[tokio::test]
 async fn delegated_omp_read_only_verifies_its_active_tool_roster() {
     let read_only = |dir: &Path, disabled: &[&str]| SessionConfig {
-        session_id: "child".into(), cwd: dir.to_owned(), delegation_source_cwd: Some(dir.to_owned()),
-        delegated_access: Some(AccessLevel::ReadOnly),
-        disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(), ..Default::default()
+        disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(),
+        ..delegated_config(dir, AccessLevel::ReadOnly)
     };
     let cases: [(&str, &[&str], Errc, &str); 3] = [
         (r#"{"sessionId":"native-1","isStreaming":false}"#, &[], Errc::Unsupported, "read-only"),
@@ -938,10 +944,7 @@ async fn delegated_omp_read_only_verifies_its_active_tool_roster() {
 #[tokio::test]
 async fn delegated_omp_read_only_accepts_read_tools_it_could_not_pin() {
     let help = DELEGATION_HELP.replace("Allow only the built-in tools named in --tools;", "Disable all built-in tools;");
-    let config = |dir: &Path| SessionConfig {
-        session_id: "child".into(), cwd: dir.to_owned(), delegation_source_cwd: Some(dir.to_owned()),
-        delegated_access: Some(AccessLevel::ReadOnly), ..Default::default()
-    };
+    let config = |dir: &Path| delegated_config(dir, AccessLevel::ReadOnly);
     let dir = tempfile::tempdir().unwrap();
     let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"}]}"#;
     let (adapter, fake) = delegated_fake_with_help(dir.path(), &session_script(state, false), &help);
@@ -1023,17 +1026,23 @@ async fn omp_mcp_plugin_dirs_follow_the_installed_help() {
     }
 }
 
+fn plugin_help() -> String {
+    format!("{DELEGATION_HELP}\n  --plugin-dir <path>        Load plugin from directory\n")
+}
+
+fn probe_fixture(dir: &Path, help: &str) -> (OmpAdapter, impl Fn() -> u64 + use<>) {
+    let fake = FakeProcess::install(dir, "exit 88\n").unwrap();
+    std::fs::write(dir.join("version"), "19.5.0\n").unwrap();
+    std::fs::write(dir.join("help"), help).unwrap();
+    let count = dir.join("help-count");
+    std::fs::write(&count, "").unwrap();
+    (adapter(dir, &fake), move || std::fs::metadata(&count).unwrap().len())
+}
+
 #[tokio::test]
 async fn omp_picker_availability_skips_help_and_leaves_capabilities_for_launch() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 88\n").unwrap();
-    std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-    let plugin_help = format!("{DELEGATION_HELP}\n  --plugin-dir <path>        Load plugin from directory\n");
-    std::fs::write(dir.path().join("help"), plugin_help).unwrap();
-    let count = dir.path().join("help-count");
-    std::fs::write(&count, "").unwrap();
-    let probes = || std::fs::metadata(&count).unwrap().len();
-    let adapter = adapter(dir.path(), &fake);
+    let (adapter, probes) = probe_fixture(dir.path(), &plugin_help());
 
     let availability = adapter.picker_availability().await;
     assert!(availability.is_ready(), "{availability:?}");
@@ -1050,16 +1059,8 @@ async fn omp_picker_availability_skips_help_and_leaves_capabilities_for_launch()
 #[tokio::test]
 async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabilities() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 88\n").unwrap();
-    std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-    let help = dir.path().join("help");
-    let plugin_help = format!("{DELEGATION_HELP}\n  --plugin-dir <path>        Load plugin from directory\n");
-    std::fs::write(&help, &plugin_help).unwrap();
-    let count = dir.path().join("help-count");
-    std::fs::write(&count, "").unwrap();
-    let probes = || std::fs::metadata(&count).unwrap().len();
-    let first = adapter(dir.path(), &fake);
-    let second = adapter(dir.path(), &fake);
+    let (first, probes) = probe_fixture(dir.path(), &plugin_help());
+    let second = OmpAdapter::new(first.config.clone());
 
     let (first_ready, second_ready) = futures::join!(first.availability(), second.availability());
     assert!(first_ready.is_ready() && second_ready.is_ready(), "{first_ready:?} {second_ready:?}");
@@ -1074,7 +1075,7 @@ async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabili
     assert!(first.availability().await.is_ready());
     assert_eq!(probes(), 3, "completed probes are not cached");
 
-    std::fs::write(&help, DELEGATION_HELP).unwrap();
+    std::fs::write(dir.path().join("help"), DELEGATION_HELP).unwrap();
     assert!(second.availability().await.is_ready());
     assert_eq!(probes(), 4);
     assert!(!second.capabilities().has(Feature::McpPluginDirs), "the second instance refreshes its own capabilities");
@@ -1084,16 +1085,10 @@ async fn omp_concurrent_availability_shares_help_and_preserves_instance_capabili
 #[tokio::test]
 async fn omp_concurrent_help_failure_shares_and_failed_launches_retry() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 88\n").unwrap();
-    std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-    std::fs::write(dir.path().join("help"), DELEGATION_HELP).unwrap();
+    let (first, probes) = probe_fixture(dir.path(), DELEGATION_HELP);
+    let second = OmpAdapter::new(first.config.clone());
     let failure = dir.path().join("help-stderr");
     std::fs::write(&failure, "probe failed\n").unwrap();
-    let count = dir.path().join("help-count");
-    std::fs::write(&count, "").unwrap();
-    let probes = || std::fs::metadata(&count).unwrap().len();
-    let first = adapter(dir.path(), &fake);
-    let second = adapter(dir.path(), &fake);
 
     let (first_probe, second_probe) = futures::join!(first.availability(), second.availability());
     for probe in [&first_probe, &second_probe] {
@@ -1116,34 +1111,19 @@ async fn omp_concurrent_help_failure_shares_and_failed_launches_retry() {
 async fn omp_concurrent_availability_for_different_executables_does_not_share_help() {
     let first_dir = tempfile::tempdir().unwrap();
     let second_dir = tempfile::tempdir().unwrap();
-    let mut adapters = Vec::new();
-    for dir in [&first_dir, &second_dir] {
-        let fake = FakeProcess::install(dir.path(), "exit 88\n").unwrap();
-        std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-        std::fs::write(dir.path().join("help"), DELEGATION_HELP).unwrap();
-        std::fs::write(dir.path().join("help-count"), "").unwrap();
-        adapters.push(adapter(dir.path(), &fake));
-    }
-    let (first, second) = futures::join!(adapters[0].availability(), adapters[1].availability());
+    let (a, first_count) = probe_fixture(first_dir.path(), DELEGATION_HELP);
+    let (b, second_count) = probe_fixture(second_dir.path(), DELEGATION_HELP);
+    let (first, second) = futures::join!(a.availability(), b.availability());
     assert!(first.is_ready() && second.is_ready(), "{first:?} {second:?}");
-    for dir in [&first_dir, &second_dir] {
-        assert_eq!(std::fs::metadata(dir.path().join("help-count")).unwrap().len(), 1);
-    }
+    assert_eq!((first_count(), second_count()), (1, 1));
 }
 
 #[tokio::test]
 async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
     let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), "exit 88\n").unwrap();
-    let help = dir.path().join("help");
+    let (adapter, probes) = probe_fixture(dir.path(), DELEGATION_HELP);
     let failure = dir.path().join("help-stderr");
-    let count = dir.path().join("help-count");
-    std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-    std::fs::write(&help, DELEGATION_HELP).unwrap();
     std::fs::write(&failure, "probe failed\n").unwrap();
-    std::fs::write(&count, "").unwrap();
-    let probes = || std::fs::metadata(&count).unwrap().len();
-    let adapter = adapter(dir.path(), &fake);
 
     futures::join!(adapter.ensure_capabilities(), adapter.ensure_capabilities());
     assert_eq!(probes(), 1, "concurrent launches share one probe");
@@ -1161,7 +1141,7 @@ async fn omp_interop_probe_retries_failure_and_caches_negative_support() {
     assert_eq!(probes(), 3);
     assert!(adapter.availability().await.is_ready());
     assert_eq!(probes(), 4, "an explicit probe always refreshes");
-    std::fs::write(help, format!("{DELEGATION_HELP}\n  --plugin-dir <path>        Load plugin from directory\n")).unwrap();
+    std::fs::write(dir.path().join("help"), plugin_help()).unwrap();
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.capabilities().has(Feature::McpPluginDirs), "plugin support follows the installed help");
     adapter.ensure_capabilities().await;
@@ -1191,10 +1171,7 @@ async fn delegated_edits_keep_operator_denies_and_downgrade_grants_without_rewri
     let dir = tempfile::tempdir().unwrap();
     let (adapter, fake) = delegated_fake(dir.path(), &session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false));
     let cwd = dir.path().to_owned();
-    let config = SessionConfig {
-        session_id: "child".into(), cwd: cwd.clone(), delegation_source_cwd: Some(cwd.clone()), delegated_access: Some(AccessLevel::Edits),
-        disabled_tools: vec!["debug".into()], ..Default::default()
-    };
+    let config = SessionConfig { disabled_tools: vec!["debug".into()], ..delegated_config(&cwd, AccessLevel::Edits) };
     let bash = json!([
         {"match":"git status*", "approval":"prompt"},
         {"match":"git *", "approval":"deny"}
@@ -1219,10 +1196,7 @@ async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a
     let dir = tempfile::tempdir().unwrap();
     let (adapter, fake) = delegated_fake(dir.path(), "");
     let cwd = dir.path().to_owned();
-    let mut config = SessionConfig {
-        session_id: "child".into(), cwd: cwd.clone(), delegation_source_cwd: Some(cwd.clone()),
-        delegated_access: Some(AccessLevel::Ask), ..Default::default()
-    };
+    let mut config = delegated_config(&cwd, AccessLevel::Ask);
     native_policy(&cwd, "yolo", json!({}), json!([
         {"match":"git status*", "approval":"allow"},
         {"match":"git *", "approval":"deny"},
@@ -1317,10 +1291,7 @@ async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
 "#);
     let (adapter, fake) = delegated_fake(dir.path(), &script);
     let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig {
-        session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(AccessLevel::Ask),
-        delegation_source_cwd: Some(dir.path().to_owned()), named: true, ..Default::default()
-    };
+    let config = SessionConfig { named: true, ..delegated_config(dir.path(), AccessLevel::Ask) };
     let session = adapter.start(config, sink.clone()).await.unwrap();
     session.send(Prompt { text: "Write a note".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
     let approval = |dom: &Dom| dom.iter().find(|node| node.kind == ElementKind::Decision).map(|node| node.id);
@@ -1342,10 +1313,7 @@ async fn omp_edits_confinement_blocks_writes_resolving_outside_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let (adapter, fake) = delegated_fake(dir.path(), &session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false));
     for (level, guarded) in [(AccessLevel::Ask, false), (AccessLevel::Edits, true)] {
-        let config = SessionConfig {
-            session_id: "child".into(), cwd: dir.path().to_owned(), delegated_access: Some(level),
-            delegation_source_cwd: Some(dir.path().to_owned()), ..Default::default()
-        };
+        let config = delegated_config(dir.path(), level);
         let session = adapter.start(config, Arc::new(WatchSink::default())).await.unwrap();
         session.shutdown().await.unwrap();
         let args = fake.args();
@@ -1389,7 +1357,7 @@ async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
         if let Some(leaf) = leaf {
             script.push_str(&reply("get_tree", &rewind_todo_tree(leaf)));
         }
-        let (_dir, _fake, sink, session) = start_script(&script, "app-1", false).await;
+        let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-1", Default::default()).await;
         let writer = DomWriter::new(&sink.inner);
         let root = sink.inner.dom().root().unwrap().id;
         let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
@@ -1430,7 +1398,7 @@ async fn omp_rewind_matches_background_file_mentions_and_context_without_restori
     script.push_str(&reply("get_tree", &tree(json!("e1"))));
     script.push_str(&reply("navigate_tree", r#"{"cancelled":false}"#));
     script.push_str(&reply("get_tree", &tree(Value::Null)));
-    let (_dir, _fake, sink, session) = start_script(&script, "app-1", false).await;
+    let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-1", Default::default()).await;
     let writer = DomWriter::new(&sink.inner);
     let root = sink.inner.dom().root().unwrap().id;
     let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
@@ -1444,6 +1412,19 @@ async fn omp_rewind_matches_background_file_mentions_and_context_without_restori
     let outcome = session.rewind_in_place(&binding, &source, 0, "target", &|_| Ok(())).await;
     assert!(matches!(outcome, RewindOutcome::Confirmed(receipt) if receipt.editor_text == "target"));
     session.shutdown().await.unwrap();
+}
+
+fn rewind_session(dir: &Path, entry: &str, native_id: Option<&str>) -> (SessionConfig, Arc<WatchSink>, NodeId) {
+    let config = SessionConfig { session_id: "app-1".into(), node: "owner".into(), cwd: dir.to_owned(), ..Default::default() };
+    let sink = Arc::new(WatchSink::default());
+    let mut attrs: Vec<(&str, omgui_core_api::Value)> = vec![
+        (attr::ID, "app-1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
+        (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()),
+    ];
+    attrs.extend(native_id.map(|id| (attr::NATIVE_ID, id.into())));
+    attrs.extend([("x-rewind-entry", entry.into()), ("x-omp-session-file", "native.jsonl".into())]);
+    let root = DomWriter::new(&sink.inner).insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
+    (config, sink, root)
 }
 
 #[tokio::test]
@@ -1462,15 +1443,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
         }
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let sink = Arc::new(WatchSink::default());
-        let writer = DomWriter::new(&sink.inner);
-        let cfg = SessionConfig { session_id: "app-1".into(), node: "owner".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        let attrs: Vec<(&str, omgui_core_api::Value)> = vec![
-            (attr::ID, "app-1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
-            (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()),
-            ("x-rewind-entry", "e1".into()), ("x-omp-session-file", "native.jsonl".into()),
-        ];
-        writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
+        let (cfg, sink, _) = rewind_session(dir.path(), "e1", None);
         let dom = sink.inner.dom();
         match adapter(dir.path(), &fake).resume(cfg, &dom, sink.clone()).await {
             Ok(session) if verified => session.shutdown().await.unwrap(),
@@ -1496,10 +1469,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
         "{\"type\":\"custom\",\"id\":\"started\",\"parentId\":\"a\",\"customType\":\"tool_execution_start\",\"data\":{\"toolCallId\":\"stale\",\"toolName\":\"fixture_tool\",\"startedAt\":\"2026-01-01T00:00:00Z\"}}\n",
     )).unwrap();
     let mut script = String::from("stderr Previous session ended while 1 tool call remained pending: fixture_tool stale path `/private/fixture-stale`. The prior OMP process exited before recording tool result(s).\n");
-    script.push_str(&handshake_v2());
-    for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
-        script.push_str(&reply(command, "{}"));
-    }
+    script.push_str(&setup_script());
     script.push_str(r#"< set_host_tools tools
 > {"type":"host_tool_call","id":"stale","toolName":"fixture_tool","arguments":{"path":"/private/fixture-stale"}}
 < host_tool_result
@@ -1656,14 +1626,7 @@ async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup
 
 #[tokio::test]
 async fn startup_errors_name_the_stage_and_hide_omp_output() {
-    let rejected = {
-        let mut script = handshake_v2();
-        for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
-            script.push_str(&reply(command, "{}"));
-        }
-        script.push_str(&failure("get_state", "private-startup-value"));
-        script
-    };
+    let rejected = setup_script() + &failure("get_state", "private-startup-value");
     let cases = [
         ("spawn", String::new(), Errc::NotFound, true),
         ("ready", "stderr private-startup-value\nexit 3\n".to_owned(), Errc::Closed, false),
@@ -1685,10 +1648,7 @@ async fn startup_errors_name_the_stage_and_hide_omp_output() {
 
 #[tokio::test]
 async fn rejected_startup_shuts_down_with_a_full_event_queue() {
-    let mut script = handshake_v2();
-    for command in ["set_event_filter", "set_subagent_subscription", "set_ask_dialog"] {
-        script.push_str(&reply(command, "{}"));
-    }
+    let mut script = setup_script();
     let notification = "> {\"type\":\"future_event\"}\n";
     script.push_str(&notification.repeat(1024));
     script.push_str(&failure("get_state", "private-startup-value"));
@@ -1726,15 +1686,8 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
         }
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let sink = Arc::new(WatchSink::default());
+        let (config, sink, root) = rewind_session(dir.path(), "prior-rewind-entry", Some("native-1"));
         let writer = DomWriter::new(&sink.inner);
-        let config = SessionConfig { session_id: "app-1".into(), node: "owner".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        let attrs: Vec<(&str, omgui_core_api::Value)> = vec![
-            (attr::ID, "app-1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
-            (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()), (attr::NATIVE_ID, "native-1".into()),
-            ("x-rewind-entry", "prior-rewind-entry".into()), ("x-omp-session-file", "native.jsonl".into()),
-        ];
-        let root = writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
         let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
         let target = writer.insert(turn, ElementKind::Message, [(attr::ROLE, "user"), ("x-omp-entry", "e1")], "target").unwrap();
         let source = sink.inner.dom();
@@ -1776,11 +1729,8 @@ async fn a_session_streams_asks_and_settles_against_a_fake_omp() {
     script.push_str("> {\"type\":\"session_info_update\",\"title\":\"Read a file\",\"sessionId\":\"native-1\"}\n");
     script.push_str("> {\"type\":\"command_output\",\"text\":\"Session renamed to Read a file.\"}\n");
     script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let start = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), context: Some("Digest".into()), instructions: Some("Role".into()), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(start, sink.clone()).await.unwrap();
+    let settings = SessionConfig { context: Some("Digest".into()), instructions: Some("Role".into()), ..Default::default() };
+    let (_dir, fake, sink, session) = start_script::<WatchSink>(&script, "app-1", settings).await;
     assert!(!session.supports_live_voice());
     assert!(matches!(session.audio_request(AudioCommand::StartLive), Err(error) if error.code == Errc::Unsupported));
     let editor_files = DraftAttachments { files: vec!["a.rs".into(), "my notes.txt".into()], ..Default::default() };
@@ -1870,68 +1820,124 @@ async fn wait_for_omp_command(fake: &FakeProcess, command: &str, count: usize) {
     }).await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
 }
 
+struct PromptCase {
+    session: Box<dyn HarnessSession>,
+    sink: Arc<WatchSink>,
+    fake: FakeProcess,
+    dir: tempfile::TempDir,
+}
+
+impl PromptCase {
+    async fn start(events: &str) -> Self {
+        let script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false) + events;
+        let settings = SessionConfig { named: true, ..Default::default() };
+        let (dir, fake, sink, session) = start_script(&script, "app", settings).await;
+        Self { session, sink, fake, dir }
+    }
+
+    fn release(&self, gate: &str) {
+        std::fs::write(self.dir.path().join(gate), "").unwrap();
+    }
+
+    async fn to_text(&self, gate: &str, text: &str) {
+        self.release(gate);
+        self.sink.until(text, |dom| dom.iter().any(|n| n.text == text)).await;
+    }
+
+    async fn to_effort(&self, gate: &str, level: &str) {
+        self.release(gate);
+        self.sink.until(gate, |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some(level)).await;
+    }
+
+    async fn idle(&self) {
+        tokio::time::timeout(Duration::from_secs(3), self.session.wait_idle()).await.unwrap().unwrap();
+    }
+
+    async fn detach(&self, count: usize, text: &str, by: &str, file: &str) -> Prompt {
+        let editor_files = DraftAttachments { files: vec![file.into()], ..Default::default() };
+        let prompt = Prompt { text: text.into(), by: by.into(), editor_files, ..Default::default() };
+        detach_command(&self.fake, "prompt", count, self.session.send(prompt.clone())).await;
+        prompt
+    }
+}
+
+fn finished_turns<const N: usize>(dom: &Dom) -> [&Node; N] {
+    let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
+    assert_eq!(turns.len(), N);
+    assert!(turns.iter().all(|n| n.str_attr(attr::STATUS) == Some("done")));
+    turns.try_into().unwrap()
+}
+
+fn assert_exchange(dom: &Dom, turn: &Node, sent: &Prompt, output: &str) {
+    let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
+    let [prompt, reply] = rows.as_slice() else { panic!("expected one prompt and its reply") };
+    assert!(prompt.is_user_message());
+    assert_eq!(prompt.text, sent.text);
+    assert_eq!(prompt.str_attr(attr::BY), Some(sent.by.as_str()));
+    assert_eq!(DraftAttachments::from_message(prompt).unwrap(), sent.editor_files);
+    assert_eq!((reply.str_attr(attr::ROLE), reply.text.as_str()), (Some("assistant"), output));
+}
+
 #[tokio::test]
 async fn cancelled_prompt_waiter_keeps_one_unacknowledged_submission() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str("< prompt detached\n> {\"type\":\"command_output\",\"text\":\"command output before ACK\"}\nawait-file acknowledge\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{detached}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":false}}\n");
-    script.push_str("< prompt latest\n");
-    script.push_str("> {\"type\":\"agent_start\"}\nawait-file complete-turn\n");
-    script.push_str("> {\"type\":\"prompt_result\",\"id\":\"{{latest}}\",\"status\":\"completed\",\"agentInvoked\":true}\n");
-    script.push_str("< prompt after\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{latest}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":true}}\n");
-    script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\nawait-file acknowledge-third\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{after}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":false}}\n");
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
+    let case = PromptCase::start(r#"< prompt detached
+> {"type":"command_output","text":"command output before ACK"}
+await-file acknowledge
+> {"type":"response","id":"{{detached}}","command":"prompt","success":true,"data":{"agentInvoked":false}}
+< prompt latest
+> {"type":"agent_start"}
+await-file complete-turn
+> {"type":"prompt_result","id":"{{latest}}","status":"completed","agentInvoked":true}
+< prompt after
+> {"type":"response","id":"{{latest}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
+> {"type":"thinking_level_changed","thinkingLevel":"low"}
+await-file acknowledge-third
+> {"type":"response","id":"{{after}}","command":"prompt","success":true,"data":{"agentInvoked":false}}
+"#).await;
     let detached = String::from("/test ") + &"x".repeat(256 * 1024);
-    let editor_files = DraftAttachments { files: vec!["notes.txt".into()], ..Default::default() };
-    detach_command(&fake, "prompt", 1, session.send(Prompt {
-        text: detached.clone(), by: "original author".into(), editor_files: editor_files.clone(), ..Default::default()
-    })).await;
+    let sent = case.detach(1, &detached, "original author", "notes.txt").await;
 
     for _ in 1..8 {
-        let error = tokio::time::timeout(Duration::from_secs(1), session.send(Prompt {
+        let error = tokio::time::timeout(Duration::from_secs(1), case.session.send(Prompt {
             text: "y".repeat(256 * 1024), ..Default::default()
         })).await.expect("overlap should be rejected without waiting for the missing ACK").unwrap_err();
         assert_eq!(error.code, Errc::Busy);
     }
-    std::fs::write(dir.path().join("acknowledge"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    let mut waiter = Box::pin(session.send(Prompt { text: "latest prompt".into(), by: "new author".into(), ..Default::default() }));
+    case.release("acknowledge");
+    case.idle().await;
+    let mut waiter = Box::pin(case.session.send(Prompt { text: "latest prompt".into(), by: "new author".into(), ..Default::default() }));
     tokio::select! {
         result = &mut waiter => panic!("an anonymous agent_start cannot acknowledge the send: {result:?}"),
-        () = sink.until("the actual turn", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("running"))) => {}
+        () = case.sink.until("the actual turn", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("running"))) => {}
     }
-    assert!(sink.inner.with_dom(|dom| dom.iter().all(|n| n.text != "latest prompt")));
+    assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| n.text != "latest prompt")));
     drop(waiter);
-    let overlap = tokio::time::timeout(Duration::from_secs(1), session.send(Prompt { text: "overlap".into(), ..Default::default() })).await.unwrap().unwrap_err();
+    let overlap = tokio::time::timeout(Duration::from_secs(1), case.session.send(Prompt { text: "overlap".into(), ..Default::default() })).await.unwrap().unwrap_err();
     assert_eq!(overlap.code, Errc::Busy);
-    std::fs::write(dir.path().join("complete-turn"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    let mut waiter = Box::pin(session.send(Prompt { text: "after identified result".into(), by: "third author".into(), ..Default::default() }));
+    case.release("complete-turn");
+    case.idle().await;
+    let mut waiter = Box::pin(case.session.send(Prompt { text: "after identified result".into(), by: "third author".into(), ..Default::default() }));
     tokio::select! {
         biased;
         result = &mut waiter => panic!("the late ACK settled a different request: {result:?}"),
-        () = sink.until("the frame after the late ACK", |dom| dom.root().and_then(|r| r.str_attr(attr::EFFORT)) == Some("low")) => {}
+        () = case.sink.until("the frame after the late ACK", |dom| dom.root().and_then(|r| r.str_attr(attr::EFFORT)) == Some("low")) => {}
     }
-    std::fs::write(dir.path().join("acknowledge-third"), "").unwrap();
+    case.release("acknowledge-third");
     waiter.await.unwrap();
-    session.shutdown().await.unwrap();
+    case.session.shutdown().await.unwrap();
 
-    sink.inner.with_dom(|dom| {
+    case.sink.inner.with_dom(|dom| {
         let messages: Vec<_> = dom.iter().filter(|n| n.is_user_message()).collect();
         assert_eq!(messages.iter().map(|n| (n.text.as_str(), n.str_attr(attr::BY))).collect::<Vec<_>>(),
             [(detached.as_str(), Some("original author")), ("latest prompt", Some("new author")), ("after identified result", Some("third author"))]);
-        assert_eq!(DraftAttachments::from_message(messages[0]).unwrap(), editor_files);
+        assert_eq!(DraftAttachments::from_message(messages[0]).unwrap(), sent.editor_files);
         let local_turn = messages[0].parent;
         let output = dom.iter().find(|n| n.text == "command output before ACK").unwrap();
         assert_eq!(output.parent, local_turn);
         assert_eq!(dom.children_of_kind(local_turn, ElementKind::Message).next().unwrap().id, messages[0].id);
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        assert_eq!(turns.len(), 3);
-        assert!(turns.iter().all(|n| n.str_attr(attr::STATUS) == Some("done")));
+        finished_turns::<3>(dom);
     });
-    let frames = fake.received();
+    let frames = case.fake.received();
     let prompts: Vec<_> = frames.iter().filter(|f| f["type"] == "prompt").collect();
     assert_eq!(prompts.len(), 3);
     assert_eq!(prompts[1]["message"], "latest prompt");
@@ -1939,8 +1945,7 @@ async fn cancelled_prompt_waiter_keeps_one_unacknowledged_submission() {
 
 #[tokio::test]
 async fn cancelled_prompt_rejected_after_unrelated_anonymous_start_is_not_journaled() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< prompt rejected
+    let case = PromptCase::start(r#"< prompt rejected
 await-file start-unrelated
 > {"type":"agent_start"}
 > {"type":"message_update","messageId":"unrelated","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
@@ -1950,29 +1955,20 @@ await-file reject
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 await-file settle-unrelated
 > {"type":"session_settled"}
-"#);
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
-    detach_command(&fake, "prompt", 1, session.send(Prompt {
-        text: "rejected text".into(), by: "rejected author".into(),
-        editor_files: DraftAttachments { files: vec!["rejected.txt".into()], ..Default::default() },
-        ..Default::default()
-    })).await;
+"#).await;
+    case.detach(1, "rejected text", "rejected author", "rejected.txt").await;
 
-    std::fs::write(dir.path().join("start-unrelated"), "").unwrap();
-    sink.until("the unrelated reply", |dom| dom.iter().any(|n| n.text == "Unrelated work")).await;
-    assert!(sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
-    std::fs::write(dir.path().join("reject"), "").unwrap();
-    sink.until("the frame after rejection", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("low")).await;
-    assert_eq!(session.state(), SessionState::Running);
-    std::fs::write(dir.path().join("settle-unrelated"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    session.shutdown().await.unwrap();
+    case.to_text("start-unrelated", "Unrelated work").await;
+    assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
+    case.to_effort("reject", "low").await;
+    assert_eq!(case.session.state(), SessionState::Running);
+    case.release("settle-unrelated");
+    case.idle().await;
+    case.session.shutdown().await.unwrap();
 
-    sink.inner.with_dom(|dom| {
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].str_attr(attr::STATUS), Some("done"));
-        let rows: Vec<_> = dom.children_of_kind(turns[0].id, ElementKind::Message).collect();
+    case.sink.inner.with_dom(|dom| {
+        let [turn] = finished_turns(dom);
+        let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "Unrelated work");
         assert_eq!(rows[0].str_attr(attr::ROLE), Some("assistant"));
@@ -2004,8 +2000,7 @@ enum UnrelatedResultTiming {
 async fn check_cancelled_prompt_result_target(timing: UnrelatedResultTiming) {
     let other_result = r#"> {"type":"prompt_result","id":"other-request","status":"completed","agentInvoked":true}
 "#;
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< prompt detached
+    let mut script = String::from(r#"< prompt detached
 await-file start-turns
 > {"type":"agent_start"}
 > {"type":"message_update","messageId":"other","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
@@ -2028,40 +2023,23 @@ await-file complete-detached
     script.push_str(r#"> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":true}
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 "#);
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
-    let editor_files = DraftAttachments { files: vec!["detached.txt".into()], ..Default::default() };
-    detach_command(&fake, "prompt", 1, session.send(Prompt {
-        text: "detached text".into(), by: "detached author".into(), editor_files: editor_files.clone(),
-        ..Default::default()
-    })).await;
+    let case = PromptCase::start(&script).await;
+    let sent = case.detach(1, "detached text", "detached author", "detached.txt").await;
 
-    std::fs::write(dir.path().join("start-turns"), "").unwrap();
-    sink.until("second turn output", |dom| dom.iter().any(|n| n.text == "Detached reply")).await;
-    assert!(sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
-    std::fs::write(dir.path().join("complete-detached"), "").unwrap();
-    sink.until("frame after the detached result", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("low")).await;
+    case.to_text("start-turns", "Detached reply").await;
+    assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
+    case.to_effort("complete-detached", "low").await;
 
-    sink.inner.with_dom(|dom| {
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        let [other, actual] = turns.as_slice() else { panic!("expected two turns") };
+    case.sink.inner.with_dom(|dom| {
+        let [other, actual] = finished_turns(dom);
         let mut rows = dom.children_of_kind(other.id, ElementKind::Message);
         let reply = rows.next().unwrap();
         assert_eq!((reply.str_attr(attr::ROLE), reply.text.as_str()), (Some("assistant"), "Unrelated reply"));
         assert!(rows.next().is_none(), "the unrelated turn must not acquire the detached prompt");
-        let mut rows = dom.children_of_kind(actual.id, ElementKind::Message);
-        let prompt = rows.next().unwrap();
-        assert!(prompt.is_user_message());
-        assert_eq!(prompt.text, "detached text");
-        assert_eq!(prompt.str_attr(attr::BY), Some("detached author"));
-        assert_eq!(DraftAttachments::from_message(prompt).unwrap(), editor_files);
-        let reply = rows.next().unwrap();
-        assert_eq!((reply.str_attr(attr::ROLE), reply.text.as_str()), (Some("assistant"), "Detached reply"));
-        assert!(rows.next().is_none());
-        assert_eq!(other.str_attr(attr::STATUS), Some("done"));
-        assert_eq!(actual.str_attr(attr::STATUS), Some("done"));
+        assert_exchange(dom, actual, &sent, "Detached reply");
     });
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    session.shutdown().await.unwrap();
+    case.idle().await;
+    case.session.shutdown().await.unwrap();
 }
 
 async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, count: usize, request: impl Future<Output = T>) {
@@ -2073,8 +2051,7 @@ async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, c
 
 #[tokio::test]
 async fn cancelled_slash_command_without_agent_invoked_ack_keeps_its_early_output() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< prompt detached
+    let case = PromptCase::start(r#"< prompt detached
 await-file emit-command-output
 > {"type":"command_output","text":"Early command output"}
 await-file acknowledge-command
@@ -2083,39 +2060,24 @@ await-file acknowledge-command
 await-file complete-command
 > {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":false}
 > {"type":"thinking_level_changed","thinkingLevel":"high"}
-"#);
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
-    let editor_files = DraftAttachments { files: vec!["notes.txt".into()], ..Default::default() };
-    detach_command(&fake, "prompt", 1, session.send(Prompt {
-        text: "/test".into(), by: "command author".into(), editor_files: editor_files.clone(), ..Default::default()
-    })).await;
+"#).await;
+    let sent = case.detach(1, "/test", "command author", "notes.txt").await;
 
-    std::fs::write(dir.path().join("emit-command-output"), "").unwrap();
-    sink.until("early command output", |dom| dom.iter().any(|n| n.text == "Early command output")).await;
-    std::fs::write(dir.path().join("acknowledge-command"), "").unwrap();
-    sink.until("the frame after the command ACK", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("low")).await;
-    std::fs::write(dir.path().join("complete-command"), "").unwrap();
-    sink.until("the frame after the command result", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("high")).await;
+    case.to_text("emit-command-output", "Early command output").await;
+    case.to_effort("acknowledge-command", "low").await;
+    case.to_effort("complete-command", "high").await;
 
-    sink.inner.with_dom(|dom| {
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        let [turn] = turns.as_slice() else { panic!("the command and its output must share one turn") };
-        assert_eq!(turn.str_attr(attr::STATUS), Some("done"));
-        let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
-        let [prompt, output] = rows.as_slice() else { panic!("expected the command followed by its output") };
-        assert!(prompt.is_user_message());
-        assert_eq!((prompt.text.as_str(), prompt.str_attr(attr::BY)), ("/test", Some("command author")));
-        assert_eq!(DraftAttachments::from_message(prompt).unwrap(), editor_files);
-        assert_eq!((output.str_attr(attr::ROLE), output.text.as_str()), (Some("assistant"), "Early command output"));
+    case.sink.inner.with_dom(|dom| {
+        let [turn] = finished_turns(dom);
+        assert_exchange(dom, turn, &sent, "Early command output");
     });
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    session.shutdown().await.unwrap();
+    case.idle().await;
+    case.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn cancelled_prompt_keeps_running_after_prior_turns_late_result() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< prompt prior
+    let case = PromptCase::start(r#"< prompt prior
 > {"type":"response","id":"{{prior}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"agent_start"}
 > {"type":"session_settled"}
@@ -2130,48 +2092,33 @@ await-file complete-prior
 await-file complete-detached
 > {"type":"prompt_result","id":"{{detached}}","agentInvoked":true,"status":"completed"}
 > {"type":"thinking_level_changed","thinkingLevel":"high"}
-"#);
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
-    session.send(Prompt { text: "Prior prompt".into(), ..Default::default() }).await.unwrap();
-    sink.until("the prior turn to settle", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
+"#).await;
+    case.session.send(Prompt { text: "Prior prompt".into(), ..Default::default() }).await.unwrap();
+    case.sink.until("the prior turn to settle", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
+    case.idle().await;
 
-    let editor_files = DraftAttachments { files: vec!["detached.txt".into()], ..Default::default() };
-    detach_command(&fake, "prompt", 2, session.send(Prompt {
-        text: "Detached prompt".into(), by: "detached author".into(), editor_files: editor_files.clone(), ..Default::default()
-    })).await;
-    let frames = fake.received();
+    let sent = case.detach(2, "Detached prompt", "detached author", "detached.txt").await;
+    let frames = case.fake.received();
     let ids: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").map(|frame| frame["id"].as_str().unwrap()).collect();
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
 
-    std::fs::write(dir.path().join("start-detached"), "").unwrap();
-    sink.until("the detached reply", |dom| dom.iter().any(|n| n.text == "Detached reply")).await;
-    let actual = sink.inner.with_dom(|dom| dom.iter().find(|n| n.text == "Detached reply").unwrap().parent);
-    std::fs::write(dir.path().join("complete-prior"), "").unwrap();
-    sink.until("the frame after the prior result", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("low")).await;
-    assert_eq!(session.state(), SessionState::Running);
-    sink.inner.with_dom(|dom| assert_eq!(dom.get(actual).unwrap().str_attr(attr::STATUS), Some("running")));
+    case.to_text("start-detached", "Detached reply").await;
+    let actual = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.text == "Detached reply").unwrap().parent);
+    case.to_effort("complete-prior", "low").await;
+    assert_eq!(case.session.state(), SessionState::Running);
+    case.sink.inner.with_dom(|dom| assert_eq!(dom.get(actual).unwrap().str_attr(attr::STATUS), Some("running")));
 
-    std::fs::write(dir.path().join("complete-detached"), "").unwrap();
-    sink.until("the frame after the detached result", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("high")).await;
-    sink.inner.with_dom(|dom| {
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        let [prior, detached] = turns.as_slice() else { panic!("expected exactly two turns") };
+    case.to_effort("complete-detached", "high").await;
+    case.sink.inner.with_dom(|dom| {
+        let [prior, detached] = finished_turns(dom);
         assert_eq!(detached.id, actual);
-        assert_eq!(prior.str_attr(attr::STATUS), Some("done"));
-        assert_eq!(detached.str_attr(attr::STATUS), Some("done"));
         let prior_rows: Vec<_> = dom.children_of_kind(prior.id, ElementKind::Message).map(|n| n.text.as_str()).collect();
         assert_eq!(prior_rows, ["Prior prompt"]);
-        let rows: Vec<_> = dom.children_of_kind(detached.id, ElementKind::Message).collect();
-        let [prompt, reply] = rows.as_slice() else { panic!("expected the detached prompt and reply together") };
-        assert!(prompt.is_user_message());
-        assert_eq!((prompt.text.as_str(), prompt.str_attr(attr::BY)), ("Detached prompt", Some("detached author")));
-        assert_eq!(DraftAttachments::from_message(prompt).unwrap(), editor_files);
-        assert_eq!((reply.str_attr(attr::ROLE), reply.text.as_str()), (Some("assistant"), "Detached reply"));
+        assert_exchange(dom, detached, &sent, "Detached reply");
     });
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    session.shutdown().await.unwrap();
+    case.idle().await;
+    case.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2185,10 +2132,9 @@ async fn cancelled_steer_keeps_its_echo_position_when_result_precedes_ack() {
 }
 
 async fn check_cancelled_steer_echo_position(ack_first: bool) {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
     let steer_ack = "> {\"type\":\"response\",\"id\":\"{{steer}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":true}}\n";
     let steer_result = "> {\"type\":\"prompt_result\",\"id\":\"{{steer}}\",\"agentInvoked\":true,\"status\":\"completed\"}\n";
-    script.push_str(r#"< prompt primary
+    let mut script = String::from(r#"< prompt primary
 > {"type":"response","id":"{{primary}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"agent_start"}
 > {"type":"message_start","messageId":"primary-echo","message":{"role":"user","content":"Inspect the project"}}
@@ -2218,25 +2164,20 @@ await-file send-late-steer-frame
 await-file complete-following
 > {"type":"prompt_result","id":"{{following}}","agentInvoked":true,"status":"completed"}
 "#);
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
-    session.send(Prompt { text: "Inspect the project".into(), ..Default::default() }).await.unwrap();
-    sink.until("the reply before the steer", |dom| dom.iter().any(|n| n.text == "Before steering")).await;
+    let case = PromptCase::start(&script).await;
+    case.session.send(Prompt { text: "Inspect the project".into(), ..Default::default() }).await.unwrap();
+    case.sink.until("the reply before the steer", |dom| dom.iter().any(|n| n.text == "Before steering")).await;
 
     let editor_files = DraftAttachments { files: vec!["parser.rs".into()], ..Default::default() };
-    let target = sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
-    detach_command(&fake, "prompt", 2, session.steer_with_delivery(target, Prompt {
+    let target = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
+    detach_command(&case.fake, "prompt", 2, case.session.steer_with_delivery(target, Prompt {
         text: "Use the parser".into(), by: "steering author".into(), editor_files: editor_files.clone(), ..Default::default()
     })).await;
-    std::fs::write(dir.path().join("echo-steer"), "").unwrap();
-    sink.until("the reply after the steer echo", |dom| dom.iter().any(|n| n.text == "After steering")).await;
-    std::fs::write(dir.path().join("complete-primary"), "").unwrap();
-    sink.until("the frame after the primary result", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("low")).await;
-    std::fs::write(dir.path().join("settle-steer"), "").unwrap();
-    sink.until("the frame after the first steer outcome", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("medium")).await;
-    let primary = sink.inner.with_dom(|dom| {
-        let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
-        let [turn] = turns.as_slice() else { panic!("the steer must share the primary turn") };
-        assert_eq!(turn.str_attr(attr::STATUS), Some("done"));
+    case.to_text("echo-steer", "After steering").await;
+    case.to_effort("complete-primary", "low").await;
+    case.to_effort("settle-steer", "medium").await;
+    let primary = case.sink.inner.with_dom(|dom| {
+        let [turn] = finished_turns(dom);
         let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).collect();
         assert_eq!(rows.iter().map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect::<Vec<_>>(),
             [(Some("user"), "Inspect the project"), (Some("assistant"), "Before steering"),
@@ -2245,39 +2186,38 @@ await-file complete-following
         assert_eq!(DraftAttachments::from_message(rows[2]).unwrap(), editor_files);
         turn.id
     });
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    let stale = || session.steer_with_delivery(primary, Prompt { text: "Stale guidance".into(), ..Default::default() });
+    case.idle().await;
+    let stale = || case.session.steer_with_delivery(primary, Prompt { text: "Stale guidance".into(), ..Default::default() });
     assert_eq!(stale().await.unwrap_err().into_error().code, Errc::Busy);
 
-    session.send(Prompt { text: "Next prompt".into(), ..Default::default() }).await.unwrap();
-    sink.until("the reply in the next turn", |dom| dom.iter().any(|n| n.text == "Next reply")).await;
+    case.session.send(Prompt { text: "Next prompt".into(), ..Default::default() }).await.unwrap();
+    case.sink.until("the reply in the next turn", |dom| dom.iter().any(|n| n.text == "Next reply")).await;
     assert_eq!(stale().await.unwrap_err().into_error().code, Errc::Busy);
-    let frames = fake.received();
+    let frames = case.fake.received();
     let prompts: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").collect();
     let [first, steer, following] = prompts.as_slice() else { panic!("expected exactly three prompt requests") };
     let [first_id, steer_id, following_id] = [first, steer, following].map(|frame| frame["id"].as_str().unwrap());
     assert!(first_id != steer_id && first_id != following_id && steer_id != following_id);
     assert_eq!(steer["streamingBehavior"], "steer");
-    std::fs::write(dir.path().join("send-late-steer-frame"), "").unwrap();
-    sink.until("the frame after the late steer outcome", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("high")).await;
-    assert_eq!(session.state(), SessionState::Running);
-    let following = sink.inner.with_dom(|dom| {
+    case.to_effort("send-late-steer-frame", "high").await;
+    assert_eq!(case.session.state(), SessionState::Running);
+    let following = case.sink.inner.with_dom(|dom| {
         let following = dom.iter().find(|n| n.text == "Next reply").unwrap().parent;
         assert_ne!(following, primary);
         assert_eq!(dom.get(following).unwrap().str_attr(attr::STATUS), Some("running"));
         following
     });
 
-    std::fs::write(dir.path().join("complete-following"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    sink.inner.with_dom(|dom| {
+    case.release("complete-following");
+    case.idle().await;
+    case.sink.inner.with_dom(|dom| {
         assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Turn).count(), 2);
         assert_eq!(dom.iter().filter(|n| n.is_user_message() && n.text == "Use the parser").map(|n| n.parent).collect::<Vec<_>>(), [primary]);
         let rows: Vec<_> = dom.children_of_kind(following, ElementKind::Message).map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect();
         assert_eq!(rows, [(Some("user"), "Next prompt"), (Some("assistant"), "Next reply")]);
         assert_eq!(dom.get(following).unwrap().str_attr(attr::STATUS), Some("done"));
     });
-    session.shutdown().await.unwrap();
+    case.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2291,8 +2231,7 @@ async fn cancelled_prompt_records_error_result_after_anonymous_settlement() {
 }
 
 async fn check_cancelled_prompt_result_after_settlement(wire_status: &str, journal_status: &str) {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< prompt detached
+    let mut script = String::from(r#"< prompt detached
 await-file run-detached
 > {"type":"agent_start"}
 > {"type":"message_update","messageId":"partial","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
@@ -2302,15 +2241,14 @@ await-file send-result
 "#);
     script.push_str(&format!("> {}\n", json!({"type": "prompt_result", "id": "{{detached}}", "agentInvoked": true, "status": wire_status})));
     script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\n");
-    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
-    detach_command(&fake, "prompt", 1, session.send(Prompt { text: "Detached prompt".into(), ..Default::default() })).await;
-    std::fs::write(dir.path().join("run-detached"), "").unwrap();
-    sink.until("the anonymous settlement", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
-    let settled = sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
+    let case = PromptCase::start(&script).await;
+    detach_command(&case.fake, "prompt", 1, case.session.send(Prompt { text: "Detached prompt".into(), ..Default::default() })).await;
+    case.release("run-detached");
+    case.sink.until("the anonymous settlement", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
+    let settled = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
 
-    std::fs::write(dir.path().join("send-result"), "").unwrap();
-    sink.until("the frame after the named result", |dom| dom.root().and_then(|root| root.str_attr(attr::EFFORT)) == Some("low")).await;
-    sink.inner.with_dom(|dom| {
+    case.to_effort("send-result", "low").await;
+    case.sink.inner.with_dom(|dom| {
         let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
         let [turn] = turns.as_slice() else { panic!("the named result must update the already settled turn") };
         assert_eq!(turn.id, settled);
@@ -2318,8 +2256,8 @@ await-file send-result
         let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect();
         assert_eq!(rows, [(Some("user"), "Detached prompt"), (Some("assistant"), "Partial reply")]);
     });
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    session.shutdown().await.unwrap();
+    case.idle().await;
+    case.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2333,8 +2271,7 @@ async fn prompt_ack_places_the_message_in_the_settled_turn() {
 }
 
 async fn check_prompt_ack_places_the_message(settled_first: bool) {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< prompt accepted
+    let mut script = String::from(r#"< prompt accepted
 > {"type":"agent_start"}
 > {"type":"message_start","messageId":"echo","message":{"role":"user","content":"original"}}
 > {"type":"message_update","messageId":"answer","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
@@ -2347,24 +2284,24 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
 > {"type":"response","id":"{{accepted}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"prompt_result","status":"completed","agentInvoked":true}
 "#);
-    let (dir, _fake, sink, session) = start_script(&script, "app", true).await;
-    let mut waiter = Box::pin(session.send(Prompt { text: "original".into(), by: "owner".into(), ..Default::default() }));
+    let case = PromptCase::start(&script).await;
+    let mut waiter = Box::pin(case.session.send(Prompt { text: "original".into(), by: "owner".into(), ..Default::default() }));
     tokio::select! {
         result = &mut waiter => panic!("anonymous events settled the send: {result:?}"),
-        () = sink.until("assistant output before ACK", |dom| dom.iter().any(|n| n.text == "answer before ACK")) => {}
+        () = case.sink.until("assistant output before ACK", |dom| dom.iter().any(|n| n.text == "answer before ACK")) => {}
     }
-    assert!(sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
-    std::fs::write(dir.path().join("acknowledge"), "").unwrap();
+    assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
+    case.release("acknowledge");
     tokio::time::timeout(Duration::from_secs(3), waiter).await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    sink.inner.with_dom(|dom| {
+    case.idle().await;
+    case.sink.inner.with_dom(|dom| {
         let turn = dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap();
         let rows = dom.children_of_kind(turn.id, ElementKind::Message)
             .map(|n| (n.str_attr(attr::ROLE), n.text.as_str(), n.str_attr(attr::BY))).collect::<Vec<_>>();
         assert_eq!(rows, [(Some("user"), "original", Some("owner")), (Some("assistant"), "answer before ACK", None)]);
         assert_eq!(turn.str_attr(attr::STATUS), Some("done"));
     });
-    session.shutdown().await.unwrap();
+    case.session.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2382,11 +2319,7 @@ async fn live_voice_events_stay_ephemeral() {
 > {"type":"live_end"}
 > {"id":"{{stop}}","type":"response","command":"live_stop","success":true}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "audio".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (_dir, fake, sink, session) = start_script::<MemorySink>(&script, "audio", Default::default()).await;
     assert!(session.supports_live_voice());
     let mut events = session.audio_events().unwrap();
     let seen = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2482,7 +2415,7 @@ async fn closing_omp_settles_an_in_flight_shell_job() {
     let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
     script.push_str(&reply("bash", r#"{"output":"finished","exitCode":0,"cancelled":false}"#));
     script.push_str("< bash\n");
-    let (_dir, _fake, sink, session) = start_script(&script, "app", false).await;
+    let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
     session.shell("first".into(), false).await.unwrap();
     let (interrupted, ()) = tokio::join!(session.shell("second".into(), false), async {
         sink.until("a pending shell job", |dom| dom.iter().any(|node| node.str_attr(attr::COMMAND) == Some("second"))).await;
@@ -2506,7 +2439,7 @@ async fn cancelled_shell_waiter_preserves_result_and_deduplicates_interrupt() {
     script.push_str("> {\"type\":\"response\",\"id\":\"{{abort}}\",\"command\":\"abort_bash\",\"success\":true,\"data\":null}\n");
     script.push_str("> {\"type\":\"response\",\"id\":\"{{running}}\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"actual output\",\"exitCode\":17,\"cancelled\":false}}\n");
     script.push_str("< bash no_response\n");
-    let (dir, fake, sink, session) = start_script(&script, "app", false).await;
+    let (dir, fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
 
     detach_command(&fake, "bash", 1, session.shell("running".into(), false)).await;
     let status = |command: &str, expected: &str| sink.inner.with_dom(|dom| {
@@ -2550,7 +2483,7 @@ await-file reject-abort
 await-file finish-bash
 > {"type":"response","id":"{{running}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
 "#);
-    let (dir, fake, sink, session) = start_script(&script, "app", false).await;
+    let (dir, fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
 
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(session.shell("running".into(), false), async {
@@ -2594,7 +2527,7 @@ await-file reject-stale-abort
 await-file finish-bash
 > {"type":"response","id":"{{second}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
 "#);
-    let (dir, fake, sink, session) = start_script(&script, "app", false).await;
+    let (dir, fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stale = Box::pin(session.interrupt());
@@ -2636,7 +2569,7 @@ async fn interrupt_closes_a_turn_that_omp_already_settled() {
     script.push_str("> {\"type\":\"agent_start\"}\n");
     script.push_str(&reply("abort_and_restore_queue", r#"{"steering":[],"followUp":[]}"#));
     script.push_str(&reply("get_state", r#"{"sessionId":"native-2","isStreaming":false}"#));
-    let (_dir, _fake, sink, session) = start_script(&script, "app-2", false).await;
+    let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-2", Default::default()).await;
     session.send(Prompt { text: "go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
     sink.until("the turn opens", |dom| dom.iter().any(|node| node.kind == ElementKind::Turn && node.is_open_turn())).await;
     session.interrupt().await.unwrap();
@@ -2664,10 +2597,7 @@ async fn subagent_transcripts_and_messages_use_the_parent_rpc() {
     script.push_str(&reply("steer_subagent", r#"{"success":true}"#));
     script.push_str(&failure("steer_subagent", "Subagent not running: alpha"));
     script.push_str(&failure("steer_subagent", "Subagent refused the message: busy"));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let config = SessionConfig { session_id: "parent".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, Arc::new(MemorySink::new())).await.unwrap();
+    let (_dir, fake, _sink, session) = start_script::<MemorySink>(&script, "parent", Default::default()).await;
     let has = |dom: &Dom, text: &str| dom.iter().any(|node| node.kind == ElementKind::Message && node.text == text);
     let first = session.subagent_transcript("alpha").await.unwrap();
     assert!(first.addressable && has(&first.dom, "PINEAPPLE-307"));
@@ -2697,11 +2627,9 @@ async fn queued_messages_stream_to_the_host_and_can_be_promoted_against_a_fake_o
     let mut script = session_script(r#"{"sessionId":"native-q","isStreaming":false}"#, false);
     script.push_str("> {\"type\":\"queue_update\",\"steering\":[\"steer\"],\"followUp\":[\"next\"]}\n");
     script.push_str(&reply("promote_queued_message", r#"{"promoted":true}"#));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let config = SessionConfig { session_id: "app-q".into(), cwd: dir.path().to_owned(), session_events: Some(tx), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, Arc::new(MemorySink::new())).await.unwrap();
+    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
+    let (_dir, fake, _sink, session) = start_script::<MemorySink>(&script, "app-q", settings).await;
     assert_eq!(next_event(&mut rx).await, SessionEvent::QueueUpdate { steering: vec!["steer".into()], follow_up: vec!["next".into()] });
     assert!(session.promote_queued("next".into()).await.unwrap());
     session.shutdown().await.unwrap();
@@ -2719,11 +2647,9 @@ async fn dictation_frames_reach_the_host_and_stop_returns_the_text() {
     script.push_str("> {\"type\":\"response\",\"id\":\"{{ds}}\",\"command\":\"dictation_start\",\"success\":true,\"data\":{}}\n");
     script.push_str("< dictation_stop stop\n");
     script.push_str("> {\"type\":\"response\",\"id\":\"{{stop}}\",\"command\":\"dictation_stop\",\"success\":true,\"data\":{\"text\":\"hello there\"}}\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let config = SessionConfig { session_id: "app-d".into(), cwd: dir.path().to_owned(), session_events: Some(tx), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, Arc::new(MemorySink::new())).await.unwrap();
+    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
+    let (_dir, fake, _sink, session) = start_script::<MemorySink>(&script, "app-d", settings).await;
     session.dictation_start("cap-1".into()).await.unwrap();
     assert_eq!(next_event(&mut rx).await, SessionEvent::DictationState { capture_id: "cap-1".into(), state: "starting".into() });
     assert_eq!(next_event(&mut rx).await, SessionEvent::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
@@ -2746,12 +2672,9 @@ async fn side_questions_stream_records_and_deltas_against_a_fake_omp() {
     script.push_str("> {\"type\":\"btw_delta\",\"recordId\":\"r1\",\"delta\":\"Two \"}\n");
     script.push_str(&format!("> {{\"type\":\"btw_record\",\"record\":{done}}}\n"));
     script.push_str("> {\"type\":\"notice\",\"level\":\"error\",\"source\":\"btw-history\",\"message\":\"side question answer was lost\"}\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let config = SessionConfig { session_id: "app-btw".into(), cwd: dir.path().to_owned(), session_events: Some(tx), ..Default::default() };
-    let sink = Arc::new(MemorySink::new());
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let settings = SessionConfig { session_events: Some(tx), ..Default::default() };
+    let (_dir, fake, sink, session) = start_script::<MemorySink>(&script, "app-btw", settings).await;
     let asked = session.btw("why".into(), None).await.unwrap();
     assert_eq!(asked, BtwRecord { id: "r1".into(), question: "why".into(), status: "running".into(), updated_at: 1.0, ..BtwRecord::default() });
     assert_eq!(next_event(&mut rx).await, SessionEvent::BtwRecord(asked.clone()));
@@ -2800,37 +2723,25 @@ fn run_details_sparse_snapshot_preserves_real_zeros_and_omits_absent_fields() {
             "requests": 0, "toolCount": 0, "completionPercent": 0},
     }});
     let frames = vec![lifecycle("sub-a", "started", &[]), old_style];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     let raw: Value = serde_json::from_str(node.str_attr(RUN_DETAILS).unwrap()).unwrap();
-    assert_eq!(d.index, Some(0), "batch position is real");
-    assert_eq!(d.description.as_deref(), Some("build it"));
-    assert_eq!(d.requests, Some(0), "reported zero requests stay a zero");
-    assert_eq!(d.tool_count, Some(0), "reported zero tool count stays a zero");
-    assert_eq!(d.completion_percent, Some(0), "reported zero completion stays a zero");
-    assert!(d.task.is_none(), "older payloads omit task instead of faking an empty one");
-    assert!(d.assignment.is_none());
-    assert!(d.source.is_none());
-    assert!(d.model_role.is_none());
-    assert!(d.thinking_level.is_none());
-    assert!(d.model_route.is_none());
-    assert!(d.stage.is_none());
-    assert!(d.last_intent.is_none());
-    assert!(d.background.is_none(), "detached was never reported");
-    assert!(!d.transcript_available.unwrap_or(false), "no session file was reported");
-    assert!(d.activity.is_none());
-    assert!(d.current_tool.is_none());
-    assert!(d.retry.is_none());
-    assert!(d.retry_failure.is_none());
-    assert!(d.result.is_none());
-    assert_eq!(d.pending, Some(false));
+    assert_eq!(d, RunDetails {
+        index: Some(0),
+        description: Some("build it".into()),
+        requests: Some(0),
+        tool_count: Some(0),
+        completion_percent: Some(0),
+        pending: Some(false),
+        last_update_ms: d.last_update_ms,
+        ..RunDetails::default()
+    }, "reported zeros survive while unreported fields stay absent");
     for key in ["modelOverride", "recentTools", "recentOutput"] {
         assert!(raw.get(key).is_none(), "{key} must be omitted when absent");
     }
-    let usage: Vec<_> = dom.children_of_kind(node.id, ElementKind::Usage).collect();
-    assert_eq!(usage.len(), 1, "a usage child exists for the reported zeros");
-    assert_eq!(usage[0].int_attr(attr::TOTAL_TOKENS), Some(0), "zero total tokens is stored, not dropped");
-    assert_eq!(usage[0].attr(attr::COST).and_then(|c| c.as_float()), Some(0.0));
+    let usage = only_usage(&dom, node.id);
+    assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(0), "zero total tokens is stored, not dropped");
+    assert_eq!(usage.attr(attr::COST).and_then(|c| c.as_float()), Some(0.0));
 }
 
 #[test]
@@ -2866,7 +2777,7 @@ fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
             ("durationMs", json!(1500)),
         ]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.index, Some(3));
     assert_eq!(d.task.as_deref(), Some("refactor bench"));
@@ -2890,11 +2801,10 @@ fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
     assert_eq!(node.str_attr(attr::MODEL), Some("anthropic/claude-sonnet-4-5:high"));
     assert_eq!(node.int_attr(attr::CONTEXT_TOKENS), Some(900));
     assert_eq!(node.int_attr(attr::CONTEXT_WINDOW), Some(200000));
-    let usage: Vec<_> = dom.children_of_kind(node.id, ElementKind::Usage).collect();
-    assert_eq!(usage.len(), 1);
-    assert_eq!(usage[0].int_attr(attr::TOTAL_TOKENS), Some(1200));
-    assert_eq!(usage[0].attr(attr::COST).and_then(|c| c.as_float()), Some(0.042));
-    assert_eq!(usage[0].int_attr(attr::DURATION_MS), Some(1500));
+    let usage = only_usage(&dom, node.id);
+    assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(1200));
+    assert_eq!(usage.attr(attr::COST).and_then(|c| c.as_float()), Some(0.042));
+    assert_eq!(usage.int_attr(attr::DURATION_MS), Some(1500));
     let raw = node.str_attr(RUN_DETAILS).unwrap();
     assert!(!raw.contains("sessions/A.jsonl"), "session file path never enters the snapshot");
 }
@@ -2905,28 +2815,23 @@ fn run_details_unchanged_and_duration_only_ticks_add_no_journal_entries() {
         ("requests", json!(0)), ("tokens", json!(tokens)), ("cost", json!(0.042)), ("durationMs", json!(duration)),
     ]);
     let mut frames = vec![lifecycle("sub-a", "started", &[]), tick(1000, 1200)];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let base = dom.seq();
     let nodes = dom.iter().count();
     let usage = |dom: &Dom| {
-        let job = job(dom, "sub-a");
-        let mut rows = dom.children_of_kind(job.id, ElementKind::Usage);
-        let row = rows.next().expect("usage row");
-        assert!(rows.next().is_none());
+        let row = only_usage(dom, job(dom, "sub-a").id);
         (row.int_attr(attr::DURATION_MS), row.int_attr(attr::TOTAL_TOKENS))
     };
     assert_eq!(usage(&dom), (Some(1000), Some(1200)));
-    frames.push(tick(1000, 1200));
-    let (_, dom) = feed(Mapper::new, &frames);
-    assert_eq!(dom.seq(), base, "identical tick journals nothing");
-    assert_eq!(dom.iter().count(), nodes);
-    assert_eq!(usage(&dom), (Some(1000), Some(1200)));
-    frames.push(tick(2000, 1200));
-    let (_, dom) = feed(Mapper::new, &frames);
-    assert_eq!(dom.seq(), base, "duration-only heartbeat journals nothing");
-    assert_eq!(usage(&dom), (Some(1000), Some(1200)));
+    for duration in [1000, 2000] {
+        frames.push(tick(duration, 1200));
+        let dom = project(&frames);
+        assert_eq!(dom.seq(), base, "unchanged totals journal nothing at {duration} ms");
+        assert_eq!(dom.iter().count(), nodes);
+        assert_eq!(usage(&dom), (Some(1000), Some(1200)));
+    }
     frames.push(tick(3000, 5000));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert!(dom.seq() > base, "a changed tick journals");
     assert_eq!(dom.iter().count(), nodes, "updates happen in place, no new nodes");
     assert_eq!(usage(&dom), (Some(3000), Some(5000)));
@@ -2939,7 +2844,7 @@ fn run_details_tool_starts_and_clears_with_a_bounded_preview() {
     frames.push(progress(0, "sub-a", "running", &[], &[
         ("streaming", json!({"kind": "call", "tool": "grep", "args": "TODO", "argsKey": "pattern", "intent": "find TODO"})),
     ]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (_, d) = details(&dom, "sub-a");
     assert_eq!(d.activity, Some(Activity::WritingCall), "writing a call is its own activity");
     let writing = d.current_tool.expect("tool being written");
@@ -2952,7 +2857,7 @@ fn run_details_tool_starts_and_clears_with_a_bounded_preview() {
         ("currentToolArgs", json!(big)),
         ("currentToolArgsKey", json!("pattern")),
     ]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.activity, Some(Activity::RunningTool));
     let tool = d.current_tool.as_ref().expect("current tool");
@@ -2965,7 +2870,7 @@ fn run_details_tool_starts_and_clears_with_a_bounded_preview() {
     frames.push(progress(0, "sub-a", "running", &[], &[
         ("streaming", json!({"kind": "text"})),
     ]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.activity, Some(Activity::WritingResponse));
     assert!(d.current_tool.is_none(), "tool clears when the run moves on");
@@ -2978,7 +2883,7 @@ fn run_details_retry_backoff_and_failure_are_reported_then_cleared() {
     frames.push(progress(0, "sub-a", "running", &[], &[
         ("retryState", json!({"attempt": 2, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "503 rate limited", "startedAtMs": 99000})),
     ]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (_, d) = details(&dom, "sub-a");
     assert_eq!(d.activity, Some(Activity::Retrying));
     let retry = d.retry.unwrap();
@@ -2990,14 +2895,14 @@ fn run_details_retry_backoff_and_failure_are_reported_then_cleared() {
     frames.push(progress(0, "sub-a", "running", &[], &[
         ("streaming", json!({"kind": "text"})),
     ]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (_, d) = details(&dom, "sub-a");
     assert_eq!(d.activity, Some(Activity::WritingResponse), "backoff clears when the retry resolves");
     assert!(d.retry.is_none(), "transient retry state does not linger");
     frames.push(progress(0, "sub-a", "failed", &[], &[
         ("retryFailure", json!({"attempt": 3, "errorMessage": "exhausted"})),
     ]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (_, d) = details(&dom, "sub-a");
     let failure = d.retry_failure.as_ref().expect("retry failure");
     assert_eq!(failure.attempt, Some(3));
@@ -3017,7 +2922,7 @@ fn run_details_terminal_lifecycles_close_the_card_and_clear_transient_activity()
     for (end, expected) in [("completed", "done"), ("failed", "error"), ("aborted", "cancelled")] {
         let mut frames = start();
         frames.push(lifecycle("sub-a", end, &[]));
-        let (_, dom) = feed(Mapper::new, &frames);
+        let dom = project(&frames);
         let (node, d) = details(&dom, "sub-a");
         assert_eq!(node.str_attr(attr::STATUS), Some(expected), "{end}");
         assert!(node.int_attr(attr::ENDED).is_some(), "{end}: terminal cards are stamped");
@@ -3026,12 +2931,12 @@ fn run_details_terminal_lifecycles_close_the_card_and_clear_transient_activity()
         assert!(d.retry.is_none(), "{end}: retry state clears on the terminal transition");
         assert!(d.pending != Some(true), "{end}: a closed card is never pending");
         frames.push(progress(0, "sub-a", end, &[], &[("tokens", json!(999))]));
-        let (_, dom) = feed(Mapper::new, &frames);
+        let dom = project(&frames);
         let (node, d) = details(&dom, "sub-a");
         assert_eq!(node.str_attr(attr::STATUS), Some(expected), "{end}: terminal totals do not revive the card");
         assert!(d.activity.is_none() && d.current_tool.is_none() && d.retry.is_none(), "{end}: terminal progress re-introduces no transients");
-        let usage: Vec<_> = dom.children_of_kind(node.id, ElementKind::Usage).collect();
-        assert_eq!(usage[0].int_attr(attr::TOTAL_TOKENS), Some(999), "{end}: final totals land on the closed card");
+        let usage = only_usage(&dom, node.id);
+        assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(999), "{end}: final totals land on the closed card");
         assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "{end}: one card");
     }
 }
@@ -3045,40 +2950,36 @@ fn run_details_concurrent_runs_share_the_parent_call_and_keep_distinct_index() {
         progress(0, "sub-a", "running", &[("parentToolCallId", json!("task-1"))], &[("description", json!("left")), ("tokens", json!(100))]),
         progress(1, "sub-b", "running", &[("parentToolCallId", json!("task-1"))], &[("description", json!("right")), ("tokens", json!(200))]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("task-1")).expect("parent call");
-    let (ja, a) = details(&dom, "sub-a");
-    let (jb, b) = details(&dom, "sub-b");
-    assert_eq!(ja.attr(attr::CALL), Some(&call.id.into()));
-    assert_eq!(jb.attr(attr::CALL), Some(&call.id.into()));
-    assert_eq!(a.index, Some(0));
-    assert_eq!(b.index, Some(1));
-    assert_eq!(a.description.as_deref(), Some("left"));
-    assert_eq!(b.description.as_deref(), Some("right"));
-    let ua: Vec<_> = dom.children_of_kind(ja.id, ElementKind::Usage).collect();
-    let ub: Vec<_> = dom.children_of_kind(jb.id, ElementKind::Usage).collect();
-    assert_eq!(ua[0].int_attr(attr::TOTAL_TOKENS), Some(100));
-    assert_eq!(ub[0].int_attr(attr::TOTAL_TOKENS), Some(200));
+    for (id, index, description, tokens) in [("sub-a", 0, "left", 100), ("sub-b", 1, "right", 200)] {
+        let (node, d) = details(&dom, id);
+        assert_eq!(node.attr(attr::CALL), Some(&call.id.into()));
+        assert_eq!(d.index, Some(index));
+        assert_eq!(d.description.as_deref(), Some(description));
+        assert_eq!(only_usage(&dom, node.id).int_attr(attr::TOTAL_TOKENS), Some(tokens));
+    }
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2);
+}
+
+fn card<'a>(dom: &'a Dom, status: &str) -> &'a Node {
+    dom.iter().find(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID) == Some("sub-a") && n.str_attr(attr::STATUS) == Some(status)).unwrap()
 }
 
 #[test]
 fn run_details_a_restarted_id_with_a_new_owner_blocks_late_progress_and_old_results() {
-    fn card<'a>(dom: &'a Dom, status: &str) -> &'a Node {
-        dom.iter().find(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID) == Some("sub-a") && n.str_attr(attr::STATUS) == Some(status)).unwrap()
-    }
     let mut frames = vec![
         json!({"type":"tool_execution_start","toolCallId":"t1","toolName":"task"}),
         lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))]),
         progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))], &[("tokens", json!(100))]),
         lifecycle("sub-a", "completed", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
     assert!(card(&dom, "done").int_attr(attr::ENDED).is_some());
     frames.push(json!({"type":"tool_execution_start","toolCallId":"t2","toolName":"task"}));
     frames.push(lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/B.jsonl")), ("parentToolCallId", json!("t2"))]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2, "a restart opens a second card");
     let restarted = card(&dom, "running").clone();
     frames.extend([
@@ -3091,20 +2992,20 @@ fn run_details_a_restarted_id_with_a_new_owner_blocks_late_progress_and_old_resu
             ]}
         }}),
     ]);
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let newer = card(&dom, "running");
     assert_eq!(newer.id, restarted.id);
     assert_eq!(RunDetails::from_job(newer).and_then(|d| d.description), RunDetails::from_job(&restarted).and_then(|d| d.description));
     assert!(RunDetails::from_job(newer).and_then(|d| d.result).is_none());
     assert_eq!(dom.children_of_kind(newer.id, ElementKind::Usage).count(), 0);
     frames.push(progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/B.jsonl")), ("parentToolCallId", json!("t2"))], &[("tokens", json!(50)), ("description", json!("new run"))]));
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let restarted = card(&dom, "running");
     let raw = restarted.str_attr(RUN_DETAILS).expect("new run snapshot");
     let d: RunDetails = serde_json::from_str(raw).unwrap();
     assert_eq!(d.description.as_deref(), Some("new run"));
-    let usage: Vec<_> = dom.children_of_kind(restarted.id, ElementKind::Usage).collect();
-    assert_eq!(usage[0].int_attr(attr::TOTAL_TOKENS), Some(50));
+    let usage = only_usage(&dom, restarted.id);
+    assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(50));
     assert_eq!(card(&dom, "done").str_attr(attr::STATUS), Some("done"), "the original card keeps its terminal lifecycle");
 }
 
@@ -3155,8 +3056,8 @@ fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_l
     assert_eq!(node.int_attr(attr::STARTED), original.int_attr(attr::STARTED));
     assert_eq!(node.int_attr(attr::ENDED), original.int_attr(attr::ENDED));
     assert_eq!(node.int_attr(attr::EXIT_CODE), Some(0));
-    let usage: Vec<_> = dom.children_of_kind(node.id, ElementKind::Usage).collect();
-    assert_eq!(usage[0].int_attr(attr::TOTAL_TOKENS), Some(1500), "final totals merge into the usage child");
+    let usage = only_usage(&dom, node.id);
+    assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(1500), "final totals merge into the usage child");
     let r = d.result.as_ref().expect("terminal outcome");
     assert_eq!(r.structured_status.as_deref(), Some("valid"));
     assert!(r.output.as_deref().is_some_and(|s| s.contains("done ok")));
@@ -3165,10 +3066,10 @@ fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_l
     assert_eq!(r.isolated, Some(true));
     assert_eq!(r.branch_available, Some(true));
     assert_eq!(r.patch_available, Some(true));
-    assert_eq!(usage[0].int_attr(attr::INPUT_TOKENS), Some(1200));
-    assert_eq!(usage[0].int_attr(attr::OUTPUT_TOKENS), Some(300));
-    assert_eq!(usage[0].int_attr(attr::CACHE_READ_TOKENS), Some(0));
-    assert_eq!(usage[0].int_attr(attr::CACHE_WRITE_TOKENS), Some(0));
+    assert_eq!(usage.int_attr(attr::INPUT_TOKENS), Some(1200));
+    assert_eq!(usage.int_attr(attr::OUTPUT_TOKENS), Some(300));
+    assert_eq!(usage.int_attr(attr::CACHE_READ_TOKENS), Some(0));
+    assert_eq!(usage.int_attr(attr::CACHE_WRITE_TOKENS), Some(0));
     assert!(d.activity.is_none() && d.current_tool.is_none(), "transients stay cleared on terminal cards");
     let raw = node.str_attr(RUN_DETAILS).unwrap();
     for needle in ["/home/u/", "/tmp/omp/", "patch.diff", "sessions/A.jsonl", "secretSchemaField", "private-patch-body"] {
@@ -3200,7 +3101,7 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
             ("tokens", json!(500)),
         ]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "availability is shown, not a path");
     let raw = node.str_attr(RUN_DETAILS).unwrap();
@@ -3222,9 +3123,6 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
 
 #[test]
 fn run_details_restarted_id_without_parent_call_blocks_stale_transcript_progress_and_lifecycle() {
-    fn card<'a>(dom: &'a Dom, status: &str) -> &'a Node {
-        dom.iter().find(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID) == Some("sub-a") && n.str_attr(attr::STATUS) == Some(status)).unwrap()
-    }
     let frames = vec![
         lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/A.jsonl"))]),
         progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/A.jsonl"))], &[
@@ -3238,12 +3136,12 @@ fn run_details_restarted_id_without_parent_call_blocks_stale_transcript_progress
         ]),
         lifecycle("sub-a", "failed", &[("sessionFile", json!("sessions/A.jsonl"))]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2, "the restart keeps its own card");
     let older = card(&dom, "done");
     let old_d = RunDetails::from_job(older).expect("old snapshot");
     assert_eq!(old_d.description.as_deref(), Some("old run"));
-    assert_eq!(dom.children_of_kind(older.id, ElementKind::Usage).next().expect("old usage").int_attr(attr::TOTAL_TOKENS), Some(100));
+    assert_eq!(only_usage(&dom, older.id).int_attr(attr::TOTAL_TOKENS), Some(100));
     let restarted = card(&dom, "running");
     let d = RunDetails::from_job(restarted).expect("restarted snapshot");
     assert!(d.description.is_none(), "stale old-path progress does not retitle the restarted card");
@@ -3262,7 +3160,7 @@ fn run_details_stray_progress_with_a_mismatched_owner_after_start_opens_no_secon
             ("description", json!("intruder")), ("tokens", json!(9)),
         ]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "a contradictory owner never spawns a duplicate row");
     let (node, d) = details(&dom, "sub-a");
     assert!(d.description.is_none(), "the stray progress does not enrich the known run");
@@ -3282,16 +3180,15 @@ fn run_details_contradictory_call_batch_index_progress_does_not_retarget_the_car
             ("description", json!("impostor")), ("tokens", json!(1)),
         ]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.index, Some(3), "a contradictory batch index does not rewrite the established position");
     assert_eq!(d.description.as_deref(), Some("real run"));
     let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("task-1")).expect("parent call");
     assert_eq!(node.attr(attr::CALL), Some(&call.id.into()), "the card stays linked to its original call");
-    let usage: Vec<_> = dom.children_of_kind(node.id, ElementKind::Usage).collect();
-    assert_eq!(usage.len(), 1);
-    assert_eq!(usage[0].int_attr(attr::TOTAL_TOKENS), Some(500));
+    let usage = only_usage(&dom, node.id);
+    assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(500));
 }
 
 #[test]
@@ -3301,7 +3198,7 @@ fn run_details_progress_learns_transcript_availability_without_leaking_the_path_
         lifecycle("sub-a", "started", &[]),
         progress(0, "sub-a", "running", &[("sessionFile", json!(host_path))], &[("tokens", json!(10))]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "progress teaches the availability");
     assert!(node.str_attr(attr::SESSION).is_none(), "the host transcript path never becomes the legacy session attribute");
@@ -3318,7 +3215,7 @@ fn run_details_settle_clears_the_node_current_tool_attr() {
         ]),
         lifecycle("sub-a", "completed", &[]),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(node.str_attr(attr::STATUS), Some("done"));
     assert!(d.current_tool.is_none() && d.activity.is_none());
@@ -3335,7 +3232,7 @@ fn run_details_unrelated_tool_end_enriches_nothing_and_opens_no_turn() {
             ]},
         }}),
     ];
-    let (_, dom) = feed(Mapper::new, &frames);
+    let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 0, "no run matches, so nothing to enrich");
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Turn).count(), 0, "an unrelated result must not synthesize a blank turn");
 }
@@ -3370,7 +3267,7 @@ fn run_details_and_sparse_final_usage_reopen_from_the_gui_journal() {
     assert_eq!(observed.str_attr(attr::STATUS), Some("done"));
     assert_eq!(detail.assignment.as_deref(), Some("Check reported totals"));
     assert!(detail.current_tool.is_none() && detail.activity.is_none());
-    let usage = dom.children_of_kind(observed.id, ElementKind::Usage).next().unwrap();
+    let usage = only_usage(&dom, observed.id);
     assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(0));
     assert_eq!(usage.int_attr(attr::DURATION_MS), Some(0));
     assert_eq!(usage.int_attr(attr::INPUT_TOKENS), None);
