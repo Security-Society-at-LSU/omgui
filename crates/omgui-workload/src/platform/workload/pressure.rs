@@ -66,6 +66,10 @@ pub struct PressureThresholds {
     pub recovery_seconds: u64,
 }
 
+impl Default for PressureThresholds {
+    fn default() -> Self { THRESHOLDS }
+}
+
 const THRESHOLDS: PressureThresholds = PressureThresholds {
     watch_some_avg10_pct: 5.0,
     watch_headroom_below_pct: 10.0,

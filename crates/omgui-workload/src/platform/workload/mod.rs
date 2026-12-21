@@ -16,7 +16,8 @@ fn configured_pids(name: &str, fallback: u64) -> u64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub tasks: u64,
     pub memory: u64,
