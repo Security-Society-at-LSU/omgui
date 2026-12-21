@@ -120,6 +120,8 @@ max_visits = 2
 
     let snapshot = |app: &Fixture, id: &str| app.snapshot(id, None, None).unwrap();
     let expected = snapshot(&app, "lead");
+    let archived = Jam::history(Some((root.clone(), boards.clone(), runs.clone())), None, None, false).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&archived).unwrap(), expected);
     let revision = expected["revision"].as_str().unwrap();
     assert!(revision.starts_with("lead:"));
     assert_eq!(revision.split(':').count(), 3);
@@ -165,7 +167,7 @@ max_visits = 2
         "id": "finished-run", "title": "Shipping", "state": "finished", "outcome": "released",
         "openIncidents": 0, "detailed": false,
     }));
-    let requested = serde_json::to_value(app.snapshot("lead", None, Some("finished-run")).unwrap()).unwrap();
+    let requested = app.snapshot("lead", None, Some("finished-run")).unwrap();
     let finished = &requested["runs"][0];
     assert_eq!(finished["id"], "finished-run");
     assert_eq!(finished["detailed"], true);
@@ -253,13 +255,13 @@ max_visits = 2
     assert!(edges.contains(&json!({"from": "review", "to": "checks", "label": "check", "maxVisits": 2})));
     assert!(edges.contains(&json!({"from": "checks/inspect", "to": "checks/report", "label": "ready"})));
     boards.mark_read(&root, USER, std::slice::from_ref(&followup)).unwrap();
-    let updated = serde_json::to_value(app.snapshot("lead", Some(revision), None).unwrap()).unwrap();
+    let updated = app.snapshot("lead", Some(revision), None).unwrap();
     assert_ne!(updated["revision"], revision);
     assert_eq!(updated["posts"][0]["unreadCount"], 1);
 
     let read_revision = updated["revision"].as_str().unwrap();
     assert!(boards.set_presence(&root, "member", AutoState::Waiting));
-    let mut updated = serde_json::to_value(app.snapshot("lead", Some(read_revision), None).unwrap()).unwrap();
+    let mut updated = app.snapshot("lead", Some(read_revision), None).unwrap();
     assert_ne!(updated["revision"], read_revision);
     assert_eq!(updated["revision"].as_str().unwrap().rsplit_once(':').unwrap().1, read_revision.rsplit_once(':').unwrap().1);
     assert_eq!(updated["runs"], expected["runs"]);
@@ -268,11 +270,11 @@ max_visits = 2
     assert!(app.snapshot("lead", updated["revision"].as_str(), None).is_none());
 
     boards.status(&root, "member", "Rechecking the draft").unwrap();
-    updated = serde_json::to_value(app.snapshot("lead", updated["revision"].as_str(), None).unwrap()).unwrap();
+    updated = app.snapshot("lead", updated["revision"].as_str(), None).unwrap();
     let review = updated["runs"][1]["nodes"].as_array().unwrap().iter().find(|node| node["id"] == "review").unwrap();
     assert_eq!(review["detail"], "Rechecking the draft");
     runs.save_layout(&root, "release-run", r#"{"review":[4,5]}"#).unwrap();
-    updated = serde_json::to_value(app.snapshot("lead", updated["revision"].as_str(), None).unwrap()).unwrap();
+    updated = app.snapshot("lead", updated["revision"].as_str(), None).unwrap();
     assert_eq!(updated["runs"][1]["positions"], json!({"review": [4.0, 5.0]}));
     
     drop(boards);
@@ -311,9 +313,7 @@ fn jam_snapshot_updates_after_run_only_save_and_defaults_to_the_newest_without_a
         boards.index_run(&root, &run.id, "Work", run.status.as_str()).unwrap();
     }
 
-    let snapshot = |known: Option<&str>, detail: Option<&str>| {
-        app.snapshot("lead", known, detail).map(|value| serde_json::to_value(value).unwrap())
-    };
+    let snapshot = |known: Option<&str>, detail: Option<&str>| app.snapshot("lead", known, detail);
     let initial = snapshot(None, None).unwrap();
     assert_eq!(initial["runs"][0]["id"], "newest");
     assert_eq!(initial["runs"][0]["detailed"], false);

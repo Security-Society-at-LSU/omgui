@@ -15,62 +15,62 @@ use super::Runtime;
 use super::{incidents, runner};
 
 #[derive(Default, Serialize)]
-pub struct JamSnapshot {
+struct JamSnapshot<'a> {
     root: Option<String>,
     revision: String,
-    channels: Vec<ChannelSnapshot>,
-    members: Vec<MemberSnapshot>,
-    posts: Vec<PostSnapshot>,
-    runs: Vec<RunSnapshot>,
+    channels: Vec<ChannelSnapshot<'a>>,
+    members: Vec<MemberSnapshot<'a>>,
+    posts: Vec<PostSnapshot<'a>>,
+    runs: Vec<RunSnapshot<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ChannelSnapshot {
-    name: String,
+struct ChannelSnapshot<'a> {
+    name: &'a str,
     private: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    member_ids: Option<Vec<String>>,
+    member_ids: Option<&'a [String]>,
 }
 
 #[derive(Serialize)]
-struct MemberSnapshot {
-    id: String,
-    label: String,
+struct MemberSnapshot<'a> {
+    id: &'a str,
+    label: &'a str,
     state: &'static str,
-    status: String,
+    status: &'a str,
     updated: i64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PostSnapshot {
-    id: String,
-    channel: String,
-    title: String,
-    body: String,
-    author: String,
+struct PostSnapshot<'a> {
+    id: &'a str,
+    channel: &'a str,
+    title: &'a str,
+    body: &'a str,
+    author: &'a str,
     created: i64,
     unread: bool,
     mentioned: bool,
     unread_count: usize,
     mention_count: usize,
-    replies: Vec<ReplySnapshot>,
+    replies: Vec<ReplySnapshot<'a>>,
 }
 
 #[derive(Serialize)]
-struct ReplySnapshot {
-    id: String,
-    author: String,
-    body: String,
+struct ReplySnapshot<'a> {
+    id: &'a str,
+    author: &'a str,
+    body: &'a str,
     created: i64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct RunSnapshot {
-    id: String,
-    title: String,
+struct RunSnapshot<'a> {
+    id: &'a str,
+    title: &'a str,
     state: &'static str,
     outcome: Option<String>,
     open_incidents: usize,
@@ -344,7 +344,7 @@ fn program_reviews(root: &str, revision: &str, run: &Run) -> String {
             path: &node.path, visit: node.visit,
             command: invocation.map(|item| item.command.as_str()), cwd: invocation.map(|item| item.cwd.as_str()),
             token: if held { review_token(root, run, node) } else { None },
-            state: node_state(node.state), outcome: node.outcome.as_deref(),
+            state: node_state(node.state).name, outcome: node.outcome.as_deref(),
             exit: visit.and_then(|visit| visit.exit),
             output: visit.and_then(|visit| visit.output.as_deref()).or(node.summary.as_deref()),
         })
@@ -368,11 +368,11 @@ impl super::Jam {
             return if reviews_only { Ok(empty_reviews(known)) } else { encode(empty_snapshot(known)) };
         };
         let history = History { boards: &boards, run_store: &run_store, snapshots: &RunSnapshots::default() };
-        if reviews_only { history.reviews(root, known, None) } else { encode(history.snapshot(root, known, detail)?) }
+        if reviews_only { history.reviews(root, known, None) } else { history.snapshot(root, known, detail, encode) }
     }
 }
 
-fn encode(snapshot: Option<JamSnapshot>) -> Result<Option<String>, String> {
+fn encode(snapshot: Option<JamSnapshot<'_>>) -> Result<Option<String>, String> {
     snapshot.map(|value| serde_json::to_string(&value)).transpose().map_err(|e| e.to_string())
 }
 
@@ -380,7 +380,7 @@ fn empty_reviews(known: Option<&str>) -> Option<String> {
     (known != Some("")).then(|| r#"{"revision":"","programs":[]}"#.to_owned())
 }
 
-fn empty_snapshot(known: Option<&str>) -> Option<JamSnapshot> {
+fn empty_snapshot(known: Option<&str>) -> Option<JamSnapshot<'static>> {
     (known != Some("")).then(JamSnapshot::default)
 }
 
@@ -394,11 +394,9 @@ impl Runtime<'_> {
         self.history().reviews(root, known, Some(self))
     }
 
-    pub fn session_jam_snapshot_since(
-        &self, session_id: &str, known: Option<&str>, detail: Option<&str>,
-    ) -> Result<Option<JamSnapshot>, String> {
-        let Some(root) = session_board_root(self, session_id)? else { return Ok(empty_snapshot(known)) };
-        self.history().snapshot(root, known, detail)
+    pub fn session_jam_snapshot_since(&self, session: &str, known: Option<&str>, detail: Option<&str>) -> omgui_ext_api::RpcResult {
+        let Some(root) = session_board_root(self, session)? else { return Ok(serde_json::json!(empty_snapshot(known))) };
+        self.history().snapshot(root, known, detail, |snapshot| Ok(serde_json::json!(snapshot)))
     }
 }
 
@@ -420,10 +418,11 @@ impl History<'_> {
         Ok(Some(program_reviews(&root, &revision, &run)))
     }
 
-    fn snapshot(&self, root: String, known: Option<&str>, detail: Option<&str>) -> Result<Option<JamSnapshot>, String> {
-        let boards = self.boards;
-        let run_store = self.run_store;
-        let snapshots = self.snapshots;
+    fn snapshot<T>(
+        &self, root: String, known: Option<&str>, detail: Option<&str>,
+        render: impl for<'a> FnOnce(Option<JamSnapshot<'a>>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Self { boards, run_store, snapshots } = *self;
         let run_revision = run_store.revision(&root);
         let presence = boards.presence(&root);
         let presence_offset = presence.iter().filter(|(_, state)| **state != AutoState::Idle)
@@ -440,32 +439,32 @@ impl History<'_> {
             Some(board_seq.wrapping_sub(presence_offset))
         });
         let (seq, board) = match boards.snapshot_since(&root, known_seq).map_err(|error| error.to_string())? {
-            BoardSnapshot::Missing => return Ok(empty_snapshot(known)),
-            BoardSnapshot::Unchanged => return Ok(None),
+            BoardSnapshot::Missing => return render(empty_snapshot(known)),
+            BoardSnapshot::Unchanged => return render(None),
             BoardSnapshot::Changed { revision, board } => (revision, board),
         };
 
         let channels = board.channels.iter().map(|channel| ChannelSnapshot {
-            name: channel.name.clone(),
+            name: &channel.name,
             private: channel.members.is_some(),
-            member_ids: channel.members.clone(),
+            member_ids: channel.members.as_deref(),
         }).collect();
         let members = board.members.iter().map(|member| MemberSnapshot {
-            id: member.id.clone(),
-            label: member.label.clone(),
+            id: &member.id,
+            label: &member.label,
             state: presence.get(&member.id).copied().unwrap_or(AutoState::Idle).as_str(),
-            status: member.status.clone().unwrap_or_default(),
+            status: member.status.as_deref().unwrap_or_default(),
             updated: member.updated,
         }).collect();
         let label = board.label(USER);
         let posts = board.posts.iter().rev().map(|post| post_snapshot(&board, post, label)).collect();
         let runs = run_snapshots(run_store, &board, detail, snapshots, (seq, run_revision))?;
         let revision = format!("{root}:{}:{run_revision}", seq.wrapping_add(presence_offset));
-        Ok(Some(JamSnapshot { revision, root: Some(root), channels, members, posts, runs }))
+        render(Some(JamSnapshot { revision, root: Some(root), channels, members, posts, runs }))
     }
 }
 
-fn post_snapshot(board: &Board, post: &Post, label: &str) -> PostSnapshot {
+fn post_snapshot<'a>(board: &'a Board, post: &'a Post, label: &str) -> PostSnapshot<'a> {
     let (mut unread_count, mut mention_count, mut mentioned) = (0, 0, false);
     let mut count = |id: &str, author: &str, mentions: &[String]| {
         let mentions_me = mentions.iter().any(|mention| mention == label);
@@ -478,18 +477,18 @@ fn post_snapshot(board: &Board, post: &Post, label: &str) -> PostSnapshot {
     let replies = post.replies.iter().map(|reply| {
         count(&reply.id, &reply.author, &reply.mentions);
         ReplySnapshot {
-            id: reply.id.clone(),
-            author: board.label(&reply.author).to_owned(),
-            body: reply.content.clone(),
+            id: &reply.id,
+            author: board.label(&reply.author),
+            body: &reply.content,
             created: reply.created,
         }
     }).collect();
     PostSnapshot {
-        id: post.id.clone(),
-        channel: post.channel.clone(),
-        title: post.title.clone(),
-        body: post.content.clone(),
-        author: board.label(&post.author).to_owned(),
+        id: &post.id,
+        channel: &post.channel,
+        title: &post.title,
+        body: &post.content,
+        author: board.label(&post.author),
         created: post.created,
         unread: unread_count > 0,
         mentioned,
@@ -499,9 +498,9 @@ fn post_snapshot(board: &Board, post: &Post, label: &str) -> PostSnapshot {
     }
 }
 
-fn run_snapshots(
-    run_store: &RunStore, board: &Board, requested: Option<&str>, snapshots: &RunSnapshots, revisions: (u64, u64),
-) -> Result<Vec<RunSnapshot>, String> {
+fn run_snapshots<'a>(
+    run_store: &RunStore, board: &'a Board, requested: Option<&str>, snapshots: &RunSnapshots, revisions: (u64, u64),
+) -> Result<Vec<RunSnapshot<'a>>, String> {
     let mut runs = Vec::with_capacity(board.runs.len());
     let (mut live, mut history) = (None, None);
     for entry in board.runs.iter().rev() {
@@ -513,7 +512,7 @@ fn run_snapshots(
         let state = status.as_str();
         let outcome = match status { RunStatus::Finished { outcome } => outcome, _ => None };
         runs.push(RunSnapshot {
-            id: entry.id.clone(), title: entry.graph.clone(), state, outcome, open_incidents, detailed: false, detail: None,
+            id: &entry.id, title: &entry.graph, state, outcome, open_incidents, detailed: false, detail: None,
         });
     }
     let primary = live.unwrap_or(0);
@@ -523,10 +522,10 @@ fn run_snapshots(
         run.detail = slot.locked().as_ref()
             .filter(|cached| cached.revisions == revisions && cached.root == board.root && cached.id == run.id)
             .map(|cached| Arc::clone(&cached.detail));
-        if run.detail.is_none() && let Some(detail) = run_detail(run_store, board, &run.id)? {
+        if run.detail.is_none() && let Some(detail) = run_detail(run_store, board, run.id)? {
             let detail = Arc::new(detail);
             *slot.locked() = Some(CachedDetail {
-                root: board.root.clone(), id: run.id.clone(), revisions, detail: Arc::clone(&detail),
+                root: board.root.clone(), id: run.id.to_owned(), revisions, detail: Arc::clone(&detail),
             });
             run.detail = Some(detail);
         }
@@ -615,7 +614,7 @@ impl GraphProjection<'_> {
         for node in &graph.nodes {
             let id = qualify(scope, &node.id);
             let rows = recorded.remove(node.id.as_str()).unwrap_or_default();
-            let latest = rows.iter().copied().max_by_key(|row| (row.visit, priority(row.state)));
+            let latest = rows.iter().copied().max_by_key(|row| (row.visit, node_state(row.state).priority));
             let state = latest.map_or(self.pending, |row| row.state);
             let (mut workers, mut done) = (0, 0);
             if let Some(latest) = latest.filter(|row| row.item.is_some()) {
@@ -631,7 +630,7 @@ impl GraphProjection<'_> {
                 (id.clone(), self.detail(Some(&definition), latest))
             };
             self.nodes.push(NodeSnapshot {
-                id: id.clone(), label, state: node_state(state), detail, definition: Some(Arc::clone(&definition)),
+                id: id.clone(), label, state: node_state(state).name, detail, definition: Some(Arc::clone(&definition)),
                 runtime: latest.filter(|_| workers == 0).and_then(|row| row.runtime.clone()),
             });
             for row in rows.iter().filter(|row| row.path != id) {
@@ -668,7 +667,7 @@ impl GraphProjection<'_> {
     fn recorded_node(&mut self, definition: Option<&Arc<DefinitionSnapshot>>, row: &NodeRecord) {
         let detail = self.detail(definition.map(Arc::as_ref), Some(row));
         self.nodes.push(NodeSnapshot {
-            id: row.path.clone(), label: row.path.clone(), state: node_state(row.state), detail,
+            id: row.path.clone(), label: row.path.clone(), state: node_state(row.state).name, detail,
             definition: definition.cloned(), runtime: row.runtime.clone(),
         });
     }
@@ -709,27 +708,21 @@ impl GraphProjection<'_> {
     }
 }
 
-fn node_state(state: NodeState) -> &'static str {
-    match state {
-        NodeState::Waiting => "waiting",
-        NodeState::Running => "running",
-        NodeState::Asked => "asked",
-        NodeState::Held => "held",
-        NodeState::Done => "done",
-        NodeState::Failed => "failed",
-        NodeState::Faulted => "faulted",
-        NodeState::Cancelled => "cancelled",
-    }
+struct StateDisplay {
+    name: &'static str,
+    priority: u8,
 }
 
-fn priority(state: NodeState) -> u8 {
-    match state {
-        NodeState::Waiting => 0,
-        NodeState::Done => 1,
-        NodeState::Cancelled => 2,
-        NodeState::Failed | NodeState::Faulted => 3,
-        NodeState::Running => 4,
-        NodeState::Asked => 5,
-        NodeState::Held => 6,
-    }
+fn node_state(state: NodeState) -> StateDisplay {
+    let (name, priority) = match state {
+        NodeState::Waiting => ("waiting", 0),
+        NodeState::Done => ("done", 1),
+        NodeState::Cancelled => ("cancelled", 2),
+        NodeState::Failed => ("failed", 3),
+        NodeState::Faulted => ("faulted", 3),
+        NodeState::Running => ("running", 4),
+        NodeState::Asked => ("asked", 5),
+        NodeState::Held => ("held", 6),
+    };
+    StateDisplay { name, priority }
 }

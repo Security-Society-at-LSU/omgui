@@ -142,7 +142,7 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
     boards.index_run("lead", &run.id, "Review", run.status.as_str()).unwrap();
     let state_path = data.join("lead/review/state.json");
     let state = fs::read(&state_path).unwrap();
-    let snapshot = serde_json::to_value(app.snapshot("lead", None, None).unwrap()).unwrap();
+    let snapshot = app.snapshot("lead", None, None).unwrap();
     let revision = snapshot["revision"].as_str();
     let place = |node: &str, position| JamAction::Place { run: "review".into(), node: node.into(), position };
     assert!(app.update("other", place("prep", [1., 1.])).is_err());
@@ -152,7 +152,7 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
     let layout = || serde_json::from_str::<serde_json::Value>(&runs.layout("lead", "review").unwrap().unwrap()).unwrap();
     let positions = serde_json::json!({"prep":[-0.25,0.0],"check":[2.5,3.0]});
     assert_eq!(layout(), positions);
-    let moved = serde_json::to_value(app.snapshot("lead", revision, None).unwrap()).unwrap();
+    let moved = app.snapshot("lead", revision, None).unwrap();
     assert_eq!(moved["runs"][0]["positions"], positions);
     assert_eq!(fs::read(&state_path).unwrap(), state);
     app.update("lead", JamAction::ResetLayout { run: "review".into() }).unwrap();

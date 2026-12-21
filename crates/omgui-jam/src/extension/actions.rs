@@ -27,7 +27,7 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
     let session = payload["session"].as_str().ok_or("missing session")?.to_owned();
     let known = payload["known"].as_str();
     match action {
-        "snapshot" => Ok(json!(app.session_jam_snapshot_since(&session, known, payload["detail"].as_str())?)),
+        "snapshot" => app.session_jam_snapshot_since(&session, known, payload["detail"].as_str()),
         "reviews" => Ok(json!(app.session_jam_reviews_since(&session, known)?)),
         "status" => Ok(super::exec::status(app, &session)),
         "jamLibrary" if gesture => {
