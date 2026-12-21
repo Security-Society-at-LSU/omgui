@@ -1,7 +1,7 @@
 use super::*;
-use crate::test_peers::Peer;
+use crate::test_peers::{Peer, expect_delivery, first_message, grant, pair_with};
 use omgui_core_api::{Attrs, PatchSink, Value, attr};
-use omgui_trust::{PublicKey, Resource, Scope};
+use omgui_trust::{PublicKey, Resource};
 use std::time::Duration;
 
 async fn next(rx: &mut RecvHalf) -> Body {
@@ -21,8 +21,7 @@ fn create_session(owner: &Peer, session: &str) -> (Arc<SessionWriter>, DomNodeId
 }
 
 async fn share_session(owner: &Peer, guest: &Peer, session: &str, action: Action) {
-    let scope = Scope::new(Resource::Session { id: session.into() }, [action]).unwrap();
-    owner.node.issue_grant(&guest.node.key().to_string(), vec![scope], None, false).await.unwrap();
+    grant(&owner.node, &guest.node, Resource::Session { id: session.into() }, action).await;
 }
 
 async fn share_message(owner: &Peer, guest: &Peer, session: &str) -> (Arc<SessionWriter>, DomNodeId) {
@@ -39,20 +38,13 @@ async fn an_incoming_session_list_delivers_a_waiting_grant_without_a_presence_pr
     use crate::{NearbyPeer, NearbySource};
 
     let (owner, guest) = (peer("owner").await, peer("guest").await);
-    let scope = Scope::new(Resource::Session { id: "shared".into() }, [Action::View]).unwrap();
-    let id = owner.node.issue_grant(&guest.node.key().to_string(), vec![scope], None, false).await.unwrap();
+    let id = grant(&owner.node, &guest.node, Resource::Session { id: "shared".into() }, Action::View).await;
     assert!(guest.node.grants().is_empty());
 
     for (local, remote) in [(&owner.node, &guest.node), (&guest.node, &owner.node)] {
         local.0.peers.found(NearbyPeer::new(remote.key(), NearbySource::Mdns, None, vec![addresses(remote).0]));
     }
-    let mut events = guest.node.events();
-    guest.node.list_remote(&owner.node.key().to_string()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !guest.node.grants().iter().any(|grant| grant.id == id) {
-            events.recv().await.unwrap();
-        }
-    }).await.expect("the issuer did not deliver the pending grant on session contact");
+    expect_delivery(&guest.node, id, guest.node.list_remote(&owner.node.key().to_string())).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -165,14 +157,11 @@ async fn a_fork_uses_only_its_own_filtered_seed_even_while_an_older_view_updates
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disconnect() {
-    let owner = crate::test_peers::peer_with("owner", |cfg| {
+    let (owner, guest) = pair_with("owner", "guest", |cfg| {
         cfg.limits.handshake_idle_timeout = Duration::from_millis(80);
         cfg.limits.io_idle_timeout = Duration::from_millis(80);
         cfg.limits.max_inactive_grant_peers = 1;
-    })
-    .await;
-    let guest = crate::test_peers::peer("guest").await;
-    crate::test_peers::meet(&owner.node, &guest.node).await;
+    }).await;
 
     let session = "long-lived-idle";
     let (writer, msg) = share_message(&owner, &guest, session).await;
@@ -184,18 +173,13 @@ async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disc
     assert!(view.ended().is_none());
 
     writer.commit(Draft::append(msg, " world")).unwrap();
-    for _ in 0..100 {
-        if view.source_seq() == writer.seq() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::test_peers::wait_until(100, Duration::from_millis(10), || view.source_seq() == writer.seq()).await;
     assert_eq!(view.source_seq(), writer.seq());
-    let visible_msg = view.writer().with_dom(|d| d.iter().find(|n| n.kind == ElementKind::Message).unwrap().id);
+    let visible_msg = view.writer().with_dom(first_message);
     assert!(matches!(view.drive(Draft::append(visible_msg, "!")).await.unwrap(), DriveOutcome::Applied { .. }));
 
     drop(view);
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
     assert_eq!(owner.node.0.grants.access.cache_counts(), (0, 1));
 }
 
@@ -203,13 +187,10 @@ async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disc
 async fn partial_frame_stall_on_subscription_reader_times_out_and_reclaims_stream() {
     use tokio::io::AsyncWriteExt;
 
-    let owner = crate::test_peers::peer_with("owner", |cfg| {
+    let (owner, guest) = pair_with("owner", "guest", |cfg| {
         cfg.limits.handshake_idle_timeout = Duration::from_millis(100);
         cfg.limits.io_idle_timeout = Duration::from_millis(80);
-    })
-    .await;
-    let guest = crate::test_peers::peer("guest").await;
-    crate::test_peers::meet(&owner.node, &guest.node).await;
+    }).await;
 
     let session = "half-frame-stall";
     let (_writer, _) = create_session(&owner, session);
@@ -224,28 +205,15 @@ async fn partial_frame_stall_on_subscription_reader_times_out_and_reclaims_strea
     assert!(!matches!(ended, Ok(Some(_))));
     conn.close(0, b"done");
 
-    wait_streams_reclaimed(&owner.node).await;
-}
-
-async fn wait_streams_reclaimed(node: &Node) {
-    for _ in 0..100 {
-        if node.0.protocols.streams.used() == (0, 0) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(node.0.protocols.streams.used(), (0, 0));
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_remote_view_call_reclaims_stream_quota() {
-    let owner = crate::test_peers::peer_with("owner", |cfg| {
+    let (owner, guest) = pair_with("owner", "guest", |cfg| {
         cfg.limits.max_streams_per_peer = 1;
         cfg.limits.max_streams_global = 2;
-    })
-    .await;
-    let guest = crate::test_peers::peer("guest").await;
-    crate::test_peers::meet(&owner.node, &guest.node).await;
+    }).await;
 
     let session = "call-quota-reclaim";
     let (_writer, _) = share_message(&owner, &guest, session).await;
@@ -255,8 +223,9 @@ async fn cancelled_remote_view_call_reclaims_stream_quota() {
     assert_eq!(owner.node.0.protocols.streams.used(), (1, 1));
     assert!(guest.node.list_remote(&owner_key).await.is_err());
 
-    let visible_msg = view.writer().with_dom(|d| d.iter().find(|n| n.kind == ElementKind::Message).unwrap().id);
-    let (entered_rx, release_tx) = test_hooks::install_drive_barrier(session);
+    let visible_msg = view.writer().with_dom(first_message);
+    let (gate, entered_rx, release_tx, _) = crate::protocols::tests::Barrier::at(());
+    assert!(owner.node.0.protocols.drive.set(gate).is_ok());
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut drive_fut = Box::pin(view.drive(Draft::append(visible_msg, " cancelled")));
         tokio::select! {
@@ -276,16 +245,16 @@ async fn cancelled_remote_view_call_reclaims_stream_quota() {
     assert!(view.prompt("after-cancel").await.is_err());
     let _ = release_tx.send(());
 
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
     let listed = guest.node.list_remote(&owner_key).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, session);
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 
     let view2 = open(&guest.node, owner.node.key(), session).await.unwrap();
     view2.prompt("after-reclaim").await.unwrap();
 
     drop(view2);
     drop(view);
-    wait_streams_reclaimed(&owner.node).await;
+    owner.node.0.protocols.streams.wait_empty(100, Duration::from_millis(10)).await;
 }

@@ -48,13 +48,8 @@ enum Stage {
     ListRelease,
     ReadRelease(usize),
     WriteCommit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockingStage {
-    List,
-    Read,
-    Write,
+    #[cfg(test)]
+    Blocking(Op),
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -63,9 +58,7 @@ pub(super) struct State {
     transfer_memory: Arc<PeerQuota>,
     blocking_jobs: Arc<PeerQuota>,
     #[cfg(test)]
-    on_stage: Option<Arc<tests::Barrier<Stage>>>,
-    #[cfg(test)]
-    on_blocking: Option<Arc<tests::Barrier<BlockingStage>>>,
+    on_stage: Option<Arc<super::tests::Barrier<Stage>>>,
 }
 
 impl State {
@@ -76,8 +69,6 @@ impl State {
             limits,
             #[cfg(test)]
             on_stage: None,
-            #[cfg(test)]
-            on_blocking: None,
         }
     }
 
@@ -88,9 +79,9 @@ impl State {
         }
     }
 
-    fn hit_blocking(&self, _stage: BlockingStage) {
+    fn hit_blocking(&self, _op: Op) {
         #[cfg(test)]
-        if let Some((release, done)) = self.on_blocking.as_ref().and_then(|gate| gate.enter(_stage)) {
+        if let Some((release, done)) = self.on_stage.as_ref().and_then(|gate| gate.enter(Stage::Blocking(_op))) {
             let _ = release.blocking_recv();
             let _ = done.send(());
         }
@@ -312,7 +303,7 @@ impl FolderOperation {
 
         let written = self.blocking(&mut stream.send, move |this| {
             let _reservation = reservation;
-            this.state.hit_blocking(BlockingStage::Write);
+            this.state.hit_blocking(Op::Write);
             if this.is_cancelled() {
                 return Err(cancelled_err());
             }
@@ -390,7 +381,7 @@ impl FolderOperation {
             entries.push(entry);
             Ok(())
         }).map_err(|e| e.format_op(""))?;
-        self.state.hit_blocking(BlockingStage::List);
+        self.state.hit_blocking(Op::List);
         fs::sort_entries(&mut entries);
         Ok((done_reply(entries, Vec::new()), reservation))
     }
@@ -406,7 +397,7 @@ impl FolderOperation {
         }
         let len = meta.len() as usize;
         let mut reservation = self.state.transfer_memory.try_reserve(self.peer, len).map_err(|e| e.message)?;
-        self.state.hit_blocking(BlockingStage::Read);
+        self.state.hit_blocking(Op::Read);
         let mut buf = Vec::with_capacity(len);
         let mut chunk = [0; 8192];
         loop {

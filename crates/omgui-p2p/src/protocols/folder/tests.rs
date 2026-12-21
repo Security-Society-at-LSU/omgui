@@ -8,7 +8,9 @@ use omgui_session::library::Library;
 use omgui_trust::Narrowing;
 use omgui_trust::{GrantId, GrantSpec, GrantStore, KeySource, NodeIdentity, Resource, Scope};
 use std::path::PathBuf;
-use std::sync::Mutex;
+#[cfg(any(target_os = "linux", windows))]
+use crate::protocols::tests::Barrier;
+#[cfg(any(target_os = "linux", windows))]
 use tokio::sync::oneshot::{Receiver, Sender};
 use std::sync::atomic::AtomicI64;
 #[cfg(any(target_os = "linux", windows))]
@@ -48,57 +50,14 @@ impl Transfer {
     }
 }
 
-#[derive(Clone)]
-struct ManualClock(Arc<AtomicI64>);
-
-impl ManualClock {
-    fn new(now_ms: i64) -> Self { Self(Arc::new(AtomicI64::new(now_ms))) }
-
-    fn clock(&self) -> Clock {
-        let now = Arc::clone(&self.0);
-        Clock::custom(move || now.load(Ordering::Acquire))
-    }
-
-    fn now(&self) -> i64 { self.0.load(Ordering::Acquire) }
-    fn set(&self, ms: i64) { self.0.store(ms, Ordering::Release); }
-    fn advance(&self, delta_ms: i64) { self.0.fetch_add(delta_ms, Ordering::AcqRel); }
-}
-
-struct Signals {
-    entered: Sender<()>,
-    wait: Receiver<()>,
-    done: Sender<()>,
-}
-
-pub(super) struct Barrier<T> {
-    target: T,
-    signals: Mutex<Option<Signals>>,
-}
-
-impl<T: PartialEq> Barrier<T> {
-    #[cfg(any(target_os = "linux", windows))]
-    fn at(target: T) -> (Arc<Self>, Receiver<()>, Sender<()>, Receiver<()>) {
-        use tokio::sync::oneshot;
-        let (entered, reached) = oneshot::channel();
-        let (release, wait) = oneshot::channel();
-        let (done, finished) = oneshot::channel();
-        let signals = Mutex::new(Some(Signals { entered, wait, done }));
-        (Arc::new(Self { target, signals }), reached, release, finished)
-    }
-
-    pub(super) fn enter(&self, stage: T) -> Option<(Receiver<()>, Sender<()>)> {
-        if stage != self.target {
-            return None;
-        }
-        let Signals { entered, wait, done } = self.signals.lock().unwrap().take()?;
-        let _ = entered.send(());
-        Some((wait, done))
-    }
+fn clock(now: &Arc<AtomicI64>) -> Clock {
+    let now = now.clone();
+    Clock::custom(move || now.load(Ordering::Acquire))
 }
 
 struct FolderHarness {
     _dir: TempDir,
-    clock: ManualClock,
+    now: Arc<AtomicI64>,
     owner_identity: NodeIdentity,
     owner_store: Arc<GrantStore>,
     owner_grants: Arc<GrantService>,
@@ -109,7 +68,7 @@ struct FolderHarness {
 }
 
 impl FolderHarness {
-    fn new(initial_ms: i64) -> Self {
+    fn new(access: Option<Action>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = omgui_exec::paths::canonicalize(dir.path()).unwrap();
         let share_dir = base.join("share");
@@ -124,17 +83,17 @@ impl FolderHarness {
         std::fs::write(share_dir.join("notes.txt"), b"original").unwrap();
         std::fs::write(share_dir.join("empty.txt"), b"").unwrap();
 
-        let clock = ManualClock::new(initial_ms);
+        let now = Arc::new(AtomicI64::new(1_000));
         let owner_identity = NodeIdentity::generate().unwrap();
         let guest_identity = NodeIdentity::generate().unwrap();
         let owner_store = Arc::new(GrantStore::open(&base.join("owner_grants.db")).unwrap());
         let guest_store = Arc::new(GrantStore::open(&base.join("guest_grants.db")).unwrap());
-        let owner_grants = Arc::new(GrantService::with_clock(owner_store.authority(&owner_identity), 60_000, clock.clock()));
-        let guest_grants = GrantService::with_clock(guest_store.authority(&guest_identity), 60_000, clock.clock());
+        let owner_grants = Arc::new(GrantService::with_clock(owner_store.authority(&owner_identity), 60_000, clock(&now)));
+        let guest_grants = GrantService::with_clock(guest_store.authority(&guest_identity), 60_000, clock(&now));
 
-        Self {
+        let h = Self {
             _dir: dir,
-            clock,
+            now,
             owner_identity,
             owner_store,
             owner_grants,
@@ -142,26 +101,30 @@ impl FolderHarness {
             share_dir,
             #[cfg(any(target_os = "linux", windows))]
             outside_dir,
+        };
+        if let Some(action) = access {
+            h.issue(&h.guest_grants, action, 10_000);
         }
+        h
     }
 
     fn folder(&self) -> String { self.share_dir.to_str().unwrap().to_owned() }
 
-    fn issue(&self, action: Action, until: i64) -> GrantId {
-        let now = self.clock.now();
+    fn issue(&self, guest: &GrantService, action: Action, until: i64) -> GrantId {
+        let now = self.now.load(Ordering::Acquire);
         let ttl_ms = (until - now).min(omgui_trust::DEFAULT_TTL_MS);
         let scope = Scope::new(Resource::Folder { path: self.folder() }, [action]).unwrap();
         let issued = self
             .owner_store
-            .issue(&self.owner_identity, self.guest_grants.key(), GrantSpec { scopes: vec![scope], ttl_ms, reshare: false, until_ms: Some(until) }, now)
+            .issue(&self.owner_identity, guest.key(), GrantSpec { scopes: vec![scope], ttl_ms, reshare: false, until_ms: Some(until) }, now)
             .unwrap();
-        self.guest_grants.receive(self.owner_identity.public_key(), &issued.token, &[]).unwrap();
+        guest.receive(self.owner_identity.public_key(), &issued.token, &[]).unwrap();
         issued.id
     }
 
     #[cfg(any(target_os = "linux", windows))]
     fn revoke(&self, id: &GrantId) {
-        self.owner_store.revoke(&self.owner_identity.public_key(), id, self.clock.now()).unwrap();
+        self.owner_store.revoke(&self.owner_identity.public_key(), id, self.now.load(Ordering::Acquire)).unwrap();
     }
 
     async fn open(&self, guest: &GrantService, request: FolderRequest, state: State) -> Result<Transfer> {
@@ -187,29 +150,32 @@ impl FolderHarness {
         FolderRequest { op: op.as_str().into(), folder: self.folder(), path: path.into(), size: size as u64, data: Vec::new() }
     }
 
-    async fn exchange(&self, op: Op, path: &str, upload: &[u8], state: State) -> Result<FolderReply> {
+    async fn start(&self, op: Op, path: &str, upload: &[u8], state: State) -> Result<Transfer> {
         let request = self.request(op, path, upload.len());
         let mut transfer = self.open(&self.guest_grants, request, state).await?;
         transfer.upload(upload).await;
-        transfer.finish().await
+        Ok(transfer)
+    }
+
+    async fn exchange(&self, op: Op, path: &str, upload: &[u8], state: State) -> Result<FolderReply> {
+        self.start(op, path, upload, state).await?.finish().await
     }
 }
 
 #[cfg(any(target_os = "linux", windows))]
 impl FolderHarness {
     async fn pause(&self, stage: Stage, path: &str, upload: &[u8], mut state: State)
-        -> (Transfer, Sender<()>)
+        -> (Transfer, Sender<()>, Receiver<()>)
     {
-        let (gate, reached, release, _) = Barrier::at(stage);
-        state.on_stage = Some(gate);
+        let (gate, reached, release, done) = Barrier::at(stage);
+        state.on_stage = Some(Arc::new(gate));
         let op = match stage {
             Stage::ListRelease => Op::List,
             Stage::ReadRelease(_) => Op::Read,
             Stage::WriteCommit => Op::Write,
+            Stage::Blocking(op) => op,
         };
-        let request = self.request(op, path, upload.len());
-        let mut transfer = self.open(&self.guest_grants, request, state).await.unwrap();
-        transfer.upload(upload).await;
+        let mut transfer = self.start(op, path, upload, state).await.unwrap();
         if let Stage::ReadRelease(n) = stage {
             for _ in 0..n {
                 let chunk = wire::expect::<FolderReply>(&mut transfer.client.recv).await.unwrap();
@@ -218,11 +184,11 @@ impl FolderHarness {
             }
         }
         reached.await.unwrap();
-        (transfer, release)
+        (transfer, release, done)
     }
 
     async fn interrupt(&self, stage: Stage, path: &str, upload: &[u8], change: impl FnOnce()) -> Result<FolderReply> {
-        let (transfer, release) = self.pause(stage, path, upload, State::default()).await;
+        let (transfer, release, _) = self.pause(stage, path, upload, State::default()).await;
         change();
         release.send(()).unwrap();
         transfer.finish().await
@@ -230,12 +196,12 @@ impl FolderHarness {
 
     async fn lose_grant(&self, stage: Stage, path: &str, upload: &[u8], revoke: bool) {
         let action = if stage == Stage::WriteCommit { Action::Write } else { Action::Read };
-        let id = self.issue(action, 5_000);
+        let id = self.issue(&self.guest_grants, action, 5_000);
         let err = self.interrupt(stage, path, upload, || {
             if revoke {
                 self.revoke(&id);
             } else {
-                self.clock.set(5_000);
+                self.now.store(5_000, Ordering::Release);
             }
         }).await.unwrap_err();
         assert_eq!(err.code, Errc::Rejected);
@@ -246,12 +212,11 @@ impl FolderHarness {
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn authorized_list_read_and_write_succeed_before_expiry() {
-    let h = FolderHarness::new(1_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let big: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(h.share_dir.join("docs/big.bin"), &big).unwrap();
-    h.issue(Action::Write, 10_000);
 
-    h.clock.set(9_999);
+    h.now.store(9_999, Ordering::Release);
     let listed = h.exchange(Op::List, "", &[], State::default()).await.unwrap();
     assert!(listed.done);
     assert_eq!(listed.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["docs", "empty.txt", "notes.txt"]);
@@ -260,8 +225,7 @@ async fn authorized_list_read_and_write_succeed_before_expiry() {
     assert!(empty.done);
     assert!(empty.data.is_empty());
 
-    let request = h.request(Op::Read, "docs/big.bin", 0);
-    let mut transfer = h.open(&h.guest_grants, request, State::default()).await.unwrap();
+    let mut transfer = h.start(Op::Read, "docs/big.bin", &[], State::default()).await.unwrap();
     for chunk in big.chunks(CHUNK).take(2) {
         let reply = wire::expect::<FolderReply>(&mut transfer.client.recv).await.unwrap();
         assert!(!reply.done);
@@ -281,7 +245,7 @@ async fn authorized_list_read_and_write_succeed_before_expiry() {
 #[tokio::test]
 async fn list_refuses_data_release_when_grant_expires_or_is_revoked_before_reply() {
     for revoke in [false, true] {
-        FolderHarness::new(1_000).lose_grant(Stage::ListRelease, "", &[], revoke).await;
+        FolderHarness::new(None).lose_grant(Stage::ListRelease, "", &[], revoke).await;
     }
 }
 
@@ -289,7 +253,7 @@ async fn list_refuses_data_release_when_grant_expires_or_is_revoked_before_reply
 #[tokio::test]
 async fn read_refuses_data_release_when_grant_expires_before_first_chunk_or_empty_file() {
     for path in ["empty.txt", "notes.txt"] {
-        FolderHarness::new(1_000).lose_grant(Stage::ReadRelease(0), path, &[], false).await;
+        FolderHarness::new(None).lose_grant(Stage::ReadRelease(0), path, &[], false).await;
     }
 }
 
@@ -298,7 +262,7 @@ async fn read_refuses_data_release_when_grant_expires_before_first_chunk_or_empt
 async fn read_stops_releasing_chunks_when_grant_expires_or_revokes_between_chunks() {
     let big: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
     for revoke in [false, true] {
-        let h = FolderHarness::new(1_000);
+        let h = FolderHarness::new(None);
         std::fs::write(h.share_dir.join("docs/big.bin"), &big).unwrap();
         h.lose_grant(Stage::ReadRelease(1), "docs/big.bin", &[], revoke).await;
     }
@@ -307,7 +271,7 @@ async fn read_stops_releasing_chunks_when_grant_expires_or_revokes_between_chunk
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn revoking_root_grant_of_reshared_chain_stops_read_release() {
-    let h = FolderHarness::new(1_000);
+    let h = FolderHarness::new(None);
     let mid_identity = NodeIdentity::generate().unwrap();
     let mid_store = Arc::new(GrantStore::open(&h.outside_dir.join("mid_grants.db")).unwrap());
     let scope = Scope::new(Resource::Folder { path: h.folder() }, [Action::Read]).unwrap();
@@ -328,13 +292,12 @@ async fn revoking_root_grant_of_reshared_chain_stops_read_release() {
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn write_reports_busy_when_commit_admission_is_exhausted_after_upload() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let peer = h.guest_grants.key();
     let blocking_jobs = PeerQuota::new(1, 1, "blocking work");
     let state = State { blocking_jobs: blocking_jobs.clone(), ..State::default() };
     let pause = h.pause(Stage::WriteCommit, "notes.txt", b"updated", state);
-    let (transfer, release) = tokio::time::timeout(Duration::from_secs(5), pause).await.unwrap();
+    let (transfer, release, _) = tokio::time::timeout(Duration::from_secs(5), pause).await.unwrap();
     let _permit = blocking_jobs.try_reserve(peer, 1).unwrap();
     release.send(()).unwrap();
     let err = transfer.finish().await.unwrap_err();
@@ -346,12 +309,12 @@ async fn write_reports_busy_when_commit_admission_is_exhausted_after_upload() {
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn write_refuses_commit_when_grant_expires_or_revokes_without_partial_mutation() {
-    let h = FolderHarness::new(1_000);
+    let h = FolderHarness::new(None);
     let payload: Vec<u8> = (0..700_000u32).map(|i| (i % 239) as u8).collect();
     h.lose_grant(Stage::WriteCommit, "notes.txt", &payload, false).await;
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
-    let h = FolderHarness::new(1_000);
+    let h = FolderHarness::new(None);
     h.lose_grant(Stage::WriteCommit, "never_created/file.bin", &[], true).await;
     assert!(!h.share_dir.join("never_created").exists());
 }
@@ -359,13 +322,12 @@ async fn write_refuses_commit_when_grant_expires_or_revokes_without_partial_muta
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn cancellation_aborts_list_and_read_before_data_release() {
-    let h = FolderHarness::new(1_000);
+    let h = FolderHarness::new(Some(Action::Read));
     let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(h.share_dir.join("docs/big.bin"), &big).unwrap();
-    h.issue(Action::Read, 10_000);
 
     for (stage, path) in [(Stage::ListRelease, ""), (Stage::ReadRelease(1), "docs/big.bin")] {
-        let (transfer, release) = h.pause(stage, path, &[], State::default()).await;
+        let (transfer, release, _) = h.pause(stage, path, &[], State::default()).await;
         transfer.disconnect();
         release.send(()).unwrap();
         transfer.cancelled().await;
@@ -375,8 +337,7 @@ async fn cancellation_aborts_list_and_read_before_data_release() {
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
 
     let request = h.request(Op::Write, "notes.txt", 1024);
     let mut partial = h.open(&h.guest_grants, request, State::default()).await.unwrap();
@@ -385,29 +346,26 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     assert_eq!(partial.server.await.unwrap().unwrap_err().code, Errc::Cancelled);
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
-    let (transfer, release) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", State::default()).await;
+    let (transfer, release, _) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", State::default()).await;
     transfer.disconnect();
     release.send(()).unwrap();
     transfer.cancelled().await;
     assert!(!h.share_dir.join("new_sub").exists());
 
-    let (mut transfer, _release) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", State::default()).await;
+    let (mut transfer, _release, _) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", State::default()).await;
     transfer.server.abort();
     assert!(transfer.server.await.unwrap_err().is_cancelled());
     assert!(wire::expect::<FolderReply>(&mut transfer.client.recv).await.is_err());
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
-    let (on_blocking, entered, release, done) = Barrier::at(BlockingStage::Write);
-    let state = State { on_blocking: Some(on_blocking), ..State::default() };
+    let state = State::default();
     let budget = state.blocking_jobs.clone();
-    let mut blocked = h.open(&h.guest_grants, h.request(Op::Write, "notes.txt", 1), state).await.unwrap();
-    blocked.upload(b"x").await;
-    entered.await.unwrap();
+    let (blocked, release, done) = h.pause(Stage::Blocking(Op::Write), "notes.txt", b"x", state).await;
     blocked.server.abort();
     assert!(blocked.server.await.unwrap_err().is_cancelled());
     release.send(()).unwrap();
     done.await.unwrap();
-    wait_for_reclaim(&budget).await;
+    budget.wait_empty(200, Duration::from_millis(2)).await;
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
     let request = h.request(Op::Write, "notes.txt", 100);
@@ -423,8 +381,7 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn write_rejects_symlink_introduced_before_commit_without_mutating_target() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let err = h.interrupt(Stage::WriteCommit, "late_link.txt", b"changed", || {
         std::os::unix::fs::symlink(h.outside_dir.join("secret.txt"), h.share_dir.join("late_link.txt")).unwrap();
     }).await.unwrap_err();
@@ -435,8 +392,7 @@ async fn write_rejects_symlink_introduced_before_commit_without_mutating_target(
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn write_stays_anchored_to_retained_root_when_folder_is_renamed_before_commit() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let moved = h.share_dir.parent().unwrap().join("share_moved");
     let reply = h.interrupt(Stage::WriteCommit, "anchored.txt", b"changed", || {
         std::fs::rename(&h.share_dir, &moved).unwrap();
@@ -454,8 +410,7 @@ async fn write_stays_anchored_to_retained_root_when_folder_is_renamed_before_com
 
 #[tokio::test]
 async fn invalid_openings_are_rejected_before_accepting_an_upload() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let mut unknown = h.request(Op::Write, "notes.txt", 1);
     unknown.op = "invalid".into();
     let oversized = h.request(Op::Write, "notes.txt", MAX_FILE as usize + 1);
@@ -472,7 +427,7 @@ async fn invalid_openings_are_rejected_before_accepting_an_upload() {
 #[tokio::test]
 async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_folders() {
     let dir = tempfile::tempdir().unwrap();
-    let clock = ManualClock::new(1_000);
+    let now = Arc::new(AtomicI64::new(1_000));
     let owner_id = NodeIdentity::generate().unwrap();
     let guest_id = NodeIdentity::generate().unwrap();
 
@@ -482,7 +437,7 @@ async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_fold
         let lib = Arc::new(Library::new(store, NodeKey(id.public_key().0), Arc::new(Refuse)));
         let grants = Arc::new(GrantStore::open(&root.join("grants.db")).unwrap());
         let cfg = NodeConfig::new(root.join("node"), sub, "0.4.2");
-        Node::open_with_clock(cfg, KeySource::Keychain, lib, grants.authority(id), clock.clock()).unwrap()
+        Node::open_with_clock(cfg, KeySource::Keychain, lib, grants.authority(id), clock(&now)).unwrap()
     };
 
     let owner = open_node("owner", &owner_id);
@@ -498,13 +453,13 @@ async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_fold
     let raw_token = owner.0.grants.store.renew(&id, &guest.key(), 1_000).unwrap().token;
     guest.0.grants.store.receive(&owner.key(), &raw_token).unwrap();
 
-    clock.set(4_999);
+    now.store(4_999, Ordering::Release);
     assert_eq!(guest.shared_folders(), [SharedFolder { peer: owner.key(), path: folder, can_write: false }]);
 
-    clock.advance(1);
+    now.fetch_add(1, Ordering::AcqRel);
     assert!(guest.shared_folders().is_empty());
 
-    clock.advance(500);
+    now.fetch_add(500, Ordering::AcqRel);
     owner.revoke_grant(&id).await.unwrap();
     assert_eq!(owner.issued_grants().unwrap()[0].revoked_ms, Some(5_500));
 }
@@ -512,8 +467,7 @@ async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_fold
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn folder_list_enforces_frame_entry_and_byte_caps() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Read, 10_000);
+    let h = FolderHarness::new(Some(Action::Read));
     let sub = h.share_dir.join("many");
     std::fs::create_dir_all(&sub).unwrap();
     for i in 0..12 {
@@ -546,11 +500,8 @@ impl FolderHarness {
     fn other_reader(&self) -> GrantService {
         let identity = NodeIdentity::generate().unwrap();
         let store = Arc::new(GrantStore::open(&self.outside_dir.join("guest_b.db")).unwrap());
-        let guest = GrantService::with_clock(store.authority(&identity), 60_000, self.clock.clock());
-        let scope = Scope::new(Resource::Folder { path: self.folder() }, [Action::Read]).unwrap();
-        let grant = GrantSpec { scopes: vec![scope], ttl_ms: 9_000, reshare: false, until_ms: Some(10_000) };
-        let issued = self.owner_store.issue(&self.owner_identity, guest.key(), grant, 1_000).unwrap();
-        guest.receive(self.owner_identity.public_key(), &issued.token, &[]).unwrap();
+        let guest = GrantService::with_clock(store.authority(&identity), 60_000, clock(&self.now));
+        self.issue(&guest, Action::Read, 10_000);
         guest
     }
 
@@ -559,12 +510,8 @@ impl FolderHarness {
         assert_eq!(transfer.finish().await.unwrap().data, bytes);
     }
 
-    async fn detach_read(&self, path: &str, mut state: State) -> (Sender<()>, Receiver<()>) {
-        let (blocking_hook, entered, release, done) = Barrier::at(BlockingStage::Read);
-        state.on_blocking = Some(blocking_hook);
-        let request = self.request(Op::Read, path, 0);
-        let transfer = self.open(&self.guest_grants, request, state).await.unwrap();
-        entered.await.unwrap();
+    async fn detach_read(&self, path: &str, state: State) -> (Sender<()>, Receiver<()>) {
+        let (transfer, release, done) = self.pause(Stage::Blocking(Op::Read), path, &[], state).await;
         transfer.disconnect();
         transfer.cancelled().await;
         (release, done)
@@ -572,21 +519,9 @@ impl FolderHarness {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-async fn wait_for_reclaim(budget: &PeerQuota) {
-    for _ in 0..200 {
-        if budget.used() == (0, 0) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    assert_eq!(budget.used(), (0, 0));
-}
-
-#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn per_peer_memory_limit_isolates_unrelated_peers_and_reclaims_on_completion() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let payload_a = vec![b'a'; 1024];
     std::fs::write(h.share_dir.join("a.bin"), &payload_a).unwrap();
 
@@ -601,7 +536,7 @@ async fn per_peer_memory_limit_isolates_unrelated_peers_and_reclaims_on_completi
     };
     let state = State::new(limits);
     let budget = state.transfer_memory.clone();
-    let (transfer, release) = h.pause(Stage::ReadRelease(0), "a.bin", &[], state.clone()).await;
+    let (transfer, release, _) = h.pause(Stage::ReadRelease(0), "a.bin", &[], state.clone()).await;
     assert_eq!(budget.peer_used(&h.guest_grants.key()), 1024);
 
     let err = h.exchange(Op::Write, "blocked.bin", &[b'x'; 512], state.clone()).await.unwrap_err();
@@ -620,8 +555,7 @@ async fn per_peer_memory_limit_isolates_unrelated_peers_and_reclaims_on_completi
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn detached_blocking_work_retains_owned_memory_reservation_until_finish() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     std::fs::write(h.share_dir.join("detached.bin"), vec![b'd'; 1024]).unwrap();
 
     let limits = ResourceLimits {
@@ -640,14 +574,13 @@ async fn detached_blocking_work_retains_owned_memory_reservation_until_finish() 
 
     release.send(()).unwrap();
     done.await.unwrap();
-    wait_for_reclaim(&budget).await;
+    budget.wait_empty(200, Duration::from_millis(2)).await;
 }
 
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn idle_deadlines_timeout_stalls_but_allow_active_slow_progress() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
     let mut state = State::new(ResourceLimits {
         max_transfer_bytes_per_peer: 4 * 1024 * 1024,
         max_transfer_bytes_global: 8 * 1024 * 1024,
@@ -679,8 +612,7 @@ async fn idle_deadlines_timeout_stalls_but_allow_active_slow_progress() {
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn detached_blocking_jobs_are_bounded_per_peer_without_starving_unrelated_peers() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Read, 10_000);
+    let h = FolderHarness::new(Some(Action::Read));
 
     let guest_b = h.other_reader();
     let state = State::new(ResourceLimits {
@@ -700,14 +632,13 @@ async fn detached_blocking_jobs_are_bounded_per_peer_without_starving_unrelated_
 
     release.send(()).unwrap();
     done.await.unwrap();
-    wait_for_reclaim(&blocking_jobs).await;
+    blocking_jobs.wait_empty(200, Duration::from_millis(2)).await;
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
 #[tokio::test]
 async fn unsupported_platform_folder_requests_fail_closed_without_mutating_files() {
-    let h = FolderHarness::new(1_000);
-    h.issue(Action::Write, 10_000);
+    let h = FolderHarness::new(Some(Action::Write));
 
     for (op, path, data) in [
         (Op::List, "", &[][..]),

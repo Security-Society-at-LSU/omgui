@@ -147,6 +147,8 @@ impl Drop for QuotaReservation {
 pub(crate) struct ProtocolState {
     pub streams: Arc<PeerQuota>,
     folder: Arc<folder::State>,
+    #[cfg(test)]
+    drive: std::sync::OnceLock<tests::Barrier<()>>,
 }
 
 impl ProtocolState {
@@ -154,6 +156,8 @@ impl ProtocolState {
         Self {
             streams: PeerQuota::new(limits.max_streams_per_peer, limits.max_streams_global, "stream"),
             folder: Arc::new(folder::State::new(limits.clone())),
+            #[cfg(test)]
+            drive: Default::default(),
         }
     }
 }
@@ -284,6 +288,45 @@ pub(crate) async fn open(node: &Node, peer: NodeId, label: &[u8], opening: &impl
 mod tests {
     use super::*;
     use omgui_trust::NodeIdentity;
+    use tokio::sync::oneshot::{Receiver, Sender};
+
+    struct Signals {
+        entered: Sender<()>,
+        wait: Receiver<()>,
+        done: Sender<()>,
+    }
+
+    pub(super) struct Barrier<T> {
+        target: T,
+        signals: Mutex<Option<Signals>>,
+    }
+
+    impl<T: PartialEq> Barrier<T> {
+        pub(super) fn at(target: T) -> (Self, Receiver<()>, Sender<()>, Receiver<()>) {
+            use tokio::sync::oneshot;
+            let (entered, reached) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let (done, finished) = oneshot::channel();
+            let signals = Mutex::new(Some(Signals { entered, wait, done }));
+            (Self { target, signals }, reached, release, finished)
+        }
+
+        pub(super) fn enter(&self, stage: T) -> Option<(Receiver<()>, Sender<()>)> {
+            if stage != self.target {
+                return None;
+            }
+            let Signals { entered, wait, done } = self.signals.locked().take()?;
+            let _ = entered.send(());
+            Some((wait, done))
+        }
+    }
+
+    impl PeerQuota {
+        pub(super) async fn wait_empty(&self, attempts: usize, delay: Duration) {
+            crate::test_peers::wait_until(attempts, delay, || self.used() == (0, 0)).await;
+            assert_eq!(self.used(), (0, 0));
+        }
+    }
 
     #[test]
     fn peer_quota_bounds_per_peer_before_global_without_starving_unrelated_peers() {

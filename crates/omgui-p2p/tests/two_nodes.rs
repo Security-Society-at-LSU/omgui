@@ -3,8 +3,8 @@ use omgui_bus::SessionWriter;
 use omgui_core_api::{Dom, Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::NodeId as DomNodeId;
 use omgui_util_api::time::now_ms;
-use omgui_p2p::{AddedProtocol, DriveOutcome, Endpoint, GrantDirection, Node, NodeConfig, NodeEvent, NearbySource, Stream, TransportKind};
-use omgui_trust::{Action, GrantId, NodeIdentity, Resource, Scope};
+use omgui_p2p::{AddedProtocol, DriveOutcome, Endpoint, GrantDirection, Node, NodeConfig, NodeSlot, NodeEvent, NearbySource, Stream, TransportKind};
+use omgui_trust::{Action, GrantId, NodeIdentity, Resource};
 use omgui_util_api::error::Errc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +12,8 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "support/peers.rs"]
 mod peers;
-use peers::{Peer, addresses, meet, pair, peer, peer_with};
+use peers::{Peer, addresses, expect_delivery, first_message, grant, meet, pair, peer, peer_with};
 
-async fn grant(owner: &Node, guest: &Node, resource: Resource, action: Action) -> GrantId {
-    owner.issue_grant(&guest.key().to_string(), vec![Scope::new(resource, [action]).unwrap()], None, false).await.unwrap()
-}
 async fn drive_and_fork(owner: &Node, guest: &Node, id: &str) {
     for action in [Action::Drive, Action::Fork] {
         grant(owner, guest, Resource::Session { id: id.into() }, action).await;
@@ -47,21 +44,13 @@ fn session(owner: &Peer, id: &str) -> (Arc<SessionWriter>, DomNodeId) {
     (writer, answer.node)
 }
 
-async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..200 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for {what}");
+async fn eventually(what: &str, check: impl FnMut() -> bool) {
+    assert!(peers::wait_until(200, Duration::from_millis(25), check).await, "timed out waiting for {what}");
 }
 
 fn text_of(dom: &Dom, role: &str) -> Option<String> {
     dom.iter().find(|n| n.kind == ElementKind::Message && n.str_attr(attr::ROLE) == Some(role)).map(|n| n.text.clone())
 }
-
-fn first_message(dom: &Dom) -> DomNodeId { dom.iter().find(|n| n.kind == ElementKind::Message).unwrap().id }
 
 fn given(node: &Node) -> Vec<GrantId> { node.grants().into_iter().filter(|g| g.direction == GrantDirection::Given && !g.ended).map(|g| g.id).collect() }
 
@@ -194,13 +183,7 @@ async fn an_incoming_hello_delivers_waiting_grants_to_the_dial_back_address() {
     let id = grant(&owner.node, &guest.node, Resource::Session { id: "shared".into() }, Action::Drive).await;
     assert!(guest.node.grants().is_empty());
 
-    let mut events = guest.node.events();
-    guest.node.add_peer(&owner.node.key().to_string(), Some(&addresses(&owner.node).0.to_string())).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !guest.node.grants().iter().any(|g| g.id == id) {
-            events.recv().await.unwrap();
-        }
-    }).await.expect("the issuer did not deliver the pending grant on contact");
+    expect_delivery(&guest.node, id, guest.node.add_peer(&owner.node.key().to_string(), Some(&addresses(&owner.node).0.to_string()))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -615,13 +598,10 @@ async fn per_peer_stream_overload_does_not_starve_unrelated_peers_and_reclaims_o
 #[cfg(any(target_os = "linux", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folder_list_frame_and_entry_caps_work_end_to_end() {
-    let owner = peer_with("owner", |cfg| {
+    let (owner, guest) = peers::pair_with("owner", "guest", |cfg| {
         cfg.limits.max_folder_list_frame_bytes = 512;
         cfg.limits.max_folder_list_entries = 8;
-    })
-    .await;
-    let guest = peer("guest").await;
-    meet(&owner.node, &guest.node).await;
+    }).await;
 
     let dir = tempfile::tempdir().unwrap();
     let share = omgui_exec::paths::canonicalize(dir.path()).unwrap();

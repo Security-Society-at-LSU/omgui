@@ -155,7 +155,9 @@ async fn subscription(node: &Node, peer: NodeId, subscribe: Subscribe, mut strea
             request = requests.recv() => match request {
                 Some(Body::Drive(drive)) => {
                     #[cfg(test)]
-                    test_hooks::pause_drive(&subscribe.session).await;
+                    if let Some((release, _)) = node.0.protocols.drive.get().and_then(|gate| gate.enter(())) {
+                        let _ = release.await;
+                    }
                     Body::DriveResult(driven(&writer, &projection, access, key, drive))
                 }
                 Some(Body::Prompt(prompt)) if prompt.session != subscribe.session => refusal("a prompt on this stream must name its session"),
@@ -407,33 +409,6 @@ impl RemoteView {
 
     pub async fn answer(&self, decision: DomNodeId, values: Vec<String>, reason: Option<String>) -> Result<()> {
         self.call(Body::Answer(Answer { session: self.session.clone(), decision: decision.0, values, reason })).await.map(drop)
-    }
-}
-
-#[cfg(test)]
-mod test_hooks {
-    use omgui_util_api::LockExt;
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    use tokio::sync::oneshot;
-
-    type DriveBarrier = (oneshot::Sender<()>, oneshot::Receiver<()>);
-
-    static BARRIERS: LazyLock<Mutex<HashMap<String, DriveBarrier>>> = LazyLock::new(Default::default);
-
-    pub(super) fn install_drive_barrier(session: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        BARRIERS.locked().insert(session.to_owned(), (entered_tx, release_rx));
-        (entered_rx, release_tx)
-    }
-
-    pub(super) async fn pause_drive(session: &str) {
-        let barrier = BARRIERS.locked().remove(session);
-        if let Some((entered_tx, release_rx)) = barrier {
-            let _ = entered_tx.send(());
-            let _ = release_rx.await;
-        }
     }
 }
 
