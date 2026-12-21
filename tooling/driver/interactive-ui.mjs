@@ -41,7 +41,7 @@ export function snapshot(contents) {
 }
 
 function isClickable() {
-  if (!(this instanceof Element) || !this.getClientRects().length || getComputedStyle(this).visibility !== 'visible' ||
+  if (this.nodeType !== Node.ELEMENT_NODE || !this.getClientRects().length || getComputedStyle(this).visibility !== 'visible' ||
       this.closest('[inert], [aria-hidden="true"]') || this.matches(':disabled, [aria-disabled="true"]')) return false;
   this.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
   const {left, top, right, bottom} = this.getBoundingClientRect();
