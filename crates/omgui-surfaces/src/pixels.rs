@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use std::ops::Range;
 use omgui_base_api::surface::{Encoding, Rect};
 use crate::stream::Frame;
@@ -109,12 +110,20 @@ impl RgbaImage {
     pub fn to_png(&self) -> Result<Vec<u8>> {
         encode_png(self.width, self.height, &self.data)
     }
+
+    pub fn frame_png(&self) -> Result<Vec<u8>> {
+        png(self.width, self.height, &self.data, FilterType::Sub)
+    }
 }
 
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    png(width, height, rgba, FilterType::default())
+}
+
+fn png(width: u32, height: u32, rgba: &[u8], filter: FilterType) -> Result<Vec<u8>> {
     use image::ImageEncoder;
     let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out)
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, filter)
         .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| codec("PNG")(e.to_string()))?;
     Ok(out)

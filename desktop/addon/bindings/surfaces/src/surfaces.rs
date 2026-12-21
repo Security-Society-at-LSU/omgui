@@ -9,7 +9,7 @@ use napi::bindgen_prelude::Buffer;
 use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_account_api::McpServerSpec;
-use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceInfo, SurfaceUri};
+use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceUri};
 use omgui_surfaces::stream::{Frame, Surface};
 use omgui_core_api::SurfaceMode;
 use omgui_harness_api::Capabilities;
@@ -84,33 +84,21 @@ struct Surfaces {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
-    #[serde(flatten)]
-    offer: Offer,
-    shared: bool,
-    version: u32,
-    problem: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Offer {
     uri: SurfaceUri,
     name: String,
     server: String,
     mode: SurfaceMode,
     width: u32,
     height: u32,
+    #[serde(flatten)]
+    open: Option<OpenDetails>,
 }
 
-fn offer(info: SurfaceInfo, origin: &Origin) -> Offer {
-    Offer {
-        uri: info.uri,
-        name: display_name(&info.name),
-        server: origin.server().to_owned(),
-        mode: info.mode,
-        width: info.width,
-        height: info.height,
-    }
+#[derive(Serialize)]
+struct OpenDetails {
+    shared: bool,
+    version: u32,
+    problem: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -124,11 +112,11 @@ struct Browser {
 struct Snapshot {
     revision: String,
     browser: Option<Browser>,
-    capture: &'static str,
+    capture: CaptureMode,
     virtual_display_unavailable: Option<String>,
     capture_pending: bool,
     open: Vec<Entry>,
-    available: Vec<Offer>,
+    available: Vec<Entry>,
 }
 
 #[derive(Serialize)]
@@ -224,13 +212,6 @@ fn stamp(path: &Path) -> Option<Stamp> {
 
 fn display_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
-}
-
-fn capture_name(capture: CaptureMode) -> &'static str {
-    match capture {
-        CaptureMode::Screencast => "screencast",
-        CaptureMode::VirtualDisplay => "virtualDisplay",
-    }
 }
 
 async fn surfaces(data_dir: String) -> Result<Arc<Surfaces>> {
@@ -376,15 +357,25 @@ impl Surfaces {
             .ok_or_else(|| invalid(format!("No surface {uri} is open for this session")))
     }
 
-    fn entry(&self, info: SurfaceInfo, origin: &Origin, shared: bool) -> Entry {
-        let (version, problem) = self.files.locked().get(&info.uri)
-            .map(|file| (file.version, file.problem.clone())).unwrap_or_default();
-        Entry { offer: offer(info, origin), shared, version, problem }
+    fn entry(&self, Listed { info, origin, open, owner }: Listed) -> Entry {
+        let open = open.then(|| {
+            let (version, problem) = self.files.locked().get(&info.uri)
+                .map(|file| (file.version, file.problem.clone())).unwrap_or_default();
+            OpenDetails { shared: owner.is_none(), version, problem }
+        });
+        Entry {
+            uri: info.uri,
+            name: display_name(&info.name),
+            server: origin.server().to_owned(),
+            mode: info.mode,
+            width: info.width,
+            height: info.height,
+            open,
+        }
     }
 
     fn entry_json(&self, opened: &Opened) -> Result<String> {
-        let entry = self.entry(opened.surface.info(), &opened.origin, opened.owner.is_none());
-        serde_json::to_string(&entry).operation("Serialize surface")
+        serde_json::to_string(&self.entry(opened.listed())).operation("Serialize surface")
     }
 
     fn opened_entry(&self, opened: &Opened, session: Option<&str>) -> Result<String> {
@@ -397,15 +388,9 @@ impl Surfaces {
     async fn snapshot(&self, revision: u64, session: Option<&str>) -> Result<String> {
         let hub = &self.hub;
         let capture_pending = hub.capture_pending().await;
-        let mut open = Vec::new();
-        let mut available = Vec::new();
-        for Listed { info, origin, open: is_open, owner } in hub.list().await {
-            if !is_open {
-                available.push(offer(info, &origin));
-            } else if visible_to(owner.as_deref(), session) {
-                open.push(self.entry(info, &origin, owner.is_none()));
-            }
-        }
+        let (open, available) = hub.visible(None, session).await
+            .map(|item| self.entry(item))
+            .partition(|entry| entry.open.is_some());
         let config = hub.config();
         serde_json::to_string(&Snapshot {
             revision: revision.to_string(),
@@ -413,7 +398,7 @@ impl Surfaces {
                 label: omgui_surfaces::browser::browser_label(&browser.executable),
                 sandbox: browser.sandbox,
             }),
-            capture: capture_name(hub.capture()),
+            capture: hub.capture(),
             virtual_display_unavailable: config.virtual_display.as_ref().err().cloned(),
             capture_pending,
             open,
@@ -628,23 +613,13 @@ impl Viewer {
             Arc::clone(image)
         };
         let (width, height) = (image.width, image.height);
-        let encoded = Encoded { width, height, mime: "image/png", data: Bytes::from(png(width, height, &image.data)?) };
+        let encoded = Encoded { width, height, mime: "image/png", data: Bytes::from(image.frame_png()?) };
         let mut picture = self.picture.locked();
         if picture.rgba.as_ref().is_some_and(|current| Arc::ptr_eq(current, &image)) {
             picture.encoded = Some(encoded.clone());
         }
         Ok(Some(encoded))
     }
-}
-
-fn png(width: u32, height: u32, rgba: &[u8]) -> omgui_util_api::error::Result<Vec<u8>> {
-    use image::ImageEncoder;
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    let mut out = Vec::new();
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub)
-        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(|error| omgui_util_api::error::err(omgui_util_api::error::Errc::Parse, format!("PNG: {error}")))?;
-    Ok(out)
 }
 
 async fn follow(viewer: Weak<Viewer>, surface: Arc<dyn Surface>, mut frames: broadcast::Receiver<Arc<Frame>>) {
@@ -840,9 +815,8 @@ pub(crate) async fn surfaces_close(data_dir: String, session: Option<String>, ur
 
 #[napi]
 pub(crate) async fn surfaces_set_capture(data_dir: String, capture: String) -> Result<()> {
-    let mode = [CaptureMode::Screencast, CaptureMode::VirtualDisplay].into_iter()
-        .find(|&mode| capture_name(mode) == capture)
-        .ok_or_else(|| invalid("Invalid browser capture"))?;
+    let mode: CaptureMode = serde_json::from_value(serde_json::Value::String(capture))
+        .map_err(|_| invalid("Invalid browser capture"))?;
     let surfaces = surfaces(data_dir).await?;
     if surfaces.hub.capture() == mode {
         return Ok(());

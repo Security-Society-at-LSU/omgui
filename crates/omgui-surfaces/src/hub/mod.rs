@@ -22,7 +22,7 @@ use omgui_util_api::error::{Errc, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 #[derive(Clone, Debug)]
@@ -34,7 +34,8 @@ pub struct HubConfig {
     pub virtual_display: Result<VirtualDisplaySetup, String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum CaptureMode {
     #[default]
     Screencast,
@@ -109,6 +110,10 @@ impl Opened {
         Self { info: surface.info(), origin, surface, owner }
     }
 
+    pub fn listed(&self) -> Listed {
+        Listed { info: self.surface.info(), origin: self.origin.clone(), open: true, owner: self.owner.clone() }
+    }
+
     fn check_owner(&self, owner: Option<&str>) -> Result<()> {
         if !visible_to(self.owner.as_deref(), owner) {
             return Err(omgui_util_api::error::err(Errc::Rejected, format!("{} belongs to another session", self.info.uri)));
@@ -163,9 +168,9 @@ pub struct SurfaceHub {
     vnc: RfbServer,
     mcp: Mutex<Option<Arc<dyn McpClient>>>,
     declared: Mutex<BTreeMap<String, Vec<SurfaceInfo>>>,
-    open: Mutex<Vec<Opened>>,
+    open: Mutex<Arc<Vec<Opened>>>,
     admission: Mutex<Admission>,
-    vm_slots: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    vm_slots: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     events: broadcast::Sender<HubEvent>,
 }
 
@@ -179,7 +184,7 @@ impl SurfaceHub {
             vnc: RfbServer::default(),
             mcp: Mutex::default(),
             declared: Mutex::default(),
-            open: Mutex::new(Vec::new()),
+            open: Mutex::default(),
             admission: Mutex::default(),
             vm_slots: Mutex::default(),
             events: broadcast::channel(64).0,
@@ -238,13 +243,8 @@ impl SurfaceHub {
 
     fn vm_slot(&self, address: &str) -> Arc<AsyncMutex<()>> {
         let mut slots = self.vm_slots.locked();
-        slots.retain(|_, slot| slot.strong_count() > 0);
-        if let Some(slot) = slots.get(address).and_then(Weak::upgrade) {
-            return slot;
-        }
-        let slot = Arc::new(AsyncMutex::new(()));
-        slots.insert(address.to_owned(), Arc::downgrade(&slot));
-        slot
+        slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        slots.entry(address.to_owned()).or_default().clone()
     }
 
     pub fn tools(self: &Arc<Self>) -> Vec<ToolSpec> {
@@ -328,7 +328,7 @@ impl SurfaceHub {
             if let Some(existing) = open.iter().find(|o| o.info.uri == opened.info.uri) {
                 return existing.clone();
             }
-            open.push(opened.clone());
+            Arc::make_mut(&mut open).push(opened.clone());
         }
         self.emit(HubEvent::Opened { info: opened.info.clone(), origin: opened.origin.clone(), owner: opened.owner.clone() });
         opened
@@ -339,14 +339,14 @@ impl SurfaceHub {
     }
 
     pub fn open_surfaces(&self) -> Vec<Opened> {
-        self.open.locked().clone()
+        self.open.locked().as_ref().clone()
     }
 
     pub async fn close(&self, uri: &SurfaceUri) -> Result<()> {
         let opened = {
             let mut open = self.open.locked();
             let index = open.iter().position(|o| &o.info.uri == uri).ok_or_else(|| not_found(uri))?;
-            open.remove(index)
+            Arc::make_mut(&mut open).remove(index)
         };
         match opened.origin {
             Origin::Browser => {
@@ -361,11 +361,8 @@ impl SurfaceHub {
     }
 
     pub async fn list(&self) -> Vec<Listed> {
-        let open = self.open_surfaces();
-        let mut listed: Vec<Listed> = open
-            .iter()
-            .map(|o| Listed { info: o.surface.info(), origin: o.origin.clone(), open: true, owner: o.owner.clone() })
-            .collect();
+        let open = self.open.locked().clone();
+        let mut listed: Vec<_> = open.iter().map(Opened::listed).collect();
         listed.extend(self.vnc.list().into_iter().map(|info| Listed { info, origin: Origin::Vm, open: false, owner: None }));
         for (server, infos) in self.declared.locked().iter() {
             listed.extend(infos.iter().map(|info| Listed {
@@ -379,7 +376,7 @@ impl SurfaceHub {
         listed
     }
 
-    async fn visible<'a>(&self, scope: Option<&'a str>, session: Option<&'a str>) -> impl Iterator<Item = Listed> + 'a {
+    pub async fn visible<'a>(&self, scope: Option<&'a str>, session: Option<&'a str>) -> impl Iterator<Item = Listed> + 'a {
         self.list().await.into_iter().filter(move |l| {
             scope.is_none_or(|s| s == l.info.uri.server()) && visible_to(l.owner.as_deref(), session)
         })

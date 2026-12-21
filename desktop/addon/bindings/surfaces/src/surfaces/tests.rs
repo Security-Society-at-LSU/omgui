@@ -261,6 +261,10 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert!(surfaces_close(dir.into(), other.clone(), uri.into()).await.is_err());
         assert!(surfaces_document(dir.into(), None, uri.into()).await.is_err());
         let opened = surfaces.hub.opened(&uri.parse().unwrap()).unwrap();
+        let offer = Listed { open: false, owner: None, ..opened.listed() };
+        assert_eq!(serde_json::to_value(surfaces.entry(offer)).unwrap(), json!({
+            "uri":uri, "name":"picture.png", "server":"docs", "mode":"document", "width":3, "height":2
+        }));
         assert!(surfaces.opened_entry(&opened, other.as_deref()).is_err());
         assert!(surfaces.opened_entry(&opened, None).is_err());
 

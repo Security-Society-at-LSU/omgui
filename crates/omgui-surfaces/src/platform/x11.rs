@@ -83,24 +83,17 @@ impl X11Capture {
         }
         to_rgba(&mut data, self.layout);
 
-        let band = match &self.previous {
-            Some((w, h, previous)) if !keyframe && (*w, *h) == (width, height) => {
-                let Some(band) = changed_rows(previous, &data, width) else { return Ok(None) };
-                Some(band)
-            }
-            _ => None,
-        };
         let full = Bytes::from(data);
-        let (region, keyframe, data) = match band {
-            Some((first, last)) if first > 0 || last + 1 < height => {
-                let rows = first as usize * row..(last as usize + 1) * row;
-                (Rect { x: 0, y: first, width, height: last + 1 - first }, false, full.slice(rows))
+        let (region, data) = match &self.previous {
+            Some((w, h, previous)) if !keyframe && (*w, *h) == (width, height) => {
+                let Some((first, last)) = changed_rows(previous, &full, width) else { return Ok(None) };
+                let region = Rect { x: 0, y: first, width, height: last + 1 - first };
+                (Some(region), full.slice(first as usize * row..(last as usize + 1) * row))
             }
-            _ => (Rect { x: 0, y: 0, width, height }, true, full.clone()),
+            _ => (None, full.clone()),
         };
         self.previous = Some((width, height, full));
-        let (seq, captured_us, input_seq, encoding) = (0, 0, 0, Encoding::Rgba);
-        Ok(Some(Frame { seq, captured_us, input_seq, width, height, region, encoding, keyframe, data }))
+        Ok(Some(Frame::still((width, height), region, 0, 0, Encoding::Rgba, data)))
     }
 }
 
