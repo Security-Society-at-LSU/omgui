@@ -31,10 +31,10 @@ struct CachedBackend {
     backend: Backend,
 }
 
-struct TicketEntry {
+struct SignOutChoices {
     backend: Backend,
     entry: ProviderEntry,
-    credential: Credential,
+    issued: Vec<(String, Credential)>,
 }
 
 #[derive(Default)]
@@ -42,7 +42,7 @@ struct WorkspaceAccounts {
     backend: AsyncMutex<Option<CachedBackend>>,
     providers: Mutex<Vec<ProviderEntry>>,
     logins: Mutex<HashMap<String, Arc<LoginSession>>>,
-    tickets: Mutex<HashMap<String, TicketEntry>>,
+    tickets: Mutex<HashMap<ProviderKey, SignOutChoices>>,
 }
 
 struct LoginSession {
@@ -63,50 +63,10 @@ impl UrlOpener for HostUrlOpener {
     }
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportProviderKey {
-    harness: String,
-    provider: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum RemovalKind {
-    Listed,
-    Command,
-    Unsupported,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum ExportAuth {
-    Login {
-        signed_in: bool,
-        account: Option<String>,
-    },
-    ApiKey {
-        configured_via: Option<String>,
-        instructions: String,
-    },
-    Unavailable {
-        reason: String,
-    },
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportProviderEntry {
-    key: ExportProviderKey,
-    name: String,
-    harness_name: String,
-    removal: RemovalKind,
-    auth: ExportAuth,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum LoginPhase {
+    #[default]
     Starting,
     Browser,
     Succeeded,
@@ -121,7 +81,7 @@ struct LoginPrompt {
     placeholder: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LoginState {
     session_id: String,
@@ -140,20 +100,7 @@ struct LoginState {
 
 impl LoginState {
     fn new(session_id: String, auto_open: bool) -> Self {
-        Self {
-            session_id,
-            seq: 1,
-            phase: LoginPhase::Starting,
-            url: None,
-            copy_url: None,
-            url_seq: None,
-            auto_open,
-            instructions: None,
-            progress: None,
-            prompt: None,
-            account: None,
-            error: None,
-        }
+        Self { session_id, seq: 1, auto_open, ..Self::default() }
     }
 
     fn is_running(&self) -> bool {
@@ -165,70 +112,42 @@ impl LoginState {
     }
 
     fn apply(&mut self, update: LoginUpdate) -> bool {
-        if !self.is_running() {
+        if self.is_terminal() {
             return false;
         }
+        let seq = self.seq.saturating_add(1);
         match update {
-            LoginUpdate::Url {
-                url,
-                launch_url,
-                instructions,
-            } => {
-                let safe_url = sanitized_http_url(&url);
-                let safe_copy = launch_url
-                    .as_deref()
-                    .and_then(sanitized_http_url)
-                    .or_else(|| safe_url.clone());
-                self.seq = self.seq.saturating_add(1);
+            LoginUpdate::Url { url, launch_url, instructions } => {
                 self.phase = LoginPhase::Browser;
-                self.url = safe_url.clone();
-                self.copy_url = safe_copy;
-                self.url_seq = safe_url.map(|_| self.seq);
+                self.url = sanitized_http_url(&url);
+                self.copy_url = launch_url.as_deref().and_then(sanitized_http_url).or_else(|| self.url.clone());
+                self.url_seq = self.url.as_ref().map(|_| seq);
                 self.instructions = instructions;
                 self.progress = None;
                 self.prompt = None;
-                true
             }
-            LoginUpdate::Progress(message) => {
-                self.seq = self.seq.saturating_add(1);
-                self.progress = Some(message);
-                true
-            }
-            LoginUpdate::Prompt {
-                message,
-                placeholder,
-            } => {
+            LoginUpdate::Progress(message) => self.progress = Some(message),
+            LoginUpdate::Prompt { message, placeholder } => {
                 if self.phase != LoginPhase::Browser {
                     return false;
                 }
-                self.seq = self.seq.saturating_add(1);
-                self.prompt = Some(LoginPrompt {
-                    message,
-                    placeholder,
-                });
-                true
+                self.prompt = Some(LoginPrompt { message, placeholder });
             }
             LoginUpdate::Succeeded { account } => {
-                self.seq = self.seq.saturating_add(1);
                 self.phase = LoginPhase::Succeeded;
                 self.account = account;
-                self.prompt = None;
-                true
             }
             LoginUpdate::Failed(message) => {
-                self.seq = self.seq.saturating_add(1);
                 self.phase = LoginPhase::Failed;
                 self.error = Some(message);
-                self.prompt = None;
-                true
             }
-            LoginUpdate::Cancelled => {
-                self.seq = self.seq.saturating_add(1);
-                self.phase = LoginPhase::Cancelled;
-                self.prompt = None;
-                true
-            }
+            LoginUpdate::Cancelled => self.phase = LoginPhase::Cancelled,
         }
+        if self.is_terminal() {
+            self.prompt = None;
+        }
+        self.seq = seq;
+        true
     }
 
     fn submit_input(&mut self) -> bool {
@@ -239,25 +158,6 @@ impl LoginState {
         self.prompt = None;
         true
     }
-
-    fn cancel(&mut self) -> bool {
-        if !self.is_running() {
-            return false;
-        }
-        self.seq = self.seq.saturating_add(1);
-        self.phase = LoginPhase::Cancelled;
-        self.prompt = None;
-        true
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportCredential {
-    ticket: String,
-    label: String,
-    detail: String,
-    active: bool,
 }
 
 #[derive(Serialize)]
@@ -271,65 +171,21 @@ fn sanitized_http_url(raw: &str) -> Option<String> {
         .then(|| raw.to_owned())
 }
 
-fn removal_kind(removal: &Removal) -> RemovalKind {
-    match removal {
-        Removal::Listed => RemovalKind::Listed,
-        Removal::Command(_) => RemovalKind::Command,
-        Removal::Unsupported => RemovalKind::Unsupported,
+fn export_credentials(issued: &[(String, Credential)]) -> Result<String> {
+    #[derive(Serialize)]
+    struct Choice<'a> {
+        ticket: &'a str,
+        label: &'a str,
+        detail: &'a str,
+        active: bool,
     }
-}
-
-fn export_provider(entry: &ProviderEntry) -> ExportProviderEntry {
-    let auth = match &entry.auth {
-        Auth::Login { signed_in, account } => ExportAuth::Login {
-            signed_in: *signed_in,
-            account: account.clone(),
-        },
-        Auth::ApiKey {
-            configured_via,
-            instructions,
-        } => ExportAuth::ApiKey {
-            configured_via: configured_via.clone(),
-            instructions: instructions.clone(),
-        },
-        Auth::Unavailable { reason } => ExportAuth::Unavailable {
-            reason: reason.clone(),
-        },
-    };
-    ExportProviderEntry {
-        key: ExportProviderKey {
-            harness: entry.key.harness.clone(),
-            provider: entry.key.provider.clone(),
-        },
-        name: entry.name.clone(),
-        harness_name: entry.harness_name.clone(),
-        removal: removal_kind(&entry.removal),
-        auth,
-    }
-}
-
-fn export_providers(entries: &[ProviderEntry]) -> Result<String> {
-    let exported: Vec<ExportProviderEntry> = entries.iter().map(export_provider).collect();
-    serde_json::to_string(&exported).map_err(|e| operation_error("Serialize account providers", e))
-}
-
-fn export_credentials(
-    credentials: Vec<Credential>,
-    mut issue_ticket: impl FnMut() -> String,
-) -> (Vec<ExportCredential>, Vec<(String, Credential)>) {
-    let mut exported = Vec::with_capacity(credentials.len());
-    let mut issued = Vec::with_capacity(credentials.len());
-    for credential in credentials {
-        let ticket = issue_ticket();
-        exported.push(ExportCredential {
-            ticket: ticket.clone(),
-            label: credential.label.clone(),
-            detail: credential.detail.clone(),
-            active: credential.active,
-        });
-        issued.push((ticket, credential));
-    }
-    (exported, issued)
+    let choices: Vec<_> = issued.iter().map(|(ticket, credential)| Choice {
+        ticket,
+        label: &credential.label,
+        detail: &credential.detail,
+        active: credential.active,
+    }).collect();
+    serde_json::to_string(&choices).map_err(|e| operation_error("Serialize credentials", e))
 }
 
 fn validate_key_part(kind: &str, value: &str) -> Result<()> {
@@ -400,32 +256,35 @@ pub async fn models_backend(lease: &Lease) -> Result<Backend> {
     workspace_backend(&workspace_accounts(lease.data_dir()), lease.data_dir()).await
 }
 
+async fn accounts_backend(data_dir: String) -> Result<(Arc<WorkspaceAccounts>, Backend)> {
+    let lease = Lease::acquire(data_dir).await?;
+    let data = lease.data_dir().to_owned();
+    let workspace = workspace_accounts(&data);
+    drop(lease);
+    let backend = workspace_backend(&workspace, &data).await?;
+    Ok((workspace, backend))
+}
+
 async fn provider_entry(
     workspace: &WorkspaceAccounts,
     backend: &Backend,
     key: &ProviderKey,
-) -> ProviderEntry {
-    let cached = workspace
-        .providers
-        .locked()
-        .iter()
-        .find(|entry| &entry.key == key)
-        .cloned();
-    if let Some(entry) = cached {
-        return entry;
+) -> Option<ProviderEntry> {
+    let find = |entries: &[ProviderEntry]| entries.iter().find(|entry| &entry.key == key).cloned();
+    if let Some(entry) = find(&workspace.providers.locked()) {
+        return Some(entry);
     }
     let refreshed = backend.providers().await;
-    let found = refreshed.iter().find(|entry| &entry.key == key).cloned();
+    let found = find(&refreshed);
     *workspace.providers.locked() = refreshed;
-    found.unwrap_or_else(|| ProviderEntry {
-        removal: Removal::Unsupported,
-        key: key.clone(),
-        name: key.provider.clone(),
-        harness_name: key.harness.clone(),
-        auth: Auth::Unavailable {
-            reason: "Provider is not available".into(),
-        },
-    })
+    found
+}
+
+async fn login_session(data_dir: String, session_id: &str) -> Result<Option<Arc<LoginSession>>> {
+    let lease = Lease::acquire(data_dir).await?;
+    let workspace = workspace_accounts(lease.data_dir());
+    drop(lease);
+    Ok(workspace.logins.locked().get(session_id).cloned())
 }
 
 fn next_order() -> u64 {
@@ -435,13 +294,9 @@ fn next_order() -> u64 {
 
 #[napi]
 pub(crate) async fn accounts_list(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_owned();
-    let workspace = workspace_accounts(&data);
-    drop(lease);
-    let backend = workspace_backend(&workspace, &data).await?;
+    let (workspace, backend) = accounts_backend(data_dir).await?;
     let entries = backend.providers().await;
-    let encoded = export_providers(&entries)?;
+    let encoded = serde_json::to_string(&entries).map_err(|e| operation_error("Serialize account providers", e))?;
     *workspace.providers.locked() = entries;
     Ok(encoded)
 }
@@ -454,15 +309,10 @@ pub(crate) async fn accounts_login(
 ) -> Result<String> {
     validate_key_part("harness", &harness)?;
     validate_key_part("provider", &provider)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_owned();
-    let workspace = workspace_accounts(&data);
-    drop(lease);
-
-    let backend = workspace_backend(&workspace, &data).await?;
+    let (workspace, backend) = accounts_backend(data_dir).await?;
     let key = ProviderKey::new(&harness, &provider);
     let entry = provider_entry(&workspace, &backend, &key).await;
-    if !matches!(entry.auth, Auth::Login { .. }) {
+    if !entry.is_some_and(|entry| matches!(entry.auth, Auth::Login { .. })) {
         return Err(Error::from_reason("This provider does not support sign in."));
     }
 
@@ -499,16 +349,14 @@ pub(crate) async fn accounts_login(
             logins.remove(&id);
         }
         logins.retain(|_, s| !(s.key == key && s.tx.borrow().is_terminal()));
-        logins.insert(session_id.clone(), session.clone());
+        logins.insert(session_id, session.clone());
     }
 
     let mut updates = backend.login(key.clone());
-    let watcher_workspace = workspace.clone();
-    let watcher_session = session.clone();
     tokio::spawn(async move {
         while let Some(update) = updates.recv().await {
             if let LoginUpdate::Succeeded { account } = &update {
-                let mut providers = watcher_workspace.providers.locked();
+                let mut providers = workspace.providers.locked();
                 if let Some(entry) = providers
                     .iter_mut()
                     .find(|e| e.key == key && matches!(e.auth, Auth::Login { .. }))
@@ -519,18 +367,12 @@ pub(crate) async fn accounts_login(
                     };
                 }
             }
-            watcher_session.tx.send_if_modified(|state| state.apply(update));
-            if watcher_session.tx.borrow().is_terminal() {
-                break;
+            session.tx.send_if_modified(|state| state.apply(update));
+            if session.tx.borrow().is_terminal() {
+                return;
             }
         }
-        watcher_session.tx.send_if_modified(|state| {
-            if state.is_running() {
-                state.apply(LoginUpdate::Failed("Sign in ended unexpectedly".into()))
-            } else {
-                false
-            }
-        });
+        session.tx.send_if_modified(|state| state.apply(LoginUpdate::Failed("Sign in ended unexpectedly".into())));
     });
 
     serde_json::to_string(&initial).map_err(|e| operation_error("Serialize login state", e))
@@ -544,11 +386,7 @@ pub(crate) async fn accounts_login_updates(
     wait_ms: Option<u32>,
 ) -> Result<Option<String>> {
     validate_session_id("login session id", &session_id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let workspace = workspace_accounts(lease.data_dir());
-    drop(lease);
-
-    let Some(session) = workspace.logins.locked().get(&session_id).cloned() else {
+    let Some(session) = login_session(data_dir, &session_id).await? else {
         return Ok(None);
     };
     let mut rx = session.tx.subscribe();
@@ -574,22 +412,9 @@ pub(crate) async fn accounts_login_input(
 ) -> Result<()> {
     validate_session_id("login session id", &session_id)?;
     validate_login_input(&text)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let workspace = workspace_accounts(lease.data_dir());
-    drop(lease);
-
-    let session = workspace
-        .logins
-        .locked()
-        .get(&session_id)
-        .cloned()
+    let session = login_session(data_dir, &session_id).await?
         .ok_or_else(|| Error::from_reason("Sign in session is no longer active."))?;
-    let mut accepted = false;
-    session.tx.send_if_modified(|state| {
-        accepted = state.submit_input();
-        accepted
-    });
-    if !accepted {
+    if !session.tx.send_if_modified(LoginState::submit_input) {
         return Err(Error::from_reason("No login prompt is waiting for input."));
     }
     session.backend.submit_input(&session.key, text);
@@ -599,19 +424,10 @@ pub(crate) async fn accounts_login_input(
 #[napi]
 pub(crate) async fn accounts_login_cancel(data_dir: String, session_id: String) -> Result<()> {
     validate_session_id("login session id", &session_id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let workspace = workspace_accounts(lease.data_dir());
-    drop(lease);
-
-    let Some(session) = workspace.logins.locked().get(&session_id).cloned() else {
+    let Some(session) = login_session(data_dir, &session_id).await? else {
         return Ok(());
     };
-    let mut cancelled = false;
-    session.tx.send_if_modified(|state| {
-        cancelled = state.cancel();
-        cancelled
-    });
-    if cancelled {
+    if session.tx.send_if_modified(|state| state.apply(LoginUpdate::Cancelled)) {
         session.backend.cancel(&session.key);
     }
     Ok(())
@@ -625,37 +441,24 @@ pub(crate) async fn accounts_credentials(
 ) -> Result<String> {
     validate_key_part("harness", &harness)?;
     validate_key_part("provider", &provider)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_owned();
-    let workspace = workspace_accounts(&data);
-    drop(lease);
-
-    let backend = workspace_backend(&workspace, &data).await?;
+    let (workspace, backend) = accounts_backend(data_dir).await?;
     let key = ProviderKey::new(&harness, &provider);
-    let entry = provider_entry(&workspace, &backend, &key).await;
-    if entry.removal == Removal::Unsupported || !matches!(entry.auth, Auth::Login { signed_in: true, .. }) {
-        return Err(Error::from_reason("This provider has no removable sign in."));
-    }
+    let entry = provider_entry(&workspace, &backend, &key).await
+        .filter(|entry| entry.removal != Removal::Unsupported && matches!(entry.auth, Auth::Login { signed_in: true, .. }))
+        .ok_or_else(|| Error::from_reason("This provider has no removable sign in."))?;
     let credentials = backend
         .credentials(&entry)
         .await
         .map_err(|e| operation_error("Read stored sign ins", e))?;
-    let (exported, issued) = export_credentials(credentials, || random_hex(16));
-    {
-        let mut tickets = workspace.tickets.locked();
-        tickets.retain(|_, item| item.entry.key != key);
-        for (ticket, credential) in issued {
-            tickets.insert(
-                ticket,
-                TicketEntry {
-                    backend: backend.clone(),
-                    entry: entry.clone(),
-                    credential,
-                },
-            );
-        }
+    let issued: Vec<_> = credentials.into_iter().map(|credential| (random_hex(16), credential)).collect();
+    let exported = export_credentials(&issued);
+    let mut tickets = workspace.tickets.locked();
+    if issued.is_empty() {
+        tickets.remove(&key);
+    } else {
+        tickets.insert(key, SignOutChoices { backend, entry, issued });
     }
-    serde_json::to_string(&exported).map_err(|e| operation_error("Serialize credentials", e))
+    exported
 }
 
 #[napi]
@@ -673,26 +476,10 @@ pub(crate) async fn accounts_sign_out(
     drop(lease);
 
     let key = ProviderKey::new(&harness, &provider);
-    let found = {
-        let mut tickets = workspace.tickets.locked();
-        let taken = tickets
-            .get(&ticket)
-            .is_some_and(|item| item.entry.key == key)
-            .then(|| tickets.remove(&ticket))
-            .flatten();
-        tickets.retain(|_, item| item.entry.key != key);
-        taken
-    };
-    let Some(TicketEntry {
-        backend,
-        entry,
-        credential,
-    }) = found
-    else {
-        return Err(Error::from_reason(
-            "The stored sign in confirmation expired. Check the account again.",
-        ));
-    };
+    // Any attempt consumes all choices for this provider, including an expired ticket.
+    let expired = || Error::from_reason("The stored sign in confirmation expired. Check the account again.");
+    let SignOutChoices { backend, entry, issued } = workspace.tickets.locked().remove(&key).ok_or_else(expired)?;
+    let (_, credential) = issued.into_iter().rev().find(|(token, _)| token == &ticket).ok_or_else(expired)?;
 
     let remaining_source = backend
         .sign_out(&entry, &credential)
@@ -766,59 +553,37 @@ mod tests {
 
     #[test]
     fn maps_provider_entries_without_exposing_raw_tokens_or_unsupported_removal() {
-        let login = export_provider(&ProviderEntry {
-            removal: Removal::Listed,
+        use serde_json::json;
+        let exported = |removal, auth| serde_json::to_value(ProviderEntry {
             key: ProviderKey::new("omp", "anthropic"),
             name: "Anthropic".into(),
             harness_name: "omp".into(),
-            auth: Auth::Login {
-                signed_in: true,
-                account: Some("a•••@e•••.org".into()),
-            },
+            removal,
+            auth,
+        }).unwrap();
+        let login = exported(Removal::Listed, Auth::Login {
+            signed_in: true,
+            account: Some("a•••@e•••.org".into()),
         });
-        assert_eq!(login.removal, RemovalKind::Listed);
-        assert_eq!(
-            login.auth,
-            ExportAuth::Login {
-                signed_in: true,
-                account: Some("a•••@e•••.org".into()),
-            }
-        );
+        assert_eq!(login, json!({
+            "key": { "harness": "omp", "provider": "anthropic" },
+            "name": "Anthropic", "harnessName": "omp", "removal": "listed",
+            "auth": { "kind": "login", "signedIn": true, "account": "a•••@e•••.org" }
+        }));
 
-        let api_key = export_provider(&ProviderEntry {
-            removal: Removal::Unsupported,
-            key: ProviderKey::new("omp", "openai"),
-            name: "openai".into(),
-            harness_name: "omp API keys".into(),
-            auth: Auth::ApiKey {
-                configured_via: Some("OPENAI_API_KEY".into()),
-                instructions: "Configured through OPENAI_API_KEY.".into(),
-            },
+        let api_key = exported(Removal::Unsupported, Auth::ApiKey {
+            configured_via: Some("OPENAI_API_KEY".into()),
+            instructions: "Configured through OPENAI_API_KEY.".into(),
         });
-        assert_eq!(api_key.removal, RemovalKind::Unsupported);
-        assert_eq!(
-            api_key.auth,
-            ExportAuth::ApiKey {
-                configured_via: Some("OPENAI_API_KEY".into()),
-                instructions: "Configured through OPENAI_API_KEY.".into(),
-            }
-        );
+        assert_eq!(api_key["removal"], "unsupported");
+        assert_eq!(api_key["auth"], json!({
+            "kind": "apiKey", "configuredVia": "OPENAI_API_KEY", "instructions": "Configured through OPENAI_API_KEY."
+        }));
 
-        let unavailable = export_provider(&ProviderEntry {
-            removal: Removal::Unsupported,
-            key: ProviderKey::new("codex", "codex"),
-            name: "Codex".into(),
-            harness_name: "Codex".into(),
-            auth: Auth::Unavailable {
-                reason: "codex not found".into(),
-            },
-        });
-        assert_eq!(
-            unavailable.auth,
-            ExportAuth::Unavailable {
-                reason: "codex not found".into(),
-            }
-        );
+        let unavailable = exported(Removal::Unsupported, Auth::Unavailable { reason: "codex not found".into() });
+        assert_eq!(unavailable["auth"], json!({ "kind": "unavailable", "reason": "codex not found" }));
+        let command = Removal::Command(omgui_account_api::SignInMethod::Other("private".into()));
+        assert_eq!(exported(command, Auth::Login { signed_in: true, account: None })["removal"], "command");
     }
 
     #[test]
@@ -844,7 +609,7 @@ mod tests {
             Some("http://localhost:9999/callback")
         );
         let url_seq = state.url_seq;
-        assert!(url_seq.is_some());
+        assert_eq!(url_seq, Some(2));
 
         assert!(state.apply(LoginUpdate::Progress("Waiting...".into())));
         assert_eq!(state.url_seq, url_seq);
@@ -872,7 +637,10 @@ mod tests {
         assert_eq!(state.copy_url, None);
         assert_eq!(state.url_seq, None);
 
-        assert!(state.cancel());
+        assert!(state.apply(LoginUpdate::Cancelled));
+        let seq = state.seq;
+        assert!(!state.apply(LoginUpdate::Cancelled));
+        assert_eq!(state.seq, seq);
         assert_eq!(state.phase, LoginPhase::Cancelled);
         assert!(!state.is_running());
         assert!(!state.apply(LoginUpdate::Succeeded {
@@ -883,26 +651,45 @@ mod tests {
 
     #[test]
     fn credentials_export_replaces_numeric_ids_with_opaque_tickets() {
-        let mut next = 0u8;
-        let (exported, issued) = export_credentials(
-            vec![Credential {
-                id: Some(42),
-                label: "Personal".into(),
-                detail: "OAuth".into(),
-                active: true,
-            }],
-            || {
-                next += 1;
-                format!("{next:032x}")
-            },
-        );
-        assert_eq!(exported.len(), 1);
-        assert_eq!(exported[0].ticket, "00000000000000000000000000000001");
-        assert_eq!(exported[0].label, "Personal");
-        assert!(exported[0].active);
+        let ticket = "00000000000000000000000000000001";
+        let issued = [(ticket.to_owned(), Credential {
+            id: Some(42),
+            label: "Personal".into(),
+            detail: "OAuth".into(),
+            active: true,
+        })];
+        let json = export_credentials(&issued).unwrap();
+        let exported: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(exported, serde_json::json!([{
+            "ticket": ticket, "label": "Personal", "detail": "OAuth", "active": true
+        }]));
         assert_eq!(issued[0].1.id, Some(42));
-        let json = serde_json::to_string(&exported).unwrap();
         assert!(!json.contains("42"));
+    }
+
+    #[tokio::test]
+    async fn sign_out_consumes_only_the_requested_providers_choices_even_on_failure() {
+        with_model_files(async |dir| {
+            let (workspace, backend) = accounts_backend(dir.into()).await.unwrap();
+            let key = ProviderKey::new("removed", "example");
+            let entry = ProviderEntry {
+                key: key.clone(),
+                name: "Example".into(),
+                harness_name: "Removed".into(),
+                removal: Removal::Command(omgui_account_api::SignInMethod::Subscription),
+                auth: Auth::Login { signed_in: true, account: None },
+            };
+            let issued = ["a", "b"].map(|digit| (digit.repeat(32), Credential {
+                id: None, label: "Primary".into(), detail: "OAuth".into(), active: true,
+            })).into();
+            workspace.tickets.locked().insert(key, SignOutChoices { backend, entry, issued });
+            let attempt = |provider: &str, digit: &str| accounts_sign_out(
+                dir.into(), "removed".into(), provider.into(), digit.repeat(32),
+            );
+            assert!(attempt("other", "a").await.unwrap_err().reason.contains("confirmation expired"));
+            assert!(attempt("example", "a").await.unwrap_err().reason.contains("unknown harness"));
+            assert!(attempt("example", "b").await.unwrap_err().reason.contains("confirmation expired"));
+        }).await;
     }
 
     #[test]

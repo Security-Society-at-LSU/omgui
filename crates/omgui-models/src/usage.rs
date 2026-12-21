@@ -32,13 +32,15 @@ impl ResetTarget {
     pub fn as_str(&self) -> &str { &self.0 }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Limit {
     pub label: String,
     pub window: String,
     pub fraction: Option<f32>,
     pub resets_at: Option<i64>,
     pub reported_at: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
 }
 
@@ -47,7 +49,8 @@ fn limit(label: Option<&str>, window: &str, fraction: Option<f64>, reset: &Value
     Limit { label: label.unwrap_or("Limit").into(), window: window.into(), fraction, resets_at: reset.as_i64(), reported_at, stale: false }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AccountSource { Report, UnlinkedReport, SignedIn, UnlinkedSignIn }
 
 #[derive(Clone, PartialEq)]

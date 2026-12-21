@@ -34,25 +34,13 @@ struct Provider {
 #[serde(rename_all = "camelCase")]
 struct Account {
     label: String,
-    status: &'static str,
-    limits: Vec<Limit>,
+    status: quota::AccountSource,
+    limits: Vec<quota::Limit>,
     saved_resets: u64,
     usable_resets: u64,
     reset_target: Option<String>,
     reset_unavailable: Option<&'static str>,
     reset_expires_at: Option<i64>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Limit {
-    label: String,
-    window: String,
-    fraction: Option<f32>,
-    resets_at: Option<i64>,
-    reported_at: Option<i64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    stale: bool,
 }
 
 fn program(config: &Executables) -> PathBuf {
@@ -185,7 +173,6 @@ fn merge_antigravity(usage: &mut quota::Usage, agy: Option<&AgySnapshot>) {
 const RESET_REPORT_TTL_MS: i64 = 300_000;
 
 fn export(usage: quota::Usage, show_summary: bool) -> Result<String> {
-    use quota::AccountSource::*;
     let now = omgui_util_api::time::now_ms();
     let report_failed = usage.report_error.is_some();
     let providers = usage.providers.into_iter().map(|provider| Provider {
@@ -208,25 +195,13 @@ fn export(usage: quota::Usage, show_summary: bool) -> Result<String> {
             let available = account.resets.1 > 0 && expires.is_some() && target.is_some();
             Account {
                 label: account.label,
-                status: match account.source {
-                    Report => "report",
-                    SignedIn => "signed-in",
-                    UnlinkedReport => "unlinked-report",
-                    UnlinkedSignIn => "unlinked-sign-in",
-                },
+                status: account.source,
                 saved_resets: account.resets.0,
                 usable_resets: account.resets.1,
                 reset_target: target.filter(|_| available).map(|target| target.as_str().to_owned()),
                 reset_unavailable,
                 reset_expires_at: expires.filter(|_| available),
-                limits: account.limits.into_iter().map(|limit| Limit {
-                    label: limit.label,
-                    window: limit.window,
-                    fraction: limit.fraction,
-                    resets_at: limit.resets_at,
-                    reported_at: limit.reported_at,
-                    stale: limit.stale,
-                }).collect(),
+                limits: account.limits,
             }
         }).collect(),
     }).collect();
@@ -334,6 +309,11 @@ mod tests {
         let limit = &usage.providers[0].accounts[0].limits[0];
         assert!(!limit.stale);
         assert_eq!(limit.reported_at, Some(REPORTED_AT + 60_000));
+        let report: serde_json::Value = serde_json::from_str(&export(usage, true).unwrap()).unwrap();
+        let account = &report["providers"][0]["accounts"][0];
+        assert_eq!(account["status"], "signed-in");
+        assert!(account["limits"][0].get("stale").is_none());
+        assert_eq!(account["limits"][0]["resetsAt"], 1_800_000_000_000_i64);
     }
 
     #[tokio::test]

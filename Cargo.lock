@@ -3742,6 +3742,7 @@ dependencies = [
  "omgui-model-config",
  "omgui-settings-api",
  "omgui-util-api",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
