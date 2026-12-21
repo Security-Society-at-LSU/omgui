@@ -15,7 +15,7 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
-use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip};
+use omgui_harness::testing::{FakeProcess, WatchSink, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -817,9 +817,11 @@ fn delegated_config(dir: &Path, level: AccessLevel) -> SessionConfig {
     }
 }
 
+const EMPTY_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[]}"#;
+const READ_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}"#;
+
 #[tokio::test]
 async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
-    let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}"#;
     for (level, mode) in [
         (AccessLevel::ReadOnly, "always-ask"),
         (AccessLevel::Ask, "always-ask"),
@@ -827,7 +829,7 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
         (AccessLevel::Full, "yolo"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (mut adapter, fake) = delegated_fake(dir.path(), &session_script(state, false));
+        let (mut adapter, fake) = delegated_fake(dir.path(), &session_script(READ_ROSTER, false));
         if level == AccessLevel::Full {
             adapter.config.approval_mode = Some("always-ask".into());
             native_policy(dir.path(), "always-ask", json!({"edit":"deny"}), json!([]));
@@ -856,6 +858,12 @@ async fn delegated_omp_scopes_native_tools_and_approval_to_the_granted_level() {
     }
 }
 
+async fn refused(adapter: &OmpAdapter, config: SessionConfig, code: Errc, needle: &str) {
+    let error = adapter.start(config, Arc::<WatchSink>::default()).await.err().unwrap();
+    assert_eq!(error.code, code, "{}", error.message);
+    assert!(error.message.contains(needle), "expected {needle:?}: {}", error.message);
+}
+
 #[tokio::test]
 async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
     let dir = tempfile::tempdir().unwrap();
@@ -876,9 +884,7 @@ async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
         (AccessLevel::Ask, "lacks session approval overrides"),
         (AccessLevel::Full, "lacks the yolo session approval override"),
     ] {
-        let error = modern.start(SessionConfig { delegated_access: Some(level), ..config.clone() }, Arc::new(WatchSink::default())).await.err().unwrap();
-        assert_eq!(error.code, Errc::Unsupported);
-        assert!(error.message.contains(message), "{}", error.message);
+        refused(&modern, SessionConfig { delegated_access: Some(level), ..config.clone() }, Errc::Unsupported, message).await;
     }
     assert!(fake.args().is_empty(), "the configured default's support must not authorize launching a different executable");
 }
@@ -886,8 +892,8 @@ async fn delegated_omp_requires_verified_tool_isolation_and_approval_support() {
 #[tokio::test]
 async fn delegated_omp_can_fall_back_to_a_verified_no_native_tools_session() {
     let dir = tempfile::tempdir().unwrap();
-    let script = session_script(r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[]}"#, false);
-    let help = DELEGATION_HELP.replace("Allow only the built-in tools named in --tools;", "Disable all built-in tools;");
+    let script = session_script(EMPTY_ROSTER, false);
+    let help = unpinned_help();
     let (adapter, fake) = delegated_fake_with_help(dir.path(), &script, &help);
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.delegation_access().contains(&AccessLevel::ReadOnly));
@@ -898,49 +904,51 @@ async fn delegated_omp_can_fall_back_to_a_verified_no_native_tools_session() {
     assert!(!fake.args().iter().any(|arg| arg.starts_with("--tools=")));
 }
 
+fn unpinned_help() -> String {
+    DELEGATION_HELP.replace("Allow only the built-in tools named in --tools;", "Disable all built-in tools;")
+}
+
+enum Roster<'a> { Allowed(Option<&'a str>), Refused(Errc, &'a str) }
+
+async fn read_only_roster(help: &str, state: &str, disabled: &[&str], expected: Roster<'_>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, fake) = delegated_fake_with_help(dir.path(), &session_script(state, false), help);
+    let config = SessionConfig {
+        disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(),
+        ..delegated_config(dir.path(), AccessLevel::ReadOnly)
+    };
+    match expected {
+        Roster::Refused(code, needle) => refused(&adapter, config, code, needle).await,
+        Roster::Allowed(pinned) => {
+            let session = adapter.start(config, Arc::<WatchSink>::default()).await.unwrap();
+            session.shutdown().await.unwrap();
+            let args = fake.args();
+            match pinned {
+                Some(flag) => assert!(args.iter().any(|arg| arg == flag), "{args:?}"),
+                None => assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "{args:?}"),
+            }
+        }
+    }
+}
+
+const BASH_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"bash"}]}"#;
+
 #[tokio::test]
 async fn delegated_omp_read_only_verifies_its_active_tool_roster() {
-    let read_only = |dir: &Path, disabled: &[&str]| SessionConfig {
-        disabled_tools: disabled.iter().map(|name| (*name).to_owned()).collect(),
-        ..delegated_config(dir, AccessLevel::ReadOnly)
-    };
-    let cases: [(&str, &[&str], Errc, &str); 3] = [
-        (r#"{"sessionId":"native-1","isStreaming":false}"#, &[], Errc::Unsupported, "read-only"),
-        (r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"bash"}]}"#, &[], Errc::PermissionDenied, "bash"),
-        (r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}"#, &["grep"], Errc::PermissionDenied, "grep"),
-    ];
-    for (state, disabled, code, needle) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let (adapter, _fake) = delegated_fake(dir.path(), &session_script(state, false));
-        let error = adapter.start(read_only(dir.path(), disabled), Arc::new(WatchSink::default())).await.err().unwrap();
-        assert_eq!(error.code, code, "{}", error.message);
-        assert!(error.message.contains(needle), "{}", error.message);
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"glob"},{"name":"find"}]}"#;
-    let (adapter, fake) = delegated_fake(dir.path(), &session_script(state, false));
-    let session = adapter.start(read_only(dir.path(), &["grep"]), Arc::new(WatchSink::default())).await.unwrap();
-    session.shutdown().await.unwrap();
-    assert!(fake.args().iter().any(|arg| arg == "--tools=read,glob,find"));
+    let missing = r#"{"sessionId":"native-1","isStreaming":false}"#;
+    let filtered = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"glob"},{"name":"find"}]}"#;
+    read_only_roster(DELEGATION_HELP, missing, &[], Roster::Refused(Errc::Unsupported, "read-only")).await;
+    read_only_roster(DELEGATION_HELP, BASH_ROSTER, &[], Roster::Refused(Errc::PermissionDenied, "bash")).await;
+    read_only_roster(DELEGATION_HELP, READ_ROSTER, &["grep"], Roster::Refused(Errc::PermissionDenied, "grep")).await;
+    read_only_roster(DELEGATION_HELP, filtered, &["grep"], Roster::Allowed(Some("--tools=read,glob,find"))).await;
 }
 
 #[tokio::test]
 async fn delegated_omp_read_only_accepts_read_tools_it_could_not_pin() {
-    let help = DELEGATION_HELP.replace("Allow only the built-in tools named in --tools;", "Disable all built-in tools;");
-    let config = |dir: &Path| delegated_config(dir, AccessLevel::ReadOnly);
-    let dir = tempfile::tempdir().unwrap();
+    let help = unpinned_help();
     let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"}]}"#;
-    let (adapter, fake) = delegated_fake_with_help(dir.path(), &session_script(state, false), &help);
-    let session = adapter.start(config(dir.path()), Arc::new(WatchSink::default())).await.unwrap();
-    session.shutdown().await.unwrap();
-    assert!(!fake.args().iter().any(|arg| arg.starts_with("--tools=")), "the roster was not pinned");
-
-    let dir = tempfile::tempdir().unwrap();
-    let state = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"bash"}]}"#;
-    let (adapter, _fake) = delegated_fake_with_help(dir.path(), &session_script(state, false), &help);
-    let error = adapter.start(config(dir.path()), Arc::new(WatchSink::default())).await.err().unwrap();
-    assert_eq!(error.code, Errc::PermissionDenied, "{}", error.message);
-    assert!(error.message.contains("`bash`"), "the refusal names the tool that is not a read tool: {}", error.message);
+    read_only_roster(&help, state, &[], Roster::Allowed(None)).await;
+    read_only_roster(&help, BASH_ROSTER, &[], Roster::Refused(Errc::PermissionDenied, "`bash`")).await;
 }
 
 #[cfg(unix)]
@@ -976,9 +984,7 @@ async fn sandbox_only_omp_launch_offers_only_the_explicit_host_tools() {
 async fn sandbox_only_omp_launch_refuses_an_unverified_help_page() {
     let dir = tempfile::tempdir().unwrap();
     let (adapter, fake) = delegated_fake_with_help(dir.path(), "", DELEGATION_HELP);
-    let error = adapter.start(sandbox_config(dir.path()), Arc::new(WatchSink::default())).await.err().unwrap();
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.contains("sandbox-only"), "{}", error.message);
+    refused(&adapter, sandbox_config(dir.path()), Errc::Unsupported, "sandbox-only").await;
     assert!(fake.args().is_empty(), "an unverified OMP must not be spawned");
 }
 
@@ -991,9 +997,7 @@ async fn sandbox_only_omp_launch_refuses_an_unverifiable_or_wider_tool_roster() 
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (adapter, fake) = delegated_fake_with_help(dir.path(), &sandbox_script(&state.to_string()), SANDBOX_HELP);
-        let error = adapter.start(sandbox_config(dir.path()), Arc::new(WatchSink::default())).await.err().unwrap();
-        assert_eq!(error.code, code, "{}", error.message);
-        assert!(error.message.contains(needle), "{}", error.message);
+        refused(&adapter, sandbox_config(dir.path()), code, needle).await;
         assert!(!fake.args().is_empty(), "the roster is checked on the running session");
     }
 }
@@ -1213,9 +1217,7 @@ async fn delegated_omp_refuses_a_bash_grant_and_missing_source_restrictions_in_a
         target[key]["value"] = value;
         std::fs::write(settings_file(&checkout), target.to_string()).unwrap();
         for level in [AccessLevel::Ask, AccessLevel::Full] {
-            let error = adapter.start(SessionConfig { delegated_access: Some(level), ..config.clone() }, Arc::new(WatchSink::default())).await.err().unwrap();
-            assert_eq!(error.code, Errc::Unsupported, "{key} at {level:?}");
-            assert!(error.message.contains("lead's settings"), "{key}: {}", error.message);
+            refused(&adapter, SessionConfig { delegated_access: Some(level), ..config.clone() }, Errc::Unsupported, "lead's settings").await;
         }
     }
     assert!(fake.args().is_empty(), "must not start RPC with a weaker checkout policy");
@@ -1227,7 +1229,7 @@ async fn delegated_omp_ignores_harmless_worktree_differences_but_keeps_read_limi
     let source = dir.path();
     let checkout = source.join("worktree");
     std::fs::create_dir(&checkout).unwrap();
-    let (adapter, fake) = delegated_fake(source, &session_script(r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[]}"#, false));
+    let (adapter, fake) = delegated_fake(source, &session_script(EMPTY_ROSTER, false));
     let settings = |model: &str, theme: &str, provenance: &str, folders: Value| json!({
         "defaultModel": {"value":model},
         "theme": {"value":theme},
@@ -1398,17 +1400,21 @@ async fn omp_rewind_matches_background_file_mentions_and_context_without_restori
     session.shutdown().await.unwrap();
 }
 
-fn rewind_session(dir: &Path, entry: &str, native_id: Option<&str>) -> (SessionConfig, Arc<WatchSink>) {
-    let config = SessionConfig { session_id: "app-1".into(), node: "owner".into(), cwd: dir.to_owned(), ..Default::default() };
-    let sink = Arc::new(WatchSink::default());
+fn saved_session(dir: &Path, path: &Path, extra: &[(&str, &str)], schema: bool) -> (SessionConfig, Arc<WatchSink>, NodeId) {
+    let mut config = SessionConfig { session_id: "app-1".into(), cwd: dir.to_owned(), ..Default::default() };
     let mut attrs: Vec<(&str, omgui_core_api::Value)> = vec![
         (attr::ID, "app-1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
-        (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()),
+        (attr::CREATED, 1_i64.into()),
     ];
-    attrs.extend(native_id.map(|id| (attr::NATIVE_ID, id.into())));
-    attrs.extend([("x-rewind-entry", entry.into()), ("x-omp-session-file", "native.jsonl".into())]);
-    DomWriter::new(&sink.inner).insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
-    (config, sink)
+    if schema {
+        config.node = "owner".into();
+        attrs.push((attr::SCHEMA, 1_i64.into()));
+    }
+    attrs.extend(extra.iter().map(|&(key, value)| (key, omgui_core_api::Value::from(value))));
+    attrs.push(("x-omp-session-file", path.to_string_lossy().into_owned().into()));
+    let sink = Arc::new(WatchSink::default());
+    let root = DomWriter::new(&sink.inner).insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
+    (config, sink, root)
 }
 
 #[tokio::test]
@@ -1426,7 +1432,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
             script.push_str(&reply("get_tree", &rewind_tree(leaf)));
         }
         let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-        let (cfg, sink) = rewind_session(dir.path(), "e1", None);
+        let (cfg, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], true);
         let dom = sink.inner.dom();
         match adapter(dir.path(), &fake).resume(cfg, &dom, sink.clone()).await {
             Ok(session) if verified => session.shutdown().await.unwrap(),
@@ -1468,11 +1474,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
 "#);
 
     let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    DomWriter::new(&sink.inner).insert(omgui_core_api::DOCUMENT, ElementKind::Session, vec![
-        (attr::ID, omgui_core_api::Value::from("app-1")), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
-        (attr::CREATED, 1_i64.into()), (attr::TITLE, "Named".into()), ("x-omp-session-file", "native.jsonl".into()),
-    ], "").unwrap();
+    let (mut config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[(attr::TITLE, "Named")], false);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let tool = ToolSpec {
         name: "fixture_tool".into(), description: "Record an explicit tool request".into(),
@@ -1488,7 +1490,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
             }
         }),
     };
-    let config = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), host_tools: vec![tool], ..Default::default() };
+    config.host_tools = vec![tool];
     let session = tokio::time::timeout(
         Duration::from_secs(5), adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()),
     ).await.expect("reopening must not wait for a stale tool to run").unwrap();
@@ -1562,15 +1564,10 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
             script.push_str(&format!("> {frame}\n"));
         }
         let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let sink = Arc::new(WatchSink::default());
+        let (config, sink, root) = saved_session(dir.path(), &path, &[(attr::TITLE, "Named")], false);
         let w = DomWriter::new(&sink.inner);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, vec![
-            (attr::ID, omgui_core_api::Value::from("app-1")), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
-            (attr::CREATED, 1_i64.into()), (attr::TITLE, "Named".into()), ("x-omp-session-file", path.to_string_lossy().into_owned().into()),
-        ], "").unwrap();
         let app_todo = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::ORIGIN, "app"), (attr::STATE, "in_progress")], "Plan mode").unwrap();
         let legacy = w.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::STATE, "cancelled")], "Stale").unwrap();
-        let config = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), ..Default::default() };
         let session = adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
         assert_eq!(todo_rows(&sink.inner.dom()), [("Current", Some("blocked"), Some("Restored")), ("Carry", Some("done"), Some("Restored"))]);
         session.send(Prompt { text: "Continue".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
@@ -1591,13 +1588,7 @@ async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup
     let mut script = session_script(&json!({"sessionId":"native-1","todoPhases":[wrong]}).to_string(), false);
     script.push_str(&navigation(rewind_todo_tree, r#"{"cancelled":false}"#, Some(json!("prior-edit"))));
     let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let w = DomWriter::new(&sink.inner);
-    w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, vec![
-        (attr::ID, omgui_core_api::Value::from("app-1")), (attr::HARNESS, "omp".into()), (attr::NODE, "owner".into()),
-        (attr::CREATED, 1_i64.into()), ("x-rewind-entry", "e1".into()), ("x-omp-session-file", "native.jsonl".into()),
-    ], "").unwrap();
-    let config = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), ..Default::default() };
+    let (config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[("x-rewind-entry", "e1")], false);
     let session = adapter(dir.path(), &fake).resume(config, &sink.inner.dom(), sink.clone()).await.unwrap();
     assert_eq!(todo_rows(&sink.inner.dom()), [("Prior task", Some("blocked"), Some("Earlier"))]);
     session.shutdown().await.unwrap();
@@ -1652,7 +1643,9 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
             script.push_str(&navigation(rewind_tree, r#"{"cancelled":false}"#, Some(Value::Null)));
         }
         let (dir, fake) = FakeProcess::temporary(&script).unwrap();
-        let (config, sink) = rewind_session(dir.path(), "prior-rewind-entry", Some("native-1"));
+        let (config, sink, _) = saved_session(dir.path(), Path::new("native.jsonl"), &[
+            (attr::NATIVE_ID, "native-1"), ("x-rewind-entry", "prior-rewind-entry"),
+        ], true);
         let binding = rewind_target(&sink, "dormant", [(attr::ROLE, "user"), ("x-omp-entry", "e1")]);
         let source = sink.inner.dom();
         let reopened = adapter(dir.path(), &fake).resume_for_rewind(config, &source, sink.clone()).await;
@@ -1705,7 +1698,7 @@ async fn a_session_streams_asks_and_settles_against_a_fake_omp() {
         Some(card.id)
     }).await;
     assert_eq!(session.state(), SessionState::Waiting);
-    session.answer(decision, allow_once("owner")).await.unwrap();
+    session.answer(decision, vote("owner", "allow_once")).await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), session.wait_idle()).await.unwrap().unwrap();
     sink.until("the effort", |dom| dom.root().and_then(|r| r.str_attr(attr::EFFORT)) == Some("low")).await;
     let dom = sink.inner.dom();
