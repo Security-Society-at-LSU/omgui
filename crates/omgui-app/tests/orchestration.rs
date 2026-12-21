@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use omgui_app::{Application, delegation::{Operation, Outcome, Reply, task_job, terminal}};
 use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
-use omgui_tools_api::CallCtx;
+use omgui_tools_api::{CallCtx, ToolOutput};
 use omgui_tools::call;
 use omgui_harness_api::{Capabilities, LaunchReviewFile};
 use omgui_harness_runtime::{Adapter, SessionConfig};
@@ -112,7 +112,7 @@ async fn native_callers_require_opt_in_and_cannot_grant_more_than_their_mode() {
             ("auto", Edits), ("bypassPermissions", Full), ("unknown", ReadOnly)][..]),
         ("codex", &[("read-only", ReadOnly), ("ask", Ask), ("auto", Edits), ("full", Full), ("unknown", ReadOnly)][..]),
     ] {
-        app.register_adapter(Arc::new(ScriptedAdapter::new(harness).capabilities(tools.clone())), &[]);
+        register(&app, ScriptedAdapter::new(harness).capabilities(tools.clone()));
         app.config().edit(|config| config.interop.allow(harness, true, true)).unwrap();
         for &(mode, expected) in modes {
             let id = format!("{harness}-{mode}");
@@ -216,8 +216,7 @@ async fn native_child_reopen_cannot_restore_a_broader_grant_or_skip_a_new_review
         let (dir, app) = application();
         let target = register(&app, ScriptedAdapter::new(harness).with_delegation_access(&[ReadOnly, Full]));
         app.config().edit(|config| config.interop.allow(harness, false, true)).unwrap();
-        let launch = |level| SessionConfig { session_id: "worker".into(), cwd: dir.path().into(),
-            delegated_access: Some(level), ..Default::default() };
+        let launch = |level| SessionConfig { delegated_access: Some(level), ..common::config(&app, "worker", None) };
         app.start(harness, launch(Full)).await.unwrap();
         app.close("worker", false).await.unwrap();
         assert!(matches!(app.resume("worker", launch(Ask)).await, Err(e) if e.message == "target_access_unsupported"));
@@ -227,7 +226,7 @@ async fn native_child_reopen_cannot_restore_a_broader_grant_or_skip_a_new_review
         let reviewed = (*target).clone().with_launch_review(vec![LaunchReviewFile {
             path: dir.path().join("new-hook"), level: 0, content: "new startup command".into(),
         }]);
-        app.register_adapter(Arc::new(reviewed), &[]);
+        register(&app, reviewed);
         assert!(matches!(app.resume("worker", SessionConfig::default()).await, Err(e) if e.message.starts_with("launch_review_required")));
         assert_eq!(target.seen().configs.len(), 2);
         app.shutdown().await.unwrap();
@@ -292,20 +291,29 @@ esac
 
 async fn start_callers(app: &Application) {
     start(app, "omp-parent").await;
-    app.start("claude", SessionConfig { session_id: "parent".into(), cwd: app.data_dir().into(), ..Default::default() }).await.unwrap();
+    app.start("claude", common::config(app, "parent", None)).await.unwrap();
 }
 
-fn done(output: omgui_tools_api::ToolOutput) -> Json {
+#[track_caller]
+fn denied(output: ToolOutput, reason: &str) {
+    assert!(output.is_error && output.joined_text().contains(reason), "{}", output.joined_text());
+}
+
+fn done(output: ToolOutput) -> Json {
     let result: Json = serde_json::from_str(&output.joined_text()).unwrap();
     assert_eq!(result["status"], "done", "{result}");
     result
 }
 
-async fn connect(manager: &Manager, name: &str, config: &SessionConfig) {
-    let loa = config.mcp_servers.iter().find(|server| server.name == "loa").unwrap();
-    manager.add(ServerSpec::new(name, loa.transport.clone()).unwrap()).unwrap();
-    let mut status = manager.watch(name).unwrap();
-    tokio::time::timeout(Duration::from_secs(4), status.wait_for(|status| *status == Status::Running)).await.unwrap().unwrap();
+async fn connect(servers: &[(&str, &SessionConfig)]) -> Manager {
+    let manager = Manager::new(Options::default()).unwrap();
+    for &(name, config) in servers {
+        let loa = config.mcp_servers.iter().find(|server| server.name == "loa").unwrap();
+        manager.add(ServerSpec::new(name, loa.transport.clone()).unwrap()).unwrap();
+        let mut status = manager.watch(name).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), status.wait_for(|status| *status == Status::Running)).await.unwrap().unwrap();
+    }
+    manager
 }
 
 #[tokio::test]
@@ -317,32 +325,29 @@ async fn subagent_mcp_is_caller_scoped_and_attributes_same_harness_work() {
     app.ensure_interop_host().await.unwrap();
     start_callers(&app).await;
 
-    let manager = Manager::new(Options::default()).unwrap();
-    for (name, config) in [("omp", &omp.seen().configs[0]), ("claude", &claude.seen().configs[0])] {
-        connect(&manager, name, config).await;
-    }
+    let manager = connect(&[("omp", &omp.seen().configs[0]), ("claude", &claude.seen().configs[0])]).await;
     let tools = |name| manager.tools(name, &allow_all).unwrap();
     assert!(!tools("omp").iter().any(|tool| tool.name == "subagent"));
     assert!(!tools("claude").iter().any(|tool| tool.name == "task_question"));
     assert!(tools("omp").iter().any(|tool| tool.name == "delegate"));
     assert!(tools("claude").iter().any(|tool| tool.name == "subagent"));
     let args = json!({"task":"Review this", "mode":"wait", "request_id":"review"});
-    let run = |server, tool, args: serde_json::Value| manager.call_tool(server, tool, args.as_object().cloned(), &allow_all);
-    let error = run("omp", "subagent", args.clone()).await.unwrap_err();
+    let run = async |server: &str, tool: &str, args: Json| {
+        to_output(manager.call_tool(server, tool, args.as_object().cloned(), &allow_all).await.unwrap())
+    };
+    let error = manager.call_tool("omp", "subagent", args.as_object().cloned(), &allow_all).await.unwrap_err();
     assert!(error.message.contains("unknown tool: subagent"), "{error}");
     let explicit = json!({"harness":"omp", "task":"Review this", "mode":"wait", "request_id":"review"});
     let explicit_call = RunningTurn::new(&app, "parent").call("mcp__loa__delegate", &explicit);
-    let independent = done(to_output(run("claude", "delegate", explicit.clone()).await.unwrap()));
+    let independent = done(run("claude", "delegate", explicit.clone()).await);
 
-    let invalid = to_output(run("claude", "subagent", explicit).await.unwrap());
-    assert!(invalid.is_error && invalid.joined_text().contains("unknown field `harness`"));
-    let denied = to_output(run("claude", "subagent", json!({"task":"Review this", "access":"full"})).await.unwrap());
-    assert!(denied.is_error && denied.joined_text().contains("access_escalation_denied"));
+    denied(run("claude", "subagent", explicit).await, "unknown field `harness`");
+    denied(run("claude", "subagent", json!({"task":"Review this", "access":"full"})).await, "access_escalation_denied");
     let call = RunningTurn::new(&app, "parent").call("mcp__loa__subagent", &args);
-    let output = done(to_output(run("claude", "subagent", args.clone()).await.unwrap()));
+    let output = done(run("claude", "subagent", args.clone()).await);
     let id = output["id"].as_str().unwrap();
     assert_ne!(output["id"], independent["id"], "idempotency must not return an explicit delegate");
-    assert_eq!(done(to_output(run("claude", "subagent", args).await.unwrap())), output);
+    assert_eq!(done(run("claude", "subagent", args).await), output);
     let parent = app.snapshot("parent").unwrap();
     assert_eq!(task_job(&parent, id).unwrap().parent, call);
     assert_eq!(task_job(&parent, independent["id"].as_str().unwrap()).unwrap().parent, explicit_call);
@@ -352,28 +357,30 @@ async fn subagent_mcp_is_caller_scoped_and_attributes_same_harness_work() {
     assert_eq!(root.str_attr(attr::DELEGATED_ACCESS), Some("read-only"));
     assert_eq!(root.str_attr(attr::PARENT_SESSION), Some("parent"));
     assert_eq!(root.int_attr(attr::PARENT_CALL), i64::try_from(call.0).ok());
-    let foreign = to_output(run("omp", "task_status", json!({"id":id})).await.unwrap());
-    assert!(foreign.is_error && foreign.joined_text().contains("task_not_found"));
+    denied(run("omp", "task_status", json!({"id":id})).await, "task_not_found");
     app.shutdown().await.unwrap();
+}
+
+fn restricted(app: &Application, id: &str, tool: Option<&str>, mcp_tool: &str) -> SessionConfig {
+    let project = "restricted";
+    app.config().edit(|config| {
+        let tools = config.projects.entry(project.into()).or_default();
+        if let Some(name) = tool { tools.disabled_tools.insert(name.into()); }
+        tools.disabled_mcp_tools.entry("loa".into()).or_default().insert(mcp_tool.into());
+    }).unwrap();
+    SessionConfig { project: Some(project.into()), ..common::config(app, id, None) }
 }
 
 #[tokio::test]
 async fn disabled_project_tools_are_hidden_and_denied_at_discovery_and_invocation() {
-    let (dir, app) = application();
+    let (_dir, app) = application();
     let claude = register(&app, ScriptedAdapter::new("claude").capabilities(Capabilities::mcp_servers()));
-    app.config().edit(|config| {
-        let project = config.projects.entry("restricted".into()).or_default();
-        project.disabled_tools.insert("delegate".into());
-        project.disabled_mcp_tools.entry("loa".into()).or_default().insert("task_status".into());
-    }).unwrap();
+    let config = restricted(&app, "parent", Some("delegate"), "task_status");
     app.ensure_interop_host().await.unwrap();
-    app.start("claude", SessionConfig {
-        session_id: "parent".into(), cwd: dir.path().into(), project: Some("restricted".into()), ..Default::default()
-    }).await.unwrap();
+    app.start("claude", config).await.unwrap();
     let config = &claude.seen().configs[0];
     assert!(!config.allowed_tools.iter().any(|name| name.contains("task_status")));
-    let manager = Manager::new(Options::default()).unwrap();
-    connect(&manager, "loa", config).await;
+    let manager = connect(&[("loa", config)]).await;
     let listed = manager.tools("loa", &allow_all).unwrap();
     assert!(!listed.iter().any(|tool| matches!(tool.name.as_ref(), "delegate" | "task_status")));
     for name in ["delegate", "task_status"] {
@@ -388,12 +395,8 @@ async fn disabled_project_tools_are_hidden_and_denied_at_discovery_and_invocatio
 
 #[tokio::test]
 async fn prepared_host_tools_filter_disabled_names_and_recheck_at_invocation() {
-    let (dir, app) = application();
-    app.config().edit(|config| {
-        let project = config.projects.entry("restricted".into()).or_default();
-        project.disabled_mcp_tools.entry("loa".into()).or_default().insert("delegate".into());
-    }).unwrap();
-    let mut config = SessionConfig { session_id: "host".into(), cwd: dir.path().into(), project: Some("restricted".into()), ..Default::default() };
+    let (_dir, app) = application();
+    let mut config = restricted(&app, "host", None, "delegate");
     app.prepare_interop_config("omp", &Capabilities::host_tools(), &mut config, None);
     assert!(config.host_tools.iter().any(|tool| tool.name == "session_info"));
     assert!(!config.host_tools.iter().any(|tool| tool.name == "delegate"));
@@ -419,8 +422,7 @@ async fn waiting_mcp_child_holds_a_slot_can_ask_and_releases_it_when_stopped() {
     until(|| waiting_decision(app.snapshot(&child).ok()?.as_ref())).await;
 
     let config = &adapter.seen().configs[0];
-    let manager = Manager::new(Options::default()).unwrap();
-    connect(&manager, "child", config).await;
+    let manager = connect(&[("child", config)]).await;
     assert!(manager.tools("child", &allow_all).unwrap().iter().any(|tool| tool.name == "task_question"));
     let question = json!({"question":"Which row?"});
     let (_, answered) = tokio::time::timeout(Duration::from_secs(4), async {
@@ -457,8 +459,7 @@ async fn nested_antigravity_worker_keeps_omp_policy_folder_but_not_native_read_p
     let tools = Capabilities::host_tools();
     let omp = ScriptedAdapter::new("omp").capabilities(tools.clone()).with_delegation_access(&AccessLevel::ALL);
     app.register_adapter(Arc::new(omp), &["always-ask"]);
-    let agy = ScriptedAdapter::new("antigravity").capabilities(tools.clone()).with_delegation_access(&AccessLevel::ALL);
-    app.register_adapter(Arc::new(agy), &[]);
+    register(&app, ScriptedAdapter::new("antigravity").capabilities(tools.clone()).with_delegation_access(&AccessLevel::ALL));
     app.config().edit(|config| {
         config.interop.allow("antigravity", true, true);
         config.interop.allow("antigravity", false, true);
@@ -494,7 +495,7 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
     let delegate = || app.delegate("parent", serde_json::from_value(args.clone()).unwrap());
     RunningTurn::new(&app, "parent").call("delegate", &args);
     assert!(matches!(delegate().await, Err("target_disabled")));
-    let mut config = SessionConfig { session_id: "agy".into(), cwd: dir.path().into(), ..Default::default() };
+    let mut config = common::config(&app, "agy", None);
     app.config().edit(|c| c.interop.allow(HARNESS, false, true)).unwrap();
     app.prepare_interop(HARNESS, &mut config);
     assert!(config.mcp_servers.is_empty());
@@ -526,7 +527,7 @@ fn assert_opencode_isolated(app: &Application) {
         config.interop.allow("opencode", false, true);
     }).unwrap();
     assert!(!app.interop_injects("opencode"), "OpenCode is not injected as a caller");
-    let mut config = SessionConfig { session_id: "opencode".into(), cwd: app.data_dir().into(), ..Default::default() };
+    let mut config = common::config(app, "opencode", None);
     app.prepare_interop("opencode", &mut config);
     assert!(config.mcp_servers.is_empty(), "OpenCode must never receive the app bearer");
 }
@@ -586,8 +587,7 @@ async fn subagent_host_tools_require_a_registered_non_omp_caller_and_matching_ca
     let args = json!({"task":"Review", "mode":"wait"});
     for (session_id, code) in [("missing", "parent_not_active"), ("omp-parent", "subagent_unavailable")] {
         let ctx = CallCtx { session_id: session_id.into(), harness: Some("claude".into()), ..Default::default() };
-        let output = call(&tools, ctx, "subagent", args.clone()).await.unwrap();
-        assert!(output.is_error && output.joined_text().contains(code));
+        denied(call(&tools, ctx, "subagent", args.clone()).await.unwrap(), code);
     }
     let wrong = RunningTurn::new(&app, "parent").call("mcp__evil_loa_subagent", &args);
     let anchor = RunningTurn::new(&app, "parent").call("subagent", &args);
@@ -608,7 +608,7 @@ async fn unverified_mapping_effective_rights_are_bounded_by_caller_ceiling() {
     let (_dir, app) = application();
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
         LevelStatus::Unverified { caveat: "shell can run".into(), effective: AccessLevel::Full }, LevelStatus::Verified]);
-    app.register_adapter(Arc::new(ScriptedAdapter::new("codex").with_delegation_support(support)), &[]);
+    register(&app, ScriptedAdapter::new("codex").with_delegation_support(support));
     app.config().edit(|config| {
         config.interop.allow("codex", false, true);
         config.interop.allow_unverified("codex", true);
@@ -654,7 +654,7 @@ async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() 
 #[tokio::test]
 async fn legacy_antigravity_ask_journal_resumes_and_records_its_caveat() {
     let (dir, app) = application();
-    app.register_adapter(Arc::new(ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())), &[]);
+    register(&app, ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support()));
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
     let writer = app.library().create("legacy").unwrap().writer;
     let attrs = [

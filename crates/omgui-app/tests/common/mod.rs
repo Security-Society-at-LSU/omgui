@@ -1,6 +1,7 @@
 mod test_node;
 mod turn;
 
+pub use test_node::config;
 pub use turn::RunningTurn;
 use omgui_app::Application;
 use omgui_harness::testing::ScriptedAdapter;
@@ -33,5 +34,5 @@ pub async fn start(app: &Application, id: &str) {
 }
 
 pub async fn start_as(app: &Application, harness: &str, id: &str, mode: &str) {
-    app.start(harness, test_node::config(app, id, Some(mode))).await.unwrap();
+    app.start(harness, config(app, id, Some(mode))).await.unwrap();
 }

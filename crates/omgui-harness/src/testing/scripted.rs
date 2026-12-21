@@ -39,6 +39,8 @@ macro_rules! scripted_adapter {
 
 scripted_adapter! {
     hold: bool => holding() = true;
+    reject_plan_resume: bool => rejecting_plan_resume() = true;
+    plan_close: Option<Arc<dyn Fn() + Send + Sync>> => with_plan_close(close: Arc<dyn Fn() + Send + Sync>) = Some(close);
     question: bool => with_question() = true;
     approval_call: Option<(&'static str, Option<&'static str>)> => with_approval_call(call: (&'static str, Option<&'static str>)) = Some(call);
     effort: bool => effort() = true;
@@ -63,7 +65,7 @@ impl ScriptedAdapter {
     fn session(&self, mut config: SessionConfig, sink: Arc<dyn PatchSink>, root: NodeId) -> Box<dyn HarnessSession> {
         let inert: omgui_tools_api::ToolRun = Arc::new(|_, _| Box::pin(async { fail(Errc::Closed, "a recorded tool doesn't run") }));
         for tool in &mut config.host_tools { tool.run = inert.clone(); }
-        let approval_mode = config.approval_mode.clone();
+        let approval_mode = config.approval_mode.clone().filter(|_| self.plan_close.is_none());
         let plan_only = config.app_plan;
         self.seen.locked().configs.push(config);
         Box::new(ScriptedSession { adapter: self.clone(), sink, root, pending: Mutex::default(), approval_mode, plan_only })
@@ -103,6 +105,9 @@ impl Adapter for ScriptedAdapter {
     }
 
     async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
+        if self.reject_plan_resume && config.app_plan {
+            return fail(Errc::Unsupported, "no verified read-only roster");
+        }
         let root = dom.root().ok_or_else(|| err(Errc::Corrupt, "empty DOM"))?.id;
         Ok(self.session(config, sink, root))
     }
@@ -133,6 +138,13 @@ impl ScriptedSession {
 #[async_trait]
 impl HarnessSession for ScriptedSession {
     fn delegation_approval_mode(&self) -> Option<String> { self.approval_mode.clone() }
+
+    fn effective_approval_mode(&self) -> Option<String> {
+        if !self.plan_only && let Some(close) = &self.adapter.plan_close {
+            close();
+        }
+        None
+    }
 
     async fn send(&self, prompt: Prompt) -> Result<()> {
         self.adapter.seen.locked().prompts.push(prompt.model_text().into_owned());
@@ -186,6 +198,12 @@ impl HarnessSession for ScriptedSession {
     }
 
     async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
+        if let Some(close) = &self.adapter.plan_close {
+            assert_eq!(answer.values, [answer::DENY]);
+            if answer.by == "operator" { tokio::task::yield_now().await; }
+            close();
+            return DomWriter::new(&*self.sink).answer(decision, answer.values, &answer.by, answer.reason.as_deref());
+        }
         let turn = self.pending.locked().take_if(|_| !self.adapter.hold)
             .ok_or_else(|| err(Errc::NotFound, format!("unknown decision {decision}")))?;
         let w = DomWriter::new(&*self.sink);

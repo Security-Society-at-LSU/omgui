@@ -8,9 +8,8 @@ use std::time::Duration;
 use omgui_app::Application;
 use omgui_harness_api::workspace::{AppEvent, PromptMode, QueuedDelivery};
 use omgui_session::workspace::PromptDelivery;
-use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
-use omgui_harness_api::{Answer, Availability, Capabilities, DeliveryError, Feature, ModelSwitch, Prompt};
+use omgui_harness_api::{Capabilities, DeliveryError, Feature, ModelSwitch, Prompt};
 use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, SessionMode, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
@@ -56,12 +55,22 @@ async fn omp_and_omp2_share_concurrent_version_probes() {
     assert_eq!(probes, 1, "OMP and OMP² share one concurrent version probe");
 }
 
-fn application() -> (TempDir, Application) {
+fn application(id: &str) -> (TempDir, Application, SessionConfig) {
     let (data, app, _) = scripted(1, ScriptedAdapter::new("scripted"));
-    (data, app)
+    let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
+    (data, app, config)
+}
+
+async fn within_two_seconds<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(2), work).await.unwrap()
 }
 
 type Receipt = tokio::sync::oneshot::Receiver<Result<QueuedDelivery, DeliveryError>>;
+
+#[track_caller]
+fn assert_pending(receipt: &mut Receipt) {
+    assert!(matches!(receipt.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+}
 
 async fn queue(app: &Application, id: &str, text: &str) -> (u64, Receipt) {
     match app.send_with_mode(id, prompt(text), Some(PromptMode::Queue)).await.unwrap() {
@@ -79,6 +88,11 @@ fn decision(parent: NodeId, kind: DecisionKind, request: &str, text: &str) -> Dr
     ], text)
 }
 
+async fn request(app: &Application, id: &str, text: &str, kind: DecisionKind, feed: &mut Feed) -> NodeId {
+    app.send(id, prompt(text)).await.unwrap();
+    waiting(app, id, kind, feed).await
+}
+
 async fn waiting(app: &Application, session: &str, kind: DecisionKind, feed: &mut Feed) -> NodeId {
     fixture::event(feed, "the journal did not publish a waiting decision", |event| {
         if !matches!(event?, AppEvent::Journal { session: id, .. } if id == session) { return None; }
@@ -88,11 +102,10 @@ async fn waiting(app: &Application, session: &str, kind: DecisionKind, feed: &mu
 
 #[tokio::test]
 async fn approval_survives_close_and_resume_with_the_same_history() {
-    let (data, app) = application();
+    let (_data, app, config) = application("session");
     let mut feed = app.subscribe();
-    app.start("scripted", SessionConfig { session_id: "session".into(), cwd: data.path().to_owned(), ..SessionConfig::default() }).await.unwrap();
-    app.send("session", prompt("ask")).await.unwrap();
-    let decision = waiting(&app, "session", DecisionKind::Approval, &mut feed).await;
+    app.start("scripted", config).await.unwrap();
+    let decision = request(&app, "session", "ask", DecisionKind::Approval, &mut feed).await;
     app.answer("session", decision, decide(answer::ALLOW_ONCE)).await.unwrap();
     app.close("session", false).await.unwrap();
     let closed = app.snapshot("session").unwrap();
@@ -108,8 +121,8 @@ async fn approval_survives_close_and_resume_with_the_same_history() {
 
 #[tokio::test]
 async fn a_dropped_close_request_releases_the_journal_reservation() {
-    let (data, app) = application();
-    app.start("scripted", SessionConfig { session_id: "session".into(), cwd: data.path().to_owned(), ..SessionConfig::default() }).await.unwrap();
+    let (_data, app, config) = application("session");
+    app.start("scripted", config).await.unwrap();
     let close = app.request_close("session").unwrap();
     assert_eq!(app.library().open("session").err().expect("the pending close reserves the journal").code, Errc::Busy);
     drop(close);
@@ -123,12 +136,11 @@ async fn a_dropped_close_request_releases_the_journal_reservation() {
 
 #[tokio::test]
 async fn queue_waits_through_approval_and_drains_in_fifo_order() {
-    let (data, app) = application();
-    let mut feed = app.subscribe();
     let id = "session";
-    app.start("scripted", SessionConfig { session_id: id.into(), cwd: data.path().to_owned(), ..SessionConfig::default() }).await.unwrap();
-    app.send(id, prompt("ask")).await.unwrap();
-    let decision = waiting(&app, id, DecisionKind::Approval, &mut feed).await;
+    let (_data, app, config) = application(id);
+    let mut feed = app.subscribe();
+    app.start("scripted", config).await.unwrap();
+    let decision = request(&app, id, "ask", DecisionKind::Approval, &mut feed).await;
     let error = app.send_with_mode(id, prompt("do not bypass approval"), Some(PromptMode::Steer { turn: None })).await.unwrap_err();
     assert!(matches!(error, DeliveryError::Rejected(error) if error.code == Errc::Busy && error.message.contains("pending decision")));
 
@@ -141,18 +153,18 @@ async fn queue_waits_through_approval_and_drains_in_fifo_order() {
     let mut pending = Vec::new();
     app.visit_queued_prompts(id, |_, prompt| pending.push(prompt.text.clone()));
     assert_eq!(pending, ["ask", "follow up"]);
-    assert!(matches!(first.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
-    assert!(matches!(second.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_pending(&mut first);
+    assert_pending(&mut second);
 
     app.answer(id, decision, decide(answer::ALLOW_ONCE)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), first).await.unwrap().unwrap().unwrap();
+    within_two_seconds(first).await.unwrap().unwrap();
     let next = waiting(&app, id, DecisionKind::Approval, &mut feed).await;
     assert_ne!(decision, next);
     assert!(!app.withdraw_queued_message(id, active));
-    assert!(matches!(second.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_pending(&mut second);
 
     app.answer(id, next, decide(answer::ALLOW_ONCE)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), second).await.unwrap().unwrap().unwrap();
+    within_two_seconds(second).await.unwrap().unwrap();
     assert_eq!(app.snapshot(id).unwrap().iter().filter(|node| node.is_user_message())
         .map(|node| node.text.as_str()).collect::<Vec<_>>(), ["ask", "ask", "follow up"]);
     app.shutdown().await.unwrap();
@@ -160,8 +172,8 @@ async fn queue_waits_through_approval_and_drains_in_fifo_order() {
 
 #[tokio::test]
 async fn active_steer_reaches_native_tool_boundary_before_queued_followup() {
-    let (data, app) = application();
     let id = "session";
+    let (data, app, config) = application(id);
     let fake = FakeProcess::install(data.path(), r#"< initialize init
 > {"id":{{init}},"result":{}}
 < initialized
@@ -187,36 +199,34 @@ await-file finish-followup
 "#).unwrap();
     app.register_adapter(Arc::new(CodexAdapter::new("local").with_executable(fake.executable())), &[]);
     let mut feed = app.subscribe();
-    let binding = app.start("codex", SessionConfig { session_id: id.into(), cwd: data.path().to_owned(), ..SessionConfig::default() }).await.unwrap();
+    let binding = app.start("codex", config).await.unwrap();
     app.send(id, prompt("start with a tool")).await.unwrap();
     let tool = journal_node(&app, id, &mut feed, |node| node.kind == ElementKind::Call && node.str_attr(attr::CALL_ID) == Some("tool")).await;
     let turn = app.snapshot(id).unwrap().get(tool).unwrap().parent;
     let mode = Some(PromptMode::Steer { turn: Some(turn) });
     let (_, mut followup) = queue(&app, id, "after this turn").await;
 
-    let rejected = tokio::time::timeout(Duration::from_secs(2), app.send_with_mode(id, prompt("preserve unsupported draft"), mode))
-        .await.unwrap().unwrap_err();
+    let rejected = within_two_seconds(app.send_with_mode(id, prompt("preserve unsupported draft"), mode)).await.unwrap_err();
     assert!(matches!(rejected, DeliveryError::Rejected(error) if error.code == Errc::Unsupported));
     assert!(!app.snapshot(id).unwrap().iter().any(|node| node.text == "preserve unsupported draft"));
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(2), app.send_with_mode(id, prompt("revise course"), mode))
-        .await.unwrap().unwrap(), PromptDelivery::Sent));
+    assert!(matches!(within_two_seconds(app.send_with_mode(id, prompt("revise course"), mode)).await.unwrap(), PromptDelivery::Sent));
     let dom = app.snapshot(id).unwrap();
     assert_eq!(dom.get(tool).unwrap().str_attr(attr::STATUS), Some("running"));
     assert!(dom.children(turn).any(|node| node.is_user_message() && node.text == "revise course"));
-    assert!(matches!(followup.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_pending(&mut followup);
 
     std::fs::write(data.path().join("finish-tool"), "").unwrap();
     journal_node(&app, id, &mut feed, |node| node.text == "Steered answer").await;
     let dom = app.snapshot(id).unwrap();
     assert_eq!(dom.children(turn).filter(|node| node.is_user_message()).map(|node| node.text.as_str()).collect::<Vec<_>>(), ["start with a tool", "revise course"]);
-    assert!(matches!(followup.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    assert_pending(&mut followup);
 
     std::fs::write(data.path().join("finish-turn"), "").unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), followup).await.unwrap().unwrap().unwrap(), QueuedDelivery::Sent);
+    assert_eq!(within_two_seconds(followup).await.unwrap().unwrap(), QueuedDelivery::Sent);
     let stale = app.send_with_mode(id, prompt("must not steer the follow-up"), mode).await.unwrap_err();
     assert!(matches!(stale, DeliveryError::Rejected(error) if error.code == Errc::Conflict));
     std::fs::write(data.path().join("finish-followup"), "").unwrap();
-    tokio::time::timeout(Duration::from_secs(2), binding.wait_idle()).await.unwrap().unwrap();
+    within_two_seconds(binding.wait_idle()).await.unwrap();
     assert!(matches!(app.send_with_mode(id, prompt("must not start a turn"), mode).await,
         Err(DeliveryError::Rejected(error)) if error.code == Errc::Busy));
     let frames = fake.received();
@@ -236,11 +246,10 @@ async fn journal_node(app: &Application, session: &str, feed: &mut Feed,
 
 #[tokio::test]
 async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afterwards() {
-    let (data, app) = application();
     let id = "external";
+    let (_data, app, config) = application(id);
     let writer = app.library().create(id).unwrap().writer;
     let adapter = ScriptedAdapter::new("external");
-    let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
     let running = adapter.start(config, writer.clone()).await.unwrap();
     let mut feed = app.subscribe();
     let seed = writer.seq();
@@ -253,7 +262,7 @@ async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afte
     let turn = log.insert_turn(TurnStatus::Running);
     assert_eq!(feed.recv().await.unwrap(), AppEvent::Bound { session: id.into() });
     for seq in [seed, turn.seq] {
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), feed.recv()).await.unwrap().unwrap(),
+        assert_eq!(within_two_seconds(feed.recv()).await.unwrap(),
             AppEvent::Journal { session: id.into(), seq });
     }
     let refused = app.send_with_mode(id, prompt("too early"), Some(PromptMode::Queue)).await.unwrap_err();
@@ -262,16 +271,15 @@ async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afte
     let (_, receipt) = queue(&app, id, "after").await;
     tokio::task::yield_now().await;
     log.status(turn.node, TurnStatus::Done);
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().unwrap(), QueuedDelivery::Sent);
+    assert_eq!(within_two_seconds(receipt).await.unwrap().unwrap(), QueuedDelivery::Sent);
     assert_eq!(adapter.seen().prompts, ["after"]);
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn a_retired_observer_cannot_publish_over_a_replacement_on_the_same_writer() {
-    let (data, app) = application();
     let id = "rebound";
-    let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
+    let (_data, app, config) = application(id);
     let first = app.start("scripted", config.clone()).await.unwrap();
     let writer = app.library().live(id).unwrap().writer;
     let log = History::new(writer.clone());
@@ -287,10 +295,10 @@ async fn a_retired_observer_cannot_publish_over_a_replacement_on_the_same_writer
     let mut feed = app.subscribe();
     app.bind(id, Arc::from(next)).unwrap();
     assert_eq!(feed.recv().await.unwrap(), AppEvent::Bound { session: id.into() });
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), feed.recv()).await.unwrap().unwrap(),
+    assert_eq!(within_two_seconds(feed.recv()).await.unwrap(),
         AppEvent::Journal { session: id.into(), seq: seed });
     let removed = writer.commit(Draft::remove(turn)).unwrap();
-    assert_eq!(tokio::time::timeout(Duration::from_secs(2), feed.recv()).await.unwrap().unwrap(),
+    assert_eq!(within_two_seconds(feed.recv()).await.unwrap(),
         AppEvent::Journal { session: id.into(), seq: removed.seq });
     retiring.await.unwrap();
     app.shutdown().await.unwrap();
@@ -298,9 +306,8 @@ async fn a_retired_observer_cannot_publish_over_a_replacement_on_the_same_writer
 
 #[tokio::test]
 async fn deferred_retirement_settles_only_its_own_requests_on_a_shared_writer() {
-    let (data, app) = application();
     let id = "direct-replacement";
-    let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
+    let (_data, app, config) = application(id);
     let first = app.start("scripted", config.clone()).await.unwrap();
     let writer = app.library().live(id).unwrap().writer;
     app.send(id, prompt("ask")).await.unwrap();
@@ -324,9 +331,8 @@ async fn deferred_retirement_settles_only_its_own_requests_on_a_shared_writer() 
 
 #[tokio::test]
 async fn retiring_a_busy_binding_rejects_queued_input_before_rebinding() {
-    let (data, app) = application();
     let id = "retiring";
-    let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
+    let (_data, app, config) = application(id);
     let running = app.start("scripted", config.clone()).await.unwrap();
     app.send(id, prompt("ask")).await.unwrap();
     let (_, receipt) = queue(&app, id, "old queue").await;
@@ -339,52 +345,11 @@ async fn retiring_a_busy_binding_rejects_queued_input_before_rebinding() {
     app.shutdown().await.unwrap();
 }
 
-struct ReserveOnPlan {
-    inner: Box<dyn HarnessSession>,
-    sink: Arc<dyn PatchSink>,
-    reserve: Arc<dyn Fn() + Send + Sync>,
-}
-
-#[async_trait::async_trait]
-impl HarnessSession for ReserveOnPlan {
-    fn harness(&self) -> &'static str { self.inner.harness() }
-    fn plan_only(&self) -> bool { self.inner.plan_only() }
-    fn state(&self) -> omgui_harness_api::SessionState { self.inner.state() }
-    async fn wait_idle(&self) -> Result<()> { self.inner.wait_idle().await }
-    async fn shutdown(&self) -> Result<()> { self.inner.shutdown().await }
-    async fn interrupt(&self) -> Result<()> { self.inner.interrupt().await }
-    async fn send(&self, prompt: Prompt) -> Result<()> { self.inner.send(prompt).await }
-    fn effective_approval_mode(&self) -> Option<String> {
-        if !self.plan_only() { (self.reserve)(); }
-        self.inner.effective_approval_mode()
-    }
-    async fn answer(&self, decision: NodeId, answer: Answer) -> Result<()> {
-        assert_eq!(answer.values, [answer::DENY]);
-        if answer.by == "operator" { tokio::task::yield_now().await; }
-        (self.reserve)();
-        omgui_core_api::writer::DomWriter::new(&*self.sink).answer(decision, answer.values, &answer.by, answer.reason.as_deref())?;
-        Ok(())
-    }
-}
-
 type PendingClose = tokio::sync::oneshot::Receiver<omgui_app::CloseSession>;
 
 async fn start_with_close(app: &Application, adapter: ScriptedAdapter, config: SessionConfig)
     -> (Arc<dyn HarnessSession>, PendingClose)
 {
-    struct Start(ScriptedAdapter, Arc<dyn Fn() + Send + Sync>);
-    #[async_trait::async_trait]
-    impl Adapter for Start {
-        fn harness(&self) -> &'static str { self.0.harness() }
-        fn capabilities(&self) -> Capabilities { Adapter::capabilities(&self.0) }
-        async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-            let inner = self.0.start(config, sink.clone()).await?;
-            Ok(Box::new(ReserveOnPlan { inner, sink, reserve: self.1.clone() }))
-        }
-        async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-            self.0.resume(config, dom, sink).await
-        }
-    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let pending = std::sync::Mutex::new(Some((app.clone(), config.session_id.clone(), tx)));
     let reserve = move || {
@@ -392,7 +357,7 @@ async fn start_with_close(app: &Application, adapter: ScriptedAdapter, config: S
             assert!(tx.send(app.request_close(&id).unwrap()).is_ok());
         }
     };
-    app.register_adapter(Arc::new(Start(adapter.clone(), Arc::new(reserve))), &["always-ask"]);
+    app.register_adapter(Arc::new(adapter.clone().with_plan_close(Arc::new(reserve))), &["always-ask"]);
     let running = app.start(adapter.harness(), config).await.unwrap();
     app.register_adapter(Arc::new(adapter), &["always-ask"]);
     (running, rx)
@@ -738,7 +703,7 @@ async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
         drop(reservation);
         for _ in 0..burst { log.commit(Draft::append(msg, "x")); }
         let (_, mut writes) = log.writer.subscribe(omgui_bus::Policy::every_patch(16));
-        drop(tokio::time::timeout(Duration::from_secs(2), denied).await.unwrap().unwrap());
+        drop(within_two_seconds(denied).await.unwrap());
         through(&mut feed, log.writer.seq()).await;
         let answers = std::iter::from_fn(|| writes.try_recv()).filter(|event| {
             matches!(event, omgui_bus::Event::Patch(p) if p.node == approval.node && matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == attr::ANSWER))
@@ -768,7 +733,7 @@ async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_tur
         log.propose(Done, "B");
         log.edit(m, "");
         if before == 4095 { log.status(filler, Cancelled); }
-        let close = tokio::time::timeout(Duration::from_secs(2), close).await.unwrap().unwrap();
+        let close = within_two_seconds(close).await.unwrap();
         log.edit(m, "A3");
         drop(close);
         plan.expect(&mut feed, "A3").await;
@@ -860,10 +825,7 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
 #[tokio::test]
 async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
     for fillers in [0, 4096] {
-        let (data, app, adapter) = scripted(2, omp());
-        let plan = Plan { id: "rebind-review", app, adapter, data };
-        let mut feed = plan.app.subscribe();
-        plan.app.start("omp", plan_config(&plan.data, plan.id, None)).await.unwrap();
+        let (plan, mut feed) = start_omp("rebind-review", 2, omp(), None).await;
         plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
         let log = plan.history();
         let (_, b) = log.entry(TurnStatus::Done, "B");
@@ -902,7 +864,7 @@ async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_re
     let filler = log.lag(TurnStatus::Running, 4095);
     let approval = log.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).node;
     let (done, _) = log.propose(TurnStatus::Running, "only plan");
-    let close = tokio::time::timeout(Duration::from_secs(2), close).await.unwrap().unwrap();
+    let close = within_two_seconds(close).await.unwrap();
     assert!(plan.app.library().live(plan.id).is_none());
     assert!(log.writer.with_dom(|dom| !dom.get(approval).unwrap().is_waiting_decision()));
     drop(close);
@@ -916,9 +878,7 @@ async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the
     let plan = Plan::new(1, "reviews");
     plan.advisor(|text| if text.contains("before overflow") { "before" } else { "after" });
     let mut feed = plan.app.subscribe();
-    plan.app.start("scripted", SessionConfig {
-        session_id: plan.id.into(), cwd: plan.data.path().into(), mode: Some(SessionMode::Plan), ..Default::default()
-    }).await.unwrap();
+    plan.app.start("scripted", SessionConfig { approval_mode: None, ..plan.config(Some(SessionMode::Plan)) }).await.unwrap();
     journal(&mut feed, |_| true).await;
     let log = plan.history();
     let (before, _) = log.propose(TurnStatus::Running, "before overflow");
@@ -935,11 +895,10 @@ async fn stalled_observation_keeps_the_first_plan_and_advisor_reviews_across_the
 
 #[tokio::test]
 async fn plan_approval_executes_without_a_frontend() {
-    let (data, app) = application();
+    let (_data, app, config) = application("plan");
     let mut feed = app.subscribe();
-    app.start("scripted", SessionConfig { session_id: "plan".into(), cwd: data.path().to_owned(), mode: Some(SessionMode::Plan), ..SessionConfig::default() }).await.unwrap();
-    app.send("plan", prompt("write the plan")).await.unwrap();
-    let decision = waiting(&app, "plan", DecisionKind::Plan, &mut feed).await;
+    app.start("scripted", SessionConfig { mode: Some(SessionMode::Plan), ..config }).await.unwrap();
+    let decision = request(&app, "plan", "write the plan", DecisionKind::Plan, &mut feed).await;
     assert!(app.send("plan", prompt("skip the review")).await.is_err());
     approve_plan(&app, "plan", decision).await;
 
@@ -952,14 +911,20 @@ async fn plan_approval_executes_without_a_frontend() {
 }
 
 async fn execute_plan(app: &Application, id: &str, feed: &mut Feed) {
-    app.send(id, prompt("write the plan")).await.unwrap();
-    let review = waiting(app, id, DecisionKind::Plan, feed).await;
+    let review = request(app, id, "write the plan", DecisionKind::Plan, feed).await;
     approve_plan(app, id, review).await;
 }
 
 async fn approve_plan(app: &Application, session: &str, review: NodeId) {
     tokio::time::timeout(Duration::from_secs(5), app.answer(session, review, decide(answer::APPROVE)))
         .await.expect("plan approval must not block on retiring the old binding").unwrap();
+}
+
+async fn start_omp(id: &'static str, key: u8, adapter: ScriptedAdapter, mode: Option<SessionMode>) -> (Plan, Feed) {
+    let (data, app, adapter) = scripted(key, adapter);
+    let feed = app.subscribe();
+    app.start("omp", plan_config(&data, id, mode)).await.unwrap();
+    (Plan { id, app, adapter, data }, feed)
 }
 
 fn omp() -> ScriptedAdapter {
@@ -995,11 +960,8 @@ async fn omp_interop_probes_before_start_and_resume() {
 
 #[tokio::test]
 async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
-    let (data, app, adapter) = scripted(2, omp());
-    let mut feed = app.subscribe();
-    app.start("omp", plan_config(&data, "plan", None)).await.unwrap();
-    app.send("plan", prompt("ask")).await.unwrap();
-    let approval = waiting(&app, "plan", DecisionKind::Approval, &mut feed).await;
+    let (Plan { data: _data, app, adapter, .. }, mut feed) = start_omp("plan", 2, omp(), None).await;
+    let approval = request(&app, "plan", "ask", DecisionKind::Approval, &mut feed).await;
     app.answer("plan", approval, decide(answer::ALLOW_SESSION)).await.unwrap();
     assert_eq!(adapter.seen().configs.len(), 1);
 
@@ -1039,39 +1001,21 @@ async fn plan_notice_cannot_be_suppressed_by_send_or_steer() {
     assert_eq!(blocked.code, Errc::PermissionDenied);
     assert_eq!(rewind::recover(&live).unwrap(), Some(Recovery::Completed { operation, draft: "echo test".into() }));
     app.send("notice", prompt(&quoted)).await.unwrap();
-    let sent = adapter.seen().prompts.clone();
+    let sent = adapter.seen().prompts;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].matches(omgui_session::plan::PLAN_STEP).count(), 2, "quoted text must not replace the app's instruction");
     let turn = app.snapshot("notice").unwrap().iter().find(|node| node.kind == ElementKind::Turn).unwrap().id;
     app.send_with_mode("notice", prompt(&quoted), Some(PromptMode::Steer { turn: Some(turn) })).await.unwrap();
-    let steered = adapter.seen().steers.clone();
+    let steered = adapter.seen().steers;
     assert_eq!(steered.len(), 1);
     assert_eq!(steered[0].matches(omgui_session::plan::PLAN_STEP).count(), 2, "steering appends the instruction too");
     app.shutdown().await.unwrap();
 }
 
-struct FailingPlanResume(ScriptedAdapter);
-
-#[async_trait::async_trait]
-impl Adapter for FailingPlanResume {
-    fn harness(&self) -> &'static str { self.0.harness() }
-    fn capabilities(&self) -> Capabilities { Adapter::capabilities(&self.0) }
-    fn delegation_access(&self) -> &'static [AccessLevel] { Adapter::delegation_access(&self.0) }
-    async fn availability(&self) -> Availability { self.0.availability().await }
-    async fn ensure_capabilities(&self) { self.0.ensure_capabilities().await }
-    async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.0.start(config, sink).await
-    }
-    async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        if config.app_plan { return Err(omgui_util_api::error::err(Errc::Unsupported, "no verified read-only roster")); }
-        self.0.resume(config, dom, sink).await
-    }
-}
-
 #[tokio::test]
 async fn failed_plan_transition_never_admits_writable_prompt() {
     let data = tempfile::tempdir().unwrap();
-    let app = local(&data, 6, FailingPlanResume(omp()));
+    let app = local(&data, 6, omp().rejecting_plan_resume());
     app.start("omp", plan_config(&data, "fail", None)).await.unwrap();
     let error = app.set_mode("fail", SessionMode::Plan).await.unwrap_err();
     assert_eq!(error.code, Errc::Unsupported);
@@ -1089,8 +1033,7 @@ async fn resume_rearms_cancelled_plan_review_once() {
     let app = local(&data, 7, omp());
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "rearm", Some(SessionMode::Plan))).await.unwrap();
-    app.send("rearm", prompt("plan it")).await.unwrap();
-    let review = waiting(&app, "rearm", DecisionKind::Plan, &mut feed).await;
+    let review = request(&app, "rearm", "plan it", DecisionKind::Plan, &mut feed).await;
     app.shutdown().await.unwrap();
     drop(app);
 
@@ -1106,8 +1049,7 @@ async fn resume_rearms_cancelled_plan_review_once() {
     app.resume("rearm", SessionConfig::default()).await.unwrap();
     assert_eq!(open_plan_steps(&app, "rearm"), 1, "a second resume doesn't grow another step");
 
-    app.send("rearm", prompt("plan again")).await.unwrap();
-    let again = waiting(&app, "rearm", DecisionKind::Plan, &mut feed).await;
+    let again = request(&app, "rearm", "plan again", DecisionKind::Plan, &mut feed).await;
     assert_ne!(again, review, "the next planning turn raises a fresh review");
     app.shutdown().await.unwrap();
 }
@@ -1131,13 +1073,13 @@ async fn plan_relaunch_preserves_effective_launch_inputs() {
     assert!(Arc::ptr_eq(&original, &app.binding("keep").unwrap()));
 
     app.set_mode("keep", SessionMode::Plan).await.unwrap();
-    let plan = adapter.seen().configs.last().cloned().unwrap();
+    let plan = adapter.seen().configs.pop().unwrap();
     assert_eq!(plan.executable.as_deref(), Some(executable.as_path()), "the managed executable survives entering Plan");
     assert_eq!(plan.disabled_tools, ["read"], "disabled tools survive entering Plan");
     assert!(plan.app_plan && plan.host_tools.is_empty() && plan.mcp_servers.is_empty(), "a restricted launch strips contributions");
 
     execute_plan(&app, "keep", &mut feed).await;
-    let normal = adapter.seen().configs.last().cloned().unwrap();
+    let normal = adapter.seen().configs.pop().unwrap();
     assert!(!normal.app_plan);
     assert_eq!(normal.executable.as_deref(), Some(executable.as_path()), "the managed executable survives the return to Normal");
     assert_eq!(normal.disabled_tools, ["read"], "disabled tools survive the return to Normal");
@@ -1148,11 +1090,8 @@ async fn plan_relaunch_preserves_effective_launch_inputs() {
 
 #[tokio::test]
 async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
-    let (data, app, _adapter) = scripted(2, omp());
-    let mut feed = app.subscribe();
-    app.start("omp", plan_config(&data, "guard", None)).await.unwrap();
-    app.send("guard", prompt("ask")).await.unwrap();
-    let approval = waiting(&app, "guard", DecisionKind::Approval, &mut feed).await;
+    let (Plan { data: _data, app, .. }, mut feed) = start_omp("guard", 2, omp(), None).await;
+    let approval = request(&app, "guard", "ask", DecisionKind::Approval, &mut feed).await;
     let (_, receipt) = queue(&app, "guard", "queued").await;
     let live = app.library().live("guard").unwrap();
     let log = History::new(live.writer.clone());
@@ -1173,9 +1112,7 @@ async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
 
 #[tokio::test]
 async fn plan_approval_is_refused_while_running_or_reviewing() {
-    let (data, app, _) = scripted(8, omp().holding());
-    let mut feed = app.subscribe();
-    app.start("omp", plan_config(&data, "busy", Some(SessionMode::Plan))).await.unwrap();
+    let (Plan { data: _data, app, .. }, mut feed) = start_omp("busy", 8, omp().holding(), Some(SessionMode::Plan)).await;
     app.send("busy", prompt("working")).await.unwrap();
     let (_, _held) = queue(&app, "busy", "queued").await;
     let log = History::new(app.library().live("busy").unwrap().writer);
@@ -1204,13 +1141,13 @@ async fn plan_relaunch_refreshes_live_model_and_effort() {
     log.commit(Draft::set(log.root, attr::EFFORT, "high"));
 
     app.set_mode("live", SessionMode::Plan).await.unwrap();
-    let plan = adapter.seen().configs.last().cloned().unwrap();
+    let plan = adapter.seen().configs.pop().unwrap();
     assert_eq!(plan.model.as_deref(), Some("example/large"), "the live model survives entering Plan");
     assert_eq!(plan.effort.as_deref(), Some("high"), "the live effort survives entering Plan");
 
     let mut feed = app.subscribe();
     execute_plan(&app, "live", &mut feed).await;
-    let normal = adapter.seen().configs.last().cloned().unwrap();
+    let normal = adapter.seen().configs.pop().unwrap();
     assert_eq!(normal.model.as_deref(), Some("example/large"), "the live model survives the return to Normal");
     assert_eq!(normal.effort.as_deref(), Some("high"), "the live effort survives the return to Normal");
     app.shutdown().await.unwrap();
