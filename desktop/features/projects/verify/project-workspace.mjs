@@ -55,14 +55,15 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
   };
 
   const contextIs = ({visible}, cwd) =>
-    [...document.querySelectorAll('[aria-label="Session context"]')].some(context => visible(context) && (context.innerText.includes(cwd) || context.getAttribute('aria-description') === cwd));
+    [...document.querySelectorAll('[aria-label="Session context"], .composer-project')].some(context =>
+      visible(context) && (context.innerText.includes(cwd) || context.getAttribute('aria-description')?.endsWith(cwd)));
   const expectContext = path => expectPage(contents, `working folder ${path}`, contextIs, path);
   const editor = ({composer}) => composer;
   const submit = entry => press(contents, 'Enter', {in: editor,
     until: ({hasMessage}, reply) => hasMessage(reply), untilArgs: [entry.reply]});
   const send = async entry => {
-    await click(contents, 'the ready chat composer', ({button, composer, ready}) =>
-      ready(button('Start session')) && composer);
+    await click(contents, 'the ready chat composer', ({composer, harness, ready}) =>
+      ready(harness) && composer);
     await typeMessage(contents, entry.prompt);
     await submit(entry);
   };
@@ -104,8 +105,9 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
 
   if (!restart) {
     window.setContentSize(720, 800);
-    await expectPage(contents, 'first-run working folder guidance', ({visible}) =>
-      [...document.querySelectorAll('[aria-label="Session context"]')].some(context => visible(context) && /choose.*folder/i.test(context.innerText)));
+    await expectPage(contents, 'first-run project picker and compact navigation', ({button, main, ready}) =>
+      ready(button('Sessions', main)) && button('Projects', main)?.innerText.trim() === 'No project' &&
+      !main.querySelector('.session-context') && !button('Start session', main));
     const create = async (name, folder, entry, scope) => {
       nextFolder = {title: 'Choose a project folder', folder};
       await chooseByKeyboard(contents, 'New project', scope, {until: (_, name) => {
@@ -257,7 +259,7 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
 
   const assertDraft = repaired => expectPage(contents, 'the retained draft and the result of the missing-folder prompt',
     ({composer, button, ready}, text, result) =>
-      composer?.value === text && document.activeElement === composer && ready(button('Start session')) &&
+      composer?.value === text && document.activeElement === composer && ready(button('Send')) &&
       composer?.closest('.composer-area')?.innerText.includes(result),
     prompt, repaired ? 'Review the new folder' : 'Your message remains in the draft');
   for (const [response, folder] of [[0, undefined], [1, null], [1, replacement]]) {

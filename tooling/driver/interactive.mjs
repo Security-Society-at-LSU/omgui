@@ -76,7 +76,7 @@ async function boot() {
   app.once('browser-window-created', (_event, window) => {
     primary = window;
     void ready(window).then(contents => expectPage(contents, 'the workbench with an available offline Codex session',
-      ({button, composer, ready}) => ready(composer) && ready(button('Start session')))).then(() => { initialized = true; }, error => {
+      ({composer, harness, ready}) => ready(composer) && ready(harness) && !!composer.closest('[data-new-chat]'))).then(() => { initialized = true; }, error => {
       startupError = error.message;
       console.error(error);
     });

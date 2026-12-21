@@ -361,8 +361,11 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
     !sessionPicker('Model role') && sessionPicker('Effort')?.innerText.trim() === 'High');
   await compactToolbar(true);
   await capture('composer-project');
-  await clickButton(contents, 'Start session', 'main', {until: ({button, main, ready}) =>
-    !button('Start session', main) && ready(main.querySelector('[aria-label="Session controls"]'))});
+  await expectPage(contents, 'a new chat without a header or separate start button', ({main, button, visible}) =>
+    visible(main.querySelector('.new-chat-greeting')) && !main.querySelector('.chat-header-row') && !button('Start session', main));
+  await palette('start session', 'Start session');
+  await expectPage(contents, 'the active session header and controls', ({main, ready, visible}) =>
+    visible(main.querySelector('.chat-header')) && ready(main.querySelector('[aria-label="Session controls"]')));
   await control('Effort', 'High');
   await compactToolbar();
   await capture('composer-live');

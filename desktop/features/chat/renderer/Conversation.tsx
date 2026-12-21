@@ -742,7 +742,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
     </VStack>
   ) : welcome ? (
     <VStack width="100%" gap={0} className="new-chat-stage">
-      <Heading level={2} weight="normal" className="new-chat-greeting">What’s up next?</Heading>
+      <Heading level={1} weight="normal" className="new-chat-greeting">What’s up next?</Heading>
       {composer}
     </VStack>
   ) : (
@@ -826,7 +826,14 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   }, [shown, toast]);
 
   return (
-    <Layout ref={bindChatZoom} tabIndex={-1} height="fill" role="main" padding={0} className="conversation" header={
+    <Layout ref={bindChatZoom} tabIndex={-1} height="fill" role="main" padding={0} className="conversation" header={welcome ? (
+      (compactNav || topbarControls) && <LayoutHeader padding={0} hasDivider={false}>
+        <HStack gap={3} vAlign="center" className="chat-header-row">
+          {compactNav}
+          {topbarControls}
+        </HStack>
+      </LayoutHeader>
+    ) : (
       <LayoutHeader hasDivider padding={0} className="chat-header">
         <HStack gap={3} vAlign="center" className="chat-header-row" data-existing-session={Boolean(id)}>
           {compactNav}
@@ -869,7 +876,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
           </TabList>
         </HStack>}
       </LayoutHeader>
-    } content={
+    )} content={
       <LayoutContent padding={0} isScrollable={false} className="chat-content">
         {id && shown && selectedChild ? <DelegatedTranscript key={selectedChild.childSessionId} agent={selectedChild}
           positions={positions} stopChild={stopChild} openChildSession={openChildSession} thoughtStream={thoughtStream} /> : (

@@ -202,14 +202,15 @@ async function showSessions(contents) {
 export async function sessions(contents, action, label, openProject) {
   if (action === 'new' && label !== undefined) return openProject('chat', label);
   if (action === 'start') {
-    await clickButton(contents, 'Start session', null, {
-      until: ({button, composer, visible}) => visible(composer) && !button('Start session'),
+    await clickButton(contents, 'Command palette');
+    await chooseFromPicker(contents, 'commandPalette', 'start session', 'Start session', {
+      until: ({composer, visible}) => visible(composer) && !composer.closest('[data-new-chat]'),
     });
     return {started: true};
   }
   if (action === 'new') {
     await press(contents, 'N', {in: activeTarget, modifiers: ['control'],
-      until: ({headingIs, composer, visible}) => headingIs('New session') && visible(composer)});
+      until: ({composer, visible}) => visible(composer) && !!composer.closest('[data-new-chat]')});
     return {draft: true};
   }
   await showSessions(contents);
@@ -285,7 +286,7 @@ export async function projectUI(contents, action, label, chooseFolder) {
     return row && button(name, row);
   }, {args: [target, button]});
   if (action === 'chat') {
-    await expectPage(contents, `a new chat draft in ${target}`, ({headingIs, projectDialog}, target) => !projectDialog && headingIs('New session') &&
+    await expectPage(contents, `a new chat draft in ${target}`, ({composer, projectDialog}, target) => !projectDialog && composer?.closest('[data-new-chat]') &&
       document.querySelector('.session-context-project')?.innerText === target, target);
     return {draft: true, project: target};
   }

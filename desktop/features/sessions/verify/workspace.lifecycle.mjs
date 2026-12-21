@@ -169,9 +169,9 @@ async function exercise(window, BrowserWindow, consent) {
     ({ready, sessionPicker}) => ready(sessionPicker('Model')));
 
   await clickButton(contents, 'New session', 'nav', {
-    until: ({button, composer, harness, hasMessage, headingIs, main, ready}, oldReply) =>
-        headingIs('New session') && ready(harness) && harness.innerText.trim() === 'Codex' &&
-        ready(button('Start session', main)) && ready(composer) && document.activeElement === composer && !hasMessage(oldReply),
+    until: ({composer, harness, hasMessage, main, ready, visible}, oldReply) =>
+        visible(main.querySelector('.new-chat-stage')) && ready(harness) && harness.innerText.trim() === 'Codex' &&
+        !main.querySelector('.chat-header') && ready(composer) && document.activeElement === composer && !hasMessage(oldReply),
     untilArgs: [station.reply],
   });
   const chooseAlternate = async () => {

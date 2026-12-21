@@ -677,6 +677,10 @@ function WorkspaceContent() {
       };
     };
     return [
+      ...(!id && draftLaunch.readiness.ready ? [{
+        id: 'session.start', label: 'Start session', description: 'Start without sending your draft',
+        run: () => { void draftLaunch.start(false); },
+      }] : []),
       {id: 'projects.browse', label: 'Manage projects', run: openProjects},
       destination({name: 'Settings'}), destination({name: 'Configs'}),
       destination({name: 'Usage'}), destination({name: 'Updates'}),
@@ -684,7 +688,7 @@ function WorkspaceContent() {
       ...configTabs.map(config => destination({name: 'Configs', config})),
       ...(composerActions ?? []),
     ];
-  }, [changePage, composerActions, openProjects]);
+  }, [changePage, composerActions, draftLaunch.readiness.ready, draftLaunch.start, id, openProjects]);
 
   const projectMenu = client().host === 'desktop' && !mobileWeb ? {
     projects: projectNames, current: selectedProject, onSelect: (project?: string) => selectChat(null, project),
@@ -713,6 +717,7 @@ function WorkspaceContent() {
     onInbox: () => setInboxOpen(true),
   }), [inbox.length]);
 
+  const workspace = draftWorkspace && draftWorkspace.project === newProject ? draftWorkspace.folder ?? null : undefined;
   const sessionContext = {
     id,
     project: id === null ? newProject : active?.project,
@@ -741,7 +746,8 @@ function WorkspaceContent() {
     },
     busyMessageMode,
     mobile: mobileWeb,
-    projectMenu: projectMenu && <ProjectMenu {...projectMenu} disabled={draftLaunch.starting} remote={Boolean(id?.startsWith('peer:'))} />,
+    projectMenu: projectMenu && <ProjectMenu {...projectMenu} workspace={id ? undefined : workspace}
+      disabled={draftLaunch.starting} remote={Boolean(id?.startsWith('peer:'))} />,
     peerMenu: !mobileWeb && <PeerMenu remote={Boolean(id?.startsWith('peer:'))}
       onNew={() => selectChat(null)} onManage={() => workbench.current?.openTile('peers')}
       onOpen={() => workbench.current?.openTile('screen.peers')} />,
@@ -760,9 +766,9 @@ function WorkspaceContent() {
     openChildSession: select,
     focusRequest,
     editor: composerEditor,
-    workspace: draftWorkspace && draftWorkspace.project === newProject ? draftWorkspace.folder ?? null : undefined,
+    workspace,
     answer,
-    topbarControls: <ProfileButtonBar label="Topbar buttons" buttons={topbarButtons} run={runButton} />,
+    topbarControls: topbarButtons.length > 0 && <ProfileButtonBar label="Topbar buttons" buttons={topbarButtons} run={runButton} />,
     mobileActions: mobileWeb ? {openPage, openRules, manageTiles: () => showTileAuthor(),
       openCommands: () => workbench.current?.openCommandPalette(document)} : undefined,
     compactNav: mobileWeb ? phone && (

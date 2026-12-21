@@ -13,7 +13,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary} from '../shared/api';
+import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary, ProjectWorkspace} from '../shared/api';
 import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
@@ -35,13 +35,16 @@ import {
   sessionCountLabel,
 } from './projectsScreenModel';
 
-export function ProjectMenu({projects, current, onSelect, onCreate, onManage, sidebar, disabled, remote}: {
+export function ProjectMenu({projects, current, onSelect, onCreate, onManage, sidebar, disabled, remote, workspace}: {
+  workspace?: ProjectWorkspace | null;
   projects: string[]; current?: string | null; onSelect: (project?: string) => void; onCreate: () => void;
   onManage: () => void; sidebar?: boolean; disabled?: boolean; remote?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const label = current || (remote ? 'Remote workspace' : 'No project');
+  const folder = workspace === null ? 'Could not read the project folder' : workspace?.available === false
+    ? workspace.folder ? `Folder unavailable: ${workspace.folder}` : 'Folder unavailable' : workspace?.folder;
   const search = projects.length > 7;
   const visible = search && query.trim() ? projects.filter(project =>
     project.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())) : projects;
@@ -55,9 +58,9 @@ export function ProjectMenu({projects, current, onSelect, onCreate, onManage, si
           icon={<Icon icon={FolderIcon} size="sm" />}>
           Projects
         </Button>
-      : <Button {...trigger} label="Projects" aria-description={label} size="sm" variant="ghost"
+      : <Button {...trigger} label="Projects" aria-description={folder ?? label} size="sm" variant="ghost"
           className="composer-project" icon={<Icon icon={FolderIcon} size="sm" />}
-          tooltip={current ? label : 'Choose a project'} isDisabled={disabled}>
+          tooltip={folder ?? (current ? label : 'Choose a project')} isDisabled={disabled}>
           <Text type="inherit" maxLines={1} className="session-context-project">{label}</Text>
         </Button>}
     header={<VStack gap={1} className="project-picker">

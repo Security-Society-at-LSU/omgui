@@ -31,8 +31,8 @@ export async function exerciseApprovalScope(contents, {clickButton, evaluate, ex
 
   async function selectDraft(value) {
     await press(contents, 'N', {in: () => document.activeElement, modifiers: ['control']});
-    await expectPage(contents, 'the new OMP chat composer', ({composer, harness, headingIs, ready}) =>
-      headingIs('New session') && ready(harness) && /^omp$/i.test(harness.innerText.trim()) &&
+    await expectPage(contents, 'the new OMP chat composer', ({composer, harness, ready}) =>
+      composer?.closest('[data-new-chat]') && ready(harness) && /^omp$/i.test(harness.innerText.trim()) &&
       ready(composer) && composer.value === '');
     await permissionIs(value);
   }
