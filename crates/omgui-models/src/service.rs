@@ -337,7 +337,7 @@ impl Backend {
                 let settings = h.read_model().ok()?;
                 Some(HarnessModel {
                     harness: h.id().into(), name: h.name().into(), efforts: h.efforts().iter().copied().map(String::from).collect(),
-                    config_path: h.config_path().map(|path| path.display().to_string()).unwrap_or_default(),
+                    config_path: h.config_path().map_or_else(String::new, |path| path.display().to_string()),
                     model: settings.model.unwrap_or_default(), effort: settings.effort.unwrap_or_default(),
                 })
             }).collect();

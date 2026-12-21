@@ -6,7 +6,7 @@ use omgui_fs::write_atomic;
 
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::THINKING_LEVELS;
-use super::yaml::{Yaml, YamlDocument, ystr, ystrs};
+use super::yaml::{YamlDocument, load_root, ystr, ystrs};
 
 const MAX_NAME_LEN: usize = 64;
 
@@ -14,7 +14,6 @@ const MAX_NAME_LEN: usize = 64;
 pub struct AgentDefinition {
     open: String,
     close: String,
-    crlf: bool,
     front: YamlDocument,
     body: String,
 }
@@ -22,13 +21,13 @@ pub struct AgentDefinition {
 impl AgentDefinition {
     pub fn new(name: &str, description: &str) -> Result<Self> {
         let front = YamlDocument::parse("", "agent")?;
-        let mut def = Self { open: "---\n".into(), close: "---\n".into(), crlf: false, front, body: String::new() };
+        let mut def = Self { open: "---\n".into(), close: "---\n".into(), front, body: String::new() };
         def.set_name(name)?;
         def.set_description(description)?;
         Ok(def)
     }
 
-    pub fn name(&self) -> &str { agent_name(&self.front) }
+    pub fn name(&self) -> &str { self.str_key("name").unwrap_or("") }
     pub fn description(&self) -> &str { self.str_key("description").unwrap_or("") }
     pub fn thinking_level(&self) -> Option<&str> { self.str_key("thinkingLevel") }
     pub fn tools(&self) -> Option<Vec<String>> { self.list_key("tools") }
@@ -57,7 +56,8 @@ impl AgentDefinition {
 
     pub fn to_text(&self) -> String {
         let front = self.front.text();
-        let front = if self.crlf { front.replace('\n', "\r\n") } else { front.to_owned() };
+        let crlf = self.open.ends_with("\r\n").then(|| front.replace('\n', "\r\n"));
+        let front = crlf.as_deref().unwrap_or(front);
         format!("{}{front}{}{}", self.open, self.close, self.body)
     }
 
@@ -70,19 +70,12 @@ impl AgentDefinition {
     }
 }
 
-fn agent_name(front: &YamlDocument) -> &str {
-    front.get(&["name"]).and_then(Yaml::as_str).unwrap_or("")
-}
-
-fn parse_front(text: &str) -> Result<(FrontMatter<'_>, YamlDocument)> {
-    let parts = split_front_matter(text)?;
-    let front = YamlDocument::parse(&parts.front, "agent frontmatter")?;
-    Ok((parts, front))
-}
+const FRONT: &str = "agent frontmatter";
 
 pub fn parse(text: &str) -> Result<AgentDefinition> {
-    let (FrontMatter { open, close, crlf, body, .. }, front) = parse_front(text)?;
-    Ok(AgentDefinition { open: open.to_owned(), close: close.to_owned(), crlf, front, body: body.to_owned() })
+    let FrontMatter { open, close, body, front, .. } = split_front_matter(text)?;
+    let front = YamlDocument::parse(front, FRONT)?;
+    Ok(AgentDefinition { open: open.to_owned(), close: close.to_owned(), front, body: body.to_owned() })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,8 +214,8 @@ impl Discovery {
         for (Candidate { path, enabled, .. }, _) in self.entries {
             let name = match path.symlink_metadata() {
                 Ok(meta) if meta.is_file() => read(&path).and_then(|text| {
-                    let (_, front) = parse_front(&text)?;
-                    Ok(agent_name(&front).to_owned())
+                    let root = load_root(&split_front_matter(&text)?.front, FRONT)?;
+                    Ok(root["name"].as_str().unwrap_or_default().to_owned())
                 }),
                 Ok(_) => Err(invalid("agent", "not a regular file")),
                 Err(e) => Err(Error::from(e)),

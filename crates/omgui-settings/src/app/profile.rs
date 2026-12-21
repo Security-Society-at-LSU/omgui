@@ -135,9 +135,8 @@ impl Profile {
 
 impl Default for Profile {
     fn default() -> Self {
-        let mut fields = Table::new();
-        fields.insert("name".into(), Value::String("Default".into()));
-        fields.try_into().expect("profile defaults deserialize")
+        Table::from_iter([("name".to_owned(), Value::String("Default".into()))])
+            .try_into().expect("profile defaults deserialize")
     }
 }
 
@@ -406,7 +405,7 @@ fn decode_controls<T: serde::de::DeserializeOwned>(
                 let path = error.path().to_string();
                 let message = error.into_inner().message().to_owned();
                 let detail = if path == "." { message } else { format!("{path}: {message}") };
-                let id = id.map(|id| format!(" `{id}`")).unwrap_or_default();
+                let id = id.map_or_else(String::new, |id| format!(" `{id}`"));
                 warnings.push(format!("{label} #{index}{id} skipped: {detail}"));
             }
         }
@@ -508,8 +507,8 @@ pub enum Tile {
     Split {
         split: Axis,
         ratio: f32,
-        a: Box<Tile>,
-        b: Box<Tile>,
+        a: Box<Self>,
+        b: Box<Self>,
     },
     Stack {
         tabs: Vec<String>,
@@ -576,7 +575,7 @@ impl Layout {
 
 impl Tile {
     fn stack(tabs: &[&str]) -> Self {
-        Self::Stack { tabs: tabs.iter().map(|s| s.to_string()).collect(), active: 0 }
+        Self::Stack { tabs: tabs.iter().copied().map(str::to_owned).collect(), active: 0 }
     }
 
     fn row(ratio: f32, a: Self, b: Self) -> Self {

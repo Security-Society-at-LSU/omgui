@@ -17,7 +17,7 @@ pub fn write(path: &Path, settings: &ModelSettings) -> Result<()> {
     if let Some(model) = &settings.model {
         let mut selector = Selector::parse(model)?;
         selector.thinking = settings.effort.clone();
-        let mut candidates = config.model_role("default")?.map(|role| role.candidates).unwrap_or_default();
+        let mut candidates = config.model_role("default")?.map_or_else(Vec::new, |role| role.candidates);
         candidates.splice(..candidates.len().min(1), [selector]);
         config.set_model_role("default", &candidates)?;
     } else {

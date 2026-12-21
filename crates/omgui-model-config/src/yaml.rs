@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::ops::Range;
 
@@ -47,8 +48,9 @@ impl<Edits: Default> YamlFile<Edits> {
 }
 
 impl YamlDocument {
-    pub fn parse(text: &str, what: &str) -> Result<Self> {
-        Ok(Self { root: load_root(text, what)?, text: text.to_owned(), what: what.to_owned() })
+    pub fn parse<'a>(text: impl Into<Cow<'a, str>>, what: &str) -> Result<Self> {
+        let text = text.into();
+        Ok(Self { root: load_root(&text, what)?, text: text.into_owned(), what: what.to_owned() })
     }
 
     pub fn text(&self) -> &str { &self.text }
@@ -93,7 +95,7 @@ impl YamlDocument {
     }
 }
 
-fn load_root(text: &str, what: &str) -> Result<Yaml> {
+pub(super) fn load_root(text: &str, what: &str) -> Result<Yaml> {
     let docs = YamlLoader::load_from_str(text).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("{what} does not parse: {e}")))?;
     let mut docs = docs.into_iter();
     match (docs.next(), docs.next()) {
@@ -240,7 +242,7 @@ impl YamlDocument {
     }
 }
 
-fn parse_key(line: &str, indent: usize) -> Option<(std::borrow::Cow<'_, str>, usize)> {
+fn parse_key(line: &str, indent: usize) -> Option<(Cow<'_, str>, usize)> {
     let rest = &line[indent..];
     let (key, consumed) = match rest.as_bytes().first()? {
         b'"' => {
@@ -369,7 +371,7 @@ pub fn to_json(value: &Yaml) -> serde_json::Value {
     match value {
         Yaml::String(s) => J::String(s.clone()),
         Yaml::Integer(n) => J::from(*n),
-        Yaml::Real(r) => r.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or(J::Null, J::Number),
+        Yaml::Real(r) => r.parse::<f64>().map_or(J::Null, J::from),
         Yaml::Boolean(b) => J::Bool(*b),
         Yaml::Array(a) => J::Array(a.iter().map(to_json).collect()),
         Yaml::Hash(h) => J::Object(h.iter().map(|(k, v)| (k.as_str().map_or_else(|| render_key(k), str::to_owned), to_json(v))).collect()),

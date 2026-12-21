@@ -101,10 +101,10 @@ fn workflow_marker(line: &str) -> bool {
 fn has_workflow_marker(s: &str) -> bool { s.lines().any(workflow_marker) }
 
 fn structured_tail(lines: &[&str]) -> Option<(String, ManagedFields)> {
-    let first = lines.iter().position(|line| marker(line)).unwrap_or(lines.len());
-    let mut notes = lines[..first].join("\n").trim_matches('\n').to_owned();
+    let section = |lines: &[&str]| lines.iter().position(|line| marker(line)).unwrap_or(lines.len());
+    let (intro, mut tail) = lines.split_at(section(lines));
+    let mut notes = intro.join("\n").trim_matches('\n').to_owned();
     let mut fields = ManagedFields::default();
-    let mut tail = &lines[first..];
     while let [field, rest @ ..] = tail {
         if matches!(*field, NOTES_FIELD | LEGACY_NOTES_FIELD) {
             let ["### Notes", "", body @ ..] = rest else { return None };
@@ -112,10 +112,9 @@ fn structured_tail(lines: &[&str]) -> Option<(String, ManagedFields)> {
             notes = body.join("\n");
             break;
         }
-        let end = rest.iter().position(|line| marker(line)).unwrap_or(rest.len());
-        let [title, "", body @ ..] = &rest[..end] else { return None };
+        let ([title, "", body @ ..], next) = rest.split_at(section(rest)) else { return None };
         let heading = title.strip_prefix("### ")?;
-        tail = &rest[end..];
+        tail = next;
         let content = match body {
             [rest @ .., ""] if !tail.is_empty() => rest,
             _ => body,
@@ -219,14 +218,13 @@ fn render(role: &str, rules: &Rules, crlf: bool) -> Result<String> {
         Rules::Managed { name, description, allowed, disallowed, notes, routing, steps, blocks } => {
             if name.trim().is_empty() || name.trim() != name || name.contains(['\n', '\r', '`']) { return Err(invalid("workflow name", "must be one line without backticks")); }
             if allowed.iter().chain(disallowed).any(|a| a.trim().is_empty() || a.contains(['\n', '\r', '`'])) { return Err(invalid("agents", "invalid agent name")); }
-            let valid_text = |s: &str| !has_workflow_marker(s) && !s.lines().any(marker);
+            let valid_text = |s: &str| !s.lines().any(|line| workflow_marker(line) || marker(line));
+            let valid_line = |s: &str| !s.is_empty() && !s.contains(['\n', '\r']) && valid_text(s);
             let mut unrouted: HashSet<_> = allowed.iter().map(String::as_str).collect();
             if has_workflow_marker(notes) || !valid_text(description)
                 || blocks.iter().any(|b| !valid_text(&b.text))
-                || steps.iter().any(|s| s.is_empty() || s.contains(['\n', '\r']) || !valid_text(s))
-                || routing.iter().any(|r| {
-                    !unrouted.remove(r.agent.as_str()) || r.note.is_empty() || r.note.contains(['\n', '\r']) || !valid_text(&r.note)
-                })
+                || steps.iter().any(|s| !valid_line(s))
+                || routing.iter().any(|r| !unrouted.remove(r.agent.as_str()) || !valid_line(&r.note))
                 || blocks.iter().any(|b| b.heading.is_empty() || b.heading.trim() != b.heading || b.heading.contains(['\n', '\r']) || matches!(b.heading.as_str(), "When to use" | "Routing" | "Steps"))
             {
                 return Err(invalid("workflow fields", "invalid field text, routing agent, or block heading"));
@@ -297,13 +295,15 @@ impl WorkflowFiles {
             snapshot.config.ensure_current()?;
             return Ok(None);
         }
-        let (roles, config) = OmpConfig::roles_from_snapshot(snapshot.config)?;
+        let config = OmpConfig::from_snapshot(snapshot.config)?;
+        config.snapshot().ensure_current()?;
+        let roles = config.model_roles()?;
         let mut by_role: HashMap<_, _> = parsed.blocks.into_iter().map(|b| (b.role, b.rules)).collect();
         let workflows = roles.into_iter().map(|assignment| {
             let rules = by_role.remove(&assignment.role).unwrap_or(Rules::None);
             Workflow { role: assignment.role, models: assignment.candidates, rules }
         }).collect();
-        Ok(Some((workflows, WorkflowSnapshot { config, ..snapshot })))
+        Ok(Some((workflows, WorkflowSnapshot { config: config.snapshot, ..snapshot })))
     }
 
     fn check_snapshot(&self, snapshot: &WorkflowSnapshot) -> Result<()> {

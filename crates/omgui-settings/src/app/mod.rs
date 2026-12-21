@@ -90,6 +90,12 @@ impl ConfigStore {
 
     pub fn load(&self) -> Result<Config> { self.load_shared().map(Arc::unwrap_or_clone) }
 
+    pub fn into_config(self) -> Result<Config> {
+        let config = self.load_shared()?;
+        drop(self);
+        Ok(Arc::unwrap_or_clone(config))
+    }
+
     pub fn load_shared(&self) -> Result<Arc<Config>> {
         let on_disk = stamp(&self.path);
         if let Some((cached, config)) = self.cache.locked().as_ref()

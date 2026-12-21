@@ -1,5 +1,4 @@
 use omgui_util_api::error::Result;
-use omgui_fs::Snapshot;
 
 use omgui_settings_api::validation::SettingsValidator;
 use omgui_settings_api::selector::invalid;
@@ -20,12 +19,6 @@ pub(super) const DISABLED: &str = "disabledProviders";
 pub type OmpConfig = YamlFile<Vec<String>>;
 
 impl OmpConfig {
-    pub(super) fn roles_from_snapshot(snapshot: Snapshot) -> Result<(Vec<RoleAssignment>, Snapshot)> {
-        let config = Self::from_snapshot(snapshot)?;
-        config.snapshot.ensure_current()?;
-        Ok((config.model_roles()?, config.snapshot))
-    }
-
     pub async fn validate(&self, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
         let expected: Vec<_> = self.touched.iter().map(|key| {
             let value = self.doc.get(&key.split('.').collect::<Vec<_>>());
@@ -146,15 +139,16 @@ impl OmpConfig {
         self.put(&[key], (!entries.is_empty()).then_some(Yaml::Array(entries))).map(drop)
     }
 
-    pub fn set_provider_order(&mut self, providers: &[String]) -> Result<()> {
+    pub fn set_provider_order<'a>(&mut self, providers: impl IntoIterator<Item = &'a String>) -> Result<()> {
         let mut seen = std::collections::HashSet::new();
-        for value in providers {
-            check_value(PROVIDER_ORDER, value)?;
+        let entries = providers.into_iter().map(|value| {
+            let entry = global(PROVIDER_ORDER, value)?;
             if !seen.insert(value) {
                 return Err(invalid(PROVIDER_ORDER, format!("`{value}` is listed twice")));
             }
-        }
-        self.put(&[PROVIDER_ORDER], (!providers.is_empty()).then(|| ystrs(providers))).map(drop)
+            Ok(entry)
+        }).collect::<Result<_>>()?;
+        self.set_list(PROVIDER_ORDER, entries)
     }
 }
 

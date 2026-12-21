@@ -31,11 +31,8 @@ fn io_error(e: std::io::Error) -> Error {
 fn plain_component(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or(s);
     !s.is_empty()
-        && s != "."
-        && s != ".."
         && !s.contains(['/', '\\', ':'])
-        && !s.ends_with('.')
-        && !s.ends_with(' ')
+        && !s.ends_with(['.', ' '])
         && s.chars().all(|c| !c.is_control())
         && !omgui_settings_api::theme::reserved_device_name(stem)
 }
@@ -505,7 +502,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
         while let Some(theme) = themes.get(&id) {
             let Some(bytes) = theme.toml.as_ref().or(theme.flat.as_ref()) else { break };
             let parent = theme_extends(bytes);
-            chain.push((id, parent.as_ref().map(|p| p.span())));
+            chain.push((id, parent.as_ref().map(toml::Spanned::span)));
             let Some(parent) = parent else { break };
             id = parent.into_inner();
             if chain.iter().any(|(visited, _)| visited == &id) {

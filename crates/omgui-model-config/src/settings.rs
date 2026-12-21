@@ -203,7 +203,7 @@ fn apply_providers(config: &mut OmpConfig, before: &[ProviderToggle], after: &[P
     }
     let reordered = before.iter().map(|p| &p.id).ne(after.iter().map(|p| &p.id));
     if reordered {
-        config.set_provider_order(&after.iter().map(|p| p.id.clone()).collect::<Vec<_>>())?;
+        config.set_provider_order(after.iter().map(|p| &p.id))?;
     }
     let toggled = disabled(before) != disabled(after);
     if toggled {
@@ -309,7 +309,7 @@ fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, n
     if old.is_none_or(|old| old.models != new.models) {
         invalid.reject_if(new.models.iter().any(|m| m.trim().is_empty() || m.contains(char::is_control)),
             "model ids must not be empty")?;
-        let kept = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec).map(Vec::as_slice).unwrap_or_default();
+        let kept = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec).map_or(&[][..], Vec::as_slice);
         let entry = |id: &String| kept.iter().find(|m| m["id"].as_str() == Some(id.as_str())).cloned().unwrap_or_else(|| ymap([("id", ystr(id.as_str()))]));
         let list: Vec<Yaml> = new.models.iter().map(entry).collect();
         edits.push(("models", (!list.is_empty()).then_some(Yaml::Array(list))));

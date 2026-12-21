@@ -90,7 +90,7 @@ impl Account {
     }
 
     fn identified<'a>(source: AccountSource, limits: Vec<Limit>, email: Option<&str>, names: impl IntoIterator<Item = &'a str>) -> Self {
-        let label = email.map(mask_email).unwrap_or_else(|| names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").into());
+        let label = email.map_or_else(|| names.into_iter().find_map(safe_account_name).unwrap_or("Email unavailable").into(), mask_email);
         Self {
             label, source, limits, email: email.map(|s| Email(s.into())),
             saved_resets: 0, usable_resets: 0, reset_target: None, reset_reported_at: None,
@@ -199,7 +199,7 @@ pub fn parse(json: &str) -> Result<Usage, String> {
     for p in &mut usage.providers {
         p.capacity = rows(&root["capacity"][&p.id]).filter_map(|w| {
             let used = w["usedAccounts"].as_f64()? / w["accounts"].as_f64().filter(|n| *n > 0.0)?;
-            let meter = text(&w["meter"]).map(|m| format!(" {m}")).unwrap_or_default();
+            let meter = text(&w["meter"]).map_or_else(String::new, |m| format!(" {m}"));
             let window = text(&w["window"]).unwrap_or("");
             Some(format!("{window}{meter} {:.0}% used", used * 100.0))
         }).reduce(|summary, part| summary + " · " + &part);
