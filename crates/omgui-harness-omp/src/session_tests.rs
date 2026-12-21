@@ -175,6 +175,17 @@ fn omp_launch_discards_approval_modes_from_other_adapters() {
     assert!(!config.spawn_options(&session, None).unwrap().args.iter().any(|arg| arg == "--approval-mode"));
 }
 
+fn assert_isolated(args: &[impl AsRef<std::ffi::OsStr> + std::fmt::Debug], pinned: Option<&str>) {
+    assert!(args.iter().any(|arg| arg.as_ref() == "--no-tools"), "{args:?}");
+    let tools = args.iter().map(|arg| arg.as_ref()).filter(|arg| arg.to_string_lossy().starts_with("--tools="));
+    assert!(tools.eq(pinned.map(std::ffi::OsStr::new)), "expected native tools {pinned:?}: {args:?}");
+    for flag in SANDBOX_FLAGS {
+        assert!(args.iter().any(|arg| arg.as_ref() == flag), "missing {flag}: {args:?}");
+    }
+    assert!(args.windows(2).any(|pair| pair[0].as_ref() == "--approval-mode" && pair[1].as_ref() == "always-ask"),
+        "the caller's yolo must not carry over: {args:?}");
+}
+
 #[test]
 fn sandbox_only_launch_keeps_the_workers_harness_off_host_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -187,12 +198,7 @@ fn sandbox_only_launch_keeps_the_workers_harness_off_host_tools() {
             disabled_tools: vec!["bash".into()], ..Default::default()
         };
         let args = config.spawn_options(&session, None).unwrap().args;
-        for flag in SANDBOX_FLAGS {
-            assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}");
-        }
-        assert!(args.iter().any(|arg| arg == "--no-tools"));
-        assert!(!args.iter().any(|arg| arg.to_string_lossy().starts_with("--tools=")), "a worker gets no built-in tools: {args:?}");
-        assert!(args.windows(2).any(|pair| pair[0] == "--approval-mode" && pair[1] == "always-ask"), "the caller's yolo must not carry over: {args:?}");
+        assert_isolated(&args, None);
     }
 }
 
@@ -442,12 +448,6 @@ fn omp_serves_session_mcp_servers_from_a_plugin_dir() {
 
 #[test]
 fn rpc_commands_and_picker_mapping() {
-    let nav = serde_json::to_value(Command::NavigateTree { entry_id: "e1".into() }).unwrap();
-    assert_eq!(nav, json!({"type": "navigate_tree", "entryId": "e1"}));
-    let goal = serde_json::to_value(Command::Goal { op: GoalOp::Create { objective: "ship it".into(), token_budget: Some(5000) } }).unwrap();
-    assert_eq!(goal, json!({"type": "goal", "op": "create", "objective": "ship it", "token_budget": 5000}));
-    let picker = serde_json::to_value(Command::GetModelPicker { query: None, limit: Some(10_000) }).unwrap();
-    assert_eq!(picker, json!({"type": "get_model_picker", "limit": 10000}));
     let ev: Event = serde_json::from_value(json!({"type": "advisor_cost_changed"})).unwrap();
     assert_eq!(ev, Event::AdvisorCostChanged);
     let gev: Event = serde_json::from_value(json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "test", "status": "active", "tokensUsed": 42, "tokenBudget": 100}})).unwrap();
@@ -484,6 +484,10 @@ fn rpc_session_effort_preserves_auto_over_the_effective_level() {
 #[test]
 fn omp_commands_serialize_and_results_deserialize() {
     let cases: &[(Command, Json)] = &[
+        (Command::NavigateTree { entry_id: "e1".into() }, json!({"type":"navigate_tree","entryId":"e1"})),
+        (Command::Goal { op: GoalOp::Create { objective: "ship it".into(), token_budget: Some(5000) } },
+            json!({"type":"goal","op":"create","objective":"ship it","token_budget":5000})),
+        (Command::GetModelPicker { query: None, limit: Some(10_000) }, json!({"type":"get_model_picker","limit":10000})),
         (Command::SetModel { provider: "openai".into(), model_id: "gpt-5".into(), role: None }, json!({"type":"set_model","provider":"openai","modelId":"gpt-5"})),
         (Command::SetModel { provider: "openai".into(), model_id: "gpt-5".into(), role: Some("plan".into()) }, json!({"type":"set_model","provider":"openai","modelId":"gpt-5","role":"plan"})),
         (Command::SetSessionName { name: "Demo".into() }, json!({"type":"set_session_name","name":"Demo"})),
@@ -678,10 +682,7 @@ async fn native_worker_requires_a_valid_private_handshake_without_disabling_stdi
         if let Some(private_ready) = private_ready {
             script.push_str(&format!("jam > {private_ready}\n"));
         }
-        script.push_str(concat!(
-            "< get_state status\n",
-            "> {\"type\":\"response\",\"id\":\"{{status}}\",\"command\":\"get_state\",\"success\":true,\"data\":{\"mode\":\"stdio\"}}\n",
-        ));
+        script.push_str(&reply("get_state", r#"{"mode":"stdio"}"#));
         let omp = FakeProcess::install(dir.path(), &script).unwrap();
         let mut opts = SpawnOptions::new(omp.executable());
         opts.env.push(("OMGUI_JAM_FD".into(), "3".into()));
@@ -699,10 +700,16 @@ async fn native_worker_requires_a_valid_private_handshake_without_disabling_stdi
 #[cfg(unix)]
 #[tokio::test]
 async fn app_plan_rejects_unsafe_or_unverified_roster() {
-
-    async fn launch(help: &str, roster: Option<Json>, disabled_tools: Vec<String>)
-        -> (tempfile::TempDir, FakeProcess, Result<Box<dyn HarnessSession>>)
-    {
+    let weak = "  --no-tools    Run the named tools.";
+    let zero_help = HELP.replace("Allow only the built-in tools named in --tools; load no MCP,", "load no MCP,");
+    for (help, roster, disabled, expected) in [
+        (weak, None, None, Err((Errc::Unsupported, "verified read-only plan session"))),
+        (HELP, None, None, Err((Errc::Unsupported, "read-only roster"))),
+        (HELP, Some(json!([{"name":"read"},{"name":"bash"}])), None, Err((Errc::PermissionDenied, "bash"))),
+        (HELP, Some(json!([{"name":"read"},{"description":"missing name"}])), None, Err((Errc::PermissionDenied, "unnamed tool"))),
+        (HELP, Some(json!([{"name":"read"},{"name":"glob"}])), Some("grep"), Ok(Some("--tools=read,glob"))),
+        (zero_help.as_str(), Some(json!([])), None, Ok(None)),
+    ] {
         let mut state = json!({"sessionId":"native-1","isStreaming":false});
         if let Some(tools) = roster {
             state["dumpTools"] = tools;
@@ -715,42 +722,25 @@ async fn app_plan_rejects_unsafe_or_unverified_roster() {
         script.push_str("< live_stop live_stop\n> {\"type\":\"response\",\"id\":\"{{live_stop}}\",\"command\":\"live_stop\",\"success\":false,\"error\":\"Unknown command: live_stop\"}\n");
         let (dir, fake, adapter) = fake_adapter(&script, help, "owner", "19.5.0");
         let config = SessionConfig {
-            session_id: "plan".into(), cwd: dir.path().to_owned(), app_plan: true, disabled_tools,
+            session_id: "plan".into(), cwd: dir.path().to_owned(), app_plan: true,
+            disabled_tools: disabled.into_iter().map(str::to_owned).collect(),
             approval_mode: Some("always-ask".into()), ..Default::default()
         };
         let result = adapter.start(config, Arc::new(MemorySink::new())).await;
-        (dir, fake, result)
-    }
-
-    let weak = "  --no-tools    Run the named tools.";
-    for (help, roster, code, needle) in [
-        (weak, None, Errc::Unsupported, "verified read-only plan session"),
-        (HELP, None, Errc::Unsupported, "read-only roster"),
-        (HELP, Some(json!([{"name":"read"},{"name":"bash"}])), Errc::PermissionDenied, "bash"),
-        (HELP, Some(json!([{"name":"read"},{"description":"missing name"}])), Errc::PermissionDenied, "unnamed tool"),
-    ] {
-        let (_dir, fake, result) = launch(help, roster, vec![]).await;
-        assert_startup_error(&result.err().unwrap(), code, needle);
-        if help == HELP {
-            assert!(!fake.args().is_empty(), "the roster is checked on the running process");
+        match expected {
+            Err((code, needle)) => {
+                assert_startup_error(&result.err().unwrap(), code, needle);
+                if help == HELP {
+                    assert!(!fake.args().is_empty(), "the roster is checked on the running process");
+                }
+            }
+            Ok(pinned) => {
+                let session = result.unwrap();
+                let args = fake.args();
+                assert_isolated(&args, pinned);
+                assert!(!args.iter().any(|arg| arg == "--plugin-dir"), "a plan launch never loads MCP plugins: {args:?}");
+                session.shutdown().await.unwrap();
+            }
         }
     }
-
-    let tools = json!([{"name":"read"},{"name":"glob"}]);
-    let (_dir, fake, result) = launch(HELP, Some(tools), vec!["grep".into()]).await;
-    let session = result.unwrap();
-    let args = fake.args();
-    for flag in SANDBOX_FLAGS { assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}"); }
-    assert!(args.iter().any(|arg| arg == "--tools=read,glob"), "{args:?}");
-    assert!(args.windows(2).any(|pair| pair[0] == "--approval-mode" && pair[1] == "always-ask"), "{args:?}");
-    assert!(!args.iter().any(|arg| arg == "--plugin-dir"), "a plan launch never loads MCP plugins: {args:?}");
-    session.shutdown().await.unwrap();
-
-    let zero_help = HELP.replace("Allow only the built-in tools named in --tools; load no MCP,", "load no MCP,");
-    let (_dir, fake, result) = launch(&zero_help, Some(json!([])), vec![]).await;
-    let session = result.unwrap();
-    let args = fake.args();
-    assert!(args.iter().any(|arg| arg == "--no-tools"), "{args:?}");
-    assert!(!args.iter().any(|arg| arg.starts_with("--tools=")), "zero tools are the fallback: {args:?}");
-    session.shutdown().await.unwrap();
 }

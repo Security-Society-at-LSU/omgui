@@ -219,27 +219,27 @@ mod tests {
 
     #[test]
     fn native_cli_profiles_match_their_exact_platform_and_version() {
-        assert!(shipped(Os::Macos, "claude-code", None).next().is_none());
-        assert!(shipped(Os::Macos, "codex", None).next().is_none());
-        assert_eq!(shipped(Os::Linux, "claude-code", None).next().unwrap().target, ALL);
-        assert_eq!(shipped(Os::Linux, "codex", None).next().unwrap().target, CODEX_TARGET);
         let windows = |harness, version| qualify_on(Os::Windows, harness, None, version).available().map(|profile| profile.target);
-        assert_eq!(windows("claude-code", "2.1.353 (Claude Code)"), Some(WINDOWS_ASK_FULL));
-        assert_eq!(windows("codex", "codex-cli 0.179.0"), Some(&[AccessLevel::Full][..]));
+        for (harness, linux, linux_target, win, win_target) in [
+            ("claude-code", "2.1.346 (Claude Code)", ALL, "2.1.353 (Claude Code)", WINDOWS_ASK_FULL),
+            ("codex", "codex-cli 0.177.3", CODEX_TARGET, "codex-cli 0.179.0", &[AccessLevel::Full][..]),
+        ] {
+            assert!(shipped(Os::Macos, harness, None).next().is_none());
+            assert_eq!(shipped(Os::Linux, harness, None).next().unwrap().target, linux_target);
+            assert_eq!(windows(harness, win), Some(win_target));
+            assert!(matches!(qualify_on(Os::Windows, harness, None, linux), Qualification::Unavailable(reason) if reason.contains("Windows")));
+        }
         assert_eq!(windows("antigravity", "1.6.1"), Some(&[AccessLevel::Edits, AccessLevel::Full][..]));
         assert_eq!(windows("antigravity", "1.5.30"), Some(ALL), "the verified 1.5.x window still applies");
         assert!(windows("antigravity", "1.6.0").is_none() && windows("antigravity", "1.6.2").is_none());
-        assert!(matches!(qualify_on(Os::Windows, "claude-code", None, "2.1.346 (Claude Code)"), Qualification::Unavailable(reason) if reason.contains("Windows")));
-        assert!(matches!(qualify_on(Os::Windows, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if reason.contains("Windows")));
     }
 
     #[test]
     fn an_unknown_os_matches_no_profile() {
-        assert!(shipped(Os::Other, "antigravity", None).next().is_none());
-        assert!(shipped(Os::Other, "claude-code", None).next().is_none());
-        assert!(shipped(Os::Other, "codex", None).next().is_none());
-        assert!(matches!(qualify_on(Os::Other, "codex", None, "codex-cli 0.177.3"), Qualification::Unavailable(reason) if !reason.contains("Linux")));
-        assert!(matches!(qualify_on(Os::Other, "antigravity", None, "1.5.25"), Qualification::Unavailable(_)));
+        for (harness, version) in [("antigravity", "1.5.25"), ("claude-code", "2.1.346 (Claude Code)"), ("codex", "codex-cli 0.177.3")] {
+            assert!(shipped(Os::Other, harness, None).next().is_none());
+            assert!(matches!(qualify_on(Os::Other, harness, None, version), Qualification::Unavailable(reason) if !reason.contains("Linux")));
+        }
     }
 
     #[test]
