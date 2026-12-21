@@ -52,10 +52,8 @@ fn claude_native_import_projects_only_confirmed_todo_and_task_results() {
     ClaudeNative::import(&input, &sink).unwrap();
     let dom = sink.dom();
     let root = dom.root().unwrap().id;
-    let todos: Vec<_> = dom.children_of_kind(root, E::Todo).map(|row| {
-        assert_eq!(row.str_attr(attr::ORIGIN), Some("harness"));
-        (row.text.as_str(), row.str_attr(attr::STATE).unwrap())
-    }).collect();
+    let todos = crate::mapper::Mapper::todo_rows(&dom);
+    assert_eq!(todos.len(), dom.children_of_kind(root, E::Todo).count());
     assert_eq!(todos, [("Confirmed first", "done"), ("Confirmed second", "pending")]);
 
     assert_eq!(dom.children_of_kind(root, E::Turn).count(), 2);

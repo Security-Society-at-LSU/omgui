@@ -7,8 +7,23 @@ use omgui_core_api::CallStatus;
 use serde_json::json;
 use std::sync::Arc;
 
+impl Mapper {
+    fn work(&mut self, id: &str) -> NodeId {
+        self.open_turn(&Prompt { text: "work".into(), ..Default::default() }, id).unwrap()
+    }
+
+    fn latest_task(&self, id: &str) -> &TaskRow {
+        self.native.lists.tasks[id].last().unwrap()
+    }
+}
+
 fn tool(mapper: &mut Mapper, id: &str, name: &str, input: Value, text: &str, output: Value) {
     mapper.test_tool(id, name, input, text, None, Some(output));
+}
+
+fn list(mapper: &mut Mapper, id: &str, message: &str, rows: &[(&str, &str, &str)]) {
+    let tasks: Vec<_> = rows.iter().map(|(id, subject, status)| json!({"id":id,"subject":subject,"status":status})).collect();
+    tool(mapper, id, "TaskList", json!({}), message, json!({"tasks":tasks}));
 }
 
 fn check_call(dom: &Dom, id: &str, status: CallStatus, text: &str) {
@@ -21,12 +36,9 @@ fn check_call(dom: &Dom, id: &str, status: CallStatus, text: &str) {
 
 fn listed_fixture(session: &str) -> (Arc<MemorySink>, Mapper, NodeId, NodeId) {
     let (sink, mut mapper) = mapper_fixture(session);
-    mapper.open_turn(&Prompt { text: "work".into(), ..Default::default() }, "turn").unwrap();
-    tool(&mut mapper, "list", "TaskList", json!({}), "Listed", json!({"tasks":[
-        {"id":"1","subject":"First","status":"pending"}, {"id":"2","subject":"Second","status":"pending"}
-    ]}));
-    let first = mapper.native.lists.tasks["1"].last().unwrap().node;
-    let second = mapper.native.lists.tasks["2"].last().unwrap().node;
+    mapper.work("turn");
+    list(&mut mapper, "list", "Listed", &[("1", "First", "pending"), ("2", "Second", "pending")]);
+    let [first, second] = ["1", "2"].map(|id| mapper.latest_task(id).node);
     (sink, mapper, first, second)
 }
 
@@ -96,9 +108,7 @@ fn claude_task_plan_waits_for_a_recognized_result_before_reconciling() {
     assert_eq!(sink.dom().get(first).unwrap().text, "Partial");
     assert_eq!(sink.dom().get(second).unwrap().str_attr(attr::STATE), Some("pending"));
 
-    tool(&mut mapper, "refresh", "TaskList", json!({}), "État des tâches", json!({"tasks":[
-        {"id":"1","subject":"Renamed","status":"completed"}
-    ]}));
+    list(&mut mapper, "refresh", "État des tâches", &[("1", "Renamed", "completed")]);
     assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("done"));
     assert_eq!(sink.dom().get(first).unwrap().text, "Renamed");
     assert_eq!(sink.dom().get(second).unwrap().str_attr(attr::STATE), Some("cancelled"));
@@ -109,104 +119,94 @@ fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
     let (sink, mut mapper) = mapper_fixture("todo-write-fallback");
     let root = sink.dom().root().unwrap().id;
     let foreign = mapper.w().insert(root, E::Todo, [(attr::ORIGIN, "user"), (attr::STATE, "pending")], "User item").unwrap();
-    let prompt = Prompt { text: "work".into(), ..Default::default() };
-    let first_turn = mapper.open_turn(&prompt, "first-turn").unwrap();
+    let first_turn = mapper.work("first-turn");
     let todos = json!([{"content":"First","status":"pending"},{"content":"Second","status":"completed"}]);
     tool(&mut mapper, "initial", "TodoWrite", json!({"todos":todos}),
         "Todos have been modified successfully.", Value::Null);
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
-    let mut mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
-    let turn = mapper.open_turn(&prompt, "second-turn").unwrap();
-    let current = |dom: &Dom| dom.children_of_kind(root, E::Todo)
-        .filter(|node| node.str_attr(attr::ORIGIN) == Some("harness"))
-        .map(|node| (node.text.clone(), node.str_attr(attr::STATE).unwrap().to_owned())).collect::<Vec<_>>();
-    let initial = vec![("First".to_owned(), "pending".to_owned()), ("Second".to_owned(), "done".to_owned())];
+    mapper.complete_turn();
+    mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
+    let turn = mapper.work("second-turn");
+    let initial = [("First", "pending"), ("Second", "done")];
     tool(&mut mapper, "unknown", "TodoWrite", json!({"todos":[]}), "New acknowledgment", Value::Null);
     tool(&mut mapper, "partial", "TodoWrite", json!({"todos":[]}), "Result",
         json!({"newTodos":[{"content":"Changed","status":"completed"},{}]}));
     tool(&mut mapper, "rejected", "TodoWrite", json!({"todos":[]}), "Todos have been modified successfully.", json!({"success":false,"newTodos":[]}));
     mapper.test_tool("error", "TodoWrite", json!({"todos":[]}), "Todos have been modified successfully.", Some(true), Some(json!({"newTodos":[]})));
-    assert_eq!(current(&sink.dom()), initial);
+    assert_eq!(Mapper::todo_rows(&sink.dom()), initial);
 
     tool(&mut mapper, "confirmed", "TodoWrite", json!({"todos":[]}), "Result",
         json!({"newTodos":[{"content":"Waiting on review","status":"blocked"}]}));
-    assert_eq!(current(&sink.dom()), vec![("Waiting on review".to_owned(), "blocked".to_owned())]);
+    assert_eq!(Mapper::todo_rows(&sink.dom()), [("Waiting on review", "blocked")]);
     tool(&mut mapper, "clear", "TodoWrite", json!({"todos":[]}), "Result", json!({"newTodos":[]}));
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
-    assert!(current(&sink.dom()).is_empty());
+    mapper.complete_turn();
+    assert!(Mapper::todo_rows(&sink.dom()).is_empty());
 
     mapper.after_rewind(turn, "earlier".into());
     mapper.w().remove(turn).unwrap();
     let dom = sink.dom();
-    assert!(current(&dom).is_empty(), "in-place rewind keeps the session list");
+    assert!(Mapper::todo_rows(&dom).is_empty(), "in-place rewind keeps the session list");
     assert_eq!(dom.get(foreign).unwrap().text, "User item");
     assert!(dom.children_of_kind(first_turn, E::Todo).next().is_none());
 
     let fork = MemorySink::from_dom(dom.clone());
     for draft in fork_todos(&dom, root) { DomWriter::new(&fork).commit(draft).unwrap(); }
-    assert_eq!(current(&fork.dom()), initial, "fork projects only the retained confirmed results");
+    assert_eq!(Mapper::todo_rows(&fork.dom()), initial, "fork projects only the retained confirmed results");
     assert_eq!(fork.dom().get(foreign).unwrap().text, "User item");
 }
 
 #[test]
 fn claude_task_list_reconciles_existing_rows_across_turns_and_reattach() {
     let (sink, mut mapper) = mapper_fixture("native-tasks");
-    let prompt = Prompt { text: "work".into(), ..Default::default() };
-    mapper.open_turn(&prompt, "turn-a").unwrap();
+    mapper.work("turn-a");
     tool(&mut mapper, "create", "TaskCreate", json!({"subject":"First"}), "Created",
         json!({"task":{"id":"1","subject":"First","description":"One"}}));
-    let first = mapper.native.lists.tasks["1"].last().unwrap().node;
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    let earlier = mapper.latest_task("1").node;
+    mapper.complete_turn();
 
-    let b = mapper.open_turn(&prompt, "turn-b").unwrap();
+    let b = mapper.work("turn-b");
     tool(&mut mapper, "start", "TaskUpdate", json!({"taskId":"1","status":"in_progress"}), "Started",
         json!({"success":true,"taskId":"1","updatedFields":["status"],"statusChange":{"from":"pending","to":"in_progress"}}));
-    assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("pending"));
-    let earlier = first;
-    let first = mapper.native.lists.tasks["1"].last().unwrap().node;
+    assert_eq!(sink.dom().get(earlier).unwrap().str_attr(attr::STATE), Some("pending"));
+    let first = mapper.latest_task("1").node;
     let dom = sink.dom();
     let series = dom.get(earlier).unwrap().str_attr(attr::TODO_SERIES).unwrap();
     assert_eq!(dom.get(first).unwrap().str_attr(attr::TODO_SERIES), Some(series));
-    tool(&mut mapper, "list", "TaskList", json!({}), "Listed", json!({"tasks":[
-        {"id":"1","subject":"Renamed","status":"in_progress"}, {"id":"2","subject":"External","status":"pending"}
-    ]}));
-    let second = mapper.native.lists.tasks["2"].last().unwrap().node;
+    list(&mut mapper, "list", "Listed", &[("1", "Renamed", "in_progress"), ("2", "External", "pending")]);
+    let second = mapper.latest_task("2").node;
     assert_eq!(sink.dom().get(first).unwrap().text, "Renamed");
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
 
-    let mut mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
-    mapper.open_turn(&prompt, "turn-c").unwrap();
+    mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
+    mapper.work("turn-c");
     tool(&mut mapper, "rejected", "TaskUpdate", json!({"taskId":"1","status":"completed"}), "Hook blocked completion",
         json!({"success":false,"taskId":"1","updatedFields":[],"error":"Hook blocked completion"}));
     assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("in_progress"));
-    assert!(sink.dom().iter().any(|node| node.str_attr(attr::CALL_ID) == Some("rejected")
-        && node.str_attr(attr::STATUS) == Some(CallStatus::Error.as_str())));
+    check_call(&sink.dom(), "rejected", CallStatus::Error, "Hook blocked completion");
     tool(&mut mapper, "complete", "TaskUpdate", json!({"taskId":"1","status":"completed"}), "Completed",
         json!({"success":true,"taskId":"1","updatedFields":["status"],"statusChange":{"from":"in_progress","to":"completed"}}));
     assert_eq!(sink.dom().get(first).unwrap().str_attr(attr::STATE), Some("in_progress"));
-    assert_eq!(sink.dom().get(mapper.native.lists.tasks["1"].last().unwrap().node).unwrap().str_attr(attr::STATE), Some("done"));
+    assert_eq!(sink.dom().get(mapper.latest_task("1").node).unwrap().str_attr(attr::STATE), Some("done"));
     tool(&mut mapper, "refresh", "TaskList", json!({}), "#1 [completed] Renamed", Value::Null);
     let dom = sink.dom();
     assert_eq!(dom.get(second).unwrap().str_attr(attr::STATE), Some("pending"));
-    assert_eq!(dom.get(mapper.native.lists.tasks["2"].last().unwrap().node).unwrap().str_attr(attr::STATE), Some("cancelled"));
+    assert_eq!(dom.get(mapper.latest_task("2").node).unwrap().str_attr(attr::STATE), Some("cancelled"));
     assert_eq!(dom.iter().filter(|node| node.kind == E::Todo).count(), 5);
 
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
     mapper.after_rewind(b, "earlier".into());
-    assert_eq!(mapper.native.lists.tasks["1"].last().unwrap().subject, "First");
-    assert_eq!(mapper.native.lists.tasks["1"].last().unwrap().state, TodoState::Pending);
+    assert_eq!(mapper.latest_task("1").subject, "First");
+    assert_eq!(mapper.latest_task("1").state, TodoState::Pending);
     assert!(!mapper.native.lists.tasks.contains_key("2"));
 }
 
 #[test]
 fn claude_links_legacy_rows_when_they_are_first_revised() {
     let (sink, mut mapper) = mapper_fixture("legacy");
-    let prompt = Prompt { text: "work".into(), ..Default::default() };
-    let a = mapper.open_turn(&prompt, "A").unwrap();
+    let a = mapper.work("A");
     let old = mapper.w().insert(a, E::Todo, [(attr::ID, "1"), (attr::STATE, "pending")], "Old").unwrap();
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
     let mut resumed = Mapper::attach(sink.clone(), &sink.dom()).unwrap();
-    let b = resumed.open_turn(&prompt, "B").unwrap();
+    let b = resumed.work("B");
     tool(&mut resumed, "update", "TaskUpdate", json!({"taskId":"1","subject":"Renamed"}), "Task updated", Value::Null);
     let dom = sink.dom();
     let earlier = dom.get(old).unwrap();
@@ -223,17 +223,17 @@ fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
     use omgui_bus::{JournalOptions, LocalOnly, Store};
     use omgui_bus_api::NodeKey;
     use omgui_harness_api::{RewindBinding, RewindReceipt};
-    use omgui_core_api::Dom;
     use omgui_session::{library::Library, rewind};
 
     let prompt = |text: &str| Prompt { text: text.into(), by: "me".into(), ..Default::default() };
 
     fn assert_task(dom: &Dom, turn: NodeId, subject: &str, state: &str) {
-        let tasks: Vec<_> = dom.children_of_kind(turn, E::Todo).collect();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].str_attr(attr::ID), Some("1"));
-        assert_eq!(tasks[0].text, subject);
-        assert_eq!(tasks[0].str_attr(attr::STATE), Some(state));
+        let mut tasks = dom.children_of_kind(turn, E::Todo);
+        let task = tasks.next().expect("one task");
+        assert!(tasks.next().is_none());
+        assert_eq!(task.str_attr(attr::ID), Some("1"));
+        assert_eq!(task.text, subject);
+        assert_eq!(task.str_attr(attr::STATE), Some(state));
     }
 
     let temp = tempfile::tempdir().unwrap();
@@ -244,7 +244,7 @@ fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
     let a = mapper.open_turn(&prompt("A"), "A").unwrap();
     tool(&mut mapper, "create", "TaskCreate", json!({"subject":"First"}), "Created",
         json!({"task":{"id":"1","subject":"First"}}));
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
     let fork = lib.fork("s1", live.writer.seq(), "branch").unwrap();
     let b = mapper.open_turn(&prompt("B"), "B").unwrap();
     for (id, status, expected) in [("complete","completed","done"), ("delete","deleted","cancelled")] {
@@ -255,7 +255,7 @@ fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
             assert_task(dom, b, "Later", expected);
         });
     }
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
     assert_task(&lib.before_turn("s1", b).unwrap(), a, "First", "pending");
     let target = live.writer.with_dom(|dom| dom.get(b).unwrap().children[0]);
     let operation = rewind::begin(&live, live.writer.seq(), target, "B").unwrap();
@@ -278,9 +278,7 @@ fn claude_task_history_survives_confirmed_rewind_reopen_and_fork() {
         tool(&mut mapper, "resume", "TaskUpdate", json!({"taskId":"1","status":"in_progress"}), "Updated",
             json!({"success":true,"taskId":"1"}));
         branch.writer.with_dom(|dom| assert_task(dom, next, "First", "in_progress"));
-        tool(&mut mapper, "list", "TaskList", json!({}), "Listed", json!({"tasks":[
-            {"id":"1","subject":"Authoritative","status":"pending"}
-        ]}));
+        list(&mut mapper, "list", "Listed", &[("1", "Authoritative", "pending")]);
         branch.writer.with_dom(|dom| {
             assert_task(dom, a, "First", "pending");
             assert_task(dom, next, "Authoritative", "pending");

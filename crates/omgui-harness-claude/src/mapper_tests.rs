@@ -16,8 +16,7 @@ proptest! {
         if let (Some(kind), Some(fields)) = (kind, raw.as_object_mut()) {
             fields.insert("type".into(), kind.into());
         }
-        let (_, mut mapper) = mapper_fixture("session");
-        mapper.open_turn(&owner_prompt("prompt"), "turn").unwrap();
+        let (_, mut mapper) = started("session", "prompt");
         let _ = mapper.handle(raw);
     }
 }
@@ -41,6 +40,12 @@ fn removal_warnings_respect_native_reason_metadata() {
 
 pub(super) fn mapper_fixture(session: &str) -> (Arc<MemorySink>, Mapper) {
     Mapper::for_test(&SessionConfig { session_id: session.into(), ..Default::default() })
+}
+
+fn started(session: &str, text: &str) -> (Arc<MemorySink>, Mapper) {
+    let (sink, mut mapper) = mapper_fixture(session);
+    mapper.open_turn(&owner_prompt(text), "turn").unwrap();
+    (sink, mapper)
 }
 
 fn owner_prompt(text: &str) -> Prompt {
@@ -84,27 +89,17 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
     }
     poll_once(&mut mapper);
     let patches = sink.patches();
-    let updates = &patches[before..];
     let mut appends = 0;
     let mut replacements = 0;
-    let mut bytes = 0;
-    for patch in updates {
+    for patch in &patches[before..] {
         match &patch.op {
-            Op::Append { text } => {
-                assert_eq!(text, &line);
-                appends += 1;
-                bytes += text.len();
-            }
-            Op::Set { name, value: Some(V::Str(text)) } if name == omgui_core_api::schema::TEXT => {
-                assert_eq!(text.len(), limit / 2);
-                replacements += 1;
-                bytes += text.len();
-            }
+            Op::Append { text } if text == &line => appends += 1,
+            Op::Set { name, value: Some(V::Str(text)) } if name == omgui_core_api::schema::TEXT && text.len() == limit / 2 => replacements += 1,
             other => panic!("unexpected shell patch {other:?}"),
         }
     }
     assert_eq!((appends, replacements), (2047, 2));
-    assert!(bytes <= 2 * 2049 * line.len());
+    assert!(appends * line.len() + replacements * (limit / 2) <= 2 * 2049 * line.len());
 }
 
 #[test]
@@ -131,11 +126,11 @@ fn rewinding_a_resumed_agent_restores_the_surviving_execution() {
         mapper.on_task_started("other", &json!({"task_type":"local_agent","tool_use_id":"tool-other"})).unwrap();
         let other = mapper.jobs["other"];
         summary(&mut mapper, "other", "tool-other");
-        mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+        mapper.complete_turn();
         let removed = mapper.open_turn(&owner_prompt("resume"), "B").unwrap();
         start(&mut mapper, "tool-b", "run-b");
         terminal(&mut mapper, "tool-b", "run-b", "failed");
-        mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+        mapper.complete_turn();
 
         if reopen { mapper = Mapper::attach(sink.clone(), &sink.dom()).unwrap(); }
         mapper.after_rewind(removed, "earlier".into());
@@ -196,27 +191,20 @@ fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
 #[test]
 fn scoped_controls_require_the_confirmed_fork_destination_across_reopen() {
     let (sink, mapper) = mapper_fixture("branch");
-    let mut fork = mapper.expect_fork_init("source");
-    let request = |id: Option<&str>| {
-        let mut frame = json!({"type":"control_request", "request_id":"request",
-            "request":{"subtype":"mcp_message","server_name":"test","message":{"method":"tools/call"}}});
-        if let Some(id) = id { frame["session_id"] = json!(id); }
-        frame
-    };
-    let check = |mapper: &mut Mapper, confirmed: bool| {
-        for (id, accepted) in [(None, true), (Some("source"), false), (Some("foreign"), false), (Some("destination"), confirmed)] {
-            let frame = request(id);
-            assert_eq!(mapper.handle(frame.clone()).unwrap().is_some(), accepted);
-            assert_eq!(mapper.accepts_frame("control_cancel_request", &frame), accepted);
+    let initialize = |mut mapper: Mapper| {
+        for confirmed in [false, true] {
+            if confirmed { mapper.handle(json!({"type":"system","subtype":"init","session_id":"destination"})).unwrap(); }
+            for (id, accepted) in [(None, true), (Some("source"), false), (Some("foreign"), false), (Some("destination"), confirmed)] {
+                let mut frame = json!({"type":"control_request", "request_id":"request",
+                    "request":{"subtype":"mcp_message","server_name":"test","message":{"method":"tools/call"}}});
+                if let Some(id) = id { frame["session_id"] = json!(id); }
+                assert_eq!(mapper.handle(frame.clone()).unwrap().is_some(), accepted);
+                assert_eq!(mapper.accepts_frame("control_cancel_request", &frame), accepted);
+            }
         }
     };
-    let initialize = |mapper: &mut Mapper| {
-        check(mapper, false);
-        mapper.handle(json!({"type":"system","subtype":"init","session_id":"destination"})).unwrap();
-        check(mapper, true);
-    };
-    initialize(&mut fork);
-    initialize(&mut Mapper::attach(sink.clone(), &sink.dom()).unwrap().preserve_native_id());
+    initialize(mapper.expect_fork_init("source"));
+    initialize(Mapper::attach(sink.clone(), &sink.dom()).unwrap().preserve_native_id());
 }
 
 #[test]
@@ -235,16 +223,9 @@ fn startup_retries_preserve_session_state_and_scope_native_history() {
         assert_eq!(next.session.model.as_deref(), Some("chosen"));
         assert!(next.active_prompts.is_empty());
         assert!(next.mcp_auth_required.is_empty());
-        match reason {
-            StartupRetry::FreshSession => {
-                assert!(next.native_id().is_none());
-                assert!(next.native.uncompacted.is_empty());
-            }
-            StartupRetry::LegacyMcp => {
-                assert_eq!(next.native_id(), Some("original"));
-                assert_eq!(next.native.uncompacted, [root]);
-            }
-        }
+        let retained = matches!(reason, StartupRetry::LegacyMcp);
+        assert_eq!(next.native_id(), retained.then_some("original"));
+        assert_eq!(next.native.uncompacted.as_slice(), retained.then_some(root).as_slice());
     }
 }
 
@@ -314,6 +295,24 @@ impl Mapper {
         self.handle(reply).unwrap();
     }
 
+    pub(crate) fn todo_rows(dom: &Dom) -> Vec<(&str, &str)> {
+        dom.children_of_kind(dom.root().unwrap().id, E::Todo)
+            .filter(|row| row.str_attr(attr::ORIGIN) == Some("harness"))
+            .map(|row| (row.text.as_str(), row.str_attr(attr::STATE).unwrap())).collect()
+    }
+
+    pub(crate) fn complete_turn(&mut self) {
+        self.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    }
+
+    fn message_start(&mut self, message: Value) {
+        self.stream(json!({"type":"message_start","message":message}));
+    }
+
+    fn usage_delta(&mut self, usage: Value) {
+        self.stream(json!({"type":"message_delta","usage":usage}));
+    }
+
     fn stream(&mut self, event: Value) {
         self.handle(json!({"type":"stream_event","event":event})).unwrap();
     }
@@ -323,7 +322,7 @@ impl Mapper {
 fn finalized_tool_keeps_the_streamed_input_and_records_the_assistant_cursor() {
     let (sink, mut mapper) = mapper_fixture("streamed-call");
     let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-    mapper.stream(json!({"type":"message_start","message":{"id":"m"}}));
+    mapper.message_start(json!({"id":"m"}));
     let block = json!({"type":"tool_use","id":"c","name":"Read","input":{"path":"file"}});
     mapper.stream(json!({"type":"content_block_start","index":0,"content_block":block}));
     let partial = r#"{  "path": "file" }"#;
@@ -342,8 +341,7 @@ fn context_rows(dom: &Dom) -> Vec<&str> {
 
 #[test]
 fn claude_task_plan_updates_only_when_its_tool_succeeds() {
-    let (sink, mut mapper) = mapper_fixture("task-list-fixture");
-    mapper.open_turn(&owner_prompt("plan"), "turn").unwrap();
+    let (sink, mut mapper) = started("task-list-fixture", "plan");
     mapper.test_tool("create", "TaskCreate", json!({"subject":"Test the plan"}), "Task #1 created successfully: Test the plan", Some(false), None);
     let update = json!({"taskId":"1","status":"completed"});
     mapper.test_tool("update-rejected", "TaskUpdate", update.clone(), "Denied", Some(true), None);
@@ -352,8 +350,7 @@ fn claude_task_plan_updates_only_when_its_tool_succeeds() {
 
     mapper.test_tool("update-accepted", "TaskUpdate", update, "Task updated", Some(false), None);
     assert_eq!(state(), TodoState::Done.as_str());
-    mapper.stream(json!({"type":"message_start",
-        "message":{"id":"usage","usage":{"input_tokens":17}}}));
+    mapper.message_start(json!({"id":"usage","usage":{"input_tokens":17}}));
     mapper.handle(json!({"type":"result","subtype":"error","is_error":true,
         "result":"429 rate limit","modelUsage":{"model":{"contextWindow":200_000}}})).unwrap();
     assert_eq!(state(), TodoState::Done.as_str());
@@ -367,8 +364,7 @@ fn claude_task_plan_updates_only_when_its_tool_succeeds() {
 
 #[test]
 fn claude_rate_notices_use_effective_overage_and_preserve_explicit_errors() {
-    let (sink, mut mapper) = mapper_fixture("limits");
-    mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
+    let (sink, mut mapper) = started("limits", "work");
     for (key, value) in [("overageStatus", json!("allowed")), ("overageStatus", json!("allowed_warning")),
         ("isUsingOverage", json!(true)), ("overageInUse", json!(true))] {
         let info = json!({"status":"rejected", "rateLimitType":"five_hour", key:value});
@@ -388,27 +384,26 @@ fn claude_rate_notices_use_effective_overage_and_preserve_explicit_errors() {
 
 #[test]
 fn claude_advisor_usage_separates_latest_message_context_from_billing() {
-    let (sink, mut mapper) = mapper_fixture("advisor");
-    mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-    mapper.stream(json!({"type":"message_start","message":{"id":"one","usage":{
+    let (sink, mut mapper) = started("advisor", "work");
+    mapper.message_start(json!({"id":"one","usage":{
         "input_tokens":900, "iterations":[{"type":"message","input_tokens":90},{"type":"advisor","input_tokens":700},
             {"type":"message","input_tokens":100,"output_tokens":5,"cache_read_input_tokens":10},{"type":"advisor","input_tokens":80}],
         "cache_creation":{"ephemeral_1h_input_tokens":12}
-    }}}));
-    mapper.stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
-        {"type":"message","input_tokens":null,"cache_read_input_tokens":0,"output_tokens":9}]}}));
-    mapper.stream(json!({"type":"message_delta","usage":{"output_tokens":800}}));
+    }}));
+    mapper.usage_delta(json!({"iterations":[{"type":"message"},{"type":"advisor"},
+        {"type":"message","input_tokens":null,"cache_read_input_tokens":0,"output_tokens":9}]}));
+    mapper.usage_delta(json!({"output_tokens":800}));
     for iterations in [json!([]), json!([{"type":"advisor","input_tokens":600}])] {
-        mapper.stream(json!({"type":"message_delta","usage":{"output_tokens":800,"iterations":iterations}}));
+        mapper.usage_delta(json!({"output_tokens":800,"iterations":iterations}));
     }
     let context = || sink.with_dom(|dom| context_rows(dom)[0].to_owned());
     assert_eq!(context(), "109 context tokens, 12 1-hour cache tokens");
-    mapper.stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
-        {"type":"message"},{"type":"advisor"},{"type":"message","input_tokens":88}]}}));
+    mapper.usage_delta(json!({"iterations":[{"type":"message"},{"type":"advisor"},
+        {"type":"message"},{"type":"advisor"},{"type":"message","input_tokens":88}]}));
     assert_eq!(context(), "88 context tokens, 12 1-hour cache tokens");
-    mapper.stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"}]}}));
+    mapper.usage_delta(json!({"iterations":[{"type":"message"}]}));
     sink.with_dom(|dom| assert!(context_rows(dom).is_empty()));
-    mapper.stream(json!({"type":"message_start","message":{"id":"two","usage":{"input_tokens":49}}}));
+    mapper.message_start(json!({"id":"two","usage":{"input_tokens":49}}));
     mapper.handle(json!({"type":"result","subtype":"success","usage":{"input_tokens":900,"output_tokens":800}})).unwrap();
     let dom = sink.dom();
     assert_eq!(context(), "49 context tokens");
@@ -428,32 +423,30 @@ fn claude_context_usage_honors_the_configured_target_and_clears_between_turns() 
     let (sink, mut mapper) = Mapper::for_test(&config);
     mapper.configure_context(&config);
     mapper.open_turn(&owner_prompt("first"), "turn-one").unwrap();
-    mapper.stream(json!({"type":"message_start",
-        "message":{"id":"msg-one","usage":{"input_tokens":1_000,"cache_read_input_tokens":2_000}}}));
+    mapper.message_start(json!({"id":"msg-one","usage":{"input_tokens":1_000,"cache_read_input_tokens":2_000}}));
     mapper.handle(json!({"type":"result","subtype":"success","modelUsage":{"model":{"contextWindow":200_000}}})).unwrap();
     assert_eq!(context_rows(&sink.dom())[0], "3000 / 200000 context tokens, configured auto-compact target 60000 tokens");
 
     mapper.open_turn(&owner_prompt("second"), "turn-two").unwrap();
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
     assert_eq!(context_rows(&sink.dom()).len(), 1);
 }
 
 #[test]
 fn claude_stream_usage_keeps_known_counts_until_the_next_message() {
-    let (sink, mut mapper) = mapper_fixture("partial-usage");
-    mapper.open_turn(&owner_prompt("first"), "turn").unwrap();
-    mapper.stream(json!({"type":"message_start","message":{"id":"one","usage":{
+    let (sink, mut mapper) = started("partial-usage", "first");
+    mapper.message_start(json!({"id":"one","usage":{
         "input_tokens":100, "output_tokens":4, "cache_read_input_tokens":50, "cache_creation_input_tokens":20,
         "cache_creation":{"ephemeral_5m_input_tokens":15, "ephemeral_1h_input_tokens":5}
-    }}}));
-    mapper.stream(json!({"type":"message_delta","usage":{
+    }}));
+    mapper.usage_delta(json!({
         "input_tokens":null, "output_tokens":7, "cache_read_input_tokens":0, "cache_creation_input_tokens":null,
         "cache_creation":{"ephemeral_5m_input_tokens":null, "ephemeral_1h_input_tokens":0}
-    }}));
+    }));
     assert_eq!(context_rows(&sink.dom()), ["127 context tokens, 15 5-minute cache tokens"]);
-    mapper.stream(json!({"type":"message_start","message":{"id":"two"}}));
+    mapper.message_start(json!({"id":"two"}));
     assert!(context_rows(&sink.dom()).is_empty());
-    mapper.stream(json!({"type":"message_delta","usage":{"input_tokens":null}}));
+    mapper.usage_delta(json!({"input_tokens":null}));
     mapper.stream(json!({"type":"message_stop"}));
     mapper.handle(json!({"type":"result","subtype":"success","usage":{"output_tokens":300}})).unwrap();
     assert!(context_rows(&sink.dom()).is_empty());
@@ -466,18 +459,15 @@ fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result()
         session_id: "replaced-stream".into(), model: Some("configured".into()), ..Default::default()
     });
     mapper.open_turn(&owner_prompt("first"), "turn-one").unwrap();
-    mapper.stream(json!({"type":"message_start",
-        "message":{"id":"first","model":"configured","usage":{"input_tokens":1_000}}}));
+    mapper.message_start(json!({"id":"first","model":"configured","usage":{"input_tokens":1_000}}));
     mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":"turn-one",
         "modelUsage":{"configured":{"contextWindow":200_000}}})).unwrap();
 
     mapper.open_turn(&owner_prompt("second"), "turn-two").unwrap();
-    mapper.stream(json!({"type":"message_start",
-        "message":{"id":"tool-use","model":"configured","usage":{"input_tokens":21,
-            "cache_creation":{"ephemeral_5m_input_tokens":10}}}}));
-    mapper.stream(json!({"type":"message_start",
-        "message":{"id":"response","model":"actual"}}));
-    mapper.stream(json!({"type":"message_delta","usage":{"output_tokens":7}}));
+    mapper.message_start(json!({"id":"tool-use","model":"configured","usage":{"input_tokens":21,
+            "cache_creation":{"ephemeral_5m_input_tokens":10}}}));
+    mapper.message_start(json!({"id":"response","model":"actual"}));
+    mapper.usage_delta(json!({"output_tokens":7}));
     mapper.handle(json!({"type":"result","subtype":"error","user_message_uuid":"turn-one",
         "is_error":true,"result":"529 overloaded",
         "modelUsage":{"actual":{"contextWindow":100_000}}})).unwrap();
@@ -525,7 +515,7 @@ fn claude_steer_echoes_are_acknowledged_and_shutdown_cancels_unconsumed_steers()
         "type": "user", "uuid": "steer-one", "isReplay": true,
         "message": { "role": "user", "content": "accepted steer" }
     })).unwrap();
-    mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
+    mapper.complete_turn();
 
     let dom = sink.dom();
     assert!(mapper.has_pending_steers());
@@ -574,7 +564,7 @@ fn allow_session_rewrites_suggestion_destinations_to_session() {
     }})).unwrap();
     let dom = sink.dom();
     let card = dom.iter().find(|node| node.is_waiting_decision()).unwrap();
-    let answer = Answer { values: vec![answer::ALLOW_SESSION.into()], reason: None, by: "u".into() };
+    let answer = omgui_harness::testing::vote("u", answer::ALLOW_SESSION);
     let line = mapper.answer(card.id, answer).unwrap().unwrap();
     let resp = &line["response"]["response"];
     assert_eq!(resp["updatedInput"], json!({"command":"ls"}));
