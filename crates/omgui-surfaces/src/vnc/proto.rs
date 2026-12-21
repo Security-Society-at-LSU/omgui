@@ -15,14 +15,7 @@ const SEC_VNC_AUTH: u8 = 2;
 
 const MAX_STRING: u32 = 1 << 16;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ServerInit {
-    pub width: u16,
-    pub height: u16,
-    pub name: String,
-}
-
-pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, endpoint: &str, password: Option<String>) -> Result<ServerInit> {
+pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, endpoint: &str, password: Option<String>) -> Result<(u32, u32, String)> {
     let version = parse_version(&read(stream).await?)?;
     stream.write_all(format!("RFB 003.{version:03}\n").as_bytes()).await?;
 
@@ -72,7 +65,7 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
     setup.extend(ENCODINGS.into_iter().flat_map(i32::to_be_bytes));
     update_request(&mut setup, false, width, height);
     stream.write_all(&setup).await?;
-    Ok(ServerInit { width, height, name })
+    Ok((u32::from(width), u32::from(height), name))
 }
 
 async fn read<const N: usize>(stream: &mut (impl AsyncRead + Unpin)) -> Result<[u8; N]> {
@@ -137,7 +130,7 @@ async fn read_string<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
     }
     let mut bytes = vec![0u8; len as usize];
     stream.read_exact(&mut bytes).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy_owned(bytes))
 }
 
 pub(super) fn update_request(buf: &mut Vec<u8>, incremental: bool, width: u16, height: u16) {

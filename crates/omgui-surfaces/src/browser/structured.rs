@@ -1,5 +1,4 @@
-use crate::browser::cdp;
-use chromiumoxide::Page;
+use crate::browser::{Tab, cdp};
 use chromiumoxide::cdp::browser_protocol::accessibility::{AxNode, GetFullAxTreeParams};
 use chromiumoxide::cdp::browser_protocol::dom_snapshot::{CaptureSnapshotParams, DocumentSnapshot};
 use omgui_util_api::error::Result;
@@ -39,17 +38,20 @@ pub struct OutlineNode {
     pub visible: bool,
 }
 
-pub(crate) async fn page_info(page: &Page) -> Result<PageInfo> {
-    let (url, title) = futures::try_join!(page.url(), page.get_title()).map_err(cdp)?;
-    Ok(PageInfo { url: url.unwrap_or_default(), title: title.unwrap_or_default() })
-}
+impl Tab {
+    pub(super) async fn metadata(&self) -> Result<PageInfo> {
+        let (url, title) = futures::try_join!(self.page.url(), self.page.get_title()).map_err(cdp)?;
+        Ok(PageInfo { url: url.unwrap_or_default(), title: title.unwrap_or_default() })
+    }
 
-pub(crate) async fn outline(page: &Page, surface: (u32, u32)) -> Result<Vec<OutlineNode>> {
-    let ax = page.execute(GetFullAxTreeParams::default()).await.map_err(cdp)?.result.nodes;
-    let snapshot = page.execute(CaptureSnapshotParams::new(vec!["display".into()])).await.map_err(cdp)?.result;
-    let Some(document) = snapshot.documents.first() else { return Ok(Vec::new()) };
-    let boxes = layout_boxes(document);
-    Ok(ax.iter().filter_map(|node| outline_node(node, &boxes, surface)).collect())
+    pub async fn outline(&self) -> Result<Vec<OutlineNode>> {
+        let surface = self.size();
+        let ax = self.page.execute(GetFullAxTreeParams::default()).await.map_err(cdp)?.result.nodes;
+        let snapshot = self.page.execute(CaptureSnapshotParams::new(vec!["display".into()])).await.map_err(cdp)?.result;
+        let Some(document) = snapshot.documents.first() else { return Ok(Vec::new()) };
+        let boxes = layout_boxes(document);
+        Ok(ax.iter().filter_map(|node| outline_node(node, &boxes, surface)).collect())
+    }
 }
 
 fn layout_boxes(document: &DocumentSnapshot) -> HashMap<i64, Bounds> {

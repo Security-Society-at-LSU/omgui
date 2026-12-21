@@ -121,15 +121,14 @@ impl Shared {
             Ok::<_, Error>((stream, init))
         };
         let timed_out = |_| omgui_util_api::error::err(Errc::Timeout, format!("connecting to {address} timed out"));
-        let (stream, init) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await.map_err(timed_out)??;
+        let (stream, (width, height, desktop)) = tokio::time::timeout(CONNECT_TIMEOUT, connect).await.map_err(timed_out)??;
         let (rd, wr) = stream.into_split();
         {
             let mut pic = self.picture.locked();
-            let (width, height) = (u32::from(init.width), u32::from(init.height));
             if (pic.fb.width, pic.fb.height) != (width, height) {
                 pic.fb = RgbaImage::filled(width, height, [0, 0, 0, 255]);
             }
-            pic.desktop = init.name;
+            pic.desktop = desktop;
         }
         let mut link = self.link.lock().await;
         link.stream = Some(wr);

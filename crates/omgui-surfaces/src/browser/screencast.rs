@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::{
-    EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams, StopScreencastParams,
+    EventScreencastFrame, ScreencastFrameAckParams, StartScreencastFormat, StartScreencastParams,
 };
 use chromiumoxide::listeners::EventStream;
 use futures::StreamExt;
@@ -23,13 +23,7 @@ pub(crate) async fn start(page: &Page, width: u32, height: u32) -> Result<()> {
         max_height: Some(i64::from(height)),
         every_nth_frame: Some(1),
     };
-    page.execute(params).await.map_err(cdp)?;
-    Ok(())
-}
-
-pub(crate) async fn stop(page: &Page) -> Result<()> {
-    page.execute(StopScreencastParams::default()).await.map_err(cdp)?;
-    Ok(())
+    page.execute(params).await.map(drop).map_err(cdp)
 }
 
 pub(crate) async fn pump(page: Page, mut events: EventStream<EventScreencastFrame>, feed: Arc<FrameFeed>, log: Arc<Mutex<InputLog>>) {

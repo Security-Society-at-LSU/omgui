@@ -1,4 +1,5 @@
 mod discovery;
+mod tab;
 #[cfg(target_os = "linux")]
 mod x11;
 #[cfg(target_os = "linux")]
@@ -7,17 +8,14 @@ mod xvfb;
 pub(super) use discovery::{PLAYWRIGHT, installed_browsers};
 pub(crate) use discovery::user_namespaces;
 use super::chrome::{BrowserConfig, TAB_SIZE};
-use super::tab::Tab;
+pub use tab::Tab;
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use super::{FRAME_BACKLOG, cdp, screencast};
-use crate::stream::Frame;
-use tokio::sync::broadcast;
 use crate::feed::{FrameFeed, InputLog};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::EventScreencastFrame;
 use chromiumoxide::browser::{Browser, BrowserConfig as CdpConfig};
 use futures::StreamExt;
-use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, OrCode, Result};
 use std::time::Duration;
 use std::path::Path;
@@ -98,8 +96,7 @@ pub(super) fn create_profile(root: Option<&Path>) -> std::io::Result<TempDir> {
 }
 
 async fn set_viewport(page: &Page, width: u32, height: u32) -> Result<()> {
-    page.execute(SetDeviceMetricsOverrideParams::new(i64::from(width), i64::from(height), 1.0, false)).await.map_err(cdp)?;
-    Ok(())
+    page.execute(SetDeviceMetricsOverrideParams::new(i64::from(width), i64::from(height), 1.0, false)).await.map(drop).map_err(cdp)
 }
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -183,7 +180,7 @@ impl Instance {
         self.handler.abort();
     }
 
-    pub(super) async fn open_screencast(self: &Arc<Self>, log: Arc<Mutex<InputLog>>) -> Result<(Page, Capture)> {
+    async fn open_screencast(self: &Arc<Self>, log: Arc<Mutex<InputLog>>) -> Result<(Page, Capture)> {
         let page = self.new_page().await?;
         let events = async {
             set_viewport(&page, TAB_SIZE.0, TAB_SIZE.1).await?;
@@ -191,10 +188,13 @@ impl Instance {
             screencast::start(&page, TAB_SIZE.0, TAB_SIZE.1).await?;
             Ok::<_, Error>(events)
         }.await;
-        if events.is_err() {
-            let _ = page.clone().close().await;
-        }
-        let events = events?;
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                let _ = page.close().await;
+                return Err(error);
+            }
+        };
         let feed = Arc::new(FrameFeed::new(FRAME_BACKLOG));
         let pump = tokio::spawn(screencast::pump(page.clone(), events, feed.clone(), log));
         Ok((page, Capture::Screencast { _instance: self.clone(), feed, pump, size: Mutex::new(TAB_SIZE) }))
@@ -202,7 +202,7 @@ impl Instance {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn open_display_tab(config: &BrowserConfig, log: Arc<Mutex<InputLog>>) -> Result<(Page, Capture)> {
+async fn open_display_tab(config: &BrowserConfig, log: Arc<Mutex<InputLog>>) -> Result<(Page, Capture)> {
     let xvfb = config.xvfb.as_deref().expect("a dedicated browser needs a display");
     let (width, height) = TAB_SIZE;
     let display = VirtualDisplay::start(xvfb, width, height).await?;
@@ -236,99 +236,15 @@ pub(super) async fn open_display_tab(config: &BrowserConfig, log: Arc<Mutex<Inpu
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) async fn open_display_tab(_: &BrowserConfig, _: Arc<Mutex<InputLog>>) -> Result<(Page, Capture)> {
+async fn open_display_tab(_: &BrowserConfig, _: Arc<Mutex<InputLog>>) -> Result<(Page, Capture)> {
     omgui_util_api::error::fail(Errc::Unsupported, format!("virtual display: {VIRTUAL_DISPLAY_UNAVAILABLE}"))
 }
 
 #[cfg(target_os = "linux")]
 type DisplayOwner = Mutex<Option<(VirtualDisplay, std::thread::JoinHandle<()>)>>;
 
-pub(super) enum Capture {
+enum Capture {
     Screencast { _instance: Arc<Instance>, feed: Arc<FrameFeed>, pump: JoinHandle<()>, size: Mutex<(u32, u32)> },
     #[cfg(target_os = "linux")]
     Display { instance: Arc<Instance>, target: Arc<CaptureTarget>, screen: (u32, u32), owner: Box<DisplayOwner> },
-}
-
-impl Capture {
-    pub(super) fn frames(&self) -> Result<broadcast::Receiver<Arc<Frame>>> {
-        match self {
-            Self::Screencast { feed, .. } => {
-                let receiver = feed.subscribe();
-                feed.republish_keyframe();
-                Ok(receiver)
-            }
-            #[cfg(target_os = "linux")]
-            Self::Display { target, .. } => target.subscribe(),
-        }
-    }
-
-    pub(super) fn request_keyframe(&self) -> Result<()> {
-        match self {
-            Self::Screencast { feed, .. } => feed.republish_keyframe(),
-            #[cfg(target_os = "linux")]
-            Self::Display { target, .. } => target.request_keyframe()?,
-        }
-        Ok(())
-    }
-}
-
-impl Tab {
-    pub(super) async fn close(&self) {
-        if let Err(error) = self.shutdown(true).await {
-            tracing::warn!(%error, uri = %self.uri(), "closing tab");
-        }
-    }
-
-    pub(super) async fn shutdown(&self, close_page: bool) -> Result<()> {
-        self.stop_feed();
-        match &self.capture {
-            Capture::Screencast { .. } if close_page => self.page.clone().close().await.map_err(cdp),
-            Capture::Screencast { .. } => Ok(()),
-            #[cfg(target_os = "linux")]
-            Capture::Display { instance, owner, .. } => {
-                instance.shutdown().await;
-                let session = owner.locked().take();
-                let Some((display, thread)) = session else { return Ok(()) };
-                let result = display.stop().await;
-                let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-                result
-            }
-        }
-    }
-
-    pub(super) fn size(&self) -> (u32, u32) {
-        match &self.capture {
-            Capture::Screencast { size, .. } => *size.locked(),
-            #[cfg(target_os = "linux")]
-            Capture::Display { target, .. } => target.size(),
-        }
-    }
-
-    pub(super) async fn resize(&self, width: u32, height: u32) -> Result<()> {
-        match &self.capture {
-            Capture::Screencast { size, .. } => {
-                if (width, height) == *size.locked() { return Ok(()); }
-                screencast::stop(&self.page).await?;
-                set_viewport(&self.page, width, height).await?;
-                screencast::start(&self.page, width, height).await?;
-                *size.locked() = (width, height);
-            }
-            #[cfg(target_os = "linux")]
-            Capture::Display { target, screen, .. } => {
-                let (width, height) = (width.min(screen.0), height.min(screen.1));
-                if (width, height) == target.size() { return Ok(()); }
-                set_viewport(&self.page, width, height).await?;
-                target.resize(width, height);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn stop_feed(&self) {
-        match &self.capture {
-            Capture::Screencast { pump, .. } => pump.abort(),
-            #[cfg(target_os = "linux")]
-            Capture::Display { target, .. } => target.stop(),
-        }
-    }
 }
