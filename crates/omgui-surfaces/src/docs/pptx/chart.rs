@@ -19,7 +19,7 @@ pub(crate) fn parse_chart(root: &Node, colors: Colors<'_>) -> Chart {
             _ => None,
         }
     });
-    let legend = chart.child("legend").map(|l| match l.child("legendPos").and_then(|p| p.attr("val")) {
+    let legend = chart.child("legend").map(|l| match val(l, "legendPos") {
         Some("l") => LegendPosition::Left,
         Some("t") => LegendPosition::Top,
         Some("b") => LegendPosition::Bottom,
@@ -33,7 +33,7 @@ pub(crate) fn parse_chart(root: &Node, colors: Colors<'_>) -> Chart {
         .map(|a| Axis {
             kind: a.name.clone(),
             deleted: a.child("delete").and_then(|d| d.flag("val")).unwrap_or(false),
-            position: a.child("axPos").and_then(|p| p.attr("val")).unwrap_or("b").to_owned(),
+            position: val(a, "axPos").unwrap_or("b").to_owned(),
         })
         .collect();
     let text_size = root.path(&["txPr", "p", "pPr", "defRPr"]).and_then(|d| d.int("sz")).map(|sz| sz as f32 / 100.0);
@@ -72,7 +72,8 @@ fn plot(p: &Node, colors: Colors<'_>) -> ChartPlot {
     let bar = matches!(kind, ChartKind::Bar { .. });
     let pie = matches!(kind, ChartKind::Pie { .. });
     let vary_colors = p.child("varyColors").map(|v| v.flag("val").unwrap_or(true)).unwrap_or(false);
-    let series = p.all("ser").enumerate().map(|(i, s)| series(s, i, vary_colors && (pie || p.all("ser").count() == 1), colors)).collect();
+    let vary = vary_colors && (pie || p.all("ser").nth(1).is_none());
+    let series = p.all("ser").enumerate().map(|(i, s)| series(s, i, vary, colors)).collect();
     ChartPlot {
         grouping: val(p, "grouping").unwrap_or(if bar { "clustered" } else { "standard" }).to_owned(),
         kind,
@@ -82,12 +83,13 @@ fn plot(p: &Node, colors: Colors<'_>) -> ChartPlot {
 }
 
 fn accent(colors: Colors<'_>, i: usize) -> Color {
-    colors.scheme(&format!("accent{}", i % 6 + 1))
+    let accents = ["accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
+    colors.scheme(accents[i % accents.len()])
 }
 
 const MAX_POINTS: usize = 100_000;
 
-fn cache(source: Option<&Node>) -> Vec<Option<String>> {
+fn cache<'a, T: Default>(source: Option<&'a Node>, parse: impl Fn(&'a str) -> T) -> Vec<T> {
     let Some(source) = source else { return Vec::new() };
     let data = source.children.iter().find_map(|r| match r.name.as_str() {
         "strRef" => r.child("strCache"),
@@ -97,26 +99,21 @@ fn cache(source: Option<&Node>) -> Vec<Option<String>> {
         _ => None,
     });
     let Some(data) = data else { return Vec::new() };
-    let pts: Vec<(usize, String)> = data
-        .all("pt")
-        .filter_map(|p| Some((usize::try_from(p.int("idx")?.max(0)).ok()?, p.child("v")?.text.trim().to_owned())))
-        .filter(|(i, _)| *i < MAX_POINTS)
-        .collect();
-    let count = data
-        .child("ptCount")
-        .and_then(|c| c.int("val"))
-        .map_or(0, |c| usize::try_from(c.max(0)).unwrap_or(MAX_POINTS))
-        .min(MAX_POINTS)
-        .max(pts.iter().map(|(i, _)| i + 1).max().unwrap_or(0));
-    let mut out = vec![None; count];
-    for (i, v) in pts {
-        out[i] = Some(v);
+    let count = data.child("ptCount").and_then(|c| c.int("val")).unwrap_or(0).clamp(0, MAX_POINTS as i64);
+    let mut out = Vec::new();
+    out.resize_with(count as usize, T::default);
+    for p in data.all("pt") {
+        let Some(index) = p.int("idx").map(|i| i.max(0)).filter(|&i| i < MAX_POINTS as i64) else { continue };
+        let Some(value) = p.child("v") else { continue };
+        let i = index as usize;
+        if i >= out.len() { out.resize_with(i + 1, T::default); }
+        out[i] = parse(value.text.trim());
     }
     out
 }
 
 fn numbers(source: Option<&Node>) -> Vec<Option<f64>> {
-    cache(source).into_iter().map(|v| v.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite())).collect()
+    cache(source, |v| v.parse::<f64>().ok().filter(|v| v.is_finite()))
 }
 
 fn fill_color(sp_pr: Option<&Node>, colors: Colors<'_>) -> Option<Color> {
@@ -131,28 +128,28 @@ fn series(s: &Node, position: usize, vary: bool, colors: Colors<'_>) -> Series {
     let index = s.child("idx").and_then(|i| i.int("val")).map_or(position, |i| i.max(0) as usize);
     let name = s.child("tx").and_then(|tx| match tx.child("v") {
         Some(v) => Some(v.text.trim().to_owned()),
-        None => cache(Some(tx)).into_iter().flatten().next(),
+        None => cache(Some(tx), Some).into_iter().flatten().next().map(str::to_owned),
     });
     let scatter = s.child("xVal").is_some() || s.child("yVal").is_some();
     let (categories, values, x_values) = if scatter {
         (Vec::new(), numbers(s.child("yVal")), numbers(s.child("xVal")))
     } else {
-        (cache(s.child("cat")).into_iter().map(Option::unwrap_or_default).collect(), numbers(s.child("val")), Vec::new())
+        (cache(s.child("cat"), str::to_owned), numbers(s.child("val")), Vec::new())
     };
     let color = fill_color(s.child("spPr"), colors).unwrap_or_else(|| accent(colors, index));
-    let explicit: Vec<(usize, Color)> = s
-        .all("dPt")
-        .filter_map(|d| Some((d.child("idx")?.int("val")?.max(0) as usize, fill_color(d.child("spPr"), colors)?)))
-        .collect();
-    let point_colors = if vary || !explicit.is_empty() {
-        (0..values.len())
-            .map(|i| {
-                explicit.iter().find(|(p, _)| *p == i).map(|(_, c)| *c).unwrap_or_else(|| if vary { accent(colors, i) } else { color })
-            })
-            .collect()
+    let mut explicit = s.all("dPt").rev().filter_map(|d| {
+        Some((d.child("idx")?.int("val")?.max(0) as usize, fill_color(d.child("spPr"), colors)?))
+    }).peekable();
+    let mut point_colors = if vary {
+        (0..values.len()).map(|i| accent(colors, i)).collect()
+    } else if explicit.peek().is_some() {
+        vec![color; values.len()]
     } else {
         Vec::new()
     };
+    for (i, color) in explicit {
+        if let Some(slot) = point_colors.get_mut(i) { *slot = color; }
+    }
     let line = s.child("spPr").and_then(|sp| sp.child("ln")).is_none_or(|ln| ln.child("noFill").is_none());
     Series { name, categories, values, x_values, color, point_colors, line }
 }

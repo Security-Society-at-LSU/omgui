@@ -42,18 +42,21 @@ fn hex(v: &str) -> Option<[u8; 3]> {
     Some(rgb_of(v))
 }
 
+fn source_rgb(node: &Node) -> Option<[u8; 3]> {
+    match node.name.as_str() {
+        "srgbClr" => hex(node.attr("val")?),
+        "sysClr" => node.attr("lastClr").and_then(hex).or_else(|| system_color(node.attr("val")?)),
+        _ => None,
+    }
+}
+
 impl Theme {
-    pub fn parse(root: &Node) -> Self {
+    pub fn parse(root: Node) -> Self {
         let mut theme = Self::default();
-        let Some(elements) = root.child("themeElements") else { return theme };
+        let Some(elements) = root.children.into_iter().find(|node| node.name == "themeElements") else { return theme };
         if let Some(scheme) = elements.child("clrScheme") {
             for entry in &scheme.children {
-                let rgb = entry.children.iter().find_map(|c| match c.name.as_str() {
-                    "srgbClr" => hex(c.attr("val")?),
-                    "sysClr" => c.attr("lastClr").and_then(hex).or_else(|| system_color(c.attr("val")?)),
-                    _ => None,
-                });
-                if let Some(rgb) = rgb {
+                if let Some(rgb) = entry.children.iter().find_map(source_rgb) {
                     theme.colors.insert(entry.name.clone(), rgb);
                 }
             }
@@ -67,12 +70,16 @@ impl Theme {
                 theme.minor = minor.to_owned();
             }
         }
-        if let Some(fmt) = elements.child("fmtScheme") {
-            let list = |name| fmt.child(name).map(|l| l.children.clone()).unwrap_or_default();
-            theme.fills = list("fillStyleLst");
-            theme.lines = list("lnStyleLst");
-            theme.effects = list("effectStyleLst");
-            theme.bg_fills = list("bgFillStyleLst");
+        if let Some(fmt) = elements.children.into_iter().find(|node| node.name == "fmtScheme") {
+            for list in fmt.children.into_iter().rev() {
+                match list.name.as_str() {
+                    "fillStyleLst" => theme.fills = list.children,
+                    "lnStyleLst" => theme.lines = list.children,
+                    "effectStyleLst" => theme.effects = list.children,
+                    "bgFillStyleLst" => theme.bg_fills = list.children,
+                    _ => {}
+                }
+            }
         }
         theme
     }
@@ -126,13 +133,6 @@ impl ClrMap {
         }
         map
     }
-
-    pub fn overridden(&self, ovr: Option<&Node>) -> Self {
-        match ovr.and_then(|o| o.child("overrideClrMapping")) {
-            Some(map) => Self::parse(map),
-            None => self.clone(),
-        }
-    }
 }
 
 #[derive(Copy, Clone)]
@@ -159,22 +159,14 @@ impl<'a> Colors<'a> {
 
     pub fn color(&self, node: &Node) -> Option<Color> {
         let base = match node.name.as_str() {
-            "srgbClr" => {
-                let [r, g, b] = hex(node.attr("val")?)?;
+            "srgbClr" | "sysClr" | "prstClr" => {
+                let [r, g, b] = if node.name == "prstClr" { preset_color(node.attr("val")?) } else { source_rgb(node) }?;
                 Color([r, g, b, 255])
             }
             "schemeClr" => match node.attr("val")? {
                 "phClr" => self.placeholder.unwrap_or(Color([0, 0, 0, 255])),
                 name => self.scheme(name),
             },
-            "sysClr" => {
-                let [r, g, b] = node.attr("lastClr").and_then(hex).or_else(|| system_color(node.attr("val")?))?;
-                Color([r, g, b, 255])
-            }
-            "prstClr" => {
-                let [r, g, b] = preset_color(node.attr("val")?)?;
-                Color([r, g, b, 255])
-            }
             "hslClr" => {
                 let pct = |n| node.num(n).unwrap_or(0.0) / 100_000.0;
                 let (r, g, b) = hsl_to_rgb(node.num("hue").unwrap_or(0.0) / 60_000.0, pct("sat"), pct("lum"));
@@ -252,53 +244,36 @@ pub(crate) fn transform(base: Color, transforms: &[Node]) -> Color {
     let [r, g, b, a] = base.0.map(|v| f64::from(v) / 255.0);
     let (mut rgb, mut a) = ([r, g, b], a);
     for t in transforms {
-        let v = t.num("val").unwrap_or(0.0) / 100_000.0;
-        let hsl = |rgb: [f64; 3], f: &dyn Fn(f64, f64, f64) -> (f64, f64, f64)| {
-            let (h, s, l) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
-            let (h, s, l) = f(h, s, l);
-            let (r, g, b) = hsl_to_rgb(h, s, l);
-            [r, g, b]
+        let raw = t.num("val").unwrap_or(0.0);
+        let v = raw / 100_000.0;
+        let name = t.name.as_str();
+        let adjust = |channel| {
+            if name.ends_with("Mod") { channel * v } else if name.ends_with("Off") { channel + v } else { v }
         };
-        let degrees = t.num("val").unwrap_or(0.0) / 60_000.0;
-        rgb = match t.name.as_str() {
-            "lumMod" => hsl(rgb, &|h, s, l| (h, s, l * v)),
-            "lumOff" => hsl(rgb, &|h, s, l| (h, s, l + v)),
-            "lum" => hsl(rgb, &|h, s, _| (h, s, v)),
-            "satMod" => hsl(rgb, &|h, s, l| (h, s * v, l)),
-            "satOff" => hsl(rgb, &|h, s, l| (h, s + v, l)),
-            "sat" => hsl(rgb, &|h, _, l| (h, v, l)),
-            "hueMod" => hsl(rgb, &|h, s, l| (h * v, s, l)),
-            "hueOff" => hsl(rgb, &|h, s, l| (h + degrees, s, l)),
-            "hue" => hsl(rgb, &|_, s, l| (degrees, s, l)),
-            "comp" => hsl(rgb, &|h, s, l| (h + 180.0, s, l)),
-            "tint" => rgb.map(|c| tint(c, v)),
-            "shade" => rgb.map(|c| linear_to_srgb(srgb_to_linear(c) * v)),
-            "inv" => rgb.map(|c| 1.0 - c),
-            "gray" => [0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]; 3],
-            "red" => [v, rgb[1], rgb[2]],
-            "green" => [rgb[0], v, rgb[2]],
-            "blue" => [rgb[0], rgb[1], v],
-            "redMod" => [rgb[0] * v, rgb[1], rgb[2]],
-            "greenMod" => [rgb[0], rgb[1] * v, rgb[2]],
-            "blueMod" => [rgb[0], rgb[1], rgb[2] * v],
-            "redOff" => [rgb[0] + v, rgb[1], rgb[2]],
-            "greenOff" => [rgb[0], rgb[1] + v, rgb[2]],
-            "blueOff" => [rgb[0], rgb[1], rgb[2] + v],
-            "alpha" => {
-                a = v;
-                rgb
+        match name {
+            "red" | "redMod" | "redOff" => rgb[0] = adjust(rgb[0]),
+            "green" | "greenMod" | "greenOff" => rgb[1] = adjust(rgb[1]),
+            "blue" | "blueMod" | "blueOff" => rgb[2] = adjust(rgb[2]),
+            "alpha" | "alphaMod" | "alphaOff" => a = adjust(a),
+            "lum" | "lumMod" | "lumOff" | "sat" | "satMod" | "satOff" | "hue" | "hueMod" | "hueOff" | "comp" => {
+                let (mut h, mut s, mut l) = rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+                match name {
+                    "lum" | "lumMod" | "lumOff" => l = adjust(l),
+                    "sat" | "satMod" | "satOff" => s = adjust(s),
+                    "hue" => h = raw / 60_000.0,
+                    "hueOff" => h += raw / 60_000.0,
+                    "hueMod" => h *= v,
+                    _ => h += 180.0,
+                }
+                rgb = hsl_to_rgb(h, s, l).into();
             }
-            "alphaMod" => {
-                a *= v;
-                rgb
-            }
-            "alphaOff" => {
-                a += v;
-                rgb
-            }
-            _ => rgb,
+            "tint" => rgb = rgb.map(|c| tint(c, v)),
+            "shade" => rgb = rgb.map(|c| linear_to_srgb(srgb_to_linear(c) * v)),
+            "inv" => rgb = rgb.map(|c| 1.0 - c),
+            "gray" => rgb = [0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]; 3],
+            _ => {}
         }
-        .map(|c| c.clamp(0.0, 1.0));
+        rgb = rgb.map(|c| c.clamp(0.0, 1.0));
     }
     Color([to_byte(rgb[0]), to_byte(rgb[1]), to_byte(rgb[2]), to_byte(a)])
 }

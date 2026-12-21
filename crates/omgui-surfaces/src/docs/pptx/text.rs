@@ -53,8 +53,8 @@ fn apply_body(body: &mut BodyProps, b: &Node) {
             "spAutoFit" => body.autofit = Autofit::Shape,
             "normAutofit" => {
                 body.autofit = Autofit::Normal {
-                    font_scale: c.num("fontScale").unwrap_or(100_000.0) as f32 / 100_000.0,
-                    line_reduction: c.num("lnSpcReduction").unwrap_or(0.0) as f32 / 100_000.0,
+                    font_scale: c.percent("fontScale", 1.0),
+                    line_reduction: c.percent("lnSpcReduction", 0.0),
                 }
             }
             _ => {}
@@ -64,7 +64,7 @@ fn apply_body(body: &mut BodyProps, b: &Node) {
 
 fn spacing(n: &Node) -> Option<Spacing> {
     if let Some(p) = n.child("spcPct") {
-        return Some(Spacing::Percent(p.num("val").unwrap_or(100_000.0) as f32 / 100_000.0));
+        return Some(Spacing::Percent(p.percent("val", 1.0)));
     }
     n.child("spcPts").map(|p| Spacing::Points(p.num("val").unwrap_or(0.0) as f32 / 100.0))
 }
@@ -125,8 +125,8 @@ fn list_properties<'a>(list: &'a Node, level: &str) -> [Option<&'a Node>; 2] {
     [list.child("defPPr"), list.child(level)]
 }
 
-impl Loader<'_> {
-    pub(super) fn text_body(&self, s: &Scope<'_>, tx: &Node, defaults: TextDefaults<'_>) -> TextBody {
+impl Loader<'_, '_> {
+    pub(super) fn text_body(&mut self, s: &Scope<'_>, tx: &Node, defaults: TextDefaults<'_>) -> TextBody {
         let mut body = default_body();
         for node in defaults.parents.into_iter().flatten().chain([tx]) {
             if let Some(b) = node.child("bodyPr") {
@@ -141,7 +141,7 @@ impl Loader<'_> {
             let ppr = p.child("pPr");
             let level = ppr.and_then(|n| n.int("lvl")).unwrap_or(0).clamp(0, 8) as usize;
             let mut props = paragraph_props(level as u32);
-            let mut base = run_props(18.0, s.theme().minor.clone(), s.colors.scheme("tx1"));
+            let mut base = run_props(18.0, s.colors.theme.minor.clone(), s.colors.scheme("tx1"));
             let lvl = format!("lvl{}pPr", level + 1);
             for pr in [defaults.list, master, layout].into_iter().flatten().flat_map(|list| list_properties(list, &lvl)).flatten() {
                 self.apply_ppr(s, &mut props, &mut base, pr);
@@ -158,10 +158,6 @@ impl Loader<'_> {
             let mut runs = Vec::new();
             let mut end = base.clone();
             for c in &p.children {
-                let mut rp = base.clone();
-                if let Some(r) = c.child("rPr") {
-                    self.apply_rpr(s, &mut rp, r);
-                }
                 let text = || c.child("t").map(|t| t.text.clone()).unwrap_or_default();
                 let (text, kind) = match c.name.as_str() {
                     "r" => (text(), RunKind::Text),
@@ -177,7 +173,11 @@ impl Loader<'_> {
                     }
                     _ => continue,
                 };
-                runs.push(Run { text, kind, props: rp });
+                let mut props = base.clone();
+                if let Some(r) = c.child("rPr") {
+                    self.apply_rpr(s, &mut props, r);
+                }
+                runs.push(Run { text, kind, props });
             }
             counters[level + 1..].fill(None);
             let bullet = self.bullet_text(&props.bullet, &runs, &mut counters[level]);
@@ -215,7 +215,7 @@ impl Loader<'_> {
         })
     }
 
-    fn apply_ppr(&self, s: &Scope<'_>, p: &mut ParaProps, run: &mut RunProps, n: &Node) {
+    fn apply_ppr(&mut self, s: &Scope<'_>, p: &mut ParaProps, run: &mut RunProps, n: &Node) {
         if let Some(a) = n.attr("algn") {
             p.align = match a {
                 "ctr" => Align::Center,
@@ -243,15 +243,15 @@ impl Loader<'_> {
                     }
                 }
                 "buBlip" => {
-                    let part = c.find("blip").and_then(|bl| bl.rel_attr("embed")).and_then(|id| s.rels.part(id)).map(str::to_owned);
-                    b.kind = BulletKind::Picture(part.and_then(|p| self.want(&p)));
+                    let part = c.find("blip").and_then(|bl| bl.rel_attr("embed")).and_then(|id| s.rels.part(id));
+                    b.kind = BulletKind::Picture(part.and_then(|p| self.want(p)));
                 }
-                "buFont" => b.font = c.attr("typeface").map(|t| s.theme().font(t)),
+                "buFont" => b.font = c.attr("typeface").map(|t| s.colors.theme.font(t)),
                 "buFontTx" => b.font = None,
                 "buClr" => b.color = s.colors.color_in(c),
                 "buClrTx" => b.color = None,
                 "buSzPct" => {
-                    b.size = c.num("val").unwrap_or(100_000.0) as f32 / 100_000.0;
+                    b.size = c.percent("val", 1.0);
                     b.size_points = None;
                 }
                 "buSzPts" => b.size_points = c.num("val").map(|v| v as f32 / 100.0),
@@ -271,7 +271,7 @@ impl Loader<'_> {
         r.size = n.num("sz").filter(|v| *v > 0.0).map_or(r.size, |v| v as f32 / 100.0);
         r.bold = n.flag("b").unwrap_or(r.bold);
         r.italic = n.flag("i").unwrap_or(r.italic);
-        r.baseline = n.num("baseline").map_or(r.baseline, |v| v as f32 / 100_000.0);
+        r.baseline = n.percent("baseline", r.baseline);
         r.spacing = n.num("spc").map_or(r.spacing, |v| v as f32 / 100.0);
         for (name, off, slot) in [("u", "none", &mut r.underline), ("strike", "noStrike", &mut r.strike), ("cap", "none", &mut r.caps)] {
             if let Some(value) = n.attr(name) {
@@ -282,7 +282,7 @@ impl Loader<'_> {
             match c.name.as_str() {
                 "latin" => {
                     if let Some(t) = c.attr("typeface").filter(|t| !t.is_empty()) {
-                        r.font = s.theme().font(t);
+                        r.font = s.colors.theme.font(t);
                     }
                 }
                 "solidFill" => r.color = s.colors.color_in(c).unwrap_or(r.color),

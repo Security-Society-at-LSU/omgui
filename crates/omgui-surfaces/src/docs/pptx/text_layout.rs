@@ -4,7 +4,7 @@ use ab_glyph::{Font, FontArc, FontVec, GlyphId, OutlineCurve};
 use omgui_util_api::LockExt;
 use resvg::usvg::fontdb;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Point, Rect, Stroke, Transform};
 
 pub(crate) struct Face {
@@ -106,7 +106,7 @@ impl FontRef {
 const WIDTH_SAMPLE: &str = "The quick brown fox jumps over the lazy dog 0123456789 Head Table with merged cells and style";
 
 fn office_metrics(family: &str) -> Option<((f32, f32), f32, f32)> {
-    Some(match family.to_ascii_lowercase().as_str() {
+    Some(match family {
         "calibri" | "calibri light" => ((39.497, 40.266), 0.952, 0.269),
         "cambria" => ((39.304, 40.6), 0.9, 0.25),
         _ => return None,
@@ -133,16 +133,16 @@ static DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 static FACES_BY_ID: LazyLock<Mutex<HashMap<fontdb::ID, Option<Arc<Face>>>>> = LazyLock::new(Mutex::default);
-type ResolvedFonts = HashMap<(String, bool, bool), Option<FontRef>>;
+type ResolvedFonts = HashMap<(String, bool, bool), FontRef>;
 static RESOLVED: LazyLock<Mutex<ResolvedFonts>> = LazyLock::new(Mutex::default);
-static FALLBACK: LazyLock<Mutex<HashMap<bool, Arc<Face>>>> = LazyLock::new(Mutex::default);
+static FALLBACK: [OnceLock<Arc<Face>>; 2] = [const { OnceLock::new() }; 2];
 
 pub(crate) fn font_db() -> Arc<fontdb::Database> {
     DB.clone()
 }
 
 fn substitute(family: &str) -> Option<&'static str> {
-    Some(match family.to_ascii_lowercase().as_str() {
+    Some(match family {
         "calibri" | "calibri light" => "Carlito",
         "cambria" | "cambria math" => "Caladea",
         "arial" | "helvetica" | "arial unicode ms" => "Liberation Sans",
@@ -153,16 +153,16 @@ fn substitute(family: &str) -> Option<&'static str> {
     })
 }
 
-fn serif(family: &str) -> bool {
-    let f = family.to_ascii_lowercase();
+fn serif(f: &str) -> bool {
     ["times", "georgia", "serif", "cambria", "garamond", "book", "palatino", "baskerville"].iter().any(|s| f.contains(s))
         && !f.contains("sans")
 }
 
-fn lookup(family: &str, bold: bool, italic: bool) -> Option<FontRef> {
+fn lookup(family: &str, bold: bool, italic: bool, fallback: &FontArc) -> FontRef {
+    let lower = family.to_ascii_lowercase();
     let db = font_db();
-    let generic = if serif(family) { "Liberation Serif" } else { "Liberation Sans" };
-    let candidates = [Some(family), substitute(family), Some(generic), Some("DejaVu Sans")];
+    let generic = if serif(&lower) { "Liberation Serif" } else { "Liberation Sans" };
+    let candidates = [Some(family), substitute(&lower), Some(generic), Some("DejaVu Sans")];
     for (rank, name) in candidates.into_iter().enumerate() {
         let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
         let query = fontdb::Query {
@@ -185,29 +185,22 @@ fn lookup(family: &str, bold: bool, italic: bool) -> Option<FontRef> {
             .clone();
         if let Some(face) = face {
             let font = FontRef::new(face, bold && weight < 600, italic && style == fontdb::Style::Normal);
-            return Some(if rank >= 2 { emulate(font, family, bold) } else { font });
+            return if rank >= 2 { emulate(font, &lower, bold) } else { font };
         }
     }
-    None
+    let face = FALLBACK[usize::from(bold)].get_or_init(|| Face::new(fallback.clone()));
+    emulate(FontRef::new(face.clone(), false, italic), &lower, bold)
 }
 
 pub(crate) fn resolve(fonts: &Fonts, family: &str, bold: bool, italic: bool) -> Option<FontRef> {
     let fallback = fonts.face(bold)?;
     let key = (family.to_owned(), bold, italic);
-    let cached = RESOLVED.locked().get(&key).cloned();
-    let found = match cached {
-        Some(found) => found,
-        None => {
-            let found = lookup(family, bold, italic);
-            RESOLVED.locked().insert(key, found.clone());
-            found
-        }
-    };
-    found.or_else(|| {
-        let mut faces = FALLBACK.locked();
-        let face = faces.entry(bold).or_insert_with(|| Face::new(fallback.clone())).clone();
-        Some(emulate(FontRef::new(face, false, italic), family, bold))
-    })
+    if let Some(font) = RESOLVED.locked().get(&key) {
+        return Some(font.clone());
+    }
+    let font = lookup(family, bold, italic, fallback);
+    RESOLVED.locked().insert(key, font.clone());
+    Some(font)
 }
 
 const BOX_ADVANCE: f32 = 0.6;
@@ -298,9 +291,8 @@ fn metrics(font: &Option<FontRef>, size: f32) -> (f32, f32) {
     }
 }
 
-fn symbol_char(font: Option<&str>, c: char) -> char {
-    let Some(font) = font.map(str::to_ascii_lowercase) else { return c };
-    if font.starts_with("wingdings") {
+fn symbol_char(wingdings: bool, c: char) -> char {
+    if wingdings {
         match c {
             '§' => '▪',
             'Ø' => '➢',
@@ -315,11 +307,8 @@ fn symbol_char(font: Option<&str>, c: char) -> char {
             'è' => '➔',
             _ => '•',
         }
-    } else if font == "symbol" {
-        match c {
-            '·' => '•',
-            _ => c,
-        }
+    } else if c == '·' {
+        '•'
     } else {
         c
     }
@@ -393,14 +382,15 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
         let mut bullet_seg = para.bullet.as_ref().filter(|_| glyphs.iter().any(|g| !g.space)).map(|b| {
             let size = b.size * font_scale;
             let family = b.font.as_deref().unwrap_or(&para.runs.first().map_or(&para.end, |r| &r.props).font);
-            let symbol = b.font.as_deref().is_some_and(|f| f.to_ascii_lowercase().starts_with("wingdings") || f.eq_ignore_ascii_case("symbol"));
+            let wingdings = b.font.as_deref().and_then(|f| f.get(..9)).is_some_and(|prefix| prefix.eq_ignore_ascii_case("wingdings"));
+            let symbol = wingdings || b.font.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("symbol"));
             let font = resolve(fonts, if symbol { "DejaVu Sans" } else { family }, false, false);
             let mut seg = Seg { bullet: true, image: b.image.clone(), ..Seg::new(None, size, b.color, 0.0) };
             if b.image.is_some() {
                 seg.width = size;
             } else {
                 for c in b.text.chars() {
-                    let ch = if symbol { symbol_char(b.font.as_deref(), c) } else { c };
+                    let ch = if symbol { symbol_char(wingdings, c) } else { c };
                     let (face, id, advance) = glyph(font.as_ref(), ch, size, || resolve(fonts, "", false, false));
                     if seg.glyphs.is_empty() { seg.font = face; }
                     seg.glyphs.push(Glyph { id, x: seg.width, advance, ch });

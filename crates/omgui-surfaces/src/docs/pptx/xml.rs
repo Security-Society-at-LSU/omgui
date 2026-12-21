@@ -36,6 +36,14 @@ impl Node {
         self.attr(name)?.trim().parse().ok()
     }
 
+    pub fn percent(&self, name: &str, fallback: f32) -> f32 {
+        self.num(name).map_or(fallback, |v| v as f32 / 100_000.0)
+    }
+
+    pub fn uint(&self, name: &str) -> Option<u32> {
+        self.int(name).map(|v| v.max(0) as u32)
+    }
+
     pub fn flag(&self, name: &str) -> Option<bool> {
         self.attr(name).map(|v| matches!(v, "1" | "true" | "on"))
     }
@@ -44,7 +52,7 @@ impl Node {
         self.children.iter().find(|c| c.name == name)
     }
 
-    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+    pub fn all<'a>(&'a self, name: &'a str) -> impl DoubleEndedIterator<Item = &'a Node> + Clone + 'a {
         self.children.iter().filter(move |c| c.name == name)
     }
 

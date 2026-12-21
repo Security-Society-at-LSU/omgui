@@ -52,7 +52,7 @@ fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
     let point = |name: &str| {
         let p = node.child(name)?;
         let p = p.child("pt").unwrap_or(p);
-        Some((p.num("x").unwrap_or(100_000.0) as f32 / 100_000.0, p.num("y").unwrap_or(100_000.0) as f32 / 100_000.0))
+        Some((p.percent("x", 1.0), p.percent("y", 1.0)))
     };
     let angle = |name: &str| node.num(name).map(|v| v as f32 / 60_000.0);
     let str_attr = |name: &str| node.attr(name).map(str::to_owned);
@@ -130,9 +130,8 @@ fn time(v: Option<&str>) -> Option<Time> {
 
 fn common_time(ctn: Option<&Node>) -> CommonTime {
     let Some(ctn) = ctn else { return CommonTime::default() };
-    let uint = |name| ctn.int(name).map(|v| v.max(0) as u32);
     CommonTime {
-        id: uint("id").unwrap_or(0),
+        id: ctn.uint("id").unwrap_or(0),
         preset_class: ctn.attr("presetClass").and_then(|c| {
             Some(match c {
                 "entr" => PresetClass::Entrance,
@@ -144,8 +143,8 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
                 _ => return None,
             })
         }),
-        preset_id: uint("presetID"),
-        preset_subtype: uint("presetSubtype"),
+        preset_id: ctn.uint("presetID"),
+        preset_subtype: ctn.uint("presetSubtype"),
         node_type: ctn.attr("nodeType").and_then(|t| {
             Some(match t {
                 "clickEffect" => NodeType::ClickEffect,
@@ -167,10 +166,10 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
         }),
         fill: ctn.attr("fill").map(str::to_owned),
         restart: ctn.attr("restart").map(str::to_owned),
-        accelerate: ctn.num("accel").unwrap_or(0.0) as f32 / 100_000.0,
-        decelerate: ctn.num("decel").unwrap_or(0.0) as f32 / 100_000.0,
+        accelerate: ctn.percent("accel", 0.0),
+        decelerate: ctn.percent("decel", 0.0),
         auto_reverse: ctn.flag("autoRev").unwrap_or(false),
-        group_id: uint("grpId"),
+        group_id: ctn.uint("grpId"),
         start: conditions(ctn.child("stCondLst")),
         end: conditions(ctn.child("endCondLst")),
     }
@@ -182,7 +181,7 @@ fn conditions(list: Option<&Node>) -> Vec<Condition> {
         .map(|c| Condition {
             delay: time(c.attr("delay")).unwrap_or(Time::Ms(0)),
             event: c.attr("evt").map(str::to_owned),
-            node: c.child("tn").and_then(|t| t.int("val")).map(|v| v.max(0) as u32),
+            node: c.child("tn").and_then(|t| t.uint("val")),
             target: c.child("tgtEl").and_then(target),
         })
         .collect()
@@ -191,21 +190,15 @@ fn conditions(list: Option<&Node>) -> Vec<Condition> {
 fn target(tgt: &Node) -> Option<Target> {
     let sp = tgt.child("spTgt")?;
     let shape = sp.attr("spid")?.trim().parse().ok()?;
-    let range = |n: &Node| (n.int("st").unwrap_or(0).max(0) as u32, n.int("end").unwrap_or(0).max(0) as u32);
     let sub = if sp.child("bg").is_some() {
         TargetSub::Background
     } else if let Some(el) = sp.child("txEl") {
-        match (el.child("pRg"), el.child("charRg")) {
-            (Some(p), _) => {
-                let (s, e) = range(p);
-                TargetSub::Paragraphs(s, e)
-            }
-            (None, Some(c)) => {
-                let (s, e) = range(c);
-                TargetSub::Characters(s, e)
-            }
-            _ => TargetSub::Whole,
-        }
+        let range = |node: &Node, make: fn(u32, u32) -> TargetSub| {
+            make(node.uint("st").unwrap_or(0), node.uint("end").unwrap_or(0))
+        };
+        el.child("pRg").map(|p| range(p, TargetSub::Paragraphs))
+            .or_else(|| el.child("charRg").map(|c| range(c, TargetSub::Characters)))
+            .unwrap_or(TargetSub::Whole)
     } else if let Some(sub) = sp.child("subSp") {
         TargetSub::SubShape(sub.attr("spid").unwrap_or_default().to_owned())
     } else {
@@ -294,7 +287,7 @@ pub(crate) fn parse_transition(node: &Node) -> SlideTransition {
             .map(|e| e.attrs.iter().filter(|(k, _)| k != "dir" && !k.starts_with("xmlns")).cloned().collect())
             .unwrap_or_default(),
         advance_on_click: node.flag("advClick").unwrap_or(true),
-        advance_after_ms: node.int("advTm").map(|t| t.max(0) as u32),
+        advance_after_ms: node.uint("advTm"),
     }
 }
 

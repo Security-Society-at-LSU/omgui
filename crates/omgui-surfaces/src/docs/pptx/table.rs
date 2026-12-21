@@ -59,13 +59,13 @@ enum Style<'a> {
     Medium { accent: Color, base: Color, band: Color, light: Color, dark: Color, third: bool },
 }
 
-impl Loader<'_> {
-    fn table_style<'a>(&'a self, s: &Scope<'_>, pr: Option<&'a Node>) -> Option<Style<'a>> {
+impl Loader<'_, '_> {
+    fn table_style<'a>(table_styles: Option<&'a Node>, s: &Scope<'_>, pr: Option<&'a Node>) -> Option<Style<'a>> {
         let pr = pr?;
         let id = pr.child("tableStyleId").map(|n| n.text.trim());
         let custom = pr.child("tableStyle").or_else(|| {
             let id = id?;
-            self.table_styles.as_ref()?.all("tblStyle").find(|style| style.attr("styleId") == Some(id))
+            table_styles?.all("tblStyle").find(|style| style.attr("styleId") == Some(id))
         });
         if let Some(st) = custom {
             return Some(Style::Xml {
@@ -88,17 +88,16 @@ impl Loader<'_> {
         None
     }
 
-    pub(crate) fn table(&self, s: &Scope<'_>, tbl: &Node) -> Table {
+    pub(crate) fn table(&mut self, s: &Scope<'_>, tbl: &Node) -> Table {
         let columns: Vec<f32> = tbl.items("tblGrid", "gridCol").map(|c| emu_attr(c, "w").unwrap_or(0.0)).collect();
         let pr = tbl.child("tblPr");
         let flag = |name| pr.and_then(|p| p.flag(name)).unwrap_or(false);
-        let style = self.table_style(s, pr);
-        let rows_xml: Vec<&Node> = tbl.all("tr").collect();
-        let (n, m) = (rows_xml.len(), columns.len().max(rows_xml.iter().map(|r| r.all("tc").count()).max().unwrap_or(0)));
+        let style = Self::table_style(self.table_styles, s, pr);
+        let rows_xml = tbl.all("tr");
+        let (n, m) = rows_xml.clone().fold((0, columns.len()), |(n, m), row| (n + 1, m.max(row.all("tc").count())));
         let rows = AxisStyle { count: n, first: flag("firstRow"), last: flag("lastRow"), banded: flag("bandRow") };
         let cols = AxisStyle { count: m, first: flag("firstCol"), last: flag("lastCol"), banded: flag("bandCol") };
         let rows = rows_xml
-            .iter()
             .enumerate()
             .map(|(r, tr)| TableRow {
                 height: emu_attr(tr, "h").unwrap_or(0.0),
@@ -108,11 +107,11 @@ impl Loader<'_> {
         Table { columns, rows }
     }
 
-    fn cell(&self, s: &Scope<'_>, tc: &Node, style: Option<&Style<'_>>, row: Position, col: Position) -> TableCell {
+    fn cell(&mut self, s: &Scope<'_>, tc: &Node, style: Option<&Style<'_>>, row: Position, col: Position) -> TableCell {
         let pr = tc.child("tcPr");
-        let mut defaults = TextDefaults { list: self.default_text.as_ref(), ..Default::default() };
+        let mut defaults = TextDefaults { list: self.default_text, ..Default::default() };
         let mut borders: [Option<Line>; 4] = Default::default();
-        let direct_fill = || pr.and_then(|p| self.fill_in(s, s.colors, p, &Fill::None));
+        let direct_fill = |loader: &mut Self| pr.and_then(|p| loader.fill_in(s, s.colors, p, &Fill::None));
         let fill = match style {
             Some(Style::Medium { accent, base, band, light, dark, third }) => {
                 let strong = row.first || col.first || col.last || (!*third && row.last);
@@ -125,7 +124,7 @@ impl Loader<'_> {
                 } else {
                     base
                 };
-                defaults.font = Some(&s.theme().minor);
+                defaults.font = Some(&s.colors.theme.minor);
                 defaults.color = Some(if strong { *light } else { *dark });
                 defaults.bold = (strong || row.last).then_some(true);
                 let widths = if *third {
@@ -135,7 +134,7 @@ impl Loader<'_> {
                 };
                 let rule = if *third { *dark } else { *light };
                 borders = widths.map(|w| (w > 0).then(|| Line::new(w as f32, Fill::Solid(rule))));
-                direct_fill().unwrap_or(Fill::Solid(*color))
+                direct_fill(self).unwrap_or(Fill::Solid(*color))
             }
             Some(Style::Xml { whole, rows, cols }) => {
                 let applies = [
@@ -154,15 +153,15 @@ impl Loader<'_> {
                     }
                     let r = st.child("fillRef")?;
                     let idx = r.int("idx").filter(|i| *i > 0)?;
-                    let entry = s.theme().fills.get((idx - 1) as usize)?;
+                    let entry = s.colors.theme.fills.get((idx - 1) as usize)?;
                     self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &Fill::None)
                 });
-                let fill = direct_fill().or(inherited).unwrap_or_default();
+                let fill = direct_fill(self).or(inherited).unwrap_or_default();
                 for (region, horizontal, vertical) in applies {
                     if let Some(tx) = region.child("tcTxStyle") {
                         let font_ref = tx.child("fontRef");
                         let color = s.colors.color_in(tx).or_else(|| font_ref.and_then(|f| s.colors.color_in(f)));
-                        defaults.font = font_ref.and_then(|f| s.theme().font_ref(f)).or(defaults.font);
+                        defaults.font = font_ref.and_then(|f| s.colors.theme.font_ref(f)).or(defaults.font);
                         defaults.color = color.or(defaults.color);
                         defaults.bold = tx.attr("b").map(|b| b == "on").or(defaults.bold);
                         defaults.italic = tx.attr("i").map(|i| i == "on").or(defaults.italic);
@@ -185,7 +184,7 @@ impl Loader<'_> {
                 }
                 fill
             }
-            None => direct_fill().unwrap_or_default(),
+            None => direct_fill(self).unwrap_or_default(),
         };
         if let Some(pr) = pr {
             for (slot, name) in borders.iter_mut().zip(["lnL", "lnR", "lnT", "lnB"]) {

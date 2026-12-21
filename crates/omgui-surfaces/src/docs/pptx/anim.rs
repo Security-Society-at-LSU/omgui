@@ -540,16 +540,13 @@ fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
     let mut cur = (0.0, 0.0);
     let mut start = cur;
     for seg in path {
-        match *seg {
+        cur = match *seg {
             MotionSegment::Move(x, y) => {
-                cur = (x, y);
-                start = cur;
-                push(cur, false);
+                start = (x, y);
+                start
             }
-            MotionSegment::Line(x, y) => {
-                cur = (x, y);
-                push(cur, true);
-            }
+            MotionSegment::Line(x, y) => (x, y),
+            MotionSegment::Close => start,
             MotionSegment::Cubic(c1, c2, end) => {
                 let p0 = cur;
                 for k in 1..=16 {
@@ -559,12 +556,10 @@ fn path_point(path: &[MotionSegment], p: f32) -> (f32, f32) {
                     push((w[0] * p0.0 + w[1] * c1.0 + w[2] * c2.0 + w[3] * end.0, w[0] * p0.1 + w[1] * c1.1 + w[2] * c2.1 + w[3] * end.1), true);
                 }
                 cur = end;
+                continue;
             }
-            MotionSegment::Close => {
-                cur = start;
-                push(cur, true);
-            }
-        }
+        };
+        push(cur, !matches!(seg, MotionSegment::Move(..)));
     }
     let mut left = p.clamp(0.0, 1.0) * length;
     for w in points.windows(2) {
