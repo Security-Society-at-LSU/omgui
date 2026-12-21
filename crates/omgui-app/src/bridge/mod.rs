@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use omgui_mcp::bridge::{OmpBridgeConfig, SERVER_NAME};
-use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput, ToolSpec};
+use omgui_tools_api::{OutputBlock, ToolOutput, ToolSpec};
 use omgui_harness_omp::rpc::{Command, Event, Events, Incoming, PromptAck, RpcClient, SessionState, SpawnOptions};
 use omgui_util_api::error::fail;
 use omgui_util_api::error::{Errc, Error, Result};
@@ -24,19 +24,17 @@ const INHERITED_SESSION_ENV: &[&str] = &["PI_SESSION_FILE", "PI_SESSION_ID", "PI
 const HISTORY_BUDGET_BYTES: usize = 8 << 20;
 const USAGE: &str = "usage: omgui-bridge omp-bridge --state-dir DIR [--cwd DIR] [--omp PATH] [--tools a,b,...] [--config FILE]...";
 
-struct Dumped {
-    name: String,
-    description: String,
-    schema: Value,
-}
-
 fn rpc_failed(e: impl std::fmt::Display) -> Error {
     omgui_util_api::error::err(Errc::Protocol, format!("omp: {e}"))
 }
 
 pub struct OmpExecutor {
+    tools: Vec<ToolSpec>,
+    _bridge: Arc<Bridge>,
+}
+
+struct Bridge {
     session: Arc<Mutex<Session>>,
-    tools: Vec<Dumped>,
     _provider: ScriptedProvider,
 }
 
@@ -49,44 +47,34 @@ struct Session {
 
 impl OmpExecutor {
     pub async fn start(config: &OmpBridgeConfig) -> Result<Arc<Self>> {
-        let (session, provider, dumped) = launch(config, Some(&config.tools)).await?;
-        let tools = select_tools(dumped, &config.tools)?;
-        Ok(Arc::new(Self { session: Arc::new(Mutex::new(session)), tools, _provider: provider }))
-    }
-
-    pub fn tools(self: &Arc<Self>) -> Vec<ToolSpec> {
-        let spec = |tool: &Dumped| {
-            let (executor, name) = (self.clone(), tool.name.clone());
+        let (bridge, dumped) = launch(config, Some(&config.tools)).await?;
+        let tools = select_tools(&dumped, config.tools.iter().map(String::as_str), |name, description, schema| {
+            let (bridge, tool) = (bridge.clone(), name.to_owned());
             ToolSpec {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                input_schema: tool.schema.clone(),
+                name: name.to_owned(),
+                description: description.to_owned(),
+                input_schema: schema.clone(),
                 read_only: false,
-                destructive: MUTATING_TOOLS.contains(&tool.name.as_str()),
-                run: Arc::new(move |_: CallCtx, args: Value| {
-                    let (executor, name) = (executor.clone(), name.clone());
-                    async move {
-                        let Value::Object(args) = args else { return fail(Errc::InvalidArgument, "arguments must be a JSON object") };
-                        executor.call(&name, args).await
-                    }
-                    .boxed()
-                }),
+                destructive: MUTATING_TOOLS.contains(&name),
+                run: Arc::new(move |_, args| Self::call(bridge.clone(), tool.clone(), args).boxed()),
             }
-        };
-        self.tools.iter().map(spec).collect()
+        })?;
+        Ok(Arc::new(Self { tools, _bridge: bridge }))
     }
 
-    async fn call(&self, name: &str, arguments: Map<String, Value>) -> Result<ToolOutput> {
-        let mut session = self.session.clone().lock_owned().await;
-        let name = name.to_owned();
+    pub fn tools(self: &Arc<Self>) -> Vec<ToolSpec> { self.tools.clone() }
+
+    async fn call(bridge: Arc<Bridge>, name: String, args: Value) -> Result<ToolOutput> {
+        let Value::Object(arguments) = args else { return fail(Errc::InvalidArgument, "arguments must be a JSON object") };
+        let mut session = bridge.session.clone().lock_owned().await;
         detached(move |cancel| async move { session.run(&name, arguments, cancel).await }).await
     }
 }
 
 pub async fn list_omp_tools(config: &OmpBridgeConfig) -> Result<Vec<(String, String)>> {
-    let (_, _, dumped) = launch(config, None).await?;
-    let names: Vec<String> = dumped.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect();
-    Ok(select_tools(dumped, &names)?.into_iter().map(|tool| (tool.name, tool.description)).collect())
+    let (_, dumped) = launch(config, None).await?;
+    let names = dumped.iter().filter_map(|tool| tool["name"].as_str());
+    select_tools(&dumped, names, |name, description, _| (name.to_owned(), description.to_owned()))
 }
 
 pub async fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
@@ -104,7 +92,7 @@ pub async fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
     served.map_or_else(|error| { eprintln!("omgui-bridge omp-bridge: {error}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS)
 }
 
-async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(Session, ScriptedProvider, Vec<Value>)> {
+async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(Arc<Bridge>, Vec<Value>)> {
     let token = omgui_id::random_hex(16);
     let provider = ScriptedProvider::start(&token).await?;
     let agent_dir = config.state_dir.join("agent");
@@ -134,7 +122,8 @@ async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(S
     let (rpc, events) = RpcClient::spawn(options).await.map_err(rpc_failed)?;
     let mut state: SessionState = rpc.request(Command::GetState).await.map_err(rpc_failed)?;
     let Some(Value::Array(dumped)) = state.extra.remove("dumpTools") else { return fail(Errc::Protocol, "omp: get_state has no dumpTools") };
-    Ok((Session { rpc, events, calls: 0, history_bytes: 0 }, provider, dumped))
+    let session = Arc::new(Mutex::new(Session { rpc, events, calls: 0, history_bytes: 0 }));
+    Ok((Arc::new(Bridge { session, _provider: provider }), dumped))
 }
 
 impl Session {
@@ -168,15 +157,14 @@ impl Session {
                 }
                 incoming = self.events.recv() => match incoming {
                     Some(Incoming::Event(Event::ToolExecutionEnd { tool_call_id, result, is_error, .. })) if tool_call_id == call_id => {
-                        let out = tool_output(result.as_ref(), is_error);
-                        self.history_bytes += out.blocks.iter().map(|b| match b { OutputBlock::Text(t) => t.len(), OutputBlock::Image { data, .. } => data.len() }).sum::<usize>();
-                        output = Some(out);
+                        output = Some(tool_output(result, is_error, &mut self.history_bytes));
                     }
                     Some(Incoming::Event(Event::PromptResult { id: Some(done), status, error, .. })) if done == id => {
                         Errc::Cancelled.reject_if(aborted, "tool call cancelled")?;
-                        let status = format!("turn {}", format!("{status:?}").to_lowercase());
-                        let reason = error.map_or_else(|| status.clone(), |e| format!("{status}: {}", e.message));
-                        return output.ok_or_else(|| rejection.unwrap_or_else(|| not_run(reason)));
+                        return output.ok_or_else(|| rejection.unwrap_or_else(|| {
+                            let status = format!("turn {status:?}").to_lowercase();
+                            not_run(match error { Some(e) => format!("{status}: {}", e.message), None => status })
+                        }));
                     }
                     Some(Incoming::Exited { stderr, .. }) => return fail(Errc::Closed, format!("omp exited: {stderr}")),
                     None => return fail(Errc::Closed, "omp exited"),
@@ -187,21 +175,29 @@ impl Session {
     }
 }
 
-fn select_tools(dumped: Vec<Value>, wanted: &[String]) -> Result<Vec<Dumped>> {
+fn select_tools<'a, T>(dumped: &[Value], wanted: impl Iterator<Item = &'a str>, project: impl Fn(&str, &str, &Value) -> T) -> Result<Vec<T>> {
     let failed = |message: String| omgui_util_api::error::err(Errc::NotFound, message);
-    let pick = |name: &String| {
-        let tool = dumped.iter().find(|tool| tool["name"] == name.as_str()).ok_or_else(|| failed(format!("omp has no tool `{name}`")))?;
+    let mut tools = std::collections::HashMap::new();
+    for tool in dumped {
+        if let Some(name) = tool["name"].as_str() { tools.entry(name).or_insert(tool); }
+    }
+    wanted.map(|name| {
+        let tool = tools.get(name).ok_or_else(|| failed(format!("omp has no tool `{name}`")))?;
         let schema = tool.get("parameters").filter(|p| p.is_object()).ok_or_else(|| failed(format!("omp reported no schema for `{name}`")))?;
-        Ok(Dumped { name: name.clone(), description: tool["description"].as_str().unwrap_or_default().to_owned(), schema: schema.clone() })
-    };
-    wanted.iter().map(pick).collect()
+        Ok(project(name, tool["description"].as_str().unwrap_or_default(), schema))
+    }).collect()
 }
 
-fn tool_output(result: Option<&Value>, is_error: bool) -> ToolOutput {
-    let blocks = result.and_then(|r| r["content"].as_array()).map(Vec::as_slice).unwrap_or_default();
-    let blocks = blocks.iter().map(|block| {
+fn tool_output(mut result: Option<Value>, is_error: bool, history: &mut usize) -> ToolOutput {
+    let content = result.as_mut().and_then(|r| r.get_mut("content")?.as_array_mut());
+    let blocks = content.into_iter().flatten().map(|block| {
         let image = (block["type"] == "image").then(|| omgui_mcp::image(block["data"].as_str()?, block["mimeType"].as_str()?)).flatten();
-        image.unwrap_or_else(|| OutputBlock::Text(block["text"].as_str().map_or_else(|| block.to_string(), str::to_owned)))
+        let output = image.unwrap_or_else(|| OutputBlock::Text(match block.get_mut("text") {
+            Some(Value::String(text)) => std::mem::take(text),
+            _ => block.to_string(),
+        }));
+        *history += match &output { OutputBlock::Text(t) => t.len(), OutputBlock::Image { data, .. } => data.len() };
+        output
     });
     ToolOutput { blocks: blocks.collect(), is_error }
 }

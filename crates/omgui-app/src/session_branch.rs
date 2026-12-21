@@ -13,11 +13,10 @@ use crate::Application;
 
 impl Application {
     pub async fn fork(&self, id: &str, turn: Option<NodeId>, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        let source = match turn {
-            Some(turn) => self.library().through_turn(id, turn)?,
-            None => Arc::unwrap_or_clone(self.snapshot(id)?),
-        };
-        self.fork_source(&source, turn.map(|_| id), config).await
+        match turn {
+            Some(turn) => self.fork_source(&self.library().through_turn(id, turn)?, Some(id), config).await,
+            None => self.fork_source(self.snapshot(id)?.as_ref(), None, config).await,
+        }
     }
 
     pub(super) async fn fork_source(&self, source: &Dom, historical: Option<&str>, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
@@ -29,7 +28,7 @@ impl Application {
         branch_allowed(source, "fork")?;
         let adapter = self.require_adapter(harness)?.adapter;
         let id = config.session_id.clone();
-        let saved = (harness == "codex").then(|| crate::session_controls::launch_approval(&config)).flatten();
+        let saved = launch_from.and_then(|_| crate::session_controls::launch_approval(&config));
         self.launch_with(&id, async {
             self.stage_branch(harness, &mut config, false).await;
             self.stage_btw_events(harness, &mut config);

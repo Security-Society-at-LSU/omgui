@@ -13,7 +13,7 @@ async fn real_omp_rpc_smoke() {
 
     let executor = tokio::time::timeout(Duration::from_secs(90), OmpExecutor::start(&config))
         .await.expect("timed out starting OMP or fetching its tools").unwrap();
-    let session = executor.session.lock().await;
+    let session = executor._bridge.session.lock().await;
     let status = session.rpc.shutdown(Duration::from_secs(10)).await.expect("missing OMP exit status");
     assert!(status.success(), "OMP did not shut down cleanly: {status}");
     assert!(session.rpc.ready().offered_versions().contains(&2), "expected RPC v2: {:?}", session.rpc.ready());
@@ -36,9 +36,16 @@ fn args_round_trip_and_frames_parse() {
         assert_eq!(OmpBridgeConfig::parse(bad.iter().map(|a| (*a).to_owned())).unwrap_err().code, Errc::InvalidArgument);
     }
     let dumped = vec![json!({"name": "read", "description": "Read files", "parameters": {"type": "object"}}), json!({"name": "lsp"})];
-    assert!(select_tools(dumped.clone(), &["lsp".to_owned()]).is_err() && select_tools(dumped, &["x".to_owned()]).is_err());
+    for name in ["lsp", "x"] {
+        assert_eq!(select_tools(&dumped, [name].into_iter(), |_, _, _| ()).unwrap_err().code, Errc::NotFound);
+    }
+    let duplicates = [dumped[0].clone(), json!({"name": "read"})];
+    let descriptions = select_tools(&duplicates, ["read", "read"].into_iter(), |_, desc, _| desc.to_owned()).unwrap();
+    assert_eq!(descriptions, ["Read files", "Read files"]);
     let result = json!({"content": [{"type": "text", "text": "stale tag"}, {"type": "image", "data": "aGk=", "mimeType": "image/png"}]});
-    let out = tool_output(Some(&result), true);
+    let mut history = 0;
+    let out = tool_output(Some(result), true, &mut history);
+    assert_eq!(history, "stale tag".len() + "hi".len());
     assert!(out.is_error);
     assert_eq!(out.blocks, [OutputBlock::Text("stale tag".into()), OutputBlock::Image { mime: "image/png".into(), data: "hi".into() }]);
 }

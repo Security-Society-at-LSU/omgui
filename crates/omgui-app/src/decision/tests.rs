@@ -260,8 +260,8 @@ async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
 async fn abandonment_after_the_dispatch_boundary_does_not_retry() {
     let (_dir, app) = test_session();
     let (running, writer, id) = ask(&app, None).await;
-    let mut claim = app.claim_answer(SESSION, Some(&running), Some(&writer), id, reply(answer::ALLOW_ONCE)).unwrap();
-    let origin = claim.origin.clone();
+    let origin = app.decision_origin(SESSION, Some(&running), Some(&writer)).unwrap();
+    let mut claim = app.claim_on(SESSION, origin.clone(), id, Some(reply(answer::ALLOW_ONCE))).unwrap();
     assert_eq!(app.deny_for_plan(SESSION, &origin, id).await.unwrap_err().code, Errc::Busy);
     writer.with_dom(|dom| claim.begin_dispatch(dom, None)).unwrap();
     drop(claim);

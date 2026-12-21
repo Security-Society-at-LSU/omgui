@@ -12,7 +12,7 @@ use omgui_core_api::{Dom, JobKind, attr};
 use omgui_core_api::NodeId;
 use omgui_session::rewind;
 use omgui_util_api::{LockExt, time::now_ms};
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::error::{Errc, Result, err, fail};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::AbortHandle;
 
@@ -34,7 +34,11 @@ pub(crate) fn spawn_btw_observer(
             SessionEvent::BtwRecord(record) => {
                 store_btw(&mut btw.locked(), record, BtwSource::Stream);
             }
-            SessionEvent::BtwDelta { record_id, delta } => btw_delta(&mut btw.locked(), &record_id, &delta),
+            SessionEvent::BtwDelta { record_id, delta } => {
+                if let Some(record) = btw.locked().iter_mut().find(|r| r.id == record_id) {
+                    record.follow_ups.last_mut().map_or(&mut record.answer, |t| &mut t.answer).push_str(&delta);
+                }
+            }
             _ => {}
         };
         let mut history = std::pin::pin!(tokio::time::timeout(BTW_HISTORY_DEADLINE, running.btw_history()));
@@ -95,24 +99,30 @@ fn store_btw(list: &mut Vec<BtwRecord>, record: BtwRecord, source: BtwSource) ->
     slot
 }
 
-fn btw_delta(list: &mut [BtwRecord], id: &str, delta: &str) {
-    let Some(record) = list.iter_mut().find(|record| record.id == id) else {
-        return;
-    };
-    match record.follow_ups.last_mut() {
-        Some(turn) => turn.answer.push_str(delta),
-        None => record.answer.push_str(delta),
+fn interrupt_btw(list: &mut [BtwRecord]) {
+    for record in list {
+        let status = record.follow_ups.last_mut().map_or(&mut record.status, |t| &mut t.status);
+        if status == "running" { *status = "interrupted".into(); }
     }
 }
 
-fn interrupt_btw(list: &mut [BtwRecord]) {
-    for record in list {
-        match record.follow_ups.last_mut() {
-            Some(turn) if turn.status == "running" => turn.status = "interrupted".into(),
-            None if record.status == "running" => record.status = "interrupted".into(),
-            _ => {}
-        }
+enum JobAction { Stop, Detach }
+enum JobTarget { Inactive, Session, Delegate(String), Native(String) }
+
+fn job_target(dom: &Dom, id: NodeId, action: JobAction) -> Result<JobTarget> {
+    let job = dom.get(id).and_then(|job| job_kind(job).map(|kind| (job, kind)));
+    let (job, kind) = match action {
+        JobAction::Stop => job.ok_or_else(|| err(Errc::NotFound, "Job not found"))?,
+        JobAction::Detach => job.filter(|(_, kind)| *kind == JobKind::Subagent)
+            .ok_or_else(|| err(Errc::NotFound, "Subagent not found"))?,
+    };
+    if job_detached(job) || matches!(action, JobAction::Stop) && !can_stop_job(job) { return Ok(JobTarget::Inactive); }
+    if kind != JobKind::Subagent { return Ok(JobTarget::Session); }
+    if job.attr(attr::DELEGATED_ACCESS).is_some() {
+        return attr_of(job, attr::SESSION).map(|id| JobTarget::Delegate(id.to_owned()))
+            .ok_or_else(|| err(Errc::NotFound, "Delegated child session not found"));
     }
+    Ok(attr_of(job, attr::ID).map_or(JobTarget::Session, |id| JobTarget::Native(id.to_owned())))
 }
 
 impl Application {
@@ -132,20 +142,13 @@ impl Application {
 
     pub fn session_activity(&self, id: &str) -> Result<SessionActivitySnapshot> {
         let dom = self.snapshot(id)?;
-        let parent_live = self
-            .binding(id)
-            .is_some_and(|h| h.state() != SessionState::Closed);
+        let running = |id: &str| self.binding(id).filter(|h| h.state() != SessionState::Closed);
+        let parent_live = running(id).is_some();
         Ok(project_session_activity(id, &dom, parent_live, now_ms(), |child_id| {
-            let open_local =
-                self.library().live(child_id).is_some() && self.is_active_child(id, child_id);
-            let child_state = match self.binding(child_id) {
-                Some(h) if h.state() != SessionState::Closed => {
-                    if h.has_pending_input() || self.read_activity(child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) {
-                        ChildSessionState::Busy
-                    } else {
-                        ChildSessionState::Idle
-                    }
-                }
+            let open_local = self.library().live(child_id).is_some() && self.is_active_child(id, child_id);
+            let child_state = match running(child_id) {
+                Some(h) if h.has_pending_input() || self.read_activity(child_id, crate::delegation::sessions::dom_busy).unwrap_or(false) => ChildSessionState::Busy,
+                Some(_) => ChildSessionState::Idle,
                 _ if self.starting_delegation(child_id) => ChildSessionState::Starting,
                 _ => ChildSessionState::Asleep,
             };
@@ -154,47 +157,30 @@ impl Application {
     }
 
     pub async fn stop_session_job(&self, session_id: &str, node_id: u64) -> Result<()> {
-        let dom = self.snapshot(session_id)?;
-        let job = dom
-            .get(NodeId(node_id))
-            .filter(|node| job_kind(node).is_some())
-            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Job not found"))?;
-        if job_detached(job) || !can_stop_job(job) {
-            return Ok(());
-        }
-        if job_kind(job) == Some(JobKind::Subagent) {
-            if job.attr(attr::DELEGATED_ACCESS).is_some() {
-                let child_id = attr_of(job, attr::SESSION)
-                    .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Delegated child session not found"))?;
-                self.cancel_delegation(session_id, child_id);
-                return Ok(());
+        let target = self.read_activity(session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Stop))??;
+        match target {
+            JobTarget::Inactive => Ok(()),
+            JobTarget::Session => self.interrupt(session_id).await,
+            JobTarget::Delegate(child) => {
+                self.cancel_delegation(session_id, &child);
+                Ok(())
             }
-            if let Some(agent_id) = attr_of(job, attr::ID) {
-                let running = self
-                    .binding(session_id)
-                    .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, format!("Session {session_id} isn't running")))?;
-                let _ = running.cancel_subagent(agent_id).await?;
-                return Ok(());
-            }
+            JobTarget::Native(agent) => self.binding(session_id)
+                .ok_or_else(|| err(Errc::Closed, format!("Session {session_id} isn't running")))?
+                .cancel_subagent(&agent).await.map(drop),
         }
-        self.interrupt(session_id).await
     }
 
     pub fn detach_session_agent(&self, session_id: &str, node_id: u64) -> Result<String> {
-        let dom = self.snapshot(session_id)?;
-        let job = dom
-            .get(NodeId(node_id))
-            .filter(|node| job_kind(node) == Some(JobKind::Subagent))
-            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Subagent not found"))?;
-        Errc::Conflict.reject_if(job.attr(attr::DELEGATED_ACCESS).is_none() || job_detached(job),
-            "This subagent cannot be detached")?;
-        let child_id = attr_of(job, attr::SESSION)
-            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Delegated child session not found"))?;
-        if !self.is_active_child(session_id, child_id) || self.library().live(child_id).is_none() {
+        let target = self.read_activity(session_id, |dom| job_target(dom, NodeId(node_id), JobAction::Detach))??;
+        let JobTarget::Delegate(child_id) = target else {
+            return fail(Errc::Conflict, "This subagent cannot be detached");
+        };
+        if !self.is_active_child(session_id, &child_id) || self.library().live(&child_id).is_none() {
             return fail(Errc::Conflict, "This subagent is no longer active");
         }
-        self.detach_delegation(session_id, child_id);
-        Ok(child_id.to_owned())
+        self.detach_delegation(session_id, &child_id);
+        Ok(child_id)
     }
 
     pub fn session_tree(
@@ -215,19 +201,20 @@ impl Application {
             collect_family_ids(&links, id)
         };
 
-        let mut infos = Vec::with_capacity(family.len());
-        for member_id in &family {
-            let entry = catalog.entry(member_id);
-            let needs_turns = member_id == id || parents_with_children.contains(member_id);
+        let count = family.len();
+        let mut infos = Vec::with_capacity(count);
+        for member_id in family {
+            let entry = catalog.entry(&member_id);
+            let needs_turns = member_id == id || parents_with_children.contains(&member_id);
             if entry.row.is_none() || (needs_turns && entry.turns.is_none()) {
-                let dom = match self.snapshot(member_id) {
+                let dom = match self.snapshot(&member_id) {
                     Ok(dom) => dom,
                     Err(error) if member_id == id => return Err(error),
                     Err(_) => continue,
                 };
-                if entry.row.is_none() { entry.project_snapshot(member_id, &dom); }
+                if entry.row.is_none() { entry.project_snapshot(&member_id, &dom); }
                 if needs_turns {
-                    entry.turns = self.library().turn_seqs_for(member_id, &dom).ok().map(|turns| {
+                    entry.turns = self.library().turn_seqs_for(&member_id, &dom).ok().map(|turns| {
                         turns.into_iter().map(|(node, seq)| TreeTurn {
                             node_id: node.0,
                             seq,
@@ -239,7 +226,7 @@ impl Application {
             let row = entry.row.as_ref().and_then(Option::as_ref);
             let lineage = entry.lineage.as_ref().expect("family member has lineage");
             infos.push(TreeSessionInfo {
-                id: member_id.clone(),
+                id: member_id,
                 parent: lineage.parent.clone(),
                 forked_at: lineage.forked_at,
                 title: row.map(|r| r.title.clone()).unwrap_or_default(),
@@ -250,9 +237,10 @@ impl Application {
         }
         drop(catalog);
 
-        if infos.len() != family.len() {
+        if infos.len() != count {
             let links = infos.iter().map(|info| (info.id.as_str(), (info.parent.as_deref(), info.forked_at))).collect();
             let (connected, _) = collect_family_ids(&links, id);
+            let connected: std::collections::HashSet<_> = connected.into_iter().collect();
             infos.retain(|info| connected.contains(&info.id));
         }
         Ok(project_session_tree(infos, id, harness_label))
@@ -335,12 +323,12 @@ impl Application {
         question: String,
         record_id: Option<String>,
     ) -> Result<BtwRecord> {
-        let question = question.trim().to_owned();
+        let question = question.trim();
         Errc::InvalidArgument.reject_if(question.is_empty(), "Enter a side question to ask")?;
         self.check_activity_recovery(id)?;
         let (running, btw) = self
             .bound_btw_handle(id)
-            .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, BTW_UNBOUND))?;
+            .ok_or_else(|| err(Errc::Closed, BTW_UNBOUND))?;
         if !self
             .adapter(running.harness())
             .is_some_and(|a| a.capabilities().has(Feature::SessionExtras))
@@ -349,14 +337,14 @@ impl Application {
         }
         Errc::Busy.reject_if(btw.locked().iter().any(BtwRecord::running),
             "A side question is already running")?;
-        let record = running.btw(question, record_id).await?;
+        let record = running.btw(question.to_owned(), record_id).await?;
         Ok(store_btw(&mut btw.locked(), record, BtwSource::Snapshot).clone())
     }
 
     pub async fn btw_cancel(&self, id: &str, record_id: Option<String>) -> Result<bool> {
         let (running, _) = self
             .bound_btw_handle(id)
-            .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")))?;
+            .ok_or_else(|| err(Errc::Closed, format!("Session {id} isn't running")))?;
         running.btw_cancel(record_id).await
     }
 }
@@ -483,15 +471,11 @@ mod tests {
         }
     }
 
-    fn test_app(dir: &std::path::Path) -> Application {
-        Application::open_local(dir.to_owned(), NodeKey([1; 32]), "test-node".into()).unwrap()
-    }
-
-    fn mock_app(state: &Arc<MockBtwState>) -> (tempfile::TempDir, Application) {
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path());
+    fn mock_app() -> (tempfile::TempDir, Application, Arc<MockBtwState>) {
+        let (dir, app) = Application::test_local("test-node");
+        let state = Arc::new(MockBtwState::default());
         app.register_adapter(Arc::new(MockBtw { state: state.clone() }), &["always-ask"]);
-        (dir, app)
+        (dir, app, state)
     }
 
     async fn launch(app: &Application, id: &str) -> Result<()> {
@@ -521,8 +505,7 @@ mod tests {
     fn recents_follow_user_messages_and_turn_endings_across_reloads() {
         use omgui_core_api::ElementKind;
 
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path());
+        let (dir, app) = Application::test_local("test-node");
         let chat = |id: &str| {
             let journal = app.library().store().create(id).unwrap();
             let mut dom = Dom::new();
@@ -565,13 +548,13 @@ mod tests {
         write_b(Draft::set(b, attr::ENDED, 60_i64), 60);
         assert_newest(&app, "b", 60);
         drop((write_a, write_b, app));
-        assert_newest(&test_app(dir.path()), "b", 60);
+        let reopened = Application::open_local(dir.path().into(), NodeKey([1; 32]), "test-node".into()).unwrap();
+        assert_newest(&reopened, "b", 60);
     }
 
     #[test]
     fn cached_rows_and_snapshots_follow_external_append_rewrite_and_damage() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path());
+        let (dir, app) = Application::test_local("test-node");
         let store = app.library().store();
         let journal = store.create("history").unwrap();
         let mut dom = Dom::new();
@@ -616,7 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_row_clears_working_when_binding_disappears_without_a_patch() {
-        let (_dir, app) = mock_app(&Arc::default());
+        let (_dir, app, _) = mock_app();
         launch(&app, "active").await.unwrap();
         let idle = app.list().unwrap().remove(0);
         assert!(idle.bound && !idle.working);
@@ -640,8 +623,7 @@ mod tests {
         use omgui_session_view::session_tree::SessionTreeRowKind;
         use omgui_core_api::ElementKind;
 
-        let dir = tempfile::tempdir().unwrap();
-        let app = test_app(dir.path());
+        let (_dir, app) = Application::test_local("test-node");
         let library = app.library();
         let parent = library.create("parent").unwrap();
         let root = parent.writer.commit(session_root("parent", "Parent")).unwrap();
@@ -677,8 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn completion_before_ask_continuation_keeps_event_stream_answer() {
-        let state = Arc::new(MockBtwState::default());
-        let (_dir, app) = mock_app(&state);
+        let (_dir, app, state) = mock_app();
         state.release_history.notify_one();
         launch(&app, "s1").await.unwrap();
 
@@ -706,8 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn btw_observer_drains_events_while_history_runs_and_merges() {
-        let state = Arc::new(MockBtwState::default());
-        let (_dir, app) = mock_app(&state);
+        let (_dir, app, state) = mock_app();
         let live = BtwRecord {
             id: "r-live".into(), question: "live".into(), status: "running".into(), updated_at: 1.0,
             ..Default::default()
@@ -767,9 +747,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_and_cancelled_launches_clear_starting_btw() {
-        let state = Arc::new(MockBtwState::default());
-        let (_dir, app) = mock_app(&state);
-        *state.fail_start.locked() = Some(omgui_util_api::error::err(Errc::Unsupported, "launch failed"));
+        let (_dir, app, state) = mock_app();
+        *state.fail_start.locked() = Some(err(Errc::Unsupported, "launch failed"));
         let err = launch(&app, "s-fail").await.unwrap_err();
         assert_eq!(err.code, Errc::Unsupported);
         assert!(
