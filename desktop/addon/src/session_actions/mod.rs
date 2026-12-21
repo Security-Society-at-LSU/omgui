@@ -22,9 +22,9 @@ use napi_derive::napi;
 use omgui_session::workspace::PromptDelivery;
 use omgui_harness_api::workspace::{PromptMode, QueuedDelivery};
 use omgui_harness_api::{DeliveryError, Prompt};
-use omgui_harness_runtime::SessionConfig;
+use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::SessionMode;
-use omgui_harness_runtime::registry::HarnessEnv;
+use omgui_harness_runtime::registry::{Harness, HarnessEnv};
 use omgui_projects::FileSettingsStore;
 use omgui_settings::app::ConfigStore;
 use crate::runtime::Lease;
@@ -172,6 +172,35 @@ async fn session_project_root(
     }).await
 }
 
+struct Harnesses<'a> {
+    app: Option<&'a omgui_app::Application>,
+    default: String,
+    executables: std::collections::BTreeMap<String, PathBuf>,
+}
+
+impl<'a> Harnesses<'a> {
+    fn load(data: &Path, app: Option<&'a omgui_app::Application>, include_paths: bool) -> Result<Self> {
+        let (mut default, executables) = if app.is_none() || include_paths {
+            let settings = ConfigStore::in_dir(data).load().operation("Load harness settings")?.harness;
+            (settings.default, settings.executables)
+        } else {
+            Default::default()
+        };
+        if let Some(app) = app {
+            default = app.refresh_harnesses().operation("Load harness settings")?;
+        }
+        Ok(Self { app, default, executables })
+    }
+
+    fn build(&self, entry: &Harness) -> Arc<dyn Adapter> {
+        (entry.build)(&HarnessEnv::default(), self.executables.get(entry.id).cloned())
+    }
+
+    fn adapter(&self, entry: &Harness) -> Arc<dyn Adapter> {
+        self.app.and_then(|app| app.adapter(entry.id)).unwrap_or_else(|| self.build(entry))
+    }
+}
+
 #[napi]
 async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
     let target = target.as_deref();
@@ -181,22 +210,14 @@ async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
     let only_omp2 = target == Some("omp2");
     let lease = Lease::acquire(data_dir).await?;
     let (default, adapters) = blocking(move || {
-        let (default, mut adapters): (_, Vec<_>) = if let Some(app) = lease.application() {
-            let default = app.refresh_harnesses().operation("Load harness settings")?;
-            (default, omgui_app::HARNESSES.entries.iter()
-                .filter(|entry| !only_omp2 || entry.id == "omp2")
-                .filter_map(|entry| app.adapter(entry.id))
-                .collect())
-        } else {
-            let settings = ConfigStore::in_dir(lease.data_dir()).load()
-                .operation("Load harness settings")?.harness;
-            let env = HarnessEnv::default();
-            (settings.default, omgui_app::HARNESSES.entries.iter()
-                .filter(|entry| !only_omp2 || entry.id == "omp2")
-                .map(|entry| {
-                    (entry.build)(&env, settings.executables.get(entry.id).cloned())
-                }).collect())
-        };
+        let sources = Harnesses::load(lease.data_dir(), lease.application().map(AsRef::as_ref), false)?;
+        let mut adapters: Vec<_> = omgui_app::HARNESSES.entries.iter()
+            .filter(|entry| !only_omp2 || entry.id == "omp2")
+            .filter_map(|entry| match sources.app {
+                Some(app) => app.adapter(entry.id),
+                None => Some(sources.build(entry)),
+            }).collect();
+        let default = sources.default;
         if !only_omp2
             && let Some(index) = adapters.iter().position(|adapter| adapter.harness() == default)
         {
@@ -293,7 +314,7 @@ async fn reconnect_session(data_dir: String, id: String) -> Result<()> {
     validate_session_id(&id)?;
     let lease = Lease::acquire(data_dir).await?;
     let _projects = lease.lock_projects().await;
-    launch::resume(&lease, &id, SessionConfig::default()).await
+    launch::resume(&lease, &id).await
 }
 
 #[napi(object)]
@@ -379,7 +400,7 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
             if matches!(mode, Some(PromptMode::Steer { .. })) {
                 return reject("There is no active turn to steer. Use Send or Queue instead.".into());
             }
-            if let Err(error) = launch::resume(&lease, &id, SessionConfig::default()).await {
+            if let Err(error) = launch::resume(&lease, &id).await {
                 return reject(error.reason);
             }
         }

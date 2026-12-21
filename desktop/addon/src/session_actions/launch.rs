@@ -35,7 +35,7 @@ pub(super) async fn start(lease: &Lease, app: &AppHandle, harness: &str, config:
         .map(drop).operation("Start session")
 }
 
-pub(crate) async fn resume(lease: &Lease, id: &str, config: SessionConfig) -> Result<()> {
+pub(super) async fn resume(lease: &Lease, id: &str) -> Result<()> {
     let app = lease.load().await?;
     let target = blocking({
         let id = id.to_owned();
@@ -53,7 +53,7 @@ pub(crate) async fn resume(lease: &Lease, id: &str, config: SessionConfig) -> Re
         Some((harness, _, _)) => installation(lease, harness).await?,
         None => None,
     };
-    launch(managed, config, |mut config| async move {
+    launch(managed, SessionConfig::default(), |mut config| async move {
         let tools = if let Some((harness, project, false)) = target {
             config.session_id = id.to_owned();
             config.project = project;

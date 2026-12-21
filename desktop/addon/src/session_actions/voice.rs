@@ -7,7 +7,7 @@ use std::time::Duration;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_harness_api::{AudioCommand, AudioEvent, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
-use omgui_harness_runtime::{HarnessSession, SessionConfig};
+use omgui_harness_runtime::HarnessSession;
 use omgui_core_api::{ElementKind, attr};
 use omgui_harness_runtime::registry::HarnessEnv;
 use omgui_util_api::LockExt;
@@ -48,17 +48,26 @@ struct VoiceStatus {
     turns: Vec<Turn>,
     error: Option<String>,
     #[serde(skip)]
-    finalized: BTreeSet<(u64, Role)>,
+    finalized: BTreeSet<(u64, LiveRole)>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Phase { #[default] Connecting, Listening, Working, Speaking, Muted, Error, Stopping, Ended }
+enum Phase {
+    Stopping,
+    Ended,
+    #[serde(untagged)]
+    Live(LivePhase),
+}
+
+impl Default for Phase {
+    fn default() -> Self { Self::Live(LivePhase::Connecting) }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Turn {
-    role: Role,
+    role: LiveRole,
     #[serde(serialize_with = "serialize_turn")]
     turn: u64,
     text: String,
@@ -69,22 +78,17 @@ fn serialize_turn<S: serde::Serializer>(turn: &u64, serializer: S) -> std::resul
     serializer.collect_str(turn)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Role { User, Assistant }
-
 impl VoiceStatus {
+    fn connected(&mut self, voice: String, sdp_answer: Option<String>) {
+        self.started = true;
+        self.voice = Some(voice);
+        self.sdp_answer = sdp_answer;
+    }
+
     fn update(&mut self, event: AudioEvent) {
         match event {
             AudioEvent::LivePhase { phase } => {
-                self.phase = match phase {
-                    LivePhase::Connecting => Phase::Connecting,
-                    LivePhase::Listening => Phase::Listening,
-                    LivePhase::Working => Phase::Working,
-                    LivePhase::Speaking => Phase::Speaking,
-                    LivePhase::Muted => Phase::Muted,
-                    LivePhase::Error => Phase::Error,
-                };
+                self.phase = Phase::Live(phase);
                 match phase {
                     LivePhase::Listening => self.muted = false,
                     LivePhase::Muted => self.muted = true,
@@ -101,7 +105,6 @@ impl VoiceStatus {
     }
 
     fn transcript(&mut self, role: LiveRole, turn: u64, mut text: String, is_final: bool) {
-        let role = match role { LiveRole::User => Role::User, LiveRole::Assistant => Role::Assistant };
         self.started = true;
         if self.finalized.contains(&(turn, role)) { return }
         text.truncate(text.floor_char_boundary(8_192));
@@ -239,7 +242,7 @@ async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(AppHandle, Arc
                 return Err(Error::from_reason("Live voice is unavailable for this local session"));
             }
             if *capture.control.borrow() != Control::Running { return Ok(None) }
-            crate::session_actions::launch::resume(lease, id, SessionConfig::default()).await?;
+            super::launch::resume(lease, id).await?;
             app.binding(id).ok_or_else(|| Error::from_reason("The session has closed"))?
         }
     };
@@ -275,15 +278,8 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
                 reply = None;
                 let mut status = capture.status.locked();
                 match response {
-                    Ok(AudioResponse::LiveStarted { voice }) if status.voice.is_none() => {
-                        status.started = true;
-                        status.voice = Some(voice);
-                    }
-                    Ok(AudioResponse::LiveConnected { voice, sdp_answer }) if status.voice.is_none() => {
-                        status.started = true;
-                        status.voice = Some(voice);
-                        status.sdp_answer = Some(sdp_answer);
-                    }
+                    Ok(AudioResponse::LiveStarted { voice }) if status.voice.is_none() => status.connected(voice, None),
+                    Ok(AudioResponse::LiveConnected { voice, sdp_answer }) if status.voice.is_none() => status.connected(voice, Some(sdp_answer)),
                     Ok(AudioResponse::LiveMuted { muted }) if status.voice.is_some() => {
                         status.muted = muted;
                         status.mute_pending = false;
@@ -438,6 +434,7 @@ mod tests {
             r#"{"type":"live_transcript","role":"user","turn":10,"text":"rewritten","final":true}"#,
         ]);
         let projection = drained(&mut status);
+        assert_eq!(projection["phase"], "muted");
         assert_eq!(projection["muted"], true);
         assert_eq!(projection["input"], 1.0);
         assert_eq!(projection["output"], 0.25);
@@ -451,6 +448,7 @@ mod tests {
     #[test]
     fn drained_turns_are_not_resent_and_finals_stay_final_across_polls() {
         let mut status = VoiceStatus::default();
+        assert_eq!(drained(&mut status)["phase"], "connecting");
         let frame = |turn: u64, text: &str, is_final: bool| {
             format!(r#"{{"type":"live_transcript","role":"user","turn":{turn},"text":"{text}","final":{is_final}}}"#)
         };

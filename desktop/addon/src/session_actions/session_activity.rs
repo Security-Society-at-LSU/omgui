@@ -11,9 +11,8 @@ use omgui_app::Application;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, JobKind, attr};
 use omgui_core_api::NodeId;
-use omgui_harness_runtime::registry::{Harness, HarnessEnv};
-use super::sidebar_sessions::harness_label;
-use omgui_settings::app::ConfigStore;
+use omgui_harness_runtime::registry::Harness;
+use super::{Harnesses, sidebar_sessions::harness_label};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -68,7 +67,7 @@ struct HarnessDiagnostic {
     server_url: bool,
     is_default: bool,
     available: bool,
-    status: &'static str,
+    status: AvailabilityStatus,
     version: Option<String>,
     detail: Option<String>,
     executable: Option<String>,
@@ -81,17 +80,6 @@ struct HarnessDiagnostic {
 struct HarnessesOverview {
     default_id: String,
     harnesses: Vec<HarnessDiagnostic>,
-}
-
-fn availability_status_key(status: AvailabilityStatus) -> &'static str {
-    match status {
-        AvailabilityStatus::Ready => "ready",
-        AvailabilityStatus::NotInstalled => "notInstalled",
-        AvailabilityStatus::Unreachable => "unreachable",
-        AvailabilityStatus::Incompatible => "incompatible",
-        AvailabilityStatus::Failed => "failed",
-        AvailabilityStatus::Unknown => "unknown",
-    }
 }
 
 fn recovery_hint(entry: &Harness, availability: &Availability, omp_ready: bool) -> Option<String> {
@@ -125,44 +113,20 @@ fn recovery_hint(entry: &Harness, availability: &Availability, omp_ready: bool) 
 }
 
 async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
+    let data = lease.data_dir().to_owned();
     let app = lease.application().cloned();
-    let data_dir = lease.data_dir().to_owned();
     let (default_id, targets) = blocking(move || {
-        let settings = ConfigStore::in_dir(&data_dir)
-            .load().operation("Load harness settings")?
-            .harness;
-        let default_id = if let Some(app) = &app {
-            app.refresh_harnesses().operation("Load harness settings")?
-        } else {
-            settings.default.clone()
-        };
-        let env = HarnessEnv::default();
-        let targets: Vec<_> = omgui_app::HARNESSES.entries
-            .iter()
-            .map(|entry| {
-                let configured = settings.executables.get(entry.id).cloned();
-                let adapter = app
-                    .as_ref()
-                    .and_then(|loaded| loaded.adapter(entry.id))
-                    .unwrap_or_else(|| (entry.build)(&env, configured.clone()));
-                (entry, configured, adapter)
-            })
-            .collect();
-        Ok((default_id, targets))
-    })
-    .await?;
-
-    let probed = futures::future::join_all(targets.into_iter().map(
-        |(entry, configured, adapter)| async move {
-            let availability = adapter.availability().await;
-            (entry, configured, availability)
-        },
-    ))
-    .await;
-
-    let omp_ready = probed
-        .iter()
-        .any(|(entry, _, availability)| entry.id == "omp" && availability.is_ready());
+        let mut sources = Harnesses::load(&data, app.as_deref(), true)?;
+        let targets: Vec<_> = omgui_app::HARNESSES.entries.iter().map(|entry| {
+            let adapter = sources.adapter(entry);
+            (entry, sources.executables.remove(entry.id), adapter)
+        }).collect();
+        Ok((sources.default, targets))
+    }).await?;
+    let probed = futures::future::join_all(targets.into_iter().map(|(entry, configured, adapter)| async move {
+        (entry, configured, adapter.availability().await)
+    })).await;
+    let omp_ready = probed.iter().any(|(entry, _, availability)| entry.id == "omp" && availability.is_ready());
 
     let harnesses = probed.into_iter().map(|(entry, configured, availability)| HarnessDiagnostic {
         id: entry.id,
@@ -171,7 +135,7 @@ async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
         server_url: entry.traits.server_url,
         is_default: entry.id == default_id,
         available: availability.is_ready(),
-        status: availability_status_key(availability.status),
+        status: availability.status,
         recovery_hint: recovery_hint(entry, &availability, omp_ready),
         detail: availability.detail.filter(|d| Some(d) != availability.version.as_ref()),
         version: availability.version,
@@ -425,20 +389,9 @@ pub(crate) async fn harnesses_overview(data_dir: String) -> Result<String> {
 pub(crate) async fn harnesses_set_default(data_dir: String, id: String) -> Result<String> {
     let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
     let lease = Lease::acquire(data_dir.clone()).await?;
-    let data_for_probe = lease.data_dir().to_owned();
-    let app_for_probe = lease.application().cloned();
-    let adapter = blocking(move || {
-        if let Some(app) = &app_for_probe {
-            app.refresh_harnesses().operation("Load harness settings")?;
-            Ok(app.adapter(entry.id).unwrap_or_else(|| (entry.build)(&HarnessEnv::default(), None)))
-        } else {
-            let settings = ConfigStore::in_dir(&data_for_probe)
-                .load().operation("Load harness settings")?
-                .harness;
-            Ok((entry.build)(&HarnessEnv::default(), settings.executables.get(entry.id).cloned()))
-        }
-    })
-    .await?;
+    let data = lease.data_dir().to_owned();
+    let app = lease.application().cloned();
+    let adapter = blocking(move || Ok(Harnesses::load(&data, app.as_deref(), false)?.adapter(entry))).await?;
     let availability = adapter.availability().await;
     if !availability.is_ready() {
         return Err(Error::from_reason(format!("{} is unavailable", entry.label)));
@@ -485,6 +438,7 @@ mod tests {
     use omgui_core_api::writer::DomWriter;
     use super::*;
     use omgui_core_api::{Draft, ElementKind};
+    use omgui_napi::test_host::response;
 
     #[tokio::test]
     async fn reading_snapshots_does_not_initialize_missing_session_storage() {
@@ -515,8 +469,7 @@ mod tests {
         let peer = "peer:peer-a:shared";
         let err = session_timeline(data_dir.clone(), peer.to_owned(), None).await.unwrap_err();
         assert_eq!(err.status, napi::Status::InvalidArg);
-        let response = session_timeline(data_dir.clone(), "shared".into(), None).await.unwrap();
-        let response: Value = serde_json::from_str(&response).unwrap();
+        let response = response(session_timeline(data_dir.clone(), "shared".into(), None).await);
         assert_eq!(response["rows"][0]["kind"], "turn");
         assert_eq!(response["harness"], "omp");
         app.library().close("shared").unwrap();
@@ -538,12 +491,8 @@ mod tests {
         let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "shell")], "").unwrap();
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "inspect").unwrap();
         let fork_at = journal.writer.seq();
-        let read = |id: &'static str, after: Option<u64>| {
-            let data_dir = data_dir.clone();
-            async move {
-                let response = session_timeline(data_dir, id.into(), after.map(|n| n.to_string())).await.unwrap();
-                serde_json::from_str::<Value>(&response).unwrap()
-            }
+        let read = async |id: &str, after: Option<u64>| {
+            response(session_timeline(data_dir.clone(), id.into(), after.map(|n| n.to_string())).await)
         };
         let baseline = read("source", None).await;
         assert_eq!(baseline["rows"][0]["chat"], user.to_string());
@@ -621,6 +570,7 @@ mod tests {
         let codex = omgui_app::HARNESSES.find("codex").unwrap();
         let missing = Availability::unavailable(AvailabilityStatus::NotInstalled, "`codex` not found");
         assert!(recovery_hint(codex, &missing, true).unwrap().contains("Install the Codex CLI"));
+        assert_eq!(serde_json::to_value(missing.status).unwrap(), "notInstalled");
         let failed = Availability::unavailable(AvailabilityStatus::Failed, "bad");
         assert!(recovery_hint(codex, &failed, true).unwrap().contains("Update or reinstall"));
         let ready = Availability::ready(None, Some("1.0.0".into()));

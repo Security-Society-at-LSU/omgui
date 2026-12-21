@@ -31,7 +31,8 @@ impl omgui_napi::Resource for Slot {
     fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Shells }
 
     async fn shutdown(&self) -> napi::Result<()> {
-        self.close_all().await;
+        let open = std::mem::take(&mut self.shells.locked().open);
+        for shell in open.into_values() { shell.close().await; }
         Ok(())
     }
 }
@@ -45,25 +46,31 @@ struct Slot {
 #[derive(Default)]
 struct Shells {
     next: u64,
-    open: BTreeMap<u64, Arc<Entry>>,
+    open: BTreeMap<u64, Shell>,
 }
 
+struct Shell {
+    entry: Arc<Entry>,
+    task: JoinHandle<()>,
+}
+
+#[derive(Default)]
 struct Entry {
     host: String,
     output: Mutex<Output>,
     writer: AsyncMutex<Option<ShellWriter>>,
-    task: Mutex<Option<JoinHandle<()>>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default)]
 enum State {
+    #[default]
     Connecting,
     Running,
     Exited(Option<u32>),
     Failed(String),
 }
 
-#[derive(Debug)]
+#[derive(Default)]
 struct Output {
     state: State,
     bytes: VecDeque<u8>,
@@ -71,8 +78,6 @@ struct Output {
 }
 
 impl Output {
-    fn new() -> Self { Self { state: State::Connecting, bytes: VecDeque::new(), base: 0 } }
-
     fn end(&self) -> u64 { self.base + self.bytes.len() as u64 }
 
     fn push(&mut self, data: &[u8]) {
@@ -117,25 +122,22 @@ impl Entry {
         let mut output = self.output.locked();
         if !matches!(output.state, State::Exited(_) | State::Failed(_)) { output.state = state; }
     }
+}
 
-    async fn close(&self) {
-        if let Some(task) = self.task.locked().take() { task.abort(); }
-        if let Some(mut writer) = self.writer.lock().await.take() {
+impl Shell {
+    async fn close(self) {
+        self.task.abort();
+        if let Some(mut writer) = self.entry.writer.lock().await.take() {
             let _ = writer.close().await;
         }
-        self.set(State::Exited(None));
+        self.entry.set(State::Exited(None));
     }
 }
 
 impl Slot {
-    pub(crate) async fn close_all(&self) {
-        let open = std::mem::take(&mut self.shells.locked().open);
-        for entry in open.into_values() { entry.close().await; }
-    }
-
     fn get(&self, id: &str) -> Result<Arc<Entry>> {
         let id = parse_id(id)?;
-        self.shells.locked().open.get(&id).cloned().ok_or_else(|| Error::from_reason("This remote shell is closed"))
+        self.shells.locked().open.get(&id).map(|shell| shell.entry.clone()).ok_or_else(|| Error::from_reason("This remote shell is closed"))
     }
 }
 
@@ -162,13 +164,12 @@ async fn refresh_hosts(lease: &Lease, force: bool) -> Result<()> {
     }).await
 }
 
-fn state_json(entry: &Entry) -> Value {
-    let output = entry.output.locked();
-    let (state, message) = match &output.state {
+fn state_json(host: &str, state: &State) -> Value {
+    let (state, message) = match state {
         State::Connecting => ("connecting", None),
         State::Running => ("running", None),
-        State::Exited(Some(code)) => ("exited", Some(format!("The shell on {} exited with code {code}.", entry.host))),
-        State::Exited(None) => ("exited", Some(format!("The shell on {} closed.", entry.host))),
+        State::Exited(Some(code)) => ("exited", Some(format!("The shell on {host} exited with code {code}."))),
+        State::Exited(None) => ("exited", Some(format!("The shell on {host} closed."))),
         State::Failed(error) => ("failed", Some(error.clone())),
     };
     json!({ "state": state, "message": message })
@@ -203,8 +204,9 @@ async fn remote_shell_state(data_dir: String) -> Result<String> {
     let problems = slot.hosts.locked().as_ref().filter(|(cached, _)| cached == &configured)
         .map_or_else(Vec::new, |(_, problems)| problems.clone());
     let hosts: Vec<_> = configured.into_keys().collect();
-    let shells: Vec<Value> = slot.shells.locked().open.iter().map(|(id, entry)| {
-        let mut row = state_json(entry);
+    let shells: Vec<Value> = slot.shells.locked().open.iter().map(|(id, shell)| {
+        let entry = &shell.entry;
+        let mut row = state_json(&entry.host, &entry.output.locked().state);
         row["id"] = Value::String(id.to_string());
         row["host"] = Value::String(entry.host.clone());
         row
@@ -224,18 +226,12 @@ async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
             return Err(invalid("Choose a configured remote host"));
         }
     }
-    let entry = Arc::new(Entry { host: host.clone(), output: Mutex::new(Output::new()), writer: AsyncMutex::new(None), task: Mutex::new(None) });
-    let id = {
-        let slot = lease.state().resource::<Slot>();
-        let mut shells = slot.shells.locked();
-        if shells.open.len() >= MAX_SHELLS {
-            return Err(Error::from_reason("Close a remote shell before opening another"));
-        }
-        shells.next += 1;
-        let id = shells.next;
-        shells.open.insert(id, Arc::clone(&entry));
-        id
-    };
+    let slot = lease.state().resource::<Slot>();
+    let mut shells = slot.shells.locked();
+    if shells.open.len() >= MAX_SHELLS {
+        return Err(Error::from_reason("Close a remote shell before opening another"));
+    }
+    let entry = Arc::new(Entry { host: host.clone(), ..Default::default() });
     let running = Arc::clone(&entry);
     let task = tokio::spawn(async move {
         let shell = match service.open_shell(&host, DEFAULT_COLS, DEFAULT_ROWS).await {
@@ -252,7 +248,9 @@ async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
             }
         }
     });
-    *entry.task.locked() = Some(task);
+    shells.next += 1;
+    let id = shells.next;
+    shells.open.insert(id, Shell { entry, task });
     Ok(id.to_string())
 }
 
@@ -261,8 +259,10 @@ async fn remote_shell_read(data_dir: String, id: String, cursor: i64) -> Result<
     let lease = Lease::acquire(data_dir).await?;
     let entry = lease.state().resource::<Slot>().get(&id)?;
     let cursor = u64::try_from(cursor).map_err(|_| invalid("Invalid remote shell cursor"))?;
-    let (output, next, truncated) = entry.output.locked().read(cursor);
-    let mut row = state_json(&entry);
+    let (mut row, (output, next, truncated)) = {
+        let output = entry.output.locked();
+        (state_json(&entry.host, &output.state), output.read(cursor))
+    };
     row["output"] = Value::String(output);
     row["cursor"] = json!(next);
     row["truncated"] = Value::Bool(truncated);
@@ -313,15 +313,14 @@ mod tests {
         with_workspace(async |dir| {
             install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
             let id = (1_u64 << 53) + 1;
-            let mut output = Output::new();
+            let mut output = Output::default();
             output.push("first\nlast é\n".as_bytes());
             output.state = State::Exited(Some(17));
-            let entry = Entry {
-                host: "build".into(), output: Mutex::new(output),
-                writer: AsyncMutex::new(None), task: Mutex::new(None),
-            };
+            let entry = Arc::new(Entry { host: "build".into(), output: Mutex::new(output), ..Default::default() });
+            let (mut stop, pending) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move { let _ = pending.await; });
             let lease = Lease::acquire(dir.into()).await.unwrap();
-            lease.state().resource::<Slot>().shells.locked().open.insert(id, Arc::new(entry));
+            lease.state().resource::<Slot>().shells.locked().open.insert(id, Shell { entry, task });
             drop(lease);
 
             let state = response(remote_shell_state(dir.into()).await);
@@ -342,6 +341,7 @@ mod tests {
             assert_eq!(error.status, napi::Status::InvalidArg);
 
             remote_shell_close(dir.into(), id.into()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), stop.closed()).await.expect("shell reader was cancelled");
             assert_eq!(response(remote_shell_state(dir.into()).await)["shells"], json!([]));
             assert!(remote_shell_read(dir.into(), id.into(), 0).await.unwrap_err().reason.contains("closed"));
             let error = remote_shell_answer_host_key(dir.into(), "1".into(), true).await.unwrap_err();
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn scrollback_is_bounded_and_reports_dropped_output() {
-        let mut output = Output::new();
+        let mut output = Output::default();
         output.push(b"hello ");
         let (text, cursor, truncated) = output.read(0);
         assert_eq!((text.as_str(), cursor, truncated), ("hello ", 6, false));
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn reads_stop_before_a_split_character() {
-        let mut output = Output::new();
+        let mut output = Output::default();
         let snowman = "☃".as_bytes();
         output.push(&[b'a', snowman[0], snowman[1]]);
         let (text, cursor, _) = output.read(0);

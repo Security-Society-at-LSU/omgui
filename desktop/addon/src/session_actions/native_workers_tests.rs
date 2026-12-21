@@ -23,6 +23,16 @@ fn application(d: &Path, executable: &Path) -> Application {
     app
 }
 
+fn lead(cwd: PathBuf, model: Option<String>) -> SessionConfig {
+    SessionConfig {
+        session_id: "lead".into(),
+        cwd,
+        model,
+        approval_mode: Some("yolo".into()),
+        ..Default::default()
+    }
+}
+
 fn graph(app: &Application, source: &str) -> (Boards, RunStore, String) {
     let data = app.data_dir().join("extensions/jam");
     let boards = Boards::open(data.join("boards")).unwrap();
@@ -64,18 +74,7 @@ async fn siblings_report_under_distinct_members_and_fan_out_once() {
     let _stop = Stop;
     let app = application(d, &wrapper);
     app.ensure_interop_host().await.unwrap();
-    app.start(
-        "omp",
-        SessionConfig {
-            session_id: "lead".into(),
-            cwd: work,
-            model: Some(model.clone()),
-            approval_mode: Some("yolo".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    app.start("omp", lead(work, Some(model.clone()))).await.unwrap();
     let root = "lead".to_owned();
     let start = Instant::now();
     let launches = || {
@@ -207,9 +206,7 @@ exit 1
 "#).unwrap();
     std::fs::write(d.join("version"), "omp/19.4.4\n").unwrap();
     let app = application(d, omp.executable());
-    tokio::time::timeout(Duration::from_secs(6), app.start("omp", SessionConfig {
-        session_id: "lead".into(), cwd: d.to_owned(), approval_mode: Some("yolo".into()), ..Default::default()
-    })).await.unwrap_or_else(|_| {
+    tokio::time::timeout(Duration::from_secs(6), app.start("omp", lead(d.to_owned(), None))).await.unwrap_or_else(|_| {
         let frames = omp.received();
         panic!("fake OMP lead did not start after {:?}", frames.iter().map(|frame| frame["type"].as_str()).collect::<Vec<_>>());
     }).unwrap();
