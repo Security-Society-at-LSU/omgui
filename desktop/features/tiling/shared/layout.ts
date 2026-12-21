@@ -2,6 +2,9 @@ import {
   type LayoutState, type Tree, type Pane, type Tile, type Split, type HiddenPane, resolveTileId, isTile,
   type Placement, MAX_LAYOUT_TILES, builtinKind,
 } from './api';
+import {isValidProfileSlug} from '../../profiles/shared/api';
+
+export type StoredLayout = LayoutState & {profile?: {slug: string; dirty: boolean}};
 
 export const MIN_RATIO = 0.05;
 export const MAX_RATIO = 0.95;
@@ -175,8 +178,8 @@ export function validMinimum(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 65535;
 }
 
-export function readLayout(raw: unknown, repair: boolean, restoreComposer = false): LayoutState | null {
-  if (!hasKeys(raw, ['root', 'focus', 'locked', 'maximized'], 'hidden', 'minimums')) return null;
+export function readLayout(raw: unknown, repair: boolean, restoreComposer = false): StoredLayout | null {
+  if (!hasKeys(raw, ['root', 'focus', 'locked', 'maximized'], 'hidden', 'minimums', 'profile')) return null;
   const {focus, locked, maximized} = raw;
   if (!isId(focus) || typeof locked !== 'boolean' || (maximized !== null && !isId(maximized))) return null;
   const ctx: ReadContext = {
@@ -197,7 +200,12 @@ export function readLayout(raw: unknown, repair: boolean, restoreComposer = fals
   const root = rootResult.tree;
   if (!root) return null;
   const resolvedMaximized = maximized !== null && findNode(root, maximized)?.type === 'pane' ? maximized : null;
-  const state: LayoutState = {root, focus: ctx.focus, locked, maximized: resolvedMaximized};
+  const state: StoredLayout = {root, focus: ctx.focus, locked, maximized: resolvedMaximized};
+  if (Object.hasOwn(raw, 'profile')) {
+    const {profile} = raw;
+    if (!hasKeys(profile, ['slug', 'dirty']) || !isValidProfileSlug(profile.slug) || typeof profile.dirty !== 'boolean') return null;
+    state.profile = {slug: profile.slug, dirty: profile.dirty};
+  }
   if (Object.hasOwn(raw, 'hidden')) {
     if (!Array.isArray(raw.hidden) || raw.hidden.length > MAX_LAYOUT_TILES - (repair ? 0 : ctx.tiles.size)) return null;
     state.hidden = [];
@@ -222,6 +230,6 @@ export function readLayout(raw: unknown, repair: boolean, restoreComposer = fals
   return state;
 }
 
-export function decodeLayout(raw: unknown): LayoutState {
+export function decodeLayout(raw: unknown): StoredLayout {
   return readLayout(raw, true) ?? defaultLayout();
 }

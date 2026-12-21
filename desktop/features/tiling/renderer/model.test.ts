@@ -4,10 +4,10 @@ import '../../../app/composition/extensions';
 import type {ProfileLayout} from '../../profiles/shared/api';
 import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinTile, LEGACY_TILE_IDS, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES} from '../shared/layout';
-import {parseLayout} from '../shared/wiring';
+import {parseLayout, parseSavedLayout} from '../shared/wiring';
 import {tileMetadata, describeTile, tileScope} from './catalog';
-import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, updateLayout, visibleTiles, type LayoutAction} from './model';
-import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile} from './profileLayout';
+import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileLifecycle, updateLayout, visibleTiles, type LayoutAction} from './model';
+import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile, restoreLayoutSnapshot, storedLayout} from './profileLayout';
 
 test('visible tiles include detached tabs even when their pane shows a different tab', () => {
   const files: Pane = {type: 'pane', id: 'a', active: 'files', tabs: ['files', 'btw']};
@@ -17,6 +17,67 @@ test('visible tiles include detached tabs even when their pane shows a different
   assert.deepEqual([...visibleTiles(panes, files, false, ['files'])], ['files']);
   assert.deepEqual([...visibleTiles(panes, files, true, [])], ['chat']);
   assert.deepEqual([...visibleTiles(panes, undefined, true, ['btw'])], ['btw', 'chat']);
+});
+
+test('hidden terminals keep their first-visit order and copies retire after their final placement', () => {
+  const pane: Pane = {type: 'pane', id: 'main', active: 'terminal', tabs: ['terminal', 'terminal#2', 'files']};
+  const first = tileLifecycle({panes: [pane]});
+  assert.deepEqual([...first.attachments], [['terminal', 'pane']]);
+  const second = tileLifecycle({panes: [{...pane, active: 'terminal#2'}], mounted: first.attachments});
+  assert.equal(second.canClose, true);
+  assert.deepEqual(second.portals, ['terminal', 'terminal#2']);
+  assert.equal(second.attachments.get('terminal'), 'hidden');
+
+  const chat: Pane = {type: 'pane', id: 'chat', active: 'chat', tabs: ['chat']};
+  const hidden = tileLifecycle({panes: [chat], hidden: [pane], mounted: second.attachments});
+  assert.equal(hidden.canClose, false);
+  assert.deepEqual(hidden.portals, ['terminal', 'terminal#2', 'chat']);
+  assert.equal(hidden.attachments.get('terminal#2'), 'hidden');
+  assert.equal(hidden.attachments.has('files'), false);
+  const closed = tileLifecycle({panes: [chat], mounted: hidden.attachments});
+  assert.deepEqual([...closed.attachments], [['terminal', 'hidden'], ['chat', 'pane']]);
+});
+
+test('detached windows win over maximized and compact panes without duplicating their portals', () => {
+  const pane: Pane = {type: 'pane', id: 'main', active: 'terminal#2', tabs: ['terminal#2', 'files']};
+  const windows = new Map<Tile, object>([['terminal#2', {}], ['files', {}]]);
+  const maximized = tileLifecycle({panes: [pane], maximized: pane, windows});
+  assert.deepEqual([...maximized.attachments], [['terminal#2', 'window'], ['files', 'window']]);
+  assert.deepEqual(maximized.portals, ['terminal#2', 'files']);
+  const compact = tileLifecycle({panes: [pane], maximized: pane, compact: true, windows, mounted: maximized.attachments});
+  assert.deepEqual([...compact.visible], ['terminal#2', 'files', 'chat']);
+  assert.equal(compact.placed.has('chat'), false);
+  assert.equal(compact.attachments.get('chat'), 'pane');
+  const detached = tileLifecycle({panes: [], windows, mounted: compact.attachments});
+  assert.equal(detached.attachments.get('terminal#2'), 'window');
+  assert.equal(detached.portals.filter(tile => tile === 'terminal#2').length, 1);
+  const closed = tileLifecycle({panes: [], mounted: detached.attachments});
+  assert.equal(closed.attachments.has('terminal#2'), false);
+  assert.equal(closed.portals.includes('terminal#2'), false);
+  const redocked = tileLifecycle({panes: [pane], mounted: compact.attachments});
+  assert.equal(redocked.hostsChanged, false);
+  assert.deepEqual([...redocked.attachments], [['terminal#2', 'pane'], ['files', 'hidden'], ['chat', 'hidden']]);
+});
+
+test('a discarded render cannot register visits or remove the current user host', () => {
+  const tile = 'user:status:00000000-0000-0000-0000-000000000001';
+  const pane: Pane = {type: 'pane', id: 'main', active: tile, tabs: [tile, 'files']};
+  const current = tileLifecycle({panes: [pane]});
+  assert.equal(current.instanceIds.get(tile), 'status');
+  assert.deepEqual(current.portals, [tile]);
+  const abandoned = tileLifecycle({
+    panes: [{...pane, active: 'files', tabs: ['files']}],
+    mounted: current.attachments,
+  });
+  assert.equal(abandoned.hostsChanged, true);
+  assert.deepEqual([...abandoned.attachments], [['files', 'pane']]);
+  assert.deepEqual([...current.attachments], [[tile, 'pane']]);
+  const compact = tileLifecycle({panes: [pane], compact: true, mounted: current.attachments});
+  assert.deepEqual([...compact.attachments], [[tile, 'hidden'], ['chat', 'pane']]);
+  assert.deepEqual(compact.portals, ['chat']);
+  const restored = tileLifecycle({panes: [pane], mounted: compact.attachments});
+  assert.equal(restored.hostsChanged, false);
+  assert.deepEqual(restored.portals, ['chat', tile]);
 });
 
 function pane(tree: Tree): Pane {
@@ -726,6 +787,23 @@ test('adjacentPaneInDirection navigates split geometry without wrapping', () => 
   assert.equal(adjacentPaneInDirection(asymmetric, 'br', 'up'), 'tr');
 });
 
+test('directional focus prefers adjacent panes, then breaks near ties by center and position', () => {
+  const row = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'terminal', zone: 'right'});
+  const middle = reducer(row, {type: 'move', pane: 'chat', tile: 'files', zone: 'bottom'});
+  assert.equal(adjacentPaneInDirection(middle.root, 'sidebar', 'right'), 'chat');
+  const stacked = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'files', zone: 'bottom'});
+  const root = split(stacked.root);
+  const right = split(root.second);
+  const nearTie = {...root, second: {...right, ratio: 0.5 - 1e-10}};
+  assert.equal(adjacentPaneInDirection(nearTie, 'sidebar', 'right'), 'chat');
+  const transposed: Tree = {...nearTie, axis: 'column', second: {...nearTie.second, axis: 'row'}};
+  assert.equal(adjacentPaneInDirection(transposed, 'sidebar', 'down'), 'chat');
+
+  const grid = split(reducer(stacked, {type: 'move', pane: 'sidebar', tile: 'btw', zone: 'top'}).root);
+  const offset = {...grid, first: {...split(grid.first), ratio: 0.25}, second: {...right, ratio: 0.625}};
+  assert.equal(adjacentPaneInDirection(offset, 'sidebar', 'right'), right.second.id);
+});
+
 function uuid(n: number): string {
   return `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 }
@@ -807,43 +885,71 @@ test('revealing a docked tile never overwrites unsupported profile tabs or detac
     main: {tabs: ['chat', 'future.view', 'btw'], active: 0},
     hidden: [], windows: [{tab: 'files', width: 900, height: 700}],
   });
-  assert.equal(profileLayoutForSave(undefined), undefined);
+  assert.equal(profileLayoutForSave(undefined, 'work'), undefined);
   const revealed = updateLayout({layout, dirty: false}, {type: 'open', pane: layout.focus, tile: 'btw'});
   assert.equal(pane(revealed.layout.root).active, 'btw');
-  assert.equal(profileLayoutForSave(revealed), undefined);
+  assert.equal(profileLayoutForSave(revealed, 'work'), undefined);
   const locked = updateLayout(revealed, {type: 'lock'});
   const focused = updateLayout(locked, {type: 'open', tile: 'files'});
   assert.equal(pane(focused.layout.root).active, 'files');
-  assert.equal(profileLayoutForSave(focused), undefined);
+  assert.equal(profileLayoutForSave(focused, 'work'), undefined);
   assert.equal(updateLayout(focused, {type: 'open', tile: 'terminal'}), focused);
 });
 
 test('only structural changes are saved, and navigation after an edit keeps the edit', () => {
   const layout = reducer(defaultLayout(), {type: 'open', tile: 'btw'});
-  const dropped = updateLayout({layout, dirty: false}, {
+  const dropped = updateLayout({layout, dirty: false, profileSlug: 'work'}, {
     type: 'move', pane: 'chat', tile: 'chat', zone: 'center', before: 'btw',
   });
   assert.equal(pane(split(dropped.layout.root).second).active, 'chat');
-  assert.equal(profileLayoutForSave(dropped), undefined);
+  assert.equal(profileLayoutForSave(dropped, 'work'), undefined);
   const maximized = updateLayout(dropped, {type: 'maximize', pane: 'chat'});
   const revealed = updateLayout(maximized, {type: 'open', pane: 'chat', tile: 'sidebar'});
   assert.equal(revealed.layout.focus, 'sidebar');
   assert.equal(revealed.layout.maximized, null);
-  assert.equal(profileLayoutForSave(revealed), undefined);
+  assert.equal(profileLayoutForSave(revealed, 'work'), undefined);
   const added = updateLayout(revealed, {type: 'open', tile: 'files'});
   const selected = updateLayout(added, {type: 'select', pane: 'chat', tile: 'btw'});
-  assert.deepEqual(profileLayoutForSave(selected)?.main, {
+  assert.deepEqual(profileLayoutForSave(selected, 'work')?.main, {
     split: 'row', ratio: split(layout.root).ratio,
     a: {tabs: ['sidebar', 'files'], active: 1}, b: {tabs: ['chat', 'btw'], active: 1},
   });
+});
+
+test('reloading a structural edit retains the owner through focus changes and a profile round trip', () => {
+  const initial = {layout: defaultLayout(), dirty: false, profileSlug: 'work'};
+  const edited = updateLayout(initial, {type: 'resize', split: 'workspace', ratio: 0.4});
+  const saved = parseLayout(storedLayout(edited));
+  assert.ok(saved);
+  const restored = restoreLayoutSnapshot(parseSavedLayout(JSON.parse(JSON.stringify(saved))));
+  assert.deepEqual(restored, edited);
+  const focused = updateLayout(restored, {type: 'focus', pane: 'sidebar'});
+  assert.throws(() => profileLayoutForSave(focused, 'other'), /another profile/);
+  const profile = profileLayoutForSave(focused, 'work');
+  assert.ok(profile);
+  assert.equal(split(profileLayoutToElectronLayout(profile).root).ratio, 0.4);
+});
+
+test('viewing, fresh startup and legacy layouts never schedule a profile write after reload', () => {
+  const layout = reducer(defaultLayout(), {type: 'open', tile: 'files'});
+  const viewed = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'select', pane: 'chat', tile: 'chat'});
+  for (const raw of [storedLayout(viewed), layout, null]) {
+    const loaded = restoreLayoutSnapshot(parseSavedLayout(raw));
+    assert.equal(profileLayoutForSave(loaded, 'work'), undefined);
+    assert.deepEqual(loaded.layout, raw === null ? defaultLayout() : raw === layout ? layout : viewed.layout);
+  }
+  for (const profile of [{slug: '../bad', dirty: true}, {slug: 'work', dirty: 1}, {dirty: true}]) {
+    assert.equal(parseLayout({...layout, profile}), null);
+    assert.equal(profileLayoutForSave(restoreLayoutSnapshot({...layout, profile}), 'work'), undefined);
+  }
 });
 
 test('opening a hidden stack is a structural change and obeys the layout lock', () => {
   const layout = reducer(defaultLayout(), {type: 'hide', pane: 'sidebar'});
   const locked = updateLayout({layout, dirty: false}, {type: 'lock'});
   assert.equal(updateLayout(locked, {type: 'open', tile: 'sidebar'}), locked);
-  const restored = updateLayout({layout, dirty: false}, {type: 'open', tile: 'sidebar'});
-  assert.deepEqual(profileLayoutForSave(restored), electronLayoutToProfileLayout(defaultLayout()));
+  const restored = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'open', tile: 'sidebar'});
+  assert.deepEqual(profileLayoutForSave(restored, 'work'), electronLayoutToProfileLayout(defaultLayout()));
 });
 
 test('revealing Surfaces splits it beside Chat, selects it elsewhere, and opens plainly when locked or full', () => {

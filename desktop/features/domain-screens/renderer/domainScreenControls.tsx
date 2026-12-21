@@ -1,12 +1,8 @@
 import {client} from './client';
-import {useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent} from 'react';
+import {Button, Text} from '@astryxdesign/core';
 import type {ModelCatalog} from '../shared/api';
-import {useSlots} from './slots';
 
-export type SessionTarget = {session: string | null; harness: string | null; project?: string | null};
 let queuedCatalog: Promise<ModelCatalog> | undefined;
 function loadCatalog() {
   return queuedCatalog ??= Promise.resolve().then(() => {
@@ -15,11 +11,47 @@ function loadCatalog() {
   });
 }
 
-export function Screen({title, children, embedded = false, ref}: {
-  title: string; children: ReactNode; embedded?: boolean; ref?: RefObject<HTMLElement | null>;
-}) {
-  const body = <><Heading level={2}>{title}</Heading>{children}</>;
-  return embedded ? body : <VStack ref={ref} className="preferences-panel standalone-domain" gap={3} role="region" aria-label={title}>{body}</VStack>;
+type TextControl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+type TextKey<T> = {[K in keyof T]-?: string extends T[K] ? K : never}[keyof T];
+
+export function textFields<T extends object>(draft: T, update: (next: T) => void, disabled?: boolean) {
+  return <K extends TextKey<T>>(key: K) => ({
+    value: draft[key],
+    disabled,
+    onChange: (event: ChangeEvent<TextControl>) => update({...draft, [key]: event.currentTarget.value}),
+  });
+}
+
+export function defaultSelect(title: string, field: {value: string; onChange: (event: ChangeEvent<TextControl>) => void},
+  options: string[], label = (option: string) => option) {
+  const {value} = field;
+  return <label>{title}<select {...field}>
+    <option value="">Default</option>
+    {value && !options.includes(value) && <option value={value}>{value}</option>}
+    {options.map(option => <option key={option} value={option}>{label(option)}</option>)}
+  </select></label>;
+}
+
+export function useEditor<T extends {draft: object; revision?: string}>(initial: T, {busy = false, startOpen = false} = {}) {
+  const [selected, select] = useState<(T & {dirty?: boolean}) | undefined>(startOpen ? initial : undefined);
+  const editor = selected ?? initial;
+  const update = (patch: Partial<T['draft']>) => select({...editor, draft: {...editor.draft, ...patch}, dirty: true});
+  const field = textFields<T['draft']>(editor.draft, update, busy);
+  const stale = editor.revision !== initial.revision;
+  const resume = () => select({...editor, revision: initial.revision});
+  const submit = (save: () => void, invalid = false) => (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!busy && !stale && !invalid) save();
+  };
+  return {...editor, submit, open: !!selected, dirty: !!selected?.dirty, stale, resume, select, update, field, reset: () => select(undefined)};
+}
+
+export function action(label: string, onClick: () => void, isDisabled?: boolean, children?: string) {
+  return <Button size="sm" label={label} onClick={onClick} isDisabled={isDisabled}>{children}</Button>;
+}
+
+export function ghostAction(label: string, onClick: () => void, isDisabled?: boolean, children?: string) {
+  return <Button variant="ghost" size="sm" label={label} onClick={onClick} isDisabled={isDisabled}>{children}</Button>;
 }
 
 export function Feedback({error, notice}: {error?: string; notice?: string}) {
@@ -27,38 +59,28 @@ export function Feedback({error, notice}: {error?: string; notice?: string}) {
     {notice && <Text as="p" role="status">{notice}</Text>}</>;
 }
 
-export function ResourceStatus({error, reload, loading}: {error?: string; reload: () => void; loading: boolean}) {
-  if (error) return <><Feedback error={error} /><Button label="Retry" size="sm" onClick={reload} /></>;
-  return loading ? <Text as="p" role="status">Loading…</Text> : null;
+export function resourceStatus(...resources: {value: unknown; error?: string; reload: () => void}[]) {
+  const error = resources.find(item => item.error != null)?.error;
+  if (error) return <><Feedback error={error} />{action('Retry', () => {
+    for (const item of resources) if (item.error) item.reload();
+  })}</>;
+  return resources.some(item => !item.value) ? <Text as="p" role="status">Loading…</Text> : null;
 }
 
-export function useApplyModel({session, harness, project}: SessionTarget) {
-  const {applyModelChoice} = useSlots();
-  const [notice, setNotice] = useState<string>();
-  const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  useEffect(() => { setNotice(undefined); setError(undefined); }, [session, harness, project]);
-  return {
-    notice, error, busy, enabled: harness === 'omp',
-    async apply(kind: 'model' | 'role', value: string) {
-      if (harness !== 'omp' || busy) return;
-      setBusy(true);
-      setError(undefined);
-      setNotice(undefined);
-      try {
-        const warning = await applyModelChoice({session, harness, project: project ?? null}, {kind, value});
-        setNotice(warning ?? (session ? `Selected ${value} for the current session.` : `Selected ${value} for the next omp session.`));
-      } catch (cause) { setError(String(cause)); }
-      finally { setBusy(false); }
-    },
-  };
+export function useModelSuggestions(models?: {selector: string}[], roles?: ModelCatalog['roles']) {
+  const id = useId();
+  const suggestions = useMemo(() => <datalist id={id}>
+    {roles?.map(({role}) => <option key={`@${role}`} value={`@${role}`} />)}
+    {models?.map(({selector}) => <option key={selector} value={selector} />)}
+  </datalist>, [id, models, roles]);
+  return {id, suggestions};
 }
 
 export function ModelSelectors({value, placeholder, onChange}: {
-  value: string; placeholder: string; onChange: (value: string) => void;
+  value: string; placeholder: string; onChange: (event: ChangeEvent<HTMLInputElement>) => void;
 }) {
-  const id = useId();
   const [catalog, setCatalog] = useState<ModelCatalog>();
+  const {id, suggestions} = useModelSuggestions(catalog?.models, catalog?.roles);
   const requested = useRef(false);
   const openOnArrival = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
@@ -68,10 +90,6 @@ export function ModelSelectors({value, placeholder, onChange}: {
       input.showPicker();
     }
   }, [catalog]);
-  const suggestions = useMemo(() => <datalist id={id}>
-    {catalog?.roles.map(({role}) => <option key={`@${role}`} value={`@${role}`} />)}
-    {catalog?.models.map(({selector}) => <option key={selector} value={selector} />)}
-  </datalist>, [catalog, id]);
   return <>
     <label>Model selectors<input value={value} list={id} placeholder={placeholder}
       onFocus={() => {
@@ -83,14 +101,11 @@ export function ModelSelectors({value, placeholder, onChange}: {
         });
       }}
       onKeyDown={event => {
-        if (event.key === 'Enter') {
-          event.preventDefault();
-          return;
-        }
+        if (event.key === 'Enter') return event.preventDefault();
         openOnArrival.current = !catalog && !value && event.key === 'ArrowDown' ? event.currentTarget : null;
       }}
       onBlur={() => { openOnArrival.current = null; }}
-      onChange={event => onChange(event.currentTarget.value)} /></label>
+      onChange={onChange} /></label>
     {suggestions}
   </>;
 }

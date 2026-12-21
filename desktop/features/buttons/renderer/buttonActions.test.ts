@@ -4,7 +4,7 @@ import {type ButtonAction, type PreparedButton, type ProfileButton} from '../../
 import {createActionSession} from './actionSession';
 import {buttonCommand, buttonExtension} from './extension';
 import {
-  analyzePreparedButton, buttonEligibility, buttonShortcuts, executeMappedActions, mapButtonStep,
+  analyzePreparedButton, buttonEligibility, buttonShortcuts, editAction, executeMappedActions, mapButtonStep,
   type RendererActionHost,
 } from './buttonActions';
 
@@ -14,6 +14,15 @@ function button(id: string, label = id, keys: string | null = null): ProfileButt
     actions: [{kind: 'notify', value: 'run'}], legacy: null,
   };
 }
+
+test('action edits keep guards and omit keys and conditions that no longer apply', () => {
+  const initial = {kind: 'set', key: 'color.accent', value: 'blue', when: 'idle'} as const;
+  const always = editAction(initial, 'set', '');
+  assert.deepEqual(always, {kind: 'set', key: 'color.accent', value: 'blue'});
+  const notice = editAction(initial, 'notify');
+  assert.deepEqual(notice, {kind: 'notify', value: 'blue', when: 'idle'});
+  assert.deepEqual(editAction(notice, 'set', 'busy'), {...initial, key: '', when: 'busy'});
+});
 
 test('profile commands retain guarded JSON actions and cannot run legacy or removed buttons', async () => {
   const item = button('1-check', 'Check', 'primary+k');
@@ -250,6 +259,27 @@ test('shortcut binding mirrors the keymap: built-ins win, then the first button'
   assert.match(notices[1], /`builtin`: ctrl\+n is already New session/);
   assert.match(notices[2], /`invalid`: ctrl\+ is not a valid shortcut/);
   assert.deepEqual(buttonShortcuts([button('mac', 'Mac', 'primary+n')], 'darwin').bindings, []);
+});
+
+test('unavailable buttons report a reason without claiming their shortcut', () => {
+  const unavailable = button('unavailable', 'Unavailable', 'alt+f5');
+  unavailable.actions.push({kind: 'open', value: 'future.view'});
+  const {bindings, notices} = buttonShortcuts([unavailable]);
+  assert.deepEqual(bindings, []);
+  assert.match(notices[0], /`unavailable`: .*does not exist in Electron/);
+});
+
+test('the first eligible button wins when an imported profile reuses a shortcut', () => {
+  const blocked = button('blocked', 'Blocked', 'primary+f5');
+  blocked.actions.push({kind: 'command', value: 'session.new'});
+  const guarded = button('guarded', 'Guarded', 'ctrl+f5');
+  guarded.actions.push({kind: 'command', value: 'session.new', when: 'busy'});
+  const duplicate = button('duplicate', 'Duplicate', 'primary+f5');
+  const {bindings, notices} = buttonShortcuts([blocked, guarded, duplicate], 'linux', 'imported');
+
+  assert.deepEqual(bindings.map(binding => binding.value.id), ['guarded']);
+  assert.match(notices[0], /`blocked`: .*not allowed for imported/);
+  assert.match(notices[1], /`duplicate`: .*already Button: Guarded/);
 });
 
 test('mapped actions run in order through the host', async () => {

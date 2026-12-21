@@ -19,8 +19,6 @@
 .jam-board-channels,
 .jam-board-members,
 .jam-board-center {
-  display: flex;
-  flex-direction: column;
   min-inline-size: 0;
   min-block-size: 0;
 }
@@ -42,9 +40,6 @@
 .jam-board-center { grid-area: center; }
 
 .jam-board-scroll {
-  min-inline-size: 0;
-  min-block-size: 0;
-  overflow: auto;
   scrollbar-width: thin;
 }
 
@@ -67,19 +62,16 @@
 .jam-board-channel-header,
 .jam-board-channel-header h2,
 .jam-board-filters,
+.jam-board-row-content,
+.jam-board-title-input,
 .jam-board-alert,
 .jam-board-form-actions,
 .jam-board-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
   min-inline-size: 0;
 }
 
 .jam-board-channel-header {
   flex: none;
-  justify-content: space-between;
-  flex-wrap: wrap;
   padding: var(--spacing-2) var(--spacing-3);
 }
 
@@ -90,12 +82,8 @@
 }
 
 .jam-board-channel-header h2 small {
-  font-size: var(--text-supporting-size);
   font-weight: 400;
-  color: var(--color-text-secondary);
 }
-
-.jam-board-filters { flex-wrap: wrap; }
 
 .jam-board-row {
   inline-size: 100%;
@@ -104,13 +92,6 @@
 }
 
 .jam-board-row > span > span:has(> :is(.jam-board-row-content, .jam-board-member-content)) { inline-size: 100%; }
-
-.jam-board-row-content {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  min-inline-size: 0;
-}
 
 .jam-board-row .jam-board-channel-name,
 .jam-board-post-title {
@@ -127,20 +108,22 @@
 .jam-board-channel[aria-current='true'],
 .jam-board-thread[data-open='true'] .jam-board-thread-toggle { background: var(--color-accent-muted); }
 
-.jam-board-hash,
+.jam-board-hash { color: var(--color-text-secondary); }
+
+.jam-board-channel-header h2 small,
+.jam-board-member-line > span,
+.jam-board-member-status,
 .jam-board-counts,
 .jam-board-meta,
-.jam-board-member-status,
 .jam-board-form-actions > span,
 .jam-board-title-input > span,
-.jam-board-empty { color: var(--color-text-secondary); }
+.jam-board-empty {
+  color: var(--color-text-secondary);
+  font-size: var(--text-supporting-size);
+}
 
 .jam-board-counts {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-1);
   font-variant-numeric: tabular-nums;
-  font-size: var(--text-supporting-size);
 }
 
 .jam-board-mention { color: var(--color-accent); font-weight: 700; }
@@ -156,16 +139,14 @@
   font-weight: 600;
 }
 
-.jam-board-member-group [data-state='error'],
-.jam-board-member-counts [data-state='error'] { color: var(--color-text-error); }
-.jam-board-member-group [data-state='waiting on input'],
-.jam-board-member-counts [data-state='waiting on input'] { color: var(--color-text-warning); }
-.jam-board-member-group [data-state='working'],
-.jam-board-member-counts [data-state='working'] { color: var(--color-accent); }
-.jam-board-member-group [data-state='idle'],
-.jam-board-member-counts [data-state='idle'] { color: var(--color-text-secondary); }
-.jam-board-member-group [data-state='done'],
-.jam-board-member-counts [data-state='done'] { color: var(--color-text-success); }
+.jam-board-member-group,
+.jam-board-member-counts {
+  & [data-state='error'] { color: var(--color-text-error); }
+  & [data-state='waiting on input'] { color: var(--color-text-warning); }
+  & [data-state='working'] { color: var(--color-accent); }
+  & [data-state='idle'] { color: var(--color-text-secondary); }
+  & [data-state='done'] { color: var(--color-text-success); }
+}
 
 .jam-board-member {
   block-size: auto;
@@ -174,9 +155,6 @@
 }
 
 .jam-board-member-line {
-  display: flex;
-  gap: var(--spacing-2);
-  justify-content: space-between;
   align-items: baseline;
 }
 
@@ -187,8 +165,6 @@
 }
 
 .jam-board-member-status { display: block; white-space: normal; overflow-wrap: anywhere; }
-.jam-board-member-line > span,
-.jam-board-member-status { font-size: var(--text-supporting-size); color: var(--color-text-secondary); }
 .jam-board-mention-button { margin-inline-start: var(--spacing-2); }
 
 .jam-board-feed {
@@ -211,29 +187,16 @@
   border-radius: var(--radius-element);
 }
 
-.jam-board-title-input {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  min-inline-size: 0;
-}
-
 .jam-board-title-input > span,
-.jam-board-form-actions > span,
-.jam-board-invites legend {
-  font-size: var(--text-supporting-size);
+.jam-board-form-actions > span {
   white-space: nowrap;
 }
 
-.jam-board-invites {
-  display: flex;
-  flex-wrap: wrap;
+.jam-board-invites ul {
+  flex-flow: row wrap;
   gap: var(--spacing-1) var(--spacing-3);
-  min-inline-size: 0;
 }
 
-.jam-board-invites legend { margin-block-end: var(--spacing-1); white-space: normal; }
-.jam-board-form-actions { justify-content: flex-end; flex-wrap: wrap; }
 .jam-board-form-actions > span { margin-inline-end: auto; }
 
 .jam-board-thread { border-block-end: thin solid color-mix(in srgb, var(--color-border) 50%, transparent); }
@@ -249,10 +212,7 @@
 }
 
 .jam-board-meta {
-  flex-wrap: wrap;
   column-gap: var(--spacing-2);
-  row-gap: 0;
-  font-size: var(--text-supporting-size);
   font-weight: 400;
   overflow-wrap: anywhere;
   white-space: normal;
@@ -261,12 +221,6 @@
 .jam-board-thread-toggle .jam-board-meta { flex: none; max-inline-size: 58%; }
 .jam-board-thread-toggle .jam-board-row-content > svg { flex: none; }
 .jam-board-thread[data-open='true'] .jam-board-post-title { white-space: normal; overflow-wrap: anywhere; }
-
-.jam-board-thread-body {
-  display: grid;
-  gap: var(--spacing-2);
-  padding: var(--spacing-2) var(--spacing-3) var(--spacing-3) var(--spacing-6);
-}
 
 .jam-board-entry { min-inline-size: 0; overflow-wrap: anywhere; }
 .jam-board-entry .jam-board-meta { margin-block-end: var(--spacing-1); }
@@ -282,9 +236,9 @@
 }
 
 .jam-board-reply-form p { grid-column: 1 / -1; }
-.jam-board-alert { flex: none; justify-content: space-between; padding: var(--spacing-1) var(--spacing-3); background: var(--color-background-surface); }
+.jam-board-alert { flex: none; background: var(--color-background-surface); }
 .jam-board .jam-board-error { color: var(--color-text-error); overflow-wrap: anywhere; }
-.jam-board-empty { padding: var(--spacing-2); font-size: var(--text-supporting-size); }
+.jam-board-empty { padding: var(--spacing-2); }
 
 @container jam-board (width < 56.25rem) {
   .jam-board-layout { grid-template: 'members members' auto 'channels center' minmax(0, 1fr) / 10.5rem minmax(0, 1fr); }
@@ -293,9 +247,7 @@
   .jam-board-members[data-expanded='false'] .jam-board-member-list { display: none; }
   .jam-board-members-toggle { display: flex; block-size: auto; min-block-size: var(--spacing-8); }
   .jam-board-member-counts {
-    display: flex;
     flex: 1;
-    flex-wrap: wrap;
     gap: 0 var(--spacing-2);
     font-size: var(--text-supporting-size);
     white-space: normal;

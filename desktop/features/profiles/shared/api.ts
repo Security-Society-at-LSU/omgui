@@ -141,7 +141,7 @@ export interface ProfilesApi {
   profilesCreate(input: CreateProfileInput): Promise<ProfileCreateResult>;
   profilesRename(slug: string, name: string): Promise<ProfilesSnapshot>;
   profilesDelete(slug: string): Promise<ProfilesSnapshot>;
-  profilesSaveLayout(layout: ProfileLayout): Promise<ProfilesSnapshot>;
+  profilesSaveLayout(slug: string, layout: ProfileLayout): Promise<ProfilesSnapshot>;
   profilesExport(slug: string): Promise<ProfileExportResult | null>;
   profilesImport(): Promise<ProfileImportResult | null>;
   profilesOpenFolder(): Promise<void>;

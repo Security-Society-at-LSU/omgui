@@ -17,3 +17,10 @@ test('completed tool output keeps multiline text and escapes HTML', () => {
   assert.match(html, /first.*&lt;img&gt;/s);
   assert.doesNotMatch(html, /<img>/);
 });
+
+test('file-like source rows get diff highlights only inside the hunk', () => {
+  const output = '--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- old source\n+++ new source\n-- signature';
+  const html = renderToStaticMarkup(<ToolPreview kind="edit" input="" output={output} live={false} animateInitially={false} />);
+  assert.deepEqual(html.match(/data-diff="[^"]+"/g), ['data-diff="removed"', 'data-diff="added"']);
+  assert.match(html, /data-diff="removed">.*old.*data-diff="added">.*new/s);
+});

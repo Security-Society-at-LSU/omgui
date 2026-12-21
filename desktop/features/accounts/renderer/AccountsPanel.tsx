@@ -1,72 +1,50 @@
 import {client} from './client';
-import {useEffect, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import type {AccountLoginPrompt, AccountLoginState, AccountProviderEntry, AccountsApi} from '../shared/api';
+import {useEffect, useState, useSyncExternalStore, type ReactNode, type SyntheticEvent} from 'react';
+import {Button, Card, Collapsible, HStack, Heading, StackItem, Text, TextInput, VStack} from '@astryxdesign/core';
+import type {AccountLoginPrompt, AccountLoginState, AccountProviderEntry} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
+import {useFormAction} from '../../../ui/useFormAction';
 import {
   AccountsStore, groupProviders, providerKeyId, providerPresentation,
   removalActionLabel, reviewingSignOut, signInActionLabel, type AccountFlow,
 } from './accountsModel';
 import './accounts.css';
 
+const row = {gap: 2, align: 'center', wrap: 'wrap'} as const;
 let sharedStore: AccountsStore | undefined;
 
-function LoginPrompt({prompt, api, sessionId}: {
-  prompt: AccountLoginPrompt; api: AccountsApi; sessionId: string;
-}) {
-  const [draft, setDraft] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string>();
-  const canSubmit = !submitting && draft.trim().length > 0;
-
-  async function submit() {
-    if (!canSubmit) return;
-    setSubmitting(true);
-    setError(undefined);
-    try {
-      await api.accountsLoginInput(sessionId, draft);
-      setDraft('');
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <form onSubmit={event => {
-      event.preventDefault();
-      void submit();
-    }}>
-      <VStack gap={1}>
-        <Text type="label">{prompt.message}</Text>
-        {error && <Text type="supporting" role="alert" className="accounts-tone-danger">{error}</Text>}
-        <HStack gap={2} align="center" wrap="wrap">
-          <StackItem size="fill">
-            <TextInput
-              label={prompt.message}
-              isLabelHidden
-              placeholder={prompt.placeholder ?? ''}
-              value={draft}
-              isDisabled={submitting}
-              width="100%"
-              onChange={setDraft}
-              onEnter={() => void submit()}
-            />
-          </StackItem>
-          <Button type="submit" label="Submit" size="sm" variant="primary" isDisabled={!canSubmit} />
-        </HStack>
-      </VStack>
-    </form>
-  );
+function loginError(message?: string) {
+  return message && <Text type="supporting" role="alert" className="accounts-tone-danger">{message}</Text>;
 }
 
-function BrowserLogin({login, api}: {login: AccountLoginState; api: AccountsApi}) {
+function LoginPrompt({prompt, sessionId}: {prompt: AccountLoginPrompt; sessionId: string}) {
+  const [draft, setDraft] = useState('');
+  const {busy, feedback: {error}, run} = useFormAction(errorMessage);
+  const canSubmit = !busy && draft.trim().length > 0;
+
+  function submit(event?: SyntheticEvent) {
+    event?.preventDefault();
+    if (canSubmit) void run(async () => {
+      await client().accountsLoginInput(sessionId, draft);
+      setDraft('');
+    });
+  }
+
+  return <VStack as="form" gap={1} onSubmit={submit}>
+    <Text type="label">{prompt.message}</Text>
+    {loginError(error)}
+    <HStack {...row}>
+      <StackItem size="fill">
+        <TextInput label={prompt.message} isLabelHidden placeholder={prompt.placeholder ?? ''} width="100%"
+          value={draft} isDisabled={busy} onChange={setDraft} onEnter={submit} />
+      </StackItem>
+      <Button type="submit" label="Submit" size="sm" variant="primary" isDisabled={!canSubmit} />
+    </HStack>
+  </VStack>;
+}
+
+function BrowserLogin({login}: {login: AccountLoginState}) {
+  const {sessionId, displayUrl, hasCopyUrl, instructions, progress, prompt} = login;
   const [actionNote, setActionNote] = useState<string>();
   const [copies, setCopies] = useState(0);
   useEffect(() => {
@@ -77,218 +55,156 @@ function BrowserLogin({login, api}: {login: AccountLoginState; api: AccountsApi}
 
   async function handleUrl(copy: boolean) {
     try {
-      if (copy) {
-        await api.accountsLoginCopyUrl(login.sessionId);
-        setCopies(count => count + 1);
-      } else {
-        await api.accountsLoginOpenUrl(login.sessionId);
-      }
+      await (copy ? client().accountsLoginCopyUrl(sessionId) : client().accountsLoginOpenUrl(sessionId));
+      if (copy) setCopies(count => count + 1);
       setActionNote(undefined);
     } catch (error) {
       setActionNote(errorMessage(error));
     }
   }
 
-  return (
-    <>
-      {login.displayUrl && (
-        <>
-          <pre className="accounts-url"><code>{login.displayUrl}</code></pre>
-          <HStack gap={2} wrap="wrap">
-            {login.hasCopyUrl && (
-              <Button label={copies ? 'Copied' : 'Copy'} size="sm" variant="ghost" onClick={() => void handleUrl(true)} />
-            )}
-            <Button label="Open browser" size="sm" variant="primary" onClick={() => void handleUrl(false)} />
-          </HStack>
-        </>
-      )}
-      {login.instructions && <Text type="label">{login.instructions}</Text>}
-      {login.progress && <Text type="supporting" color="secondary">{login.progress}</Text>}
-      {actionNote && <Text type="supporting" role="alert" className="accounts-tone-danger">{actionNote}</Text>}
-      <Text type="label" color="secondary">Waiting for sign in to finish in the browser…</Text>
-      {login.prompt && (
-        <LoginPrompt key={login.prompt.message} prompt={login.prompt} api={api} sessionId={login.sessionId} />
-      )}
-    </>
-  );
+  return <>
+    {displayUrl && <>
+      <pre className="accounts-url"><code>{displayUrl}</code></pre>
+      <HStack gap={2} wrap="wrap">
+        {hasCopyUrl && <Button label={copies ? 'Copied' : 'Copy'} size="sm" variant="ghost" onClick={() => void handleUrl(true)} />}
+        <Button label="Open browser" size="sm" variant="primary" onClick={() => void handleUrl(false)} />
+      </HStack>
+    </>}
+    {instructions && <Text type="label">{instructions}</Text>}
+    {progress && <Text type="supporting">{progress}</Text>}
+    {loginError(actionNote)}
+    <Text type="label" color="secondary">Waiting for sign in to finish in the browser…</Text>
+    {prompt && <LoginPrompt key={prompt.message} prompt={prompt} sessionId={sessionId} />}
+  </>;
 }
 
-function ProviderFlow({entry, flow, store}: {
-  entry: AccountProviderEntry; flow: AccountFlow; store: AccountsStore;
-}) {
-  let content: ReactNode;
-  let button: 'Cancel' | 'Dismiss' | null = 'Dismiss';
+function providerFlow(entry: AccountProviderEntry, flow: AccountFlow, store: AccountsStore) {
+  function view(button: 'Cancel' | 'Dismiss' | null, content: ReactNode) {
+    return <VStack gap={flow.phase === 'browser' || flow.phase === 'confirm' ? 2 : 1} className="accounts-flow">
+      {typeof content === 'string' ? <Text type="label" color="secondary">{content}</Text> : content}
+      {button && <HStack gap={2} wrap="wrap">
+        <Button label={button} size="sm" variant="ghost" onClick={() => store.close(providerKeyId(entry.key), flow)} />
+      </HStack>}
+    </VStack>;
+  }
+
   switch (flow.phase) {
     case 'opening':
     case 'starting':
-      button = flow.phase === 'opening' ? null : 'Cancel';
-      content = <>
+      return view(flow.phase === 'opening' ? null : 'Cancel', <>
         <Text type="label" color="secondary">Waiting for the sign in URL…</Text>
-        {flow.phase === 'starting' && flow.progress && <Text type="supporting" color="secondary">{flow.progress}</Text>}
-      </>;
-      break;
+        {flow.phase === 'starting' && flow.progress && <Text type="supporting">{flow.progress}</Text>}
+      </>);
     case 'browser':
-      button = 'Cancel';
-      content = <BrowserLogin key={flow.sessionId} login={flow} api={store.api} />;
-      break;
+      return view('Cancel', <BrowserLogin key={flow.sessionId} login={flow} />);
     case 'succeeded':
-      content = <Text type="label" className="accounts-tone-ok">
+      return view('Dismiss', <Text type="label" className="accounts-tone-ok">
         {flow.account ? `Signed in as ${flow.account}` : 'Signed in'}
-      </Text>;
-      break;
+      </Text>);
     case 'failed':
-      content = <Text type="label" role="alert" className="accounts-tone-danger">
+      return view('Dismiss', <Text type="label" role="alert" className="accounts-tone-danger">
         {`Sign in failed: ${flow.error ?? 'Unknown error'}`}
-      </Text>;
-      break;
+      </Text>);
     case 'cancelled':
-      content = <Text type="label" color="secondary">Sign in cancelled</Text>;
-      break;
+      return view('Dismiss', 'Sign in cancelled');
     case 'reading':
-      button = 'Cancel';
-      content = <Text type="label" color="secondary">Reading the stored sign ins…</Text>;
-      break;
+      return view('Cancel', 'Reading the stored sign ins…');
+    case 'removing':
+      return view(null, 'Signing out…');
+    case 'done':
+      return view('Dismiss', <Text type="label" className={`accounts-tone-${flow.tone}`}>{flow.message}</Text>);
     case 'confirm':
-      button = 'Cancel';
-      content = <>
+      return view('Cancel', <>
         <Text type="label">Remove which sign in?</Text>
         <ul className="accounts-credentials">
-          {flow.credentials.map(credential => (
-            <li key={credential.ticket}>
-              <HStack gap={2} align="center" justify="between" wrap="wrap">
-                <StackItem size="fill">
-                  <VStack gap={0.5} className="accounts-credential-about">
-                    <Text weight="semibold">{credential.label}</Text>
-                    <Text type="supporting" color="secondary">{credential.detail}</Text>
-                  </VStack>
-                </StackItem>
-                {credential.active && (
-                  <Text type="supporting" className="accounts-tone-ok">In use</Text>
-                )}
-                <Button
-                  label="Remove"
-                  size="sm"
-                  variant="destructive"
-                  onClick={() => void store.remove(entry.key, flow, credential.ticket)}
-                />
-              </HStack>
-            </li>
-          ))}
+          {flow.credentials.map(({ticket, label, detail, active}) => <li key={ticket}>
+            <HStack {...row} justify="between">
+              <StackItem size="fill">
+                <VStack gap={0.5} className="accounts-credential-about">
+                  <Text weight="semibold">{label}</Text>
+                  <Text type="supporting">{detail}</Text>
+                </VStack>
+              </StackItem>
+              {active && <Text type="supporting" className="accounts-tone-ok">In use</Text>}
+              <Button
+                label="Remove"
+                size="sm"
+                variant="destructive"
+                onClick={() => void store.remove(entry.key, flow, ticket)}
+              />
+            </HStack>
+          </li>)}
         </ul>
-      </>;
-      break;
-    case 'removing':
-      button = null;
-      content = <Text type="label" color="secondary">Signing out…</Text>;
-      break;
-    case 'done':
-      content = <Text type="label" className={`accounts-tone-${flow.tone}`}>{flow.message}</Text>;
-      break;
+      </>);
   }
-  return (
-    <VStack gap={flow.phase === 'browser' || flow.phase === 'confirm' ? 2 : 1} className="accounts-flow">
-      {content}
-      {button && (
-        <HStack gap={2} wrap="wrap">
-          <Button label={button} size="sm" variant="ghost" onClick={() => store.close(providerKeyId(entry.key), flow)} />
-        </HStack>
-      )}
-    </VStack>
-  );
 }
 
 function ProviderRow({entry, flow, store}: {
   entry: AccountProviderEntry; flow?: AccountFlow; store: AccountsStore;
 }) {
   const {active, statusLabel, detail} = providerPresentation(entry);
-  const signInLabel = signInActionLabel(entry, flow);
-  const removalLabel = signInLabel !== null ? removalActionLabel(entry) : null;
-  const blocked = reviewingSignOut(flow);
+  const signIn = signInActionLabel(entry, flow);
+  function action(label: string | null, kind: 'login' | 'signOut') {
+    return label && <Button label={label} size="sm" isDisabled={reviewingSignOut(flow)}
+      onClick={() => void store.start(entry, kind)} />;
+  }
 
-  return (
-    <article className="accounts-row" aria-label={entry.name}>
-      <HStack gap={2} align="center" justify="between" wrap="wrap">
-        <HStack gap={2} align="center" wrap="wrap">
-          <VStack aria-hidden="true" className="accounts-dot" data-active={active ? 'true' : 'false'} />
-          <Text weight="semibold">{entry.name}</Text>
-          <Text type="supporting" className={active ? 'accounts-tone-ok' : 'accounts-tone-muted'}>
-            {statusLabel}
-          </Text>
-        </HStack>
-        {client().host === 'desktop' && (signInLabel !== null || removalLabel !== null) && (
-          <HStack gap={2} align="center" wrap="wrap">
-            {signInLabel !== null && (
-              <Button label={signInLabel} size="sm" variant="secondary" isDisabled={blocked}
-                onClick={() => void store.start(entry, 'login')} />
-            )}
-            {removalLabel !== null && (
-              <Button label={removalLabel} size="sm" variant="secondary" isDisabled={blocked}
-                onClick={() => void store.start(entry, 'signOut')} />
-            )}
-          </HStack>
-        )}
+  return <article className="accounts-row" aria-label={entry.name}>
+    <HStack {...row} justify="between">
+      <HStack {...row}>
+        <VStack aria-hidden="true" className="accounts-dot" data-active={active} />
+        <Text weight="semibold">{entry.name}</Text>
+        <Text type="supporting" className={active ? 'accounts-tone-ok' : 'accounts-tone-muted'}>
+          {statusLabel}
+        </Text>
       </HStack>
-      {detail && <Text type="supporting" color="secondary">{detail}</Text>}
-      {flow && <ProviderFlow entry={entry} flow={flow} store={store} />}
-    </article>
-  );
+      {client().host === 'desktop' && signIn && <HStack {...row}>
+        {action(signIn, 'login')}
+        {action(removalActionLabel(entry), 'signOut')}
+      </HStack>}
+    </HStack>
+    {detail && <Text type="supporting">{detail}</Text>}
+    {flow && providerFlow(entry, flow, store)}
+  </article>;
 }
 
 export function AccountsPanel() {
   const store = sharedStore ??= new AccountsStore(client());
-  const state = useSyncExternalStore(store.subscribe, store.getState);
-  const {error: loadError, flows} = state;
-  const loading = state.loading === 'initial';
-  const groups = groupProviders(state.providers);
+  const {providers, flows, loading, error} = useSyncExternalStore(store.subscribe, store.getState);
+  const initial = loading === 'initial';
 
-  return (
-    <section className="accounts-panel" aria-label="Accounts and sign-in">
-      <HStack gap={2} align="center" justify="between" wrap="wrap">
-        <Heading level={2}>Accounts</Heading>
-        <Button
-          label="Refresh"
-          size="sm"
-          variant="secondary"
-          isLoading={state.loading === 'refresh'}
-          isDisabled={loading}
-          onClick={() => void store.refresh()}
-        />
-      </HStack>
-      {client().host !== 'desktop' && <Text as="p" type="supporting">Manage sign-in on the desktop computer.</Text>}
-
-      <Text as="p" type="supporting">Sign-ins apply across chats on this device.</Text>
-      {loading && state.providers.length === 0 ? (
-        <Text as="p" role="status" color="secondary">Reading sign in status…</Text>
-      ) : loadError && state.providers.length === 0 ? (
-        <VStack gap={2} hAlign="start">
-          <Text as="p" role="alert" className="accounts-tone-danger">{loadError}</Text>
-          <Button label="Retry" size="sm" variant="secondary" onClick={() => void store.refresh(true)} />
-        </VStack>
-      ) : (
-        <>
-          {loadError && (
-            <Text as="p" role="alert" type="supporting" className="accounts-tone-danger">{loadError}</Text>
-          )}
-          {groups.length === 0 ? (
-            <Text as="p" color="secondary">No providers</Text>
-          ) : (
+  return <section className="accounts-panel" aria-label="Accounts and sign-in">
+    <HStack {...row} justify="between">
+      <Heading level={2}>Accounts</Heading>
+      <Button
+        label="Refresh"
+        size="sm"
+        isLoading={loading === 'refresh'}
+        isDisabled={initial}
+        onClick={() => void store.refresh()}
+      />
+    </HStack>
+    {client().host !== 'desktop' && <Text as="p" type="supporting">Manage sign-in on the desktop computer.</Text>}
+    <Text as="p" type="supporting">Sign-ins apply across chats on this device.</Text>
+    {providers.length > 0 ? <>
+      {error && <Text as="p" role="alert" type="supporting" className="accounts-tone-danger">{error}</Text>}
+      <VStack gap={3}>
+        {groupProviders(providers).map(({harnessName, entries}) => <Card key={harnessName}>
+          <Collapsible defaultIsOpen={false} chevronPosition="start" trigger={harnessName}>
             <VStack gap={3}>
-              {groups.map(group => (
-                <Card key={group.harnessName}>
-                  <Collapsible defaultIsOpen={false} chevronPosition="start" trigger={group.harnessName}>
-                    <VStack gap={3}>
-                      {group.entries.map(entry => {
-                        const id = providerKeyId(entry.key);
-                        return <ProviderRow key={id} entry={entry} flow={flows[id]} store={store} />;
-                      })}
-                    </VStack>
-                  </Collapsible>
-                </Card>
-              ))}
+              {entries.map(entry => {
+                const id = providerKeyId(entry.key);
+                return <ProviderRow key={id} entry={entry} flow={flows[id]} store={store} />;
+              })}
             </VStack>
-          )}
-        </>
-      )}
-    </section>
-  );
+          </Collapsible>
+        </Card>)}
+      </VStack>
+    </> : initial ? <Text as="p" role="status" color="secondary">Reading sign in status…</Text>
+      : error ? <VStack gap={2} hAlign="start">
+        <Text as="p" role="alert" className="accounts-tone-danger">{error}</Text>
+        <Button label="Retry" size="sm" onClick={() => void store.refresh(true)} />
+      </VStack> : <Text as="p" color="secondary">No providers</Text>}
+  </section>;
 }

@@ -1,6 +1,4 @@
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Text, VStack} from '@astryxdesign/core';
 import type {UnavailableTileProps} from './api';
 
 export function UnavailableTile({id, missing, status, last, retry, manage, remove}: UnavailableTileProps) {

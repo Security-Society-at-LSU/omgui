@@ -12,10 +12,6 @@
   filter: drop-shadow(0 0 var(--spacing-1) var(--color-text-info));
 }
 
-.voice-muted {
-  position: relative;
-}
-
 .voice-muted::after {
   content: '';
   position: absolute;

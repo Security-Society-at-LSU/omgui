@@ -1,9 +1,9 @@
-import {useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {useId, useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {Text} from '@astryxdesign/core/Text';
 
 export type ComposerSuggestion = {key: string; label: string; description?: string};
-type Popup = 'commands' | 'files' | null;
-type Selection = {popup: NonNullable<Popup>; key: string};
+type Popup = 'commands' | 'files';
+type Selection = {popup: Popup; key: string};
 type Surface = 'options' | 'status' | null;
 
 type SuggestionKey = Pick<KeyboardEvent<HTMLTextAreaElement>,
@@ -24,7 +24,7 @@ export function suggestionKeyAction(event: SuggestionKey, surface: Surface) {
   }
 }
 
-export function suggestionIndex(rows: readonly ComposerSuggestion[], popup: Popup, selection: Selection | null, step = 0) {
+export function suggestionIndex(rows: readonly ComposerSuggestion[], popup: Popup | null, selection: Selection | null, step = 0) {
   if (!popup || !rows.length) return -1;
   const index = selection?.popup === popup ? rows.findIndex(row => row.key === selection.key) : -1;
   return (rows.length + Math.max(0, index) + step) % rows.length;
@@ -36,25 +36,11 @@ export function suggestionScrollOffset(top: number, bottom: number, viewportTop:
   return Math.max(0, Math.ceil(bottom - viewportTop - height));
 }
 
-function revealOption(list: HTMLUListElement, option: HTMLLIElement) {
+function optionBounds(list: HTMLUListElement, option: HTMLLIElement) {
   const {top, bottom} = option.getBoundingClientRect();
   const viewportTop = list.getBoundingClientRect().top + list.clientTop;
-  const offset = suggestionScrollOffset(top, bottom, viewportTop, list.clientHeight);
-  if (offset) list.scrollTop += offset;
+  return {top, bottom, viewportTop, height: list.clientHeight};
 }
-
-function isVisible(list: HTMLUListElement, option: HTMLLIElement) {
-  const viewportTop = list.getBoundingClientRect().top + list.clientTop;
-  const {top, bottom} = option.getBoundingClientRect();
-  return list.clientHeight > 0 && top >= viewportTop - 1 && bottom <= viewportTop + list.clientHeight + 1;
-}
-
-type ComposerSuggestions = {
-  listbox: ReactNode;
-  controls: string | undefined;
-  activeDescendant: string | undefined;
-  onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): boolean;
-};
 
 export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   rows: readonly ComposerSuggestion[];
@@ -62,7 +48,7 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   status?: string;
   accept: (row: ComposerSuggestion) => void;
   dismiss: () => void;
-}): ComposerSuggestions {
+}) {
   const listboxId = useId();
   const popupRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
@@ -71,11 +57,19 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   const selected = rows[suggestionIndex(rows, popup, selection)];
   if (selection && (selection.popup !== popup || selection.key !== selected?.key)) setSelection(null);
   const hasList = selected !== undefined;
-  const statusMessage = popup ? status : undefined;
-  const surface: Surface = hasList ? 'options' : statusMessage ? 'status' : null;
+  const surface: Surface = hasList ? 'options' : status ? 'status' : null;
   const hasPopup = surface !== null;
   const optionId = (key: string) => `${listboxId}-option-${encodeURIComponent(key)}`;
   const activeDescendant = hasList ? optionId(selected.key) : undefined;
+
+  function revealSelected() {
+    const list = listRef.current;
+    const option = optionRef.current;
+    if (!list || !option) return;
+    const {top, bottom, viewportTop, height} = optionBounds(list, option);
+    const offset = suggestionScrollOffset(top, bottom, viewportTop, height);
+    if (offset) list.scrollTop += offset;
+  }
 
   useLayoutEffect(() => {
     const overlay = popupRef.current;
@@ -92,7 +86,7 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
       }
       const height = Math.max(0, Math.floor(overlay.getBoundingClientRect().bottom - top));
       overlay.style.setProperty('--composer-suggestions-available-height', `${height}px`);
-      if (listRef.current && optionRef.current) revealOption(listRef.current, optionRef.current);
+      revealSelected();
     };
     fit();
     const resize = new ResizeObserver(fit);
@@ -109,13 +103,11 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
     };
   }, [hasPopup]);
 
-  useLayoutEffect(() => {
-    if (listRef.current && optionRef.current) revealOption(listRef.current, optionRef.current);
-  }, [activeDescendant, rows, statusMessage]);
+  useLayoutEffect(revealSelected, [activeDescendant, rows, status]);
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     const action = suggestionKeyAction(event, surface);
-    if (!action || !popup) return false;
+    if (!action) return false;
     let accepted: ComposerSuggestion | undefined;
     if (action === 'previous' || action === 'next') {
       const step = action === 'previous' ? -1 : 1;
@@ -123,11 +115,11 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
     } else if (action === 'accept') {
       const list = listRef.current;
       const option = optionRef.current;
-      if (selected && list && option && option.id === activeDescendant && isVisible(list, option)) {
-        accepted = selected;
-      } else if (event.key === 'Tab') {
-        return false;
+      if (selected && list && option && option.id === activeDescendant) {
+        const {top, bottom, viewportTop, height} = optionBounds(list, option);
+        if (height > 0 && top >= viewportTop - 1 && bottom <= viewportTop + height + 1) accepted = selected;
       }
+      if (!accepted && event.key === 'Tab') return false;
     }
     event.preventDefault();
     event.stopPropagation();
@@ -150,14 +142,14 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
                 aria-label={row.label} aria-describedby={descriptionId} className="composer-suggestion-option"
                 onMouseDown={event => event.preventDefault()} onClick={() => accept(row)}>
                 <Text type="inherit" className="composer-suggestion-label">{row.label}</Text>
-                {descriptionId && <Text id={descriptionId} type="supporting" color="secondary" className="composer-suggestion-description">{row.description}</Text>}
+                {descriptionId && <Text id={descriptionId} type="supporting" className="composer-suggestion-description">{row.description}</Text>}
               </li>
             );
           })}
         </ul>
       )}
-      {statusMessage && <Text as="p" role="status" type="supporting" color="secondary" className="composer-suggestions-status"
-        onMouseDown={event => event.preventDefault()}>{statusMessage}</Text>}
+      {status && <Text as="p" role="status" type="supporting" className="composer-suggestions-status"
+        onMouseDown={event => event.preventDefault()}>{status}</Text>}
     </section>
   ) : null;
 

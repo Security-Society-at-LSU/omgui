@@ -9,7 +9,6 @@
   inset-block-end: calc(100% + var(--spacing-1));
   display: flex;
   flex-direction: column;
-  box-sizing: border-box;
   max-block-size: min(calc(8 * var(--spacing-8)), var(--composer-suggestions-available-height, 0rem));
   overflow: hidden;
   overscroll-behavior: contain;
@@ -21,9 +20,6 @@
 
 .composer-suggestions-listbox {
   min-block-size: 0;
-  margin: 0;
-  padding: 0;
-  list-style: none;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -32,11 +28,7 @@
 
 .composer-suggestions-status {
   flex: none;
-  margin: 0;
   padding: var(--spacing-1) var(--spacing-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .composer-suggestions-listbox + .composer-suggestions-status {
@@ -60,6 +52,7 @@
   background: var(--color-background-body);
 }
 
+.composer-suggestions-status,
 .composer-suggestion-option :is(.composer-suggestion-label, .composer-suggestion-description) {
   overflow: hidden;
   text-overflow: ellipsis;

@@ -3406,7 +3406,7 @@ dependencies = [
 name = "omgui-core"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "omgui-core-api",
  "omgui-journal",
  "omgui-util-api",
@@ -3761,7 +3761,7 @@ name = "omgui-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "http",
@@ -4086,7 +4086,7 @@ name = "omgui-remote"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "omgui-account-api",
  "omgui-bus-api",
@@ -4249,7 +4249,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "calamine",
  "chromiumoxide",
@@ -4300,7 +4300,7 @@ dependencies = [
 name = "omgui-theme"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "fontdb 0.24.0",
  "image",
  "omgui-exec",
@@ -4388,7 +4388,7 @@ name = "omgui-updater"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ed25519-dalek",
  "flate2",
  "futures",

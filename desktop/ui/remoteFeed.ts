@@ -19,12 +19,10 @@ export function remoteFeed<T>(load: (previous?: T) => Promise<T>, cadence?: numb
   const views = new Set<View<T>>();
   let version = 0;
   let reading = false;
-  let validating: T | undefined;
   let timer: number | undefined;
 
   function settle() {
     reading = false;
-    validating = undefined;
     for (const view of views) view.loading?.(false);
     if (views.size && typeof cadence === 'number') timer = window.setTimeout(refresh, cadence);
   }
@@ -40,21 +38,16 @@ export function remoteFeed<T>(load: (previous?: T) => Promise<T>, cadence?: numb
 
   function refresh() { return validate(); }
 
-  function validate(previous?: T) {
-    if (!views.size) return Promise.resolve();
-    validating = previous;
-    return read();
-  }
-
-  async function read() {
+  async function validate(previous?: T) {
+    if (!views.size) return;
     window.clearTimeout(timer);
     const request = ++version;
     reading = true;
     for (const view of views) view.loading?.(true);
     try {
-      const value = await load(validating);
+      const value = await load(previous);
       if (request !== version) return;
-      publish(value === null && validating !== undefined ? validating : value);
+      publish(value === null && previous !== undefined ? previous : value);
     } catch (cause) {
       if (request !== version) return;
       for (const view of views) view.report?.(errorMessage(cause));

@@ -1,52 +1,33 @@
 import {client} from './client';
 import type {ProjectActionDialogProps} from './api';
-import {useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {HistoryActionDialog} from '../../../ui/HistoryList';
+import {createSlots} from '../../../ui/slots';
+
+interface ProjectSlots {
+  useProjectNotesGuard: () => (project: string, renamedTo: string | undefined, change: () => Promise<void>) => Promise<void>;
+}
+
+export const {useSlots, provide: provideProjects} = createSlots<ProjectSlots>();
 
 export function ProjectActionDialog({action: {kind, project}, onClose, onChanged}: ProjectActionDialogProps) {
-  const [name, setName] = useState(project);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
-  const renaming = kind === 'rename';
-  const title = renaming ? 'Rename project' : 'Delete project';
-  const next = name.trim();
-  const canSubmit = !pending && (!renaming || (next !== '' && next !== project));
+  const {useProjectNotesGuard} = useSlots();
+  const guard = useProjectNotesGuard();
 
-  async function submit() {
-    if (!canSubmit) return;
-    setPending(true);
-    setError(undefined);
-    try {
-      if (renaming) await client().renameProject(project, next);
-      else await client().deleteProject(project);
-    } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
-      setPending(false);
-      return;
-    }
-    onClose();
-    onChanged(project, renaming ? next : undefined);
+  function rename(name: string) {
+    const renamedTo = name.trim();
+    return guard(project, renamedTo, () => client().renameProject(project, renamedTo));
   }
 
-  return <Dialog aria-label={title} isOpen width="min(90vw, 27rem)" purpose={renaming ? 'form' : 'info'}
-    onOpenChange={open => { if (!open && !pending) onClose(); }}>
-    <VStack gap={3}>
-      <DialogHeader title={title} />
-      {renaming ? <TextInput label="Project name" value={name} onChange={setName}
-        isReadOnly={pending} hasAutoFocus onEnter={() => void submit()} /> : <Text as="p">
-        Delete “{project}” and its instructions, notes and project pins? Its sessions will be kept without a project.
-        Your project folder and session journals will not be deleted.
-      </Text>}
-      {error && <Text type="supporting" role="alert">{error}</Text>}
-      <HStack gap={2} hAlign="end">
-        <Button label="Cancel" variant="ghost" isDisabled={pending} onClick={onClose} />
-        <Button label={title} isLoading={pending} isDisabled={!canSubmit && !pending}
-          variant={renaming ? 'primary' : 'destructive'} onClick={() => void submit()} />
-      </HStack>
-    </VStack>
-  </Dialog>;
+  function finish(name?: string) {
+    onClose();
+    onChanged(project, name?.trim());
+  }
+
+  if (kind === 'rename') return <HistoryActionDialog kind="rename" title="Rename project" label="Project name"
+    name={project} onSubmit={rename} onSuccess={finish} onClose={onClose} />;
+  return <HistoryActionDialog kind="delete" title="Delete project" onClose={onClose}
+    onSubmit={() => guard(project, undefined, () => client().deleteProject(project))} onSuccess={() => finish()}>
+    Delete “{project}” and its instructions, notes and project pins? Its sessions will be kept without a project.
+    Your project folder and session journals will not be deleted.
+  </HistoryActionDialog>;
 }

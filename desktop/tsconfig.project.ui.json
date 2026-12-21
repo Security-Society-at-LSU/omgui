@@ -1,10 +1,9 @@
 {
   "extends": "./tsconfig.composite.json",
   "files": [
-    "ui/FileChipIcon.tsx",
+    "ui/FileChip.tsx",
     "ui/HistoryList.tsx",
     "ui/InputIcons.tsx",
-    "ui/SidebarIcons.tsx",
     "ui/TileDialog.tsx",
     "ui/TileTabs.tsx",
     "ui/ansi.ts",
@@ -21,8 +20,10 @@
     "ui/sessionFeed.ts",
     "ui/sharedResizeObserver.ts",
     "ui/slots.ts",
+    "ui/subscriptions.ts",
     "ui/tileZoom.ts",
     "ui/useDomainResource.ts",
+    "ui/useFormAction.ts",
     "ui/usePaneSlot.ts"
   ],
   "references": [

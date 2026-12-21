@@ -9,7 +9,7 @@ export interface KeyChord {
   readonly modifiers: readonly KeyModifier[];
 }
 
-interface KeymapEntry<Id extends string = string, Scope extends ShortcutScope = ShortcutScope> {
+interface KeymapEntry<Id extends string, Scope extends ShortcutScope> {
   readonly id: Id;
   readonly label: string;
   readonly keys: KeyChord;
@@ -23,12 +23,18 @@ function alphanumericCode(key: string): string | undefined {
   return undefined;
 }
 
-function shortcut<Scope extends ShortcutScope, Id extends string>(
-  scope: Scope, id: Id, label: string, key: string, modifiers: readonly KeyModifier[], global = true,
-): KeymapEntry<Id, Scope> {
-  const code = key === '/' ? 'Slash' : alphanumericCode(key) ?? key;
-  return {id, label, keys: {key, code, modifiers}, scope, global};
+function shortcuts<Scope extends ShortcutScope>(scope: Scope) {
+  return function <Id extends string>(
+    id: Id, label: string, key: string, modifiers: readonly KeyModifier[] = ['primary'], global = true,
+  ): KeymapEntry<Id, Scope> {
+    const code = key === '/' ? 'Slash' : alphanumericCode(key) ?? key;
+    return {id, label, keys: {key, code, modifiers}, scope, global};
+  };
 }
+
+const workspace = shortcuts('workspace');
+const layout = shortcuts('layout');
+const conversation = shortcuts('conversation');
 
 const directions = [
   {side: 'left', key: 'ArrowLeft', focus: 'to the left'},
@@ -38,34 +44,42 @@ const directions = [
 ] as const;
 
 const paneShortcuts = [
-  ...directions.map(({side, key}) =>
-    shortcut('layout', `tile.split.${side}` as const, `Split focused pane ${side}`, key, ['primary'], false)),
-  ...directions.map(({side, key, focus}) =>
-    shortcut('layout', `tile.focus.${side}` as const, `Focus pane ${focus}`, key, ['ctrl', 'alt'])),
+  ...directions.map(({side, key}) => ({
+    ...layout(`tile.split.${side}` as const, `Split focused pane ${side}`, key, ['primary'], false),
+    split: side === 'up' ? 'top' as const : side === 'down' ? 'bottom' as const : side,
+  })),
+  ...directions.map(({side, key, focus}) => ({
+    ...layout(`tile.focus.${side}` as const, `Focus pane ${focus}`, key, ['ctrl', 'alt']),
+    focus: side,
+  })),
 ];
 
+export function paneShortcut(id: string) {
+  return paneShortcuts.find(entry => entry.id === id);
+}
+
 export const KEYMAP = [
-  shortcut('workspace', 'session.new', 'New session', 'n', ['primary']),
-  shortcut('workspace', 'project.create', 'New project', 'n', ['primary', 'shift']),
-  shortcut('workspace', 'session.next', 'Next session', 'Tab', ['ctrl']),
-  shortcut('workspace', 'session.previous', 'Previous session', 'Tab', ['ctrl', 'shift']),
-  shortcut('workspace', 'session.first', 'First visible session', '1', ['primary']),
-  shortcut('workspace', 'project.next', 'First session in next project', 'PageDown', ['primary']),
-  shortcut('workspace', 'project.previous', 'First session in previous project', 'PageUp', ['primary']),
-  shortcut('workspace', 'sidebar.search', 'Search session history', 'f', ['primary', 'shift']),
-  shortcut('workspace', 'keymap.show', 'Keyboard shortcuts', '/', ['primary']),
-  shortcut('workspace', 'input.focus', 'Focus the input', 'l', ['primary']),
-  shortcut('layout', 'palette.toggle', 'Command palette', 'k', ['primary'], false),
-  shortcut('layout', 'panel.catalog', 'Open tile catalog', 'p', ['primary', 'shift'], false),
-  shortcut('layout', 'panel.agents', 'Open Agents', 'a', ['alt']),
-  shortcut('layout', 'layout.lock.toggle', 'Lock or unlock tile layout', 'l', ['primary', 'shift']),
-  shortcut('layout', 'sidebar.toggle', 'Hide or show sidebar', 'b', ['primary']),
+  workspace('session.new', 'New session', 'n'),
+  workspace('project.create', 'New project', 'n', ['primary', 'shift']),
+  workspace('session.next', 'Next session', 'Tab', ['ctrl']),
+  workspace('session.previous', 'Previous session', 'Tab', ['ctrl', 'shift']),
+  workspace('session.first', 'First visible session', '1'),
+  workspace('project.next', 'First session in next project', 'PageDown'),
+  workspace('project.previous', 'First session in previous project', 'PageUp'),
+  workspace('sidebar.search', 'Search session history', 'f', ['primary', 'shift']),
+  workspace('keymap.show', 'Keyboard shortcuts', '/'),
+  workspace('input.focus', 'Focus the input', 'l'),
+  layout('palette.toggle', 'Command palette', 'k', ['primary'], false),
+  layout('panel.catalog', 'Open tile catalog', 'p', ['primary', 'shift'], false),
+  layout('panel.agents', 'Open Agents', 'a', ['alt']),
+  layout('layout.lock.toggle', 'Lock or unlock tile layout', 'l', ['primary', 'shift']),
+  layout('sidebar.toggle', 'Hide or show sidebar', 'b'),
   ...paneShortcuts,
-  shortcut('conversation', 'conversation.find', 'Find in conversation', 'f', ['primary']),
+  conversation('conversation.find', 'Find in conversation', 'f'),
 ] as const;
 
 export function isPaneShortcut(id: string): id is (typeof paneShortcuts)[number]['id'] {
-  return paneShortcuts.some(entry => entry.id === id);
+  return !!paneShortcut(id);
 }
 
 export type ShortcutEntry = (typeof KEYMAP)[number];
@@ -92,16 +106,9 @@ export interface ShortcutTarget extends ShortcutDocument {
   readonly ownerDocument?: ShortcutDocument | null;
 }
 
-export interface ShortcutEvent {
-  readonly key: string;
+export interface ShortcutEvent extends Pick<KeyboardEvent,
+  'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey' | 'repeat' | 'isComposing' | 'defaultPrevented'> {
   readonly code?: string;
-  readonly ctrlKey: boolean;
-  readonly metaKey: boolean;
-  readonly shiftKey: boolean;
-  readonly altKey: boolean;
-  readonly repeat: boolean;
-  readonly isComposing: boolean;
-  readonly defaultPrevented: boolean;
   readonly keyCode?: number;
   readonly target?: EventTarget | ShortcutTarget | null;
 }
@@ -126,16 +133,12 @@ const keyLabels: Record<string, readonly [other: string, mac: string]> = {
 
 const CTRL = 1, ALT = 2, SHIFT = 4, META = 8;
 
+const keyBits = {ctrl: CTRL, alt: ALT, shift: SHIFT, meta: META};
+
 function chordModifiers(chord: KeyChord, mac: boolean): number {
   let mask = 0;
   for (const modifier of chord.modifiers) {
-    switch (modifier) {
-      case 'primary': mask |= mac ? META : CTRL; break;
-      case 'ctrl': mask |= CTRL; break;
-      case 'alt': mask |= ALT; break;
-      case 'shift': mask |= SHIFT; break;
-      case 'meta': mask |= META; break;
-    }
+    mask |= modifier === 'primary' ? (mac ? META : CTRL) : keyBits[modifier];
   }
   return mask;
 }
@@ -272,11 +275,12 @@ export function matchShortcut(event: ShortcutEvent, options: MatchShortcutOption
 }
 
 const namedKeys: Readonly<Record<string, readonly [key: string, code: string]>> = {
-  enter: ['Enter', 'Enter'], tab: ['Tab', 'Tab'], space: [' ', 'Space'], escape: ['Escape', 'Escape'],
-  backspace: ['Backspace', 'Backspace'], delete: ['Delete', 'Delete'],
+  space: [' ', 'Space'],
   ...Object.fromEntries(directions.map(({side, key}) => [side, [key, key]])),
-  home: ['Home', 'Home'], end: ['End', 'End'], pageup: ['PageUp', 'PageUp'], pagedown: ['PageDown', 'PageDown'],
-  ...Object.fromEntries(Array.from({length: 12}, (_, i) => [`f${i + 1}`, [`F${i + 1}`, `F${i + 1}`]])),
+  ...Object.fromEntries([
+    'Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'Home', 'End', 'PageUp', 'PageDown',
+    ...Array.from({length: 12}, (_, i) => `F${i + 1}`),
+  ].map(key => [key.toLowerCase(), [key, key]])),
 };
 const modifierNames: Readonly<Record<string, KeyModifier>> = {
   ctrl: 'ctrl', shift: 'shift', alt: 'alt', cmd: 'meta', super: 'meta', logo: 'meta', primary: 'primary',
