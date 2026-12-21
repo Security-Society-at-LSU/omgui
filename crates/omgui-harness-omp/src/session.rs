@@ -123,10 +123,8 @@ impl OmpAdapterConfig {
         if let Some(file) = resume {
             arg("--resume", file.into());
         }
-        if session.sandbox_only {
+        if session.sandbox_only || session.delegated_access == Some(AccessLevel::ReadOnly) {
             opts.args.extend(SANDBOX_FLAGS.map(OsString::from));
-        } else if session.delegated_access == Some(AccessLevel::ReadOnly) {
-            opts.args.extend(["--no-tools", "--no-extensions", "--no-lsp", "--no-skills", "--no-prewalk", "--no-rules", "--no-context-files", "--no-title"].map(OsString::from));
         } else if !session.app_plan && !session.disabled_tools.is_empty() {
             opts.args.push(tools_arg(&enabled_builtins(&session.disabled_tools)));
             if tool_disabled(&session.disabled_tools, "lsp") { opts.args.push("--no-lsp".into()); }
@@ -284,10 +282,12 @@ fn no_tools_help(help: &str) -> Option<String> {
     Some(flag_help(help, "--no-tools")?.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+fn isolates_tools(description: &str) -> bool {
+    ["load no MCP", "extensions", "custom tools"].iter().all(|word| description.contains(word))
+}
+
 fn sandbox_support(help: &str) -> bool {
-    let strict_no_tools = no_tools_help(help).is_some_and(|description| {
-        ["load no MCP", "extensions", "custom tools"].iter().all(|word| description.contains(word))
-    });
+    let strict_no_tools = no_tools_help(help).as_deref().is_some_and(isolates_tools);
     let flags = SANDBOX_FLAGS[1..].iter().all(|flag| flag_help(help, flag).is_some());
     let approval = flag_help(help, "--approval-mode").is_some_and(|approval| approval.contains("always-ask"));
     strict_no_tools && flags && approval
@@ -326,8 +326,7 @@ const FULL: u8 = 4;
 
 fn delegation_support(help: &str, no_tools: Option<&str>) -> u8 {
     let mut supported = 0;
-    if no_tools.is_some_and(|description| description.contains("load no MCP")
-        && description.contains("extensions") && description.contains("custom tools")) {
+    if no_tools.is_some_and(isolates_tools) {
         supported |= READ_ONLY;
     }
     if let Some(approval) = flag_help(help, "--approval-mode") {
@@ -413,32 +412,17 @@ fn is_allow(value: &Json) -> bool {
     value.as_str().is_some_and(|value| value.trim().eq_ignore_ascii_case("allow"))
 }
 
-#[derive(Clone, Debug)]
-struct ProbeFailure {
-    stage: &'static str,
-    status: Option<i32>,
+fn probe_error(stage: &str, status: Option<i32>) -> Error {
+    omgui_util_api::error::err(Errc::Io, match status {
+        Some(code) => format!("probe_failed: {stage} exit {code}"),
+        None => format!("probe_failed: {stage} exit unknown"),
+    })
 }
 
-impl ProbeFailure {
-    fn detail(&self) -> String {
-        let stage = self.stage;
-        match self.status {
-            Some(status) => format!("probe_failed: {stage} exit {status}"),
-            None => format!("probe_failed: {stage} exit unknown"),
-        }
-    }
-}
-
-impl From<ProbeFailure> for Error {
-    fn from(failure: ProbeFailure) -> Self {
-        omgui_util_api::error::err(Errc::Io, failure.detail())
-    }
-}
-
-async fn access_probe(mut command: tokio::process::Command, stage: &'static str, args: &[&str]) -> Result<Vec<u8>, ProbeFailure> {
+async fn access_probe(mut command: tokio::process::Command, stage: &'static str, args: &[&str]) -> Result<Vec<u8>> {
     for key in super::lsp_broker::ROUTE_ENV { command.env_remove(key); }
     command.arg(stage).args(args).no_window().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    let failed_to_run = || ProbeFailure { stage, status: None };
+    let failed_to_run = || probe_error(stage, None);
     let mut command = track_tokio(command, Owner::Job("OMP delegation capability".into())).map_err(|_| failed_to_run())?;
     let result = tokio::time::timeout(ACCESS_PROBE_TIMEOUT, async {
         retry_busy(|| command.spawn())?.wait_with_output().await
@@ -446,7 +430,7 @@ async fn access_probe(mut command: tokio::process::Command, stage: &'static str,
     if result.status.success() {
         return Ok(result.stdout);
     }
-    Err(ProbeFailure { stage, status: result.status.code() })
+    Err(probe_error(stage, result.status.code()))
 }
 
 fn add_config(options: &mut SpawnOptions, dir: &Path, policy: &Json) -> Result<tempfile::NamedTempFile> {
@@ -457,9 +441,9 @@ fn add_config(options: &mut SpawnOptions, dir: &Path, policy: &Json) -> Result<t
     Ok(file)
 }
 
-async fn effective_config(command: tokio::process::Command) -> Result<Json, ProbeFailure> {
+async fn effective_config(command: tokio::process::Command) -> Result<Json> {
     let output = access_probe(command, "config", &["list", "--json"]).await?;
-    serde_json::from_slice(&output).map_err(|_| ProbeFailure { stage: "config JSON", status: Some(0) })
+    serde_json::from_slice(&output).map_err(|_| probe_error("config JSON", Some(0)))
 }
 
 fn write_state_file(dir: &Path, name: &str, content: &str) -> Result<PathBuf> {
@@ -482,13 +466,12 @@ impl PluginDir {
         if servers.is_empty() { return Ok(dir); }
         let mut entries = serde_json::Map::new();
         for server in servers {
-            let transport = match &server.transport {
+            let mut transport = match &server.transport {
                 McpTransport::Http { url, headers } => json!({"type": "http", "url": url, "headers": headers}),
                 McpTransport::Stdio { command, args, env } => json!({"type": "stdio", "command": command, "args": args, "env": env}),
             };
-            let mut transport = transport.as_object().cloned().unwrap_or_default();
-            transport.insert("timeout".into(), MCP_TIMEOUT_MS.into());
-            entries.insert(server.name.clone(), Json::Object(transport));
+            transport["timeout"] = MCP_TIMEOUT_MS.into();
+            entries.insert(server.name.clone(), transport);
         }
         let content = serde_json::to_vec_pretty(&json!({"mcpServers": entries}))?;
         omgui_fs::write_atomic(&dir.root.join(".mcp.json"), &content, Some(0o600))?;
@@ -505,12 +488,11 @@ impl Drop for PluginDir {
 #[derive(Debug, Default)]
 struct CapabilityProbe {
     lock: tokio::sync::Mutex<()>,
-    state: AtomicU8,
+    ready: AtomicBool,
+    delegation: AtomicU8,
+    plugin_dirs: AtomicBool,
     attempts: AtomicU64,
 }
-
-const PROBE_READY: u8 = 1;
-const PROBE_FAILED: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HelpFacts {
@@ -525,13 +507,11 @@ fn help_facts(help: &str) -> HelpFacts {
     }
 }
 
-static OMP_HELP_PROBES: LazyLock<ProbeFlights<PathBuf, Result<HelpFacts, ProbeFailure>>> = LazyLock::new(ProbeFlights::default);
+static OMP_HELP_PROBES: LazyLock<ProbeFlights<PathBuf, Result<HelpFacts>>> = LazyLock::new(ProbeFlights::default);
 
 #[derive(Clone, Debug)]
 pub struct OmpAdapter {
     pub config: OmpAdapterConfig,
-    delegation_support: Arc<AtomicU8>,
-    plugin_dirs: Arc<AtomicBool>,
     probe: Arc<CapabilityProbe>,
 }
 
@@ -543,36 +523,32 @@ enum LaunchSource<'a> {
 
 impl OmpAdapter {
     pub fn new(config: OmpAdapterConfig) -> Self {
-        Self { config, delegation_support: Arc::default(), plugin_dirs: Arc::default(), probe: Arc::default() }
+        Self { config, probe: Arc::default() }
     }
 
     async fn detect(&self) -> Availability {
         let availability = probe(&self.config.executable, &["--version"]).await;
         if let Some(executable) = availability.executable.as_deref().filter(|_| availability.is_ready()) {
             let facts = match OMP_HELP_PROBES.run(executable.to_owned(), async {
-                access_probe(tokio::process::Command::new(executable), "--help", &[])
-                    .await
-                    .map(|help| {
-                        let help = String::from_utf8_lossy(&help);
-                        help_facts(&help)
-                    })
+                let help = access_probe(tokio::process::Command::new(executable), "--help", &[]).await?;
+                Ok(help_facts(&String::from_utf8_lossy(&help)))
             }).await {
                 Ok(facts) => facts,
                 Err(failure) => {
-                    self.probe.state.store(PROBE_FAILED, Ordering::Release);
+                    self.probe.ready.store(false, Ordering::Release);
                     return Availability {
                         status: AvailabilityStatus::Unknown,
-                        detail: Some(failure.detail()),
+                        detail: Some(failure.message),
                         ..availability
                     };
                 }
             };
-            self.plugin_dirs.store(facts.plugin_dirs, Ordering::Relaxed);
-            self.delegation_support.store(facts.delegation, Ordering::Relaxed);
-            self.probe.state.store(PROBE_READY, Ordering::Release);
+            self.probe.plugin_dirs.store(facts.plugin_dirs, Ordering::Relaxed);
+            self.probe.delegation.store(facts.delegation, Ordering::Relaxed);
+            self.probe.ready.store(true, Ordering::Release);
         } else {
-            self.delegation_support.store(0, Ordering::Relaxed);
-            self.probe.state.store(PROBE_FAILED, Ordering::Release);
+            self.probe.delegation.store(0, Ordering::Relaxed);
+            self.probe.ready.store(false, Ordering::Release);
         }
         availability
     }
@@ -590,6 +566,7 @@ impl OmpAdapter {
         if !config.disabled_tools.is_empty() {
             config.host_tools.retain(|tool| !host_tool_disabled(&config.disabled_tools, &tool.name));
         }
+        let probe = || omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
         if config.sandbox_only {
             if config.delegated_access.is_some() {
                 return fail(Errc::PermissionDenied, "a sandbox worker can't also be a delegated session");
@@ -597,8 +574,7 @@ impl OmpAdapter {
             if !config.mcp_servers.is_empty() {
                 return fail(Errc::PermissionDenied, "a sandbox worker can't load MCP servers");
             }
-            let probe = omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
-            let help = access_probe(probe, "--help", &[]).await?;
+            let help = access_probe(probe(), "--help", &[]).await?;
             if !sandbox_support(&String::from_utf8_lossy(&help)) {
                 return fail(Errc::Unsupported, "OMP lacks the flags to run a sandbox-only session without native tools, extensions or MCP; update OMP");
             }
@@ -607,8 +583,7 @@ impl OmpAdapter {
             if config.sandbox_only || config.delegated_access.is_some() {
                 return fail(Errc::PermissionDenied, "a plan launch can't also be a sandbox worker or a delegated session");
             }
-            let probe = omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
-            let help = access_probe(probe, "--help", &[]).await?;
+            let help = access_probe(probe(), "--help", &[]).await?;
             let help = String::from_utf8_lossy(&help);
             if !sandbox_support(&help) {
                 return fail(Errc::Unsupported, "OMP can't launch a verified read-only plan session; update OMP");
@@ -620,15 +595,12 @@ impl OmpAdapter {
         if let Some(tools) = &plan_tools && !tools.is_empty() {
             options.args.push(tools_arg(tools));
         }
-        let policy_file = if config.app_plan {
-            Some(add_config(&mut options, &self.config.state_dir, &sandbox_policy(&[]))?)
-        } else if config.sandbox_only {
+        let policy_file = if config.app_plan || config.sandbox_only {
             Some(add_config(&mut options, &self.config.state_dir, &sandbox_policy(&config.host_tools))?)
         } else if let Some(access) = config.delegated_access {
             if !config.mcp_servers.is_empty() {
                 return fail(Errc::Unsupported, "target_access_unsupported");
             }
-            let probe = || omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
             let source = config.delegation_source_cwd.as_deref();
             if source.is_none() && access != AccessLevel::ReadOnly {
                 return fail(Errc::Unsupported, "OMP can't delegate writable access without the lead's original project folder");
@@ -706,17 +678,14 @@ impl OmpAdapter {
         if !config.app_plan && !config.sandbox_only && config.delegated_access.is_none() {
             let extension = write_state_file(&self.config.state_dir, "model-refresh.ts", include_str!("model-refresh.ts"))?;
             options.args.extend(["--extension".into(), std::path::absolute(extension)?.into_os_string()]);
-        }
-        if config.delegated_access.is_none() && !config.sandbox_only && !config.app_plan && config.disabled_tools.is_empty()
-            && let Some(extension) = options.jam_extension_mut() {
-            let probe = omgui_rpc::proc::session_command(config.executable.as_deref().unwrap_or(&self.config.executable), &config.cwd, &config.env);
-            if access_probe(probe, "--version", &[]).await.as_deref().is_ok_and(crate::platform::compatible) {
+            if config.disabled_tools.is_empty() && let Some(extension) = options.jam_extension_mut()
+                && access_probe(probe(), "--version", &[]).await.as_deref().is_ok_and(crate::platform::compatible)
+            {
                 let launcher = concat!(include_str!("platform.ts"), "\n", include_str!("launch-admission.ts"), "\n", include_str!("jam-launcher.ts"));
                 *extension = write_state_file(&self.config.state_dir, "jam-launcher.ts", launcher)
                     .ok().and_then(|path| std::path::absolute(path).ok());
             }
         }
-        let session_events = config.session_events.clone();
         let (client, mut events) = loop {
             match RpcClient::start(options.clone()).await {
                 Ok(spawned) => break spawned,
@@ -848,7 +817,7 @@ impl OmpAdapter {
         let mapper = Mutex::new(mapper);
         let shared = Arc::new(Shared {
             sink, mapper, state: watch::Sender::new(initial), failure: Mutex::new(None), client: client.downgrade(),
-            events: Mutex::new(session_events),
+            events: Mutex::new(config.session_events.take()),
             prompt_delivery: Mutex::default(),
             shell: Arc::default(),
             active_shell: Mutex::default(),
@@ -864,7 +833,7 @@ impl OmpAdapter {
                     break reader.client.upgrade().and_then(|client| client.disconnect_reason())
                         .unwrap_or_else(|| "omp stopped sending events".to_owned());
                 }
-                if let Err(error) = reader.feed(Input::Frame(incoming)) {
+                if let Err(error) = reader.feed(incoming) {
                     if let Some(client) = reader.client.upgrade() { client.kill(); }
                     break format!("OMGUI requested shutdown because omp event handling failed: {error}");
                 }
@@ -892,10 +861,10 @@ impl Adapter for OmpAdapter {
     }
 
     async fn ensure_capabilities(&self) {
-        if self.probe.state.load(Ordering::Acquire) == PROBE_READY { return; }
+        if self.probe.ready.load(Ordering::Acquire) { return; }
         let seen = self.probe.attempts.load(Ordering::Acquire);
         let _guard = self.probe.lock.lock().await;
-        if self.probe.state.load(Ordering::Acquire) == PROBE_READY { return; }
+        if self.probe.ready.load(Ordering::Acquire) { return; }
         if self.probe.attempts.load(Ordering::Acquire) != seen { return; }
         let availability = self.detect().await;
         self.probe.attempts.fetch_add(1, Ordering::Release);
@@ -906,7 +875,7 @@ impl Adapter for OmpAdapter {
 
     fn capabilities(&self) -> Capabilities {
         let mut features = vec![Feature::Rewind, Feature::Compaction, Feature::ClearContext, Feature::CancelSubagent, Feature::SessionOptions, Feature::Shell, Feature::Subagents, Feature::SubagentMessages, Feature::OmpTools, Feature::AdvisorRules, Feature::RewindInPlace, Feature::SessionExtras, Feature::LiveVoice];
-        if self.plugin_dirs.load(Ordering::Acquire) { features.push(Feature::McpPluginDirs); }
+        if self.probe.plugin_dirs.load(Ordering::Acquire) { features.push(Feature::McpPluginDirs); }
         Capabilities {
             model_switch: ModelSwitch::PerCall, context_delivery: vec![ContextDelivery::SystemPrompt],
             host_tools: true, sandbox_only: true, queue_mid_turn: true, effort: true, import: true, export: true,
@@ -915,7 +884,7 @@ impl Adapter for OmpAdapter {
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
-        let supported = self.delegation_support.load(Ordering::Relaxed);
+        let supported = self.probe.delegation.load(Ordering::Relaxed);
         match (supported & READ_ONLY != 0, supported & CAPPED_WRITES != 0, supported & FULL != 0) {
             (true, true, _) => &AccessLevel::ALL,
             (false, true, _) => &[AccessLevel::Ask, AccessLevel::Edits, AccessLevel::Full],
@@ -950,10 +919,10 @@ impl Adapter for OmpAdapter {
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         let (root, file, titled) = session_file(dom)?;
         let session = self.launch(config, LaunchSource::Reopen { file: &file, dom }, sink, root, titled).await?;
-        if session.request::<CancellationResult>(Command::Fork { entry_id: None }).await?.cancelled {
+        if session.client.request::<CancellationResult>(Command::Fork { entry_id: None }).await?.cancelled {
             return fail(Errc::Protocol, "omp cancelled fork");
         }
-        let state = session.request::<rpc::SessionState>(Command::GetState).await?;
+        let state = session.client.request::<rpc::SessionState>(Command::GetState).await?;
         let w = DomWriter::new(&*session.shared.sink);
         if let Some(path) = state.session_file {
             w.set(root, X_SESSION_FILE, path)?;
@@ -1043,18 +1012,16 @@ fn branch_todos(data: &Json) -> Result<Vec<OmpRewindTodo>> {
     Ok(entries.into_iter().rev().filter_map(Json::as_object).find_map(todo::entry_snapshot).unwrap_or_default())
 }
 
-fn branch_user_messages(tree: &[Json], leaf_id: &str) -> Vec<(String, String)> {
+fn branch_user_messages<'a>(tree: &'a [Json], leaf_id: &str) -> impl Iterator<Item = (&'a str, Cow<'a, str>)> {
     branch_entries(tree, leaf_id).into_iter().flatten().filter_map(|e| {
         if e["type"].as_str() != Some("message") || e["message"]["role"].as_str() != Some("user") { return None }
-        let id = e["id"].as_str()?.to_owned();
-        let content = &e["message"]["content"];
-        let text = match content {
-            Json::String(s) => s.clone(),
-            Json::Array(parts) => parts.iter().filter(|p| p["type"].as_str() == Some("text")).filter_map(|p| p["text"].as_str()).collect(),
-            _ => String::new(),
+        let text = match &e["message"]["content"] {
+            Json::String(s) => Cow::Borrowed(s.as_str()),
+            Json::Array(parts) => Cow::Owned(parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect()),
+            _ => return None,
         };
-        (!text.is_empty()).then_some((id, text))
-    }).collect()
+        (!text.is_empty()).then_some((e["id"].as_str()?, text))
+    })
 }
 
 const RENAME_ACK: Duration = Duration::from_secs(30);
@@ -1080,43 +1047,22 @@ struct Shared {
 }
 
 impl Shared {
-    fn feed(self: &Arc<Self>, input: Input) -> Result<()> {
-        match input {
-            Input::Frame(Incoming::Event(Event::QueueUpdate { steering, follow_up })) => {
-                self.emit(SessionEvent::QueueUpdate { steering, follow_up });
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::DictationState { capture_id, state })) => {
-                self.emit(SessionEvent::DictationState { capture_id, state });
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::DictationTranscript { capture_id, text })) => {
-                self.emit(SessionEvent::DictationTranscript { capture_id, text });
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::DictationEnd { capture_id, text, error })) => {
-                self.emit(SessionEvent::DictationEnd { capture_id, text, error });
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::BtwRecord { record })) => {
-                self.emit(SessionEvent::BtwRecord(record));
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::BtwDelta { record_id, delta })) => {
-                self.emit(SessionEvent::BtwDelta { record_id, delta });
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::Notice { message, source, .. })) if source.as_deref() == Some("btw-history") => {
-                self.emit(SessionEvent::Notice(message));
-                return Ok(());
-            }
-            Input::Frame(Incoming::Event(Event::Unknown(raw))) if raw["type"] == "response" => {
+    fn feed(self: &Arc<Self>, incoming: Incoming) -> Result<()> {
+        use Incoming::Event as Frame;
+        match incoming {
+            Frame(Event::QueueUpdate { steering, follow_up }) => self.emit(SessionEvent::QueueUpdate { steering, follow_up }),
+            Frame(Event::DictationState { capture_id, state }) => self.emit(SessionEvent::DictationState { capture_id, state }),
+            Frame(Event::DictationTranscript { capture_id, text }) => self.emit(SessionEvent::DictationTranscript { capture_id, text }),
+            Frame(Event::DictationEnd { capture_id, text, error }) => self.emit(SessionEvent::DictationEnd { capture_id, text, error }),
+            Frame(Event::BtwRecord { record }) => self.emit(SessionEvent::BtwRecord(record)),
+            Frame(Event::BtwDelta { record_id, delta }) => self.emit(SessionEvent::BtwDelta { record_id, delta }),
+            Frame(Event::Notice { message, source, .. }) if source.as_deref() == Some("btw-history") => self.emit(SessionEvent::Notice(message)),
+            Frame(Event::Unknown(raw)) if raw["type"] == "response" => {
                 if let Some((id, response)) = rpc::prompt_response(&raw) {
                     self.acknowledge_prompt(id, response);
                 }
-                return Ok(());
             }
-            input => self.feed_input(input)?,
+            other => return self.feed_input(Input::Frame(other)),
         }
         Ok(())
     }
@@ -1323,13 +1269,16 @@ fn prompt_message<'a>(text: impl Into<Cow<'a, str>>, files: &[String]) -> Cow<'a
 }
 
 impl OmpSession {
+    // Multi-step operations check once at admission and use the client directly for follow-up requests.
     async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
+        self.open()?;
         Ok(self.client.request(command).await?)
     }
 
     async fn dictation<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
-        match tokio::time::timeout(DICTATION_DEADLINE, self.request(command)).await {
-            Ok(result) => result,
+        self.open()?;
+        match tokio::time::timeout(DICTATION_DEADLINE, self.client.request(command)).await {
+            Ok(result) => result.map_err(Error::from),
             Err(_) => fail(Errc::Timeout, format!("omp didn't answer dictation within {DICTATION_DEADLINE:?}")),
         }
     }
@@ -1342,11 +1291,10 @@ impl OmpSession {
     async fn rewind_entry(&self, entry: Option<&str>, user_index: usize, text: &str) -> Result<(String, Json)> {
         let data = Self::read_rewind_tree(&self.client).await?;
         let leaf = data["leafId"].as_str().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "no active leaf"))?;
-        let messages = branch_user_messages(data["tree"].as_array().map_or(&[], Vec::as_slice), leaf);
-        let (id, _) = messages.get(user_index).filter(|(id, native_text)| {
-            native_text == text && entry.is_none_or(|entry| entry == id)
-        }).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The selected prompt did not match the active omp branch"))?;
-        Ok((id.clone(), data))
+        let (id, _) = branch_user_messages(data["tree"].as_array().map_or(&[], Vec::as_slice), leaf)
+            .nth(user_index).filter(|(id, native_text)| native_text.as_ref() == text && entry.is_none_or(|entry| entry == *id))
+            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The selected prompt did not match the active omp branch"))?;
+        Ok((id.to_owned(), data))
     }
 
     async fn verify_navigation(client: &RpcClient, entry: &str, before: Option<Json>) -> Result<Json, NavigationError> {
@@ -1490,12 +1438,12 @@ impl HarnessSession for OmpSession {
             return Ok(());
         }
         let mark = self.shared.mapper.locked().mark();
-        let restored = self.request::<RestoredQueue>(Command::AbortAndRestoreQueue).await?;
+        let restored = self.client.request::<RestoredQueue>(Command::AbortAndRestoreQueue).await?;
         let text = restored.steering.into_iter().chain(restored.follow_up).map(|m| m.text).filter(|text| !text.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
         if !text.is_empty() {
             self.shared.write(|w, session| w.insert(session, ElementKind::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, "restore_editor_text")], text).map(drop))?;
         }
-        let settled = self.request::<rpc::SessionState>(Command::GetState).await.is_ok_and(|s| s.is_settled.unwrap_or(!s.is_streaming));
+        let settled = self.client.request::<rpc::SessionState>(Command::GetState).await.is_ok_and(|s| s.is_settled.unwrap_or(!s.is_streaming));
         let stuck = settled && tokio::time::timeout(SETTLE_GRACE, self.wait_idle()).await.is_err();
         if stuck {
             self.shared.update(|mapper, w| mapper.cancel_turn(w, &mark))?;
@@ -1509,7 +1457,7 @@ impl HarnessSession for OmpSession {
         let Some(Reply { response, steer }) = self.shared.update(|mapper, w| mapper.answer(decision, &answer, w))? else { return Ok(()) };
         self.client.respond_ui(&response)?;
         if let Some(steer) = steer {
-            self.request::<Json>(Command::Steer { message: steer }).await?;
+            self.client.request::<Json>(Command::Steer { message: steer }).await?;
         }
         Ok(())
     }
@@ -1518,7 +1466,7 @@ impl HarnessSession for OmpSession {
         self.open()?;
         let split = omgui_settings_api::selector::split_model(&selection.model);
         let (provider, model) = split.ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("model `{}` isn't a provider/model selector", selection.model)))?;
-        let model: ModelInfo = self.request(Command::SetModel { provider: provider.into(), model_id: model.into(), role: selection.role.clone() }).await?;
+        let model: ModelInfo = self.client.request(Command::SetModel { provider: provider.into(), model_id: model.into(), role: selection.role }).await?;
         self.shared.write(|w, session| w.set(session, attr::MODEL, model.selector()))
     }
 
@@ -1527,39 +1475,33 @@ impl HarnessSession for OmpSession {
     async fn models(&self) -> Result<Vec<HarnessModel>> {
         self.open()?;
         match self.client.request::<RpcModelPickerResult>(Command::GetModelPicker { query: None, limit: Some(10_000) }).await {
-            Ok(picker) if picker.total <= picker.rows.len() => Ok(picker.rows.iter().map(picker_model).collect()),
-            Ok(_) => Ok(self.request::<rpc::Models>(Command::GetAvailableModels).await?.models.iter().map(harness_model).collect()),
-            Err(RpcError::Command { message, .. }) if message.contains("Unknown command") => {
-                Ok(self.request::<rpc::Models>(Command::GetAvailableModels).await?.models.iter().map(harness_model).collect())
-            }
-            Err(err) => Err(err.into()),
+            Ok(picker) if picker.total <= picker.rows.len() => return Ok(picker.rows.iter().map(picker_model).collect()),
+            Ok(_) => {}
+            Err(RpcError::Command { message, .. }) if message.contains("Unknown command") => {}
+            Err(err) => return Err(err.into()),
         }
+        Ok(self.client.request::<rpc::Models>(Command::GetAvailableModels).await?.models.iter().map(harness_model).collect())
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {
-        self.open()?;
         self.request::<Json>(Command::SetThinkingLevel { level: effort.clone() }).await?;
         self.shared.write(|w, session| w.set(session, attr::EFFORT, effort))
     }
 
     async fn compact(&self, instructions: Option<String>) -> Result<()> {
-        self.open()?;
         self.request::<CompactionResult>(Command::Compact { custom_instructions: instructions }).await.map(drop)
     }
 
     async fn rename(&self, name: String) -> Result<()> {
-        self.open()?;
         self.request::<Json>(Command::SetSessionName { name }).await.map(drop)
     }
 
     async fn clear_context(&self) -> Result<()> {
-        self.open()?;
         self.request::<Json>(Command::ClearContext).await?;
         self.shared.write(|w, session| w.insert(session, ElementKind::Compaction, std::iter::empty::<(&str, Value)>(), CONTEXT_CLEARED).map(drop))
     }
 
     async fn cancel_subagent(&self, id: &str) -> Result<bool> {
-        self.open()?;
         Ok(self.request::<CancellationResult>(Command::CancelSubagent { subagent_id: id.into() }).await?.cancelled)
     }
 
@@ -1586,12 +1528,10 @@ impl HarnessSession for OmpSession {
     }
 
     async fn promote_queued(&self, message: String) -> Result<bool> {
-        self.open()?;
         Ok(self.request::<PromoteQueuedResult>(Command::PromoteQueuedMessage { message }).await?.promoted)
     }
 
     async fn remove_queued(&self, message: String, queue: QueueKind) -> Result<bool> {
-        self.open()?;
         let queue = match queue {
             QueueKind::Steering => QueuedQueue::Steering,
             QueueKind::FollowUp => QueuedQueue::FollowUp,
@@ -1600,27 +1540,22 @@ impl HarnessSession for OmpSession {
     }
 
     async fn btw(&self, question: String, record_id: Option<String>) -> Result<BtwRecord> {
-        self.open()?;
         Ok(self.request::<rpc::BtwResult>(Command::Btw { question, record_id }).await?.record)
     }
 
     async fn btw_cancel(&self, record_id: Option<String>) -> Result<bool> {
-        self.open()?;
         Ok(self.request::<rpc::BtwCancelResult>(Command::BtwCancel { record_id }).await?.cancelled)
     }
 
     async fn btw_history(&self) -> Result<Vec<BtwRecord>> {
-        self.open()?;
         Ok(self.request::<rpc::BtwHistory>(Command::GetBtwHistory).await?.records)
     }
 
     async fn set_option(&self, option: SessionOption) -> Result<()> {
-        self.open()?;
         self.request::<Json>(option_command(option)).await.map(drop)
     }
 
     async fn predict_word(&self, text: String, cursor: u32) -> Result<Option<String>> {
-        self.open()?;
         Ok(self.request::<WordPrediction>(Command::PredictWord { text, cursor }).await?.suffix)
     }
 
@@ -1666,13 +1601,12 @@ impl HarnessSession for OmpSession {
     }
 
     async fn subagent_transcript(&self, id: &str) -> Result<SubagentTranscript> {
-        self.open()?;
         let list: Json = self.request(Command::GetSubagents).await?;
         let running = |agent: &Json| agent["status"].as_str().is_some_and(|s| !matches!(s, "completed" | "failed" | "aborted" | "cancelled"));
         let addressable = list["subagents"].as_array().into_iter().flatten().any(|agent| agent["id"] == id && running(agent));
         let child = Arc::clone(self.transcripts.locked().entry(id.to_owned()).or_default());
         let mut child = child.lock().await;
-        let response: SubagentMessages = self.request(Command::GetSubagentMessages { subagent_id: id.into(), from_byte: child.next_byte }).await?;
+        let response: SubagentMessages = self.client.request(Command::GetSubagentMessages { subagent_id: id.into(), from_byte: child.next_byte }).await?;
         if response.reset || !response.entries.is_empty() {
             child.dom = None;
         }
@@ -1780,24 +1714,19 @@ impl HarnessSession for OmpSession {
     }
 
     async fn stats(&self) -> Result<SessionStats> {
-        self.open()?;
         self.request(Command::GetSessionStats).await
     }
 
     async fn goal(&self, op: GoalOp) -> Result<Option<GoalInfo>> {
-        self.open()?;
         let res: Json = self.request(Command::Goal { op }).await?;
         res.get("goal").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose().map_err(|e| omgui_util_api::error::err(Errc::Protocol, e.to_string()))
     }
 
     async fn handoff(&self, instructions: Option<String>) -> Result<()> {
-        self.open()?;
-        let _: Option<Json> = self.request(Command::Handoff { custom_instructions: instructions }).await?;
-        Ok(())
+        self.request::<Option<Json>>(Command::Handoff { custom_instructions: instructions }).await.map(drop)
     }
 
     async fn export_html(&self, output_path: Option<String>) -> Result<String> {
-        self.open()?;
         let res: Json = self.request(Command::ExportHtml { output_path }).await?;
         res.get("path").and_then(Json::as_str).map(str::to_owned).ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "export_html missing path"))
     }
@@ -1816,12 +1745,10 @@ impl HarnessSession for OmpSession {
     }
 
     async fn dictation_start(&self, capture_id: String) -> Result<()> {
-        self.open()?;
         self.dictation::<Json>(Command::DictationStart { capture_id }).await.map(drop)
     }
 
     async fn dictation_stop(&self) -> Result<String> {
-        self.open()?;
         #[derive(Deserialize, Default)]
         struct Stop {
             #[serde(default)]

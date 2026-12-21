@@ -9,6 +9,7 @@ use omgui_core_api::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, Messag
 use omgui_core_api::NodeId;
 use omgui_util_api::error::{Errc, Result};
 use serde_json::{Map, Value as Json, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -56,38 +57,37 @@ impl NativeCodec for OmpNative {
     }
 }
 
-struct Line {
+struct Line<'a> {
     line: i64,
-    raw: String,
+    raw: Cow<'a, str>,
     json: Map<String, Json>,
     changed: bool,
     ts: i64,
 }
 
-impl Line {
+impl Line<'_> {
     fn str(&self, key: &str) -> Option<&str> {
         self.json.get(key).and_then(Json::as_str)
     }
 }
 
-fn lines(text: &str) -> impl Iterator<Item = Line> + '_ {
-    text.lines().filter(|raw| !raw.trim().is_empty()).filter_map(|raw| match serde_json::from_str::<Json>(raw) {
+fn parse(text: &str) -> Result<(Option<Line<'_>>, Line<'_>, Vec<Line<'_>>)> {
+    let mut lines = text.lines().filter(|raw| !raw.trim().is_empty()).filter_map(|raw| match serde_json::from_str::<Json>(raw) {
         Ok(Json::Object(json)) => Some((raw, json)),
         _ => None,
-    }).enumerate().map(|(index, (raw, json))| Line { line: index as i64, raw: raw.to_owned(), json, changed: false, ts: 0 })
-}
-
-pub(super) fn todo_snapshot(text: &str) -> Option<Vec<OmpRewindTodo>> {
-    let mut lines = lines(text);
-    let mut header = lines.next()?;
-    if header.str("type") == Some("title") {
-        header = lines.next()?;
-    }
+    }).enumerate().map(|(index, (raw, json))| Line { line: index as i64, raw: Cow::Borrowed(raw), json, changed: false, ts: 0 }).peekable();
+    let title = lines.next_if(|line| line.str("type") == Some("title"));
+    let mut header = lines.next().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the file has no session header"))?;
     if header.str("type") != Some("session") || header.str("id").is_none() {
-        return None;
+        return Err(omgui_util_api::error::err(Errc::Parse, format!("line {} isn't a session header", header.line)));
     }
     let mut entries: Vec<_> = lines.collect();
     migrate(&mut header, &mut entries);
+    Ok((title, header, entries))
+}
+
+pub(super) fn todo_snapshot(text: &str) -> Option<Vec<OmpRewindTodo>> {
+    let (_, _, entries) = parse(text).ok()?;
     Some(latest_todos(&entries, &active_path(&entries)))
 }
 
@@ -96,22 +96,9 @@ fn latest_todos(entries: &[Line], path: &[usize]) -> Vec<OmpRewindTodo> {
 }
 
 pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result<()> {
-    let mut lines = lines(text);
-    let no_header = || omgui_util_api::error::err(Errc::Parse, "the file has no session header");
-    let mut first = lines.next().ok_or_else(no_header)?;
-    let mut title_slot = None;
-    if first.str("type") == Some("title") {
-        title_slot = Some(first);
-        first = lines.next().ok_or_else(no_header)?;
-    }
-    let mut header = first;
-    if header.str("type") != Some("session") || header.str("id").is_none() {
-        return Err(omgui_util_api::error::err(Errc::Parse, format!("line {} isn't a session header", header.line)));
-    }
-    let mut entries: Vec<Line> = lines.collect();
-    migrate(&mut header, &mut entries);
+    let (title_slot, mut header, mut entries) = parse(text)?;
     for line in std::iter::once(&mut header).chain(entries.iter_mut()).filter(|line| line.changed) {
-        line.raw = serde_json::to_string(&line.json)?;
+        line.raw = Cow::Owned(serde_json::to_string(&line.json)?);
     }
     header.ts = header.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(0);
     let mut previous = header.ts;
@@ -132,12 +119,12 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
         model_change(entry.str("type"), entry.str("role"), entry.str("model"))
     });
     attrs.extend(resume_selector(changes).map(|model| (attr::MODEL, model.into())));
-    attrs.extend([(X_ENTRY, header.raw.as_str().into()), (X_LINE, header.line.into())]);
+    attrs.extend([(X_ENTRY, header.raw.as_ref().into()), (X_LINE, header.line.into())]);
     let session = sink.commit_at(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), header.ts)?.node;
 
     let mut importer = Importer { sink, session, turn: None, turns: Vec::new(), starts: HashMap::new() };
     if let Some(slot) = &title_slot {
-        importer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_str(), header.ts)?;
+        importer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_ref(), header.ts)?;
     }
     for &index in &path {
         importer.entry(&entries[index])?;
@@ -147,7 +134,7 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
     CurrentTodos::default().replace(&DomWriter::new(sink).at(ts), session, latest_todos(&entries, &path))?;
     let on_path: HashSet<usize> = path.into_iter().collect();
     for (_, entry) in entries.iter().enumerate().filter(|(index, _)| !on_path.contains(index)) {
-        importer.insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_str(), entry.ts)?;
+        importer.insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_ref(), entry.ts)?;
     }
     Ok(())
 }
@@ -400,7 +387,7 @@ impl Importer<'_> {
             }
             None => self.session,
         };
-        self.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_str(), entry.ts).map(drop)
+        self.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_ref(), entry.ts).map(drop)
     }
 
     fn open(&mut self, attrs: Vec<(&str, Value)>, ts: i64) -> Result<NodeId> {
@@ -424,7 +411,7 @@ fn ext_attrs(kind: &str, line: &Line) -> Vec<(&'static str, Value)> {
 }
 
 fn mark(attrs: &mut Vec<(&str, Value)>, entry: &Line) {
-    attrs.extend([(X_ENTRY, entry.raw.as_str().into()), (X_LINE, entry.line.into())]);
+    attrs.extend([(X_ENTRY, entry.raw.as_ref().into()), (X_LINE, entry.line.into())]);
 }
 
 pub(crate) fn content_text(content: Option<&Json>) -> String {

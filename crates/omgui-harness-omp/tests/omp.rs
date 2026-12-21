@@ -666,6 +666,15 @@ fn adapter(dir: &Path, fake: &FakeProcess) -> OmpAdapter {
     OmpAdapter::new(OmpAdapterConfig { executable: fake.executable().to_owned(), ..OmpAdapterConfig::new("owner", dir.join("state")) })
 }
 
+async fn start_script(script: &str, id: &str, named: bool) -> (tempfile::TempDir, FakeProcess, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeProcess::install(dir.path(), script).unwrap();
+    let sink = Arc::new(WatchSink::default());
+    let config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), named, ..Default::default() };
+    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    (dir, fake, sink, session)
+}
+
 fn native_policy(cwd: &Path, mode: &str, approvals: Value, bash: Value) {
     let policy = json!({
         "tools.approvalMode": {"value": mode},
@@ -1380,11 +1389,7 @@ async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
         if let Some(leaf) = leaf {
             script.push_str(&reply("get_tree", &rewind_todo_tree(leaf)));
         }
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let sink = Arc::new(WatchSink::default());
-        let config = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+        let (_dir, _fake, sink, session) = start_script(&script, "app-1", false).await;
         let writer = DomWriter::new(&sink.inner);
         let root = sink.inner.dom().root().unwrap().id;
         let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
@@ -1425,11 +1430,7 @@ async fn omp_rewind_matches_background_file_mentions_and_context_without_restori
     script.push_str(&reply("get_tree", &tree(json!("e1"))));
     script.push_str(&reply("navigate_tree", r#"{"cancelled":false}"#));
     script.push_str(&reply("get_tree", &tree(Value::Null)));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (_dir, _fake, sink, session) = start_script(&script, "app-1", false).await;
     let writer = DomWriter::new(&sink.inner);
     let root = sink.inner.dom().root().unwrap().id;
     let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
@@ -1881,21 +1882,12 @@ async fn cancelled_prompt_waiter_keeps_one_unacknowledged_submission() {
     script.push_str("> {\"type\":\"response\",\"id\":\"{{latest}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":true}}\n");
     script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\nawait-file acknowledge-third\n");
     script.push_str("> {\"type\":\"response\",\"id\":\"{{after}}\",\"command\":\"prompt\",\"success\":true,\"data\":{\"agentInvoked\":false}}\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
     let detached = String::from("/test ") + &"x".repeat(256 * 1024);
     let editor_files = DraftAttachments { files: vec!["notes.txt".into()], ..Default::default() };
-    let mut waiter = Box::pin(session.send(Prompt {
+    detach_command(&fake, "prompt", 1, session.send(Prompt {
         text: detached.clone(), by: "original author".into(), editor_files: editor_files.clone(), ..Default::default()
-    }));
-    tokio::select! {
-        result = &mut waiter => panic!("detached prompt settled before its ACK: {result:?}"),
-        () = wait_for_omp_command(&fake, "prompt", 1) => {}
-    }
-    drop(waiter);
+    })).await;
 
     for _ in 1..8 {
         let error = tokio::time::timeout(Duration::from_secs(1), session.send(Prompt {
@@ -1959,21 +1951,12 @@ await-file reject
 await-file settle-unrelated
 > {"type":"session_settled"}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
-    let mut waiter = Box::pin(session.send(Prompt {
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
+    detach_command(&fake, "prompt", 1, session.send(Prompt {
         text: "rejected text".into(), by: "rejected author".into(),
         editor_files: DraftAttachments { files: vec!["rejected.txt".into()], ..Default::default() },
         ..Default::default()
-    }));
-    tokio::select! {
-        result = &mut waiter => panic!("prompt settled before rejection: {result:?}"),
-        () = wait_for_omp_command(&fake, "prompt", 1) => {}
-    }
-    drop(waiter);
+    })).await;
 
     std::fs::write(dir.path().join("start-unrelated"), "").unwrap();
     sink.until("the unrelated reply", |dom| dom.iter().any(|n| n.text == "Unrelated work")).await;
@@ -2045,16 +2028,12 @@ await-file complete-detached
     script.push_str(r#"> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":true}
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
     let editor_files = DraftAttachments { files: vec!["detached.txt".into()], ..Default::default() };
-    detach_omp_prompt(session.as_ref(), &fake, Prompt {
+    detach_command(&fake, "prompt", 1, session.send(Prompt {
         text: "detached text".into(), by: "detached author".into(), editor_files: editor_files.clone(),
         ..Default::default()
-    }, 1).await;
+    })).await;
 
     std::fs::write(dir.path().join("start-turns"), "").unwrap();
     sink.until("second turn output", |dom| dom.iter().any(|n| n.text == "Detached reply")).await;
@@ -2085,11 +2064,10 @@ await-file complete-detached
     session.shutdown().await.unwrap();
 }
 
-async fn detach_omp_prompt(session: &dyn HarnessSession, fake: &FakeProcess, prompt: Prompt, count: usize) {
-    let mut waiter = Box::pin(session.send(prompt));
+async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, count: usize, request: impl Future<Output = T>) {
     tokio::select! {
-        result = &mut waiter => panic!("prompt returned before detachment: {result:?}"),
-        () = wait_for_omp_command(fake, "prompt", count) => {}
+        result = request => panic!("{command} returned before detachment: {result:?}"),
+        () = wait_for_omp_command(fake, command, count) => {}
     }
 }
 
@@ -2106,15 +2084,11 @@ await-file complete-command
 > {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":false}
 > {"type":"thinking_level_changed","thinkingLevel":"high"}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
     let editor_files = DraftAttachments { files: vec!["notes.txt".into()], ..Default::default() };
-    detach_omp_prompt(session.as_ref(), &fake, Prompt {
+    detach_command(&fake, "prompt", 1, session.send(Prompt {
         text: "/test".into(), by: "command author".into(), editor_files: editor_files.clone(), ..Default::default()
-    }, 1).await;
+    })).await;
 
     std::fs::write(dir.path().join("emit-command-output"), "").unwrap();
     sink.until("early command output", |dom| dom.iter().any(|n| n.text == "Early command output")).await;
@@ -2157,19 +2131,15 @@ await-file complete-detached
 > {"type":"prompt_result","id":"{{detached}}","agentInvoked":true,"status":"completed"}
 > {"type":"thinking_level_changed","thinkingLevel":"high"}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
     session.send(Prompt { text: "Prior prompt".into(), ..Default::default() }).await.unwrap();
     sink.until("the prior turn to settle", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
     tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
 
     let editor_files = DraftAttachments { files: vec!["detached.txt".into()], ..Default::default() };
-    detach_omp_prompt(session.as_ref(), &fake, Prompt {
+    detach_command(&fake, "prompt", 2, session.send(Prompt {
         text: "Detached prompt".into(), by: "detached author".into(), editor_files: editor_files.clone(), ..Default::default()
-    }, 2).await;
+    })).await;
     let frames = fake.received();
     let ids: Vec<_> = frames.iter().filter(|frame| frame["type"] == "prompt").map(|frame| frame["id"].as_str().unwrap()).collect();
     assert_eq!(ids.len(), 2);
@@ -2248,25 +2218,15 @@ await-file send-late-steer-frame
 await-file complete-following
 > {"type":"prompt_result","id":"{{following}}","agentInvoked":true,"status":"completed"}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
     session.send(Prompt { text: "Inspect the project".into(), ..Default::default() }).await.unwrap();
     sink.until("the reply before the steer", |dom| dom.iter().any(|n| n.text == "Before steering")).await;
 
     let editor_files = DraftAttachments { files: vec!["parser.rs".into()], ..Default::default() };
     let target = sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
-    {
-        let steer = session.steer_with_delivery(target, Prompt {
-            text: "Use the parser".into(), by: "steering author".into(), editor_files: editor_files.clone(), ..Default::default()
-        });
-        tokio::select! {
-            result = steer => panic!("steer returned before detachment: {result:?}"),
-            () = wait_for_omp_command(&fake, "prompt", 2) => {}
-        }
-    }
+    detach_command(&fake, "prompt", 2, session.steer_with_delivery(target, Prompt {
+        text: "Use the parser".into(), by: "steering author".into(), editor_files: editor_files.clone(), ..Default::default()
+    })).await;
     std::fs::write(dir.path().join("echo-steer"), "").unwrap();
     sink.until("the reply after the steer echo", |dom| dom.iter().any(|n| n.text == "After steering")).await;
     std::fs::write(dir.path().join("complete-primary"), "").unwrap();
@@ -2342,12 +2302,8 @@ await-file send-result
 "#);
     script.push_str(&format!("> {}\n", json!({"type": "prompt_result", "id": "{{detached}}", "agentInvoked": true, "status": wire_status})));
     script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
-    detach_omp_prompt(session.as_ref(), &fake, Prompt { text: "Detached prompt".into(), ..Default::default() }, 1).await;
+    let (dir, fake, sink, session) = start_script(&script, "app", true).await;
+    detach_command(&fake, "prompt", 1, session.send(Prompt { text: "Detached prompt".into(), ..Default::default() })).await;
     std::fs::write(dir.path().join("run-detached"), "").unwrap();
     sink.until("the anonymous settlement", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
     let settled = sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
@@ -2391,11 +2347,7 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
 > {"type":"response","id":"{{accepted}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"prompt_result","status":"completed","agentInvoked":true}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), named: true, ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, _fake, sink, session) = start_script(&script, "app", true).await;
     let mut waiter = Box::pin(session.send(Prompt { text: "original".into(), by: "owner".into(), ..Default::default() }));
     tokio::select! {
         result = &mut waiter => panic!("anonymous events settled the send: {result:?}"),
@@ -2530,11 +2482,7 @@ async fn closing_omp_settles_an_in_flight_shell_job() {
     let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
     script.push_str(&reply("bash", r#"{"output":"finished","exitCode":0,"cancelled":false}"#));
     script.push_str("< bash\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (_dir, _fake, sink, session) = start_script(&script, "app", false).await;
     session.shell("first".into(), false).await.unwrap();
     let (interrupted, ()) = tokio::join!(session.shell("second".into(), false), async {
         sink.until("a pending shell job", |dom| dom.iter().any(|node| node.str_attr(attr::COMMAND) == Some("second"))).await;
@@ -2558,18 +2506,9 @@ async fn cancelled_shell_waiter_preserves_result_and_deduplicates_interrupt() {
     script.push_str("> {\"type\":\"response\",\"id\":\"{{abort}}\",\"command\":\"abort_bash\",\"success\":true,\"data\":null}\n");
     script.push_str("> {\"type\":\"response\",\"id\":\"{{running}}\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"actual output\",\"exitCode\":17,\"cancelled\":false}}\n");
     script.push_str("< bash no_response\n");
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", false).await;
 
-    let mut waiter = Box::pin(session.shell("running".into(), false));
-    tokio::select! {
-        result = &mut waiter => panic!("bash settled before its result: {result:?}"),
-        () = wait_for_omp_command(&fake, "bash", 1) => {}
-    }
-    drop(waiter);
+    detach_command(&fake, "bash", 1, session.shell("running".into(), false)).await;
     let status = |command: &str, expected: &str| sink.inner.with_dom(|dom| {
         let row = dom.iter().find(|n| n.str_attr(attr::COMMAND) == Some(command)).unwrap();
         assert_eq!(row.str_attr(attr::STATUS), Some(expected));
@@ -2578,12 +2517,7 @@ async fn cancelled_shell_waiter_preserves_result_and_deduplicates_interrupt() {
     status("running", "running");
     let overlap = tokio::time::timeout(Duration::from_secs(1), session.shell("overlap".into(), false)).await.unwrap().unwrap_err();
     assert_eq!(overlap.code, Errc::Busy);
-    let mut interrupt = Box::pin(session.interrupt());
-    tokio::select! {
-        result = &mut interrupt => panic!("interrupt settled before its ACK: {result:?}"),
-        () = wait_for_omp_command(&fake, "abort_bash", 1) => {}
-    }
-    drop(interrupt);
+    detach_command(&fake, "abort_bash", 1, session.interrupt()).await;
     for _ in 0..3 {
         tokio::time::timeout(Duration::from_secs(1), session.interrupt()).await.unwrap().unwrap();
     }
@@ -2595,12 +2529,7 @@ async fn cancelled_shell_waiter_preserves_result_and_deduplicates_interrupt() {
         assert_eq!((row.text.as_str(), row.int_attr("exit_code")), ("actual output", Some(17)));
     });
 
-    let mut waiter = Box::pin(session.shell("no response".into(), false));
-    tokio::select! {
-        result = &mut waiter => panic!("bash settled despite no result: {result:?}"),
-        () = wait_for_omp_command(&fake, "bash", 2) => {}
-    }
-    drop(waiter);
+    detach_command(&fake, "bash", 2, session.shell("no response".into(), false)).await;
     status("no response", "running");
     session.shutdown().await.unwrap();
     status("no response", "cancelled");
@@ -2621,21 +2550,12 @@ await-file reject-abort
 await-file finish-bash
 > {"type":"response","id":"{{running}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", false).await;
 
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(session.shell("running".into(), false), async {
             wait_for_omp_command(&fake, "bash", 1).await;
-            let mut interrupt = Box::pin(session.interrupt());
-            tokio::select! {
-                result = &mut interrupt => panic!("interrupt settled before rejection: {result:?}"),
-                () = wait_for_omp_command(&fake, "abort_bash", 1) => {}
-            }
-            drop(interrupt);
+            detach_command(&fake, "abort_bash", 1, session.interrupt()).await;
             session.interrupt().await.unwrap();
             std::fs::write(dir.path().join("reject-abort"), "").unwrap();
 
@@ -2674,11 +2594,7 @@ await-file reject-stale-abort
 await-file finish-bash
 > {"type":"response","id":"{{second}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
 "#);
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (dir, fake, sink, session) = start_script(&script, "app", false).await;
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stale = Box::pin(session.interrupt());
@@ -2720,11 +2636,7 @@ async fn interrupt_closes_a_turn_that_omp_already_settled() {
     script.push_str("> {\"type\":\"agent_start\"}\n");
     script.push_str(&reply("abort_and_restore_queue", r#"{"steering":[],"followUp":[]}"#));
     script.push_str(&reply("get_state", r#"{"sessionId":"native-2","isStreaming":false}"#));
-    let dir = tempfile::tempdir().unwrap();
-    let fake = FakeProcess::install(dir.path(), &script).unwrap();
-    let sink = Arc::new(WatchSink::default());
-    let config = SessionConfig { session_id: "app-2".into(), cwd: dir.path().to_owned(), ..Default::default() };
-    let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
+    let (_dir, _fake, sink, session) = start_script(&script, "app-2", false).await;
     session.send(Prompt { text: "go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
     sink.until("the turn opens", |dom| dom.iter().any(|node| node.kind == ElementKind::Turn && node.is_open_turn())).await;
     session.interrupt().await.unwrap();
@@ -2776,6 +2688,10 @@ async fn subagent_transcripts_and_messages_use_the_parent_rpc() {
     assert_eq!((&steer["subagentId"], &steer["message"]), (&json!("alpha"), &json!("hello")));
 }
 
+async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>) -> SessionEvent {
+    tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap()
+}
+
 #[tokio::test]
 async fn queued_messages_stream_to_the_host_and_can_be_promoted_against_a_fake_omp() {
     let mut script = session_script(r#"{"sessionId":"native-q","isStreaming":false}"#, false);
@@ -2786,8 +2702,7 @@ async fn queued_messages_stream_to_the_host_and_can_be_promoted_against_a_fake_o
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let config = SessionConfig { session_id: "app-q".into(), cwd: dir.path().to_owned(), session_events: Some(tx), ..Default::default() };
     let session = adapter(dir.path(), &fake).start(config, Arc::new(MemorySink::new())).await.unwrap();
-    let update = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(update, SessionEvent::QueueUpdate { steering: vec!["steer".into()], follow_up: vec!["next".into()] });
+    assert_eq!(next_event(&mut rx).await, SessionEvent::QueueUpdate { steering: vec!["steer".into()], follow_up: vec!["next".into()] });
     assert!(session.promote_queued("next".into()).await.unwrap());
     session.shutdown().await.unwrap();
     assert!(tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().is_none(), "the harness releases the event stream on shutdown");
@@ -2810,12 +2725,9 @@ async fn dictation_frames_reach_the_host_and_stop_returns_the_text() {
     let config = SessionConfig { session_id: "app-d".into(), cwd: dir.path().to_owned(), session_events: Some(tx), ..Default::default() };
     let session = adapter(dir.path(), &fake).start(config, Arc::new(MemorySink::new())).await.unwrap();
     session.dictation_start("cap-1".into()).await.unwrap();
-    let state = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(state, SessionEvent::DictationState { capture_id: "cap-1".into(), state: "starting".into() });
-    let transcript = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(transcript, SessionEvent::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
-    let end = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(end, SessionEvent::DictationEnd { capture_id: "cap-1".into(), text: "hello there".into(), error: None });
+    assert_eq!(next_event(&mut rx).await, SessionEvent::DictationState { capture_id: "cap-1".into(), state: "starting".into() });
+    assert_eq!(next_event(&mut rx).await, SessionEvent::DictationTranscript { capture_id: "cap-1".into(), text: "hello there".into() });
+    assert_eq!(next_event(&mut rx).await, SessionEvent::DictationEnd { capture_id: "cap-1".into(), text: "hello there".into(), error: None });
     assert_eq!(session.dictation_stop().await.unwrap(), "hello there");
     session.shutdown().await.unwrap();
     let frames = fake.received();
@@ -2842,14 +2754,10 @@ async fn side_questions_stream_records_and_deltas_against_a_fake_omp() {
     let session = adapter(dir.path(), &fake).start(config, sink.clone()).await.unwrap();
     let asked = session.btw("why".into(), None).await.unwrap();
     assert_eq!(asked, BtwRecord { id: "r1".into(), question: "why".into(), status: "running".into(), updated_at: 1.0, ..BtwRecord::default() });
-    let first = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(first, SessionEvent::BtwRecord(asked.clone()));
-    let second = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(second, SessionEvent::BtwDelta { record_id: "r1".into(), delta: "Two ".into() });
-    let third = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(third, SessionEvent::BtwRecord(BtwRecord { answer: "Two ".into(), status: "complete".into(), updated_at: 3.0, ..asked.clone() }));
-    let fourth = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.unwrap().unwrap();
-    assert_eq!(fourth, SessionEvent::Notice("side question answer was lost".into()));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::BtwRecord(asked.clone()));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::BtwDelta { record_id: "r1".into(), delta: "Two ".into() });
+    assert_eq!(next_event(&mut rx).await, SessionEvent::BtwRecord(BtwRecord { answer: "Two ".into(), status: "complete".into(), updated_at: 3.0, ..asked.clone() }));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Notice("side question answer was lost".into()));
     assert!(!sink.dom().iter().any(|node| node.text.contains("answer was lost")), "the notice stays out of the transcript");
     session.shutdown().await.unwrap();
     assert!(fake.received().iter().any(|frame| frame["type"] == "btw" && frame["question"] == "why"));

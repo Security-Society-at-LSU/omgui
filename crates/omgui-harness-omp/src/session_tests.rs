@@ -482,7 +482,11 @@ fn rpc_commands_and_picker_mapping() {
             {"entry": {"id": "u2-live", "type": "message", "message": {"role": "user", "content": "active"}}, "children": []}
         ]
     })];
-    assert_eq!(branch_user_messages(&tree, "u2-live"), vec![("u1".into(), "first".into()), ("u2-live".into(), "active".into())]);
+    assert_eq!(branch_user_messages(&tree, "u2-live").collect::<Vec<_>>(), [("u1", Cow::Borrowed("first")), ("u2-live", Cow::Borrowed("active"))]);
+    let parts = json!({"entry":{"type":"message","id":"blocks","message":{"role":"user","content":[
+        {"type":"text","text":"one"},{"type":"image","text":"ignore"},{"type":"text","text":"two"}
+    ]}}});
+    assert_eq!(branch_user_messages(&[parts], "blocks").next(), Some(("blocks", Cow::Borrowed("onetwo"))));
 }
 
 #[test]

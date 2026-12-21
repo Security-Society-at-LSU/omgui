@@ -173,10 +173,7 @@ pub struct BtwResult {
     pub record: BtwRecord,
 }
 
-#[derive(Deserialize)]
-pub struct BtwCancelResult {
-    pub cancelled: bool,
-}
+pub use CancellationResult as BtwCancelResult;
 
 #[derive(Deserialize)]
 pub struct BtwHistory {
