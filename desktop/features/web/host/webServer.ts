@@ -32,7 +32,7 @@ const contentTypes = new Map(Object.entries({
   '.png': 'image/png', '.ico': 'image/x-icon', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.woff': 'font/woff',
 }));
 
-const sharedScripts = new Set(['/tile-host.worker.js', '/composerGlow.worker.js', '/temml.js']);
+const sharedAssets = new Set(['/workspace.js', '/workspace.css', '/tile-host.worker.js', '/composerGlow.worker.js', '/temml.js']);
 
 function digest(token: string) {
   return createHash('sha256').update(token).digest('hex');
@@ -234,7 +234,7 @@ export class WebServer {
       const mime = contentTypes.get(extname(file));
       if (!mime || !/^\/(?:[\w.-]+\/)*[\w.-]+$/.test(file) || file.includes('..')) return res.writeHead(404).end();
       if (file === '/tile-host.worker.js') res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-eval'; frame-ancestors 'none'");
-      const shared = sharedScripts.has(file) || /^\/assets\/[\w.-]+\.woff2?$/.test(file);
+      const shared = sharedAssets.has(file) || /^\/assets\/[\w.-]+\.woff2?$/.test(file);
       const root = shared ? join(this.assets, '..', 'renderer') : this.assets;
       const bytes = await readFile(join(root, file)).catch(() => null);
       if (!bytes) return res.writeHead(404).end();

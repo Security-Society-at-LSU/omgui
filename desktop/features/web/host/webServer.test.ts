@@ -37,8 +37,10 @@ test('approval gates workspace data, survives reopening and is revoked for live 
   await mkdir(join(shared, 'assets'), {recursive: true});
   await writeFile(join(dir, 'web/index.html'), 'workspace');
   await writeFile(join(shared, 'index.js'), 'desktop-only');
+  await writeFile(join(shared, 'private.css'), 'desktop-only');
+  await writeFile(join(dir, 'web/index.css'), 'web-only');
   await writeFile(join(shared, 'assets/private.js'), 'desktop-only');
-  const files = ['assets/font.woff2', 'tile-host.worker.js', 'composerGlow.worker.js', 'temml.js'];
+  const files = ['workspace.js', 'workspace.css', 'assets/font.woff2', 'tile-host.worker.js', 'composerGlow.worker.js', 'temml.js'];
   for (const file of files) await writeFile(join(shared, file), file);
   await app.setEnabled(true);
   let cookie = '';
@@ -57,7 +59,8 @@ test('approval gates workspace data, survives reopening and is revoked for live 
   assert.equal((await send('/', {'x-omgui-proxy': ''})).status, 403);
   assert.equal((await send('/')).text, 'workspace');
   for (const file of files) assert.equal((await send('/' + file)).text, file);
-  for (const url of ['/index.js', '/assets/private.js', '/../renderer/index.js', '/assets/../index.js']) {
+  assert.equal((await send('/index.css')).text, 'web-only');
+  for (const url of ['/index.js', '/private.css', '/assets/private.js', '/../renderer/index.js', '/assets/../index.js']) {
     assert.equal((await send(url)).status, 404);
   }
   assert.equal((await send('/pair', {origin: 'https://elsewhere.example'})).status, 403);

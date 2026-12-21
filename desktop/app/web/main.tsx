@@ -12,7 +12,6 @@ import {Workspace} from '../renderer/index';
 import {WebApp} from './WebApp';
 import {WebConnected} from '../../features/navigation/renderer/wiring';
 import {attachTheme} from '../../features/theme/renderer/wiring';
-import './web.css';
 
 type ChangesIpc = Parameters<typeof createSessionChangesBridge>[0];
 const web = createWebConnection(browserEnvironment(document), webProtocol);

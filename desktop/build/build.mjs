@@ -1,5 +1,4 @@
 import {copyFile, mkdir, rm, writeFile} from 'node:fs/promises';
-import {basename, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {build} from 'esbuild';
 
@@ -43,15 +42,28 @@ const browser = {
 };
 
 const web = new URL('dist/web/', desktop);
-const [webBuild] = await Promise.all([
+const renderer = new URL('dist/renderer/', desktop);
+await rm(web, {recursive: true, force: true});
+await mkdir(web);
+await mkdir(renderer, {recursive: true});
+const launch = (folder, entry) => writeFile(new URL('index.js', folder),
+  `import {${entry}} from './workspace.js'; ${entry}();\n`);
+await Promise.all([
   build({
     ...browser,
-    plugins: [mathModule],
+    format: 'esm',
+    plugins: [resizeObserver, mathModule],
     define: {...common.define, 'process.platform': '"win32"'},
-    entryPoints: {index: 'app/web/main.tsx'},
-    outdir: 'dist/web',
-    write: false,
+    stdin: {
+      resolveDir: common.absWorkingDir,
+      contents: `export const desktop = () => import('./app/renderer/bootstrap.tsx');
+                 export const web = () => import('./app/web/main.tsx');`,
+    },
+    outfile: 'dist/renderer/workspace.js',
   }),
+  launch(renderer, 'desktop'),
+  launch(web, 'web'),
+  build({...browser, entryPoints: ['app/web/web.css'], outfile: 'dist/web/index.css'}),
   build({
     ...common,
     entryPoints: {main: 'app/host/main.ts', preload: 'app/host/preload.ts'},
@@ -65,14 +77,9 @@ const [webBuild] = await Promise.all([
     outfile: 'dist/renderer/tile-host.worker.js'}),
   build({...browser, format: 'esm', entryPoints: [fileURLToPath(import.meta.resolve('temml'))],
     outfile: 'dist/renderer/temml.js'}),
-  build({...browser, plugins: [resizeObserver, mathModule], entryPoints: {index: 'app/renderer/bootstrap.tsx', ...workers}, outdir: 'dist/renderer'}),
+  build({...browser, entryPoints: workers, outdir: 'dist/renderer'}),
 ]);
-await rm(web, {recursive: true, force: true});
-await mkdir(web);
-for (const {path, contents} of webBuild.outputFiles) {
-  const output = basename(dirname(path)) === 'assets' ? new URL(`dist/renderer/assets/${basename(path)}`, desktop) : path;
-  await writeFile(output, contents);
-}
+await rm(new URL('index.css', renderer), {force: true});
 
 const licenses = [
   [import.meta.resolve('@fontsource/jetbrains-mono/LICENSE'), 'JetBrains-Mono-LICENSE.txt'],

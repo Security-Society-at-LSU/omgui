@@ -42,6 +42,8 @@ function packagedFixture(t, platform = process.platform) {
     'dist/preload.cjs',
     'dist/renderer/index.html',
     'dist/renderer/index.js',
+    'dist/renderer/workspace.js',
+    'dist/renderer/workspace.css',
     'dist/renderer/temml.js',
     'native/omgui_app.node',
   ]) {
@@ -78,11 +80,15 @@ test('packaged inspection requires the manifest, main, preload, renderer and nat
   await assert.rejects(() => inspectPackagedApp(join(fixture.root, 'missing')), /does not exist/);
 });
 
-test('packaged inspection rejects a missing lazy-loaded math module', async t => {
-  const { app, executable } = packagedFixture(t);
-  rmSync(join(app, 'dist', 'renderer', 'temml.js'));
-  await assert.rejects(() => inspectPackagedApp(executable), /dist\/renderer\/temml\.js/);
-});
+for (const asset of ['workspace.js', 'workspace.css', 'temml.js']) {
+  test(`packaged inspection rejects a missing shared ${asset}`, async t => {
+    const { app, executable } = packagedFixture(t);
+    rmSync(join(app, 'dist', 'renderer', asset));
+    await assert.rejects(() => inspectPackagedApp(executable), {
+      message: `Missing packaged file: resources/app/dist/renderer/${asset}`,
+    });
+  });
+}
 
 test('isolated environments drop inherited execution switches and redirect all user paths', t => {
   const root = temporary(t);
