@@ -1,12 +1,6 @@
 use super::tests_support::body;
 use super::*;
 
-fn point(ts: &Transform, x: f32, y: f32) -> (f32, f32) {
-    let mut p = [tiny_skia::Point::from_xy(x, y)];
-    ts.map_points(&mut p);
-    (p[0].x, p[0].y)
-}
-
 #[test]
 fn autofit_wrapping_alignment_anchoring_and_vertical_text_place_lines() {
     let fonts = Fonts::none();
@@ -31,12 +25,13 @@ fn autofit_wrapping_alignment_anchoring_and_vertical_text_place_lines() {
     let j = layout(&justified, (0.0, 0.0, 90.0, 100.0), &fonts);
     assert!((j.lines[0].width - 90.0).abs() < 0.01 && j.lines[1].width < 60.0, "{}", j.lines[0].width);
     let mut vert = body(&["x"]);
-    vert.body.vertical = "vert".into();
-    let p = point(&layout(&vert, (0.0, 0.0, 50.0, 100.0), &fonts).to_local, 10.0, 0.0);
-    assert!((p.0 - 50.0).abs() < 0.01 && (p.1 - 10.0).abs() < 0.01, "{p:?}");
-    vert.body.vertical = "vert270".into();
-    let p = point(&layout(&vert, (0.0, 0.0, 50.0, 100.0), &fonts).to_local, 10.0, 0.0);
-    assert!(p.0.abs() < 0.01 && (p.1 - 90.0).abs() < 0.01, "{p:?}");
+    for (direction, x, y) in [("vert", 50.0, 10.0), ("vert270", 0.0, 90.0)] {
+        vert.body.vertical = direction.into();
+        let mut points = [tiny_skia::Point::from_xy(10.0, 0.0)];
+        layout(&vert, (0.0, 0.0, 50.0, 100.0), &fonts).to_local.map_points(&mut points);
+        let p = (points[0].x, points[0].y);
+        assert!((p.0 - x).abs() < 0.01 && (p.1 - y).abs() < 0.01, "{direction}: {p:?}");
+    }
 }
 
 #[test]

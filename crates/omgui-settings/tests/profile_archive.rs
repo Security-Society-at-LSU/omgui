@@ -420,22 +420,29 @@ fn folder_theme_with_fonts_round_trips() {
     assert_eq!(fs::read(store_b.dir(&slug2).join("fonts/Nord.TTF")).unwrap(), b"nord-font");
 }
 
+#[track_caller]
+fn export_font_clash(name: &str, profile: Assets<'_>, theme: Assets<'_>, warning: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, store, slug) = themed_store(name);
+    let fonts = store.dir(&slug).join("fonts");
+    write_asset(fonts.join("mine.ttf"), b"profile-font");
+    for (file, data) in profile {
+        fs::write(fonts.join(file), data).unwrap();
+    }
+    folder_theme(&tmp, "nord", b"name = \"Nord\"\n", theme);
+    let path = tmp.path().join(format!("{}.omgui-profile", name.to_ascii_lowercase()));
+    let notices = store.export(&slug, &path).unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(warning.iter().all(|&part| notices[0].contains(part)), "{notices:?}");
+    (tmp, path)
+}
+
 #[test]
 fn folder_theme_font_clashes_rename_the_theme_font() {
-    let (tmp_a, store_a, slug) = themed_store("Clash");
-    let fonts = store_a.dir(&slug).join("fonts");
-    write_asset(fonts.join("mine.ttf"), b"profile-font");
-    fs::write(fonts.join("same.otf"), b"shared-font").unwrap();
-    folder_theme(&tmp_a, "nord", b"name = \"Nord\"\n", &[
+    let (_source, zip_path) = export_font_clash("Clash", &[("same.otf", b"shared-font")], &[
         ("mine.ttf", b"theme-font"),
         ("same.otf", b"shared-font"),
         ("extra.ttc", b"extra-font"),
-    ]);
-
-    let zip_path = tmp_a.path().join("clash.omgui-profile");
-    let notices = store_a.export(&slug, &zip_path).unwrap();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains("mine.ttf") && notices[0].contains("nord") && notices[0].contains("mine-2.ttf"), "{notices:?}");
+    ], &["mine.ttf", "nord", "mine-2.ttf"]);
     let expected = ["fonts/extra.ttc", "fonts/mine-2.ttf", "fonts/mine.ttf", "fonts/same.otf", "profile.toml", "themes/nord.toml"];
     assert_eq!(archive_names(&zip_path), expected);
 
@@ -453,17 +460,10 @@ fn folder_theme_font_clashes_rename_the_theme_font() {
 
 #[test]
 fn folder_theme_font_rename_avoids_taken_names() {
-    let (tmp_a, store_a, slug) = themed_store("Clash2");
-    let fonts = store_a.dir(&slug).join("fonts");
-    write_asset(fonts.join("mine.ttf"), b"profile-font");
-    fs::write(fonts.join("mine-2.ttf"), b"taken-name").unwrap();
-    fs::write(fonts.join("mine-3.ttf"), b"taken-name-3").unwrap();
-    folder_theme(&tmp_a, "nord", b"name = \"Nord\"\n", &[("MINE.TTF", b"theme-font")]);
-
-    let zip_path = tmp_a.path().join("clash2.omgui-profile");
-    let notices = store_a.export(&slug, &zip_path).unwrap();
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert!(notices[0].contains("MINE.TTF") && notices[0].contains("MINE-4.TTF"), "{notices:?}");
+    let (_source, zip_path) = export_font_clash("Clash2", &[
+        ("mine-2.ttf", b"taken-name"),
+        ("mine-3.ttf", b"taken-name-3"),
+    ], &[("MINE.TTF", b"theme-font")], &["MINE.TTF", "MINE-4.TTF"]);
     assert_eq!(archive_names(&zip_path), ["fonts/MINE-4.TTF", "fonts/mine-2.ttf", "fonts/mine-3.ttf", "fonts/mine.ttf", "profile.toml", "themes/nord.toml"]);
 }
 

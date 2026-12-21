@@ -13,13 +13,14 @@ fn theme(id: &str, table: &str, extends: Option<&str>) -> UserTheme {
     }
 }
 
-fn resolved(chain: &[&UserTheme], overrides: &toml::Table) -> TokenSet {
+fn inspected(chain: &[&UserTheme], overrides: &toml::Table, key: StyleKey, state: impl Into<Interaction>) -> (TokenSet, Vec<Field>) {
     let mut set = (*builtin_tokens(Variant::Dark)).clone();
     for theme in chain {
         let _ = set.apply_table(&theme.table);
     }
     let _ = set.apply_table(overrides);
-    set
+    let fields = inspect_layers(&set, chain, overrides, key, state.into());
+    (set, fields)
 }
 
 fn expect(fields: &[Field], name: &str, value: &str, source: &str) {
@@ -61,8 +62,7 @@ fn precedence_is_per_field_and_uses_the_state_slot_before_the_layer() {
             padding_y = 4
         "##).unwrap();
     let key = StyleKey { component: "button", part: "secondary" };
-    let set = resolved(&chain, &overrides);
-    let fields = inspect_layers(&set, &chain, &overrides, key, StyleState::Hover.into());
+    let (set, fields) = inspected(&chain, &overrides, key, StyleState::Hover);
     expect(&fields, "bg", "#11223366", "Parent theme: root · button.secondary.hover\ncolor.accent: Active theme: active\nalpha.hover: Parent theme: middle");
     expect(&fields, "fg", "#aabbcc", "Active theme: active · button.secondary.hover");
     expect(&fields, "border_width", "2 px", "Parent theme: root · button.secondary.hover");
@@ -80,12 +80,10 @@ fn syntax_color_reports_the_terminal_override_only_when_it_supplies_the_color() 
         "##, None)];
     let key = StyleKey { component: "button", part: "secondary" };
     let overrides = toml::from_str(r##"color."term.5" = "#5f4a90""##).unwrap();
-    let with_override = inspect_layers(&resolved(&chain, &overrides), &chain, &overrides, key, StyleState::Base.into());
+    let (_, with_override) = inspected(&chain, &overrides, key, StyleState::Base);
     expect(&with_override, "fg", "#5f4a90", "Active theme: paper · button.secondary.base\ncolor.term.5: Profile override");
 
-    let overrides = toml::Table::new();
-    let set = resolved(&chain, &overrides);
-    let from_builtin = inspect_layers(&set, &chain, &overrides, key, StyleState::Base.into());
+    let (set, from_builtin) = inspected(&chain, &toml::Table::new(), key, StyleState::Base);
     expect(&from_builtin, "fg", &hex_string(set.color(ColorRole::SyntaxKeyword)),
         "Active theme: paper · button.secondary.base\ncolor.syntax.keyword: Built-in (dark)");
 }
@@ -100,9 +98,7 @@ fn editor_hover_uses_the_input_base_until_an_editor_hover_entry_exists() {
         "##, None)];
     let key = StyleKey { component: "editor", part: "field" };
     let mut overrides = toml::Table::new();
-    let inspect_hover = |overrides: &toml::Table| {
-        inspect_layers(&resolved(&chain, overrides), &chain, overrides, key, StyleState::Hover.into())
-    };
+    let inspect_hover = |overrides: &toml::Table| inspected(&chain, overrides, key, StyleState::Hover).1;
     expect(&inspect_hover(&overrides), "border", "#123456", "Active theme: blue · input.field.base");
     overrides.insert("style.editor.field.hover.fg".into(), toml::Value::String("text".into()));
     expect(&inspect_hover(&overrides), "border", "#abcdef", "Active theme: blue · input.field.hover");
@@ -125,7 +121,7 @@ fn selected_hover_combines_selected_fields_with_hover_feedback() {
             fg = "#aaddff"
         "##).unwrap();
     let key = StyleKey { component: "tile", part: "tab" };
-    let fields = inspect_layers(&resolved(&chain, &overrides), &chain, &overrides, key, StyleState::SelectedHover.into());
+    let (_, fields) = inspected(&chain, &overrides, key, StyleState::SelectedHover);
     expect(&fields, "border", "#003399", "Active theme: blue · button.tab.selected");
     expect(&fields, "bg", "#112233", "Active theme: blue · button.tab.selected");
     expect(&fields, "shadow_x", "2 px", "Active theme: blue · button.tab.hover");
@@ -149,7 +145,7 @@ fn disabled_fields_win_over_pointer_and_focus_feedback_but_keep_selection() {
         "##).unwrap();
     let key = StyleKey { component: "button", part: "tab" };
     let state = Interaction { selected: true, hovered: true, focused: true, disabled: true, ..Default::default() };
-    let fields = inspect_layers(&resolved(&chain, &overrides), &chain, &overrides, key, state);
+    let (_, fields) = inspected(&chain, &overrides, key, state);
     expect(&fields, "bg", "#112233", "Active theme: blue · button.tab.selected");
     expect(&fields, "fg", "#aabbcc", "Profile override · button.tab.disabled");
 }

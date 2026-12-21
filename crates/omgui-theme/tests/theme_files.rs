@@ -494,9 +494,7 @@ fn field_alias_forms_apply() {
 }
 #[test]
 fn saves_and_exports_from_folder_themes_carry_fonts() {
-    let dir = tempfile::tempdir().unwrap();
-    folder_theme(dir.path(), "star", "name = \"Star\"\nbase = \"dark\"\ncolor.accent = \"#ff0000\"\nfont.ui = \"Star Sans\"\n", &[("fonts/StarSans.ttf", b"font")]);
-    let catalog = scan(dir.path());
+    let (dir, _, catalog) = folder_catalog("star", "name = \"Star\"\nbase = \"dark\"\ncolor.accent = \"#ff0000\"\nfont.ui = \"Star Sans\"\n", &[("fonts/StarSans.ttf", b"font")]);
     let (slug, after) = catalog.save_as_theme(dir.path(), "Star Copy", &appearance("star", ""), Variant::Dark, false, false).unwrap();
     let check_fonts = |id: &str| {
         let folder = dir.path().join(id);
@@ -686,6 +684,14 @@ fn folder_theme(dir: &Path, id: &str, body: &str, files: &[(&str, &[u8])]) -> st
     folder
 }
 
+#[track_caller]
+fn folder_catalog(id: &str, body: &str, files: &[(&str, &[u8])]) -> (tempfile::TempDir, std::path::PathBuf, ThemeCatalog) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = folder_theme(dir.path(), id, body, files);
+    let catalog = scan(dir.path());
+    (dir, folder, catalog)
+}
+
 fn assert_equivalent_tokens(a: &TokenSet, b: &TokenSet) {
     let normalized = |set: &TokenSet| {
         let mut tokens = set.clone();
@@ -703,8 +709,7 @@ fn assert_equivalent_tokens(a: &TokenSet, b: &TokenSet) {
 
 #[test]
 fn ground_alias_normalises_and_canonical_wins_per_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = folder_theme(dir.path(), "alias", r##"
+    let (_dir, folder, catalog) = folder_catalog("alias", r##"
         name = "Alias"
         base = "dark"
         [ground]
@@ -715,7 +720,6 @@ fn ground_alias_normalises_and_canonical_wins_per_key() {
         fit = "contain"
         image = "images/other.png"
     "##, &[("images/starfield.jpg", b"img"), ("images/other.png", b"img")]);
-    let catalog = scan(dir.path());
     let (t, errors) = catalog.resolve(&appearance("alias", ""), Variant::Dark);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].message.contains("min_contrast"), "{errors:?}");
@@ -728,8 +732,7 @@ fn ground_alias_normalises_and_canonical_wins_per_key() {
 
 #[test]
 fn every_new_key_parses_and_applies() {
-    let dir = tempfile::tempdir().unwrap();
-    let folder = folder_theme(dir.path(), "rich", r##"
+    let (_dir, folder, catalog) = folder_catalog("rich", r##"
         name = "Rich"
         base = "dark"
         [window]
@@ -766,7 +769,6 @@ fn every_new_key_parses_and_applies() {
         spinner.turns = 2.0
         frame = 90
     "##, MEDIA);
-    let catalog = scan(dir.path());
     let t = resolve(&catalog, &appearance("rich", ""), Variant::Dark);
     assert_eq!(t.window.opacity, 0.8);
     assert_eq!(t.window.backdrop, Backdrop::MicaAlt);
@@ -974,9 +976,7 @@ fn ground_image_paths_escape_refused() {
 fn container_ground_transparent_only_while_ground_active() {
     let plain = dark("");
     assert_eq!(plain.look(key("container", "ground"), StyleState::Base).bg, Some(plain.color(ColorRole::Ground)));
-    let dir = tempfile::tempdir().unwrap();
-    folder_theme(dir.path(), "g", "name = \"G\"\nbase = \"dark\"\n[window.ground]\nfit = \"cover\"\n", &[]);
-    let catalog = scan(dir.path());
+    let (_dir, _, catalog) = folder_catalog("g", "name = \"G\"\nbase = \"dark\"\n[window.ground]\nfit = \"cover\"\n", &[]);
     let with = resolve(&catalog, &appearance("g", ""), Variant::Dark);
     assert_eq!(with.look(key("container", "ground"), StyleState::Base).bg, None, "built-in ground bg becomes transparent while a ground is active");
     let explicit = resolve(&catalog, &appearance("g", "style.container.ground.base.bg = \"card\"\n"), Variant::Dark);
@@ -1016,8 +1016,7 @@ fn assert_assets(dir: &Path, id: &str, profile: &Appearance, expected: &TokenSet
 
 #[test]
 fn save_and_export_copy_images_and_icons() {
-    let dir = tempfile::tempdir().unwrap();
-    folder_theme(dir.path(), "src", r##"
+    let (dir, _, catalog) = folder_catalog("src", r##"
         name = "Src"
         base = "dark"
         [window.ground]
@@ -1025,7 +1024,6 @@ fn save_and_export_copy_images_and_icons() {
         [icon]
         set = "custom"
     "##, MEDIA);
-    let catalog = scan(dir.path());
     let before = appearance("src", "");
     let set_before = resolve(&catalog, &before, Variant::Dark);
 
@@ -1055,8 +1053,7 @@ fn save_and_export_copy_images_and_icons() {
 
 #[test]
 fn export_table_covers_new_keys_round_trip() {
-    let dir = tempfile::tempdir().unwrap();
-    folder_theme(dir.path(), "tbl", r##"
+    let (dir, _, catalog) = folder_catalog("tbl", r##"
         name = "Tbl"
         base = "dark"
         [window]
@@ -1089,7 +1086,6 @@ fn export_table_covers_new_keys_round_trip() {
         spinner.turns = 3.0
         frame = 60
     "##, MEDIA);
-    let catalog = scan(dir.path());
     let set = resolve(&catalog, &appearance("tbl", ""), Variant::Dark);
     let table = set.export_table();
     assert_eq!(override_value(&table, "window.opacity"), Some(&toml::Value::Float(0.7)));
