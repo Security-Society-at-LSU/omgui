@@ -14,7 +14,7 @@ use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, Session
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness_codex::CodexAdapter;
-use omgui_harness::testing::{FakeProcess, ScriptedAdapter};
+use omgui_harness::testing::{FakeProcess, ScriptedAdapter, fixture_file};
 use omgui_util_api::error::{Errc, Result};
 use tempfile::TempDir;
 
@@ -35,8 +35,7 @@ async fn omp_and_omp2_share_concurrent_version_probes() {
   --no-extensions    Disable extension discovery
 "#).unwrap();
     std::fs::write(dir.join("version"), "19.5.0\n").unwrap();
-    let count = dir.join("version-count");
-    std::fs::write(&count, "").unwrap();
+    let count = fixture_file(dir.join("version-count"), "");
     let executable = fake.executable().to_owned();
     let omp = OmpAdapter::new(OmpAdapterConfig { executable, ..OmpAdapterConfig::new("owner", dir.join("state")) });
     let omp2 = omgui_engine::EngineAdapter::new(&omgui_harness_omp2::DIALECT, fake.executable());
@@ -49,7 +48,7 @@ async fn omp_and_omp2_share_concurrent_version_probes() {
 
 fn application(id: &str) -> (TempDir, Application, SessionConfig) {
     let (data, app, _) = scripted(1, ScriptedAdapter::new("scripted"));
-    let config = SessionConfig { session_id: id.into(), cwd: data.path().into(), ..Default::default() };
+    let config = local::config(&data, id);
     (data, app, config)
 }
 
@@ -940,7 +939,7 @@ async fn omp_interop_probes_before_start_and_resume() {
     for resume in [false, true] {
         let with_plugins = Capabilities { features: vec![Feature::McpPluginDirs], ..Capabilities::host_tools() };
         let adapter = omp().capabilities_after_probe(with_plugins);
-        let app = local(&data, 4, adapter.clone());
+        let app = local::open(&data, 4, &adapter, &["always-ask"]);
         if resume {
             app.resume("interop", SessionConfig::default()).await.unwrap();
         } else {
@@ -994,8 +993,7 @@ async fn plan_notice_cannot_be_suppressed_by_send_or_steer() {
 
 #[tokio::test]
 async fn failed_plan_transition_never_admits_writable_prompt() {
-    let data = tempfile::tempdir().unwrap();
-    let app = local(&data, 6, omp().rejecting_plan_resume());
+    let (data, app, _) = scripted(6, omp().rejecting_plan_resume());
     app.start("omp", plan_config(&data, "fail", None)).await.unwrap();
     let error = app.set_mode("fail", SessionMode::Plan).await.unwrap_err();
     assert_eq!(error.code, Errc::Unsupported);
@@ -1009,15 +1007,12 @@ async fn failed_plan_transition_never_admits_writable_prompt() {
 
 #[tokio::test]
 async fn resume_rearms_cancelled_plan_review_once() {
-    let data = tempfile::tempdir().unwrap();
-    let app = local(&data, 7, omp());
-    let mut feed = app.subscribe();
-    app.start("omp", plan_config(&data, "rearm", Some(SessionMode::Plan))).await.unwrap();
+    let (Plan { data, app, .. }, mut feed) = start_omp("rearm", 7, omp(), Some(SessionMode::Plan)).await;
     let review = request(&app, "rearm", "plan it", DecisionKind::Plan, &mut feed).await;
     app.shutdown().await.unwrap();
     drop(app);
 
-    let app = local(&data, 7, omp());
+    let app = local::open(&data, 7, &omp(), &["always-ask"]);
     let mut feed = app.subscribe();
     app.resume("rearm", SessionConfig::default()).await.unwrap();
     let dom = app.snapshot("rearm").unwrap();

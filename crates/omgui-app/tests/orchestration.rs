@@ -12,7 +12,7 @@ use omgui_harness_api::{Capabilities, LaunchReviewFile};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::{Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::DecisionKind;
-use omgui_harness::testing::{FakeProcess, ScriptedAdapter, allow_once, vote, waiting_decision};
+use omgui_harness::testing::{FakeProcess, ScriptedAdapter, allow_once, fixture_tree, vote, waiting_decision};
 use omgui_mcp::{Manager, Options, allow_all, to_output};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
@@ -273,8 +273,7 @@ async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     let fake = FakeProcess::named(dir.path(), "omp", "exit 88\n").unwrap();
     std::fs::write(dir.path().join("version"), "19.4.1\n").unwrap();
     std::fs::write(dir.path().join("help"), "  --no-tools    load no MCP, extensions or custom tools\n").unwrap();
-    let failure = dir.path().join("help-stderr");
-    std::fs::write(&failure, "help temporarily unavailable\n").unwrap();
+    let failure = omgui_harness::testing::fixture_file(dir.path().join("help-stderr"), "help temporarily unavailable\n");
     let executable = fake.executable().to_owned();
     let config = OmpAdapterConfig { executable, ..OmpAdapterConfig::new("test-node", dir.path().join("state")) };
     app.register_adapter(Arc::new(OmpAdapter::new(config)), OMP_APPROVAL_MODES);
@@ -670,8 +669,7 @@ impl Drop for PathRestore {
 #[tokio::test]
 async fn app_registration_detects_path_opencode_as_an_owned_target() {
     let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    let bin = fixture_tree(dir.path().join("bin"));
     #[cfg(windows)]
     std::fs::write(bin.join("opencode.cmd"), "@echo off\r\nif \"%~1\"==\"--version\" echo 1.19.6\r\n").unwrap();
     #[cfg(not(windows))]
@@ -680,8 +678,7 @@ async fn app_registration_detects_path_opencode_as_an_owned_target() {
     let path = std::env::join_paths(std::iter::once(bin).chain(saved.iter().flat_map(std::env::split_paths))).unwrap();
     unsafe { std::env::set_var("PATH", &path) };
     let _restore = PathRestore(saved);
-    let data = dir.path().join("data");
-    std::fs::create_dir_all(&data).unwrap();
+    let data = fixture_tree(dir.path().join("data"));
     let app = Application::open_local(data, NodeKey([1; 32]), "test-node".into()).unwrap();
     app.refresh_harnesses().unwrap();
     let adapter = app.adapter("opencode").expect("opencode registered");

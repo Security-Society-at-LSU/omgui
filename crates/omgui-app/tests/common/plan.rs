@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{sync::Arc, time::Duration};
 use omgui_bus::SessionWriter;
-use omgui_bus_api::NodeKey;
+#[path = "local.rs"]
+pub mod local;
 use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, Role, SessionMode, TurnStatus, attr};
 use omgui_harness::testing::{ScriptedAdapter, vote};
 use omgui_harness_api::{Answer, workspace::AppEvent};
@@ -13,15 +14,9 @@ use super::Application;
 
 pub type Feed = tokio::sync::broadcast::Receiver<AppEvent>;
 
-pub fn local(data: &TempDir, key: u8, adapter: impl Adapter + 'static) -> Application {
-    let app = Application::open_local(data.path().into(), NodeKey([key; 32]), "local".into()).unwrap();
-    app.register_adapter(Arc::new(adapter), &["always-ask"]);
-    app
-}
-
 pub fn scripted(key: u8, adapter: ScriptedAdapter) -> (TempDir, Application, ScriptedAdapter) {
     let data = tempfile::tempdir().unwrap();
-    let app = local(&data, key, adapter.clone());
+    let app = local::open(&data, key, &adapter, &["always-ask"]);
     (data, app, adapter)
 }
 
@@ -54,10 +49,7 @@ pub fn assert_plan_denial(writer: &SessionWriter, writes: &mut omgui_bus::Subscr
 }
 
 pub fn plan_config(data: &TempDir, id: &str, mode: Option<SessionMode>) -> SessionConfig {
-    SessionConfig {
-        session_id: id.into(), cwd: data.path().into(), approval_mode: Some("always-ask".into()), mode,
-        ..SessionConfig::default()
-    }
+    SessionConfig { approval_mode: Some("always-ask".into()), mode, ..local::config(data, id) }
 }
 
 pub struct Plan {

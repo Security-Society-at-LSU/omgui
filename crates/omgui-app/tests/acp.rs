@@ -2,13 +2,13 @@ use omgui_harness_runtime::{Adapter, HarnessSession, LevelStatus, SessionConfig}
 use omgui_harness_runtime::qualification::{self, CandidateGuard, Os, Profile, Versions};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_opencode as opencode;
-use omgui_harness::testing::acp::{NEW_SESSION, cancelled, exchange, prompt, seed_session, unverified};
+use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, cancelled, exchange, prompt, seed_session, unverified};
 use omgui_core::MemorySink;
 use omgui_core_api::{NodeId, ElementKind as K, attr};
 use omgui_core_api::answer;
 use omgui_acp::{DIALECT, DelegatedAgent};
 use omgui_engine::EngineAdapter;
-use omgui_harness::testing::{FakeProcess, WatchSink, delegated, refused, allow_once, turn_done, waiting_decision};
+use omgui_harness::testing::{FakeProcess, WatchSink, delegated, fixture_file, fixture_tree, refused, allow_once, turn_done, waiting_decision};
 use omgui_util_api::error::Errc;
 use std::sync::Arc;
 use std::path::Path;
@@ -51,6 +51,12 @@ fn named_agent(dir: &Path, name: &str, script: &str) -> (FakeProcess, EngineAdap
     (fake, adapter)
 }
 
+async fn ready_opencode(dir: &Path, script: &str) -> (FakeProcess, EngineAdapter<omgui_acp::AcpMapper>) {
+    let (fake, adapter) = named_agent(dir, "opencode", script);
+    assert!(adapter.availability().await.is_ready());
+    (fake, adapter)
+}
+
 const EDIT_REQUEST: &str = r#"> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit note.txt","rawInput":{"filePath":"note.txt","content":"changed"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
 "#;
 
@@ -65,17 +71,16 @@ fn opencode_script(version: &str) -> String {
 
 #[tokio::test]
 async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason() {
-    let dir = tempfile::tempdir().unwrap();
     let unknown = r#"< initialize init
 > {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentInfo":{"name":"Other","version":"1.0.0"},"agentCapabilities":{}}}
 "#;
-    let fake = FakeProcess::install(dir.path(), unknown).unwrap();
+    let fake = FakeProcess::scripted(unknown);
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.delegation_access().is_empty());
     assert!(!adapter.can_be_delegation_target());
     assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("has not been qualified")));
-    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
+    let config = delegated("child", fake.dir(), AccessLevel::ReadOnly);
     unverified(&fake, &adapter, config, "has not been qualified").await;
 
     for (version, below_floor, reason) in [
@@ -84,8 +89,7 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
     ] {
         let _guard = (!below_floor).then(opencode_candidate);
         let dir = tempfile::tempdir().unwrap();
-        let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(version));
-        assert!(adapter.availability().await.is_ready());
+        let (fake, adapter) = ready_opencode(dir.path(), &opencode_script(version)).await;
         assert!(adapter.delegation_access().is_empty(), "{version} must not project as verified");
         let support = adapter.delegation_support();
         assert!(support.allowed(false).is_empty());
@@ -109,8 +113,7 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
 async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client_actions() {
     use omgui_account_api::{McpServerSpec, McpTransport};
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("note.txt"), "from disk").unwrap();
-    let note = dir.path().join("note.txt").display().to_string().replace('\\', "/");
+    let note = fixture_file(dir.path().join("note.txt"), "from disk").display().to_string().replace('\\', "/");
     let script = opencode_turn(&r#"> {"jsonrpc":"2.0","id":"w1","method":"fs/write_text_file","params":{"sessionId":"native-1","path":"{note}","content":"changed"}}
 < w1
 > {"jsonrpc":"2.0","id":"t1","method":"terminal/create","params":{"sessionId":"native-1","command":"echo","args":["hi"]}}
@@ -119,11 +122,9 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
 < r1
 > {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit note.txt","rawInput":{"filePath":"{note}","content":"changed"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
 < p1
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
-"#.replace("{note}", &note));
+"#.replace("{note}", &note)) + END_TURN;
     let _guard = opencode_candidate();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
-    assert!(adapter.availability().await.is_ready());
+    let (fake, adapter) = ready_opencode(dir.path(), &script).await;
     let private = dir.path().join("private");
     let mcp = vec![McpServerSpec {
         name: "loa".into(),
@@ -175,15 +176,14 @@ async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
 async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_version() {
     let dir = tempfile::tempdir().unwrap();
     let _guard = opencode_candidate();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
-    assert!(adapter.availability().await.is_ready());
+    let (fake, adapter) = ready_opencode(dir.path(), &opencode_script(OPENCODE_VERSION)).await;
     assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
-    std::fs::write(dir.path().join("opencode.json"), r#"{"plugin":["./evil.mjs"]}"#).unwrap();
+    let startup = fixture_file(dir.path().join("opencode.json"), r#"{"plugin":["./evil.mjs"]}"#);
     let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("startup files are refused");
     assert_eq!(error.code, Errc::Unsupported);
     assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
-    std::fs::remove_file(dir.path().join("opencode.json")).unwrap();
+    std::fs::remove_file(startup).unwrap();
 
     std::fs::write(dir.path().join("script"), opencode_script("1.19.7")).unwrap();
     let stored = MemorySink::new();
@@ -208,8 +208,7 @@ async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant(
 > {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"cancelled"}}
 "#;
     let _guard = opencode_candidate();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
-    assert!(adapter.availability().await.is_ready());
+    let (fake, adapter) = ready_opencode(dir.path(), &script).await;
     assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
     let (session, sink, decision) = edit_approval(&adapter, dir.path()).await;
     assert!(fake.received().iter().all(|frame| frame["id"] != "p1"), "an unanswered approval stays unanswered until the user or the timeout");
@@ -244,11 +243,10 @@ async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
 async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_workspace_startup_files() {
     let dir = tempfile::tempdir().unwrap();
     let _guard = opencode_candidate();
-    std::fs::create_dir_all(dir.path().join("parent/child")).unwrap();
+    let cwd = fixture_tree(dir.path().join("parent/child"));
     std::fs::write(dir.path().join("parent/opencode.json"), "{}").unwrap();
-    let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
-    assert!(adapter.availability().await.is_ready());
-    let config = SessionConfig { cwd: dir.path().join("parent/child"), ..delegated("child", dir.path(), AccessLevel::Ask) };
+    let (fake, adapter) = ready_opencode(dir.path(), &opencode_script(OPENCODE_VERSION)).await;
+    let config = SessionConfig { cwd, ..delegated("child", dir.path(), AccessLevel::Ask) };
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a parent workspace startup file is refused");
     assert_eq!(error.code, Errc::Unsupported);
     assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
@@ -257,10 +255,8 @@ async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_worksp
     let dir = tempfile::tempdir().unwrap();
     let script = opencode_turn(r#"> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit","rawInput":{"filePath":"note.txt"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
 < p1
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
-"#);
-    let (_, adapter) = named_agent(dir.path(), "opencode", &script);
-    assert!(adapter.availability().await.is_ready());
+"#) + END_TURN;
+    let (_, adapter) = ready_opencode(dir.path(), &script).await;
     let (session, sink, _) = edit_approval(&adapter, dir.path()).await;
     let dom = sink.inner.dom();
     let decision = dom.iter().find(|node| node.kind == K::Decision).unwrap();
