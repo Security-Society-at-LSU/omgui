@@ -53,7 +53,7 @@ omgui-id.workspace = true
 omgui-task.workspace = true
 omgui-util-api.workspace = true
 futures.workspace = true
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -13,7 +13,7 @@ process = ["dep:omgui-util-api", "dep:omgui-workload", "dep:process-wrap", "dep:
 [dependencies]
 omgui-util-api = { workspace = true, optional = true }
 omgui-workload = { workspace = true, optional = true }
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "kill-on-drop"], optional = true }
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "kill-on-drop"], optional = true }
 tokio = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

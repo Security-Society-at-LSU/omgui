@@ -11,7 +11,7 @@ omgui-exec = { workspace = true, features = ["process"] }
 omgui-id.workspace = true
 omgui-util-api.workspace = true
 omgui-bus-api = { path = "../omgui-bus-api" }
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
