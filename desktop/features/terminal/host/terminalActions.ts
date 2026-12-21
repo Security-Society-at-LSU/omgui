@@ -11,7 +11,7 @@ export function registerTerminalActions<Owner extends object>(handle: ClientHand
     owner, session, handle: id, resolveRoot: () => root(session, project),
     confirm: (folder, signal) => confirm(owner, folder, signal),
   }));
-  handle(requests.terminalRead, async (owner, session, id) => terminals.read(owner, session, id));
+  handle(requests.terminalRead, (owner, session, id) => terminals.read(owner, session, id));
   handle(requests.terminalSubmit, (owner, session, id, command) => terminals.submit(owner, session, id, command));
   handle(requests.terminalStop, async (owner, session, id) => terminals.stop(owner, session, id));
   return (owner: Owner) => terminals.closeWindow(owner);
