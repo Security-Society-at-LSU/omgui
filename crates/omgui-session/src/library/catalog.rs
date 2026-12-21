@@ -1,5 +1,5 @@
 use super::Library;
-use omgui_bus::{JournalFingerprint, SessionId, SessionLineage, SessionWriter, Store};
+use omgui_bus::{JournalFingerprint, SessionId, SessionLineage, SessionWriter};
 use omgui_session_view::session::{SessionSummary, TitleSource};
 use omgui_session_view::session_tree::TreeTurn;
 use serde::{Deserialize, Serialize};
@@ -111,12 +111,12 @@ impl Catalog {
     }
 
     fn refresh(&mut self, library: &Library, query: Query<'_>, mut visit: impl FnMut(&str, &Metadata, Option<&Dom>)) -> Result<()> {
-        let mut disk = Store::fingerprints(library.store.root())?;
         let writers: Vec<_> = {
             let live = library.live.locked();
             self.live.retain(|id, _| live.contains_key(id));
             live.values().map(|e| (Arc::clone(&e.live.writer), Arc::clone(&e.live.journal))).collect()
         };
+        let mut disk = library.store.fingerprints(|id| !self.live.contains_key(id))?;
         for (writer, journal) in writers {
             let id = writer.session().as_str();
             disk.remove(id);
