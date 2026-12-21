@@ -1,8 +1,8 @@
 use omgui_harness_runtime::{Adapter, HarnessSession, LevelStatus, SessionConfig};
 use omgui_harness_runtime::qualification::{self, CandidateGuard, Os, Profile, Versions};
 use omgui_base_api::delegation::AccessLevel;
-use omgui_harness_api::{ModelSelection, ModelSwitch, Prompt};
-use omgui_core_api::writer::DomWriter;
+use omgui_harness_api::{ModelSelection, ModelSwitch};
+use omgui_harness::testing::acp::{END_TURN, NEW_SESSION, cancelled, delegated, exchange, prompt, seed_session, unsupported, unverified};
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, NodeId, ElementKind as K, attr};
 use omgui_core_api::answer;
@@ -13,21 +13,19 @@ use omgui_util_api::error::Errc;
 use std::sync::Arc;
 use std::path::Path;
 
-const START: &str = r#"< initialize init
+const INIT: &str = r#"< initialize init
 > {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentCapabilities":{}}}
-< session/new new
-> {"jsonrpc":"2.0","id":{{new}},"result":{"sessionId":"native-1"}}
 "#;
 
 async fn prompt_for_permission(adapter: &dyn Adapter, config: SessionConfig, text: &str) -> (Box<dyn HarnessSession>, Arc<WatchSink>, NodeId) {
     let (sink, session) = WatchSink::start(adapter, config).await;
-    session.send(Prompt { text: text.into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+    session.send(prompt(text)).await.unwrap();
     let decision = sink.wait_map("the permission", waiting_decision).await;
     (session, sink, decision)
 }
 
 async fn approve(dir: &Path, id: &str, text: &str, script: &str) -> (Dom, Vec<serde_json::Value>) {
-    let fake = FakeProcess::install(dir, &format!("{START}< session/prompt prompt\n{script}")).unwrap();
+    let fake = FakeProcess::install(dir, &format!("{INIT}{NEW_SESSION}< session/prompt prompt\n{script}{END_TURN}")).unwrap();
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
     let config = SessionConfig { session_id: id.into(), cwd: dir.to_owned(), ..Default::default() };
     let (session, sink, decision) = prompt_for_permission(&adapter, config, text).await;
@@ -44,7 +42,6 @@ async fn a_turn_reads_a_file_waits_on_a_permission_and_ends() {
 > {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","title":"Run ls"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Deny","kind":"reject_once"}]}}
 < p1
 > {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
 "#;
 
     let dir = tempfile::tempdir().unwrap();
@@ -64,7 +61,6 @@ async fn a_turn_reads_a_file_waits_on_a_permission_and_ends() {
 async fn canonical_answer_matches_kind_before_option_id() {
     let script = r#"> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","title":"Run ls"},"options":[{"optionId":"allow_once","name":"Always","kind":"allow_always"},{"optionId":"once","name":"Once","kind":"allow_once"}]}}
 < p1
-> {"jsonrpc":"2.0","id":{{prompt}},"result":{"stopReason":"end_turn"}}
 "#;
     let dir = tempfile::tempdir().unwrap();
     let (_, sent) = approve(dir.path(), "app-2", "Run", script).await;
@@ -120,11 +116,11 @@ fn options(model: &str, effort: &str) -> String {
 }
 
 fn config_script(created: &str, replies: &[String]) -> String {
-    let mut script = format!(
-        "< initialize init\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{init}}}},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{}}}}}}\n< session/new new\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{new}}}},\"result\":{{\"sessionId\":\"native-1\",\"configOptions\":{created}}}}}\n"
-    );
+    let session = format!(r#"{{"sessionId":"native-1","configOptions":{created}}}"#);
+    let mut script = INIT.to_owned() + &exchange("session/new", "new", session);
     for (n, reply) in replies.iter().enumerate() {
-        script += &format!("< session/set_config_option set{n}\n> {{\"jsonrpc\":\"2.0\",\"id\":{{{{set{n}}}}},\"result\":{{\"configOptions\":{reply}}}}}\n");
+        let config = format!(r#"{{"configOptions":{reply}}}"#);
+        script += &exchange("session/set_config_option", &format!("set{n}"), config);
     }
     script
 }
@@ -228,7 +224,7 @@ async fn a_configured_effort_without_an_effort_option_is_skipped() {
 #[tokio::test]
 async fn http_mcp_servers_the_agent_cannot_take_are_left_out() {
     use omgui_account_api::{McpServerSpec, McpTransport};
-    let (dir, fake) = FakeProcess::temporary(START).unwrap();
+    let (dir, fake) = FakeProcess::temporary(&format!("{INIT}{NEW_SESSION}")).unwrap();
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
     let mcp_servers = vec![
         McpServerSpec { name: "surfaces".into(), transport: McpTransport::Http { url: "http://127.0.0.1:1/mcp".into(), headers: Default::default() } },
@@ -244,14 +240,12 @@ async fn http_mcp_servers_the_agent_cannot_take_are_left_out() {
 
 #[tokio::test]
 async fn startup_errors_name_the_stage_and_hide_agent_output() {
-    let rejected = r#"< initialize init
-> {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentCapabilities":{}}}
-< session/new new
+    let rejected = INIT.to_owned() + r#"< session/new new
 > {"jsonrpc":"2.0","id":{{new}},"error":{"code":-32603,"message":"private-startup-value"}}
 "#;
     startup_failures::<WatchSink, _>("app-6", &[
         ("initialize", "stderr private-startup-value\nexit 3\n", Errc::Closed),
-        ("session/new", rejected, Errc::Rejected),
+        ("session/new", &rejected, Errc::Rejected),
         ("spawn", "", Errc::NotFound),
     ], |cfg, fake, stage| {
         let exe = if stage == "spawn" { cfg.cwd.join("no-such-agent") } else { fake.executable().to_owned() };
@@ -337,24 +331,16 @@ fn named_agent(dir: &Path, name: &str, script: &str) -> (FakeProcess, EngineAdap
     (fake, adapter)
 }
 
-fn child(dir: &Path, access: AccessLevel) -> SessionConfig {
-    SessionConfig { session_id: "child".into(), cwd: dir.to_owned(), delegated_access: Some(access), private_dir: Some(dir.join("private")), ..Default::default() }
-}
-
 const EDIT_REQUEST: &str = r#"> {"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"native-1","toolCall":{"toolCallId":"c1","name":"edit","title":"Edit note.txt","rawInput":{"filePath":"note.txt","content":"changed"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}
 "#;
 
 fn opencode_turn(requests: &str) -> String {
-    opencode_script(OPENCODE_VERSION) + r#"< session/new new
-> {"jsonrpc":"2.0","id":{{new}},"result":{"sessionId":"native-1"}}
-< session/prompt prompt
-"# + requests
+    opencode_script(OPENCODE_VERSION) + NEW_SESSION + "< session/prompt prompt\n" + requests
 }
 
 fn opencode_script(version: &str) -> String {
-    format!(r#"< initialize init
-> {{"jsonrpc":"2.0","id":{{{{init}}}},"result":{{"protocolVersion":1,"agentInfo":{{"name":"OpenCode","version":"{version}"}},"agentCapabilities":{{"loadSession":true}}}}}}
-"#)
+    let init = r#"{"protocolVersion":1,"agentInfo":{"name":"OpenCode","version":"VERSION"},"agentCapabilities":{"loadSession":true}}"#;
+    exchange("initialize", "init", init.replace("VERSION", version))
 }
 
 #[tokio::test]
@@ -369,11 +355,8 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
     assert!(adapter.delegation_access().is_empty());
     assert!(!adapter.can_be_delegation_target());
     assert!(adapter.delegation_reason().is_some_and(|reason| reason.contains("has not been qualified")));
-    let config = child(dir.path(), AccessLevel::ReadOnly);
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("an unknown agent is not a target");
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.contains("target_access_unsupported") && error.message.contains("has not been qualified"), "{}", error.message);
-    assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"));
+    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
+    unverified(&fake, &adapter, config, "has not been qualified").await;
 
     for (version, below_floor, reason) in [
         ("1.19.5", true, "1.19.6"),
@@ -397,10 +380,8 @@ async fn unknown_agents_and_unqualified_versions_are_unavailable_with_a_reason()
             assert!(matches!((below_floor, support.status(level)),
                 (true, LevelStatus::Unsupported { .. }) | (false, LevelStatus::Unverified { .. })), "{version}: {level:?}");
         }
-        let config = SessionConfig { allow_unverified: below_floor, ..child(dir.path(), AccessLevel::ReadOnly) };
-        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("the launch must be refused");
-        assert!(error.message.contains("target_access_unsupported") && error.message.contains(reason), "{}", error.message);
-        assert!(!fake.received().iter().any(|frame| frame["method"] == "session/new"), "{version}");
+        let config = SessionConfig { allow_unverified: below_floor, ..delegated("child", dir.path(), AccessLevel::ReadOnly) };
+        unverified(&fake, &adapter, config, reason).await;
     }
 }
 
@@ -428,7 +409,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
         name: "loa".into(),
         transport: McpTransport::Http { url: "http://127.0.0.1:9/loa".into(), headers: Default::default() },
     }];
-    let config = SessionConfig { mcp_servers: mcp, ..child(dir.path(), AccessLevel::ReadOnly) };
+    let config = SessionConfig { mcp_servers: mcp, ..delegated("child", dir.path(), AccessLevel::ReadOnly) };
     let (sink, session) = WatchSink::start(&adapter, config).await;
     assert_eq!(fake.args(), ["acp"]);
     let env = fake.env();
@@ -446,7 +427,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
     let sent = fake.received();
     let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
     assert_eq!(new["params"]["mcpServers"], serde_json::json!([]));
-    session.send(Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
+    session.send(prompt("Go")).await.unwrap();
     sink.until("the turn's end", turn_done).await;
     let sent = fake.received();
     let reply = |id: &str| sent.iter().find(|frame| frame["id"] == id).unwrap_or_else(|| panic!("no reply to {id} in {sent:?}"));
@@ -465,24 +446,9 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
 async fn a_delegated_non_opencode_acp_executable_is_refused_before_spawning() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, adapter) = named_agent(dir.path(), "gemini", &opencode_script(OPENCODE_VERSION));
-    let config = child(dir.path(), AccessLevel::ReadOnly);
-    let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a delegated non-OpenCode ACP executable is refused");
-    assert_eq!(error.code, Errc::Unsupported);
-    assert!(error.message.contains("only the OpenCode ACP agent"), "{}", error.message);
+    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
+    unsupported(&adapter, config, &["only the OpenCode ACP agent"]).await;
     assert!(fake.args().is_empty() && fake.received().is_empty(), "the delegated executable is never spawned");
-}
-
-fn stored_session(id: &str, delegated: bool) -> (Dom, NodeId) {
-    let sink = MemorySink::new();
-    let mut attrs: Vec<(&str, omgui_core_api::Value)> = vec![
-        (attr::ID, id.into()), (attr::HARNESS, "acp".into()), (attr::NODE, "owner".into()),
-        (attr::CREATED, 1_i64.into()), (attr::SCHEMA, 1_i64.into()), (attr::NATIVE_ID, "native-1".into()),
-    ];
-    if delegated {
-        attrs.push((attr::DELEGATED_ACCESS, "read-only".into()));
-    }
-    let root = DomWriter::new(&sink).insert(omgui_core_api::DOCUMENT, K::Session, attrs, "").unwrap();
-    (sink.dom(), root)
 }
 
 #[tokio::test]
@@ -493,16 +459,18 @@ async fn read_only_opencode_refuses_startup_files_and_resume_revalidates_the_ver
     assert!(adapter.availability().await.is_ready());
     assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
     std::fs::write(dir.path().join("opencode.json"), r#"{"plugin":["./evil.mjs"]}"#).unwrap();
-    let config = child(dir.path(), AccessLevel::ReadOnly);
+    let config = delegated("child", dir.path(), AccessLevel::ReadOnly);
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("startup files are refused");
     assert_eq!(error.code, Errc::Unsupported);
     assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
     std::fs::remove_file(dir.path().join("opencode.json")).unwrap();
 
     std::fs::write(dir.path().join("script"), opencode_script("1.19.7")).unwrap();
-    let (dom, root) = stored_session("app-8", true);
+    let stored = MemorySink::new();
+    let root = seed_session(&stored, "app-8", "acp", true);
+    let dom = stored.dom();
     let live = Arc::new(WatchSink { inner: MemorySink::from_dom(dom.clone()), ..Default::default() });
-    let config = SessionConfig { session_id: "app-8".into(), ..child(dir.path(), AccessLevel::ReadOnly) };
+    let config = delegated("app-8", dir.path(), AccessLevel::ReadOnly);
     let error = adapter.resume(config, &dom, live).await.err().expect("a changed version fails closed");
     assert_eq!(dom.root().map(|node| node.id), Some(root));
     assert_eq!(error.code, Errc::Unsupported);
@@ -523,10 +491,10 @@ async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant(
     let (fake, adapter) = named_agent(dir.path(), "opencode", &script);
     assert!(adapter.availability().await.is_ready());
     assert_eq!(adapter.delegation_access(), OPENCODE_TARGET);
-    let (session, sink, decision) = prompt_for_permission(&adapter, child(dir.path(), AccessLevel::Ask), "Go").await;
+    let (session, sink, decision) = prompt_for_permission(&adapter, delegated("child", dir.path(), AccessLevel::Ask), "Go").await;
     assert!(fake.received().iter().all(|frame| frame["id"] != "p1"), "an unanswered approval stays unanswered until the user or the timeout");
     session.interrupt().await.unwrap();
-    sink.until("the cancelled turn", |dom| dom.iter().any(|node| node.kind == K::Turn && node.str_attr(attr::STATUS) == Some("cancelled"))).await;
+    sink.until("the cancelled turn", cancelled).await;
     let sent = fake.received();
     let cancelled = sent.iter().find(|frame| frame["id"] == "p1").expect("the agent gets a cancelled outcome");
     assert_eq!(cancelled["result"]["outcome"], serde_json::json!({"outcome": "cancelled"}));
@@ -543,7 +511,7 @@ async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
     let script = opencode_turn(EDIT_REQUEST) + "exit 0\n";
     let _guard = opencode_candidate();
     let (_, adapter) = named_agent(dir.path(), "opencode", &script);
-    let (session, sink, decision) = prompt_for_permission(&adapter, child(dir.path(), AccessLevel::Ask), "Go").await;
+    let (session, sink, decision) = prompt_for_permission(&adapter, delegated("child", dir.path(), AccessLevel::Ask), "Go").await;
     session.wait_closed().await;
     let dom = sink.inner.dom();
     assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")));
@@ -565,9 +533,10 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
 "#.replace("RESPONSE", response);
         let (dir, fake) = FakeProcess::temporary(&script).unwrap();
         let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-        let (dom, _) = stored_session("app-7", false);
+        let stored = MemorySink::new();
+        seed_session(&stored, "app-7", "acp", false);
         let config = SessionConfig { session_id: "app-7".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        let session = adapter.resume(config, &dom, Arc::new(WatchSink::default())).await;
+        let session = adapter.resume(config, &stored.dom(), Arc::new(WatchSink::default())).await;
         let sent = fake.received();
         assert!(sent.iter().any(|frame| frame["method"] == "session/load" && frame["params"]["sessionId"] == "native-1"), "{sent:?}");
         assert!(!sent.iter().any(|frame| matches!(frame["method"].as_str(), Some("session/new" | "session/prompt"))), "{sent:?}");
@@ -587,7 +556,7 @@ async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_worksp
     std::fs::write(dir.path().join("parent/opencode.json"), "{}").unwrap();
     let (fake, adapter) = named_agent(dir.path(), "opencode", &opencode_script(OPENCODE_VERSION));
     assert!(adapter.availability().await.is_ready());
-    let config = SessionConfig { cwd: dir.path().join("parent/child"), ..child(dir.path(), AccessLevel::Ask) };
+    let config = SessionConfig { cwd: dir.path().join("parent/child"), ..delegated("child", dir.path(), AccessLevel::Ask) };
     let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().expect("a parent workspace startup file is refused");
     assert_eq!(error.code, Errc::Unsupported);
     assert!(error.message.starts_with("launch_review_required"), "{}", error.message);
@@ -600,7 +569,7 @@ async fn delegated_agents_strip_allow_always_below_full_and_refuse_nested_worksp
 "#);
     let (_, adapter) = named_agent(dir.path(), "opencode", &script);
     assert!(adapter.availability().await.is_ready());
-    let (session, sink, _) = prompt_for_permission(&adapter, child(dir.path(), AccessLevel::Ask), "Go").await;
+    let (session, sink, _) = prompt_for_permission(&adapter, delegated("child", dir.path(), AccessLevel::Ask), "Go").await;
     let dom = sink.inner.dom();
     let decision = dom.iter().find(|node| node.kind == K::Decision).unwrap();
     let options = decision.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>();

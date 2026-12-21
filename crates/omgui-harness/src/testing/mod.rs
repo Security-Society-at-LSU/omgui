@@ -1,3 +1,4 @@
+pub mod acp;
 mod scripted;
 
 pub use scripted::{ScriptedAdapter, Seen};
