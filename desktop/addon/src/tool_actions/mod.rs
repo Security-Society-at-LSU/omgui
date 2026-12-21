@@ -14,13 +14,3 @@ impl Tools for Lease {
         self.state().resource()
     }
 }
-
-#[async_trait::async_trait]
-impl omgui_napi::Resource for tools::Runtime {
-    fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Tools }
-
-    async fn shutdown(&self) -> napi::Result<()> {
-        self.close().await;
-        Ok(())
-    }
-}

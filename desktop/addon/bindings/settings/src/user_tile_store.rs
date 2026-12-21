@@ -768,22 +768,18 @@ impl LoadedTile {
     }
 
     pub fn write_state(&self, instance: &Instance<'_>, state: &Value) -> io::Result<()> {
-        struct Bounded(Vec<u8>);
-        impl Write for Bounded {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                if bytes.len() > MAX_STATE - self.0.len() {
-                    return Err(invalid(format!("Tile state exceeds {MAX_STATE} bytes")));
-                }
-                self.0.extend_from_slice(bytes);
-                Ok(bytes.len())
+        let mut bytes = [0; MAX_STATE];
+        let mut remaining = &mut bytes[..];
+        serde_json::to_writer(&mut remaining, state).map_err(|error| {
+            if error.io_error_kind() == Some(io::ErrorKind::WriteZero) {
+                malformed(format!("Tile state exceeds {MAX_STATE} bytes"))
+            } else {
+                malformed(error)
             }
-
-            fn flush(&mut self) -> io::Result<()> { Ok(()) }
-        }
-        let mut encoded = Bounded(Vec::new());
-        serde_json::to_writer(&mut encoded, state).map_err(malformed)?;
+        })?;
+        let written = MAX_STATE - remaining.len();
         let path = self.state_path(instance, true)?.ok_or_else(|| missing("No active tile profile"))?;
-        write_atomic(&path, &encoded.0)
+        write_atomic(&path, &bytes[..written])
     }
 }
 
@@ -799,12 +795,12 @@ mod tests {
     const SOURCE: &str = "function view(state, ctx) { return ui.text(`Counter`) }";
     const EDITED: &str = "function view(state, ctx) { return ui.text(`Updated`) }";
 
-    fn input(id: &str, title: &str, source: &str, session_read: bool) -> String {
-        json!({"id": id, "title": title, "source": source, "sessionRead": session_read}).to_string()
+    fn input(id: &str, title: &str, source: &str, session_read: bool) -> Value {
+        json!({"id": id, "title": title, "source": source, "sessionRead": session_read})
     }
 
     fn save_tile(data: &Path, id: &str, title: &str, source: &str, session_read: bool) -> io::Result<()> {
-        save(data, &input(id, title, source, session_read))
+        save(data, &input(id, title, source, session_read).to_string())
     }
 
     fn select(data: &Path, slug: &str) {
@@ -818,17 +814,19 @@ mod tests {
         dir
     }
 
-    fn counter_manifest(data: &Path, header: &str, api: u32, file: &str, extra: &str) -> PathBuf {
-        create_manifest(data, "default", &format!(r#"
-name = "Counter fixture"
-{header}
+    fn tile_table(id: &str, title: &str, api: u32, file: &str) -> String {
+        format!(r#"
 [[tiles]]
-id = "counter"
+id = "{id}"
 api = {api}
-title = "Counter"
+title = "{title}"
 file = '{file}'
-{extra}
-"#))
+"#)
+    }
+
+    fn counter_manifest(data: &Path, header: &str, api: u32, file: &str, extra: &str) -> PathBuf {
+        let counter = tile_table("counter", "Counter", api, file);
+        create_manifest(data, "default", &format!("name = 'Counter fixture'\n{header}\n{counter}{extra}"))
     }
 
     fn grant(data: &Path, id: &str) {
@@ -863,7 +861,7 @@ file = '{file}'
     fn declaring_host_permissions_does_not_grant_them_or_the_selected_feed() {
         let scratch = tempdir().unwrap();
         let data = scratch.path();
-        let mut input: Value = serde_json::from_str(&input("counter", "Counter", SOURCE, false)).unwrap();
+        let mut input = input("counter", "Counter", SOURCE, false);
         input["permissions"] = json!(["sessions.read", "exec.gated"]);
         save(data, &input.to_string()).unwrap();
         let initial = load(data, "counter").unwrap().definition;
@@ -974,8 +972,7 @@ tiles = [
         let data = scratch.path().join("new-data");
         assert!(list(&data).unwrap().is_empty());
         assert!(!data.exists());
-        let bad = input("counter", "Counter", "", false);
-        assert!(save(&data, &bad).is_err());
+        assert!(save_tile(&data, "counter", "Counter", "", false).is_err());
         assert!(!data.exists());
 
         save_tile(&data, "counter", "Counter", SOURCE, false).unwrap();
@@ -1171,7 +1168,11 @@ tiles = [
         let loaded = load(data, "counter").unwrap();
         loaded.write_state(&first, &json!({"value": 5})).unwrap();
         assert_eq!(loaded.read_state(&second).unwrap(), Value::Null);
-        assert!(loaded.write_state(&first, &json!("x".repeat(MAX_STATE))).is_err());
+        let full = json!("x".repeat(MAX_STATE - 2));
+        loaded.write_state(&second, &full).unwrap();
+        assert_eq!(loaded.read_state(&second).unwrap(), full);
+        let error = loaded.write_state(&first, &json!("x".repeat(MAX_STATE))).unwrap_err();
+        assert_eq!(error.to_string(), format!("Tile state exceeds {MAX_STATE} bytes"));
         assert_eq!(load(data, "counter").unwrap().read_state(&first).unwrap(), json!({"value": 5}));
         assert!(load(data, "reader").unwrap().read_state(&first).is_err());
         let profiles = ProfileStore::new(data.join("profiles"));
@@ -1207,19 +1208,9 @@ tiles = [
 
         let scratch = tempdir().unwrap();
         let data = scratch.path();
-        let dir = counter_manifest(data, "", 2, "counter.ts", r#"
-[[tiles]]
-id = "unsafe"
-api = 2
-title = "Unsafe"
-file = "linked/script.ts"
-
-[[tiles]]
-id = "dangling"
-api = 2
-title = "Dangling"
-file = "dangling.ts"
-"#);
+        let linked = tile_table("unsafe", "Unsafe", 2, "linked/script.ts");
+        let dangling = tile_table("dangling", "Dangling", 2, "dangling.ts");
+        let dir = counter_manifest(data, "", 2, "counter.ts", &(linked + &dangling));
         fs::write(dir.join("scripts/counter.ts"), SOURCE).unwrap();
         let outside = data.join("elsewhere");
         fs::create_dir(&outside).unwrap();

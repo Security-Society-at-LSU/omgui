@@ -198,7 +198,7 @@ fn record(holder: u8, scopes: Vec<Scope>, until_ms: Option<i64>, revoked_ms: Opt
 fn server(name: &str, tools: &[&str]) -> ServerRow {
     ServerRow {
         name: name.into(), transport: String::new(), status: "running", error: None, hosted: false, surface: false, note: None,
-        tools: tools.iter().map(|tool| ToolRow { name: (*tool).into(), description: String::new(), enabled: true, details: Vec::new() }).collect(),
+        tools: tools.iter().map(|tool| ToolRow { name: (*tool).into(), description: String::new(), enabled: true, details: &[] }).collect(),
     }
 }
 
@@ -249,8 +249,8 @@ fn peers_see_only_tools_their_live_grants_cover() {
     assert!(peers[0].builtin);
     assert_eq!(peers[0].name, PublicKey([1; 32]).fmt_short());
     assert_eq!(peers[0].tools, [
-        (omgui_remote::SERVER_NAME.to_owned(), omgui_remote::REMOTE_FILE.to_owned()),
-        ("git".to_owned(), "status".to_owned()),
+        (omgui_remote::SERVER_NAME, omgui_remote::REMOTE_FILE),
+        ("git", "status"),
     ]);
 }
 
@@ -267,7 +267,7 @@ fn peer_remote_tool_visibility_follows_host_policy() {
             allowed_paths: paths.iter().map(|path| (*path).to_owned()).collect(), read_only, commands, auto_approve: false,
         })]);
         let rows = peers(&issued, &servers, &hosts, 10);
-        let visible = |tool: &str| rows[0].tools.iter().any(|(server, name)| server == omgui_remote::SERVER_NAME && name == tool);
+        let visible = |tool: &str| rows[0].tools.iter().any(|(server, name)| *server == omgui_remote::SERVER_NAME && *name == tool);
         assert_eq!((visible(omgui_remote::REMOTE_BASH), visible(omgui_remote::REMOTE_FILE)), (bash, file),
             "paths={paths:?} read_only={read_only} commands={commands} actions={actions:?}");
     };

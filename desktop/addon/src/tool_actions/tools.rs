@@ -14,7 +14,7 @@ use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_plugins::{self as harness, Action as PluginAction, ActionKind, Capability, ComponentKind, Details, Installed, Listing, Plugin, Preview};
 use omgui_mcp::import::{self, Found, Outcome as ImportOutcome};
 use omgui_mcp::{HttpHost, Manager, Options, Registry, ServerSpec, Status, ToolServer};
-use omgui_sandbox::{Availability, ProviderStatus, SandboxKind};
+use super::sandbox::ProviderRow;
 use omgui_settings::app::{Config, ConfigStore};
 use omgui_settings_api::ProjectTools;
 use omgui_settings_api::RemoteHost;
@@ -98,12 +98,25 @@ pub struct Runtime {
     session_tools: Mutex<HashMap<String, SessionEndpoint>>,
     host_publication: Mutex<HostPublication>,
     omp_tools: Mutex<OmpTools>,
-    sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Arc<[ProviderStatus]>)>>,
+    sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Arc<[ProviderRow]>)>>,
     imports: Mutex<Option<(u64, Vec<Found>)>>,
     listings: Mutex<Listings>,
     preview: Mutex<BTreeMap<u64, (Instant, String, Preview)>>,
     running: AtomicBool,
     stamp: AtomicU64,
+}
+
+#[async_trait::async_trait]
+impl omgui_napi::Resource for Runtime {
+    fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Tools }
+
+    async fn shutdown(&self) -> napi::Result<()> {
+        self.session_tools.locked().clear();
+        if let Some(Ok(registry)) = self.registry.get() {
+            registry.manager().shutdown().await;
+        }
+        Ok(())
+    }
 }
 
 impl Runtime {
@@ -249,20 +262,13 @@ impl Runtime {
         self.session_tools.locked().remove(session);
     }
 
-    pub(crate) async fn close(&self) {
-        self.session_tools.locked().clear();
-        if let Some(Ok(registry)) = self.registry.get() {
-            registry.manager().shutdown().await;
-        }
-    }
-
     fn next(&self) -> u64 { self.stamp.fetch_add(1, Ordering::Relaxed) + 1 }
 
-    pub(crate) fn sandbox_statuses(&self, settings: &omgui_settings_api::SandboxSettings) -> Option<Arc<[ProviderStatus]>> {
+    pub(super) fn sandbox_statuses(&self, settings: &omgui_settings_api::SandboxSettings) -> Option<Arc<[ProviderRow]>> {
         self.sandbox.locked().as_ref().filter(|(probed, _)| probed == settings).map(|(_, statuses)| statuses.clone())
     }
 
-    pub(crate) fn set_sandbox_statuses(&self, settings: omgui_settings_api::SandboxSettings, statuses: Arc<[ProviderStatus]>) {
+    pub(super) fn set_sandbox_statuses(&self, settings: omgui_settings_api::SandboxSettings, statuses: Arc<[ProviderRow]>) {
         *self.sandbox.locked() = Some((settings, statuses));
     }
 }
@@ -323,30 +329,11 @@ fn plugin_cwd(lease: &Lease, project: &str) -> Result<PathBuf> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ProviderRow { kind: SandboxKind, label: &'static str, availability: Availability, detail: String }
-
-pub(super) fn provider_row(status: &ProviderStatus) -> ProviderRow {
-    ProviderRow { kind: status.kind, label: kind_label(status.kind), availability: status.availability, detail: status.detail.clone() }
-}
-
-pub(super) fn kind_label(kind: SandboxKind) -> &'static str {
-    match kind {
-        SandboxKind::Local => "Local",
-        SandboxKind::Docker => "Docker",
-        SandboxKind::Firecracker => "Firecracker",
-        SandboxKind::Vm => "QEMU",
-        SandboxKind::Ssh => "SSH host",
-        SandboxKind::Peer => "Peer",
-    }
-}
+struct ToolRow<'a> { name: String, description: String, enabled: bool, details: &'a [ProviderRow] }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolRow { name: String, description: String, enabled: bool, details: Vec<ProviderRow> }
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Group { key: &'static str, title: String, tools: Vec<ToolRow>, note: Option<String> }
+struct Group<'a> { key: &'static str, title: String, tools: Vec<ToolRow<'a>>, note: Option<String> }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,7 +345,7 @@ struct ServerRow {
     hosted: bool,
     surface: bool,
     note: Option<&'static str>,
-    tools: Vec<ToolRow>,
+    tools: Vec<ToolRow<'static>>,
 }
 
 #[derive(Serialize)]
@@ -377,18 +364,18 @@ struct HostRow<'a> {
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct PeerRow { key: String, name: String, builtin: bool, tools: Vec<(String, String)> }
+struct PeerRow<'a> { key: String, name: String, builtin: bool, tools: Vec<(&'a str, &'a str)> }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
     project: String,
     projects: BTreeSet<String>,
-    groups: Vec<Group>,
-    servers: Vec<ServerRow>,
+    groups: [Group<'a>; 2],
+    servers: &'a [ServerRow],
     servers_error: Option<String>,
     hosts: Vec<HostRow<'a>>,
-    peers: Vec<PeerRow>,
+    peers: Vec<PeerRow<'a>>,
     peers_error: Option<String>,
 }
 
@@ -418,12 +405,12 @@ fn status(status: Status) -> (&'static str, Option<String>) {
     }
 }
 
-fn tool_row(settings: &ProjectTools, server: &str, name: String, description: String) -> ToolRow {
+fn tool_row(settings: &ProjectTools, server: &str, name: String, description: String) -> ToolRow<'static> {
     let enabled = if server.is_empty() { !settings.disabled_tools.contains(&name) } else { settings.mcp_tool_enabled(server, &name) };
-    ToolRow { name, description, enabled, details: Vec::new() }
+    ToolRow { name, description, enabled, details: &[] }
 }
 
-fn peers(issued: &[IssuedRecord], servers: &[ServerRow], hosts: &BTreeMap<String, RemoteHost>, now_ms: i64) -> Vec<PeerRow> {
+fn peers<'a>(issued: &[IssuedRecord], servers: &'a [ServerRow], hosts: &BTreeMap<String, RemoteHost>, now_ms: i64) -> Vec<PeerRow<'a>> {
     let mut scopes: BTreeMap<String, (String, Vec<&omgui_trust::Scope>)> = BTreeMap::new();
     for record in issued {
         let live = record.revoked_ms.is_none() && record.until_ms.is_none_or(|until| until > now_ms);
@@ -454,16 +441,14 @@ fn peers(issued: &[IssuedRecord], servers: &[ServerRow], hosts: &BTreeMap<String
                 may(action, &|resource| matches!(resource, Resource::Surface { uri } if uri.starts_with(&prefix)))
             } else { true }
         });
-        let tools = tools.map(|(server, tool)| (server.name.clone(), tool.name.clone())).collect();
+        let tools = tools.map(|(server, tool)| (server.name.as_str(), tool.name.as_str())).collect();
         PeerRow { key, name, builtin, tools }
     }).collect()
 }
 
-fn sandbox_tool(settings: &ProjectTools, statuses: Option<&[ProviderStatus]>) -> ToolRow {
+fn sandbox_tool<'a>(settings: &ProjectTools, details: &'a [ProviderRow]) -> ToolRow<'a> {
     let description = "Runs a worker agent whose commands use the selected sandbox. Model calls stay on this machine. Changes use an isolated Git checkout by default and return a patch without editing the original checkout; direct workspace writes require isolation: false. Checkout isolation is separate from OS containment.".to_owned();
-    let mut row = tool_row(settings, "", omgui_sandbox::TOOL.to_owned(), description);
-    row.details = statuses.unwrap_or_default().iter().map(provider_row).collect();
-    row
+    ToolRow { details, ..tool_row(settings, "", omgui_sandbox::TOOL.to_owned(), description) }
 }
 
 fn load_omp_tools(runtime: &Arc<Runtime>, config: &Config, data_dir: &Path) {
@@ -487,7 +472,7 @@ fn load_omp_tools(runtime: &Arc<Runtime>, config: &Config, data_dir: &Path) {
     });
 }
 
-fn harness_group(runtime: &Runtime, settings: &ProjectTools, harness: Option<&str>) -> Group {
+fn harness_group(runtime: &Runtime, settings: &ProjectTools, harness: Option<&str>) -> Group<'static> {
     let title = harness.map_or_else(|| "Harness tools".to_owned(), |id| format!("Harness tools · {}", harness_label(id)));
     let (tools, note) = match harness {
         None => (Vec::new(), Some("No harness is available".to_owned())),
@@ -549,22 +534,22 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
         load_omp_tools(&runtime, &config, lease.data_dir());
     }
     blocking(move || {
-        let config = load_config(lease.data_dir())?;
+        let mut config = load_config(lease.data_dir())?;
         let project = tool_project(&lease, &config, project)?;
-        let settings = config.project_tools(&project);
-        let mut projects: BTreeSet<String> = config.projects.keys().cloned().collect();
+        let settings = config.projects.remove(&project).unwrap_or_default();
+        let mut projects: BTreeSet<_> = config.projects.into_keys().collect();
         let store = omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir());
         projects.extend(store.note_projects().operation("List projects")?
             .into_iter().filter(|name| crate::configuration::notes::valid_project(name)));
         projects.insert(project.clone());
         projects.remove("");
         let statuses = runtime.sandbox_statuses(&config.sandbox);
-        let groups = vec![
+        let groups = [
             harness_group(&runtime, &settings, harness.as_deref()),
-            Group { key: "app", title: "App tools".to_owned(), tools: vec![sandbox_tool(&settings, statuses.as_deref())], note: None },
+            Group { key: "app", title: "App tools".to_owned(), tools: vec![sandbox_tool(&settings, statuses.as_deref().unwrap_or_default())], note: None },
         ];
         let mut servers = hosted_servers(&runtime, &settings);
-        let servers_error = match &registry {
+        let servers_error = match registry {
             Ok(registry) => {
                 servers.extend(registry.manager().view(&omgui_mcp::allow_all).into_iter().map(|view| {
                     let (status, error) = status(view.status);
@@ -578,7 +563,7 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
                 }));
                 None
             }
-            Err(error) => Some(error.clone()),
+            Err(error) => Some(error),
         };
         let (peers, peers_error) = match issued_grants(lease.data_dir()) {
             Ok(issued) => (peers(&issued, &servers, &config.remote_hosts, omgui_util_api::time::now_ms()), None),
@@ -588,7 +573,7 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
             alias, host: &host.host, user: host.user.as_deref(), port: host.port, proxy_jump: host.proxy_jump.as_deref(),
             allowed_paths: &host.allowed_paths, read_only: host.read_only, commands: host.commands, auto_approve: host.auto_approve,
         }).collect();
-        encode(Snapshot { project, projects, groups, servers, servers_error, hosts, peers, peers_error })
+        encode(Snapshot { project, projects, groups, servers: &servers, servers_error, hosts, peers, peers_error })
     }).await
 }
 
@@ -627,8 +612,7 @@ pub(crate) async fn tools_server_action(data_dir: String, name: String, action: 
     omgui_mcp::validate_name(&name).map_err(|e| invalid(e.message))?;
     let registry = registry(data_dir).await?;
     let result = match action.as_str() {
-        "start" => registry.set_enabled(&name, true).await,
-        "stop" => registry.set_enabled(&name, false).await,
+        "start" | "stop" => registry.set_enabled(&name, action == "start").await,
         "restart" => registry.manager().restart(&name).await,
         "remove" => registry.remove(&name).await,
         _ => return Err(invalid("Invalid server action")),
@@ -673,10 +657,8 @@ pub(crate) async fn tools_add_server(data_dir: String, form: String, apply: bool
     };
     if !apply { return encode(FormResult::default()); }
     let name = spec.name.clone();
-    let notice = match registry.add(spec).await {
-        Ok(tools) => format!("Added {name} with {} tools", tools.len()),
-        Err(error) => return Err(Error::from_reason(format!("Can't add {name}: {error}"))),
-    };
+    let tools = registry.add(spec).await.map_err(|error| Error::from_reason(format!("Can't add {name}: {error}")))?;
+    let notice = format!("Added {name} with {} tools", tools.len());
     encode(FormResult { notice: Some(notice), ..FormResult::default() })
 }
 

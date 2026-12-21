@@ -23,7 +23,7 @@ use crate::runtime::Lease;
 use crate::configuration::preferences;
 use omgui_napi::{blocking, Operation};
 use crate::tool_actions::Tools;
-use crate::tool_actions::tools::{ProviderRow, kind_label, provider_row, word};
+use crate::tool_actions::tools::word;
 
 const MAX_SSH_HOSTS: usize = 64;
 const MAX_RUNS: usize = 64;
@@ -52,7 +52,7 @@ struct Snapshot<'a> {
     revision: String,
     default_image: String,
     isolation_backend: &'static str,
-    statuses: Vec<ProviderRow>,
+    statuses: &'a [ProviderRow],
     runs: &'a [RunRow],
 }
 
@@ -79,7 +79,22 @@ fn apply(edit: Edit) -> std::result::Result<SandboxSettings, &'static str> {
     })
 }
 
-async fn probe(config: SandboxSettings) -> Arc<[ProviderStatus]> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProviderRow { kind: SandboxKind, label: &'static str, availability: Availability, detail: String }
+
+fn kind_label(kind: SandboxKind) -> &'static str {
+    match kind {
+        SandboxKind::Local => "Local",
+        SandboxKind::Docker => "Docker",
+        SandboxKind::Firecracker => "Firecracker",
+        SandboxKind::Vm => "QEMU",
+        SandboxKind::Ssh => "SSH host",
+        SandboxKind::Peer => "Peer",
+    }
+}
+
+async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
     let journal: OpenJournal = Arc::new(|_: &str| Err(omgui_util_api::error::err(Errc::Unsupported, "sandbox runs aren't available here")));
     SandboxService::new(config, journal).probe().await.into_iter().map(desktop_status).collect()
 }
@@ -88,17 +103,13 @@ fn load(lease: &Lease) -> Result<SandboxSettings> {
     ConfigStore::in_dir(lease.data_dir()).load().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
-fn desktop_status(mut status: ProviderStatus) -> ProviderStatus {
-    let reason = match status.kind {
-        SandboxKind::Local | SandboxKind::Docker | SandboxKind::Firecracker | SandboxKind::Vm => None,
-        SandboxKind::Ssh => Some("Desktop sessions don't run sandbox workers over SSH: their commands can't be reviewed or audited here."),
-        SandboxKind::Peer => Some("Peer sandbox runs need a peer grant and the peer service, which desktop sessions don't start."),
+fn desktop_status(ProviderStatus { kind, availability, detail }: ProviderStatus) -> ProviderRow {
+    let (availability, detail) = match kind {
+        SandboxKind::Local | SandboxKind::Docker | SandboxKind::Firecracker | SandboxKind::Vm => (availability, detail),
+        SandboxKind::Ssh => (Availability::Unavailable, "Desktop sessions don't run sandbox workers over SSH: their commands can't be reviewed or audited here.".into()),
+        SandboxKind::Peer => (Availability::Unavailable, "Peer sandbox runs need a peer grant and the peer service, which desktop sessions don't start.".into()),
     };
-    if let Some(reason) = reason {
-        status.availability = Availability::Unavailable;
-        status.detail = reason.to_owned();
-    }
-    status
+    ProviderRow { kind, label: kind_label(kind), availability, detail }
 }
 
 #[derive(Default)]
@@ -431,7 +442,7 @@ fn revision(settings: &SandboxSettings) -> Result<String> {
     Ok(preferences::digest(&json))
 }
 
-fn snapshot(settings: &SandboxSettings, statuses: &[ProviderStatus], runs: &[RunRow]) -> Result<String> {
+fn snapshot(settings: &SandboxSettings, statuses: &[ProviderRow], runs: &[RunRow]) -> Result<String> {
     let view = Snapshot {
         settings: Edit {
             docker_image: &settings.docker_image,
@@ -445,7 +456,7 @@ fn snapshot(settings: &SandboxSettings, statuses: &[ProviderStatus], runs: &[Run
         revision: revision(settings)?,
         default_image: omgui_settings::app::default_sandbox().docker_image,
         isolation_backend: omgui_sandbox::isolation::backend_name(),
-        statuses: statuses.iter().map(provider_row).collect(),
+        statuses,
         runs,
     };
     serde_json::to_string(&view).operation("Serialize sandbox")
@@ -590,10 +601,9 @@ mod tests {
     #[test]
     fn providers_the_desktop_cannot_enforce_say_why() {
         let ready = |kind| ProviderStatus { kind, availability: Availability::Ready, detail: "ready".into() };
-        assert_eq!(desktop_status(ready(SandboxKind::Local)).availability, Availability::Ready);
-        assert_eq!(desktop_status(ready(SandboxKind::Docker)).availability, Availability::Ready);
-        assert_eq!(desktop_status(ready(SandboxKind::Firecracker)).availability, Availability::Ready);
-        assert_eq!(desktop_status(ready(SandboxKind::Vm)).availability, Availability::Ready);
+        for kind in [SandboxKind::Local, SandboxKind::Docker, SandboxKind::Firecracker, SandboxKind::Vm] {
+            assert_eq!(desktop_status(ready(kind)).availability, Availability::Ready, "{kind}");
+        }
         for (kind, needle) in [
             (SandboxKind::Ssh, "SSH"), (SandboxKind::Peer, "peer grant"),
         ] {
@@ -646,12 +656,16 @@ mod tests {
         with_workspace(async |dir| {
             install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
             let lease = Lease::acquire(dir.into()).await.unwrap();
-            lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Arc::from([]));
+            let local = desktop_status(ProviderStatus { kind: SandboxKind::Local, availability: Availability::Ready, detail: "ready".into() });
+            lease.tools().set_sandbox_statuses(load(&lease).unwrap(), Arc::from([local]));
             let runs = board(lease.data_dir());
             runs.record(started(7, lease.data_dir().join("removed-checkout")));
             runs.record(finished(7, Some("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n")));
 
             let view = response(sandbox_snapshot(dir.into(), false).await);
+            let tools = response(crate::tool_actions::tools::tools_snapshot(dir.into(), String::new(), None).await);
+            assert_eq!(view["statuses"][0]["label"], "Local");
+            assert_eq!(tools["groups"][1]["tools"][0]["details"], view["statuses"]);
             let row = &view["runs"][0];
             assert_eq!(row["run"], 7);
             assert_eq!(row["kind"], "local");
