@@ -3,32 +3,32 @@ use super::*;
 #[test]
 fn edits_keep_order_and_comments_and_refuse_non_container_parents() {
     let mut json = JsonDoc::parse(r#"{"z":1,"nested":{"b":2,"a":"old"},"a":3}"#, "settings").unwrap();
-    json.set(&["nested", "a"], Some("new")).unwrap();
-    json.set(&["nested", "b"], None).unwrap();
-    json.set(&["nested", "c"], Some("last")).unwrap();
+    json.set("settings", &["nested", "a"], Some("new")).unwrap();
+    json.set("settings", &["nested", "b"], None).unwrap();
+    json.set("settings", &["nested", "c"], Some("last")).unwrap();
     assert_eq!(json.render(), "{\n  \"z\": 1,\n  \"nested\": {\n    \"a\": \"new\",\n    \"c\": \"last\"\n  },\n  \"a\": 3\n}\n");
-    assert_eq!(json.set(&["z", "child"], Some("x")).unwrap_err().code, Errc::Unsupported);
+    assert_eq!(json.set("settings", &["z", "child"], Some("x")).unwrap_err().code, Errc::Unsupported);
     let mut toml = TomlDoc::parse("# header\n[model]\nname = 'old' # note\n", "config").unwrap();
-    toml.set(&["model", "name"], Some("new")).unwrap();
-    assert_eq!((toml.get(&["model", "name"]).as_deref(), toml.render().as_str()), (Some("new"), "# header\n[model]\nname = \"new\" # note\n"));
+    toml.set("config", &["model", "name"], Some("new")).unwrap();
+    assert_eq!((toml.string(&["model", "name"]), toml.render().as_str()), (Some("new"), "# header\n[model]\nname = \"new\" # note\n"));
 }
 
 #[test]
 fn removing_an_absent_key_leaves_parent_containers_untouched() {
-    fn check(mut doc: impl ConfigDoc) {
+    fn check(mut doc: impl ConfigDoc, label: &str) {
         let original = doc.render();
         for parent in ["missing", "scalar"] {
-            doc.set(&[parent, "name"], None).unwrap();
-            doc.set(&[parent, "nested", "name"], None).unwrap();
+            doc.set(label, &[parent, "name"], None).unwrap();
+            doc.set(label, &[parent, "nested", "name"], None).unwrap();
             assert_eq!(doc.render(), original);
         }
-        doc.set(&["nested", "name"], Some("value")).unwrap();
-        assert_eq!(doc.get(&["nested", "name"]).as_deref(), Some("value"));
-        doc.set(&["nested", "name"], None).unwrap();
-        assert_eq!(doc.get(&["nested", "name"]), None);
+        doc.set(label, &["nested", "name"], Some("value")).unwrap();
+        assert_eq!(doc.string(&["nested", "name"]), Some("value"));
+        doc.set(label, &["nested", "name"], None).unwrap();
+        assert_eq!(doc.string(&["nested", "name"]), None);
     }
-    check(JsonDoc::parse(r#"{"scalar":true}"#, "settings").unwrap());
-    check(TomlDoc::parse("scalar = true\n", "config").unwrap());
+    check(JsonDoc::parse(r#"{"scalar":true}"#, "settings").unwrap(), "settings");
+    check(TomlDoc::parse("scalar = true\n", "config").unwrap(), "config");
 }
 
 #[test]

@@ -197,9 +197,9 @@ impl TodoList {
             let raw = self.raw_status.filter(|_| state.is_none());
             let state = state.unwrap_or(TodoState::Pending);
             let Some(row) = self.rows.get_mut(index) else {
-                let mut attrs = vec![(attr::STATE, Value::from(state)), (attr::ORIGIN, "harness".into())];
-                attrs.extend(raw.map(|key| (key, status.as_ref().into())));
-                attrs.extend(priority.as_deref().filter(|p| Some(*p) != self.default_priority).map(|p| (self.priority, p.into())));
+                let attrs = [(attr::STATE, Value::from(state)), (attr::ORIGIN, "harness".into())].into_iter()
+                    .chain(raw.map(|key| (key, status.as_ref().into())))
+                    .chain(priority.as_deref().filter(|p| Some(*p) != self.default_priority).map(|p| (self.priority, p.into())));
                 let node = w.insert(session, E::Todo, attrs, text.as_str())?;
                 self.rows.push(Todo { node, text, status, priority, legacy: false, raw: raw.is_some() });
                 continue;
