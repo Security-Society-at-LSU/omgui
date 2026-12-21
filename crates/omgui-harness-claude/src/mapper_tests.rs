@@ -296,34 +296,39 @@ fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
     }
 }
 
+impl Mapper {
+    fn stream(&mut self, event: Value) {
+        self.handle(json!({"type":"stream_event","event":event})).unwrap();
+    }
+}
+
+fn context_rows(dom: &Dom) -> Vec<&str> {
+    dom.iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage")).map(|node| node.text.as_str()).collect()
+}
+
 #[test]
 fn claude_task_plan_updates_only_when_its_tool_succeeds() {
     let (sink, mut mapper) = mapper_fixture("task-list-fixture");
     mapper.open_turn(&owner_prompt("plan"), "turn").unwrap();
-    let use_tool = |mapper: &mut Mapper, id, name, input: Value| {
+    let mut tool = |id: &str, name: &str, input: Value, text: &str, failed: bool| {
         mapper.handle(json!({"type":"assistant","message":{"id":id,"content":[
             {"type":"tool_use","id":id,"name":name,"input":input}
         ]}})).unwrap();
-    };
-    let tool_result = |mapper: &mut Mapper, id, text, failed| {
         mapper.handle(json!({"type":"user","message":{"content":[
             {"type":"tool_result","tool_use_id":id,"content":text,"is_error":failed}
         ]}})).unwrap();
     };
 
-    use_tool(&mut mapper, "create", "TaskCreate", json!({"subject":"Test the plan"}));
-    tool_result(&mut mapper, "create", "Task #1 created successfully: Test the plan", false);
-    use_tool(&mut mapper, "update-rejected", "TaskUpdate", json!({"taskId":"1","status":"completed"}));
-    tool_result(&mut mapper, "update-rejected", "Denied", true);
+    tool("create", "TaskCreate", json!({"subject":"Test the plan"}), "Task #1 created successfully: Test the plan", false);
+    tool("update-rejected", "TaskUpdate", json!({"taskId":"1","status":"completed"}), "Denied", true);
     let state = || sink.dom().iter().find(|node| node.kind == E::Todo)
         .and_then(|node| node.str_attr(attr::STATE).map(str::to_owned)).unwrap();
     assert_eq!(state(), TodoState::Pending.as_str());
 
-    use_tool(&mut mapper, "update-accepted", "TaskUpdate", json!({"taskId":"1","status":"completed"}));
-    tool_result(&mut mapper, "update-accepted", "Task updated", false);
+    tool("update-accepted", "TaskUpdate", json!({"taskId":"1","status":"completed"}), "Task updated", false);
     assert_eq!(state(), TodoState::Done.as_str());
-    mapper.handle(json!({"type":"stream_event","event":{"type":"message_start",
-        "message":{"id":"usage","usage":{"input_tokens":17}}}})).unwrap();
+    mapper.stream(json!({"type":"message_start",
+        "message":{"id":"usage","usage":{"input_tokens":17}}}));
     mapper.handle(json!({"type":"result","subtype":"error","is_error":true,
         "result":"429 rate limit","modelUsage":{"model":{"contextWindow":200_000}}})).unwrap();
     assert_eq!(state(), TodoState::Done.as_str());
@@ -360,26 +365,25 @@ fn claude_rate_notices_use_effective_overage_and_preserve_explicit_errors() {
 fn claude_advisor_usage_separates_latest_message_context_from_billing() {
     let (sink, mut mapper) = mapper_fixture("advisor");
     mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
-    let mut stream = |event| { mapper.handle(json!({"type":"stream_event","event":event})).unwrap(); };
-    stream(json!({"type":"message_start","message":{"id":"one","usage":{
+    mapper.stream(json!({"type":"message_start","message":{"id":"one","usage":{
         "input_tokens":900, "iterations":[{"type":"message","input_tokens":90},{"type":"advisor","input_tokens":700},
             {"type":"message","input_tokens":100,"output_tokens":5,"cache_read_input_tokens":10},{"type":"advisor","input_tokens":80}],
         "cache_creation":{"ephemeral_1h_input_tokens":12}
     }}}));
-    stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
+    mapper.stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
         {"type":"message","input_tokens":null,"cache_read_input_tokens":0,"output_tokens":9}]}}));
-    stream(json!({"type":"message_delta","usage":{"output_tokens":800}}));
+    mapper.stream(json!({"type":"message_delta","usage":{"output_tokens":800}}));
     for iterations in [json!([]), json!([{"type":"advisor","input_tokens":600}])] {
-        stream(json!({"type":"message_delta","usage":{"output_tokens":800,"iterations":iterations}}));
+        mapper.stream(json!({"type":"message_delta","usage":{"output_tokens":800,"iterations":iterations}}));
     }
-    let context = || sink.dom().iter().find(|n| n.str_attr(attr::TYPE) == Some("Context usage")).unwrap().text.clone();
+    let context = || sink.with_dom(|dom| context_rows(dom)[0].to_owned());
     assert_eq!(context(), "109 context tokens, 12 1-hour cache tokens");
-    stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
+    mapper.stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"},{"type":"advisor"},
         {"type":"message"},{"type":"advisor"},{"type":"message","input_tokens":88}]}}));
     assert_eq!(context(), "88 context tokens, 12 1-hour cache tokens");
-    stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"}]}}));
-    assert!(!sink.dom().iter().any(|node| node.str_attr(attr::TYPE) == Some("Context usage")));
-    stream(json!({"type":"message_start","message":{"id":"two","usage":{"input_tokens":49}}}));
+    mapper.stream(json!({"type":"message_delta","usage":{"iterations":[{"type":"message"}]}}));
+    sink.with_dom(|dom| assert!(context_rows(dom).is_empty()));
+    mapper.stream(json!({"type":"message_start","message":{"id":"two","usage":{"input_tokens":49}}}));
     mapper.handle(json!({"type":"result","subtype":"success","usage":{"input_tokens":900,"output_tokens":800}})).unwrap();
     let dom = sink.dom();
     assert_eq!(context(), "49 context tokens");
@@ -400,40 +404,35 @@ fn claude_context_usage_honors_the_configured_target_and_clears_between_turns() 
     let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
     mapper.configure_context(&config);
     mapper.open_turn(&owner_prompt("first"), "turn-one").unwrap();
-    mapper.handle(json!({"type":"stream_event","event":{"type":"message_start",
-        "message":{"id":"msg-one","usage":{"input_tokens":1_000,"cache_read_input_tokens":2_000}}}})).unwrap();
+    mapper.stream(json!({"type":"message_start",
+        "message":{"id":"msg-one","usage":{"input_tokens":1_000,"cache_read_input_tokens":2_000}}}));
     mapper.handle(json!({"type":"result","subtype":"success","modelUsage":{"model":{"contextWindow":200_000}}})).unwrap();
-    let dom = sink.dom();
-    let usage = dom.iter().find(|node| node.str_attr(attr::TYPE) == Some("Context usage")).unwrap();
-    assert_eq!(usage.text, "3000 / 200000 context tokens, configured auto-compact target 60000 tokens");
+    assert_eq!(context_rows(&sink.dom())[0], "3000 / 200000 context tokens, configured auto-compact target 60000 tokens");
 
     mapper.open_turn(&owner_prompt("second"), "turn-two").unwrap();
     mapper.handle(json!({"type":"result","subtype":"success"})).unwrap();
-    assert_eq!(sink.dom().iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage")).count(), 1);
+    assert_eq!(context_rows(&sink.dom()).len(), 1);
 }
 
 #[test]
 fn claude_stream_usage_keeps_known_counts_until_the_next_message() {
     let (sink, mut mapper) = mapper_fixture("partial-usage");
     mapper.open_turn(&owner_prompt("first"), "turn").unwrap();
-    let rows = || sink.dom().iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage"))
-        .map(|node| node.text.clone()).collect::<Vec<_>>();
-    let mut stream = |event| { mapper.handle(json!({"type":"stream_event","event":event})).unwrap(); };
-    stream(json!({"type":"message_start","message":{"id":"one","usage":{
+    mapper.stream(json!({"type":"message_start","message":{"id":"one","usage":{
         "input_tokens":100, "output_tokens":4, "cache_read_input_tokens":50, "cache_creation_input_tokens":20,
         "cache_creation":{"ephemeral_5m_input_tokens":15, "ephemeral_1h_input_tokens":5}
     }}}));
-    stream(json!({"type":"message_delta","usage":{
+    mapper.stream(json!({"type":"message_delta","usage":{
         "input_tokens":null, "output_tokens":7, "cache_read_input_tokens":0, "cache_creation_input_tokens":null,
         "cache_creation":{"ephemeral_5m_input_tokens":null, "ephemeral_1h_input_tokens":0}
     }}));
-    assert_eq!(rows(), ["127 context tokens, 15 5-minute cache tokens"]);
-    stream(json!({"type":"message_start","message":{"id":"two"}}));
-    assert!(rows().is_empty());
-    stream(json!({"type":"message_delta","usage":{"input_tokens":null}}));
-    stream(json!({"type":"message_stop"}));
+    assert_eq!(context_rows(&sink.dom()), ["127 context tokens, 15 5-minute cache tokens"]);
+    mapper.stream(json!({"type":"message_start","message":{"id":"two"}}));
+    assert!(context_rows(&sink.dom()).is_empty());
+    mapper.stream(json!({"type":"message_delta","usage":{"input_tokens":null}}));
+    mapper.stream(json!({"type":"message_stop"}));
     mapper.handle(json!({"type":"result","subtype":"success","usage":{"output_tokens":300}})).unwrap();
-    assert!(rows().is_empty());
+    assert!(context_rows(&sink.dom()).is_empty());
     assert_eq!(sink.dom().iter().filter(|node| node.kind == E::Usage).count(), 1);
 }
 
@@ -444,26 +443,24 @@ fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result()
         session_id: "replaced-stream".into(), model: Some("configured".into()), ..Default::default()
     }).unwrap();
     mapper.open_turn(&owner_prompt("first"), "turn-one").unwrap();
-    mapper.handle(json!({"type":"stream_event","event":{"type":"message_start",
-        "message":{"id":"first","model":"configured","usage":{"input_tokens":1_000}}}})).unwrap();
+    mapper.stream(json!({"type":"message_start",
+        "message":{"id":"first","model":"configured","usage":{"input_tokens":1_000}}}));
     mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":"turn-one",
         "modelUsage":{"configured":{"contextWindow":200_000}}})).unwrap();
 
     mapper.open_turn(&owner_prompt("second"), "turn-two").unwrap();
-    mapper.handle(json!({"type":"stream_event","event":{"type":"message_start",
+    mapper.stream(json!({"type":"message_start",
         "message":{"id":"tool-use","model":"configured","usage":{"input_tokens":21,
-            "cache_creation":{"ephemeral_5m_input_tokens":10}}}}})).unwrap();
-    mapper.handle(json!({"type":"stream_event","event":{"type":"message_start",
-        "message":{"id":"response","model":"actual"}}})).unwrap();
-    mapper.handle(json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":7}}})).unwrap();
+            "cache_creation":{"ephemeral_5m_input_tokens":10}}}}));
+    mapper.stream(json!({"type":"message_start",
+        "message":{"id":"response","model":"actual"}}));
+    mapper.stream(json!({"type":"message_delta","usage":{"output_tokens":7}}));
     mapper.handle(json!({"type":"result","subtype":"error","user_message_uuid":"turn-one",
         "is_error":true,"result":"529 overloaded",
         "modelUsage":{"actual":{"contextWindow":100_000}}})).unwrap();
 
     let dom = sink.dom();
-    let rows = |dom: &Dom| dom.iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage"))
-        .map(|node| node.text.clone()).collect::<Vec<_>>();
-    assert_eq!(rows(&dom), ["1000 / 200000 context tokens", "7 context tokens"]);
+    assert_eq!(context_rows(&dom), ["1000 / 200000 context tokens", "7 context tokens"]);
     assert!(!dom.iter().any(|node| node.str_attr(attr::TYPE) == Some("rate_limit")));
     assert_eq!(mapper.state(), SessionState::Running);
 
@@ -472,7 +469,7 @@ fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result()
             "configured":{"contextWindow":200_000}, "actual":{"contextWindow":1_000_000}
         }})).unwrap();
     let dom = sink.dom();
-    assert_eq!(rows(&dom), ["1000 / 200000 context tokens", "7 / 1000000 context tokens"]);
+    assert_eq!(context_rows(&dom), ["1000 / 200000 context tokens", "7 / 1000000 context tokens"]);
     let notices: Vec<_> = dom.iter().filter(|node| node.str_attr(attr::TYPE) == Some("rate_limit")).collect();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].str_attr("failure"), Some("rate_limited"));

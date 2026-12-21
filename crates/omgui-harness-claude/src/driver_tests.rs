@@ -33,23 +33,27 @@ fn transcript_and_metadata_links_are_ineligible() {
     assert!(subagent_path(&dir, "missing", Some("same")).is_err());
 }
 
-fn setup() -> (SessionConfig, Mapper, Arc<MemorySink>) {
-    let config = SessionConfig { session_id: "activity".into(), ..Default::default() };
+fn setup(session: &str) -> (SessionConfig, Mapper, Arc<MemorySink>) {
+    let config = SessionConfig { session_id: session.into(), ..Default::default() };
     let sink = Arc::new(MemorySink::new());
     let mapper = Mapper::create(sink.clone(), &config).unwrap();
     (config, mapper, sink)
 }
 
 fn fixture() -> (Arc<Shared>, Arc<MemorySink>) {
-    let (config, mapper, sink) = setup();
+    let (config, mapper, sink) = setup("activity");
     (Shared::new(config, mapper, Writer::default()), sink)
 }
 
-fn initialized<const N: usize>() -> (Arc<Shared>, Arc<MemorySink>, Prompt, [String; N]) {
-    let (shared, sink) = fixture();
+fn initialized<const N: usize>(session: &str) -> (Mapper, Arc<MemorySink>, Prompt, [String; N]) {
+    let (_, mut mapper, sink) = setup(session);
     let ids = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    shared.mapper.locked().handle(json!({"type":"system","subtype":"init","session_id":ids[0]})).unwrap();
-    (shared, sink, Prompt { text: "fixture".into(), ..Default::default() }, ids)
+    mapper.handle(json!({"type":"system","subtype":"init","session_id":ids[0]})).unwrap();
+    (mapper, sink, Prompt { text: "fixture".into(), ..Default::default() }, ids)
+}
+
+fn reattach(dom: &Dom) -> Mapper {
+    Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), dom).unwrap()
 }
 
 #[cfg(unix)]
@@ -60,7 +64,7 @@ fn latest_user_id(sink: &MemorySink) -> String {
 
 #[cfg(unix)]
 fn live_fixture(child: tokio::process::Command) -> (ClaudeSession, Arc<MemorySink>) {
-    let (config, mapper, sink) = setup();
+    let (config, mapper, sink) = setup("activity");
     let (rpc, shared) = StdioRpc::spawn_bound(child, ClaudeControl::default(), |writer| Shared::new(config, mapper, writer)).unwrap();
     (ClaudeSession::new(shared, Arc::new(rpc)), sink)
 }
@@ -80,24 +84,27 @@ fn rewinding_invalidates_removed_apps_and_pending_captures() {
     assert!(shared.apps.borrow().is_empty());
 }
 
+fn success(id: &str) -> Value {
+    json!({"type":"result","subtype":"success","user_message_uuid":id})
+}
+
 #[test]
 fn a_rewind_after_an_unconfirmed_opening_requires_a_retained_native_user() {
-    let (shared, sink, prompt, [session, missing, first_native, later]) = initialized::<4>();
-    let mut mapper = shared.mapper.locked();
+    let (mut mapper, sink, prompt, [session, missing, first_native, later]) = initialized::<4>("activity");
     mapper.open_turn(&prompt, &missing).unwrap();
     mapper.handle(json!({"type":"result","subtype":"success","session_id":session})).unwrap();
     for id in [&first_native, &later] {
         mapper.open_turn(&prompt, id).unwrap();
-        mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":id})).unwrap();
+        mapper.handle(success(id)).unwrap();
     }
     let dom = sink.dom();
-    let attached = Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), &dom).unwrap();
+    let attached = reattach(&dom);
     let adapter = ClaudeAdapter::with_executable("claude");
     for (index, id) in [&missing, &first_native, &later].into_iter().enumerate() {
         let node = dom.iter().find(|n| n.is_user_message() && n.str_attr(attr::ID) == Some(id.as_str())).unwrap();
         let eligible = index == 2;
         assert_eq!(adapter.can_rewind_message(&dom, node.id), eligible);
-        for state in [&*mapper, &attached] {
+        for state in [&mapper, &attached] {
             assert_eq!(state.rewind_target(id, node.id, index).is_some(), eligible);
         }
     }
@@ -105,10 +112,12 @@ fn a_rewind_after_an_unconfirmed_opening_requires_a_retained_native_user() {
 
 #[test]
 fn rejected_opening_write_is_ineligible_for_rewind_and_fork() {
-    let (shared, sink, prompt, [_, previous, rejected]) = initialized::<3>();
+    let (mapper, sink, prompt, [_, previous, rejected]) = initialized::<3>("activity");
+    let config = SessionConfig { session_id: "activity".into(), ..Default::default() };
+    let shared = Shared::new(config, mapper, Writer::default());
     let mut mapper = shared.mapper.locked();
     let previous_turn = mapper.open_turn(&prompt, &previous).unwrap();
-    mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":previous})).unwrap();
+    mapper.handle(success(&previous)).unwrap();
 
     let error = mapper.submit_opening_prompt(&prompt, &rejected, OpeningEvidence::Ordinary, || {
         let dom = sink.dom();
@@ -123,7 +132,7 @@ fn rejected_opening_write_is_ineligible_for_rewind_and_fork() {
     assert_eq!(user.str_attr(attr::STATUS), Some("error"));
     assert!(rewind_checkpoint(&dom).is_none());
     assert!(resume_args(&dom, true, None).unwrap().contains(&format!("--resume-session-at={previous}")));
-    let attached = Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), &dom).unwrap();
+    let attached = reattach(&dom);
     for state in [&*mapper, &attached] {
         assert_eq!(state.rewind_target(&previous, previous_turn, 0), Some(previous_turn));
         assert_eq!(state.rewind_target(&rejected, user.id, 1), None);
@@ -173,8 +182,7 @@ async fn opening_enqueued_after_child_stdin_closed_never_becomes_a_checkpoint() 
 
 #[test]
 fn changing_the_native_session_closes_an_outstanding_recovered_prompt() {
-    let (shared, _, prompt, [native, uuid]) = initialized::<2>();
-    let mut mapper = shared.mapper.locked();
+    let (mut mapper, _, prompt, [native, uuid]) = initialized::<2>("activity");
     let (completion, mut receipt) = oneshot::channel();
     let evidence = OpeningEvidence::Recovered { destination: Some(native), completion };
     mapper.submit_opening_prompt(&prompt, &uuid, evidence, || Ok(())).unwrap();
@@ -220,7 +228,7 @@ async fn recovered_receipt_and_live_and_reattached_checkpoints_require_the_same_
         let (delivery, uuid) = tokio::join!(dispatch, produce);
         if scoped { delivery.unwrap(); } else { assert!(matches!(delivery, Err(DeliveryError::Uncertain(_)))); }
         let dom = sink.dom();
-        let attached = Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), &dom).unwrap();
+        let attached = reattach(&dom);
         assert_eq!(shared.mapper.locked().prompt_confirmed(&uuid), scoped);
         assert_eq!(attached.prompt_confirmed(&uuid), scoped);
         assert_eq!(rewind_checkpoint(&dom).map(|(_, cursor)| cursor.to_string()), scoped.then_some(uuid));
@@ -253,16 +261,15 @@ async fn foreign_only_recovered_frames_wait_for_receipt_deadline_and_cannot_conf
     assert!(!shared.mapper.locked().prompt_confirmed(&uuid));
     let dom = sink.dom();
     assert!(rewind_checkpoint(&dom).is_none());
-    let attached = Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), &dom).unwrap();
+    let attached = reattach(&dom);
     assert!(!attached.prompt_confirmed(&uuid));
     session.rpc.kill();
 }
 
 #[test]
 fn durable_resume_cursor_only_advances_to_a_confirmed_opening() {
-    let (shared, sink, prompt, [session, previous]) = initialized::<2>();
+    let (mut initial, sink, prompt, [session, previous]) = initialized::<2>("activity");
     let terminal = |uuid: &str| json!({"type":"result","subtype":"success","session_id":session,"user_message_uuid":uuid});
-    let mut initial = shared.mapper.locked();
     initial.open_turn(&prompt, &previous).unwrap();
     initial.handle(terminal(&previous)).unwrap();
     let root = sink.dom().root().unwrap().id;
@@ -295,11 +302,8 @@ fn durable_resume_cursor_only_advances_to_a_confirmed_opening() {
 
 #[test]
 fn opening_requires_matching_native_evidence_even_when_the_visible_turn_finishes() {
-    let (shared, sink) = fixture();
-    let mut mapper = shared.mapper.locked();
-    let native = Uuid::new_v4().to_string();
-    mapper.handle(json!({"type":"system","subtype":"init","session_id":native})).unwrap();
-    let prompt = Prompt { text: "visible".into(), ..Default::default() };
+    let (mut mapper, sink, mut prompt, [native]) = initialized::<1>("activity");
+    prompt.text = "visible".into();
     for evidence in ["uncorrelated", "replay", "result", "lifecycle"] {
         let uuid = Uuid::new_v4().to_string();
         let turn = mapper.open_turn(&prompt, &uuid).unwrap();
@@ -326,29 +330,33 @@ fn opening_requires_matching_native_evidence_even_when_the_visible_turn_finishes
 
 #[test]
 fn recovered_rename_waits_for_a_queued_steer_between_turns() {
-    let (shared, _sink, prompt, [native, opening, queued]) = initialized::<3>();
-    let mut mapper = shared.mapper.locked();
+    let (mut mapper, _sink, prompt, [native, opening, queued]) = initialized::<3>("activity");
     mapper.open_turn(&prompt, &opening).unwrap();
     mapper.steer(prompt, &queued).unwrap();
-    mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":opening})).unwrap();
+    mapper.handle(success(&opening)).unwrap();
     assert!(!mapper.turn_open());
     assert_eq!(mapper.state(), SessionState::Running);
     assert_eq!(mapper.confirmed_destination(), Some(native.as_str()));
     assert_eq!(mapper.bind_recovered_control().unwrap_err().code, Errc::Busy);
 }
 
+fn interrupt(mapper: &mut Mapper, prompt: &Prompt, opening: &str, steers: &[&str]) -> NodeId {
+    let turn = mapper.open_turn(prompt, opening).unwrap();
+    for id in steers {
+        mapper.steer(prompt.clone(), id).unwrap();
+    }
+    assert_eq!(mapper.begin_stop(), Some(turn));
+    turn
+}
+
 #[test]
 fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
     for accepted in [true, false] {
         for result_first in [true, false] {
-            let (shared, sink, prompt, [_, prior, opening, consumed, omitted]) = initialized::<5>();
-            let mut mapper = shared.mapper.locked();
+            let (mut mapper, sink, prompt, [_, prior, opening, consumed, omitted]) = initialized::<5>("activity");
             mapper.open_turn(&prompt, &prior).unwrap();
-            mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":prior})).unwrap();
-            let turn = mapper.open_turn(&prompt, &opening).unwrap();
-            mapper.steer(prompt.clone(), &consumed).unwrap();
-            mapper.steer(prompt.clone(), &omitted).unwrap();
-            assert_eq!(mapper.begin_stop(), Some(turn));
+            mapper.handle(success(&prior)).unwrap();
+            let turn = interrupt(&mut mapper, &prompt, &opening, &[&consumed, &omitted]);
             let result = json!({"type":"result","subtype":"success","user_message_uuids":[opening, consumed]});
             let mut stale = result.clone();
             stale["user_message_uuids"] = json!([prior, opening, omitted]);
@@ -369,7 +377,7 @@ fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
             assert_eq!(status(&consumed), Some("done"));
             assert_eq!(status(&omitted), Some(if accepted { "cancelled" } else { "streaming" }));
             assert_eq!(rewind_checkpoint(&dom).unwrap().1.to_string(), consumed);
-            let restored = Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), &dom).unwrap();
+            let restored = reattach(&dom);
             assert!(restored.prompt_confirmed(&consumed));
             assert!(!restored.prompt_confirmed(&omitted));
         }
@@ -380,21 +388,16 @@ fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
 fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
     for accepted in [true, false] {
         for result_only in [true, false] {
-            let (shared, sink, prompt, [_, opening, queued, assistant]) = initialized::<4>();
-            let mut mapper = shared.mapper.locked();
-            let parent = mapper.open_turn(&prompt, &opening).unwrap();
-            mapper.steer(prompt.clone(), &queued).unwrap();
-            assert_eq!(mapper.begin_stop(), Some(parent));
-            let parent_result = json!({"type":"result","subtype":"success","user_message_uuid":opening});
-            mapper.handle(parent_result.clone()).unwrap();
-            let next_result = json!({"type":"result","subtype":"success","user_message_uuid":queued});
+            let (mut mapper, sink, prompt, [_, opening, queued, assistant]) = initialized::<4>("activity");
+            let parent = interrupt(&mut mapper, &prompt, &opening, &[&queued]);
+            mapper.handle(success(&opening)).unwrap();
             if result_only {
-                mapper.handle(next_result.clone()).unwrap();
+                mapper.handle(success(&queued)).unwrap();
             } else {
                 mapper.handle(json!({"type":"command_lifecycle","command_uuid":queued,"state":"started"})).unwrap();
                 mapper.handle(json!({"type":"assistant","uuid":assistant,"message":{"content":[{"type":"text","text":"Next turn output."}]}})).unwrap();
             }
-            mapper.handle(parent_result).unwrap();
+            mapper.handle(success(&opening)).unwrap();
             assert!(mapper.stop_pending(parent));
             assert_eq!(mapper.state(), SessionState::Running);
             if accepted {
@@ -404,7 +407,7 @@ fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
             }
             if !result_only {
                 assert_eq!(mapper.state(), SessionState::Running);
-                mapper.handle(next_result).unwrap();
+                mapper.handle(success(&queued)).unwrap();
             }
             assert_eq!(mapper.state(), SessionState::Idle);
             assert!(!mapper.has_pending_steers());
@@ -421,22 +424,17 @@ fn queued_turn_owns_its_payload_and_result_before_parent_interrupt_reply() {
 
 #[test]
 fn successor_output_before_interrupt_ack_can_report_its_prompt_in_the_result() {
-    let (shared, sink, prompt, [_, opening, consumed, omitted, assistant, later]) = initialized::<6>();
-    let mut mapper = shared.mapper.locked();
-    let parent = mapper.open_turn(&prompt, &opening).unwrap();
-    mapper.steer(prompt.clone(), &consumed).unwrap();
-    mapper.steer(prompt.clone(), &omitted).unwrap();
-    assert_eq!(mapper.begin_stop(), Some(parent));
-    let result = |id: &str| json!({"type":"result","subtype":"success","user_message_uuid":id});
-    mapper.handle(result(&opening)).unwrap();
+    let (mut mapper, sink, prompt, [_, opening, consumed, omitted, assistant, later]) = initialized::<6>("activity");
+    let parent = interrupt(&mut mapper, &prompt, &opening, &[&consumed, &omitted]);
+    mapper.handle(success(&opening)).unwrap();
     mapper.handle(json!({"type":"assistant","uuid":assistant,"message":{"content":[{"type":"text","text":"Successor output."}]}})).unwrap();
     let successor = mapper.turn().unwrap();
     assert_ne!(parent, successor);
     mapper.acknowledge_stop(parent).unwrap();
     mapper.steer(prompt.clone(), &later).unwrap();
-    mapper.handle(result(&opening)).unwrap();
+    mapper.handle(success(&opening)).unwrap();
     assert_eq!(mapper.turn(), Some(successor));
-    mapper.handle(result(&consumed)).unwrap();
+    mapper.handle(success(&consumed)).unwrap();
     let dom = sink.dom();
     let first = dom.children(successor).next().unwrap();
     assert_eq!(first.str_attr(attr::ID), Some(consumed.as_str()));
@@ -448,19 +446,14 @@ fn successor_output_before_interrupt_ack_can_report_its_prompt_in_the_result() {
     assert_eq!(rewind_checkpoint(&dom).unwrap().1.to_string(), assistant);
     assert!(resume_args(&dom, true, None).unwrap().contains(&format!("--resume-session-at={assistant}")));
     assert_eq!(mapper.state(), SessionState::Running);
-    mapper.handle(result(&later)).unwrap();
+    mapper.handle(success(&later)).unwrap();
     assert!(mapper.prompt_confirmed(&later));
     assert_eq!(mapper.state(), SessionState::Idle);
 }
 
 #[test]
 fn only_consumed_steers_are_ordered_native_checkpoints_live_and_after_attach() {
-    let sink = Arc::new(MemorySink::new());
-    let config = SessionConfig { session_id: "ordered".into(), ..Default::default() };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
-    let [session, opening, first, second, assistant, discarded, unconsumed, failed, target] = std::array::from_fn(|_| Uuid::new_v4().to_string());
-    let prompt = Prompt { text: "fixture".into(), ..Default::default() };
-    mapper.handle(json!({"type":"system","subtype":"init","session_id":session})).unwrap();
+    let (mut mapper, sink, prompt, [_, opening, first, second, assistant, discarded, unconsumed, failed, target]) = initialized::<9>("ordered");
     mapper.open_turn(&prompt, &opening).unwrap();
     mapper.handle(json!({"type":"user","isReplay":true,"uuid":opening,"message":{"role":"user","content":"fixture"}})).unwrap();
     mapper.steer(prompt.clone(), &first).unwrap();
@@ -483,9 +476,9 @@ fn only_consumed_steers_are_ordered_native_checkpoints_live_and_after_attach() {
     let turn = mapper.open_turn(&prompt, &target).unwrap();
     mapper.handle(json!({"type":"result","subtype":"error","user_message_uuid":second})).unwrap();
     assert_eq!(mapper.state(), SessionState::Running);
-    mapper.handle(json!({"type":"result","subtype":"success","user_message_uuid":target})).unwrap();
+    mapper.handle(success(&target)).unwrap();
     let dom = sink.dom();
-    let reattached = Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), &dom).unwrap();
+    let reattached = reattach(&dom);
     let adapter = ClaudeAdapter::with_executable("claude");
     for (id, eligible) in [(&opening, true), (&first, false), (&second, false), (&target, true), (&failed, false)] {
         let node = dom.iter().find(|node| node.is_user_message() && node.str_attr(attr::ID) == Some(id.as_str())).unwrap();
@@ -576,7 +569,8 @@ async fn claude_deadlines_pause_for_user_decisions_and_exclude_background_frames
 #[tokio::test(start_paused = true)]
 async fn claude_retry_reuses_the_active_deadline_and_old_stop_does_not_cancel_a_new_turn() {
     let (shared, sink) = fixture();
-    let first = shared.mapped(|m| m.open_turn(&Prompt { text: "first".into(), by: "user".into(), ..Default::default() }, "one")).unwrap();
+    let open = |text: &str, id: &str| shared.mapped(|m| m.open_turn(&Prompt { text: text.into(), by: "user".into(), ..Default::default() }, id));
+    let first = open("first", "one").unwrap();
     retry(&shared).await;
     let retry_deadline = (*shared.deadline.borrow()).unwrap();
     assert_eq!(retry_deadline.failure, Failure::RetryExpired);
@@ -588,10 +582,10 @@ async fn claude_retry_reuses_the_active_deadline_and_old_stop_does_not_cancel_a_
     assert_eq!(*shared.deadline.borrow(), None);
     shared.on_notification("result", json!({"type": "result", "subtype": "success"})).await;
     assert_eq!(*shared.state.borrow(), SessionState::Running);
-    assert_eq!(shared.mapped(|m| m.open_turn(&Prompt { text: "early".into(), by: "user".into(), ..Default::default() }, "early")).unwrap_err().code, Errc::Busy);
+    assert_eq!(open("early", "early").unwrap_err().code, Errc::Busy);
     shared.mapped(|m| m.acknowledge_stop(first)).unwrap();
 
-    let next = shared.mapped(|m| m.open_turn(&Prompt { text: "second".into(), by: "user".into(), ..Default::default() }, "two")).unwrap();
+    let next = open("second", "two").unwrap();
     assert!(!shared.mapped(|m| m.reject_stop(first)));
     assert_eq!(*shared.state.borrow(), SessionState::Running);
     assert!(!shared.expire(retry_deadline));
@@ -605,10 +599,8 @@ async fn claude_retry_reuses_the_active_deadline_and_old_stop_does_not_cancel_a_
     shared.on_notification("result", json!({"type": "result", "subtype": "success"})).await;
     assert_eq!(*shared.state.borrow(), SessionState::Closed);
     sink.with_dom(|dom| {
-        let first_turn = dom.get(first).unwrap();
-        let second_turn = dom.get(next).unwrap();
-        assert_eq!(first_turn.str_attr(attr::STATUS), Some("done"));
-        assert_eq!(second_turn.str_attr(attr::STATUS), Some("error"));
+        assert_eq!(dom.get(first).unwrap().str_attr(attr::STATUS), Some("done"));
+        assert_eq!(dom.get(next).unwrap().str_attr(attr::STATUS), Some("error"));
         assert_eq!(dom.iter().filter(|node| node.text == Failure::RetryExpired.notice()).count(), 1);
     });
 }

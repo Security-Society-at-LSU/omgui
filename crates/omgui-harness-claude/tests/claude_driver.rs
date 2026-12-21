@@ -1,6 +1,6 @@
 use omgui_journal::editor_files::MessageAttachments;
 use futures::FutureExt;
-use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, SessionConfig};
+use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, SessionConfig, VerifiedRewindCheckpoint};
 use omgui_harness_api::{Answer, DeliveryError, Feature, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, SessionEvent, SessionState};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_base_api::delegation::AccessLevel;
@@ -36,6 +36,12 @@ impl Files {
     fn stdin(&self) -> Vec<Value> {
         let text = std::fs::read_to_string(self.dir.path().join("stdin")).unwrap_or_default();
         text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    async fn wait_for_request(&self, key: &str, value: &str) {
+        while !self.stdin().iter().any(|frame| frame["request"][key] == value) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn wait_for_interrupt(&self) {
@@ -198,11 +204,7 @@ async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denia
     tokio::pin!(silent);
     tokio::select! {
         result = &mut silent => panic!("silent rename returned early: {result:?}"),
-        _ = async {
-            while !files.stdin().iter().any(|frame| frame["request"]["title"] == "Silent title") {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        } => {}
+        () = files.wait_for_request("title", "Silent title") => {}
     }
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
@@ -391,6 +393,18 @@ async fn stop_result_waits_for_ack_before_accepting_the_next_prompt() {
     check_stop_order("hold stop ack", "release-stop-ack").await;
 }
 
+async fn next_after_stop(session: &dyn HarnessSession, sink: &WatchSink, previous: &str) {
+    session.send(prompt("next after stop")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
+    sink.inner.with_dom(|dom| {
+        let turns = find(dom, ElementKind::Turn);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].str_attr(attr::STATUS), Some(previous));
+        assert_eq!(turns[1].str_attr(attr::STATUS), Some("done"));
+        assert!(dom.descendants(turns[1].id).any(|node| node.text == "Next turn completed."));
+    });
+}
+
 async fn check_stop_order(initial_prompt: &str, release: &str) {
     let (files, sink, session) = fixture().await;
     let session: Arc<dyn HarnessSession> = session.into();
@@ -406,15 +420,7 @@ async fn check_stop_order(initial_prompt: &str, release: &str) {
     session.set_model(ModelSelection { model: release.into(), role: None }).await.unwrap();
     stopped.await.unwrap().unwrap();
     assert_eq!(session.state(), SessionState::Idle);
-    session.send(prompt("next after stop")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.wait_idle()).await.unwrap().unwrap();
-    sink.inner.with_dom(|dom| {
-        let turns = find(dom, ElementKind::Turn);
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].str_attr(attr::STATUS), Some("cancelled"));
-        assert_eq!(turns[1].str_attr(attr::STATUS), Some("done"));
-        assert!(dom.descendants(turns[1].id).any(|node| node.text == "Next turn completed."));
-    });
+    next_after_stop(&*session, &sink, "cancelled").await;
     assert_eq!(files.stdin().iter().filter(|line| line["message"]["content"] == "next after stop").count(), 1);
     session.shutdown().await.unwrap();
 }
@@ -430,17 +436,10 @@ async fn stop_without_a_terminal_closes_the_cli_and_allows_resume() {
     assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Closed);
     session.shutdown().await.unwrap();
 
-    let original = sink.inner.with_dom(Clone::clone);
+    let original = sink.inner.dom();
     let resumed_sink = sink_from(&original);
     let resumed = claude().resume(files.config(None), &original, resumed_sink.clone()).await.unwrap();
-    resumed.send(prompt("next after stop")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), resumed.wait_idle()).await.unwrap().unwrap();
-    resumed_sink.inner.with_dom(|dom| {
-        let turns = find(dom, ElementKind::Turn);
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].str_attr(attr::STATUS), Some("error"));
-        assert_eq!(turns[1].str_attr(attr::STATUS), Some("done"));
-    });
+    next_after_stop(&*resumed, &resumed_sink, "error").await;
     resumed.shutdown().await.unwrap();
 }
 
@@ -468,12 +467,17 @@ fn apply_rewind_receipt(sink: &WatchSink, receipt: &RewindReceipt) -> omgui_util
     Ok(())
 }
 
-#[tokio::test]
-async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
-    let (files, sink, session) = fixture().await;
+async fn rollback_fixture(env: &[(&str, &str)]) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let (files, sink, session) = configured(None, env).await;
     for text in ["rollback fixture first", "rollback fixture second"] {
         send_and_wait(&*session, text).await;
     }
+    (files, sink, session)
+}
+
+#[tokio::test]
+async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
+    let (files, sink, session) = rollback_fixture(&[]).await;
     let source = sink.inner.dom();
     let users: Vec<_> = source.iter().filter(|node| node.is_user_message()).collect();
     let second = rewind_binding(users[1].id);
@@ -520,10 +524,7 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
 #[tokio::test]
 async fn claude_records_only_a_correlated_ack_and_keeps_projection_writes_after_the_receipt() {
     for outcome in ["declined", "wrong-target", "lost", "journal-failed"] {
-        let (_files, sink, session) = configured(None, &[("REWIND_ACK", outcome)]).await;
-        for text in ["rollback fixture first", "rollback fixture second"] {
-            send_and_wait(&*session, text).await;
-        }
+        let (_files, sink, session) = rollback_fixture(&[("REWIND_ACK", outcome)]).await;
         let dom = sink.inner.dom();
         let selected = dom.iter().filter(|node| node.is_user_message()).nth(1).unwrap();
         let binding = rewind_binding(selected.id);
@@ -543,6 +544,18 @@ async fn claude_records_only_a_correlated_ack_and_keeps_projection_writes_after_
         assert_eq!(root_attr(&sink, "x-claude-resume-at"), None);
         session.shutdown().await.unwrap();
     }
+}
+
+async fn launch_recovery(checkpoint: &VerifiedRewindCheckpoint, prefix: &Dom, config: &SessionConfig)
+    -> (Arc<WatchSink>, Box<dyn HarnessSession>)
+{
+    let sink = sink_from(prefix);
+    let (drafts, launch) = checkpoint.prepare(config, prefix).unwrap().into_parts();
+    for draft in drafts {
+        DomWriter::new(&*sink).commit(draft).unwrap();
+    }
+    let session = launch(config.clone(), sink.inner.dom(), sink.clone()).await.unwrap();
+    (sink, session)
 }
 
 #[tokio::test]
@@ -572,13 +585,7 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
     let mut config = configure(&fork_files);
     config.session_id = "recovery-app".into();
     assert!(checkpoint.prepare(&config, &sink.inner.dom()).is_err());
-    let forked_sink = sink_from(&prefix);
-    let prepared = checkpoint.prepare(&config, &prefix).unwrap();
-    let (drafts, launch) = prepared.into_parts();
-    for draft in drafts {
-        DomWriter::new(&*forked_sink).commit(draft).unwrap();
-    }
-    let forked = launch(config.clone(), forked_sink.inner.dom(), forked_sink.clone()).await.unwrap();
+    let (forked_sink, forked) = launch_recovery(&checkpoint, &prefix, &config).await;
     let fork_args = fork_files.args();
     let destination = fork_args.iter().find_map(|arg| arg.strip_prefix("--session-id=")).unwrap();
     assert!(uuid::Uuid::parse_str(destination).is_ok());
@@ -595,8 +602,7 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
     let reopened_sink = sink_from(&forked_sink.inner.dom());
     let reopened = adapter.resume(config.clone(), &reopened_sink.inner.dom(), reopened_sink.clone()).await.unwrap();
     assert_eq!(fork_files.args(), fork_args);
-    reopened.send(prompt("rollback fixture recovered draft")).await.unwrap();
-    reopened.wait_idle().await.unwrap();
+    send_and_wait(&*reopened, "rollback fixture recovered draft").await;
     assert_eq!(reopened.state(), SessionState::Idle);
     assert_eq!(root_attr(&reopened_sink, attr::NATIVE_ID).as_deref(), Some(destination));
     assert_eq!(reopened_sink.inner.with_dom(|dom| find(dom, ElementKind::Turn).len()), 2);
@@ -607,8 +613,7 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
     let confirmed_args = fork_files.args();
     assert!(confirmed_args.contains(&format!("--resume={destination}")));
     assert!(!confirmed_args.iter().any(|arg| arg == "--fork-session" || arg.starts_with("--resume-session-at=")));
-    confirmed.send(prompt("rollback fixture subsequent message")).await.unwrap();
-    confirmed.wait_idle().await.unwrap();
+    send_and_wait(&*confirmed, "rollback fixture subsequent message").await;
     confirmed.shutdown().await.unwrap();
     let destination_transcript = std::fs::read_to_string(transcripts.join(destination)).unwrap();
     assert!(destination_transcript.contains("rollback fixture recovered draft"));
@@ -641,13 +646,8 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
         if reports_source {
             config.env.insert("CLAUDE_TEST_RECOVERY_ALIAS".into(), "yes".into());
         }
-        let forked_sink = sink_from(&prefix);
-        let prepared = adapter.verify_rewind_checkpoint(&prefix).unwrap().prepare(&config, &prefix).unwrap();
-        let (drafts, launch) = prepared.into_parts();
-        for draft in drafts {
-            DomWriter::new(&*forked_sink).commit(draft).unwrap();
-        }
-        let forked = launch(config.clone(), forked_sink.inner.dom(), forked_sink.clone()).await.unwrap();
+        let checkpoint = adapter.verify_rewind_checkpoint(&prefix).unwrap();
+        let (forked_sink, forked) = launch_recovery(&checkpoint, &prefix, &config).await;
         let args = files.args();
         let destination = args.iter().find_map(|arg| arg.strip_prefix("--session-id=")).unwrap();
         assert_ne!(destination, source);
@@ -831,16 +831,13 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     assert_eq!(error.code, Errc::Conflict);
     let migrated = legacy.restore_fork_lineage(&adapter).unwrap();
     assert!(migrated.root().unwrap().str_attr(attr::NATIVE_ID).is_none());
-    let mut legacy_config = config.clone();
-    legacy_config.session_id = "legacy".into();
-    let legacy_session = adapter.resume(legacy_config, &migrated, legacy.writer.clone()).await.unwrap();
+    let branch_config = |id: &str| SessionConfig { session_id: id.into(), ..config.clone() };
+    let legacy_session = adapter.resume(branch_config("legacy"), &migrated, legacy.writer.clone()).await.unwrap();
     assert!(files.args().iter().any(|arg| arg == "--fork-session"));
     legacy_session.shutdown().await.unwrap();
 
     let checkpoint = adapter.verify_rewind_checkpoint(&original).unwrap();
-    let mut recovery_config = config.clone();
-    recovery_config.session_id = "recovery".into();
-    let (recovery, _, _) = library.fork_rewind(&config.session_id, original.seq(), &recovery_config, &checkpoint, "draft").unwrap();
+    let (recovery, _, _) = library.fork_rewind(&config.session_id, original.seq(), &branch_config("recovery"), &checkpoint, "draft").unwrap();
     let root = original.root().unwrap().id;
     let recovery_writer = DomWriter::new(&*recovery.writer);
     const OWNER: &str = "x-omgui-host-claude-fork-owner";
@@ -862,14 +859,12 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     let child = cloned.restore_fork_lineage(&adapter).unwrap();
     assert!(child.root().unwrap().attr(RECOVERY).is_none());
     assert!(child.root().unwrap().str_attr(attr::NATIVE_ID).is_none());
-    let mut child_config = config.clone();
-    child_config.session_id = "legacy-child".into();
-    let launched = adapter.resume(child_config, &child, cloned.writer.clone()).await.unwrap();
+    let launched = adapter.resume(branch_config("legacy-child"), &child, cloned.writer.clone()).await.unwrap();
     assert!(files.args().contains(&format!("--resume={destination}")));
     assert!(files.args().iter().any(|arg| arg == "--fork-session"));
     launched.shutdown().await.unwrap();
 
-    config.session_id = "branch".into();
+    let config = branch_config("branch");
     let fork = omgui_session::fork(&adapter, &library, &original, config.clone()).await.unwrap();
     let args = files.args();
     assert!(args.contains(&format!("--resume={native}")) && args.iter().any(|arg| arg == "--fork-session"));
@@ -878,15 +873,12 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     let branch = library.open("branch").unwrap();
     let pending = branch.writer.with_dom(Dom::clone);
     assert!(pending.root().unwrap().str_attr(attr::NATIVE_ID).is_none());
-    let mut child_config = config.clone();
-    child_config.session_id = "child".into();
-    let child = omgui_session::fork(&adapter, &library, &pending, child_config).await.unwrap();
+    let child = omgui_session::fork(&adapter, &library, &pending, branch_config("child")).await.unwrap();
     assert_eq!(files.args(), args);
     child.shutdown().await.unwrap();
     let reopened = adapter.resume(config.clone(), &pending, branch.writer.clone()).await.unwrap();
     assert_eq!(files.args(), args);
-    reopened.send(prompt("rollback fixture branch")).await.unwrap();
-    reopened.wait_idle().await.unwrap();
+    send_and_wait(&*reopened, "rollback fixture branch").await;
     reopened.shutdown().await.unwrap();
     let confirmed = branch.writer.with_dom(Dom::clone);
     let destination = confirmed.root().unwrap().str_attr(attr::NATIVE_ID).unwrap();
@@ -1071,12 +1063,17 @@ async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previo
     assert_eq!(steer["priority"], "next");
 }
 
-#[tokio::test]
-async fn result_before_queue_ack_preserves_the_next_command_and_concurrent_sends() {
+async fn draining_queue(wait_for: &str) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
     let (files, sink, session) = fixture().await;
     session.send(prompt("open queue boundary")).await.unwrap();
     session.send(prompt("hold queued command")).await.unwrap();
-    sink.until("old result arrived before the queue started", |dom| status_of(dom, ElementKind::Turn).as_deref() == Some("done")).await;
+    sink.until(wait_for, |dom| status_of(dom, ElementKind::Turn).as_deref() == Some("done")).await;
+    (files, sink, session)
+}
+
+#[tokio::test]
+async fn result_before_queue_ack_preserves_the_next_command_and_concurrent_sends() {
+    let (files, sink, session) = draining_queue("old result arrived before the queue started").await;
     let recovered = session.deliver_recovered(RecoveredInput::Prompt(prompt("recovered"))).await;
     assert!(matches!(recovered, Err(DeliveryError::Rejected(error)) if error.code == Errc::Busy));
     let (first, second) = tokio::join!(session.send(prompt("send during drain one")), session.send(prompt("send during drain two")));
@@ -1104,10 +1101,7 @@ async fn result_before_queue_ack_preserves_the_next_command_and_concurrent_sends
 
 #[tokio::test]
 async fn stop_during_silent_queue_drain_closes_the_child_with_delivery_unconfirmed() {
-    let (_files, sink, session) = fixture().await;
-    session.send(prompt("open queue boundary")).await.unwrap();
-    session.send(prompt("hold queued command")).await.unwrap();
-    sink.until("parent completed", |dom| status_of(dom, ElementKind::Turn).as_deref() == Some("done")).await;
+    let (_files, sink, session) = draining_queue("parent completed").await;
     assert_eq!(session.state(), SessionState::Running);
     session.interrupt().await.unwrap();
     assert_eq!(session.state(), SessionState::Closed);
@@ -1728,13 +1722,7 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
         let mut call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({}));
         tokio::select! {
             out = &mut call => panic!("silent call returned early: {out:?}"),
-            () = async {
-                tokio::time::timeout(APP_TIMEOUT, async {
-                    while !files.stdin().iter().any(|f| f["request"]["subtype"] == "mcp_call") {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                }).await.unwrap();
-            } => {}
+            observed = tokio::time::timeout(APP_TIMEOUT, files.wait_for_request("subtype", "mcp_call")) => observed.unwrap(),
         }
         tokio::time::pause();
         if close_view {
