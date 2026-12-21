@@ -73,7 +73,7 @@ fn send(env: Env, request: SendInput<'_>) -> Result<AsyncBlock<SendOutcome>> {
             SendResult::Settled(DeliveryOutcome { state, message }) => SendOutcome { state, message, row_id: None, delivery: None },
             SendResult::Queued { sequence, task } => {
                 let delivery = AsyncBlockBuilder::new(async move {
-                    Ok(task.await.unwrap_or_else(|_| DeliveryOutcome::unconfirmed("The delivery receipt was lost.".into())))
+                    Ok(task.await.unwrap_or_else(|_| DeliveryOutcome::lost()))
                 }).build(&env)?;
                 SendOutcome { state: "queued".into(), message: None, row_id: Some(queued_row_id(sequence)), delivery: Some(delivery) }
             }

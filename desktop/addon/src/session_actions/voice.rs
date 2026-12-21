@@ -85,6 +85,11 @@ impl VoiceStatus {
         self.sdp_answer = sdp_answer;
     }
 
+    fn mute_failed(&mut self, error: omgui_util_api::error::Error) {
+        self.error = Some(operation_error("Mute live voice", error).reason);
+        self.mute_pending = false;
+    }
+
     fn update(&mut self, event: AudioEvent) {
         match event {
             AudioEvent::LivePhase { phase } => {
@@ -285,10 +290,7 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
                         status.mute_pending = false;
                     }
                     Err(error) if status.voice.is_none() => break Some(operation_error("Start live voice", error).reason),
-                    Err(error) => {
-                        status.error = Some(operation_error("Mute live voice", error).reason);
-                        status.mute_pending = false;
-                    }
+                    Err(error) => status.mute_failed(error),
                     Ok(_) => break Some("Unexpected live voice response from the harness".to_owned()),
                 }
             }
@@ -305,10 +307,7 @@ async fn run(capture: &Capture, lease: Lease, mut control: watch::Receiver<Contr
                 status.error = None;
                 match running.audio_request(AudioCommand::MuteLive(muted)) {
                     Ok(request) => reply = Some(request),
-                    Err(error) => {
-                        status.error = Some(operation_error("Mute live voice", error).reason);
-                        status.mute_pending = false;
-                    }
+                    Err(error) => status.mute_failed(error),
                 }
             }
         }

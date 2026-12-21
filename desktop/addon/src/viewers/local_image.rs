@@ -142,17 +142,6 @@ fn u32_at(bytes: &[u8], start: usize) -> u32 {
     u32::from_be_bytes(bytes[start..start + 4].try_into().expect("four bytes of checked PNG data"))
 }
 
-fn header_crc(bytes: &[u8]) -> u32 {
-    let mut crc = u32::MAX;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
-        }
-    }
-    !crc
-}
-
 fn valid_png_header(header: &[u8; HEADER_BYTES]) -> bool {
     let width = u32_at(header, 16);
     let height = u32_at(header, 20);
@@ -165,7 +154,7 @@ fn valid_png_header(header: &[u8; HEADER_BYTES]) -> bool {
             _ => false,
         }
         && header[26] == 0 && header[27] == 0 && header[28] <= 1
-        && header_crc(&header[12..29]) == u32_at(header, 29)
+        && crc32fast::hash(&header[12..29]) == u32_at(header, 29)
 }
 
 fn is_still_png(bytes: &[u8]) -> bool {
@@ -360,7 +349,7 @@ mod tests {
         let mut bigger = PNG.to_vec();
         bigger[16..20].copy_from_slice(&4097u32.to_be_bytes());
         bigger[20..24].copy_from_slice(&4096u32.to_be_bytes());
-        let crc = header_crc(&bigger[12..29]);
+        let crc = crc32fast::hash(&bigger[12..29]);
         bigger[29..33].copy_from_slice(&crc.to_be_bytes());
         fs::write(&absolute, bigger).unwrap();
         assert_eq!(probe(Some(&scope), name), Err(Unavailable::Unsupported));

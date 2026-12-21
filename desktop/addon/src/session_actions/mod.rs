@@ -315,22 +315,18 @@ struct DeliveryOutcome {
 }
 
 impl DeliveryOutcome {
-    fn rejected(message: String) -> Self {
-        Self { state: "rejected".into(), message: Some(message) }
+    fn lost() -> Self {
+        Self { state: "unconfirmed".into(), message: Some("The delivery receipt was lost.".into()) }
     }
 
-    fn unconfirmed(message: String) -> Self {
-        Self { state: "unconfirmed".into(), message: Some(message) }
-    }
-}
-
-impl From<std::result::Result<(), DeliveryError>> for DeliveryOutcome {
-    fn from(delivery: std::result::Result<(), DeliveryError>) -> Self {
-        match delivery {
-            Ok(()) => Self { state: "accepted".into(), message: None },
-            Err(DeliveryError::Rejected(error)) => Self::rejected(error.to_string()),
-            Err(DeliveryError::Uncertain(error)) => Self::unconfirmed(error.to_string()),
-        }
+    fn settled(result: std::result::Result<QueuedDelivery, DeliveryError>) -> Self {
+        let (state, message) = match result {
+            Ok(QueuedDelivery::Sent) => ("accepted", None),
+            Ok(QueuedDelivery::Withdrawn) => ("withdrawn", None),
+            Err(DeliveryError::Rejected(error)) => ("rejected", Some(error.message)),
+            Err(DeliveryError::Uncertain(error)) => ("unconfirmed", Some(error.message)),
+        };
+        Self { state: state.into(), message }
     }
 }
 
@@ -370,7 +366,7 @@ async fn local_session(app: &AppHandle, id: &str, harness: Option<&'static str>)
 
 async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec<Vec<u8>>, files: Vec<sent_files::RawPromptFile>, mode: Option<PromptMode>) -> Result<SendResult> {
     let lease = Lease::acquire(data_dir).await?;
-    let reject = |reason| Ok(SendResult::Settled(DeliveryOutcome::rejected(reason)));
+    let reject = |reason| Ok(SendResult::Settled(DeliveryOutcome { state: "rejected".into(), message: Some(reason) }));
     let app = {
         let _projects = lease.lock_projects().await;
         let app = lease.load().await?;
@@ -409,7 +405,7 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
         }
         match remainder.filter(|rest| !rest.is_empty()) {
             Some(rest) => text = rest.to_owned(),
-            None => return Ok(SendResult::Settled(DeliveryOutcome::from(Ok(())))),
+            None => return Ok(SendResult::Settled(DeliveryOutcome::settled(Ok(QueuedDelivery::Sent)))),
         }
     }
     let prompt = Prompt { text, ..Prompt::default() };
@@ -445,15 +441,12 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
     Ok(match sent {
         Ok(PromptDelivery::Queued { sequence, receipt }) => {
             let task = tokio::spawn(async move {
-                settle(match receipt.await {
-                    Ok(Ok(QueuedDelivery::Withdrawn)) => DeliveryOutcome { state: "withdrawn".into(), message: None },
-                    Ok(result) => DeliveryOutcome::from(result.map(drop)),
-                    Err(_) => DeliveryOutcome::unconfirmed("The delivery receipt was lost.".into()),
-                }).await
+                let outcome = receipt.await.map(DeliveryOutcome::settled).unwrap_or_else(|_| DeliveryOutcome::lost());
+                settle(outcome).await
             });
             SendResult::Queued { sequence, task }
         }
-        result => SendResult::Settled(settle(DeliveryOutcome::from(result.map(drop))).await),
+        result => SendResult::Settled(settle(DeliveryOutcome::settled(result.map(|_| QueuedDelivery::Sent))).await),
     })
 }
 

@@ -38,10 +38,8 @@ fn origin<'a>(dom: &'a Dom, session: &str, owner: &str, result_id: NodeId) -> Op
 
 fn result_id(session: &str, capability: &str) -> Option<NodeId> {
     let (scope, id) = capability.split_once(':')?;
-    if scope != session || id.is_empty() || id.len() > 20 || id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    id.parse().ok().map(NodeId)
+    if scope != session { return None; }
+    omgui_node_sessions::decimal_id(id).filter(|id| *id > 0).map(NodeId)
 }
 
 #[napi]
