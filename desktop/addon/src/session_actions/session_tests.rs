@@ -69,7 +69,13 @@ async fn selected_harness_and_model_survive_reopening_the_session() {
         let invalid = harnesses_set_executable(dir.into(), "codex".into(), Some(dir.into())).await.unwrap_err();
         assert_eq!(invalid.status, Status::InvalidArg);
         assert_eq!(response(harnesses_overview(dir.into()).await)["defaultId"], "codex");
-        assert_eq!(response(harnesses(dir.into(), None).await)[0]["id"], "codex");
+        let picker = response(harnesses(dir.into(), None).await);
+        assert_eq!(picker[0]["id"], "codex");
+        assert!(picker.as_array().unwrap().iter().any(|row| row["id"] == "omp2" && row["deferred"] == true));
+        let target = response(harnesses(dir.into(), Some("omp2".into())).await);
+        assert_eq!(target.as_array().unwrap().len(), 1);
+        assert_eq!(target[0]["id"], "omp2");
+        assert!(target[0].get("deferred").is_none());
 
         let id = launch(dir).await;
         app.close(&id, false).await.unwrap();

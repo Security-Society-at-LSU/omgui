@@ -27,10 +27,19 @@ use omgui_core_api::SessionMode;
 use omgui_harness_runtime::registry::{Harness, HarnessEnv};
 use omgui_projects::FileSettingsStore;
 use omgui_settings::app::ConfigStore;
-use crate::runtime::Lease;
+use crate::runtime::{AppHandle, Lease};
 use crate::configuration::{notes, sidebar_projects::{configured_folder, is_local_absolute, registered_folder_available}};
 use omgui_node_sessions::{QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
 use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
+
+async fn with_application<T: Send + 'static>(
+    data_dir: String,
+    run: impl FnOnce(&omgui_app::Application) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let lease = Lease::acquire(data_dir).await?;
+    lease.load().await?;
+    blocking(move || run(lease.application().expect("the workspace application is loaded"))).await
+}
 
 fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(String, omgui_jam::board::Boards, omgui_jam::run::RunStore)>> {
     static JAM: std::sync::LazyLock<omgui_ext_api::Manifest> = std::sync::LazyLock::new(omgui_jam::extension::manifest);
@@ -112,12 +121,9 @@ async fn jam_snapshot(
 #[napi]
 async fn jam_library(data_dir: String, session_id: String, request: String) -> Result<String> {
     validate_session_id(&session_id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    blocking(move || {
+    with_application(data_dir, move |app| {
         let request: serde_json::Value = serde_json::from_str(&request).operation("Saved jams")?;
-        lease.application().expect("the workspace application is loaded")
-            .extension_action("jam", "jam".into(), "jamLibrary".into(), serde_json::json!({"session":session_id,"request":request}), true)
+        app.extension_action("jam", "jam".into(), "jamLibrary".into(), serde_json::json!({"session":session_id,"request":request}), true)
             .map(|result| result.to_string()).operation("Saved jams")
     }).await
 }
@@ -127,12 +133,11 @@ async fn jam_action(data_dir: String, session_id: String, action: String) -> Res
     validate_session_id(&session_id)?;
     let action = serde_json::from_str::<serde_json::Value>(&action)
         .map_err(|error| Error::new(Status::InvalidArg, format!("Invalid Jam action: {error}")))?;
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    blocking(move || {
-        lease.application().expect("the workspace application is loaded")
-            .extension_action("jam", "jam".into(), if action["kind"] == "review" { "jamReview" } else { "action" }.into(),
-                serde_json::json!({"session":session_id,"action":action}), action["kind"] == "review").map(drop).operation("Update Jam")
+    with_application(data_dir, move |app| {
+        let review = action["kind"] == "review";
+        let method = if review { "jamReview" } else { "action" };
+        app.extension_action("jam", "jam".into(), method.into(), serde_json::json!({"session":session_id,"action":action}), review)
+            .map(drop).operation("Update Jam")
     }).await
 }
 
@@ -144,17 +149,15 @@ async fn session_project_root(
     project: Option<String>,
 ) -> Result<String> {
     validate_session_id(&id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || {
+    with_application(data_dir, move |app| {
         let unavailable = || Error::from_reason("The local project folder is unavailable");
         let dom = app.snapshot(&id).map_err(|_| unavailable())?;
-        let root = local_root(&dom, &app, &id).ok_or_else(unavailable)?;
+        let root = local_root(&dom, app, &id).ok_or_else(unavailable)?;
         let registered = root.str_attr(attr::PROJECT).filter(|p| !p.is_empty()).ok_or_else(unavailable)?;
         if project.as_deref().is_some_and(|selected| selected != registered) {
             return Err(Error::from_reason("This chat no longer belongs to the selected project"));
         }
-        let folder = FileSettingsStore::in_data_dir(lease.data_dir()).load(registered)
+        let folder = FileSettingsStore::in_data_dir(app.data_dir()).load(registered)
             .map_err(|_| unavailable())?.folder.ok_or_else(unavailable)?;
         if !registered_folder_available(&folder) {
             return Err(unavailable());
@@ -163,7 +166,7 @@ async fn session_project_root(
             return Err(Error::from_reason("This chat's working folder no longer matches its registered project folder"));
         }
         if protect_data == Some(true) {
-            let data = omgui_exec::paths::canonicalize(lease.data_dir()).map_err(|_| unavailable())?;
+            let data = omgui_exec::paths::canonicalize(app.data_dir()).map_err(|_| unavailable())?;
             if data.starts_with(&folder) || folder.starts_with(&data) {
                 return Err(unavailable());
             }
@@ -172,16 +175,24 @@ async fn session_project_root(
     }).await
 }
 
-struct Harnesses<'a> {
-    app: Option<&'a omgui_app::Application>,
-    default: String,
-    executables: std::collections::BTreeMap<String, PathBuf>,
+enum Probe {
+    Picker(Option<String>),
+    Overview,
+    Candidate(&'static Harness),
 }
 
-impl<'a> Harnesses<'a> {
-    fn load(data: &Path, app: Option<&'a omgui_app::Application>, include_paths: bool) -> Result<Self> {
-        let (mut default, executables) = if app.is_none() || include_paths {
-            let settings = ConfigStore::in_dir(data).load().operation("Load harness settings")?.harness;
+struct Target {
+    entry: &'static Harness,
+    configured: Option<PathBuf>,
+    adapter: Arc<dyn Adapter>,
+}
+
+async fn probe_targets(data_dir: String, probe: Probe) -> Result<(Lease, String, Vec<Target>)> {
+    let lease = Lease::acquire(data_dir).await?;
+    blocking(move || {
+        let app = lease.application();
+        let (mut default, mut paths) = if app.is_none() || matches!(probe, Probe::Overview) {
+            let settings = ConfigStore::in_dir(lease.data_dir()).load().operation("Load harness settings")?.harness;
             (settings.default, settings.executables)
         } else {
             Default::default()
@@ -189,55 +200,46 @@ impl<'a> Harnesses<'a> {
         if let Some(app) = app {
             default = app.refresh_harnesses().operation("Load harness settings")?;
         }
-        Ok(Self { app, default, executables })
-    }
-
-    fn build(&self, entry: &Harness) -> Arc<dyn Adapter> {
-        (entry.build)(&HarnessEnv::default(), self.executables.get(entry.id).cloned())
-    }
-
-    fn adapter(&self, entry: &Harness) -> Arc<dyn Adapter> {
-        self.app.and_then(|app| app.adapter(entry.id)).unwrap_or_else(|| self.build(entry))
-    }
+        let filter = match &probe {
+            Probe::Picker(id) => id.as_deref(),
+            Probe::Candidate(entry) => Some(entry.id),
+            Probe::Overview => None,
+        };
+        let mut targets: Vec<_> = omgui_app::HARNESSES.entries.iter()
+            .filter(|entry| filter.is_none_or(|id| id == entry.id))
+            .filter_map(|entry| {
+                let configured = paths.remove(entry.id);
+                let adapter = match app.and_then(|app| app.adapter(entry.id)) {
+                    Some(adapter) => adapter,
+                    None if app.is_some() && matches!(probe, Probe::Picker(_)) => return None,
+                    None => (entry.build)(&HarnessEnv::default(), configured.clone()),
+                };
+                Some(Target { entry, configured, adapter })
+            }).collect();
+        if matches!(probe, Probe::Picker(None))
+            && let Some(index) = targets.iter().position(|target| target.adapter.harness() == default)
+        {
+            targets[..=index].rotate_right(1);
+        }
+        Ok((lease, default, targets))
+    }).await
 }
 
 #[napi]
 async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
-    let target = target.as_deref();
-    if target.is_some_and(|target| target != "omp2") {
+    if target.as_deref().is_some_and(|target| target != "omp2") {
         return Err(Error::new(Status::InvalidArg, "Unknown harness target"));
     }
-    let only_omp2 = target == Some("omp2");
-    let lease = Lease::acquire(data_dir).await?;
-    let (default, adapters) = blocking(move || {
-        let sources = Harnesses::load(lease.data_dir(), lease.application().map(AsRef::as_ref), false)?;
-        let mut adapters: Vec<_> = omgui_app::HARNESSES.entries.iter()
-            .filter(|entry| !only_omp2 || entry.id == "omp2")
-            .filter_map(|entry| match sources.app {
-                Some(app) => app.adapter(entry.id),
-                None => Some(sources.build(entry)),
-            }).collect();
-        let default = sources.default;
-        if !only_omp2
-            && let Some(index) = adapters.iter().position(|adapter| adapter.harness() == default)
-        {
-            adapters[..=index].rotate_right(1);
+    let all = target.is_none();
+    let (_, default, targets) = probe_targets(data_dir, Probe::Picker(target)).await?;
+    let defer_omp2 = all && default != "omp2";
+    let choices = futures::future::join_all(targets.into_iter().map(|Target { adapter, .. }| async move {
+        if defer_omp2 && adapter.harness() == "omp2" {
+            return serde_json::json!({ "id": "omp2", "deferred": true, "unavailableReason": null });
         }
-        Ok((default, adapters))
-    }).await?;
-    let defer_omp2 = target.is_none() && default != "omp2";
-    let choices = futures::future::join_all(adapters.into_iter().map(|adapter| {
-        let deferred = defer_omp2 && adapter.harness() == "omp2";
-        async move {
-            if deferred {
-                return serde_json::json!({ "id": "omp2", "deferred": true, "unavailableReason": null });
-            }
-            let availability = adapter.picker_availability().await;
-            let reason = if availability.is_ready() { None } else {
-                Some(availability.detail.unwrap_or_else(|| "Unavailable".into()))
-            };
-            serde_json::json!({ "id": adapter.harness(), "unavailableReason": reason })
-        }
+        let availability = adapter.picker_availability().await;
+        let reason = (!availability.is_ready()).then(|| availability.detail.unwrap_or_else(|| "Unavailable".into()));
+        serde_json::json!({ "id": adapter.harness(), "unavailableReason": reason })
     })).await;
     serde_json::to_string(&choices).operation("Serialize harnesses")
 }
@@ -372,7 +374,7 @@ fn local_root<'a>(dom: &'a omgui_core_api::Dom, app: &omgui_app::Application, id
     dom.root().filter(|root| root.str_attr(attr::ID) == Some(id) && root.str_attr(attr::NODE) == Some(app.node()))
 }
 
-async fn local_session(app: &crate::runtime::AppHandle, id: &str, harness: Option<&'static str>) -> Result<bool> {
+async fn local_session(app: &AppHandle, id: &str, harness: Option<&'static str>) -> Result<bool> {
     let (app, id) = (app.clone(), id.to_owned());
     blocking(move || {
         let dom = app.snapshot(&id).operation("Inspect session")?;
@@ -424,39 +426,34 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
             None => return Ok(SendResult::Settled(DeliveryOutcome::from(Ok(())))),
         }
     }
-    let mut prompt = Prompt { text, ..Prompt::default() };
-    let staged = if images.is_empty() && files.is_empty() {
-        None
+    let prompt = Prompt { text, ..Prompt::default() };
+    let (prompt, staged) = if images.is_empty() && files.is_empty() {
+        (prompt, None)
     } else {
         let dir = sent_images::session_dir(lease.data_dir(), &id);
-        let batches = blocking(move || {
-            let mut batches = Batches::default();
-            if !images.is_empty() {
-                let (batch, attachments, keys) = sent_images::persist(&dir, images)
-                    .operation("Store sent images")?;
-                batches.images = Some(batch);
+        let library = app.library().clone();
+        let staged = blocking(move || {
+            let mut prompt = prompt;
+            let images = if images.is_empty() { None } else {
+                let (batch, attachments, keys) = sent_images::persist(&dir, images).operation("Store sent images")?;
                 (prompt.attachments, prompt.sent_images) = (attachments, keys);
-            }
-            if !files.is_empty() {
+                Some(batch)
+            };
+            let files = if files.is_empty() { None } else {
                 let (batch, manifest) = sent_files::persist(&dir, files).operation("Store attached files")?;
-                batches.files = Some(batch);
                 prompt.context = Some(manifest);
-            }
-            Ok((prompt, batches))
+                Some(batch)
+            };
+            Ok((prompt, Some(Batches { images, files, library })))
         }).await;
-        match batches {
-            Ok((ready, batches)) => {
-                prompt = ready;
-                Some((batches, app.library().clone()))
-            }
+        match staged {
+            Ok(ready) => ready,
             Err(error) => return reject(error.reason),
         }
     };
     let sent = app.send_with_mode(&id, prompt, mode.or(Some(PromptMode::Queue))).await;
     let settle = move |delivery: DeliveryOutcome| async move {
-        if let Some((batches, library)) = staged {
-            batches.finish(&delivery.state, library, id).await;
-        }
+        if let Some(batches) = staged { batches.finish(&delivery.state, id).await; }
         delivery
     };
     Ok(match sent {
@@ -474,16 +471,17 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
     })
 }
 
-#[derive(Default)]
 struct Batches {
     images: Option<tempfile::TempDir>,
     files: Option<tempfile::TempDir>,
+    library: Arc<omgui_session::library::Library>,
 }
 
 impl Batches {
-    async fn finish(self, state: &str, library: Arc<omgui_session::library::Library>, id: String) {
-        if !matches!(state, "rejected" | "withdrawn") {
-            for batch in self.images.into_iter().chain(self.files) { let _ = batch.keep(); }
+    async fn finish(self, state: &str, id: String) {
+        let Self { images, files, library } = self;
+        if !matches!(state, "withdrawn" | "rejected") {
+            for batch in images.into_iter().chain(files) { let _ = batch.keep(); }
             return;
         }
         let withdrawn = state == "withdrawn";
@@ -496,11 +494,11 @@ impl Batches {
                     eprintln!("Remove {reason} prompt {kind}: {error}");
                 }
             };
-            if let Some(batch) = self.images {
+            if let Some(batch) = images {
                 let remove = withdrawn || sent_images::recorded(&library, &id, &sent_images::first_key(&batch)) == Some(false);
                 finish(batch, "images", remove);
             }
-            if let Some(batch) = self.files {
+            if let Some(batch) = files {
                 let remove = withdrawn || sent_files::recorded(&library, &id, sent_files::batch_dir_name(&batch)) == Some(false);
                 finish(batch, "files", remove);
             }

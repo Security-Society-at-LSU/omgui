@@ -12,7 +12,7 @@ use omgui_core::MemorySink;
 use omgui_core_api::{Dom, JobKind, attr};
 use omgui_core_api::NodeId;
 use omgui_harness_runtime::registry::Harness;
-use super::{Harnesses, sidebar_sessions::harness_label};
+use super::{Probe, Target, probe_targets, sidebar_sessions::harness_label};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -112,18 +112,10 @@ fn recovery_hint(entry: &Harness, availability: &Availability, omp_ready: bool) 
     }
 }
 
-async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
-    let data = lease.data_dir().to_owned();
-    let app = lease.application().cloned();
-    let (default_id, targets) = blocking(move || {
-        let mut sources = Harnesses::load(&data, app.as_deref(), true)?;
-        let targets: Vec<_> = omgui_app::HARNESSES.entries.iter().map(|entry| {
-            let adapter = sources.adapter(entry);
-            (entry, sources.executables.remove(entry.id), adapter)
-        }).collect();
-        Ok((sources.default, targets))
-    }).await?;
-    let probed = futures::future::join_all(targets.into_iter().map(|(entry, configured, adapter)| async move {
+#[napi]
+pub(crate) async fn harnesses_overview(data_dir: String) -> Result<String> {
+    let (_lease, default_id, targets) = probe_targets(data_dir, Probe::Overview).await?;
+    let probed = futures::future::join_all(targets.into_iter().map(|Target { entry, configured, adapter }| async move {
         (entry, configured, adapter.availability().await)
     })).await;
     let omp_ready = probed.iter().any(|(entry, _, availability)| entry.id == "omp" && availability.is_ready());
@@ -142,7 +134,7 @@ async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
         executable: availability.executable.map(|p| p.display().to_string()),
         configured: configured.map(|p| p.display().to_string()),
     }).collect();
-    Ok(HarnessesOverview { default_id, harnesses })
+    serde_json::to_string(&HarnessesOverview { default_id, harnesses }).operation("Serialize harnesses")
 }
 
 async fn read_snapshot<T: Serialize>(
@@ -379,21 +371,11 @@ pub(crate) async fn session_btw_cancel(
 }
 
 #[napi]
-pub(crate) async fn harnesses_overview(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let overview = probe_harnesses_overview(&lease).await?;
-    serde_json::to_string(&overview).operation("Serialize harnesses")
-}
-
-#[napi]
 pub(crate) async fn harnesses_set_default(data_dir: String, id: String) -> Result<String> {
     let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
-    let lease = Lease::acquire(data_dir.clone()).await?;
-    let data = lease.data_dir().to_owned();
-    let app = lease.application().cloned();
-    let adapter = blocking(move || Ok(Harnesses::load(&data, app.as_deref(), false)?.adapter(entry))).await?;
-    let availability = adapter.availability().await;
-    if !availability.is_ready() {
+    let (lease, _, targets) = probe_targets(data_dir.clone(), Probe::Candidate(entry)).await?;
+    let target = targets.first().expect("candidate comes from the harness registry");
+    if !target.adapter.availability().await.is_ready() {
         return Err(Error::from_reason(format!("{} is unavailable", entry.label)));
     }
     drop(lease);
@@ -439,6 +421,13 @@ mod tests {
     use omgui_core_api::{Draft, ElementKind};
     use omgui_napi::test_host::response;
 
+    fn session(w: DomWriter<'_>, id: &str, harness: &str, node: &str) -> NodeId {
+        w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+            (attr::ID, id.into()), (attr::HARNESS, harness.into()),
+            (attr::NODE, node.into()), (attr::CREATED, omgui_core_api::Value::Int(1)),
+        ], "").unwrap()
+    }
+
     #[tokio::test]
     async fn reading_snapshots_does_not_initialize_missing_session_storage() {
         omgui_napi::test_host::with_workspace(async |dir| {
@@ -460,10 +449,7 @@ mod tests {
         let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
         let journal = app.library().create("shared").unwrap();
         let w = DomWriter::new(&*journal.writer).at(1);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, "shared".into()), (attr::HARNESS, "omp".into()),
-            (attr::NODE, "local".into()), (attr::CREATED, omgui_core_api::Value::Int(1)),
-        ], "").unwrap();
+        let root = session(w, "shared", "omp", "local");
         w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
         let peer = "peer:peer-a:shared";
         let err = session_timeline(data_dir.clone(), peer.to_owned(), None).await.unwrap_err();
@@ -482,10 +468,7 @@ mod tests {
         let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
         let journal = app.library().create("source").unwrap();
         let w = DomWriter::new(&*journal.writer).at(10);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, "source".into()), (attr::HARNESS, "codex".into()),
-            (attr::NODE, "local".into()), (attr::CREATED, omgui_core_api::Value::Int(1)),
-        ], "").unwrap();
+        let root = session(w, "source", "codex", "local");
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
         let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "shell")], "").unwrap();
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "inspect").unwrap();
@@ -550,10 +533,7 @@ mod tests {
     fn sanitize_readonly_transcript_clears_working_decisions_and_composer_activity() {
         let sink = MemorySink::new();
         let w = DomWriter::new(&sink).at(0);
-        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, omgui_core_api::Value::from("child")), (attr::HARNESS, "omp".into()),
-            (attr::NODE, "n".into()), (attr::CREATED, 1_i64.into()),
-        ], "").unwrap();
+        let root = session(w, "child", "omp", "n");
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
         w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello").unwrap();
 

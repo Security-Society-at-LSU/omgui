@@ -8,9 +8,22 @@ use omgui_util_api::error::{Errc, fail};
 
 use omgui_node_surfaces::surfaces;
 use crate::tool_actions::Tools;
-use crate::runtime::Lease;
+use crate::runtime::{AppHandle, Lease};
+use super::with_application;
 use crate::configuration::sidebar_projects::{configured_folder, registered_folder_available};
 use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
+
+fn edit_root(app: Option<&AppHandle>, id: &str, operation: &str, edit: impl FnOnce(&omgui_core_api::Node) -> Option<Draft>) -> Result<()> {
+    let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
+    app.library().edit(id, |writer| {
+        let change = writer.with_dom(|dom| match dom.root() {
+            Some(root) => Ok(edit(root)),
+            None => fail(Errc::NotFound, "Session not found"),
+        })?;
+        if let Some(change) = change { writer.commit(change)?; }
+        Ok(())
+    }).operation(operation)
+}
 
 #[napi]
 async fn rename_session(data_dir: String, id: String, title: String) -> Result<()> {
@@ -25,12 +38,7 @@ async fn rename_session(data_dir: String, id: String, title: String) -> Result<(
         return native.rename(title).await.operation("Rename session");
     }
     let title = lease.history(move |app| {
-        let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
-        app.library().edit(&id, |writer| {
-            let root = writer.with_dom(|dom| dom.root().map(|root| root.id));
-            let Some(root) = root else { return fail(Errc::NotFound, "Session not found"); };
-            writer.commit(Draft::set(root, attr::TITLE, title.as_str())).map(drop)
-        }).operation("Rename session")?;
+        edit_root(app, &id, "Rename session", |root| Some(Draft::set(root.id, attr::TITLE, title.as_str())))?;
         Ok(title)
     }).await?;
     if let Some(binding) = binding
@@ -49,20 +57,13 @@ async fn move_session(data_dir: String, id: String, project: Option<String>) -> 
         if let Some(project) = project.as_deref() {
             crate::configuration::notes::require_project(lease, &FileSettingsStore::in_data_dir(lease.data_dir()), project)?;
         }
-        lease.with_history(|app| {
-            let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
-            app.library().edit(&id, |writer| {
-                let change = writer.with_dom(|dom| {
-                    let Some(root) = dom.root() else { return fail(Errc::NotFound, "Session not found"); };
-                    Ok(if root.str_attr(attr::PROJECT) == project.as_deref() { None } else { Some(match project.as_deref() {
-                        Some(name) => Draft::set(root.id, attr::PROJECT, name),
-                        None => Draft::clear(root.id, attr::PROJECT),
-                    }) })
-                })?;
-                if let Some(change) = change { writer.commit(change)?; }
-                Ok(())
-            }).operation("Move session")
-        })
+        lease.with_history(|app| edit_root(app, &id, "Move session", |root| {
+            if root.str_attr(attr::PROJECT) == project.as_deref() { return None; }
+            Some(match project {
+                Some(name) => Draft::set(root.id, attr::PROJECT, name),
+                None => Draft::clear(root.id, attr::PROJECT),
+            })
+        }))
     }).await
 }
 
@@ -148,32 +149,28 @@ fn exporter(app: &omgui_app::Application, id: &str) -> Result<(&'static str, std
 #[napi]
 async fn session_export_extension(data_dir: String, id: String, xml: bool) -> Result<String> {
     validate_session_id(&id)?;
-    let lease = Lease::acquire(data_dir).await?;
     if xml {
-        return lease.history(move |app| {
+        return Lease::acquire(data_dir).await?.history(move |app| {
             let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
             app.snapshot(&id).operation("Read session")?;
             Ok(export_extension("", true).to_owned())
         }).await;
     }
-    let app = lease.load().await?.clone();
-    blocking(move || exporter(&app, &id).map(|(extension, _)| extension.to_owned())).await
+    with_application(data_dir, move |app| exporter(app, &id).map(|(extension, _)| extension.to_owned())).await
 }
 
 #[napi]
 async fn export_session(data_dir: String, id: String, out_path: String, xml: bool) -> Result<()> {
     validate_session_id(&id)?;
     let out = parse_transfer_path(&out_path, "Choose an absolute export file path")?;
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || {
+    with_application(data_dir, move |app| {
         if let Some(parent) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).operation("Prepare export folder")?;
         }
         if xml {
             return app.library().export_xml(&id, &out).operation("Export session XML");
         }
-        let (_, adapter) = exporter(&app, &id)?;
+        let (_, adapter) = exporter(app, &id)?;
         app.library().export(adapter.as_ref(), &id, &out).operation("Export session")
     }).await
 }
@@ -181,9 +178,7 @@ async fn export_session(data_dir: String, id: String, out_path: String, xml: boo
 #[napi]
 async fn import_session(data_dir: String, native_path: String) -> Result<String> {
     let path = parse_transfer_path(&native_path, "Choose an absolute session file path")?;
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || {
+    with_application(data_dir, move |app| {
         if !path.is_file() {
             return Err(Error::from_reason(format!("{} isn't a readable session file", path.display())));
         }
