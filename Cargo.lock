@@ -3460,6 +3460,7 @@ dependencies = [
  "omgui-util-api",
  "omgui-workload",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
