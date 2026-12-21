@@ -6,7 +6,7 @@ use std::path::Path;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_mcp::bridge::{self, OmpBridgeConfig};
-use omgui_models::service::{Backend, SettingsDocuments, SettingsLoad};
+use omgui_models::service::{SettingsDocuments, SettingsLoad};
 use omgui_settings_api::selector::{Selector, THINKING_LEVELS};
 use omgui_model_config::{
     agents::{self, AgentDefinition, AgentFile, AgentSource, ModelSpec, Overwrite},
@@ -55,11 +55,6 @@ pub(crate) async fn models_catalog(data_dir: String) -> Result<String> {
 pub(crate) async fn models_refresh(data_dir: String) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
     models_backend(&lease).await?.prepare_catalog(true).await.operation("Refresh model catalog")
-}
-
-async fn settings_stamp(backend: &Backend) -> Result<String> {
-    let stamp = backend.settings_stamp().await.ok_or_else(|| Error::from_reason("Cannot locate omp model settings"))?;
-    Ok(digest(format!("{stamp:?}")))
 }
 
 fn settings_json(load: SettingsLoad) -> Result<String> {
@@ -152,12 +147,6 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
     Ok(())
 }
 
-fn project_stamp(project: &str, root: Option<&Path>) -> String {
-    let config = root.and_then(|root| fs::metadata(root.join(".omp").join("config.yml")).ok())
-        .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
-    format!("{project}\0{root:?}\0{config:?}")
-}
-
 #[napi]
 pub(crate) async fn models_settings_stamp(data_dir: String, project: Option<String>) -> Result<String> {
     if let Some(project) = &project
@@ -166,35 +155,39 @@ pub(crate) async fn models_settings_stamp(data_dir: String, project: Option<Stri
         return Err(Error::new(Status::InvalidArg, "Invalid project name"));
     }
     let lease = Lease::acquire(data_dir).await?;
-    let global = settings_stamp(&models_backend(&lease).await?).await?;
+    let stamp = models_backend(&lease).await?.settings_stamp().await.ok_or_else(|| Error::from_reason("Cannot locate omp model settings"))?;
+    let global = digest(format!("{stamp:?}"));
     let Some(project) = project else { return Ok(global); };
     lease.projects(move |lease| {
         let root = resolve_project_session_folder(lease, &project)?;
-        let stamp = project_stamp(&project, root.as_deref());
-        Ok(digest(format!("{global}\0{stamp}")))
+        let config = root.as_ref().and_then(|root| fs::metadata(root.join(".omp").join("config.yml")).ok())
+            .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
+        Ok(digest(format!("{global}\0{project}\0{root:?}\0{config:?}")))
     }).await
 }
 
 #[napi]
 pub(crate) async fn models_settings(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let backend = models_backend(&lease).await?;
-    let _edit = SETTINGS_EDIT.lock().await;
-    let files = backend.files().await.operation("Read model settings")?;
-    let documents = SettingsDocuments::read(&files).map_err(|error| error.message).operation("Read model settings")?;
-    settings_json(backend.load_settings(documents, Section::All).await)
+    load_or_edit_models(data_dir, None).await
 }
 
 #[napi]
 pub(crate) async fn models_edit(data_dir: String, revision: String, input: String) -> Result<String> {
+    load_or_edit_models(data_dir, Some((revision, input))).await
+}
+
+async fn load_or_edit_models(data_dir: String, edit: Option<(String, String)>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
-    let change: ModelChange = decode(&input)?;
+    let edit = edit.map(|(revision, input)| decode::<ModelChange>(&input).map(|change| (revision, change))).transpose()?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = backend.files().await.operation("Locate omp settings")?;
-    require_entry(&files.config(), false)?;
-    require_entry(&files.models(), false)?;
+    let files = backend.files().await.operation(if edit.is_some() { "Locate omp settings" } else { "Read model settings" })?;
+    if edit.is_some() {
+        require_entry(&files.config(), false)?;
+        require_entry(&files.models(), false)?;
+    }
     let documents = SettingsDocuments::read(&files).map_err(|error| error.message).operation("Read model settings")?;
+    let Some((revision, change)) = edit else { return settings_json(backend.load_settings(documents, Section::All).await); };
     if revision != file_revision(documents.files()) { return Err(stale()); }
     let section = match change {
         ModelChange::Model { .. } => Section::Models,
@@ -248,8 +241,7 @@ fn agent_draft(def: &AgentDefinition) -> AgentDraft<&str> {
     }
 }
 
-fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> Result<(Value, Option<Value>)> {
-    agent_dir_check(dir, project)?;
+fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> (Value, Option<Value>) {
     let (files, broken) = agents::list(dir, project);
     let mut draft = None;
     let listed = files.iter().map(|file| {
@@ -258,7 +250,7 @@ fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> R
             "scope": if file.source == AgentSource::User { "user" } else { "project" }, "enabled": file.enabled })
     }).collect::<Vec<_>>();
     let problems = broken.iter().map(|(path, error)| format!("{}: {error}", path.display(), error = error.message)).collect::<Vec<_>>();
-    Ok((json!({"agents": listed, "problems": problems}), draft))
+    (json!({"agents": listed, "problems": problems}), draft)
 }
 
 async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<String>, Option<String>)> {
@@ -278,23 +270,29 @@ async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<Strin
     Ok((bridge::DEFAULT_TOOLS.iter().map(|tool| (*tool).to_owned()).collect(), Some(format!("Showing omp’s default tools: {error}"))))
 }
 
-#[napi]
-pub(crate) async fn agent_definitions(data_dir: String, project: Option<String>) -> Result<String> {
+async fn read_agents(
+    data_dir: String, project: Option<String>, read: impl FnOnce(&Path, Option<&Path>) -> Result<String> + Send + 'static,
+) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let dir = agent_dir(&lease).await?;
-    blocking(move || encode(agents_json(&dir, project.as_deref().map(Path::new), None)?.0)).await
+    blocking(move || {
+        let project = project.as_deref().map(Path::new);
+        agent_dir_check(&dir, project)?;
+        read(&dir, project)
+    }).await
+}
+
+#[napi]
+pub(crate) async fn agent_definitions(data_dir: String, project: Option<String>) -> Result<String> {
+    read_agents(data_dir, project, |dir, project| encode(agents_json(dir, project, None).0)).await
 }
 
 #[cfg(not(test))]
 #[napi]
 pub(crate) async fn agent_definition_draft(data_dir: String, project: Option<String>, input: String) -> Result<String> {
     let reference: AgentRef = decode(&input)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let dir = agent_dir(&lease).await?;
-    blocking(move || {
-        let project = project.as_deref().map(Path::new);
-        agent_dir_check(&dir, project)?;
-        let (path, complete) = agents::find_path(&dir, project, |path| path_id(path) == reference.id).ok_or_else(stale)?;
+    read_agents(data_dir, project, move |dir, project| {
+        let (path, complete) = agents::find_path(dir, project, |path| path_id(path) == reference.id).ok_or_else(stale)?;
         require_entry(&path, false)?;
         let definition = fs::read_to_string(&path).operation("Read agent definition")
             .and_then(|text| agents::parse(&text).operation("Parse agent definition"))
@@ -325,12 +323,8 @@ fn routing_stamp(discovery: &agents::Discovery) -> Option<String> {
 #[cfg(not(test))]
 #[napi]
 pub(crate) async fn workflow_agents(data_dir: String, project: Option<String>, previous: Option<String>) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let dir = agent_dir(&lease).await?;
-    blocking(move || {
-        let project = project.as_deref().map(Path::new);
-        agent_dir_check(&dir, project)?;
-        let discovery = agents::discover(&dir, project);
+    read_agents(data_dir, project, move |dir, project| {
+        let discovery = agents::discover(dir, project);
         let stamp = routing_stamp(&discovery);
         if stamp.is_some() && stamp == previous { return encode(Value::Null); }
         let (files, broken) = discovery.load();
@@ -417,7 +411,8 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             Some(path)
         }
     };
-    let (listing, draft) = agents_json(dir, project, selected.as_deref())?;
+    agent_dir_check(dir, project)?;
+    let (listing, draft) = agents_json(dir, project, selected.as_deref());
     encode(json!({"listing": listing, "selected": selected.as_deref().map(path_id), "draft": draft}))
 }
 
@@ -615,19 +610,22 @@ mod tests {
             assert_eq!(project, "checkout");
             let global = models_settings_stamp(dir.into(), None).await.unwrap();
             assert_eq!(global, response(models_settings(dir.into()).await)["stamp"].as_str().unwrap());
-            let initial = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(initial, global);
-            assert_eq!(models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap(), initial);
+            let stamp = async || models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
+            let mut previous = stamp().await;
+            assert_ne!(previous, global);
+            assert_eq!(stamp().await, previous);
+            let mut changed = async || {
+                let next = stamp().await;
+                assert_ne!(next, previous);
+                previous = next;
+            };
 
             let config = checkout.join(".omp/config.yml");
             fs::create_dir_all(config.parent().unwrap()).unwrap();
-            fs::write(&config, "modelRoles:\n  default: test/small\n").unwrap();
-            let configured = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(configured, initial);
-
-            fs::write(&config, "modelRoles:\n  default: test/larger\n").unwrap();
-            let edited = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(edited, configured);
+            for model in ["small", "larger"] {
+                fs::write(&config, format!("modelRoles:\n  default: test/{model}\n")).unwrap();
+                changed().await;
+            }
             assert_eq!(models_settings_stamp(dir.into(), None).await.unwrap(), global);
 
             fs::create_dir_all(moved.join(".omp")).unwrap();
@@ -635,23 +633,20 @@ mod tests {
             let moved = omgui_exec::paths::canonicalize(&moved).unwrap();
             let settings = ProjectSettings { folder: Some(moved.clone()), ..ProjectSettings::default() };
             fs::write(root.join("projects/checkout.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
-            let remapped = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(remapped, edited);
+            changed().await;
 
             fs::remove_file(moved.join(".omp/config.yml")).unwrap();
-            let without_config = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(without_config, remapped);
+            changed().await;
             fs::remove_dir_all(&moved).unwrap();
-            let unavailable = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(unavailable, without_config);
+            changed().await;
 
             fs::write(root.join("config.yml"), "modelRoles:\n  default: test/other-model\n").unwrap();
-            let global_edited = models_settings_stamp(dir.into(), Some(project.clone())).await.unwrap();
-            assert_ne!(global_edited, unavailable);
+            changed().await;
 
             assert_eq!(models_settings_stamp(dir.into(), Some(String::new())).await.unwrap_err().reason, "Invalid project name");
-            assert_eq!(models_settings_stamp(dir.into(), Some("../outside".into())).await.unwrap_err().reason, "Project not found");
-            assert_eq!(models_settings_stamp(dir.into(), Some(checkout.to_string_lossy().into_owned())).await.unwrap_err().reason, "Project not found");
+            for unknown in ["../outside".into(), checkout.to_string_lossy().into_owned()] {
+                assert_eq!(models_settings_stamp(dir.into(), Some(unknown)).await.unwrap_err().reason, "Project not found");
+            }
         }).await;
     }
 }

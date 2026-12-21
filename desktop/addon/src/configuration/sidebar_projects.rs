@@ -55,12 +55,12 @@ fn project_service(lease: &Lease, store: FileSettingsStore) -> Result<ProjectSer
 }
 
 async fn edit_project(data_dir: String, project: String, destination: Option<String>) -> Result<()> {
-    Lease::acquire(data_dir).await?.projects(move |lease| {
+    super::with_projects(data_dir, move |lease, store| {
         let to = destination.as_deref();
         if to != Some(project.as_str()) {
             check_grants(lease.data_dir(), &project, to)?;
         }
-        let service = project_service(lease, FileSettingsStore::in_data_dir(lease.data_dir()))?;
+        let service = project_service(lease, store)?;
         edit_sidebar_project(lease.data_dir(), &project, to, || match to {
             Some(to) => service.rename(&project, to).operation("Rename project"),
             None => service.delete(&project).map(drop).operation("Delete project"),
@@ -167,8 +167,7 @@ fn validate_project_folder(raw: &str) -> Result<PathBuf> {
 
 #[napi]
 async fn list_projects(data_dir: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.projects(|lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, |lease, store| {
         let rows = if let Some(app) = lease.application_history()? {
             let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
             let mut rows = service.projects().operation("List projects")?;
@@ -193,9 +192,8 @@ async fn list_projects(data_dir: String) -> Result<String> {
 #[napi]
 async fn project_overview(data_dir: String, project: String) -> Result<String> {
     validate_source(&project)?;
-    Lease::acquire(data_dir).await?.projects(move |lease| {
+    super::with_projects(data_dir, move |lease, store| {
         let app = lease.application_history()?;
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
         if !store.has_project(&project).operation("Find project")? {
             require_session_project(app.as_ref(), &project)?;
         }
@@ -220,8 +218,8 @@ async fn create_project(data_dir: String, name: String, folder: String, instruct
     validate_source(trimmed)?;
     let folder = validate_project_folder(&folder)?;
     let name = trimmed.to_owned();
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let service = project_service(lease, FileSettingsStore::in_data_dir(lease.data_dir()))?;
+    super::with_projects(data_dir, move |lease, store| {
+        let service = project_service(lease, store)?;
         let settings = ProjectSettings {
             instructions: instructions.trim_end().to_owned(),
             folder: Some(folder),
@@ -249,8 +247,7 @@ enum FolderChange {
 
 async fn change_project_folder(data_dir: String, project: String, folder: String, change: FolderChange) -> Result<String> {
     validate_source(&project)?;
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, move |lease, store| {
         match change {
             FolderChange::Choose => require_project(lease, &store, &project)?,
             FolderChange::Repair(expected) => {
@@ -280,8 +277,7 @@ async fn save_project_settings(data_dir: String, project: String, input_json: St
     {
         return Err(Error::new(Status::InvalidArg, "Invalid project settings"));
     }
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, move |lease, store| {
         require_project(lease, &store, &project)?;
         let current = store.load(&project).operation("Load project settings")?;
         if settings_revision(&current) != edit.revision {
@@ -298,8 +294,7 @@ async fn save_project_settings(data_dir: String, project: String, input_json: St
 #[napi]
 async fn set_project_session_included(data_dir: String, session_id: String, included: bool) -> Result<bool> {
     validate_session_id(&session_id)?;
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, move |lease, store| {
         let service = project_service(lease, store)?;
         service.set_excluded(&session_id, !included).operation("Update session context")
     }).await
@@ -319,11 +314,12 @@ mod tests {
     use super::*;
     use crate::configuration::preferences::{list_project_pins, set_project_pinned};
     use crate::runtime::test_host::{install_local, response, with_workspace};
-    pub(crate) async fn seed_project_history(dir: &str, project: &str) {
+    pub(crate) async fn seed_project_history(dir: &str, project: &str) -> crate::runtime::AppHandle {
         crate::runtime::test_host::seed_history(dir);
         let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
         let root = app.snapshot("s").unwrap().root().unwrap().id;
         app.library().commit("s", omgui_core_api::Draft::set(root, omgui_core_api::attr::PROJECT, project)).unwrap();
+        app
     }
     use omgui_projects::model::DigestState;
     use omgui_trust::{Action, GrantSpec, NodeIdentity, Scope};
@@ -446,9 +442,7 @@ mod tests {
     async fn maps_overview_and_limits_shown_decisions() {
         use omgui_core_api::{Draft, ElementKind, Value, attr};
         with_workspace(async |dir| {
-            seed_project_history(dir, "Orchard").await;
-            let lease = Lease::acquire(dir.into()).await.unwrap();
-            let app = lease.application().unwrap();
+            let app = seed_project_history(dir, "Orchard").await;
             let dom = app.library().load("s").unwrap();
             let decisions = Vec::from(["d1", "d2", "d3", "d4"].map(String::from));
             app.library().commit("s", Draft::insert(dom.root().unwrap().id, ElementKind::Digest, [
@@ -456,7 +450,6 @@ mod tests {
                 (attr::DECISIONS, Value::from(decisions)),
                 (attr::MODEL, Value::from("smol")),
             ], "Built parser.")).unwrap();
-            drop(lease);
             let overview = response(project_overview(dir.into(), "Orchard".into()).await);
             let edit = json!({
                 "revision": overview["revision"], "instructions": "Keep commits clean.",
@@ -482,11 +475,10 @@ mod tests {
         let jam = serde_json::Map::from_iter([("model".into(), "claude-sonnet".into())]);
         let current = ProjectSettings {
             instructions: "Old".into(),
-            pinned: vec![],
-            digest_model: None,
             folder: Some(PathBuf::from("/work/orchard")),
             notes_in_context: true,
             jam: jam.clone(),
+            ..ProjectSettings::default()
         };
         let edit = ProjectSettingsEditDto {
             revision: settings_revision(&current),

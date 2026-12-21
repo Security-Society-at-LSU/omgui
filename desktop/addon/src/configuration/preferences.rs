@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
@@ -76,9 +77,9 @@ fn harness_support(harness: &Harness, adapter: &dyn Adapter) -> HarnessSetting {
 static HARNESS_SUPPORT: LazyLock<BTreeMap<&'static str, HarnessSetting>> = LazyLock::new(|| omgui_app::HARNESSES.entries.iter()
     .map(|h| (h.id, harness_support(h, (h.build)(&Default::default(), None).as_ref()))).collect());
 
-fn support_for(lease: Option<&Lease>, entry: &Harness) -> HarnessSetting {
+fn support_for(lease: Option<&Lease>, entry: &Harness) -> Cow<'static, HarnessSetting> {
     lease.and_then(Lease::application).and_then(|app| app.adapter(entry.id))
-        .map_or_else(|| HARNESS_SUPPORT[entry.id].clone(), |adapter| harness_support(entry, adapter.as_ref()))
+        .map_or_else(|| Cow::Borrowed(&HARNESS_SUPPORT[entry.id]), |adapter| Cow::Owned(harness_support(entry, adapter.as_ref())))
 }
 type Io<T> = io::Result<T>;
 
@@ -140,8 +141,6 @@ impl Key {
         };
         if valid { Ok(()) } else { Err(invalid("Invalid configuration document name")) }
     }
-
-    fn editable(&self) -> bool { matches!(self.kind, Kind::Instructions | Kind::Rules) }
 }
 
 struct Roots { home: Option<PathBuf>, project: Option<PathBuf> }
@@ -274,7 +273,7 @@ struct RuleEdit { key: Key, revision: Option<String>, text: Option<String> }
 
 fn edit_rule(roots: &Roots, edit: RuleEdit) -> Io<Document> {
     let RuleEdit { key, revision, text } = edit;
-    if !key.editable() { return Err(invalid("Only rules can be changed here")); }
+    if !matches!(key.kind, Kind::Instructions | Kind::Rules) { return Err(invalid("Only rules can be changed here")); }
     if text.as_ref().is_some_and(|text| text.len() > MAX_DOCUMENT || text.contains('\0')) {
         return Err(invalid("Rule text must be at most 256 KiB and contain no NUL"));
     }
@@ -381,7 +380,7 @@ fn load(dir: &Path) -> Result<Config> {
 
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = omgui_app::HARNESSES.entries.iter().map(|h| {
-        let mut row = support_for(Some(lease), h);
+        let mut row = support_for(Some(lease), h).into_owned();
         let interop = &config.interop;
         let saved = interop.harness.get(h.id);
         row.app_rules = row.app_rules.map(|_| interop.hook(h.id, SessionHook::Rules));
@@ -651,12 +650,9 @@ pub fn set_harness_executable(data_dir: &Path, id: &str, executable: Option<&Pat
     let _edit = omgui_napi::config_edit();
     let store = store(data_dir)?;
     let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
-    let item = executable
-        .map(|path| {
-            let text = path.to_str().ok_or_else(|| Error::from_reason("Executable path must be valid UTF-8"))?;
-            Ok::<_, Error>(value(text))
-        })
-        .transpose()?;
+    let item = executable.map(|path| {
+        path.to_str().map(value).ok_or_else(|| Error::from_reason("Executable path must be valid UTF-8"))
+    }).transpose()?;
     write_setting(snapshot, &["harness", "executables", id], item)
 }
 
@@ -702,11 +698,8 @@ pub(crate) async fn list_project_pins(data_dir: String) -> Result<Vec<String>> {
 
 #[napi]
 pub(crate) async fn set_project_pinned(data_dir: String, project: String, pinned: bool) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    lease.projects(move |lease| {
-        if pinned {
-            crate::configuration::notes::require_project(lease, &omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir()), &project)?;
-        }
+    super::with_projects(data_dir, move |lease, store| {
+        if pinned { super::notes::require_project(lease, &store, &project)?; }
         edit_pins(lease.data_dir(), true, |pins| Ok(if pinned { pins.insert(project) } else { pins.remove(&project) }))
     }).await
 }

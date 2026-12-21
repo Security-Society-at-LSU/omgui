@@ -71,8 +71,7 @@ fn stale() -> Error {
 
 #[napi]
 async fn list_note_projects(data_dir: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.projects(|lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, |lease, store| {
         let mut projects = store.note_projects().operation("List projects")?;
         projects.append(&mut session_projects(lease)?);
         projects.retain(|name| valid_project(name));
@@ -82,15 +81,13 @@ async fn list_note_projects(data_dir: String) -> Result<String> {
 
 #[napi]
 async fn register_note_folder(data_dir: String, cwd: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, move |lease, store| {
         store.register_folder(Path::new(&cwd), &session_projects(lease)?).operation("Open project folder")
     }).await
 }
 
 async fn project_note(data_dir: String, project: String, edit: Option<(String, String, bool)>) -> Result<String> {
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    super::with_projects(data_dir, move |lease, store| {
         require_project(lease, &store, &project)?;
         let base = store.load_note_snapshot(&project).operation("Load project note")?;
         let Some((base_revision, text, shared)) = edit else { return serialize(&project, base.0, &base.1) };

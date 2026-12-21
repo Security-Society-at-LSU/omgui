@@ -7,6 +7,13 @@ use napi::Result;
 use napi_derive::napi;
 use crate::runtime::Lease;
 use omgui_napi::Operation;
+use omgui_projects::FileSettingsStore;
+
+async fn with_projects<T: Send + 'static>(
+    data_dir: String, work: impl FnOnce(&Lease, FileSettingsStore) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    Lease::acquire(data_dir).await?.projects(move |lease| work(lease, FileSettingsStore::in_data_dir(lease.data_dir()))).await
+}
 
 #[napi]
 pub async fn list_sessions(data_dir: String) -> Result<String> {
