@@ -1,12 +1,10 @@
-use omgui_util_api::error::{Errc, Error, Result};
-
 pub(super) fn check_delegation_limits(
-    ancestors: &[&str], child: &str, live_siblings: usize, live_total: usize,
+    ancestors: &[impl AsRef<str>], child: &str, live_siblings: usize, live_total: usize,
     max_depth: usize, max_children: usize, max_live: usize,
-) -> Result<()> {
+) -> Result<(), &'static str> {
     let reason = if ancestors.is_empty() {
         "parent_not_active"
-    } else if ancestors.contains(&child) {
+    } else if ancestors.iter().any(|id| id.as_ref() == child) {
         "ancestor_loop"
     } else if ancestors.len() > max_depth {
         "depth_exceeded"
@@ -15,7 +13,7 @@ pub(super) fn check_delegation_limits(
     } else {
         return Ok(());
     };
-    Err(Error { code: Errc::InvalidArgument, message: reason.into() })
+    Err(reason)
 }
 
 #[cfg(test)]

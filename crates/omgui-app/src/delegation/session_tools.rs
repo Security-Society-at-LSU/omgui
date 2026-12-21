@@ -221,40 +221,24 @@ impl Descendant {
         self.with_transcript(app, |_| ()).map(|()| harness)
     }
 
-    fn active(&self, app: &Runtime) -> bool {
-        self.binding(app).is_some()
-    }
-
     fn status(&self, app: &Runtime) -> &'static str {
-        if self.active(app) {
-            let status = self.with_transcript(app, |dom| {
-                let turn = sessions::turns(dom).next_back();
-                let status = turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse);
-                if status == Some(TurnStatus::Waiting) || turn.is_some_and(|turn| {
-                    turn.is_open_turn() && dom.waiting_decisions().any(|node| dom.ancestors(node.id).any(|a| a.id == turn.id))
-                }) {
-                    return "waiting_for_input";
-                }
-                if sessions::dom_busy(dom) || self.live(app)
-                    || app.sessions().get(&self.id).is_some_and(|session| session.sent)
-                {
-                    "working"
-                } else {
-                    match status {
-                        Some(TurnStatus::Done) => "done",
-                        Some(TurnStatus::Cancelled) => "cancelled",
-                        Some(TurnStatus::Error) => "failed",
-                        _ => self.status,
-                    }
-                }
-            });
-            return status.unwrap_or(self.status);
-        }
-        if self.live(app) { "working" } else { self.status }
-    }
-
-    fn live(&self, app: &Runtime) -> bool {
-        app.state.interop.live.get(&self.id).is_some_and(|child| child.parent == self.parent)
+        let live = app.state.interop.live.get(&self.id).is_some_and(|child| child.parent == self.parent);
+        let idle = if live { "working" } else { self.status };
+        let Some(session) = app.sessions().get(&self.id).filter(|session| session.live_harness().is_some()) else { return idle };
+        self.with_transcript(app, |dom| {
+            let turn = sessions::turns(dom).next_back();
+            let status = turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse);
+            if status == Some(TurnStatus::Waiting) || turn.is_some_and(|turn| {
+                turn.is_open_turn() && dom.waiting_decisions().any(|node| dom.ancestors(node.id).any(|a| a.id == turn.id))
+            }) { return "waiting_for_input"; }
+            if live || session.sent || sessions::dom_busy(dom) { return "working"; }
+            match status {
+                Some(TurnStatus::Done) => "done",
+                Some(TurnStatus::Cancelled) => "cancelled",
+                Some(TurnStatus::Error) => "failed",
+                _ => self.status,
+            }
+        }).unwrap_or(idle)
     }
 
     fn info(&self, app: &Runtime) -> Json {
@@ -294,7 +278,8 @@ pub(crate) fn descendants(app: &Runtime, caller: &str) -> Vec<Descendant> {
 
 pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, access: AccessLevel) -> Result<(Answer, Effects), &'static str> {
     let children = descendants(app, caller);
-    let find = |id: &str| children.iter().find(|child| child.id == id).ok_or("session_not_found");
+    let find = |id: &str| children.binary_search_by(|child| child.id.as_str().cmp(id))
+        .map(|index| &children[index]).map_err(|_| "session_not_found");
     let no_task = |output| Ok((Answer::Output(output), Effects::none()));
     match operation {
         Operation::List => no_task(response(json!({"sessions":children.iter().map(|child| child.info(app)).collect::<Vec<_>>()}))),

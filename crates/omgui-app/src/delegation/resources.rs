@@ -92,29 +92,21 @@ impl Resources {
             }
             return None;
         }
-        let (root, delegated) = match self.eligible(app, config, ctx, child, root) {
-            Ok(scope) => scope,
-            Err(reason) => {
-                self.bypass = Some(reason);
-                disable_lsp(config);
-                return None;
-            }
-        };
-        let mut route = LspBroker {
-            command: self.bridge.clone(), endpoint: (Ipv4Addr::LOCALHOST, 0).into(),
-            token: omgui_id::random_hex(32),
-        };
-        match self.listen(app, config, root, delegated, &mut route) {
-            Ok(listener) => {
-                let listener = Arc::new(listener);
+        let registered = self.eligible(app, config, ctx, child, root).and_then(|(root, delegated)| {
+            self.listen(app, config, root, delegated).map_err(|error| {
+                tracing::warn!(%error, "Shared LSP route unavailable");
+                "LSP disabled: could not open the local broker listener."
+            })
+        });
+        match registered {
+            Ok((route, listener)) => {
                 config.lsp_broker = Some(route);
                 self.clients.retain(|_, route| route.strong_count() != 0);
                 self.clients.insert(config.session_id.clone(), Arc::downgrade(&listener));
                 Some(listener)
             }
-            Err(error) => {
-                tracing::warn!(%error, "Shared LSP route unavailable");
-                self.bypass = Some("LSP disabled: could not open the local broker listener.");
+            Err(reason) => {
+                self.bypass = Some(reason);
                 disable_lsp(config);
                 None
             }
@@ -148,7 +140,7 @@ impl Resources {
         Ok((root, delegated))
     }
 
-    fn listen(&self, app: &Application, config: &SessionConfig, root: PathBuf, delegated: Option<Delegation>, route: &mut LspBroker) -> Result<Route> {
+    fn listen(&self, app: &Application, config: &SessionConfig, root: PathBuf, delegated: Option<Delegation>) -> Result<(LspBroker, Arc<Route>)> {
         let executor = tokio::runtime::Handle::current();
         let client = Arc::new(Client {
             app: Arc::downgrade(&app.0), id: config.session_id.clone(),
@@ -156,12 +148,12 @@ impl Resources {
             env: config.env.iter().filter(|(key, _)| self.service.mux.launch_variable(key))
                 .map(|(key, value)| (key.clone(), value.clone())).collect(),
         });
-        let socket = std::net::TcpListener::bind(route.endpoint)?;
+        let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         socket.set_nonblocking(true)?;
         let socket = tokio::net::TcpListener::from_std(socket)?;
-        route.endpoint = socket.local_addr()?;
+        let route = LspBroker { command: self.bridge.clone(), endpoint: socket.local_addr()?, token: omgui_id::random_hex(32) };
         let listener = executor.spawn(transport::listen(socket, route.token.clone(), client.clone(), self.service.clone()));
-        Ok(Route { client, listener })
+        Ok((route, Arc::new(Route { client, listener })))
     }
 
     pub(super) fn forget(&mut self, id: &str) {

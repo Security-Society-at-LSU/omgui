@@ -20,7 +20,9 @@ fn test_app(cwd: &Path) -> Application {
     app
 }
 
-async fn application(cwd: &Path, review: bool) -> (Application, ScriptedAdapter) {
+async fn application(review: bool) -> (tempfile::TempDir, Application, ScriptedAdapter) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
     let app = test_app(cwd);
     let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question();
@@ -31,26 +33,26 @@ async fn application(cwd: &Path, review: bool) -> (Application, ScriptedAdapter)
     }]) } else { child };
     app.register_adapter(Arc::new(child.clone()), &[]);
     app.start("omp", SessionConfig { session_id: "parent".into(), cwd: cwd.into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
-    (app, child)
+    (dir, app, child)
 }
 
 fn sample(app: &Application, state: PressureState, seq: u64, enforce: bool, wake: bool) {
-    app.with_orchestration(|runtime| {
-        let reading = runtime.state.admission.reading.get_or_insert_with(pressure_status);
+    update(app, wake, |queue| {
+        let reading = queue.reading.get_or_insert_with(pressure_status);
         reading.available = true;
         reading.state = state;
         reading.enforce = enforce;
         reading.sample_seq = seq;
-        if wake {
-            let effects = drive(runtime);
-            runtime.launch(effects);
-        }
     });
 }
 
 fn task_sample(app: &Application, reading: Option<TaskBudget>, wake: bool) {
+    update(app, wake, |queue| queue.task_reading = Some(reading));
+}
+
+fn update(app: &Application, wake: bool, set: impl FnOnce(&mut Queue)) {
     app.with_orchestration(|runtime| {
-        runtime.state.admission.task_reading = Some(reading);
+        set(&mut runtime.state.admission);
         if wake {
             let effects = drive(runtime);
             runtime.launch(effects);
@@ -90,8 +92,7 @@ async fn session_wait_ignores_sibling_text_but_observes_a_turn_waiting_under_a_r
     use super::super::{Operation, Reply, session_tools};
     use omgui_core_api::Role;
     use omgui_core_api::DecisionKind;
-    let dir = tempfile::tempdir().unwrap();
-    let (app, child) = application(dir.path(), false).await;
+    let (_dir, app, child) = application(false).await;
     app.register_adapter(Arc::new(child.holding()), &[]);
     let launch = async |name: &str| {
         let (_, args) = delegate_call(&app, name);
@@ -169,8 +170,7 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
 
 #[tokio::test]
 async fn translated_compaction_binds_only_the_admitted_successor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = application(dir.path(), false).await;
+    let (dir, app, _) = application(false).await;
     let config = |id: &str| SessionConfig { session_id: id.into(), cwd: dir.path().into(), ..Default::default() };
     let error = app.compact("parent", config("parent"), None).await.err().unwrap();
     assert_eq!(error.code, Errc::InvalidArgument);
@@ -185,8 +185,7 @@ async fn translated_compaction_binds_only_the_admitted_successor() {
 
 #[tokio::test]
 async fn pressure_delegate_queue_deduplicates_cancels_and_wakes_one_per_sample() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path(), false).await;
+    let (_dir, app, adapter) = application(false).await;
     sample(&app, PressureState::Hold, 10, true, false);
     let (first_call, args) = delegate_call(&app, "first");
     let first = tool(&app, "delegate", args.clone()).await;
@@ -246,8 +245,7 @@ async fn pressure_hold_leaves_existing_interactive_sessions_responsive() {
 
 #[tokio::test]
 async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path(), false).await;
+    let (_dir, app, adapter) = application(false).await;
     sample(&app, PressureState::Hold, 1, true, false);
     let (call, args) = delegate_call(&app, "cancelled call");
     let (_, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
@@ -269,8 +267,7 @@ async fn pressure_delegate_revalidates_cancelled_call_and_closed_parent() {
 
 #[tokio::test]
 async fn pressure_review_stays_queued_after_approval_and_rechecks_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path(), true).await;
+    let (_dir, app, adapter) = application(true).await;
     sample(&app, PressureState::Watch, 1, true, false);
     let (_, args) = delegate_call(&app, "review");
     let (id, updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();
@@ -290,8 +287,7 @@ async fn pressure_review_stays_queued_after_approval_and_rechecks_policy() {
 
 #[tokio::test]
 async fn pressure_shadow_reports_without_delaying_delegate() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path(), false).await;
+    let (_dir, app, adapter) = application(false).await;
     sample(&app, PressureState::Hold, 5, false, false);
     let (_, args) = delegate_call(&app, "shadow");
     let delegated = tool(&app, "delegate", args).await;
@@ -401,8 +397,7 @@ fn task_budget_requires_exact_headroom_when_the_limit_can_fit_it() {
 
 #[tokio::test]
 async fn task_budget_leaves_a_session_reservation_that_cannot_fit_to_the_kernel() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = application(dir.path(), false).await;
+    let (_dir, app, _) = application(false).await;
     sample(&app, PressureState::Normal, 1, false, false);
     task_sample(&app, Some(TaskBudget { current: 0, limit: 100 }), false);
     let (_, args) = delegate_call(&app, "capacity");
@@ -415,8 +410,7 @@ async fn task_budget_leaves_a_session_reservation_that_cannot_fit_to_the_kernel(
 
 #[tokio::test]
 async fn task_budget_reports_host_capacity_while_a_delegate_is_queued() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path(), false).await;
+    let (_dir, app, adapter) = application(false).await;
     sample(&app, PressureState::Normal, 1, false, false);
     task_sample(&app, Some(TaskBudget { current: 700, limit: 768 }), false);
     let (_, args) = delegate_call(&app, "capacity");
@@ -436,8 +430,7 @@ async fn task_budget_reports_host_capacity_while_a_delegate_is_queued() {
 
 #[tokio::test]
 async fn task_budget_defers_a_reviewed_launch_after_approval() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, adapter) = application(dir.path(), true).await;
+    let (_dir, app, adapter) = application(true).await;
     sample(&app, PressureState::Normal, 1, false, false);
     let (_, args) = delegate_call(&app, "review capacity");
     let (id, mut updates, _) = app.delegate("parent", serde_json::from_value(args).unwrap()).await.unwrap();

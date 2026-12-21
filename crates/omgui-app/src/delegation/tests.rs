@@ -1,4 +1,5 @@
 use super::*;
+use AccessLevel::*;
 use omgui_bus_api::NodeKey;
 use omgui_harness_api::Capabilities;
 use omgui_harness::testing::ScriptedAdapter;
@@ -49,6 +50,18 @@ fn delegated_tool_rules_use_the_custom_allow_list_instead_of_defaults() {
     let mut prompt = String::new();
     append_target_tool_rules(&mut prompt, "antigravity", AccessLevel::Full, Some(&[]));
     assert!(prompt.contains("allow list (normal path and argument checks still apply): none."));
+}
+
+#[tokio::test]
+async fn waiting_preserves_queued_input_and_terminal_snapshots_after_sender_closes() {
+    for snapshot in [
+        queued("child", HOST_CAPACITY),
+        json!({"id":"child","status":"waiting_for_input"}),
+        json!({"id":"child","status":"done","text":"ready"}),
+    ] {
+        let mut status = watch::channel(snapshot.clone()).1;
+        assert_eq!(wait_for_status("child", &mut status, Duration::ZERO).await, snapshot);
+    }
 }
 
 #[tokio::test]
@@ -119,8 +132,7 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
     app.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn acp_mcp_wrapper_call_starts_the_delegation() {
+async fn delegate_with_wrapper(server: &str) -> Outcome {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
     let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
@@ -136,43 +148,27 @@ async fn acp_mcp_wrapper_call_starts_the_delegation() {
         (attr::TOOL, Value::from("call_mcp_tool")), (attr::STATUS, CallStatus::Running.into()),
     ], "")).unwrap().node;
     let args = json!({"task":"Say hello", "harness":"claude", "access":"read-only", "mode":"async"});
-    let wrapper = json!({"ServerName":"loa", "ToolName":"delegate", "Arguments":args});
+    let wrapper = json!({"ServerName":server, "ToolName":"delegate", "Arguments":args});
     writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string())).unwrap();
     let request: Delegate = serde_json::from_value(args).unwrap();
-    let (child, _, _) = app.delegate("parent", request).await.unwrap();
-    assert!(!child.is_empty());
+    let outcome = app.delegate("parent", request).await;
     app.shutdown().await.unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn acp_mcp_wrapper_call_starts_the_delegation() {
+    let (child, _, _) = delegate_with_wrapper("loa").await.unwrap();
+    assert!(!child.is_empty());
 }
 
 #[tokio::test]
 async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    app.register_adapter(Arc::new(parent), &["always-ask"]);
-    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
-        .with_delegation_access(&[AccessLevel::ReadOnly]);
-    app.register_adapter(Arc::new(target), &[]);
-    app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
-    let writer = app.library().live("parent").unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [
-        (attr::TOOL, Value::from("call_mcp_tool")), (attr::STATUS, CallStatus::Running.into()),
-    ], "")).unwrap().node;
-    let args = json!({"task":"Say hello", "harness":"claude", "access":"read-only", "mode":"async"});
-    let wrapper = json!({"ServerName":"other", "ToolName":"delegate", "Arguments":args});
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], wrapper.to_string())).unwrap();
-    let request: Delegate = serde_json::from_value(args).unwrap();
-    assert!(matches!(app.delegate("parent", request).await, Err("parent_call_pending")));
-    app.shutdown().await.unwrap();
+    assert!(matches!(delegate_with_wrapper("other").await, Err("parent_call_pending")));
 }
-
 
 #[test]
 fn exact_admission_never_rounds_down_explicit_grants() {
-    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
-    use AccessLevel::*;
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Unverified { caveat: "shell can run".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no edits".into() }, LevelStatus::Verified]);
     assert_eq!(select_level(&support, "codex", false, Some(Ask), Full).unwrap_err(), "target_access_unsupported");
     assert_eq!(select_level(&support, "codex", true, Some(Ask), Full).unwrap(), (Ask, Some("shell can run".into())));
@@ -187,8 +183,6 @@ fn exact_admission_never_rounds_down_explicit_grants() {
 
 #[test]
 fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
-    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
-    use AccessLevel::*;
     let support = DelegationSupport([LevelStatus::Verified, LevelStatus::Verified,
         LevelStatus::Unverified { caveat: "shell".into(), effective: Full }, LevelStatus::Verified]);
     assert_eq!(support.effective(Edits), Full);
@@ -201,8 +195,6 @@ fn effective_rights_bound_admission_and_discovery_for_unverified_mappings() {
 
 #[test]
 fn omitted_access_never_escalates_through_opt_in() {
-    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
-    use AccessLevel::*;
     let agy = DelegationSupport([
         LevelStatus::Unverified { caveat: "c".into(), effective: ReadOnly },
         LevelStatus::Unverified { caveat: "c".into(), effective: Ask },
@@ -219,8 +211,6 @@ fn omitted_access_never_escalates_through_opt_in() {
 
 #[test]
 fn agy_compatibility_exception_admits_unverified_ask_without_opt_in() {
-    use omgui_harness_runtime::{DelegationSupport, LevelStatus};
-    use AccessLevel::*;
     let agy = DelegationSupport([LevelStatus::Unverified { caveat: "auto may execute".into(), effective: ReadOnly }, LevelStatus::Unverified { caveat: "auto may execute".into(), effective: Ask }, LevelStatus::Unsupported { reason: "no".into() }, LevelStatus::Unsupported { reason: "no".into() }]);
     assert_eq!(select_level(&agy, "antigravity", false, Some(Ask), Full).unwrap(), (Ask, Some("auto may execute".into())));
     assert_eq!(select_level(&agy, "antigravity", false, Some(ReadOnly), Full).unwrap_err(), "target_access_unsupported");

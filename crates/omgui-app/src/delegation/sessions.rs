@@ -105,11 +105,6 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) -> Effe
     })
 }
 
-pub fn open(app: &mut Runtime, id: SessionId) -> Effects {
-    app.handle.orchestration_event(super::OrchestrationEvent::Detached(id.to_string()));
-    Effects::none()
-}
-
 pub fn interrupt(app: &mut Runtime, id: &SessionId, harness: Arc<dyn HarnessSession>) -> Effects {
     let id = id.to_string();
     app.state.sent.remove(&id);
