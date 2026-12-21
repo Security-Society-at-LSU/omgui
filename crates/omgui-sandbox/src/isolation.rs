@@ -222,7 +222,7 @@ pub fn apply_patch_verified(identity: &CheckoutIdentity, patch: &[u8]) -> Result
     apply_to(identity.root(), patch, || identity.recheck())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PatchFile {
     pub path: String,
     pub added: usize,

@@ -1,17 +1,21 @@
 use super::*;
 
+fn tree(root: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = root.join(name);
+    for (path, contents) in files {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, contents).unwrap();
+    }
+    dir
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unpack_keeps_git_and_refuses_escapes() {
     let root = tempfile::tempdir().unwrap();
-    let (source, workspace) = (root.path().join("source"), root.path().join("ws"));
-    for dir in [&source, &workspace] {
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-    }
-    std::fs::write(source.join(".git/config"), "evil").unwrap();
-    std::fs::write(source.join("new.txt"), "new").unwrap();
-    std::fs::write(workspace.join(".git/config"), "host").unwrap();
-    std::fs::write(workspace.join("stale.txt"), "stale").unwrap();
+    let source = tree(root.path(), "source", &[(".git/config", "evil"), ("new.txt", "new")]);
+    let workspace = tree(root.path(), "ws", &[(".git/config", "host"), ("stale.txt", "stale")]);
     let base = manifest(&workspace, LIMITS).unwrap();
     let archive = tar(&source, &["-cf", "-", "./.git", "./new.txt"], &[]).await.unwrap();
     unpack_checked(&workspace, &archive, &base, || Ok(())).await.unwrap();
@@ -33,22 +37,14 @@ async fn unpack_keeps_git_and_refuses_escapes() {
 #[test]
 fn apply_touches_only_what_the_sandbox_changed() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("ws");
-    std::fs::create_dir_all(workspace.join("dir")).unwrap();
-    std::fs::write(workspace.join("same.txt"), "a").unwrap();
-    std::fs::write(workspace.join("changed.txt"), "a").unwrap();
-    std::fs::write(workspace.join("deleted.txt"), "a").unwrap();
-    std::fs::write(workspace.join("dir/inner.txt"), "a").unwrap();
+    let workspace = tree(root.path(), "ws", &[
+        ("same.txt", "a"), ("changed.txt", "a"), ("deleted.txt", "a"), ("dir/inner.txt", "a"),
+    ]);
     let base = manifest(&workspace, LIMITS).unwrap();
     std::fs::write(workspace.join("host.txt"), "h").unwrap();
-
-    let staging = root.path().join("staging");
-    std::fs::create_dir_all(staging.join("dir")).unwrap();
-    std::fs::write(staging.join("same.txt"), "a").unwrap();
-    std::fs::write(staging.join("changed.txt"), "bb").unwrap();
-    std::fs::write(staging.join("dir/inner.txt"), "a").unwrap();
-    std::fs::create_dir_all(staging.join("new")).unwrap();
-    std::fs::write(staging.join("new/added.txt"), "n").unwrap();
+    let staging = tree(root.path(), "staging", &[
+        ("same.txt", "a"), ("changed.txt", "bb"), ("dir/inner.txt", "a"), ("new/added.txt", "n"),
+    ]);
 
     let before = std::fs::metadata(workspace.join("same.txt")).unwrap().modified().unwrap();
     apply(&workspace, &staging, &base).unwrap();
@@ -81,15 +77,10 @@ fn copy_back_refuses_a_replaced_workspace_directory() {
 #[test]
 fn apply_keeps_host_edits_and_reports_them() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("changed.txt"), "a").unwrap();
+    let workspace = tree(root.path(), "ws", &[("changed.txt", "a")]);
     let base = manifest(&workspace, LIMITS).unwrap();
     std::fs::write(workspace.join("changed.txt"), "host!").unwrap();
-
-    let staging = root.path().join("staging");
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(staging.join("changed.txt"), "sb").unwrap();
+    let staging = tree(root.path(), "staging", &[("changed.txt", "sb")]);
 
     let error = apply(&workspace, &staging, &base).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);
@@ -100,19 +91,10 @@ fn apply_keeps_host_edits_and_reports_them() {
 #[test]
 fn apply_refuses_every_change_when_any_file_conflicts() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("changed.txt"), "a").unwrap();
-    std::fs::write(workspace.join("other.txt"), "a").unwrap();
-    std::fs::write(workspace.join("gone.txt"), "a").unwrap();
+    let workspace = tree(root.path(), "ws", &[("changed.txt", "a"), ("other.txt", "a"), ("gone.txt", "a")]);
     let base = manifest(&workspace, LIMITS).unwrap();
     std::fs::write(workspace.join("changed.txt"), "host!").unwrap();
-
-    let staging = root.path().join("staging");
-    std::fs::create_dir_all(&staging).unwrap();
-    std::fs::write(staging.join("changed.txt"), "sb").unwrap();
-    std::fs::write(staging.join("other.txt"), "sb").unwrap();
-    std::fs::write(staging.join("new.txt"), "new").unwrap();
+    let staging = tree(root.path(), "staging", &[("changed.txt", "sb"), ("other.txt", "sb"), ("new.txt", "new")]);
 
     let error = apply(&workspace, &staging, &base).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);
@@ -127,22 +109,27 @@ fn apply_refuses_every_change_when_any_file_conflicts() {
 #[test]
 fn apply_handles_file_and_directory_replacements() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = root.path().join("ws");
-    std::fs::create_dir_all(workspace.join("dir")).unwrap();
-    std::fs::write(workspace.join("file"), "old").unwrap();
-    std::fs::write(workspace.join("dir/inner.txt"), "old").unwrap();
+    let workspace = tree(root.path(), "ws", &[("file", "old"), ("dir/inner.txt", "old")]);
     let base = manifest(&workspace, LIMITS).unwrap();
-
-    let staging = root.path().join("staging");
-    std::fs::create_dir_all(staging.join("file")).unwrap();
-    std::fs::write(staging.join("file/new.txt"), "new").unwrap();
-    std::fs::write(staging.join("dir"), "now a file").unwrap();
+    let staging = tree(root.path(), "staging", &[("file/new.txt", "new"), ("dir", "now a file")]);
 
     apply(&workspace, &staging, &base).unwrap();
     assert!(workspace.join("file").is_dir());
     assert_eq!(std::fs::read_to_string(workspace.join("file/new.txt")).unwrap(), "new");
     assert!(workspace.join("dir").is_file());
     assert_eq!(std::fs::read_to_string(workspace.join("dir")).unwrap(), "now a file");
+}
+
+#[test]
+fn directory_replacement_refuses_new_host_files_before_removing_anything() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tree(root.path(), "ws", &[("dir/sub/old", "old")]);
+    let base = manifest(&workspace, LIMITS).unwrap();
+    std::fs::write(workspace.join("dir/sub/new"), "host").unwrap();
+    let staging = tree(root.path(), "staging", &[("dir", "guest")]);
+    assert_eq!(apply(&workspace, &staging, &base).unwrap_err().code, Errc::Conflict);
+    assert_eq!(std::fs::read_to_string(workspace.join("dir/sub/old")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(workspace.join("dir/sub/new")).unwrap(), "host");
 }
 
 #[test]

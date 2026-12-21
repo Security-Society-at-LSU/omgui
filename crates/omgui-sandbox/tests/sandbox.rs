@@ -11,12 +11,12 @@ use omgui_sandbox::isolation::{apply_patch, patch_files};
 use omgui_sandbox::proto::ExecRequest;
 use omgui_sandbox::{Admission, Approvals, Channel, Machine, OpenJournal, PeerLink, Sandbox, SandboxEvent, SandboxKind, SandboxService, SandboxSpec, SandboxTaskResult, StubClient};
 use omgui_util_api::error::{Errc, Result};
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::Notify;
+use tokio::time::{Duration, timeout};
+use serde_json::json;
 
 static STUB: LazyLock<PathBuf> = LazyLock::new(|| {
     if let Some(stub) = std::env::var_os("OMGUI_SANDBOX_STUB") { return PathBuf::from(stub); }
@@ -34,8 +34,6 @@ static STUB: LazyLock<PathBuf> = LazyLock::new(|| {
         })
         .expect("cargo reports the stub executable")
 });
-
-fn stub() -> PathBuf { STUB.clone() }
 
 #[cfg(unix)]
 const BUSY_LOOP: &str = "while :; do :; done";
@@ -82,23 +80,21 @@ fn service() -> SandboxService {
         let key = NodeKey([1; 32]);
         Ok(Arc::new(SessionWriter::new(WriterConfig { session: SessionId::new(id), owner: key, local: key, dom: Dom::new(), persist: Box::new(NoPersist), authorize: Arc::new(AllowAll) })))
     });
-    SandboxService::new(omgui_settings::app::default_sandbox(), journal).with_stub(Some(stub()))
+    SandboxService::new(omgui_settings::app::default_sandbox(), journal).with_stub(Some(STUB.clone()))
 }
 
 fn peer_service() -> SandboxService {
     let link = Arc::new(PeerLink {
         peers: Box::new(|| Some(vec![("peer-key".to_owned(), Some("test peer".to_owned()))])),
-        open: Box::new(move |_: String| -> Pin<Box<dyn Future<Output = Result<Channel>> + Send>> {
-            let stub = stub();
-            Box::pin(async move {
-                let (host, remote) = tokio::io::duplex(64 << 10);
-                let (host_read, host_write) = tokio::io::split(host);
-                let (remote_read, remote_write) = tokio::io::split(remote);
-                let peer = Channel { reader: Box::new(remote_read), writer: Box::new(remote_write) };
-                tokio::spawn(async move { let _ = omgui_sandbox::serve_stub(peer, &stub).await; });
-                Ok(Channel { reader: Box::new(host_read), writer: Box::new(host_write) })
-            })
-        }),
+        open: Box::new(|_| Box::pin(async {
+            let (host, peer) = tokio::io::duplex(64 << 10);
+            let [host, peer] = [host, peer].map(|stream| {
+                let (reader, writer) = tokio::io::split(stream);
+                Channel { reader: Box::new(reader), writer: Box::new(writer) }
+            });
+            tokio::spawn(omgui_sandbox::serve_stub(peer, &STUB));
+            Ok(host)
+        })),
     });
     service().with_peers(link)
 }
@@ -117,11 +113,9 @@ fn repository() -> tempfile::TempDir {
     dir
 }
 
-type Calls = &'static [(&'static str, &'static str)];
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scripted {
-    calls: Calls,
+    calls: &'static [(&'static str, &'static str)],
     asks: bool,
     check: Option<fn(&SessionConfig)>,
     log: Arc<Mutex<Vec<String>>>,
@@ -137,22 +131,17 @@ struct Session {
     tools: Vec<ToolSpec>,
     id: String,
     sink: Arc<dyn PatchSink>,
-    calls: Calls,
-    asks: bool,
-    hang: bool,
+    script: Scripted,
     answered: Notify,
-    called: Arc<Notify>,
-    closed: Arc<Notify>,
-    log: Arc<Mutex<Vec<String>>>,
-    edit: Option<(PathBuf, &'static str)>,
 }
 
 impl Session {
     async fn call(&self) -> Result<()> {
-        for (tool, args) in self.calls {
+        for (tool, args) in self.script.calls {
             let output = call(&self.tools, CallCtx { session_id: self.id.clone(), ..Default::default() }, tool, serde_json::from_str(args)?).await?;
-            self.log.lock().unwrap().push(output.joined_text());
+            self.script.log.lock().unwrap().push(output.joined_text());
         }
+        self.script.called.notify_one();
         Ok(())
     }
 }
@@ -167,11 +156,8 @@ impl Adapter for Scripted {
         assert!(config.sandbox_only, "the worker's harness must launch sandbox-only");
         assert!(!config.host_tools.is_empty() && config.host_tools.iter().all(|tool| tool.name.starts_with("sandbox_") && tool.name != "sandbox_task"));
         self.check.inspect(|check| check(&config));
-        let (calls, asks, log) = (self.calls, self.asks, Arc::clone(&self.log));
-        let (hang, called, closed) = (self.hang, Arc::clone(&self.called), Arc::clone(&self.closed));
-        let edit = self.edit.clone();
         self.started.notify_one();
-        Ok(Box::new(Session { tools: config.host_tools, id: config.session_id, sink, calls, asks, hang, answered: Notify::new(), called, closed, log, edit }))
+        Ok(Box::new(Session { tools: config.host_tools, id: config.session_id, sink, script: self.clone(), answered: Notify::new() }))
     }
     async fn resume(&self, _: SessionConfig, _: &Dom, _: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         Err(omgui_util_api::error::err(Errc::Unsupported, "unexpected resume"))
@@ -181,10 +167,9 @@ impl Adapter for Scripted {
 #[async_trait]
 impl HarnessSession for Session {
     async fn send(&self, _: Prompt) -> Result<()> {
-        if !self.asks {
+        if !self.script.asks {
             self.call().await?;
-            self.called.notify_one();
-            if let Some((path, content)) = &self.edit {
+            if let Some((path, content)) = &self.script.edit {
                 std::fs::write(path, content)?;
             }
             return Ok(());
@@ -197,7 +182,7 @@ impl HarnessSession for Session {
     }
     async fn interrupt(&self) -> Result<()> { Ok(()) }
     async fn answer(&self, _: NodeId, answer: Answer) -> Result<()> {
-        self.log.lock().unwrap().push(format!("{} by {}", answer.values.join(","), answer.by));
+        self.script.log.lock().unwrap().push(format!("{} by {}", answer.values.join(","), answer.by));
         self.answered.notify_one();
         Ok(())
     }
@@ -205,23 +190,68 @@ impl HarnessSession for Session {
     fn harness(&self) -> &'static str { "scripted" }
     fn state(&self) -> SessionState { SessionState::Idle }
     async fn wait_idle(&self) -> Result<()> {
-        if self.hang { std::future::pending::<()>().await; }
-        if self.asks {
+        if self.script.hang { std::future::pending::<()>().await; }
+        if self.script.asks {
             self.answered.notified().await;
             self.call().await?;
-            self.called.notify_one();
         }
         Ok(())
     }
     async fn shutdown(&self) -> Result<()> {
-        self.closed.notify_one();
+        self.script.closed.notify_one();
         Ok(())
     }
 }
 
+fn parent(workspace: &tempfile::TempDir) -> SessionConfig {
+    SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(), ..SessionConfig::default() }
+}
+
+fn admission() -> Admission {
+    Admission { kinds: Some(vec![SandboxKind::Local]), lock_options: true, approvals: Approvals::Deny, check: None, cancel: None }
+}
+
+async fn run_task(spec: ToolSpec, args: serde_json::Value) -> Result<SandboxTaskResult> {
+    let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
+    let run = call(std::slice::from_ref(&spec), ctx, "sandbox_task", args);
+    let output = timeout(Duration::from_secs(30), run).await.expect("the worker finishes")?;
+    Ok(serde_json::from_str(&output.joined_text())?)
+}
+
+async fn cancel_worker(
+    workspace: &tempfile::TempDir, service: SandboxService, adapter: &Arc<Scripted>, ready: &Notify,
+    mut admission: Admission, args: serde_json::Value,
+) {
+    let mut events = service.subscribe();
+    let (cancel, trigger) = omgui_sandbox::Cancel::pair();
+    admission.cancel = Some(cancel);
+    let spec = service.host_tool_admitted(adapter.clone(), &parent(workspace), admission).unwrap();
+    let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
+    let run = tokio::spawn(async move { call(&[spec], ctx, "sandbox_task", args).await });
+    assert!(matches!(timeout(Duration::from_secs(30), events.recv()).await.unwrap().unwrap(), SandboxEvent::Started(_)));
+    timeout(Duration::from_secs(30), ready.notified()).await.expect("the worker reached the cancellation point");
+    trigger.cancel();
+    let error = timeout(Duration::from_secs(30), run).await.expect("the cancelled run ends").unwrap().unwrap_err();
+    assert_eq!(error.code, Errc::Cancelled, "{}", error.message);
+    timeout(Duration::from_secs(5), adapter.closed.notified()).await.expect("the worker session shut down before the call returned");
+    let event = timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, SandboxEvent::Failed { .. }), "a cancelled run reports failure, not a finished patch: {event:?}");
+}
+
+#[tokio::test]
+async fn cancellation_reaches_existing_and_late_listeners_when_the_admitter_closes() {
+    let (mut cancel, trigger) = omgui_sandbox::Cancel::pair();
+    let mut late = cancel.clone();
+    assert!(!cancel.is_cancelled());
+    drop(trigger);
+    timeout(Duration::from_secs(1), cancel.cancelled()).await.unwrap();
+    assert!(late.is_cancelled());
+    timeout(Duration::from_secs(1), late.cancelled()).await.unwrap();
+}
+
 async fn connect(root: &Path) -> (StubClient, Sandbox) {
     let spec = SandboxSpec { name: "protocol-test".into(), workspace: root.into(), env: Vec::new(), options: Default::default() };
-    let machine = Machine { config: omgui_settings::app::default_sandbox(), stub: Some(stub()), peers: None };
+    let machine = Machine { config: omgui_settings::app::default_sandbox(), stub: Some(STUB.clone()), peers: None };
     let mut sandbox = omgui_sandbox::start(&machine, SandboxKind::Local, spec).await.unwrap();
     let client = StubClient::connect(sandbox.channel.take().unwrap()).await.unwrap();
     (client, sandbox)
@@ -265,7 +295,7 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     let repo = repository();
     let service = service();
     let mut events = service.subscribe();
-    let mut template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: repo.path().into(), ..SessionConfig::default() };
+    let mut template = parent(&repo);
     template.env.insert("HOST_API_KEY".into(), "host-only-value".into());
     let adapter = Arc::new(Scripted {
         calls: &[
@@ -289,10 +319,8 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     let kinds = spec.input_schema["properties"]["kind"]["enum"].as_array().unwrap();
     assert!(kinds.contains(&"local".into()) && !kinds.contains(&"firecracker".into()), "{kinds:?}");
 
-    let args = serde_json::json!({"task": "Write the notes", "kind": "local", "isolation": true});
-    let run = call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task", args);
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), run).await.expect("the worker doesn't wait on nobody").unwrap();
-    let result: SandboxTaskResult = serde_json::from_str(&answer.joined_text()).unwrap();
+    let args = json!({"task": "Write the notes", "kind": "local", "isolation": true});
+    let result = run_task(spec, args).await.unwrap();
     let log = log.lock().unwrap().clone();
     assert_eq!(log[0], "allow_once by host", "the worker answers its one approval");
     assert!(log[1].contains("unset"), "the sandbox inherited the host environment: {}", log[1]);
@@ -327,25 +355,22 @@ async fn an_admitted_run_is_rechecked_before_any_provider_starts() {
     let mut events = service.subscribe();
     let template = SessionConfig { session_id: "parent".into(), cwd: repo.path().into(), ..SessionConfig::default() };
     let admission = Admission {
-        kinds: Some(vec![SandboxKind::Local]),
-        lock_options: true,
-        approvals: Approvals::Deny,
         check: Some(Arc::new(|ctx: &omgui_tools_api::CallCtx| {
             if ctx.session_id == "parent" { Ok(()) } else { Err(omgui_util_api::error::err(Errc::PermissionDenied, "the caller is not admitted")) }
         })),
-        cancel: None,
+        ..admission()
     };
     let spec = service.host_tool_admitted(Arc::new(Scripted::default()), &template, admission).expect("the local provider is offered");
     assert!(spec.input_schema["properties"].get("options").is_none(), "a locked tool advertises no options");
 
-    let denied = (spec.run)(CallCtx { session_id: "delegate".into(), ..Default::default() }, serde_json::json!({"task": "x", "kind": "local"}))
+    let denied = (spec.run)(CallCtx { session_id: "delegate".into(), ..Default::default() }, json!({"task": "x", "kind": "local"}))
         .await.unwrap_err();
     assert_eq!((denied.code, denied.message.as_str()), (Errc::PermissionDenied, "the caller is not admitted"));
     assert!(events.try_recv().is_err(), "a denied caller starts nothing and emits no run");
     assert_eq!(seen.load(Ordering::Relaxed), 0, "a denied caller never reaches the run lifecycle");
 
     let refused = (spec.run)(CallCtx { session_id: "parent".into(), ..Default::default() },
-        serde_json::json!({"task": "x", "kind": "local", "options": {"network": true}})).await.unwrap_err();
+        json!({"task": "x", "kind": "local", "options": {"network": true}})).await.unwrap_err();
     assert_eq!(refused.code, Errc::PermissionDenied);
     assert!(events.try_recv().is_err(), "a refused option emits no run");
     assert_eq!(seen.load(Ordering::Relaxed), 0, "a refused option never reaches the run lifecycle");
@@ -354,30 +379,9 @@ async fn an_admitted_run_is_rechecked_before_any_provider_starts() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancellation_stops_the_worker_and_waits_for_its_teardown() {
     let repo = repository();
-    let service = service();
-    let mut events = service.subscribe();
     let adapter = Arc::new(Scripted { hang: true, ..Scripted::default() });
-    let (started, closed) = (Arc::clone(&adapter.started), Arc::clone(&adapter.closed));
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: repo.path().into(), ..SessionConfig::default() };
-    let (cancel, trigger) = omgui_sandbox::Cancel::pair();
-    let admission = Admission {
-        kinds: Some(vec![SandboxKind::Local]), lock_options: true, approvals: Approvals::Deny, check: None, cancel: Some(cancel),
-    };
-    let spec = service.host_tool_admitted(adapter, &template, admission).expect("the local provider is offered");
-    let args = serde_json::json!({"task": "keep working", "kind": "local"});
-    let run = tokio::spawn(async move {
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task", args).await
-    });
-    assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(30), events.recv()).await.unwrap().unwrap(), SandboxEvent::Started(_)));
-    tokio::time::timeout(std::time::Duration::from_secs(30), started.notified()).await.expect("the worker session starts");
-
-    trigger.cancel();
-
-    let error = tokio::time::timeout(std::time::Duration::from_secs(30), run).await.expect("the cancelled run ends").unwrap().unwrap_err();
-    assert_eq!(error.code, Errc::Cancelled, "{}", error.message);
-    tokio::time::timeout(std::time::Duration::from_secs(5), closed.notified()).await.expect("the worker session shut down before the call returned");
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-    assert!(matches!(event, SandboxEvent::Failed { .. }), "a cancelled run reports failure, not a finished patch: {event:?}");
+    let args = json!({"task": "keep working", "kind": "local"});
+    cancel_worker(&repo, service(), &adapter, &adapter.started, admission(), args).await;
     assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(), "original\n", "the cancelled run changed the workspace");
     let worktrees = std::process::Command::new("git").args(["worktree", "list"]).current_dir(repo.path()).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&worktrees.stdout).lines().count(), 1, "the isolated checkout is removed");
@@ -403,16 +407,11 @@ async fn denied_worker_approvals_are_refused_and_observed_natively() {
     let log = Arc::clone(&adapter.log);
     let (events, _) = tokio::sync::mpsc::unbounded_channel();
     let template = SessionConfig {
-        session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(),
-        allowed_tools: vec!["Bash".into()], session_events: Some(events), ..SessionConfig::default()
+        allowed_tools: vec!["Bash".into()], session_events: Some(events), ..parent(&workspace)
     };
-    let admission = Admission { kinds: Some(vec![SandboxKind::Local]), lock_options: true, approvals: Approvals::Deny, check: None, cancel: None };
-    let spec = service.host_tool_admitted(adapter, &template, admission).unwrap();
-    let args = serde_json::json!({"task": "Write the notes", "kind": "local", "isolation": false});
-    let result = tokio::time::timeout(std::time::Duration::from_secs(30),
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task", args))
-        .await.expect("the worker doesn't wait on nobody").unwrap();
-    let _: SandboxTaskResult = serde_json::from_str(&result.joined_text()).unwrap();
+    let spec = service.host_tool_admitted(adapter, &template, admission()).unwrap();
+    let args = json!({"task": "Write the notes", "kind": "local", "isolation": false});
+    run_task(spec, args).await.unwrap();
     assert_eq!(log.lock().unwrap().clone(), ["deny by host"], "a worker approval is refused, never blanket-allowed");
     assert_eq!(seen.lock().unwrap().clone(), ["started", "finished"], "a native observer sees the run without a subscriber");
 }
@@ -422,7 +421,6 @@ fn an_adapter_without_verified_sandbox_launch_is_not_offered_a_worker() {
     let workspace = tempfile::tempdir().unwrap();
     let service = service();
     let template = SessionConfig { session_id: "parent".into(), cwd: workspace.path().into(), ..SessionConfig::default() };
-    let admission = || Admission { kinds: Some(vec![SandboxKind::Local]), lock_options: true, approvals: Approvals::Deny, check: None, cancel: None };
     let unsupported = || Arc::new(Scripted { without_sandbox: true, ..Scripted::default() });
     assert!(service.host_tool(unsupported(), &template).is_none(), "a harness that can't launch sandbox-only must not be offered a worker");
     assert!(service.host_tool_admitted(unsupported(), &template, admission()).is_none());
@@ -436,11 +434,11 @@ async fn a_failed_run_is_reported() {
     let template = SessionConfig { session_id: "parent".into(), cwd: plain.path().into(), ..SessionConfig::default() };
     let spec = service.host_tool(Arc::new(Scripted::default()), &template).unwrap();
     let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
-    let error = (spec.run)(ctx.clone(), serde_json::json!({"task": "x", "kind": "local", "isolation": true})).await.unwrap_err();
+    let error = (spec.run)(ctx.clone(), json!({"task": "x", "kind": "local", "isolation": true})).await.unwrap_err();
     assert!(error.message.contains("isolation") && error.message.contains("false"), "{error}");
     assert!(matches!(events.recv().await.unwrap(), SandboxEvent::Started(_)));
     assert!(matches!(events.recv().await.unwrap(), SandboxEvent::Failed { error: reported, .. } if error.message.contains(&reported)));
-    let error = (spec.run)(ctx, serde_json::json!({"task": "x", "kind": "firecracker"})).await.unwrap_err();
+    let error = (spec.run)(ctx, json!({"task": "x", "kind": "firecracker"})).await.unwrap_err();
     assert!(error.message.contains("firecracker"), "{error}");
 }
 
@@ -461,14 +459,10 @@ async fn omitted_isolation_uses_a_git_checkout_and_preserves_existing_edits() {
         ..Scripted::default()
     });
     let log = Arc::clone(&adapter.log);
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: repo.path().into(), ..SessionConfig::default() };
-    let spec = service.host_tool(adapter, &template).unwrap();
+    let spec = service.host_tool(adapter, &parent(&repo)).unwrap();
     assert_eq!(spec.input_schema["properties"]["isolation"]["default"], true);
-    let args = serde_json::json!({"task": "Edit the notes", "kind": "local"});
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(30),
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task", args))
-        .await.expect("the worker doesn't wait on nobody").unwrap();
-    let result: SandboxTaskResult = serde_json::from_str(&answer.joined_text()).unwrap();
+    let args = json!({"task": "Edit the notes", "kind": "local"});
+    let result = run_task(spec, args).await.unwrap();
     let log = log.lock().unwrap().clone();
     assert_eq!(log[0], "host draft\n");
     assert_eq!(log[1], "untracked host\n");
@@ -492,13 +486,8 @@ async fn explicit_direct_writes_change_git_and_non_git_workspaces_without_a_patc
         calls: &[("sandbox_write", r#"{"path":"tracked.txt","content":"direct\n"}"#)],
         ..Scripted::default()
     });
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: repo.path().into(), ..SessionConfig::default() };
-    let spec = service.host_tool(adapter, &template).unwrap();
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(30),
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task",
-            serde_json::json!({"task": "Direct", "kind": "local", "isolation": false})))
-        .await.expect("the worker doesn't wait on nobody").unwrap();
-    let result: SandboxTaskResult = serde_json::from_str(&answer.joined_text()).unwrap();
+    let spec = service.host_tool(adapter, &parent(&repo)).unwrap();
+    let result = run_task(spec, json!({"task": "Direct", "kind": "local", "isolation": false})).await.unwrap();
     assert!(result.patch.is_none());
     assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap().replace("\r\n", "\n"), "direct\n");
 
@@ -512,13 +501,8 @@ async fn explicit_direct_writes_change_git_and_non_git_workspaces_without_a_patc
         ..Scripted::default()
     });
     let log = Arc::clone(&adapter.log);
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(), ..SessionConfig::default() };
-    let spec = service.host_tool(adapter, &template).unwrap();
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(30),
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task",
-            serde_json::json!({"task": "Direct plain", "kind": "local", "isolation": false})))
-        .await.expect("the worker doesn't wait on nobody").unwrap();
-    let result: SandboxTaskResult = serde_json::from_str(&answer.joined_text()).unwrap();
+    let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
+    let result = run_task(spec, json!({"task": "Direct plain", "kind": "local", "isolation": false})).await.unwrap();
     assert!(result.patch.is_none());
     assert_eq!(log.lock().unwrap()[0], "keep\n");
     assert_eq!(std::fs::read_to_string(workspace.path().join("existing.txt")).unwrap(), "keep\n");
@@ -530,8 +514,8 @@ async fn omitted_isolation_refuses_non_git_workspaces_without_writing() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("kept.txt"), "kept\n").unwrap();
     for args in [
-        serde_json::json!({"task": "x", "kind": "local"}),
-        serde_json::json!({"task": "x", "kind": "local", "isolation": true}),
+        json!({"task": "x", "kind": "local"}),
+        json!({"task": "x", "kind": "local", "isolation": true}),
     ] {
         let service = service();
         let mut events = service.subscribe();
@@ -540,10 +524,8 @@ async fn omitted_isolation_refuses_non_git_workspaces_without_writing() {
             ..Scripted::default()
         });
         let log = Arc::clone(&adapter.log);
-        let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(), ..SessionConfig::default() };
-        let spec = service.host_tool(adapter, &template).unwrap();
-        let error = call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task", args)
-            .await.unwrap_err();
+        let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
+        let error = run_task(spec, args).await.unwrap_err();
         assert_eq!(error.code, Errc::Unsupported);
         assert!(error.message.contains("isolation") && error.message.contains("false") && error.message.contains("OS containment"), "{}", error.message);
         assert!(log.lock().unwrap().is_empty());
@@ -566,13 +548,8 @@ async fn copied_sandboxes_copy_back_only_explicit_direct_changes() {
         ..Scripted::default()
     });
     let log = Arc::clone(&adapter.log);
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(), ..SessionConfig::default() };
-    let spec = service.host_tool(adapter, &template).unwrap();
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(30),
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task",
-            serde_json::json!({"task": "Copy back", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}})))
-        .await.expect("the worker doesn't wait on nobody").unwrap();
-    let result: SandboxTaskResult = serde_json::from_str(&answer.joined_text()).unwrap();
+    let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
+    let result = run_task(spec, json!({"task": "Copy back", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}})).await.unwrap();
     assert!(result.patch.is_none());
     assert_eq!(log.lock().unwrap()[0], "host\n");
     assert_eq!(std::fs::read_to_string(workspace.path().join("kept.txt")).unwrap(), "host\n");
@@ -592,12 +569,8 @@ async fn copied_sandboxes_refuse_partial_copy_back_on_host_edits() {
         edit: Some((workspace.path().join("tracked.txt"), "host edit\n")),
         ..Scripted::default()
     });
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(), ..SessionConfig::default() };
-    let spec = service.host_tool(adapter, &template).unwrap();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(30),
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task",
-            serde_json::json!({"task": "Conflict", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}})))
-        .await.expect("the worker doesn't wait on nobody").unwrap_err();
+    let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
+    let error = run_task(spec, json!({"task": "Conflict", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}})).await.unwrap_err();
     assert_eq!(error.code, Errc::Conflict, "{}", error.message);
     assert!(error.message.contains("tracked.txt changed on this machine during the run"), "{}", error.message);
     assert_eq!(std::fs::read_to_string(workspace.path().join("tracked.txt")).unwrap(), "host edit\n");
@@ -608,32 +581,14 @@ async fn copied_sandboxes_refuse_partial_copy_back_on_host_edits() {
 async fn cancellation_does_not_copy_back_a_copied_workspace() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("kept.txt"), "host\n").unwrap();
-    let service = peer_service();
-    let mut events = service.subscribe();
     let adapter = Arc::new(Scripted {
         calls: &[("sandbox_write", r#"{"path":"guest.txt","content":"guest\n"}"#)],
         hang: true,
         ..Scripted::default()
     });
-    let (called, closed) = (Arc::clone(&adapter.called), Arc::clone(&adapter.closed));
-    let template = SessionConfig { session_id: "parent".into(), node: "host".into(), cwd: workspace.path().into(), ..SessionConfig::default() };
-    let (cancel, trigger) = omgui_sandbox::Cancel::pair();
-    let admission = Admission {
-        kinds: Some(vec![SandboxKind::Peer]), lock_options: false, approvals: Approvals::Deny, check: None, cancel: Some(cancel),
-    };
-    let spec = service.host_tool_admitted(adapter, &template, admission).unwrap();
-    let args = serde_json::json!({"task": "Cancel", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}});
-    let run = tokio::spawn(async move {
-        call(std::slice::from_ref(&spec), CallCtx { session_id: "parent".into(), ..Default::default() }, "sandbox_task", args).await
-    });
-    assert!(matches!(tokio::time::timeout(std::time::Duration::from_secs(30), events.recv()).await.unwrap().unwrap(), SandboxEvent::Started(_)));
-    tokio::time::timeout(std::time::Duration::from_secs(30), called.notified()).await.expect("the guest write finished");
-    trigger.cancel();
-    let error = tokio::time::timeout(std::time::Duration::from_secs(30), run).await.expect("the cancelled run ends").unwrap().unwrap_err();
-    assert_eq!(error.code, Errc::Cancelled, "{}", error.message);
-    tokio::time::timeout(std::time::Duration::from_secs(5), closed.notified()).await.expect("the worker session shut down before the call returned");
+    let admission = Admission { kinds: Some(vec![SandboxKind::Peer]), lock_options: false, ..admission() };
+    let args = json!({"task": "Cancel", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}});
+    cancel_worker(&workspace, peer_service(), &adapter, &adapter.called, admission, args).await;
     assert!(!workspace.path().join("guest.txt").exists(), "a cancelled run must not copy back");
     assert_eq!(std::fs::read_to_string(workspace.path().join("kept.txt")).unwrap(), "host\n");
-    let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
-    assert!(matches!(event, SandboxEvent::Failed { .. }), "a cancelled run reports failure, not a finished patch: {event:?}");
 }

@@ -50,10 +50,7 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool { *self.state.borrow() || self.state.has_changed().is_err() }
 
     pub async fn cancelled(&mut self) {
-        loop {
-            if *self.state.borrow() { return }
-            if self.state.changed().await.is_err() { return }
-        }
+        let _ = self.state.wait_for(|cancelled| *cancelled).await;
     }
 }
 
@@ -234,13 +231,12 @@ impl SandboxService {
         if !capabilities.host_tools || !capabilities.sandbox_only {
             return None;
         }
-        let offered: Vec<(SandboxKind, String)> = provider::offered(&self.machine).into_iter()
-            .filter(|(kind, _)| admission.as_ref().is_none_or(|admission| admission.kinds.as_ref().is_none_or(|kinds| kinds.contains(kind))))
-            .collect();
-        if offered.is_empty() {
-            return None;
-        }
-        let available: Vec<String> = offered.iter().map(|(kind, describe)| format!("- {kind}: {describe}")).collect();
+        let allowed = admission.as_ref().and_then(|policy| policy.kinds.as_ref());
+        let (kinds, available): (Vec<_>, Vec<_>) = provider::offered(&self.machine)
+            .filter(|(kind, _)| allowed.is_none_or(|kinds| kinds.contains(kind)))
+            .map(|(kind, describe)| (kind, format!("- {kind}: {describe}")))
+            .unzip();
+        if kinds.is_empty() { return None; }
         let description = format!(
             "Run a task as a worker agent whose commands and file operations happen inside a sandbox; its model \
              calls stay on this host. Returns the worker's final message. The provider decides operating-system \
@@ -251,14 +247,12 @@ impl SandboxService {
              directly to the workspace. Direct writes are never selected implicitly.\nSandbox providers for this session:\n{}",
             available.join("\n")
         );
-        let kinds: Vec<SandboxKind> = offered.into_iter().map(|(kind, _)| kind).collect();
-        let admitted = admission.is_some();
-        let (lock_options, approvals, check, cancel) = admission.as_ref().map_or((false, Approvals::AllowOnce, None, None), |admission| {
-            (admission.lock_options, admission.approvals, admission.check.as_ref().map(Arc::clone), admission.cancel.clone())
-        });
+        let lock_options = admission.as_ref().is_some_and(|policy| policy.lock_options);
         let template = SessionConfig { host_tools: Vec::new(), ..template.clone() };
-        let (journal, machine, events) = (Arc::clone(&self.journal), self.machine.clone(), self.events.clone());
-        let task = Arc::new(Task { adapter, template, journal, machine, kinds: kinds.clone(), events, observer: self.observer.clone(), approvals, check, cancel, lock_options, admitted });
+        let task = Arc::new(Task {
+            adapter, template, admission, kinds: kinds.clone(), journal: self.journal.clone(),
+            machine: self.machine.clone(), events: self.events.clone(), observer: self.observer.clone(),
+        });
         let mut spec = omgui_tools::typed(TOOL, description, move |ctx: CallCtx, args: SandboxTaskArgs| {
             let task = Arc::clone(&task);
             async move {
@@ -310,11 +304,7 @@ struct Task {
     kinds: Vec<SandboxKind>,
     events: broadcast::Sender<SandboxEvent>,
     observer: Option<Observer>,
-    approvals: Approvals,
-    check: Option<AdmissionCheck>,
-    cancel: Option<Cancel>,
-    lock_options: bool,
-    admitted: bool,
+    admission: Option<Admission>,
 }
 
 impl Task {
@@ -327,9 +317,7 @@ impl Task {
         if args.task.trim().is_empty() {
             return fail(Errc::InvalidArgument, "invalid arguments: task must not be empty");
         }
-        if let Some(check) = &self.check {
-            check(&ctx)?;
-        }
+        self.check_access(&ctx)?;
         self.check_cancel()?;
         if !self.adapter.capabilities().sandbox_only {
             return fail(Errc::Unsupported, "this harness can't launch a sandbox-only worker");
@@ -337,7 +325,7 @@ impl Task {
         if !self.kinds.contains(&args.kind) {
             return fail(Errc::NotFound, format!("no provider for sandbox kind `{}`", args.kind));
         }
-        if self.lock_options && args.options != SandboxOptions::default() {
+        if self.admission.as_ref().is_some_and(|policy| policy.lock_options) && args.options != SandboxOptions::default() {
             return fail(Errc::PermissionDenied, "sandbox_task options aren't available in this session; the saved sandbox settings decide its access");
         }
         let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
@@ -351,13 +339,14 @@ impl Task {
             Err(error) => (None, Some(error)),
         };
         self.emit(SandboxEvent::Started(SandboxRun { run, parent, worker: worker.clone(), kind, task, isolated, workspace, identity }));
-        if let Some(error) = refused {
-            self.emit(SandboxEvent::Failed { run, error: error.to_string() });
-            return Err(error);
-        }
         let mut outcome = Outcome { task: self, run, done: false };
-        let name = format!("omgui-sbx-{}-{started:x}-{run}", std::process::id());
-        let result = self.work(name, worker, args, &ctx).await;
+        let result = match refused {
+            Some(error) => Err(error),
+            None => {
+                let name = format!("omgui-sbx-{}-{started:x}-{run}", std::process::id());
+                self.work(name, worker, args, &ctx).await
+            }
+        };
         outcome.done = true;
         self.emit(match &result {
             Ok(result) => SandboxEvent::Finished { run, final_message: result.final_message.clone(), patch: result.patch.clone() },
@@ -366,28 +355,37 @@ impl Task {
         result
     }
 
+    fn check_access(&self, ctx: &CallCtx) -> Result<()> {
+        self.admission.as_ref().and_then(|policy| policy.check.as_ref()).map_or(Ok(()), |check| check(ctx))
+    }
+
+    fn cancel(&self) -> Option<&Cancel> {
+        self.admission.as_ref()?.cancel.as_ref()
+    }
+
     fn check_cancel(&self) -> Result<()> {
-        if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) {
-            return fail(Errc::Cancelled, "the session that admitted this sandbox closed or rebound");
-        }
+        if self.cancel().is_some_and(Cancel::is_cancelled) { return Err(cancelled()); }
         Ok(())
     }
 
-    async fn interruptible<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
-        if let Some(mut cancel) = self.cancel.clone() {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => fail(Errc::Cancelled, "the session that admitted this sandbox closed or rebound"),
-                result = work => result,
-            }
-        } else {
-            work.await
+    async fn cancelled(&self) {
+        match self.cancel() {
+            Some(cancel) => cancel.clone().cancelled().await,
+            None => std::future::pending().await,
         }
     }
 
-    async fn work(&self, name: String, worker: String, args: SandboxTaskArgs, ctx: &CallCtx) -> Result<SandboxTaskResult> {
+    async fn interruptible<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(cancelled()),
+            result = work => result,
+        }
+    }
+
+    async fn work(&self, name: String, worker: String, mut args: SandboxTaskArgs, ctx: &CallCtx) -> Result<SandboxTaskResult> {
         self.check_cancel()?;
-        if self.admitted {
+        if self.admission.is_some() {
             self.interruptible(provider::ensure_ready(&self.machine, args.kind)).await?;
         }
         let checkout = if args.isolation {
@@ -399,9 +397,9 @@ impl Task {
             None
         };
         let workspace = checkout.as_ref().map_or(self.template.cwd.as_path(), IsolatedCheckout::path);
-        let spec = SandboxSpec { name, workspace: workspace.to_path_buf(), env: Vec::new(), options: args.options.clone() };
+        let spec = SandboxSpec { name, workspace: workspace.to_path_buf(), env: Vec::new(), options: std::mem::take(&mut args.options) };
         self.check_cancel()?;
-        if let Some(check) = &self.check { check(ctx)?; }
+        self.check_access(ctx)?;
         let start = provider::start(&self.machine, args.kind, spec);
         let mut sandbox = if matches!(args.kind, SandboxKind::Firecracker | SandboxKind::Vm) {
             self.interruptible(start).await?
@@ -423,14 +421,10 @@ impl Task {
             if let Some(base) = &base {
                 self.interruptible(sync::copy_out_checked(&client, workspace, base, || self.check_cancel())).await?;
             }
-            if let Some(mut cancel) = self.cancel.clone() {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {}
-                    result = tokio::time::timeout(STUB_SHUTDOWN, client.shutdown()) => result.unwrap_or(Ok(()))?,
-                }
-            } else {
-                tokio::time::timeout(STUB_SHUTDOWN, client.shutdown()).await.unwrap_or(Ok(()))?;
+            tokio::select! {
+                biased;
+                () = self.cancelled() => {}
+                result = tokio::time::timeout(STUB_SHUTDOWN, client.shutdown()) => result.unwrap_or(Ok(()))?,
             }
             let patch = checkout.as_ref().map(IsolatedCheckout::patch).transpose()?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
             Ok::<_, Error>(SandboxTaskResult { session_id: worker, final_message, patch })
@@ -453,13 +447,13 @@ impl Task {
         self.check_cancel()?;
         let mut config = SessionConfig { session_id: session_id.to_owned(), cwd: harness_cwd.to_owned(), host_tools: tools, ..template.clone() };
         config.model_role = args.model_role.or(config.model_role);
-        config.context = Some(match args.agent.or(template.context.clone()) {
+        config.context = Some(match args.agent.or(config.context) {
             Some(extra) => format!("{PREAMBLE}\n\n{extra}"),
             None => PREAMBLE.to_owned(),
         });
         config.mcp_servers.clear();
         config.sandbox_only = true;
-        if self.admitted {
+        if self.admission.is_some() {
             config.allowed_tools.clear();
             config.delegated_commands = None;
             config.delegation_source_cwd = None;
@@ -476,7 +470,7 @@ impl Task {
             session.send(Prompt { text: args.task, by: by.clone(), ..Default::default() }).await?;
             session.wait_idle().await
         };
-        let decided = match self.approvals {
+        let decided = match self.admission.as_ref().map_or(Approvals::AllowOnce, |policy| policy.approvals) {
             Approvals::AllowOnce => answer::ALLOW_ONCE,
             Approvals::Deny => answer::DENY,
         };
@@ -486,22 +480,20 @@ impl Task {
             }
             Ok::<_, Error>(())
         };
-        let result = match self.cancel.clone() {
-            Some(mut cancel) => tokio::select! {
-                result = run => result,
-                result = allow => result,
-                () = cancel.cancelled() => fail(Errc::Cancelled, "the session that admitted this sandbox closed or rebound"),
-            },
-            None => tokio::select! {
-                result = run => result,
-                result = allow => result,
-            },
+        let result = tokio::select! {
+            result = run => result,
+            result = allow => result,
+            () = self.cancelled() => Err(cancelled()),
         };
         let shutdown = session.shutdown().await;
         result?;
         shutdown?;
         Ok(writer.with_dom(final_message))
     }
+}
+
+fn cancelled() -> Error {
+    omgui_util_api::error::err(Errc::Cancelled, "the session that admitted this sandbox closed or rebound")
 }
 
 struct Outcome<'a> {

@@ -15,7 +15,7 @@ pub(super) fn qemu_command(program: &Path) -> Command {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-pub(super) async fn firecracker(_: Machine, _: SandboxSpec) -> Result<Sandbox> {
+pub(crate) async fn firecracker(_: Machine, _: SandboxSpec) -> Result<Sandbox> {
     fail(Errc::Unsupported, "Firecracker needs Linux x86-64 with KVM")
 }
 
@@ -54,7 +54,7 @@ async fn firecracker_reply(reader: impl tokio::io::AsyncRead + Unpin, path: &str
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) async fn firecracker(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
+pub(crate) async fn firecracker(m: Machine, spec: SandboxSpec) -> Result<Sandbox> {
     use omgui_util_api::error::Context;
 
     use serde_json::json;
