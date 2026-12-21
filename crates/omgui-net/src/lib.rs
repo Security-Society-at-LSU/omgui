@@ -41,8 +41,9 @@ async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: &Value) -> Result<
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value>>>;
+type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
 
-struct ClientInner {
+pub struct NetdClient {
     endpoint: String,
     write: AsyncMutex<BoxWriter>,
     next_id: AtomicU64,
@@ -50,10 +51,10 @@ struct ClientInner {
     events: broadcast::Sender<Event>,
     handlers: RwLock<HashMap<String, Handler>>,
     pubkey: NodeKey,
-    child: Mutex<Option<Box<dyn process_wrap::tokio::ChildWrapper>>>,
+    child: Mutex<Option<Child>>,
 }
 
-impl Drop for ClientInner {
+impl Drop for NetdClient {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.locked().take() {
             child.stdin().take();
@@ -66,11 +67,14 @@ impl Drop for ClientInner {
     }
 }
 
-fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
+fn handle_frame(client: Arc<NetdClient>, mut frame: Value) {
     if let Some(Value::String(name)) = frame.get_mut("event").map(Value::take) {
         let _ = client.events.send(Event { name, data: frame["data"].take() });
-    } else if let Some(method) = frame.get("method") {
-        let method = method.as_str().unwrap_or_default().to_owned();
+    } else if let Some(method) = frame.get_mut("method") {
+        let method = match method.take() {
+            Value::String(name) => name,
+            _ => String::new(),
+        };
         let handler = client.handlers.read_ok().get(&method).cloned();
         let id = frame["id"].take();
         let params = frame["params"].take();
@@ -95,8 +99,6 @@ fn handle_frame(client: Arc<ClientInner>, mut frame: Value) {
         });
     }
 }
-
-pub struct NetdClient(Arc<ClientInner>);
 
 impl std::fmt::Debug for NetdClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -126,6 +128,19 @@ async fn connect_auth(
 }
 
 impl NetdClient {
+    fn new(endpoint: String, write: BoxWriter, pubkey: NodeKey, child: Option<Child>) -> Self {
+        Self {
+            endpoint,
+            write: AsyncMutex::new(write),
+            next_id: AtomicU64::new(1),
+            pending: Mutex::new(Some(Pending::new())),
+            events: broadcast::Sender::new(EVENT_CAPACITY),
+            handlers: RwLock::default(),
+            pubkey,
+            child: Mutex::new(child),
+        }
+    }
+
     pub async fn spawn(exe: &Path, signer: Arc<dyn TlsVerifySigner>) -> Result<Arc<Self>> {
         let secret_hex = omgui_id::random_hex(32);
         let secret: [u8; 32] = data_encoding::HEXLOWER.decode(secret_hex.as_bytes()).expect("random_hex yields lowercase hex").try_into().expect("64 hex chars decode to 32 bytes");
@@ -151,18 +166,8 @@ impl NetdClient {
         };
         let stream = connect_auth(&endpoint, abort, 1, &secret, "control").await?;
         let (read, write) = pipe::split_stream(stream);
-        let inner = Arc::new(ClientInner {
-            endpoint,
-            write: AsyncMutex::new(write),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(Some(Pending::new())),
-            events: broadcast::Sender::new(EVENT_CAPACITY),
-            handlers: RwLock::default(),
-            pubkey: signer.public_key(),
-            child: Mutex::new(Some(child)),
-        });
-        let weak = Arc::downgrade(&inner);
-        let client = Arc::new(NetdClient(inner));
+        let client = Arc::new(Self::new(endpoint, write, signer.public_key(), Some(child)));
+        let weak = Arc::downgrade(&client);
         client.register_handler("auth.sign_tls_verify", Arc::new(move |params| {
             let signer = signer.clone();
             Box::pin(async move {
@@ -177,41 +182,41 @@ impl NetdClient {
             let mut frames = LengthDelimitedCodec::builder().max_frame_length(MAX_FRAME).new_read(read);
             while let Some(Ok(bytes)) = frames.next().await {
                 let Ok(frame) = serde_json::from_slice(&bytes) else { break };
-                let Some(inner) = weak.upgrade() else { return };
-                handle_frame(inner, frame);
+                let Some(client) = weak.upgrade() else { return };
+                handle_frame(client, frame);
             }
-            if let Some(inner) = weak.upgrade() {
-                let _pending = inner.pending.locked().take();
+            if let Some(client) = weak.upgrade() {
+                let _pending = client.pending.locked().take();
             }
         });
         Ok(client)
     }
 
     pub async fn call<Req: Serialize + ?Sized, Resp: DeserializeOwned>(&self, method: &str, params: &Req) -> Result<Resp> {
-        let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let closed = || err(Errc::Closed, "control channel closed");
-        self.0.pending.locked().as_mut().ok_or_else(closed)?.insert(id, tx);
-        let pending = scopeguard::guard(id, |id| { self.0.pending.locked().as_mut().and_then(|p| p.remove(&id)); });
-        write_frame(self.0.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
+        self.pending.locked().as_mut().ok_or_else(closed)?.insert(id, tx);
+        let pending = scopeguard::guard(id, |id| { self.pending.locked().as_mut().and_then(|p| p.remove(&id)); });
+        write_frame(self.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
             .with_context(|| format!("calling {method}"))?;
         let response = rx.await.map_err(|_| closed())?;
         scopeguard::ScopeGuard::into_inner(pending);
         serde_json::from_value(response?).map_err(|e| err(Errc::Parse, format!("decoding {method} result: {e}")))
     }
 
-    pub fn register_handler(&self, method: &str, handler: Handler) { self.0.handlers.write_ok().insert(method.to_string(), handler); }
+    pub fn register_handler(&self, method: &str, handler: Handler) { self.handlers.write_ok().insert(method.to_string(), handler); }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> { self.0.events.subscribe() }
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> { self.events.subscribe() }
 
     pub async fn open_data_stream(&self, token: [u8; 16]) -> Result<(BoxReader, BoxWriter)> {
         Ok(pipe::split_stream(connect_auth(self.endpoint(), || None, 2, &token, "data stream").await?))
     }
 
-    pub fn is_running(&self) -> bool { self.0.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
+    pub fn is_running(&self) -> bool { self.child.locked().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
 
     pub async fn shutdown(&self) {
-        let Some(mut child) = self.0.child.locked().take() else { return };
+        let Some(mut child) = self.child.locked().take() else { return };
         child.stdin().take();
         if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
             let _ = child.start_kill();
@@ -219,9 +224,9 @@ impl NetdClient {
         }
     }
 
-    pub fn pid(&self) -> Option<u32> { self.0.child.locked().as_ref().and_then(|c| c.id()) }
+    pub fn pid(&self) -> Option<u32> { self.child.locked().as_ref().and_then(|c| c.id()) }
 
-    pub fn endpoint(&self) -> &str { &self.0.endpoint }
+    pub fn endpoint(&self) -> &str { &self.endpoint }
 }
 
 #[derive(Clone, Default)]
@@ -241,7 +246,7 @@ impl NetdSlot {
     pub async fn get_or_spawn(&self, signer: Arc<dyn TlsVerifySigner>) -> Result<Arc<NetdClient>> {
         let _gate = self.0.gate.lock().await;
         if let Some(client) = self.0.state.locked().as_ref().filter(|client| client.is_running()) {
-            ensure!(client.0.pubkey == signer.public_key(), Errc::InvalidArgument, "running netd client serves a different public key");
+            ensure!(client.pubkey == signer.public_key(), Errc::InvalidArgument, "running netd client serves a different public key");
             return Ok(client.clone());
         }
         let exe = find_netd().ok_or_else(|| err(Errc::NotFound, "omgui-netd executable not found"))?;

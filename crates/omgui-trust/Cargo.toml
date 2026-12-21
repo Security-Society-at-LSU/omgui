@@ -31,3 +31,4 @@ windows-sys = { version = "0.61", features = [
 data-encoding = "2"
 proptest.workspace = true
 futures.workspace = true
+x509-cert = { version = "0.2.5", default-features = false }
