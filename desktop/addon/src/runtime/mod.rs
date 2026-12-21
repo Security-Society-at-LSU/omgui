@@ -131,10 +131,6 @@ impl Lease {
         self.state.theme_system.load(Ordering::Relaxed) != 2
     }
 
-    pub async fn lock_tiles(&self) -> OwnedMutexGuard<Catalog> {
-        self.state.user_tiles.clone().lock_owned().await
-    }
-
     pub async fn lock_projects(&self) -> OwnedMutexGuard<()> {
         self.state.projects.clone().lock_owned().await
     }
@@ -143,7 +139,7 @@ impl Lease {
         self,
         operation: impl FnOnce(&Self, &mut Catalog) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let mut transaction = self.lock_tiles().await;
+        let mut transaction = self.state.user_tiles.clone().lock_owned().await;
         blocking(move || operation(&self, &mut transaction)).await
     }
 

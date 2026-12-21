@@ -162,9 +162,7 @@ fn valid_http_url(raw: &str) -> bool {
 
 fn provider_key(harness: String, provider: String) -> Result<ProviderKey> {
     for (kind, value) in [("harness", &harness), ("provider", &provider)] {
-        if !(1..=128).contains(&value.len()) || value.starts_with('.')
-            || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        {
+        if !omgui_napi::valid_identifier(value) {
             return Err(invalid(format!("Invalid {kind} identifier")));
         }
     }
@@ -172,8 +170,7 @@ fn provider_key(harness: String, provider: String) -> Result<ProviderKey> {
 }
 
 fn validate_session_id(kind: &str, value: &str) -> Result<()> {
-    let valid = value.len() == 32 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    valid.then_some(()).ok_or_else(|| invalid(format!("Invalid {kind}")))
+    omgui_napi::valid_hex_token(value, 32).then_some(()).ok_or_else(|| invalid(format!("Invalid {kind}")))
 }
 
 fn validate_login_input(text: &str) -> Result<()> {
@@ -181,11 +178,9 @@ fn validate_login_input(text: &str) -> Result<()> {
 }
 
 fn workspace_accounts(data_dir: &Path) -> Arc<WorkspaceAccounts> {
-    WORKSPACES
-        .locked()
-        .entry(data_dir.to_path_buf())
-        .or_default()
-        .clone()
+    let mut workspaces = WORKSPACES.locked();
+    if let Some(existing) = workspaces.get(data_dir) { return existing.clone(); }
+    workspaces.entry(data_dir.to_owned()).or_default().clone()
 }
 
 pub(super) fn build_backend(config: &Executables) -> Backend {
@@ -321,15 +316,12 @@ pub(crate) async fn accounts_login_updates(
     let Some(session) = login_session(data_dir, &session_id).await? else {
         return Ok(None);
     };
-    let mut rx = session.tx.subscribe();
-    let ready = |state: &LoginState| {
-        known_seq.is_none_or(|seq| state.seq > seq) || !state.is_running()
-    };
-    let wait = Duration::from_millis(u64::from(wait_ms.unwrap_or(0).min(MAX_WAIT_MS)));
-    if !wait.is_zero() {
-        let _ = tokio::time::timeout(wait, rx.wait_for(ready)).await;
+    if let Some(wait) = wait_ms.filter(|&ms| ms > 0) {
+        let mut rx = session.tx.subscribe();
+        let ready = rx.wait_for(|state| known_seq.is_none_or(|seq| state.seq > seq) || !state.is_running());
+        let _ = tokio::time::timeout(Duration::from_millis(wait.min(MAX_WAIT_MS).into()), ready).await;
     }
-    serde_json::to_string(&*rx.borrow())
+    serde_json::to_string(&*session.tx.borrow())
         .map(Some).operation("Serialize login state")
 }
 

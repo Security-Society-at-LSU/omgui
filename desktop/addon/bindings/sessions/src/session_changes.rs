@@ -67,13 +67,15 @@ impl omgui_napi::Resource for SessionResources {
     }
 }
 
-impl SessionResources {
-    pub(crate) fn attach(&self, app: &SessionHandle) {
-        if let Some(observer) = self.observer.locked().as_mut() {
-            observer.attach(app);
-        }
+pub fn attach(state: &omgui_napi::State, app: SessionHandle) {
+    let resources = state.resource::<SessionResources>();
+    let app = resources.app.get_or_init(|| app);
+    if let Some(observer) = resources.observer.locked().as_mut() {
+        observer.attach(app);
     }
+}
 
+impl SessionResources {
     pub fn snapshot(&self, app: &SessionHandle, id: &str, bound: bool) -> Result<(Arc<Dom>, Option<String>)> {
         let feed = self.observer.locked().as_ref().map(|observer| Arc::clone(&observer.feed));
         if let Some(feed) = feed
@@ -97,7 +99,7 @@ async fn watch_session_changes(data_dir: String, cursor: Option<String>, wait_ms
     feed.watch(cursor.as_deref(), Duration::from_millis(wait_ms.min(MAX_WAIT_MS).into())).await
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Batch<'a> {
     cursor: String,
     resync: bool,
@@ -126,6 +128,7 @@ impl Replay {
     fn publish(&mut self, changes: impl IntoIterator<Item = Change>) -> bool {
         let previous = self.seq;
         for change in changes {
+            if matches!(change, Change::Resync) { self.changes.clear(); }
             if self.changes.len() == REPLAY_LIMIT { self.changes.pop_front(); }
             self.changes.push_back(change);
             self.seq += 1;
@@ -215,32 +218,30 @@ impl Feed {
         let mut batch = Batch {
             cursor: format!("{}:{}", self.epoch, replay.seq),
             resync: true,
-            changed: Vec::new(),
-            deltas: Vec::new(),
-            removed: Vec::new(),
+            ..Batch::default()
         };
         if let Some(after) = after.filter(|&after| (oldest..=replay.seq).contains(&after)) {
+            #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
             enum Update { Text, Refresh, Removed }
             let mut ids = BTreeMap::new();
             batch.resync = false;
             for change in replay.changes.iter().skip((after - oldest) as usize) {
-                match change {
+                let (id, update) = match change {
                     Change::Delta(delta) => {
-                        ids.entry(delta.session.as_str()).or_insert(Update::Text);
                         batch.deltas.push(delta);
+                        (&delta.session, Update::Text)
                     }
-                    Change::Touched(id) => {
-                        let update = ids.entry(id.as_str()).or_insert(Update::Refresh);
-                        if matches!(update, Update::Text) { *update = Update::Refresh; }
-                    }
-                    Change::Removed(id) => { ids.insert(id.as_str(), Update::Removed); }
+                    Change::Touched(id) => (id, Update::Refresh),
+                    Change::Removed(id) => (id, Update::Removed),
                     Change::Resync => { batch.resync = true; batch.deltas.clear(); break; }
-                }
+                };
+                let current = ids.entry(id.as_str()).or_insert(update);
+                *current = update.max(*current);
             }
             if !batch.resync {
-                batch.deltas.retain(|delta| matches!(ids.get(delta.session.as_str()), Some(Update::Text)));
+                batch.deltas.retain(|delta| ids.get(delta.session.as_str()) == Some(&Update::Text));
                 for (id, update) in ids {
-                    if matches!(update, Update::Removed) { batch.removed.push(id); } else { batch.changed.push(id); }
+                    if update == Update::Removed { batch.removed.push(id); } else { batch.changed.push(id); }
                 }
             }
         }

@@ -14,6 +14,7 @@ use napi_derive::napi;
 use omgui_napi::{self as workspace, blocking, Operation, validate_session_id};
 use serde_json::Value;
 use session_changes::SessionResources;
+pub use session_changes::attach;
 
 use omgui_core_api::{Dom, Node, attr};
 use omgui_session::library::Library;
@@ -75,27 +76,6 @@ impl Lease {
             read(&app, &lease.resources, &id)
         }).await
     }
-}
-
-pub fn attach(state: &workspace::State, app: SessionHandle) {
-    let resources = state.resource::<SessionResources>();
-    resources.attach(resources.app.get_or_init(|| app));
-}
-
-pub fn loaded(state: &workspace::State) -> Option<SessionHandle> {
-    state.resource::<SessionResources>().app.get().cloned()
-}
-
-async fn with_loaded_app<T: Send + 'static>(
-    data_dir: String,
-    read: impl FnOnce(&SessionHandle) -> Result<T> + Send + 'static,
-) -> Result<Option<T>> {
-    let Some(workspace) = workspace::existing(data_dir).await? else { return Ok(None) };
-    let Some(app) = loaded(workspace.state()) else { return Ok(None); };
-    blocking(move || {
-        let _lease = workspace;
-        read(&app).map(Some)
-    }).await
 }
 
 pub fn decimal_id(raw: &str) -> Option<u64> {

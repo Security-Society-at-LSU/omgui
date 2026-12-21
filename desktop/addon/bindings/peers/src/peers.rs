@@ -780,9 +780,7 @@ async fn peers_tailscale_auth_url(data_dir: String) -> Result<Option<String>> {
 #[napi]
 async fn web_start(data_dir: String, port: u32, token: String) -> Result<String> {
     let port = u16::try_from(port).ok().filter(|port| *port != 0).ok_or_else(|| invalid("Invalid web app port"))?;
-    if token.len() != 64 || !token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(invalid("Invalid web app token"));
-    }
+    omgui_napi::invalid_if(!omgui_napi::valid_hex_token(&token, 64), "Invalid web app token")?;
     let (_request, node) = with_node(data_dir).await?;
     node.start_web(port, &token).await.operation("Start the web app")
 }
@@ -914,18 +912,18 @@ async fn peers_open_remote_session(data_dir: String, peer: String, session: Stri
     request.reply().await
 }
 
-async fn remote_binding(lease: &Lease, screen: &str) -> Result<RemoteBinding> {
+async fn remote_binding(data_dir: String, screen: &str) -> Result<(Lease, RemoteBinding)> {
+    let lease = Lease::acquire(data_dir).await?;
     let slot = lease.state().resource::<Slot>();
     match slot.inner.lock().await.require_screen(screen)? {
-        Screen::Remote { binding, .. } => Ok(binding.clone()),
+        Screen::Remote { binding, .. } => Ok((lease, binding.clone())),
         _ => Err(Error::from_reason("No remote session is open")),
     }
 }
 
 #[napi]
 async fn peers_remote_transcript(data_dir: String, screen: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let binding = remote_binding(&lease, &screen).await?;
+    let (_lease, binding) = remote_binding(data_dir, &screen).await?;
     let dom = binding.snapshot().unwrap_or_else(|_| Dom::new());
     to_string(&(host().project)(&dom))
 }
@@ -942,16 +940,14 @@ fn require_drive(binding: &RemoteBinding) -> Result<()> {
 async fn peers_send_remote_prompt(data_dir: String, screen: String, text: String) -> Result<()> {
     let text = text.trim().to_owned();
     omgui_napi::invalid_if(text.is_empty() || text.len() > 256 * 1024, "Enter a message to send")?;
-    let lease = Lease::acquire(data_dir).await?;
-    let binding = remote_binding(&lease, &screen).await?;
+    let (_lease, binding) = remote_binding(data_dir, &screen).await?;
     require_drive(&binding)?;
     binding.send(Prompt { text, ..Default::default() }).await.operation("Send to the remote session")
 }
 
 #[napi]
 async fn peers_answer_remote_decision(data_dir: String, screen: String, decision: String, values: Vec<String>, reason: String) -> Result<()> {
-    let lease = Lease::acquire(data_dir).await?;
-    let binding = remote_binding(&lease, &screen).await?;
+    let (_lease, binding) = remote_binding(data_dir, &screen).await?;
     require_drive(&binding)?;
     let (id, reply) = binding.journal().operation("Read the remote session")?
         .with_dom(|dom| (host().decision)(dom, &decision, values, reason))?;

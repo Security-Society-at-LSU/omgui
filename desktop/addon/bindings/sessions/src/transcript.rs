@@ -48,9 +48,8 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     let live = matches!(view, View::Transcript | View::LocalChat);
     let root = dom.root();
     let latest_turn = dom.turns().next_back();
-    let mut approvals = ApprovalLookup::default();
+    let mut calls = CallLookup::default();
     let mut active_nodes = Vec::new();
-    let mut shells = LegacyShells::default();
     let mut decisions = Vec::new();
     let mut messages = Vec::new();
     let (mut turn, mut trailing) = (Vec::new(), Vec::new());
@@ -76,7 +75,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
                     if node.id == child.id || is_turn && (node.parent == child.id || dom.get(node.parent)
                         .is_some_and(|parent| parent.kind == ElementKind::Call && parent.parent == child.id))
                     {
-                        approvals.record(dom, node);
+                        calls.record(dom, node);
                     }
                     if !matches!(view, View::Agent | View::Preview) {
                         decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id), live));
@@ -87,7 +86,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
                 ElementKind::Call => Some(Row::Call(node)),
                 ElementKind::Compaction if local && !node.text.trim().is_empty() =>
                     Some(Row::Ready(row(node, "system", format!("Context compacted\n\n{}", node.text)))),
-                ElementKind::Job if !mirrors_shell_call(dom, node, &mut shells) => Some(Row::Job(node)),
+                ElementKind::Job if !calls.record_shell(dom, node) => Some(Row::Job(node)),
                 ElementKind::Ext => project_notice(node).map(Row::Ready),
                 _ => None,
             };
@@ -100,7 +99,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     merge_turn(&mut messages, &mut turn, &mut trailing);
     let messages = messages.into_iter().filter_map(|row| match row {
         Row::Message(node, role) => project_message(node, role, false),
-        Row::Call(node) => Some(project_call(dom, &approvals, node)),
+        Row::Call(node) => Some(project_call(dom, &calls, node)),
         Row::Job(node) => Some(project_job(node)),
         Row::Ready(value) => Some(value),
     });
@@ -123,7 +122,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     if !todos.is_empty() {
         view.insert("todos".into(), Value::Array(todos.into_iter().map(project_todo).collect()));
     }
-    let activity = active_nodes.into_iter().filter_map(|node| live_activity(dom, &approvals, node))
+    let activity = active_nodes.into_iter().filter_map(|node| live_activity(dom, &calls, node))
         .max_by_key(|&(priority, id, _, _)| (priority, id));
     if let Some((_, _, kind, detail)) = activity {
         let mut activity = serde_json::json!({ "kind": kind });
@@ -231,12 +230,14 @@ enum ApprovalBlock<'a> {
 }
 
 #[derive(Default)]
-struct ApprovalLookup<'a> {
+struct CallLookup<'a> {
     linked: HashMap<NodeId, (NodeId, Option<ApprovalBlock<'a>>)>,
     unlinked: HashMap<NodeId, Vec<&'a Node>>,
+    shells: HashMap<NodeId, Vec<&'a Node>>,
+    legacy: LegacyShells<'a>,
 }
 
-impl<'a> ApprovalLookup<'a> {
+impl<'a> CallLookup<'a> {
     fn record(&mut self, dom: &'a Dom, node: &'a Node) {
         let Some(root) = dom.root() else { return };
         if node.str_attr(attr::KIND) != Some(DecisionKind::Approval.into()) { return; }
@@ -285,9 +286,26 @@ impl<'a> ApprovalLookup<'a> {
             started.is_none_or(|time| time <= decision.created) && ended.is_none_or(|time| time >= decision.created)))
     }
 
+    fn record_shell(&mut self, dom: &'a Dom, job: &'a Node) -> bool {
+        if !is_shell(job) { return false; }
+        let linked = if job.int_attr(attr::CALL).is_some() { explicit_call(dom, job).is_some() }
+            else { dom.get(job.parent).is_some_and(|parent| parent.kind == ElementKind::Call) || self.legacy.mirrors_call(dom, job) };
+        if linked { self.shells.entry(job.parent).or_default().push(job); }
+        linked
+    }
+
+    fn shell_output(&self, dom: &Dom, call: &Node) -> Option<&'a str> {
+        let legacy = dom.root().and_then(|root| root.str_attr(attr::HARNESS)) == Some(HARNESS);
+        let jobs = [call.id, call.parent].into_iter().filter_map(|id| self.shells.get(&id)).flatten();
+        let job = jobs.copied().find(|job| match job.int_attr(attr::CALL) {
+            Some(owner) => u64::try_from(owner) == Ok(call.id.0),
+            None => job.parent == call.id || legacy && job.str_attr(attr::ID).is_some_and(|id| call.str_attr(attr::CALL_ID) == Some(id)),
+        })?;
+        (!job.text.is_empty()).then_some(job.text.as_str())
+    }
+
     fn shows_live_call(&self, dom: &Dom, call: &Node) -> bool {
-        self.block(call.id).is_none() && (!self.overlaps_unlinked_permission(call)
-            || shell_output(dom, call).is_some_and(|output| !output.is_empty()))
+        self.block(call.id).is_none() && (!self.overlaps_unlinked_permission(call) || self.shell_output(dom, call).is_some())
     }
 }
 
@@ -297,19 +315,19 @@ fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
 
 type LiveActivity<'a> = (u8, NodeId, &'static str, Option<&'a str>);
 
-fn live_activity<'a>(dom: &Dom, approvals: &ApprovalLookup<'_>, node: &'a Node) -> Option<LiveActivity<'a>> {
+fn live_activity<'a>(dom: &Dom, calls: &CallLookup<'_>, node: &'a Node) -> Option<LiveActivity<'a>> {
     let (priority, kind, detail) = match node.kind {
         ElementKind::Message if is_omp_retry(node) =>
             (3, "retry", Some(node.text.strip_prefix("Retrying ").unwrap_or(&node.text))),
         ElementKind::Ext if node.str_attr(attr::HARNESS) == Some("codex") && node.str_attr(attr::TYPE) == Some("retry") =>
             (3, "retry", Some(node.text.as_str())),
         ElementKind::Call if node.str_attr(attr::STATUS) == Some(CallStatus::Running.as_str())
-            && approvals.shows_live_call(dom, node) =>
+            && calls.shows_live_call(dom, node) =>
             (2, "tool", node.str_attr(attr::TOOL)),
         ElementKind::Job if node.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str()) => {
             let shell = is_shell(node);
-            if shell && (!approvals.linked.is_empty() || !approvals.unlinked.is_empty())
-                && linked_call(dom, node).is_some_and(|call| !approvals.shows_live_call(dom, call)) {
+            if shell && (!calls.linked.is_empty() || !calls.unlinked.is_empty())
+                && linked_call(dom, node).is_some_and(|call| !calls.shows_live_call(dom, call)) {
                 return None;
             }
             (2, "tool", Some(if shell { "shell" } else { "agent task" }))
@@ -562,27 +580,12 @@ fn with_preview(mut activity: Value, kind: &str, input: String, output: &str, pa
     activity
 }
 
-fn shell_output<'a>(dom: &'a Dom, call: &Node) -> Option<&'a str> {
-    let is_linked = |job: &&Node| {
-        is_shell(job) && if let Some(owner) = job.int_attr(attr::CALL) {
-            u64::try_from(owner) == Ok(call.id.0)
-        } else {
-            job.parent == call.id || (
-                dom.root().and_then(|root| root.str_attr(attr::HARNESS)) == Some("omp")
-                && job.str_attr(attr::ID).is_some_and(|id| call.str_attr(attr::CALL_ID) == Some(id))
-            )
-        }
-    };
-    dom.children_of_kind(call.id, ElementKind::Job).chain(dom.children_of_kind(call.parent, ElementKind::Job))
-        .find(is_linked).map(|job| job.text.as_str())
-}
-
 fn summary_line(text: &str) -> Option<&str> {
     text.trim().lines().next().map(str::trim_end)
 }
 
-fn project_call(dom: &Dom, approvals: &ApprovalLookup<'_>, call: &Node) -> Value {
-    let approval = approvals.block(call.id);
+fn project_call(dom: &Dom, calls: &CallLookup<'_>, call: &Node) -> Value {
+    let approval = calls.block(call.id);
     let tool = call.str_attr(attr::TOOL).unwrap_or("tool");
     let mut text = tool.to_owned();
     let title = call.str_attr(attr::TITLE).filter(|title| !title.trim().is_empty() && *title != tool);
@@ -619,9 +622,9 @@ fn project_call(dom: &Dom, approvals: &ApprovalLookup<'_>, call: &Node) -> Value
         text.push_str(&part.text);
     }
     let recorded = result.or_else(|| (!call.text.is_empty()).then_some(call.text.as_str()));
-    let overlaps_permission = approvals.overlaps_unlinked_permission(call);
+    let overlaps_permission = calls.overlaps_unlinked_permission(call);
     let job_output = (approval.is_none() && kind == "command" && (overlaps_permission || recorded.is_none_or(str::is_empty)))
-        .then(|| shell_output(dom, call)).flatten().filter(|output| !output.is_empty());
+        .then(|| calls.shell_output(dom, call)).flatten();
     let recorded_output = recorded.filter(|output| !output.is_empty()).or(job_output).unwrap_or_default();
     let uncertain = overlaps_permission && call_status != Some(CallStatus::Done)
         && job_output.is_none() && !(result.is_some() && !result_error);
@@ -692,12 +695,6 @@ fn project_call(dom: &Dom, approvals: &ApprovalLookup<'_>, call: &Node) -> Value
 }
 
 fn is_shell(node: &Node) -> bool { node.str_attr(attr::KIND).and_then(JobKind::parse) == Some(JobKind::Shell) }
-
-fn mirrors_shell_call<'a>(dom: &'a Dom, job: &Node, shells: &mut LegacyShells<'a>) -> bool {
-    if !is_shell(job) { return false }
-    if job.int_attr(attr::CALL).is_some() { return explicit_call(dom, job).is_some(); }
-    dom.get(job.parent).is_some_and(|parent| parent.kind == ElementKind::Call) || shells.mirrors_call(dom, job)
-}
 
 fn project_job(job: &Node) -> Value {
     let name = [attr::TITLE, attr::AGENT, attr::COMMAND].into_iter().find_map(|attr| job.str_attr(attr).filter(|text| !text.trim().is_empty()))

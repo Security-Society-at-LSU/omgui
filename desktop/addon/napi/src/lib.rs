@@ -31,13 +31,17 @@ pub fn invalid_if(condition: bool, message: &'static str) -> Result<()> {
     if condition { Err(invalid(message)) } else { Ok(()) }
 }
 
-pub fn validate_session_id(id: &str) -> Result<()> {
-    ((1..=128).contains(&id.len())
-        && !id.starts_with('.')
+pub fn valid_identifier(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && !id.starts_with('.')
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        && (platform::ALLOW_TRAILING_DOT || !id.ends_with('.')))
-        .then_some(())
-        .ok_or_else(|| invalid("Invalid local session id"))
+}
+
+pub fn validate_session_id(id: &str) -> Result<()> {
+    invalid_if(!valid_identifier(id) || (!platform::ALLOW_TRAILING_DOT && id.ends_with('.')), "Invalid local session id")
+}
+
+pub fn valid_hex_token(token: &str, len: usize) -> bool {
+    token.len() == len && token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 static EDITS: Mutex<()> = Mutex::new(());

@@ -174,7 +174,11 @@ struct DecisionNotice {
 
 #[napi]
 pub(crate) async fn pending_decision_notices(data_dir: String, ids: Either<Vec<String>, Null>) -> Result<String> {
-    crate::with_loaded_app(data_dir, move |app| {
+    let Some(workspace) = omgui_napi::existing(data_dir).await? else { return Ok("[]".into()) };
+    let resources = workspace.state().resource::<crate::SessionResources>();
+    let Some(app) = resources.app.get().cloned() else { return Ok("[]".into()) };
+    omgui_napi::blocking(move || {
+        let _lease = workspace;
         let mut ids = match ids {
             Either::A(ids) => ids,
             Either::B(Null) => app.bindings(),
@@ -191,7 +195,7 @@ pub(crate) async fn pending_decision_notices(data_dir: String, ids: Either<Vec<S
             }
         }
         serde_json::to_string(&notices).operation("Serialize decision notices")
-    }).await.map(|notices| notices.unwrap_or_else(|| "[]".into()))
+    }).await
 }
 
 fn project_notices(session: &str, dom: &Dom, notices: &mut Vec<DecisionNotice>) {

@@ -122,10 +122,7 @@ fn parse_group_id(raw: &str) -> Result<u64> {
 }
 
 fn validate_stop_ticket(raw: &str) -> Result<()> {
-    if raw.len() != 32 || !raw.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(invalid("Invalid workload stop confirmation"));
-    }
-    Ok(())
+    omgui_napi::invalid_if(!omgui_napi::valid_hex_token(raw, 32), "Invalid workload stop confirmation")
 }
 
 fn clean_title(dom: &Dom, session_id: &str) -> Option<String> {
