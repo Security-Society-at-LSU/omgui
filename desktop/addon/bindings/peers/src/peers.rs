@@ -970,12 +970,7 @@ async fn peers_fork_remote_session(data_dir: String, peer: String, session: Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::{response, with_workspace};
-
-    #[track_caller]
-    fn rejects(result: Result<impl std::fmt::Debug>, reason: &str) {
-        assert_eq!(result.unwrap_err().reason, reason);
-    }
+    use omgui_napi::test_host::{expect_message, expect_reason as rejects, response, with_workspace};
 
     async fn with_offline_node(run: impl AsyncFnOnce(&str, &Slot)) {
         with_workspace(async |dir| {
@@ -1043,8 +1038,7 @@ mod tests {
             let saved = response(peers_save_tailscale_settings(dir.into(), "  studio  ".into(), false).await);
             assert_eq!(saved["tailscale"]["hostname"], "studio");
             assert_eq!(saved["tailscale"]["ready"], false);
-            let error = peers_scan_tailnet(dir.into()).await.unwrap_err();
-            assert!(error.reason.contains("Tailscale discovery is off"));
+            expect_message(peers_scan_tailnet(dir.into()).await, "Tailscale discovery is off");
             assert_eq!(peers_tailscale_auth_url(dir.into()).await.unwrap(), None);
             rejects(peers_submit_tailscale_auth_key(dir.into(), "  ".into()).await, "Enter a Tailscale auth key");
             rejects(peers_tailscale_logout(dir.into()).await, "Built-in Tailscale is not selected");
@@ -1168,20 +1162,17 @@ mod tests {
         assert!(inner.require_screen("1").is_err());
         inner.open_screen(Screen::Folder(Folder::default()));
         inner.open_screen(Screen::Folder(Folder::default()));
-        assert!(inner.require_screen("02").is_err());
-        assert!(inner.require_screen("2").is_ok());
-        assert!(inner.require_screen("1").is_err());
-        assert!(inner.require_screen("").is_err());
-        assert!(inner.require_screen("2a").is_err());
+        for (id, accepted) in [("02", false), ("2", true), ("1", false), ("", false), ("2a", false)] {
+            assert_eq!(inner.require_screen(id).is_ok(), accepted, "screen {id:?}");
+        }
         inner.close_screen();
         assert!(inner.require_screen("2").is_err());
     }
 
     #[test]
     fn remaining_rounds_up_to_the_unit() {
-        assert_eq!(remaining(30_000), "30s");
-        assert_eq!(remaining(61_000), "2m");
-        assert_eq!(remaining(3_600_000), "1h");
-        assert_eq!(remaining(90_000_000), "2d");
+        for (ms, expected) in [(30_000, "30s"), (61_000, "2m"), (3_600_000, "1h"), (90_000_000, "2d")] {
+            assert_eq!(remaining(ms), expected, "{ms} ms");
+        }
     }
 }

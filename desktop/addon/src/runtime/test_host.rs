@@ -1,7 +1,7 @@
 use super::*;
 use omgui_trust::NodeIdentity;
 #[cfg(test)]
-pub use omgui_napi::test_host::{expect_message, expect_reason, response, with_workspace};
+pub use omgui_napi::test_host::{expect_invalid, expect_message, expect_reason, response, with_workspace};
 
 #[cfg(test)]
 pub async fn poll<T>(interval_ms: u64, mut condition: impl FnMut() -> Option<T>) -> T {

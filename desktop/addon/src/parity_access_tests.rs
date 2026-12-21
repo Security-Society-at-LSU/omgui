@@ -55,11 +55,12 @@ impl Fixture {
         test
     }
 
-    async fn run(name: &str, source: &str) -> Self {
+    async fn launch(name: &str, source: &str, path: &str) -> (Self, String) {
         let test = Self::lead(None, "ask").await;
         test.project_file(&format!("jams/{name}.toml"), source);
         test.invoke(&format!("jammin {name}"));
-        test
+        let worker = test.child(path, None).await;
+        (test, worker)
     }
 
     async fn start_lead(&self, harness: &str, cwd: &Path, project: Option<&str>, approval: Option<&str>, board: &str) {
@@ -471,8 +472,7 @@ async fn close_incident_worker(test: &Fixture, worker: &str, id: u32) -> (String
 
 #[tokio::test]
 async fn dead_worker_raises_an_incident() {
-    let test = Fixture::run("incident", INCIDENT_GRAPH).await;
-    let worker = test.child("worker", None).await;
+    let (test, worker) = Fixture::launch("incident", INCIDENT_GRAPH, "worker").await;
     let (id, card) = close_incident_worker(&test, &worker, 1).await;
     let run = test.record();
     assert_eq!(run.nodes[0].state, NodeState::Faulted);
@@ -515,8 +515,7 @@ async fn dead_worker_raises_an_incident() {
 #[tokio::test]
 async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
     let graph = format!("{CHAIN}\n[[node]]\nid = 'also'\nprompt = 'Concurrent step.'\noutcomes = ['ok']\nafter = ['first']\n");
-    let test = Fixture::run("control", &graph).await;
-    let first = test.child("first", None).await;
+    let (test, first) = Fixture::launch("control", &graph, "first").await;
     let id = test.record().id;
     test.control(&id, "pause");
     assert_eq!(test.record().status, RunStatus::Paused);
@@ -540,8 +539,7 @@ async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes
 
 #[tokio::test]
 async fn restart_continues_an_unfinished_run_without_replaying_finished_nodes() {
-    let mut test = Fixture::run("restart", CHAIN).await;
-    let first = test.child("first", None).await;
+    let (mut test, first) = Fixture::launch("restart", CHAIN, "first").await;
     finish(&test.app, &first, "First done").await;
     let unfinished = test.child("next", None).await;
     let before = test.record();
@@ -561,8 +559,7 @@ async fn restart_continues_an_unfinished_run_without_replaying_finished_nodes() 
 
 #[tokio::test]
 async fn finished_session_worker_is_closed() {
-    let test = Fixture::run("close-worker", CHAIN).await;
-    let worker = test.child("first", None).await;
+    let (test, worker) = Fixture::launch("close-worker", CHAIN, "first").await;
     assert!(test.app.binding(&worker).is_some());
 
     let mut events = test.app.subscribe();
@@ -580,8 +577,7 @@ async fn finished_session_worker_is_closed() {
 
 #[tokio::test]
 async fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
-    let test = Fixture::run("background", CHAIN).await;
-    let first = test.child("first", None).await;
+    let (test, first) = Fixture::launch("background", CHAIN, "first").await;
     test.app.close(ROOT, false).await.unwrap();
     assert!(test.app.binding(ROOT).is_none());
     assert_eq!(test.harness.seen().interrupts, 0, "closing the lead does not stop workers");

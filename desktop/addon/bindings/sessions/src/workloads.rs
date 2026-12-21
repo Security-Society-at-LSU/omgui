@@ -496,7 +496,7 @@ pub(crate) async fn process_manager_confirm_stop(
 mod tests {
     use super::*;
     use napi::Status;
-    use omgui_napi::test_host::with_workspace;
+    use omgui_napi::test_host::{expect_message, with_workspace};
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
     use omgui_workload::{
@@ -504,6 +504,12 @@ mod tests {
     };
 
     fn sample_pressure(state: PressureState, enforce: bool, available: bool) -> PressureStatus {
+        let readings = |some, full, headroom| PressureReadings {
+            memory_some_avg10_pct: Some(some),
+            memory_full_avg10_pct: Some(full),
+            memory_headroom_pct: Some(headroom),
+            ..PressureReadings::default()
+        };
         PressureStatus {
             state,
             enforce,
@@ -511,18 +517,8 @@ mod tests {
             sample_seq: 7,
             sampled_at_unix_ms: Some(1_700_000_000_000),
             signals: PressureSignals {
-                host: PressureReadings {
-                    memory_some_avg10_pct: Some(1.5),
-                    memory_full_avg10_pct: Some(0.25),
-                    memory_headroom_pct: Some(42.5),
-                    ..PressureReadings::default()
-                },
-                cgroup: PressureReadings {
-                    memory_some_avg10_pct: Some(2.0),
-                    memory_full_avg10_pct: Some(0.5),
-                    memory_headroom_pct: Some(60.0),
-                    ..PressureReadings::default()
-                },
+                host: readings(1.5, 0.25, 42.5),
+                cgroup: readings(2.0, 0.5, 60.0),
                 cgroup_scope: Some(PressureScope::Omgui),
             },
             thresholds: PressureThresholds::default(),
@@ -601,8 +597,7 @@ mod tests {
     #[tokio::test]
     async fn process_controls_require_valid_groups_and_a_live_workspace() {
         with_workspace(async |dir| {
-            let interrupt = process_manager_interrupt(dir.into(), "1".into()).await.unwrap_err();
-            assert!(interrupt.reason.contains("No active workspace sessions"));
+            expect_message(process_manager_interrupt(dir.into(), "1".into()).await, "No active workspace sessions");
             for error in [
                 process_manager_pause(dir.into(), "01".into()).await.unwrap_err(),
                 process_manager_resume(dir.into(), "0".into()).await.unwrap_err(),
@@ -613,8 +608,7 @@ mod tests {
             }
 
             omgui_napi::shutdown(dir.into()).await.unwrap();
-            let error = process_manager_snapshot(dir.into()).await.unwrap_err();
-            assert!(error.reason.contains("workspace has shut down"));
+            expect_message(process_manager_snapshot(dir.into()).await, "workspace has shut down");
         }).await;
     }
 
@@ -638,7 +632,7 @@ mod tests {
             let mismatch = process_manager_confirm_stop(dir.into(), group.to_string(), first.clone()).await;
             let replay = process_manager_confirm_stop(dir.into(), group.to_string(), second).await;
             for result in [mismatch, replay] {
-                assert!(result.unwrap_err().reason.contains("confirmation expired"));
+                expect_message(result, "confirmation expired");
             }
             assert_eq!(pending.stop_tickets.locked()[&(group - 1)].token, first);
         }).await;
@@ -660,7 +654,11 @@ mod tests {
         }
     }
 
-    fn report(snapshot: Snapshot, time: u64, pressure: PressureState, mut sessions: HashMap<&str, SessionMeta>) -> serde_json::Value {
+    fn report(
+        groups: Vec<Group>, total: Usage, limits: Limits,
+        time: u64, pressure: PressureState, mut sessions: HashMap<&str, SessionMeta>,
+    ) -> serde_json::Value {
+        let snapshot = Snapshot { protection: Protection::Active(limits), total, groups };
         let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
         let pressure = sample_pressure(pressure, false, pressure != PressureState::Normal);
         let report = build_report(time, 1_700_000_000_000 + time, &snapshot, pressure, None, &metadata);
@@ -670,36 +668,27 @@ mod tests {
 
     #[test]
     fn maps_snapshot_groups_labels_controls_and_sorted_order() {
-        let job = Usage {
+        let throttled = |tasks, memory, cpu| Usage {
             memory_throttles: 1,
             #[cfg(windows)]
             memory_limit_hits: 2,
-            ..usage(3, 4096, 100_000)
+            ..usage(tasks, memory, cpu)
         };
         let mut terminal = group(20, Owner::Terminal { id: 4, label: "repo".into() }, usage(1, 1024, 50_000));
         terminal.paused = true;
         let groups = vec![
-            group(30, Owner::Job("MCP: git".into()), job),
+            group(30, Owner::Job("MCP: git".into()), throttled(3, 4096, 100_000)),
             group(10, Owner::Session("s1".into()), usage(2, 8192, 500_000)),
             terminal,
         ];
-        let snapshot = Snapshot {
-            protection: Protection::Active(Limits {
-                tasks: 8192,
-                memory_high: 10_000_000,
-                memory_max: 12_000_000,
-                cpu_percent: 400,
-            }),
-            total: Usage {
-                memory_throttles: job.memory_throttles,
-                #[cfg(windows)]
-                memory_limit_hits: job.memory_limit_hits,
-                ..usage(6, 13312, 650_000)
-            },
-            groups,
+        let limits = Limits {
+            tasks: 8192,
+            memory_high: 10_000_000,
+            memory_max: 12_000_000,
+            cpu_percent: 400,
         };
         let active = session(Some("Fix parser"), GroupStatus::Working, "cargo test…");
-        let wire = report(snapshot, 2_500, PressureState::Watch, HashMap::from([("s1", active)]));
+        let wire = report(groups, throttled(6, 13312, 650_000), limits, 2_500, PressureState::Watch, HashMap::from([("s1", active)]));
         assert_eq!(wire["protection"], serde_json::json!({
             "kind": "active",
             "limits": {"tasks": 8192, "memoryHigh": 10_000_000, "memoryMax": 12_000_000, "cpuPercent": 400}
@@ -751,12 +740,7 @@ mod tests {
             ("dup", session(None, GroupStatus::Working, "Working…")),
             ("blocked", blocked),
         ]);
-        let snapshot = Snapshot {
-            protection: Protection::Active(Limits::default()),
-            total: Usage::default(),
-            groups,
-        };
-        let report = report(snapshot, 100, PressureState::Normal, sessions);
+        let report = report(groups, Usage::default(), Limits::default(), 100, PressureState::Normal, sessions);
         assert_eq!(report["groups"][0]["canInterrupt"], false);
         assert_eq!(report["groups"][0]["state"], "running");
         assert_eq!(report["groups"][2]["canInterrupt"], false);
@@ -767,10 +751,7 @@ mod tests {
     fn derives_session_title_and_activity_from_dom() {
         let sink = MemorySink::new();
         let w = DomWriter::new(&sink).at(1);
-        let root = crate::test_root(&w, "s-dom", "omp", "local");
-        let turn = w
-            .insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")
-            .unwrap();
+        let (root, turn) = crate::fixtures::turn(&w, "s-dom", "omp", "local", TurnStatus::Running);
         w.insert(
             turn,
             ElementKind::Message,
@@ -790,22 +771,17 @@ mod tests {
                 "",
             )
             .unwrap();
-        assert_eq!(
-            sink.with_dom(|dom| clean_title(dom, "s-dom")),
-            Some("Investigate memory pressure".into())
-        );
-        assert_eq!(
-            sink.with_dom(dom_activity),
-            Some((GroupStatus::Working, "cargo check…".into()))
-        );
+        let title = || sink.with_dom(|dom| clean_title(dom, "s-dom"));
+        let expect_activity = |status, detail: &str| {
+            assert_eq!(sink.with_dom(dom_activity), Some((status, detail.to_owned())), "{status:?}");
+        };
+        assert_eq!(title(), Some("Investigate memory pressure".into()));
+        expect_activity(GroupStatus::Working, "cargo check…");
         w.set(root, attr::TITLE, " s-dom ").unwrap();
-        assert_eq!(sink.with_dom(|dom| clean_title(dom, "s-dom")), None);
+        assert_eq!(title(), None);
         w.set(call, attr::STATUS, CallStatus::Done).unwrap();
         w.set(turn, attr::STATUS, TurnStatus::Waiting).unwrap();
-        assert_eq!(
-            sink.with_dom(dom_activity),
-            Some((GroupStatus::Waiting, "Waiting for input".into()))
-        );
+        expect_activity(GroupStatus::Waiting, "Waiting for input");
         w.set(turn, attr::STATUS, TurnStatus::Done).unwrap();
         assert_eq!(sink.with_dom(dom_activity), None);
     }

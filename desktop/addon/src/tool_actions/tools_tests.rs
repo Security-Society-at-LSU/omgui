@@ -1,6 +1,6 @@
 use super::*;
 use omgui_trust::{GrantId, PublicKey, Scope};
-use crate::runtime::test_host::{expect_reason, response, with_local, with_workspace};
+use crate::runtime::test_host::{expect_invalid, expect_reason, response, with_local, with_workspace};
 use serde_json::json;
 
 #[tokio::test]
@@ -14,8 +14,7 @@ async fn tool_edits_are_atomic_and_visible_in_the_next_snapshot() {
             row["enabled"].as_bool().unwrap()
         };
         let batch = json!([tool, {"server": "", "tool": ""}]);
-        let error = tools_set_enabled(dir.into(), String::new(), batch.to_string(), false).await.unwrap_err();
-        assert_eq!(error.status, napi::Status::InvalidArg);
+        expect_invalid(tools_set_enabled(dir.into(), String::new(), batch.to_string(), false).await);
         assert!(enabled().await, "the valid prefix of a rejected batch must not be applied");
 
         for expected in [false, true] {

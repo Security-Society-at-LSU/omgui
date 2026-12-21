@@ -384,7 +384,7 @@ mod tests {
     use omgui_core_api::writer::DomWriter;
     use super::*;
     use omgui_core_api::{Draft, ElementKind};
-    use crate::runtime::test_host::{response, session_root, with_workspace};
+    use crate::runtime::test_host::{expect_invalid, expect_reason, response, session_root, with_workspace};
 
     #[tokio::test]
     async fn reading_snapshots_does_not_initialize_missing_session_storage() {
@@ -395,7 +395,7 @@ mod tests {
                 session_tree(dir.into(), "missing".into()).await,
                 session_btw(dir.into(), "missing".into()).await,
             ] {
-                assert_eq!(read.unwrap_err().reason, "Session missing doesn't exist");
+                expect_reason(read, "Session missing doesn't exist");
             }
             assert!(!Path::new(dir).join("sessions").exists());
         }).await;
@@ -410,8 +410,7 @@ mod tests {
             let root = w.commit(session_root("shared", "omp", "local", 1, [])).unwrap();
             w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
             let peer = "peer:peer-a:shared";
-            let err = session_timeline(dir.into(), peer.to_owned(), None).await.unwrap_err();
-            assert_eq!(err.status, napi::Status::InvalidArg);
+            expect_invalid(session_timeline(dir.into(), peer.to_owned(), None).await);
             let response = response(session_timeline(dir.into(), "shared".into(), None).await);
             assert_eq!(response["rows"][0]["kind"], "turn");
             assert_eq!(response["harness"], "omp");

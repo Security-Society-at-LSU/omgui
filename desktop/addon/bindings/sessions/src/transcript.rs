@@ -754,13 +754,13 @@ mod tests {
 
     fn session_fixture(harness: &str) -> (MemorySink, NodeId) {
         let sink = MemorySink::new();
-        let root = crate::test_root(&DomWriter::new(&sink).at(1), "local", harness, "fixture");
+        let root = crate::fixtures::session(&DomWriter::new(&sink).at(1), "local", harness, "fixture");
         (sink, root)
     }
 
     fn turn_fixture(harness: &str, status: TurnStatus) -> (MemorySink, NodeId, NodeId) {
-        let (sink, root) = session_fixture(harness);
-        let turn = DomWriter::new(&sink).at(1).insert(root, ElementKind::Turn, [(attr::STATUS, status)], "").unwrap();
+        let sink = MemorySink::new();
+        let (root, turn) = crate::fixtures::turn(&DomWriter::new(&sink).at(1), "local", harness, "fixture", status);
         (sink, root, turn)
     }
 
@@ -1051,6 +1051,13 @@ mod tests {
         })
     }
 
+    fn rejected_bash() -> Value {
+        json!({
+            "type":"tool_execution_end","toolCallId":"cmd","isError":true,
+            "result":{"content":[{"type":"text","text":"The tool call was rejected."}]}
+        })
+    }
+
     fn executed_command(command: &str, status: &str, output: &str, start: i64, duration: Option<i64>) -> Value {
         json!({
             "kind":"command","label":format!("Ran {command}"),"status":status,"durationMs":duration,
@@ -1062,6 +1069,10 @@ mod tests {
         tool_block(index, "toolcall_start", json!({
             "block":{"id":id,"name":name,"arguments":{},"type":"toolCall"}
         }))
+    }
+
+    fn tool_delta(index: u32, text: &str) -> Value {
+        tool_block(index, "toolcall_delta", json!({"delta":text}))
     }
 
     fn tool_block(index: u32, kind: &str, fields: Value) -> Value {
@@ -1141,10 +1152,7 @@ mod tests {
             assert!(detail.ends_with(format!("Denied by {display} — not run").as_str()));
             assert!(!detail.contains(OWNER_NODE));
 
-            let settled = omp_frame(&sink, &mut mapper, 450, json!({
-                "type":"tool_execution_end","toolCallId":"cmd","isError":true,
-                "result":{"content":[{"type":"text","text":"The tool call was rejected."}]}
-            }));
+            let settled = omp_frame(&sink, &mut mapper, 450, rejected_bash());
             assert_eq!(settled["messages"], denied["messages"]);
         }
     }
@@ -1212,10 +1220,7 @@ mod tests {
             assert_eq!(waiting["messages"][index]["activity"], unstarted_command(command, "pending"));
         }
         answer_omp_approval(&sink, &mut mapper, &waiting, answer::DENY, "reviewer");
-        let failed = omp_frame(&sink, &mut mapper, 250, json!({
-            "type":"tool_execution_end","toolCallId":"cmd","isError":true,
-            "result":{"content":[{"type":"text","text":"The tool call was rejected."}]}
-        }));
+        let failed = omp_frame(&sink, &mut mapper, 250, rejected_bash());
         assert_eq!(failed["messages"][1]["activity"], unstarted_command("pwd", "error"));
         assert!(!failed["messages"][1]["text"].as_str().unwrap().contains("reviewer"));
         let ran = omp_frame(&sink, &mut mapper, 400, partial_output("confirmed", "bash", "/work\n"));
@@ -1242,9 +1247,7 @@ mod tests {
         let (sink, mut mapper) = omp_preview_fixture();
         omp_bash_approval(&sink, &mut mapper);
         omp_frame(&sink, &mut mapper, 130, pending_tool(0, "unfinished", "bash"));
-        let pending = omp_frame(&sink, &mut mapper, 140, tool_block(0, "toolcall_delta", json!({
-            "delta":"{\"command\":\"p"
-        })));
+        let pending = omp_frame(&sink, &mut mapper, 140, tool_delta(0, "{\"command\":\"p"));
         assert_eq!(pending["messages"][1]["activity"], unstarted_command("p", "pending"));
 
         let cancelled = omp_frame(&sink, &mut mapper, 150, json!({
@@ -1263,14 +1266,12 @@ mod tests {
         frame(10, tool_block(0, "toolcall_start", json!({
             "partial":{"content":[{"id":"write","name":"write","arguments":{},"type":"toolCall"}]}
         })));
-        let pending = frame(20, tool_block(0, "toolcall_delta", json!({
-            "delta":r#"{"path":"notes.txt","content":"draft\uD83D"#
-        })));
+        let pending = frame(20, tool_delta(0, r#"{"path":"notes.txt","content":"draft\uD83D"#));
         assert_eq!(pending["messages"][0]["activity"], json!({
             "kind":"file","label":"Wrote notes.txt","status":"pending","durationMs":null,
             "preview":{"kind":"write","input":"draft","output":"","path":"notes.txt"}
         }));
-        let next = frame(30, tool_block(0, "toolcall_delta", json!({"delta":r#"\uDE80\nrow"#})));
+        let next = frame(30, tool_delta(0, r#"\uDE80\nrow"#));
         assert_eq!(next["messages"][0]["activity"]["preview"]["input"], "draft🚀\nrow");
         let finalized = frame(40, tool_block(0, "toolcall_end", json!({
             "toolCall":{"id":"write","name":"write","arguments":{"path":"notes.txt","content":"ready 🚀\n"},"type":"toolCall"}
@@ -1296,7 +1297,7 @@ mod tests {
             "block":{"id":"edit","name":"edit","arguments":{},"type":"toolCall","customWireName":"apply_patch"}
         })));
         let input = "[notes.txt#ABCD]\nPUT 1.=1:\n+new\n";
-        frame(20, tool_block(0, "toolcall_delta", json!({"delta":input})));
+        frame(20, tool_delta(0, input));
         let updating = frame(25, json!({"type":"tool_stream_update","toolCallId":"edit","toolName":"edit",
             "update":{"streaming":true,"files":[{"path":"notes.txt","diff":"-old\n+new"}]}
         }));
@@ -1313,7 +1314,7 @@ mod tests {
         assert_eq!(result["messages"][0]["activity"]["preview"]["output"], "@@ -1 +1 @@\n-old\n+new");
         assert!(result["messages"][0]["text"].as_str().unwrap().contains("Patched notes.txt"));
         frame(60, pending_tool(1, "second", "edit"));
-        frame(70, tool_block(1, "toolcall_delta", json!({"delta":r#""+different\nline"#})));
+        frame(70, tool_delta(1, r#""+different\nline"#));
         let stopped = frame(80, json!({"type":"prompt_result","agentInvoked":true,"status":"aborted"}));
         assert_eq!(stopped["messages"][1]["activity"]["status"], "cancelled");
         assert_eq!(stopped["messages"][1]["activity"]["durationMs"], Value::Null);

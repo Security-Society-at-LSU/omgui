@@ -26,6 +26,12 @@ pub fn response(result: napi::Result<String>) -> Value {
 }
 
 #[track_caller]
+pub fn expect_invalid<T: std::fmt::Debug>(result: napi::Result<T>) {
+    let error = result.unwrap_err();
+    assert_eq!(error.status, napi::Status::InvalidArg, "{error}");
+}
+
+#[track_caller]
 pub fn expect_message<T: std::fmt::Debug>(result: napi::Result<T>, message: &str) {
     let error = result.unwrap_err();
     assert!(error.reason.contains(message), "expected {message:?} in {error}");

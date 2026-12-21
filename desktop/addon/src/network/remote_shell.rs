@@ -306,7 +306,7 @@ async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{expect_message, response, with_local};
+    use crate::runtime::test_host::{expect_invalid, expect_message, response, with_local};
 
     #[tokio::test]
     async fn a_reattached_tile_can_finish_reading_and_dismiss_an_exited_shell() {
@@ -333,10 +333,9 @@ mod tests {
             assert_eq!(page["output"], "last é\n");
             assert_eq!(page["cursor"], 14);
             assert_eq!(page["truncated"], false);
-            assert_eq!(remote_shell_read(dir.into(), id.into(), -1).await.unwrap_err().status, napi::Status::InvalidArg);
+            expect_invalid(remote_shell_read(dir.into(), id.into(), -1).await);
             expect_message(remote_shell_write(dir.into(), id.into(), "input\r".into()).await, "isn't connected");
-            let error = remote_shell_write(dir.into(), id.into(), "é".repeat(MAX_INPUT / 2 + 1)).await.unwrap_err();
-            assert_eq!(error.status, napi::Status::InvalidArg);
+            expect_invalid(remote_shell_write(dir.into(), id.into(), "é".repeat(MAX_INPUT / 2 + 1)).await);
 
             remote_shell_close(dir.into(), id.into()).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), stop.closed()).await.expect("shell reader was cancelled");

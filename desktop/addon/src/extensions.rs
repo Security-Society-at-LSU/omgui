@@ -173,15 +173,14 @@ pub(crate) async fn extension_frame_action(data_dir: String, id: String, tile: S
 mod tests {
     use super::*;
     use serde_json::json;
-    use crate::runtime::test_host::{response, with_local, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, with_local, with_workspace};
 
     #[tokio::test]
     async fn bundled_enablement_is_persisted_and_builtin_tiles_cannot_receive_frame_actions() {
         with_local(async |dir, _| {
             let list = async || response(extension_list(dir.into(), vec!["jam".into()]).await);
             assert_eq!(list().await[0]["enabled"], true);
-            let denied = extension_frame_action(dir.into(), "jam".into(), "jam".into(), "jamLibrary".into(), "{}".into()).await.unwrap_err();
-            assert!(denied.reason.contains("Undeclared frame action"));
+            expect_message(extension_frame_action(dir.into(), "jam".into(), "jam".into(), "jamLibrary".into(), "{}".into()).await, "Undeclared frame action");
             for enabled in [false, true] {
                 extension_set_enabled(dir.into(), "jam".into(), enabled).await.unwrap();
                 assert_eq!(list().await[0]["enabled"], enabled);

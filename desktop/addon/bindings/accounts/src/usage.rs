@@ -169,16 +169,14 @@ pub(crate) async fn usage_redeem_reset(data_dir: String, target: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::{expect_reason, response, with_workspace};
+    use omgui_napi::test_host::{expect_invalid, expect_reason, response, with_workspace};
 
     #[tokio::test]
     async fn usage_requests_validate_before_consulting_the_configured_program() {
         with_workspace(async |dir| {
             std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
-            let invalid = usage_report(dir.into(), "cached".into()).await.unwrap_err();
-            assert_eq!(invalid.status, Status::InvalidArg);
-            let invalid = usage_redeem_reset(dir.into(), "example/0".into()).await.unwrap_err();
-            assert_eq!(invalid.status, Status::InvalidArg);
+            expect_invalid(usage_report(dir.into(), "cached".into()).await);
+            expect_invalid(usage_redeem_reset(dir.into(), "example/0".into()).await);
 
             let message = "Could not read the workspace configuration.";
             for mode in ["live", "history"] {

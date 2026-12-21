@@ -1,5 +1,5 @@
 use super::*;
-use omgui_napi::test_host::{response, with_workspace};
+use omgui_napi::test_host::{expect_invalid, expect_message, response, with_workspace};
 use omgui_surfaces::docs::Fonts;
 use serde_json::{Value, json};
 
@@ -224,12 +224,9 @@ async fn unavailable_browser_and_invalid_desktop_requests_leave_the_tile_unchang
         let before = tile_snapshot(dir, None).await;
         assert!(before["browser"].is_null());
         assert_eq!(before["capture"], "screencast");
-        let capture = surfaces_set_capture(dir.into(), "virtualDisplay".into()).await.unwrap_err();
-        assert!(capture.reason.contains(before["virtualDisplayUnavailable"].as_str().unwrap()));
-        let address = surfaces_open_url(dir.into(), None, "file:///private".into()).await.unwrap_err();
-        assert_eq!(address.status, napi::Status::InvalidArg);
-        let browser = surfaces_open_url(dir.into(), None, "https://example.invalid".into()).await.unwrap_err();
-        assert!(browser.reason.contains("no Chrome or Chromium"));
+        expect_message(surfaces_set_capture(dir.into(), "virtualDisplay".into()).await, before["virtualDisplayUnavailable"].as_str().unwrap());
+        expect_invalid(surfaces_open_url(dir.into(), None, "file:///private".into()).await);
+        expect_message(surfaces_open_url(dir.into(), None, "https://example.invalid".into()).await, "no Chrome or Chromium");
         let desktop = surfaces_connect(dir.into(), None, "missing port".into(), None).await.unwrap_err();
         assert_eq!(desktop.status, napi::Status::InvalidArg);
         assert!(desktop.reason.contains("host:port"));
@@ -271,8 +268,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         let frame = surfaces_frame(dir.into(), owner.clone(), uri.into(), None, None).await;
         assert!(matches!(frame, Err(error) if error.reason.contains("no live picture")));
         let input = r#"{"kind":"text","text":"edit"}"#;
-        let error = surfaces_input(dir.into(), owner.clone(), uri.into(), input.into()).await.unwrap_err();
-        assert!(error.reason.contains("no live picture"));
+        expect_message(surfaces_input(dir.into(), owner.clone(), uri.into(), input.into()).await, "no live picture");
         let doc = response(surfaces_document(dir.into(), owner.clone(), uri.into()).await);
         assert_eq!(doc, json!({"version":0, "format":"png", "pages":[{"width":3.0, "height":2.0, "links":[]}]}));
         let local = surfaces.hub.document(&opened.info.uri).unwrap();

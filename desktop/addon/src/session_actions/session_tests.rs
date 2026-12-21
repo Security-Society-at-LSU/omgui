@@ -3,7 +3,7 @@ use omgui_node_sessions::transcript;
 use crate::runtime::AppHandle;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 use crate::maintenance::updates;
-use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
+use crate::runtime::test_host::{expect_invalid, expect_message, local_app, response, with_workspace};
 use crate::session_actions::session_activity::*;
 use crate::session_actions::session_controls::{session_controls, session_controls_set};
 use omgui_harness_api::{Capabilities, ModelSwitch};
@@ -65,8 +65,7 @@ async fn selected_harness_and_model_survive_reopening_the_session() {
             .models(&[("local/model", &[])]);
         app.register_adapter(Arc::new(adapter.clone()), &[]);
         harnesses_set_default(dir.into(), "codex".into()).await.unwrap();
-        let invalid = harnesses_set_executable(dir.into(), "codex".into(), Some(dir.into())).await.unwrap_err();
-        assert_eq!(invalid.status, Status::InvalidArg);
+        expect_invalid(harnesses_set_executable(dir.into(), "codex".into(), Some(dir.into())).await);
         assert_eq!(response(harnesses_overview(dir.into()).await)["defaultId"], "codex");
         let picker = response(harnesses(dir.into(), None).await);
         assert_eq!(picker[0]["id"], "codex");
@@ -171,11 +170,11 @@ async fn turn_ids_cannot_be_used_as_job_handles_or_malformed_branch_points() {
         expect_message(session_agent_transcript(dir.into(), id.clone(), turn.to_string()).await, "Subagent job not found");
         expect_message(session_agent_transcript_preview(dir.into(), id.clone(), turn.to_string()).await,
             "Subagent job not found");
-        assert_eq!(session_agent_transcript_preview(dir.into(), id.clone(), format!("0{turn}")).await.unwrap_err().status, Status::InvalidArg);
+        expect_invalid(session_agent_transcript_preview(dir.into(), id.clone(), format!("0{turn}")).await);
         expect_message(session_agent_detach(dir.into(), id.clone(), turn.to_string()).await, "Subagent not found");
         let bad = format!("0{turn}");
-        assert_eq!(session_tree_fork(dir.into(), id.clone(), bad.clone()).await.unwrap_err().status, Status::InvalidArg);
-        assert_eq!(session_tree_rewind(dir.into(), id.clone(), bad).await.unwrap_err().status, Status::InvalidArg);
+        expect_invalid(session_tree_fork(dir.into(), id.clone(), bad.clone()).await);
+        expect_invalid(session_tree_rewind(dir.into(), id.clone(), bad).await);
         assert_eq!(response(session_tree(dir.into(), id.clone()).await), tree);
 
         let writer = app.library().live(&id).unwrap().writer;

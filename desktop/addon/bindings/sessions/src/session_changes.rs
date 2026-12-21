@@ -332,8 +332,7 @@ mod tests {
         let library = library(dir.path());
         let writer = library.create("s").unwrap().writer;
         let w = DomWriter::new(&*writer).at(1);
-        let root = crate::test_root(&w, "s", "omp", "fixture");
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
+        let (_, turn) = crate::fixtures::turn(&w, "s", "omp", "fixture", TurnStatus::Running);
         let feed = Feed::new();
         let start = || feed.subscribe(&library, "s", true).unwrap().1;
         let refresh = async |before, previous: &Value| {
@@ -408,8 +407,7 @@ mod tests {
         let start = |id: &str| {
             let writer = library.create(id).unwrap().writer;
             let w = DomWriter::new(&*writer).at(1);
-            let root = crate::test_root(&w, id, "omp", "fixture");
-            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
+            let (_, turn) = crate::fixtures::turn(&w, id, "omp", "fixture", TurnStatus::Running);
             let (snapshot, token) = feed.subscribe(&library, id, true).unwrap();
             let message = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::STATUS, "streaming")], id).unwrap();
             (writer, message, token, snapshot.seq())

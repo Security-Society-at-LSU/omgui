@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use napi::{Error, Result};
-#[cfg(test)]
-use napi::Status;
 use napi_derive::napi;
 use omgui_app::Application;
 use omgui_harness_api::SessionState;
@@ -918,7 +916,7 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
+    use crate::runtime::test_host::{expect_invalid, expect_message, response, session_root, with_local, with_workspace};
 
     fn insert_session(
         app: &Application, cwd: &Path, id: &str, recorded_id: &str, node: &str, access: Option<&str>,
@@ -1162,7 +1160,7 @@ mod tests {
             for (field, value) in [("unknown", json!(true)), ("width", json!(0))] {
                 let mut invalid = layout.clone();
                 invalid["windows"][0][field] = value;
-                assert_eq!(profiles_save_layout(dir.into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
+                expect_invalid(profiles_save_layout(dir.into(), invalid.to_string()).await);
             }
 
             let path = Path::new(dir).join("desk.omgui-profile");

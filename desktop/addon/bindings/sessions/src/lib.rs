@@ -32,13 +32,6 @@ fn recorded_attachment(library: &Library, session: &str, references: impl Fn(&No
     }).ok()
 }
 
-#[cfg(test)]
-fn test_root(writer: &omgui_core_api::writer::DomWriter<'_>, id: &str, harness: &str, node: &str) -> omgui_core_api::NodeId {
-    writer.insert(omgui_core_api::DOCUMENT, omgui_core_api::ElementKind::Session, [
-        (attr::ID, omgui_core_api::Value::from(id)), (attr::HARNESS, harness.into()), (attr::NODE, node.into()), (attr::CREATED, 1i64.into()),
-    ], "").unwrap()
-}
-
 pub type SessionHandle = Arc<dyn omgui_session::services::Sessions>;
 type OpenHistory = fn(&workspace::Lease) -> Result<Option<SessionHandle>>;
 static OPEN_HISTORY: OnceLock<OpenHistory> = OnceLock::new();
@@ -231,7 +224,19 @@ mod startup_tests {
 mod fixtures {
     use super::*;
     use omgui_core::DomEdit;
-    use omgui_core_api::{ElementKind, NodeId, Value};
+    use omgui_core_api::{ElementKind, NodeId, TurnStatus, Value, writer::DomWriter};
+
+    pub fn session(writer: &DomWriter<'_>, id: &str, harness: &str, origin: &str) -> NodeId {
+        writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+            (attr::ID, Value::from(id)), (attr::HARNESS, harness.into()), (attr::NODE, origin.into()), (attr::CREATED, 1i64.into()),
+        ], "").unwrap()
+    }
+
+    pub fn turn(writer: &DomWriter<'_>, id: &str, harness: &str, origin: &str, status: TurnStatus) -> (NodeId, NodeId) {
+        let root = session(writer, id, harness, origin);
+        let turn = writer.insert(root, ElementKind::Turn, [(attr::STATUS, status)], "").unwrap();
+        (root, turn)
+    }
 
     pub fn node(id: u64, parent: u64, kind: ElementKind, children: &[u64], attrs: &[(&str, Value)]) -> Node {
         Node {

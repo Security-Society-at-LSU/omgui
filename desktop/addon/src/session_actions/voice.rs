@@ -377,7 +377,7 @@ fn collect(events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceSta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{expect_message, with_local};
+    use crate::runtime::test_host::{expect_invalid, expect_message, with_local};
     use serde_json::{Value, json};
 
     #[tokio::test]
@@ -386,8 +386,7 @@ mod tests {
             let session = "missing";
             let token = "0123456789abcdef0123456789abcdef";
             assert!(!voice_available(dir.into(), session.into()).await.unwrap());
-            let invalid = voice_start(dir.into(), session.into(), token[..31].into(), None).await.unwrap_err();
-            assert_eq!(invalid.status, Status::InvalidArg);
+            expect_invalid(voice_start(dir.into(), session.into(), token[..31].into(), None).await);
             voice_start(dir.into(), session.into(), token.into(), None).await.unwrap();
             let capture = capture_for(Path::new(dir), session, token).unwrap();
             let mut control = capture.control.subscribe();
