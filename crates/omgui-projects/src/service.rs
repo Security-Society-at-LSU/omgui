@@ -47,14 +47,6 @@ fn session_row(info: &ProjectMember, dom: &Dom) -> SessionRow {
 pub const LINKS_DIR: &str = ".omgui";
 const GITIGNORE: &str = ".gitignore";
 
-fn links(project: &str, folder: &Path, dirs: BTreeSet<&Path>) {
-    if folder.is_dir()
-        && let Err(error) = sync_links(folder, dirs)
-    {
-        tracing::warn!(project, folder = %folder.display(), %error, "can't update the .omgui links");
-    }
-}
-
 fn sync_links(folder: &Path, mut wanted: BTreeSet<&Path>) -> std::io::Result<()> {
     let links = folder.join(LINKS_DIR);
     wanted.retain(|dir| *dir != folder && dir.is_dir());
@@ -132,6 +124,14 @@ impl ProjectService {
         self.rebuild.as_ref().is_some_and(|rebuild| rebuild.send(session.to_owned()).is_ok())
     }
 
+    fn update_links(&self, project: &str, folder: Option<&Path>, dirs: BTreeSet<&Path>) {
+        if self.manage_links && let Some(folder) = folder.filter(|p| p.is_dir())
+            && let Err(error) = sync_links(folder, dirs)
+        {
+            tracing::warn!(project, folder = %folder.display(), %error, "can't update the .omgui links");
+        }
+    }
+
     pub fn projects(&self) -> Result<Vec<ProjectSummary>> {
         #[derive(Default)]
         struct Project<'a> {
@@ -151,16 +151,15 @@ impl ProjectService {
             let project = projects.entry(info.project.trim()).or_insert_with(|| Project { last_active: info.last_active, ..Project::default() });
             project.sessions += 1;
             project.last_active = project.last_active.max(info.last_active);
-            if let Some(dir) = info.cwd.as_deref() {
-                if project.folder.is_some() {
-                    if self.manage_links { project.dirs.insert(Path::new(dir)); }
-                } else if project.cwd.is_none_or(|(at, _)| info.last_active >= at) {
-                    project.cwd = Some((info.last_active, dir));
-                }
+            let Some(dir) = info.cwd.as_deref() else { continue };
+            match &project.folder {
+                Some(_) if self.manage_links => { project.dirs.insert(Path::new(dir)); }
+                None if project.cwd.is_none_or(|(at, _)| info.last_active >= at) => project.cwd = Some((info.last_active, dir)),
+                _ => {}
             }
         }
         let mut projects: Vec<_> = projects.into_iter().map(|(name, Project { folder, dirs, sessions, last_active, cwd })| {
-            if self.manage_links && let Some(folder) = &folder { links(name, folder, dirs); }
+            self.update_links(name, folder.as_deref(), dirs);
             let cwd = folder.map(|dir| dir.to_string_lossy().into_owned()).or_else(|| cwd.map(|(_, dir)| dir.to_owned()));
             ProjectSummary { name: name.to_owned(), cwd, sessions, last_active }
         }).collect();
@@ -196,17 +195,12 @@ impl ProjectService {
             return Ok(());
         }
 
-        let mut attempted = 0;
-        let result = (|| {
-            for member in &members {
-                let id = &member.id;
-                attempted += 1;
-                self.sessions.commit(id, Draft::set(member.root, attr::PROJECT, to))
-                    .with_context(|| format!("can't rename the project of session {id}"))?;
-            }
-            files.apply()
-        })();
-        if let Err(mut error) = result {
+        let mut pending = members.iter();
+        pending.try_for_each(|member| {
+            self.sessions.commit(&member.id, Draft::set(member.root, attr::PROJECT, to))
+                .with_context(|| format!("can't rename the project of session {}", member.id)).map(drop)
+        }).and_then(|()| files.apply()).map_err(|mut error| {
+            let attempted = members.len() - pending.len();
             for member in members[..attempted].iter().rev() {
                 let id = &member.id;
                 let restored = require_session(&self.sessions, id).and_then(|dom| {
@@ -217,9 +211,8 @@ impl ProjectService {
                     error.message.push_str(&format!("; can't restore the project of session {id}: {rollback}"));
                 }
             }
-            return Err(error);
-        }
-        Ok(())
+            error
+        })
     }
 
     pub fn set_folder(&self, project: &str, folder: PathBuf) -> Result<PathBuf> {
@@ -232,9 +225,7 @@ impl ProjectService {
         let old = settings.folder.replace(folder.clone());
         self.settings.save(project, &settings)?;
         drop(write);
-        if self.manage_links && let Some(old) = old {
-            links(project, &old, BTreeSet::new());
-        }
+        self.update_links(project, old.as_deref(), BTreeSet::new());
         Ok(folder)
     }
 
@@ -250,9 +241,7 @@ impl ProjectService {
             self.sessions.commit(&info.id, Draft::clear(info.root, attr::PROJECT))?;
         }
         self.settings.remove(files)?;
-        if let Some(folder) = folder {
-            links(project, &folder, BTreeSet::new());
-        }
+        self.update_links(project, folder.as_deref(), BTreeSet::new());
         Ok(moved)
     }
 

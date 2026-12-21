@@ -157,10 +157,9 @@ impl ReviewWindow {
             _ => return,
         };
         let Some(node) = dom.get(id) else { return };
-        if node.kind == ElementKind::Decision {
-            if id > self.last_card && is_app_plan(dom, id) { self.last_card = id; }
-            if !status || !node.is_waiting_approval() { return; }
-        } else if node.kind == ElementKind::Turn && status {
+        if node.kind == ElementKind::Decision && id > self.last_card && is_app_plan(dom, id) { self.last_card = id; }
+        if !status { return; }
+        if node.kind == ElementKind::Turn {
             if let Some(&seq) = self.ranks.get(&id) {
                 let rank = (seq, Reverse(id));
                 if node.is_done_turn() && self.includes(id) {
@@ -170,16 +169,21 @@ impl ReviewWindow {
                 }
             }
             if !matches!(&patch.op, Op::Set { value: Some(Value::Str(status)), .. } if status == TurnStatus::Done.as_str()) { return; }
-        } else {
+        } else if !node.is_waiting_approval() {
             return;
         }
         self.interval_start = patch.seq.saturating_add(1);
     }
 
-    fn update_membership(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
+    fn committed(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
+        self.usable.take();
+        self.reconsider = false;
         let previous = self.last_card;
+        let (mut card_touched, mut review_recorded) = (false, false);
         let mut events = events.iter().peekable();
         for patch in patches {
+            card_touched |= patch.node == previous;
+            review_recorded |= matches!(&patch.op, Op::Set { name, .. } if name == attr::PLAN_REVIEWED);
             let since = self.interval_start;
             self.observe_patch(dom, patch);
             if let Some(&(seq, turn)) = events.next_if(|(seq, _)| *seq == patch.seq)
@@ -188,23 +192,17 @@ impl ReviewWindow {
                 self.offer(turn, seq, since);
             }
         }
-        if patches.iter().any(|patch| matches!(&patch.op, Op::Set { name, .. } if name == attr::PLAN_REVIEWED)) {
+        if review_recorded {
             self.last_card = self.last_card.max(recorded_review(dom));
         }
         if self.last_card != previous {
             self.ranks.retain(|turn, _| *turn > self.last_card);
             self.candidates.retain(|&(_, Reverse(turn)), _| turn > self.last_card);
-        } else if patches.iter().any(|patch| patch.node == self.last_card)
+        } else if card_touched
             && !dom.get(self.last_card).is_some_and(Node::is_waiting_decision)
         {
             self.reconsider = !self.candidates.is_empty();
         }
-    }
-
-    fn committed(&mut self, dom: &Dom, patches: &[Patch], events: &[(u64, NodeId)]) {
-        self.usable.take();
-        self.reconsider = false;
-        self.update_membership(dom, patches, events);
         if plan_root(dom).is_none() {
             self.interval_start = dom.seq().saturating_add(1);
             self.ranks.clear();
@@ -383,15 +381,12 @@ pub async fn answer_plan(session: &dyn HarnessSession, dom: &Dom, sink: &dyn Pat
         Verdict::Reject(feedback) => (answer::REJECT, Some(feedback.as_str())),
     };
     DomWriter::new(sink).answer(decision, vec![Value::from(value)], by, reason)?;
-    let plan = match verdict {
-        Verdict::Reject(feedback) => {
-            let step = insert_step(sink, root, REVISE_STEP)?;
-            let prompt = wrap_prompt(&format!("The user rejected the plan. Feedback: {feedback}\nRevise the plan."));
-            return Ok(Outcome::Revise { prompt, step });
-        }
-        Verdict::Edit(edited) => edited,
-        Verdict::Approve => dom.get(decision).map(|d| d.text.clone()).unwrap_or_default(),
-    };
+    if let Verdict::Reject(feedback) = &verdict {
+        let step = insert_step(sink, root, REVISE_STEP)?;
+        let prompt = wrap_prompt(&format!("The user rejected the plan. Feedback: {feedback}\nRevise the plan."));
+        return Ok(Outcome::Revise { prompt, step });
+    }
+    let plan = reason.or_else(|| dom.get(decision).map(|d| d.text.as_str())).unwrap_or_default();
     if let Err(error) = session.set_mode(SessionMode::Normal).await && error.code != Errc::Unsupported {
         return Err(error);
     }

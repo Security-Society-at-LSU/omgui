@@ -203,9 +203,8 @@ fn notice_detail(kind: &str, raw: &str) -> Option<String> {
 
 fn nesting(dom: &Dom, node: &Node, chat: &mut Option<NodeId>) -> (Option<String>, Vec<String>) {
     let mut ids = Vec::new();
-    if node.kind == E::Turn { return (None, ids); }
     let mut record = node;
-    while let Some(parent) = dom.get(record.parent) {
+    while !matches!(record.kind, E::Turn | E::Session) && let Some(parent) = dom.get(record.parent) {
         let next = match (record.kind, parent.kind) {
             (E::Job | E::Decision, E::Turn | E::Session) => linked_call(dom, record).filter(|call| {
                 call.id.0 != 0 && match parent.kind {
@@ -218,20 +217,13 @@ fn nesting(dom: &Dom, node: &Node, chat: &mut Option<NodeId>) -> (Option<String>
         if record.id == node.id && node.kind == E::Decision && next.kind == E::Call && direct(dom, next) {
             *chat = Some(next.id);
         }
-        match next.kind {
-            E::Session => break,
-            E::Turn => {
-                let turn = next.id.to_string();
-                ids.push(turn.clone());
-                return (Some(turn), ids);
-            }
-            E::Call | E::Job | E::Decision => ids.push(next.id.to_string()),
-            _ if next.is_assistant_message() => ids.push(next.id.to_string()),
-            _ => {}
+        if matches!(next.kind, E::Turn | E::Call | E::Job | E::Decision) || next.is_assistant_message() {
+            ids.push(next.id.to_string());
         }
         record = next;
     }
-    (None, ids)
+    let turn = ids.last().filter(|_| record.kind == E::Turn).cloned();
+    (turn, ids)
 }
 
 struct Projection<'a> {
@@ -309,15 +301,11 @@ impl<'a> Projection<'a> {
             _ => return None,
         };
         let (turn, ancestors) = nesting(dom, node, &mut chat);
-        let started = match kind {
-            RowKind::Decision | RowKind::Compaction | RowKind::Error => created(node),
-            _ => number(node, attr::STARTED),
+        let (started, (usage, recorded_duration)) = match kind {
+            RowKind::Decision | RowKind::Compaction | RowKind::Error => (created(node), (None, None)),
+            _ => (number(node, attr::STARTED), readings(dom, node, self.harness)),
         };
         let ended = (node.kind != E::Ext).then(|| number(node, attr::ENDED)).flatten();
-        let (usage, recorded_duration) = match kind {
-            RowKind::Turn | RowKind::Model | RowKind::Call | RowKind::Job => readings(dom, node, self.harness),
-            _ => (None, None),
-        };
         let duration_ms = started.zip(ended).map(|(start, end)| end - start)
             .filter(|ms| (0..=MAX_SAFE_NUMBER).contains(ms)).or(recorded_duration);
         let status = match node.kind {

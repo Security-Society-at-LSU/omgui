@@ -1,5 +1,5 @@
 use crate::model::ProjectSettings;
-use omgui_util_api::error::{Context, Errc, Error, Result};
+use omgui_util_api::error::{Context, Errc, Error, Result, err};
 use omgui_fs::Snapshot;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
@@ -18,11 +18,11 @@ const SETTINGS: &str = ".json";
 const NOTES: &str = ".ideas.md";
 
 fn at(path: &Path, code: Errc, e: impl std::fmt::Display) -> Error {
-    omgui_util_api::error::err(code, format!("{}: {e}", path.display()))
+    err(code, format!("{}: {e}", path.display()))
 }
 
 fn optional<T>(path: &Path, result: io::Result<T>) -> Result<Option<T>> {
-    omgui_fs::optional(result).with_context(|| path.display())
+    omgui_fs::optional(result).context(path.display())
 }
 
 fn exists(path: &Path) -> Result<bool> {
@@ -30,7 +30,7 @@ fn exists(path: &Path) -> Result<bool> {
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
-    let mut source = tempfile::TempPath::try_from_path(from).with_context(|| from.display())?;
+    let mut source = tempfile::TempPath::try_from_path(from).context(from.display())?;
     source.disable_cleanup(true);
     source.persist_noclobber(to).map_err(|e| e.error).with_context(|| format!("{} → {}", from.display(), to.display()))?;
     if exists(from)? {
@@ -43,19 +43,16 @@ pub(crate) struct SettingsRename([Option<(PathBuf, PathBuf)>; 2]);
 
 impl SettingsRename {
     pub(crate) fn apply(self) -> Result<()> {
-        let [settings, notes] = self.0;
-        if let Some((from, to)) = &settings {
-            move_file(from, to)?;
-        }
-        if let Some((from, to)) = notes
-            && let Err(mut error) = move_file(&from, &to)
-        {
-            if let Some((from, to)) = settings
-                && let Err(rollback) = move_file(&to, &from)
-            {
-                error.message.push_str(&format!("; can't restore settings: {rollback}"));
+        for (index, pair) in self.0.iter().enumerate() {
+            let Some((from, to)) = pair else { continue };
+            if let Err(mut error) = move_file(from, to) {
+                for (old, new) in self.0[..index].iter().rev().flatten() {
+                    if let Err(rollback) = move_file(new, old) {
+                        error.message.push_str(&format!("; can't restore settings: {rollback}"));
+                    }
+                }
+                return Err(error);
             }
-            return Err(error);
         }
         Ok(())
     }
@@ -111,13 +108,9 @@ impl FileSettingsStore {
     }
 
     pub fn register_folder(&self, folder: &Path, session_projects: &BTreeSet<String>) -> Result<String> {
-        if !folder.is_absolute() {
-            return Err(at(folder, Errc::InvalidArgument, "choose an absolute project folder"));
-        }
-        let folder = omgui_exec::paths::canonicalize(folder).with_context(|| folder.display())?;
-        if !fs::metadata(&folder)?.is_dir() {
-            return Err(at(&folder, Errc::InvalidArgument, "the project folder must be a directory"));
-        }
+        Errc::InvalidArgument.reject_if(!folder.is_absolute(), "choose an absolute project folder").context(folder.display())?;
+        let folder = omgui_exec::paths::canonicalize(folder).context(folder.display())?;
+        Errc::InvalidArgument.reject_if(!fs::metadata(&folder)?.is_dir(), "the project folder must be a directory").context(folder.display())?;
         let mut found = None;
         let mut ambiguous = false;
         for name in self.names(false)? {
@@ -127,9 +120,8 @@ impl FileSettingsStore {
                 ambiguous |= found.replace(name).is_some();
             }
         }
-        if ambiguous {
-            return Err(at(&folder, Errc::AlreadyExists, "this folder belongs to more than one project; choose a project by name"));
-        }
+        Errc::AlreadyExists.reject_if(ambiguous, "this folder belongs to more than one project; choose a project by name")
+            .context(folder.display())?;
         if let Some(name) = found { return Ok(name); }
 
         let base = folder.file_name().and_then(|name| name.to_str()).map(str::trim)
@@ -150,7 +142,7 @@ impl FileSettingsStore {
                     return Ok(name);
                 }
                 Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.error).with_context(|| target.display()),
+                Err(e) => return Err(e.error).context(target.display()),
             }
         }
         unreachable!()
@@ -162,14 +154,11 @@ impl FileSettingsStore {
         for entry in self.entries()? {
             let entry = entry?;
             let name = entry.file_name();
-            if let Some(i) = paths.iter().position(|p| p.file_name() == Some(name.as_os_str())) {
-                let kind = entry.file_type()?;
-                let path = entry.path();
-                if !kind.is_file() && !kind.is_symlink() {
-                    return Err(at(&path, Errc::InvalidArgument, "not a project file"));
-                }
-                files[i] = Some(path);
-            }
+            let Some(i) = paths.iter().position(|p| p.file_name() == Some(name.as_os_str())) else { continue };
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            Errc::InvalidArgument.reject_if(!kind.is_file() && !kind.is_symlink(), "not a project file").context(path.display())?;
+            files[i] = Some(path);
         }
         Ok(files)
     }
@@ -177,7 +166,7 @@ impl FileSettingsStore {
     pub(crate) fn plan_rename(&self, from: &str, to: &str, has_sessions: bool) -> Result<SettingsRename> {
         let [settings, notes] = self.project_files(from)?;
         if !has_sessions && settings.is_none() && notes.is_none() {
-            return Err(omgui_util_api::error::err(Errc::NotFound, format!("project {from} not found")));
+            return Err(err(Errc::NotFound, format!("project {from} not found")));
         }
         if from == to {
             return Ok(SettingsRename([None, None]));
@@ -203,7 +192,7 @@ impl FileSettingsStore {
 
     pub(crate) fn note_snapshot(&self, project: &str) -> Result<Snapshot> {
         let path = self.file(project, NOTES);
-        Snapshot::load(&path).with_context(|| path.display())
+        Snapshot::load(&path).context(path.display())
     }
 
     pub fn load_note_snapshot(&self, project: &str) -> Result<(bool, Snapshot)> {
@@ -222,17 +211,15 @@ impl FileSettingsStore {
         seen.ensure_current()?;
         if was_shared == shared { return Ok(seen); }
         let path = self.file(project, SETTINGS);
-        let mut settings_file = Snapshot::load(&path).with_context(|| path.display())?;
+        let mut settings_file = Snapshot::load(&path).context(path.display())?;
         let mut json: Value = settings_file.contents().map(serde_json::from_slice)
-            .transpose().with_context(|| path.display())?.unwrap_or_else(|| Value::Object(Default::default()));
-        let settings = ProjectSettings::deserialize(&json).with_context(|| path.display())?;
-        if settings.notes_in_context != was_shared {
-            return Err(at(&path, Errc::Conflict, "note sharing changed since it was loaded"));
-        }
+            .transpose().context(path.display())?.unwrap_or_else(|| Value::Object(Default::default()));
+        let settings = ProjectSettings::deserialize(&json).context(path.display())?;
+        Errc::Conflict.reject_if(settings.notes_in_context != was_shared, "note sharing changed since it was loaded").context(path.display())?;
         let fields = json.as_object_mut().ok_or_else(|| at(&path, Errc::Parse, "expected project settings object"))?;
         if shared { fields.insert("ideas_in_context".to_owned(), Value::Bool(true)); }
         else { fields.remove("ideas_in_context"); }
-        let bytes = serde_json::to_vec_pretty(&json).with_context(|| path.display())?;
+        let bytes = serde_json::to_vec_pretty(&json).context(path.display())?;
         if !shared { settings_file.save_checked(&bytes)?; }
         if seen.text()? != text { seen.save_checked(text.as_bytes())?; }
         if shared {
