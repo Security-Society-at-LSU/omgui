@@ -181,7 +181,7 @@ pub(crate) async fn models_settings(data_dir: String) -> Result<String> {
     let backend = models_backend(&lease).await?;
     let _edit = SETTINGS_EDIT.lock().await;
     let files = backend.files().await.operation("Read model settings")?;
-    let documents = SettingsDocuments::read(&files).operation("Read model settings")?;
+    let documents = SettingsDocuments::read(&files).map_err(|error| error.message).operation("Read model settings")?;
     settings_json(backend.load_settings(documents, Section::All).await)
 }
 
@@ -194,7 +194,7 @@ pub(crate) async fn models_edit(data_dir: String, revision: String, input: Strin
     let files = backend.files().await.operation("Locate omp settings")?;
     require_entry(&files.config(), false)?;
     require_entry(&files.models(), false)?;
-    let documents = SettingsDocuments::read(&files).operation("Read model settings")?;
+    let documents = SettingsDocuments::read(&files).map_err(|error| error.message).operation("Read model settings")?;
     if revision != file_revision(documents.files()) { return Err(stale()); }
     let section = match change {
         ModelChange::Model { .. } => Section::Models,
