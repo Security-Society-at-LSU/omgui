@@ -3,7 +3,7 @@ export interface AnsiOutput {
   spans?: readonly AnsiSpan[];
 }
 
-export type AnsiSpan = {start: number; end: number; fg?: string; bg?: string; emphasis: number};
+type AnsiSpan = {start: number; end: number; fg?: string; bg?: string; emphasis: number};
 
 export const ansiEmphasis = {bold: 1, italic: 2, underline: 4, strike: 8} as const;
 

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
 import {mkdir, readFile, rename, symlink, writeFile} from 'node:fs/promises';
-import {dirname, join} from 'node:path';
+import {delimiter, dirname, join} from 'node:path';
 import {orchard, station, standaloneProjectSmoke, repairedProjectSmoke} from '../../../../tooling/driver/fixtures/codex.mjs';
 
 const alpha = 'Orchard';
@@ -11,7 +12,8 @@ export const projectReplacement = root => join(root, 'orchard-replacement');
 
 export async function seedProjectWorktrees(root, env) {
   const windows = process.platform === 'win32';
-  const git = windows ? execFileSync('where.exe', ['git.exe'], {encoding: 'utf8'}).split(/\r?\n/)[0] : '/usr/bin/git';
+  const git = windows ? process.env.PATH.split(delimiter).map(dir => join(dir, 'git.exe')).find(existsSync) : '/usr/bin/git';
+  assert.ok(git, 'git.exe not found on PATH');
   if (windows) env.PATH += `;${dirname(git)}`;
   else await symlink(git, join(root, 'bin', 'git'));
   await Promise.all([

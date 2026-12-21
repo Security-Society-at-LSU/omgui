@@ -2,7 +2,7 @@ import type {VoiceSignal} from '../shared/api';
 import type {ComposerGlowSettings} from '../../preferences/shared/api';
 
 export type GlowState = 'working' | 'waiting' | 'voice';
-export type GlowBounds = {width: number; height: number; w: number; h: number; r: number};
+type GlowBounds = {width: number; height: number; w: number; h: number; r: number};
 export type GlowUpdate = {
   canvas?: OffscreenCanvas;
   state: Exclude<GlowState, 'voice'>;
