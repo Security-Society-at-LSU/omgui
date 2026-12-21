@@ -10,6 +10,8 @@ use super::chrome::{BrowserConfig, TAB_SIZE};
 use super::tab::Tab;
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use super::{FRAME_BACKLOG, cdp, screencast};
+use crate::stream::Frame;
+use tokio::sync::broadcast;
 use crate::feed::{FrameFeed, InputLog};
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::page::EventScreencastFrame;
@@ -245,6 +247,29 @@ pub(super) enum Capture {
     Screencast { _instance: Arc<Instance>, feed: Arc<FrameFeed>, pump: JoinHandle<()>, size: Mutex<(u32, u32)> },
     #[cfg(target_os = "linux")]
     Display { instance: Arc<Instance>, target: Arc<CaptureTarget>, screen: (u32, u32), owner: Box<DisplayOwner> },
+}
+
+impl Capture {
+    pub(super) fn frames(&self) -> Result<broadcast::Receiver<Arc<Frame>>> {
+        match self {
+            Self::Screencast { feed, .. } => {
+                let receiver = feed.subscribe();
+                feed.republish_keyframe();
+                Ok(receiver)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Display { target, .. } => target.subscribe(),
+        }
+    }
+
+    pub(super) fn request_keyframe(&self) -> Result<()> {
+        match self {
+            Self::Screencast { feed, .. } => feed.republish_keyframe(),
+            #[cfg(target_os = "linux")]
+            Self::Display { target, .. } => target.request_keyframe()?,
+        }
+        Ok(())
+    }
 }
 
 impl Tab {

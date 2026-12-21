@@ -86,24 +86,11 @@ impl Surface for Tab {
     }
 
     fn frames(&self) -> Result<broadcast::Receiver<Arc<Frame>>> {
-        match &self.capture {
-            Capture::Screencast { feed, .. } => {
-                let receiver = feed.subscribe();
-                feed.republish_keyframe();
-                Ok(receiver)
-            }
-            #[cfg(target_os = "linux")]
-            Capture::Display { target, .. } => target.subscribe(),
-        }
+        self.capture.frames()
     }
 
     async fn request_keyframe(&self) -> Result<()> {
-        match &self.capture {
-            Capture::Screencast { feed, .. } => feed.republish_keyframe(),
-            #[cfg(target_os = "linux")]
-            Capture::Display { target, .. } => target.request_keyframe()?,
-        }
-        Ok(())
+        self.capture.request_keyframe()
     }
 
     async fn input(&self, event: InputEvent) -> Result<()> {
