@@ -15,7 +15,7 @@ use omgui_core_api::SurfaceMode;
 use omgui_harness_api::Capabilities;
 use omgui_harness_runtime::SessionConfig;
 use crate::host;
-use omgui_surfaces::docs::{Format, LinkTarget, PageSize, Paged, open_pages};
+use omgui_surfaces::docs::{Format, LinkTarget, PageSize, Paged, shared_pages};
 use omgui_surfaces::pixels::{self, MAX_EDGE, RgbaImage};
 use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, Origin, SurfaceHub, normalize_url, visible_to};
 use omgui_util_api::LockExt;
@@ -360,7 +360,7 @@ impl Surfaces {
     fn entry(&self, Listed { info, origin, open, owner }: Listed) -> Entry {
         let open = open.then(|| {
             let (version, problem) = self.files.locked().get(&info.uri)
-                .map(|file| (file.version, file.problem.clone())).unwrap_or_default();
+                .map_or((0, None), |file| (file.version, file.problem.clone()));
             OpenDetails { shared: owner.is_none(), version, problem }
         });
         Entry {
@@ -469,7 +469,7 @@ impl Surfaces {
         let document = opened.surface.document().await.operation("Read the document")?;
         let format = Format::from_mime(&document.mime)
             .ok_or_else(|| Error::from_reason(format!("{uri} is a {} document, which has no pages", document.mime)))?;
-        let pages: Arc<dyn Paged> = blocking(move || open_pages(format, &document.data).operation("Open the document")).await?.into();
+        let pages = blocking(move || shared_pages(format, &document.data).operation("Open the document")).await?;
         self.remote_pages.locked().insert(uri.clone(), (Arc::downgrade(&opened.surface), pages.clone()));
         Ok((version, pages))
     }

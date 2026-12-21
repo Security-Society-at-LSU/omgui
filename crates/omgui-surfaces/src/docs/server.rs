@@ -70,6 +70,13 @@ struct Loaded {
     parsed: Arc<dyn Paged>,
 }
 
+pub fn shared_pages(format: Format, bytes: &Bytes) -> Result<Arc<dyn Paged>> {
+    match format {
+        Format::Pdf => Ok(Arc::new(super::pdf::PdfDoc::from_data(Arc::new(bytes.clone()))?)),
+        _ => Ok(open_pages(format, bytes)?.into()),
+    }
+}
+
 async fn load(path: PathBuf, bytes: Option<Vec<u8>>) -> Result<Loaded> {
     tokio::task::spawn_blocking(move || {
         let bytes = match bytes {
@@ -78,11 +85,7 @@ async fn load(path: PathBuf, bytes: Option<Vec<u8>>) -> Result<Loaded> {
         };
         let format = Format::require(&path, &bytes)?;
         let bytes = Bytes::from(bytes);
-        let parsed: Arc<dyn Paged> = if format == Format::Pdf {
-            Arc::new(super::pdf::PdfDoc::from_data(Arc::new(bytes.clone()))?)
-        } else {
-            open_pages(format, &bytes)?.into()
-        };
+        let parsed = shared_pages(format, &bytes)?;
         Ok(Loaded { version: 0, parsed, format, bytes })
     }).await.map_err(omgui_task::join_error)?
 }
@@ -144,7 +147,7 @@ impl DocSurface {
 impl Surface for DocSurface {
     fn info(&self) -> SurfaceInfo {
         let Loaded { format, parsed, .. } = self.loaded();
-        let (width, height) = parsed.page_size(0).map(|s| s.pixels(1.0)).unwrap_or((1, 1));
+        let (width, height) = parsed.page_size(0).map_or((1, 1), |s| s.pixels(1.0));
         let mime = Some(format.mime().to_owned());
         SurfaceInfo { uri: self.0.uri.clone(), name: self.0.name.clone(), width, height, mode: SurfaceMode::Document, mime }
     }

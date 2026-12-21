@@ -93,18 +93,14 @@ impl Surfaces {
                     .operation("Capture the surface")?,
             };
             render(move || {
-                let reader = image::ImageReader::new(std::io::Cursor::new(&picture)).with_guessed_format()
-                    .map_err(|_| invalid("Invalid surface picture"))?;
-                let name = match reader.format() {
-                    Some(image::ImageFormat::Png) => "frame.png",
-                    Some(image::ImageFormat::Jpeg) => "frame.jpg",
-                    _ => return Err(invalid("Invalid surface picture")),
-                };
-                let (width, height) = reader.into_dimensions().map_err(|_| invalid("Invalid surface picture"))?;
+                if !matches!(image::guess_format(&picture), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
+                    return Err(invalid("Invalid surface picture"));
+                }
+                let (width, height) = pixels::image_size(&picture).map_err(|_| invalid("Invalid surface picture"))?;
                 if width > MAX_EDGE || height > MAX_EDGE || u64::from(width) * u64::from(height) > MAX_PAGE_PIXELS as u64 {
                     return Err(invalid("Surface picture is too large"));
                 }
-                preview_bytes(name, &picture, &fonts, EDGE).operation("Preview the surface")
+                preview_bytes("frame", &picture, &fonts, EDGE).operation("Preview the surface")
             }).await?
         };
         Ok(SurfacePreview::from_page(page, uri))
