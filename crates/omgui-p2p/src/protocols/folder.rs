@@ -3,7 +3,7 @@ use crate::auth::{GrantAccess, GrantService};
 use crate::node::Node;
 use crate::transport::{Connection, SendHalf, Stream};
 use crate::wire::{self, Envelope, FolderReply, FolderRequest, WireEntry};
-use crate::{NodeId, protocol};
+use crate::{NodeId, protocol, refused};
 use omgui_bus_api::trust::{Action, Request, VerifiedGrant};
 use omgui_util_api::error::{Errc, Error, Result};
 use prost::Message;
@@ -11,7 +11,6 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::sync::watch;
 
 const MAX_FILE: u64 = 16 * 1024 * 1024;
@@ -71,7 +70,6 @@ impl CancelToken {
     }
 }
 
-#[derive(Clone)]
 struct GuardedCancel {
     external: CancelToken,
     dropped: CancelToken,
@@ -105,29 +103,27 @@ impl Drop for DropCancelGuard {
     }
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Stage {
+enum Stage {
     ListRelease,
     ReadRelease(usize),
     WriteCommit,
 }
 
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BlockingStage {
+enum BlockingStage {
     List,
     Read,
     Write,
 }
 
 #[cfg(test)]
-pub(super) type StageHook = Arc<dyn Fn(Stage) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+type StageHook = Arc<dyn Fn(Stage) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 #[cfg(test)]
-pub(super) type BlockingHook = Arc<dyn Fn(BlockingStage) + Send + Sync>;
+type BlockingHook = Arc<dyn Fn(BlockingStage) + Send + Sync>;
 
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Hooks {
     limits: ResourceLimits,
     transfer_memory: Arc<PeerQuota>,
@@ -136,31 +132,6 @@ struct Hooks {
     on_stage: Option<StageHook>,
     #[cfg(test)]
     on_blocking: Option<BlockingHook>,
-}
-
-impl Default for Hooks {
-    fn default() -> Self {
-        let limits = ResourceLimits::default();
-        let transfer_memory = PeerQuota::new(
-            limits.max_transfer_bytes_per_peer,
-            limits.max_transfer_bytes_global,
-            "transfer memory",
-        );
-        let blocking_jobs = PeerQuota::new(
-            limits.max_blocking_jobs_per_peer,
-            limits.max_blocking_jobs_global,
-            "blocking work",
-        );
-        Self {
-            limits,
-            transfer_memory,
-            blocking_jobs,
-            #[cfg(test)]
-            on_stage: None,
-            #[cfg(test)]
-            on_blocking: None,
-        }
-    }
 }
 
 impl Hooks {
@@ -176,56 +147,17 @@ impl Hooks {
         }
     }
 
-    async fn hit_list(&self) {
+    async fn hit(&self, _stage: Stage) {
         #[cfg(test)]
         if let Some(hook) = &self.on_stage {
-            hook(Stage::ListRelease).await;
+            hook(_stage).await;
         }
     }
 
-    async fn hit_read(&self, chunk: usize) {
-        let _ = chunk;
-        #[cfg(test)]
-        if let Some(hook) = &self.on_stage {
-            hook(Stage::ReadRelease(chunk)).await;
-        }
-    }
-
-    async fn hit_write(&self) {
-        #[cfg(test)]
-        if let Some(hook) = &self.on_stage {
-            hook(Stage::WriteCommit).await;
-        }
-    }
-
-    fn hit_blocking(&self, stage: BlockingStage) {
-        let _ = stage;
+    fn hit_blocking(&self, _stage: BlockingStage) {
         #[cfg(test)]
         if let Some(hook) = &self.on_blocking {
-            hook(stage);
-        }
-    }
-}
-
-#[cfg(not(test))]
-#[derive(Clone, Copy)]
-enum BlockingStage {
-    List,
-    Read,
-    Write,
-}
-
-enum OpOutcome<T> {
-    Ok(T),
-    Denied(String),
-    Cancelled,
-}
-
-impl<T> From<std::result::Result<T, String>> for OpOutcome<T> {
-    fn from(result: std::result::Result<T, String>) -> Self {
-        match result {
-            Ok(value) => Self::Ok(value),
-            Err(error) => Self::Denied(error),
+            hook(_stage);
         }
     }
 }
@@ -236,35 +168,27 @@ struct ResolvedTarget {
     root: String,
 }
 
-struct ReservedBytes {
-    data: Vec<u8>,
-    _reservation: QuotaReservation,
-}
-
-struct WriteReservation {
-    size: usize,
-    reservation: QuotaReservation,
-}
-
-#[derive(Clone)]
-struct FolderAuth {
+// A detached job keeps the same authorization, cancellation and quota state as its stream.
+struct FolderOperation {
+    peer: NodeId,
+    cancel: GuardedCancel,
+    hooks: Hooks,
     access: Arc<GrantAccess>,
-    grants: Arc<Vec<VerifiedGrant>>,
-    action: Action,
+    grants: Vec<VerifiedGrant>,
+    op: Option<Op>,
     folder: String,
     path: String,
 }
 
-impl FolderAuth {
-    fn write(&self) -> bool { self.action == Action::Write }
-
+impl FolderOperation {
     fn allows_path(&self, path: &str, now: i64) -> bool {
-        self.access.allows_grants(&self.grants, &Request::folder(self.action, path), now)
+        let action = if self.op == Some(Op::Write) { Action::Write } else { Action::Read };
+        self.access.allows_grants(&self.grants, &Request::folder(action, path), now)
     }
 
     fn check_effective(&self, root: &str) -> std::result::Result<(), String> {
         let now = self.access.now_ms();
-        let verb = if self.write() { "write to" } else { "read" };
+        let verb = if self.op == Some(Op::Write) { "write to" } else { "read" };
         if !self.allows_path(&self.folder, now) {
             return Err(format!("no grant lets this node {verb} {}", self.folder));
         }
@@ -272,12 +196,6 @@ impl FolderAuth {
             return Err(format!("{} leads outside the shared folder", self.folder));
         }
         Ok(())
-    }
-
-    fn check_resolve(&self, op: Op) -> std::result::Result<ResolvedTarget, String> {
-        let now = self.access.now_ms();
-        let covered = |path: &str| self.allows_path(path, now);
-        resolve(&covered, op, &self.folder, &self.path)
     }
 }
 
@@ -302,46 +220,6 @@ async fn run_cancellable<T>(cancel: &GuardedCancel, fut: impl Future<Output = Re
     }
 }
 
-async fn run_blocking<T: Send + 'static>(
-    cancel: &GuardedCancel,
-    peer: NodeId,
-    blocking_jobs: &Arc<PeerQuota>,
-    work: impl FnOnce() -> OpOutcome<T> + Send + 'static,
-) -> Result<OpOutcome<T>> {
-    if cancel.is_cancelled() {
-        return Err(cancelled_err());
-    }
-    let job_permit = blocking_jobs.try_reserve(peer, 1)?;
-    struct AbortQueued(tokio::task::AbortHandle);
-    impl Drop for AbortQueued {
-        fn drop(&mut self) { self.0.abort(); }
-    }
-
-    let fut = async {
-        let task = tokio::task::spawn_blocking(move || {
-            let _job_permit = job_permit;
-            work()
-        });
-        let _abort = AbortQueued(task.abort_handle());
-        task.await.map_err(omgui_task::join_error)
-    };
-    run_cancellable(cancel, fut).await
-}
-
-async fn send_reply(cancel: &GuardedCancel, tx: &mut SendHalf, msg: &FolderReply, limit: Duration) -> Result<()> {
-    run_cancellable(cancel, wire::send_idle(tx, msg, limit)).await
-}
-
-async fn send_data(cancel: &GuardedCancel, tx: &mut SendHalf, msg: &FolderReply, auth: &FolderAuth, root: &str, limit: Duration) -> Result<bool> {
-    if let Err(error) = auth.check_effective(root) {
-        send_reply(cancel, tx, &reply(error), limit).await?;
-        return Ok(false);
-    }
-    let send = wire::send_checked_idle(tx, msg, || auth.check_effective(root).map_err(|e| omgui_util_api::error::err(Errc::Rejected, e)), limit);
-    run_cancellable(cancel, send).await?;
-    Ok(true)
-}
-
 pub(crate) async fn serve(node: Node, conn: Connection, mut stream: Stream) -> Result<()> {
     let mut closed = conn.closed_watch();
     let cancel = CancelToken { closed: Some(closed.clone()), ..CancelToken::new() };
@@ -362,263 +240,200 @@ async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, e
     let mut drop_guard = DropCancelGuard(Some(dropped.clone()));
     let cancel = GuardedCancel { external: external_cancel, dropped };
     let handshake_limit = hooks.limits.handshake_idle_timeout;
-    let io_limit = hooks.limits.io_idle_timeout;
-
     let request = run_cancellable(&cancel, wire::recv_idle::<FolderRequest>(&mut stream.recv, handshake_limit))
         .await?
         .ok_or_else(|| protocol("no request"))?;
-    let proven = Arc::new(
-        run_cancellable(&cancel, async {
-            tokio::time::timeout(handshake_limit, grants.challenge(peer, stream))
-                .await
-                .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "folder challenge timed out"))?
-        })
-        .await?,
-    );
-
-    let op = Op::parse(&request.op);
-    let (op, auth, resolved) = match op {
-        None => {
-            let result = send_reply(&cancel, &mut stream.send, &reply("unknown folder request".to_owned()), io_limit).await;
-            if result.is_ok() {
-                drop_guard.disarm();
-            }
-            return result;
-        }
-        Some(Op::Write) if request.size > MAX_FILE => {
-            let result = send_reply(&cancel, &mut stream.send, &reply(too_big("written")), io_limit).await;
-            if result.is_ok() {
-                drop_guard.disarm();
-            }
-            return result;
-        }
-        Some(op) => {
-            let action = if op == Op::Write { Action::Write } else { Action::Read };
-            let auth = FolderAuth {
-                access: Arc::clone(&grants.access),
-                grants: proven,
-                action,
-                folder: request.folder,
-                path: request.path,
-            };
-            let auth_check = auth.clone();
-            let cancel_check = cancel.clone();
-            let checked = match run_blocking(&cancel, peer, &hooks.blocking_jobs, move || {
-                if cancel_check.is_cancelled() {
-                    return OpOutcome::Cancelled;
-                }
-                auth_check.check_resolve(op).into()
-            })
+    let proven = run_cancellable(&cancel, async {
+        tokio::time::timeout(handshake_limit, grants.challenge(peer, stream))
             .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) if error.code == Errc::Busy => {
-                    let result = send_reply(&cancel, &mut stream.send, &reply(error.message), io_limit).await;
-                    if result.is_ok() {
-                        drop_guard.disarm();
-                    }
-                    return result;
-                }
-                Err(error) => return Err(error),
-            };
-            match checked {
-                OpOutcome::Ok(resolved) => (op, auth, resolved),
-                OpOutcome::Denied(error) => {
-                    let result = send_reply(&cancel, &mut stream.send, &reply(error), io_limit).await;
-                    if result.is_ok() {
-                        drop_guard.disarm();
-                    }
-                    return result;
-                }
-                OpOutcome::Cancelled => return Err(cancelled_err()),
-            }
-        }
-    };
-
-    let write_reservation = if op == Op::Write {
-        let size = request.size as usize;
-        match hooks.transfer_memory.try_reserve(peer, size) {
-            Ok(reservation) => Some(WriteReservation { size, reservation }),
-            Err(error) => {
-                let result = send_reply(&cancel, &mut stream.send, &reply(error.message), io_limit).await;
-                if result.is_ok() {
-                    drop_guard.disarm();
-                }
-                return result;
-            }
-        }
-    } else {
-        None
-    };
-
-    send_reply(&cancel, &mut stream.send, &FolderReply::ack(None), io_limit).await?;
-    let result = match op {
-        Op::List => serve_list(&cancel, &mut stream.send, peer, &auth, resolved, &hooks).await,
-        Op::Read => serve_read(&cancel, &mut stream.send, peer, &auth, resolved, &hooks).await,
-        Op::Write => serve_write(&cancel, stream, peer, &auth, resolved, write_reservation.expect("write reservation"), &hooks).await,
-    };
-    if result.is_ok() {
-        drop_guard.disarm();
-    }
-    result
-}
-
-async fn serve_list(cancel: &GuardedCancel, tx: &mut SendHalf, peer: NodeId, auth: &FolderAuth, resolved: ResolvedTarget, hooks: &Hooks) -> Result<()> {
-    let auth_check = auth.clone();
-    let cancel_check = cancel.clone();
-    let budget = Arc::clone(&hooks.transfer_memory);
-    let limits = hooks.limits.clone();
-    let hooks_blocking = hooks.clone();
-    let io_limit = hooks.limits.io_idle_timeout;
-    let outcome = match run_blocking(cancel, peer, &hooks.blocking_jobs, move || {
-        if cancel_check.is_cancelled() {
-            return OpOutcome::Cancelled;
-        }
-        if let Err(error) = auth_check.check_effective(&resolved.root) {
-            return OpOutcome::Denied(error);
-        }
-        match list_reserved(peer, &resolved, &budget, &limits, &hooks_blocking, &cancel_check) {
-            Ok((entries, reservation)) => OpOutcome::Ok((resolved, entries, reservation)),
-            Err(error) => OpOutcome::Denied(error),
-        }
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) if error.code == Errc::Busy => return send_reply(cancel, tx, &reply(error.message), io_limit).await,
-        Err(error) => return Err(error),
-    };
-    let (resolved, entries, _reservation) = match outcome {
-        OpOutcome::Ok(ok) => ok,
-        OpOutcome::Denied(error) => return send_reply(cancel, tx, &reply(error), io_limit).await,
-        OpOutcome::Cancelled => return Err(cancelled_err()),
-    };
-
-    let frame = done_reply(entries, Vec::new());
-    if frame.encoded_len() > hooks.limits.max_folder_list_frame_bytes.min(wire::MAX_FRAME_SIZE) {
-        return send_reply(cancel, tx, &reply("folder listing exceeds frame budget".into()), io_limit).await;
-    }
-    hooks.hit_list().await;
-    send_data(cancel, tx, &frame, auth, &resolved.root, io_limit).await.map(drop)
-}
-
-async fn serve_read(cancel: &GuardedCancel, tx: &mut SendHalf, peer: NodeId, auth: &FolderAuth, resolved: ResolvedTarget, hooks: &Hooks) -> Result<()> {
-    let auth_check = auth.clone();
-    let cancel_check = cancel.clone();
-    let budget = Arc::clone(&hooks.transfer_memory);
-    let hooks_blocking = hooks.clone();
-    let io_limit = hooks.limits.io_idle_timeout;
-    let outcome = match run_blocking(cancel, peer, &hooks.blocking_jobs, move || {
-        if cancel_check.is_cancelled() {
-            return OpOutcome::Cancelled;
-        }
-        if let Err(error) = auth_check.check_effective(&resolved.root) {
-            return OpOutcome::Denied(error);
-        }
-        match read_reserved(peer, &resolved, &budget, &hooks_blocking, &cancel_check) {
-            Ok(bytes) => OpOutcome::Ok((resolved, bytes)),
-            Err(error) => OpOutcome::Denied(error),
-        }
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) if error.code == Errc::Busy => return send_reply(cancel, tx, &reply(error.message), io_limit).await,
-        Err(error) => return Err(error),
-    };
-    let (resolved, bytes) = match outcome {
-        OpOutcome::Ok(ok) => ok,
-        OpOutcome::Denied(error) => return send_reply(cancel, tx, &reply(error), io_limit).await,
-        OpOutcome::Cancelled => return Err(cancelled_err()),
-    };
-
-    if bytes.data.is_empty() {
-        hooks.hit_read(0).await;
-        return send_data(cancel, tx, &done_reply(Vec::new(), Vec::new()), auth, &resolved.root, io_limit).await.map(drop);
-    }
-
-    let mut chunks = bytes.data.chunks(CHUNK).enumerate().peekable();
-    while let Some((index, chunk)) = chunks.next() {
-        hooks.hit_read(index).await;
-        let frame = FolderReply { data: chunk.to_vec(), done: chunks.peek().is_none(), ..FolderReply::default() };
-        if !send_data(cancel, tx, &frame, auth, &resolved.root, io_limit).await? { break; }
-    }
+            .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "folder challenge timed out"))?
+    }).await?;
+    let operation = Arc::new(FolderOperation {
+        peer,
+        cancel,
+        hooks,
+        access: grants.access.clone(),
+        grants: proven,
+        op: Op::parse(&request.op),
+        folder: request.folder,
+        path: request.path,
+    });
+    operation.serve(stream, request.size).await?;
+    drop_guard.disarm();
     Ok(())
 }
 
-async fn serve_write(
-    cancel: &GuardedCancel,
-    stream: &mut Stream,
-    peer: NodeId,
-    auth: &FolderAuth,
-    resolved: ResolvedTarget,
-    write: WriteReservation,
-    hooks: &Hooks,
-) -> Result<()> {
-    let WriteReservation { size, reservation } = write;
-    let io_limit = hooks.limits.io_idle_timeout;
-    let mut bytes = Vec::with_capacity(size);
-    while bytes.len() < size {
-        if cancel.is_cancelled() {
-            return Err(cancelled_err());
-        }
-        if let Err(error) = auth.check_effective(&resolved.root) {
-            return send_reply(cancel, &mut stream.send, &reply(error), io_limit).await;
-        }
-        let chunk = run_cancellable(cancel, wire::recv_idle::<FolderRequest>(&mut stream.recv, io_limit))
-            .await?
-            .unwrap_or_default();
-        if chunk.data.is_empty() || bytes.len() + chunk.data.len() > size {
-            return send_reply(cancel, &mut stream.send, &reply("the file's bytes don't match its size".into()), io_limit).await;
-        }
-        bytes.extend_from_slice(&chunk.data);
+impl FolderOperation {
+    async fn send(&self, tx: &mut SendHalf, msg: &FolderReply) -> Result<()> {
+        run_cancellable(&self.cancel, wire::send_idle(tx, msg, self.hooks.limits.io_idle_timeout)).await
     }
 
-    hooks.hit_write().await;
-    if cancel.is_cancelled() {
-        return Err(cancelled_err());
-    }
-    if let Err(error) = auth.check_effective(&resolved.root) {
-        return send_reply(cancel, &mut stream.send, &reply(error), io_limit).await;
+    async fn send_data(&self, tx: &mut SendHalf, msg: &FolderReply, root: &str) -> Result<bool> {
+        if let Err(error) = self.check_effective(root) {
+            self.send(tx, &reply(error)).await?;
+            return Ok(false);
+        }
+        let check = || self.check_effective(root).map_err(refused);
+        run_cancellable(&self.cancel, wire::send_checked_idle(tx, msg, check, self.hooks.limits.io_idle_timeout)).await?;
+        Ok(true)
     }
 
-    let auth_commit = auth.clone();
-    let cancel_commit = cancel.clone();
-    let hooks_blocking = hooks.clone();
-    let written = match run_blocking(cancel, peer, &hooks.blocking_jobs, move || {
-        let _reservation = reservation;
-        hooks_blocking.hit_blocking(BlockingStage::Write);
-        if cancel_commit.is_cancelled() {
-            return OpOutcome::Cancelled;
+    // None means we already sent a terminal refusal. Cancellation and I/O failures
+    // must propagate without attempting another write.
+    async fn blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        tx: &mut SendHalf,
+        work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        struct AbortQueued(tokio::task::AbortHandle);
+        impl Drop for AbortQueued {
+            fn drop(&mut self) { self.0.abort(); }
         }
-        if let Err(error) = auth_commit.check_effective(&resolved.root) {
-            return OpOutcome::Denied(error);
-        }
-        let written = resolved.anchored.write_atomic_checked(&resolved.relative, &bytes, || {
-            use std::io::{Error, ErrorKind};
-            auth_commit.check_effective(&resolved.root).map_err(|error| Error::new(ErrorKind::PermissionDenied, error))?;
-            if cancel_commit.is_cancelled() {
-                return Err(Error::new(ErrorKind::Interrupted, "folder request cancelled"));
+        let result = run_cancellable(&self.cancel, async {
+            let permit = self.hooks.blocking_jobs.try_reserve(self.peer, 1)?;
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_err());
             }
-            Ok(())
-        });
-        match written {
-            Ok(()) => OpOutcome::Ok(()),
-            Err(_) if cancel_commit.is_cancelled() => OpOutcome::Cancelled,
-            Err(error) => OpOutcome::Denied(error.format_op(&auth_commit.path)),
+            let operation = self.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                work(&operation)
+            });
+            let _abort = AbortQueued(task.abort_handle());
+            task.await.map_err(omgui_task::join_error)?
+        }).await;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if matches!(error.code, Errc::Busy | Errc::Rejected) => {
+                self.send(tx, &reply(error.message)).await?;
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) if error.code == Errc::Busy => return send_reply(cancel, &mut stream.send, &reply(error.message), io_limit).await,
-        Err(error) => return Err(error),
-    };
+    }
 
-    match written {
-        OpOutcome::Ok(()) => send_reply(cancel, &mut stream.send, &done_reply(Vec::new(), Vec::new()), io_limit).await,
-        OpOutcome::Denied(error) => send_reply(cancel, &mut stream.send, &reply(error), io_limit).await,
-        OpOutcome::Cancelled => Err(cancelled_err()),
+    async fn serve(self: &Arc<Self>, stream: &mut Stream, size: u64) -> Result<()> {
+        let tx = &mut stream.send;
+        let Some(op) = self.op else {
+            return self.send(tx, &reply("unknown folder request".into())).await;
+        };
+        if op == Op::Write && size > MAX_FILE {
+            return self.send(tx, &reply(too_big("written"))).await;
+        }
+        let resolved = self.blocking(tx, move |this| {
+            if this.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let now = this.access.now_ms();
+            resolve(&|path| this.allows_path(path, now), op, &this.folder, &this.path).map_err(refused)
+        }).await?;
+        let Some(resolved) = resolved else { return Ok(()) };
+
+        if op == Op::Write {
+            let reservation = match self.hooks.transfer_memory.try_reserve(self.peer, size as usize) {
+                Ok(reservation) => reservation,
+                Err(error) => return self.send(tx, &reply(error.message)).await,
+            };
+            self.send(tx, &FolderReply::ack(None)).await?;
+            return self.write(stream, resolved, size as usize, reservation).await;
+        }
+
+        self.send(tx, &FolderReply::ack(None)).await?;
+        self.download(tx, resolved, op).await
+    }
+
+    async fn download(self: &Arc<Self>, tx: &mut SendHalf, resolved: ResolvedTarget, op: Op) -> Result<()> {
+        enum Contents {
+            Listing(Vec<WireEntry>),
+            File(Vec<u8>),
+        }
+        let loaded = self.blocking(tx, move |this| {
+            if this.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            this.check_effective(&resolved.root).map_err(refused)?;
+            let (contents, reservation) = if op == Op::List {
+                let (entries, reservation) = this.list_reserved(&resolved).map_err(refused)?;
+                (Contents::Listing(entries), reservation)
+            } else {
+                let (bytes, reservation) = this.read_reserved(&resolved).map_err(refused)?;
+                (Contents::File(bytes), reservation)
+            };
+            Ok((resolved, contents, reservation))
+        }).await?;
+        let Some((resolved, contents, _reservation)) = loaded else { return Ok(()) };
+
+        let bytes = match contents {
+            Contents::Listing(entries) => {
+                let frame = done_reply(entries, Vec::new());
+                if frame.encoded_len() > self.hooks.limits.max_folder_list_frame_bytes.min(wire::MAX_FRAME_SIZE) {
+                    return self.send(tx, &reply("folder listing exceeds frame budget".into())).await;
+                }
+                self.hooks.hit(Stage::ListRelease).await;
+                return self.send_data(tx, &frame, &resolved.root).await.map(drop);
+            }
+            Contents::File(bytes) => bytes,
+        };
+
+        if bytes.is_empty() {
+            self.hooks.hit(Stage::ReadRelease(0)).await;
+            return self.send_data(tx, &done_reply(Vec::new(), Vec::new()), &resolved.root).await.map(drop);
+        }
+        let mut chunks = bytes.chunks(CHUNK).enumerate().peekable();
+        while let Some((index, chunk)) = chunks.next() {
+            self.hooks.hit(Stage::ReadRelease(index)).await;
+            let frame = FolderReply { data: chunk.to_vec(), done: chunks.peek().is_none(), ..FolderReply::default() };
+            if !self.send_data(tx, &frame, &resolved.root).await? { break; }
+        }
+        Ok(())
+    }
+
+    async fn write(self: &Arc<Self>, stream: &mut Stream, resolved: ResolvedTarget, size: usize, reservation: QuotaReservation) -> Result<()> {
+        let mut bytes = Vec::with_capacity(size);
+        loop {
+            let complete = bytes.len() == size;
+            if complete {
+                self.hooks.hit(Stage::WriteCommit).await;
+            }
+            if self.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            if let Err(error) = self.check_effective(&resolved.root) {
+                return self.send(&mut stream.send, &reply(error)).await;
+            }
+            if complete {
+                break;
+            }
+            let next = wire::recv_idle::<FolderRequest>(&mut stream.recv, self.hooks.limits.io_idle_timeout);
+            let chunk = run_cancellable(&self.cancel, next).await?.unwrap_or_default();
+            if chunk.data.is_empty() || bytes.len() + chunk.data.len() > size {
+                return self.send(&mut stream.send, &reply("the file's bytes don't match its size".into())).await;
+            }
+            bytes.extend_from_slice(&chunk.data);
+        }
+
+        let written = self.blocking(&mut stream.send, move |this| {
+            let _reservation = reservation;
+            this.hooks.hit_blocking(BlockingStage::Write);
+            if this.cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            this.check_effective(&resolved.root).map_err(refused)?;
+            resolved.anchored.write_atomic_checked(&resolved.relative, &bytes, || {
+                use std::io::{Error, ErrorKind};
+                this.check_effective(&resolved.root).map_err(|error| Error::new(ErrorKind::PermissionDenied, error))?;
+                if this.cancel.is_cancelled() {
+                    return Err(Error::new(ErrorKind::Interrupted, "folder request cancelled"));
+                }
+                Ok(())
+            }).map_err(|error| {
+                if this.cancel.is_cancelled() { cancelled_err() } else { refused(error.format_op(&this.path)) }
+            })
+        }).await?;
+        if written.is_some() {
+            self.send(&mut stream.send, &done_reply(Vec::new(), Vec::new())).await?;
+        }
+        Ok(())
     }
 }
 
@@ -651,78 +466,74 @@ fn resolve(covered: &dyn Fn(&str) -> bool, op: Op, folder: &str, path: &str) -> 
     Ok(ResolvedTarget { anchored, relative, root })
 }
 
-fn list_reserved(
-    peer: NodeId,
-    resolved: &ResolvedTarget,
-    budget: &Arc<PeerQuota>,
-    limits: &ResourceLimits,
-    hooks: &Hooks,
-    cancel: &GuardedCancel,
-) -> Result<(Vec<WireEntry>, QuotaReservation), String> {
-    let mut reservation = budget.try_reserve(peer, 0).map_err(|e| e.message)?;
-    let mut entries = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut scanned = 0usize;
-    let denied = |message| fs::FsError::Io(std::io::Error::other(message));
-    resolved.anchored.visit(&resolved.relative, |entry| {
-        if cancel.is_cancelled() { return Err(denied("folder request cancelled".to_owned())); }
-        let Some(entry) = entry else {
-            scanned += 1;
-            if scanned > limits.max_folder_list_entries.saturating_mul(2).saturating_add(2) {
-                return Err(denied("folder scan exceeds the size limit".to_owned()));
+impl FolderOperation {
+    fn list_reserved(&self, resolved: &ResolvedTarget) -> Result<(Vec<WireEntry>, QuotaReservation), String> {
+        let limits = &self.hooks.limits;
+        let mut reservation = self.hooks.transfer_memory.try_reserve(self.peer, 0).map_err(|e| e.message)?;
+        let mut entries = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut scanned = 0usize;
+        let denied = |message| fs::FsError::Io(std::io::Error::other(message));
+        resolved.anchored.visit(&resolved.relative, |entry| {
+            if self.cancel.is_cancelled() { return Err(denied("folder request cancelled".to_owned())); }
+            let Some(entry) = entry else {
+                scanned += 1;
+                if scanned > limits.max_folder_list_entries.saturating_mul(2).saturating_add(2) {
+                    return Err(denied("folder scan exceeds the size limit".to_owned()));
+                }
+                return Ok(());
+            };
+            if entries.len() >= limits.max_folder_list_entries {
+                return Err(denied(format!("folder has more than {} entries", limits.max_folder_list_entries)));
             }
-            return Ok(());
-        };
-        if entries.len() >= limits.max_folder_list_entries {
-            return Err(denied(format!("folder has more than {} entries", limits.max_folder_list_entries)));
-        }
-        let entry_bytes = entry.name.len().saturating_add(LIST_ENTRY_OVERHEAD);
-        total_bytes = total_bytes.saturating_add(entry_bytes);
-        if total_bytes > limits.max_folder_list_bytes {
-            return Err(denied("folder listing exceeds the size limit".to_owned()));
-        }
-        reservation.grow(entry_bytes).map_err(|e| denied(e.message))?;
-        entries.push(entry);
-        Ok(())
-    }).map_err(|e| e.format_op(""))?;
-    hooks.hit_blocking(BlockingStage::List);
-    fs::sort_entries(&mut entries);
-    Ok((entries, reservation))
-}
+            let entry_bytes = entry.name.len().saturating_add(LIST_ENTRY_OVERHEAD);
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            if total_bytes > limits.max_folder_list_bytes {
+                return Err(denied("folder listing exceeds the size limit".to_owned()));
+            }
+            reservation.grow(entry_bytes).map_err(|e| denied(e.message))?;
+            entries.push(entry);
+            Ok(())
+        }).map_err(|e| e.format_op(""))?;
+        self.hooks.hit_blocking(BlockingStage::List);
+        fs::sort_entries(&mut entries);
+        Ok((entries, reservation))
+    }
 
-fn read_reserved(peer: NodeId, resolved: &ResolvedTarget, budget: &Arc<PeerQuota>, hooks: &Hooks, cancel: &GuardedCancel) -> Result<ReservedBytes, String> {
-    let mut file = resolved.anchored.open_read(&resolved.relative).map_err(|e| e.format_op(""))?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a file".into());
-    }
-    if meta.len() > MAX_FILE {
-        return Err(too_big("opened"));
-    }
-    let len = meta.len() as usize;
-    let mut reservation = budget.try_reserve(peer, len).map_err(|e| e.message)?;
-    hooks.hit_blocking(BlockingStage::Read);
-    let mut buf = Vec::with_capacity(len);
-    let mut chunk = [0; 8192];
-    let mut reserved = len;
-    loop {
-        if cancel.is_cancelled() { return Err("folder request cancelled".into()); }
-        let count = match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        let end = buf.len() + count;
-        if end as u64 > MAX_FILE { return Err(too_big("opened")); }
-        if end > reserved {
-            reservation.grow(end - reserved).map_err(|e| e.message)?;
-            reserved = end;
-            buf.reserve_exact(count);
+    fn read_reserved(&self, resolved: &ResolvedTarget) -> Result<(Vec<u8>, QuotaReservation), String> {
+        let mut file = resolved.anchored.open_read(&resolved.relative).map_err(|e| e.format_op(""))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("not a file".into());
         }
-        buf.extend_from_slice(&chunk[..count]);
+        if meta.len() > MAX_FILE {
+            return Err(too_big("opened"));
+        }
+        let len = meta.len() as usize;
+        let mut reservation = self.hooks.transfer_memory.try_reserve(self.peer, len).map_err(|e| e.message)?;
+        self.hooks.hit_blocking(BlockingStage::Read);
+        let mut buf = Vec::with_capacity(len);
+        let mut chunk = [0; 8192];
+        let mut reserved = len;
+        loop {
+            if self.cancel.is_cancelled() { return Err("folder request cancelled".into()); }
+            let count = match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            let end = buf.len() + count;
+            if end as u64 > MAX_FILE { return Err(too_big("opened")); }
+            if end > reserved {
+                reservation.grow(end - reserved).map_err(|e| e.message)?;
+                reserved = end;
+                buf.reserve_exact(count);
+            }
+            buf.extend_from_slice(&chunk[..count]);
+        }
+        Ok((buf, reservation))
     }
-    Ok(ReservedBytes { data: buf, _reservation: reservation })
 }
 
 async fn request(node: &Node, peer: NodeId, op: Op, folder: &str, path: &str, upload: &[u8], mut on_reply: impl FnMut(FolderReply) -> Result<bool>) -> Result<()> {

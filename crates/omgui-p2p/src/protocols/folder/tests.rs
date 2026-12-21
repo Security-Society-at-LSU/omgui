@@ -11,6 +11,8 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "linux", windows))]
 use std::sync::Mutex;
 use std::sync::atomic::AtomicI64;
+#[cfg(any(target_os = "linux", windows))]
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
@@ -447,6 +449,23 @@ async fn write_stays_anchored_to_retained_root_when_folder_is_renamed_before_com
 }
 
 #[tokio::test]
+async fn invalid_openings_are_rejected_before_accepting_an_upload() {
+    let h = FolderHarness::new(1_000);
+    h.issue(Action::Write, 10_000);
+    let mut unknown = h.request(Op::Write, "notes.txt", 1);
+    unknown.op = "invalid".into();
+    let oversized = h.request(Op::Write, "notes.txt", MAX_FILE as usize + 1);
+    for (request, message) in [(unknown, "unknown folder request"), (oversized, "files over 16 MiB can't be written over the peer link")] {
+        let Err(err) = h.open(&h.guest_grants, request, CancelToken::new(), Hooks::default()).await else {
+            panic!("accepted an invalid upload");
+        };
+        assert_eq!(err.code, Errc::Rejected);
+        assert_eq!(err.message, message);
+    }
+    assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
+}
+
+#[tokio::test]
 async fn node_open_with_clock_respects_injected_clock_for_grants_and_shared_folders() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::new(1_000);
@@ -714,7 +733,18 @@ async fn unsupported_platform_folder_requests_fail_closed_without_mutating_files
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 }
 
-#[cfg(any(target_os = "linux", windows))]
+impl Default for Hooks {
+    fn default() -> Self {
+        let limits = ResourceLimits::default();
+        let transfer_memory = PeerQuota::new(
+            limits.max_transfer_bytes_per_peer,
+            limits.max_transfer_bytes_global,
+            "transfer memory",
+        );
+        Self::with_budget(limits, transfer_memory)
+    }
+}
+
 impl Hooks {
     fn with_budget(limits: ResourceLimits, transfer_memory: Arc<PeerQuota>) -> Self {
         let blocking_jobs = PeerQuota::new(

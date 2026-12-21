@@ -24,12 +24,8 @@ impl From<io::Error> for FsError {
 impl FsError {
     pub(super) fn format_resolve(&self, path: &str) -> String {
         match self {
-            Self::Outside => format!("{path} is outside the shared folder"),
-            Self::Link => format!("{path} is a symlink"),
-            Self::IsDir => format!("{path} is a folder"),
-            Self::NotFile => "not a file".to_owned(),
-            Self::NameRequired => "name a file to write".to_owned(),
             Self::Io(err) => format!("{path}: {err}"),
+            _ => self.format_op(path),
         }
     }
 
