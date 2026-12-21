@@ -47,7 +47,7 @@
     "@vitejs/plugin-react": "5.2.0",
     "electron": "45.7.0",
     "esbuild": "0.28.2",
-    "htmlparser2": "10.1.0",
+    "htmlparser2": "12.0.0",
     "knip": "5.88.1",
     "resedit": "3.1.1",
     "tsx": "4.23.15",
