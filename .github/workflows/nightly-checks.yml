@@ -73,18 +73,18 @@ jobs:
       - name: Restore the sandbox stub
         timeout-minutes: 10
         if: steps.runtime.outputs.stub == 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.runtime.outputs.stub_path }}
           key: ${{ steps.runtime.outputs.stub_key }}
       - name: Restore the test-tagged omgui-netd
         timeout-minutes: 10
         if: steps.runtime.outputs.netd == 'true'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.runtime.outputs.netd_path }}
           key: netd-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('netd/**', 'go.work', 'go.work.sum', '.gitattributes', '.github/workflows/ci-rust-backend.yml', 'tooling/toolchains.json') }}
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         with:
           key: desktop-timings-v1-${{ runner.os }}-${{ github.run_id }}

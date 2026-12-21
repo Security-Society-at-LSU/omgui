@@ -124,7 +124,7 @@ jobs:
         timeout-minutes: 10
         if: steps.plan.outputs.artifact == '' && steps.plan.outputs.stub == 'true'
         id: stub
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.plan.outputs.stub_path }}
           key: ${{ steps.plan.outputs.stub_key }}
@@ -141,7 +141,7 @@ jobs:
         timeout-minutes: 10
         if: steps.plan.outputs.artifact == '' && steps.plan.outputs.netd == 'true'
         id: netd
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.plan.outputs.netd_path }}
           key: netd-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('netd/**', 'go.work', 'go.work.sum', '.gitattributes', '.github/workflows/ci-rust-backend.yml', 'tooling/toolchains.json') }}

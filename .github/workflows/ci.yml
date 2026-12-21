@@ -90,7 +90,7 @@ jobs:
         timeout-minutes: 10
         with:
           tool: go
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         id: lean
         with:
@@ -168,7 +168,7 @@ jobs:
         run: python3 .github/ci/evidence.py unittest
       - name: Check release attempt isolation
         run: python3 .github/ci/evidence.py command .github/ci/test-release-attempt.sh bash .github/ci/test-release-attempt.sh
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         with:
           path: ${{ runner.temp }}/lean.tar.zst
@@ -350,7 +350,7 @@ jobs:
         env:
           SMOKE: ${{ matrix.smoke || matrix.packaged }}
         run: node --experimental-strip-types ../tooling/doctor/linux.ts
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         id: timings
         if: matrix.units || matrix.smoke || matrix.native != 'none'
@@ -578,7 +578,7 @@ jobs:
         timeout-minutes: 10
         if: env.MACOS_RUST == 'true' && steps.rust-plan.outputs.stub == 'true'
         id: stub
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.rust-plan.outputs.stub_path }}
           key: ${{ steps.rust-plan.outputs.stub_key }}
@@ -599,7 +599,7 @@ jobs:
         timeout-minutes: 10
         if: env.MACOS_RUST == 'true' && steps.rust-plan.outputs.netd == 'true'
         id: netd
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.rust-plan.outputs.netd_path }}
           key: netd-test-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('netd/**', 'go.work', 'go.work.sum', '.gitattributes', '.github/workflows/ci.yml', 'tooling/toolchains.json') }}
@@ -680,7 +680,7 @@ jobs:
           echo "OMGUI_TIMINGS=$RUNNER_TEMP/omgui-timings.json" >> "$GITHUB_ENV"
           echo "OMGUI_RESULT_DIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
           echo "key=desktop-timings-v1-$RUNNER_OS-$(date -u +%F)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         id: timings
         if: env.MACOS_DESKTOP == 'true' && (fromJSON(needs.setup.outputs.macos).desktop.units || env.NATIVE_TESTS != 'none')
@@ -834,7 +834,7 @@ jobs:
         with:
           pattern: coverage-*
           path: ${{ runner.temp }}/coverage
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         timeout-minutes: 10
         with:
           path: ${{ runner.temp }}/lean.tar.zst
