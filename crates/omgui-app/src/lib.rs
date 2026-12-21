@@ -32,11 +32,10 @@ mod services;
 mod session_activity;
 mod turn_policy;
 use omgui_harness_api::workspace::AppEvent;
-pub use api::{Command, SessionRow, keeps_history};
+pub use api::{SessionRow, keeps_history};
 pub use policy::{ACCESS_DEFAULT, effective_access, plan_access_block};
 pub use omgui_session::decision::TIMEOUT_BY;
 pub use session::{CloseSession, OpenSession};
-pub use services::small_model_summarizers;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

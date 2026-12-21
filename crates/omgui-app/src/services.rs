@@ -7,7 +7,6 @@ use omgui_base_api::Summarize;
 use omgui_harness_omp::OneShot;
 use omgui_harness_runtime::registry::HarnessEnv;
 use crate::HARNESSES;
-use omgui_projects::Summarizers;
 use omgui_session::{hooks::SMALL_MODEL, library::Library};
 use omgui_util_api::error::Result;
 use omgui_util_api::LockExt;
@@ -63,16 +62,10 @@ impl Application {
         let config = self.config().load_shared().ok();
         let executable = config.and_then(|cfg| cfg.harness.executables.get(omgui_harness_omp::HARNESS).cloned());
         let launch = crate::accounts::omp_launch(executable);
-        small_model_summarizers(OneShot::with_program(launch.executable, self.data_dir().to_owned()))(Some(SMALL_MODEL)).0
+        small_model(OneShot::with_program(launch.executable, self.data_dir().to_owned()))
     }
 }
 
-pub fn small_model_summarizers(oneshot: OneShot) -> Summarizers {
-    Arc::new(move |model| {
-        let model = oneshot.pick(model).to_owned();
-        let name = model.trim_start_matches('@').to_owned();
-        let oneshot = oneshot.clone().with_model(model.clone());
-        let oneshot = if model.starts_with('@') { oneshot.with_thinking("low") } else { oneshot };
-        (oneshot.summarize(), Some(name))
-    })
+pub(super) fn small_model(oneshot: OneShot) -> Summarize {
+    oneshot.with_model(SMALL_MODEL).with_thinking("low").summarize()
 }

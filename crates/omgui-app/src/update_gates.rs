@@ -29,7 +29,7 @@ pub fn adapters() -> Adapters {
         config_keys: ask(config_keys),
         protocol_versions: ask(protocol_versions),
         contract: ask(contract),
-        reviewer: Arc::new(|exe: &Path| OneShot::new(exe, std::env::temp_dir()).with_timeout(Duration::from_secs(180)).with_model("@smol").with_thinking("low").summarize()),
+        reviewer: Arc::new(|exe: &Path| crate::services::small_model(OneShot::new(exe, std::env::temp_dir()).with_timeout(Duration::from_secs(180)))),
     }
 }
 

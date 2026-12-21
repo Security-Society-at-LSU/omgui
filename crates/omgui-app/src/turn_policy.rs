@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{ContextDelivery, Feature, Prompt};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
-use omgui_core_api::{Dom, ElementKind, attr};
+use omgui_core_api::{Dom, attr};
 use omgui_core_api::NodeId;
 use omgui_journal::commands::{latest_omp_commands, latest_acp_commands};
 use omgui_projects::Summarizers;
@@ -93,7 +93,7 @@ impl Application {
             if state.epoch != epoch { return; }
             let Some(latest) = writer.with_dom(|dom| {
                 dom.get(turn)?;
-                Some(dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).next_back()).is_some_and(|last| last.id == turn))
+                Some(dom.turns().next_back().is_some_and(|last| last.id == turn))
             }) else { return };
             let message = match result {
                 Ok(Some(note)) => {
