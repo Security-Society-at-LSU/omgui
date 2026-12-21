@@ -178,7 +178,7 @@ impl Omp2Mapper {
         for (id, is_call) in std::mem::take(&mut self.open) {
             if is_call { w.close(id, call)? } else { w.set(id, attr::STATUS, message)? }
         }
-        self.ledger.end_turn(w, status, |_| {})
+        self.ledger.end_turn(w, status, |_| {}).map(drop)
     }
 
     fn running_turn(&mut self) -> Option<NodeId> {

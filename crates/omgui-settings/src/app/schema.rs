@@ -28,7 +28,7 @@ macro_rules! serde_default {
         }
     )*};
 }
-serde_default!(SurfaceSettings, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
+serde_default!(Config, SurfaceSettings, HarnessSettings, NetworkSettings, Discovery, UpdaterSettings);
 
 pub(super) fn yes() -> bool { true }
 fn omp() -> String { "omp".to_owned() }
@@ -169,10 +169,6 @@ pub struct Config {
     pub extensions: BTreeMap<String, ExtensionConfig>,
     #[serde(skip)]
     pub(crate) unknown: Vec<UnknownKey>,
-}
-
-impl Default for Config {
-    fn default() -> Self { Table::new().try_into().expect("serde defaults deserialize") }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

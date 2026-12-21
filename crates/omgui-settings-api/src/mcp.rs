@@ -7,8 +7,6 @@ pub trait McpStore: Send + Sync {
     fn save_servers(&self, servers: BTreeMap<String, McpServer>) -> omgui_util_api::error::Result<()>;
 }
 
-fn yes() -> bool { true }
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "McpServerRepr")]
 pub struct McpServer {
@@ -19,7 +17,7 @@ pub struct McpServer {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct McpServerRepr {
-    #[serde(default = "yes")] enabled: bool,
+    #[serde(default = "crate::yes")] enabled: bool,
     command: Option<String>,
     args: Vec<String>,
     env: BTreeMap<String, String>,

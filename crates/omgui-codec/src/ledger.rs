@@ -12,13 +12,6 @@ pub struct OpenTurn<K> {
     pub waiting: Vec<NodeId>,
 }
 
-#[derive(Debug)]
-pub enum EndEvent<'a, K> {
-    Child { key: &'a K, node: NodeId },
-    Decision(NodeId),
-    Turn { node: NodeId, status: TurnStatus },
-}
-
 pub fn cancel_stale(dom: &Dom, w: &DomWriter) -> Result<()> {
     dom.iter().try_for_each(|node| match (node.kind, node.str_attr(attr::STATUS)) {
         (E::Message, Some("streaming")) => w.set(node.id, attr::STATUS, MessageStatus::Cancelled),
@@ -65,11 +58,7 @@ impl<K: Hash + Eq> TurnLedger<K> {
         self.turn.as_ref()
     }
 
-    pub fn begin(&mut self, w: &DomWriter, p: &Prompt) -> Result<NodeId> {
-        self.begin_with(w, Some(p))
-    }
-
-    pub fn begin_with(&mut self, w: &DomWriter, prompt: Option<&Prompt>) -> Result<NodeId> {
+    pub fn begin(&mut self, w: &DomWriter, prompt: Option<&Prompt>) -> Result<NodeId> {
         let node = w.insert(self.session, E::Turn, [(attr::STATUS, TurnStatus::Running)], "")?;
         if let Some(p) = prompt {
             let by = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::BY, p.by.as_str())];
@@ -107,20 +96,18 @@ impl<K: Hash + Eq> TurnLedger<K> {
         }
     }
 
-    pub fn end_turn(&mut self, w: &DomWriter, status: TurnStatus, mut hook: impl FnMut(EndEvent<'_, K>)) -> Result<()> {
-        let Some(turn) = self.turn.take() else { return Ok(()) };
+    pub fn end_turn(&mut self, w: &DomWriter, status: TurnStatus, mut decision_closed: impl FnMut(NodeId)) -> Result<Option<OpenTurn<K>>> {
+        let Some(turn) = self.turn.take() else { return Ok(None) };
         let child_status = if status == TurnStatus::Error { CallStatus::Error } else { CallStatus::Cancelled };
-        for (key, &node) in &turn.open {
+        for &node in turn.open.values() {
             w.set(node, attr::STATUS, child_status)?;
-            hook(EndEvent::Child { key, node });
         }
-        for decision in turn.waiting {
+        for &decision in &turn.waiting {
             w.close(decision, DecisionStatus::Cancelled)?;
-            hook(EndEvent::Decision(decision));
+            decision_closed(decision);
         }
         w.close(turn.node, status)?;
-        hook(EndEvent::Turn { node: turn.node, status });
-        Ok(())
+        Ok(Some(turn))
     }
 
     pub fn close(&mut self) {

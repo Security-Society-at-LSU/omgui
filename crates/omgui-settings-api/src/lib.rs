@@ -36,10 +36,10 @@ fn yes() -> bool { true }
 pub struct SandboxSettings {
     #[serde(default = "docker_image")] pub docker_image: String,
     #[serde(default)] pub docker_network: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub firecracker_kernel: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub firecracker_rootfs: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub vm_disk: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub vm_kernel: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub firecracker_kernel: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub firecracker_rootfs: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub vm_disk: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub vm_kernel: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ssh_hosts: Vec<String>,
 }
 
