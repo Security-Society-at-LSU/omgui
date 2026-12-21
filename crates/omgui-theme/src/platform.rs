@@ -12,13 +12,7 @@ pub(crate) fn hash_metadata(meta: &fs::Metadata, hash: &mut DefaultHasher) {
 }
 
 pub(crate) fn reject_links(meta: fs::Metadata) -> io::Result<fs::Metadata> {
-    let linked = meta.is_symlink();
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        linked || meta.file_attributes() & 0x400 != 0
-    };
-    if linked { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "linked theme paths are not supported")); }
+    if omgui_fs::is_link(&meta) { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "linked theme paths are not supported")); }
     Ok(meta)
 }
 

@@ -1,3 +1,4 @@
+#[cfg(not(test))]
 use std::fs::Metadata;
 use std::path::Path;
 
@@ -9,16 +10,6 @@ pub fn is_local_absolute(folder: &Path) -> bool {
         return false;
     }
     folder.is_absolute()
-}
-
-pub(crate) fn linked(metadata: &Metadata) -> bool {
-    let linked = metadata.is_symlink();
-    #[cfg(windows)]
-    let linked = {
-        use std::os::windows::fs::MetadataExt;
-        linked || metadata.file_attributes() & 0x400 != 0
-    };
-    linked
 }
 
 #[cfg(not(test))]

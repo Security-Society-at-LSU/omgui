@@ -9,6 +9,7 @@ publish.workspace = true
 default = ["host"]
 host = [
     "dep:omgui-exec",
+    "dep:omgui-fs",
     "dep:omgui-workload",
     "dep:omgui-id",
     "dep:omgui-ssh",
@@ -31,6 +32,7 @@ vm = ["host"]
 ovnfs = ["host"]
 
 [dependencies]
+omgui-fs = { workspace = true, optional = true }
 omgui-harness-api = { workspace = true, optional = true }
 omgui-harness-runtime = { workspace = true, optional = true }
 omgui-tools = { workspace = true, optional = true }

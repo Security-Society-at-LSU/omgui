@@ -172,16 +172,7 @@ pub fn parse_instance(key: &str) -> io::Result<Instance<'_>> {
 }
 
 fn checked_entry(path: &Path, directory: bool) -> io::Result<Option<Metadata>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let linked = crate::platform::linked(&meta);
-    if linked || if directory { !meta.is_dir() } else { !meta.is_file() } {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("Unsafe tile storage path: {}", path.display())));
-    }
-    Ok(Some(meta))
+    omgui_fs::checked_entry(path, directory, "tile storage")
 }
 
 fn checked_dir(path: &Path, create: bool) -> io::Result<bool> {

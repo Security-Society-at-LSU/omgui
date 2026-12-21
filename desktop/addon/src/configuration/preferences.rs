@@ -98,16 +98,7 @@ fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
 }
 
 fn entry(path: &Path, dir: bool) -> Io<Option<Metadata>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let linked = crate::platform::configuration::linked(&metadata);
-    if linked || if dir { !metadata.is_dir() } else { !metadata.is_file() } {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("Unsafe preferences path: {}", path.display())));
-    }
-    Ok(Some(metadata))
+    omgui_fs::checked_entry(path, dir, "preferences")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

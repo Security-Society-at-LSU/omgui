@@ -209,7 +209,7 @@ fn check_workspace_parents(root: &Path, relative: &str, removed_files: &BTreeSet
         rel.push_str(part);
         dir.push(part);
         match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() && !crate::isolation::is_link(&meta) => {}
+            Ok(meta) if meta.is_dir() && !omgui_fs::is_link(&meta) => {}
             Ok(_) if removed_files.contains(rel.as_str()) => return Ok(()),
             Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, "a workspace parent is no longer a directory")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -226,7 +226,7 @@ fn dir_clears(root: &Path, rel: &str, removed_files: &BTreeSet<&str>, removed_di
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = format!("{rel}/{name}");
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { return false };
-        if meta.is_dir() && !crate::isolation::is_link(&meta) {
+        if meta.is_dir() && !omgui_fs::is_link(&meta) {
             if !removed_dirs.contains(child.as_str()) || !dir_clears(root, &child, removed_files, removed_dirs) {
                 return false;
             }
@@ -294,7 +294,7 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
         if !checked(rel, &removed_files, &mut problems) { continue; }
         let dst = workspace.join(rel);
         match std::fs::symlink_metadata(&dst) {
-            Ok(meta) if meta.is_dir() && !crate::isolation::is_link(&meta) => {
+            Ok(meta) if meta.is_dir() && !omgui_fs::is_link(&meta) => {
                 if keep { continue; }
                 removed_dirs.insert(rel.as_str());
                 if dir_clears(workspace, rel, &removed_files, &removed_dirs) {
@@ -316,7 +316,7 @@ fn apply(workspace: &Path, staging: &Path, base: &Manifest) -> Result<()> {
         let (src, dst) = (staging.join(rel), workspace.join(rel));
         if same(&src, &dst) || !checked(rel, &removed_files, &mut problems) { continue; }
         if stamp(&dst) != base.files.get(rel).copied()
-            || (std::fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_dir() && !crate::isolation::is_link(&meta))
+            || (std::fs::symlink_metadata(&dst).is_ok_and(|meta| meta.is_dir() && !omgui_fs::is_link(&meta))
                 && !removed_dirs.contains(rel.as_str()))
         {
             problems.push(format!("{rel} changed on this machine during the run"));
