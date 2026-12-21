@@ -12,7 +12,7 @@ use omgui_harness_api::{Capabilities, LaunchReviewFile};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::{Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::DecisionKind;
-use omgui_harness::testing::{ScriptedAdapter, allow_once, vote, waiting_decision};
+use omgui_harness::testing::{FakeProcess, ScriptedAdapter, allow_once, vote, waiting_decision};
 use omgui_mcp::{Manager, Options, allow_all, to_output};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
@@ -21,6 +21,11 @@ fn register(app: &Application, adapter: ScriptedAdapter) -> Arc<ScriptedAdapter>
     let adapter = Arc::new(adapter);
     app.register_adapter(adapter.clone(), &[]);
     adapter
+}
+
+fn register_cli(app: &Application, harness: &str, executable: &std::path::Path) {
+    let entry = omgui_app::HARNESSES.find(harness).unwrap();
+    app.register_adapter((entry.build)(&Default::default(), Some(executable.to_owned())), entry.traits.approval_modes);
 }
 
 async fn delegate(app: &Application, parent: &str, args: Json) -> Outcome {
@@ -148,12 +153,11 @@ async fn native_targets_hide_unqualified_versions_and_require_review_before_laun
     ] {
         let (dir, app) = application();
         let exe = dir.path().join("cli");
-        let entry = omgui_app::HARNESSES.find(harness).unwrap();
         let install = |version: &str| {
             omgui_exec::exec::write_executable(&exe, format!(
                 "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; else touch launched; exit 1; fi\n"
             )).unwrap();
-            app.register_adapter((entry.build)(&Default::default(), Some(exe.clone())), entry.traits.approval_modes);
+            register_cli(&app, harness, &exe);
         };
         app.config().edit(|c| c.interop.allow(harness, false, true)).unwrap();
         start_as(&app, "omp", "lead", "yolo").await;
@@ -266,25 +270,17 @@ async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     let (dir, app) = application();
     start(&app, "parent").await;
 
-    let executable = dir.path().join("omp");
-    omgui_exec::exec::write_executable(&executable, r#"#!/bin/sh
-case "$1" in
-    --version) printf '%s\n' '19.4.1' ;;
-    --help)
-        if [ ! -f "${0%/*}/probe-ready" ]; then
-            printf '%s\n' 'help temporarily unavailable' >&2
-            exit 1
-        fi
-        printf '%s\n' '  --no-tools    load no MCP, extensions or custom tools'
-        ;;
-    *) exit 88 ;;
-esac
-"#).unwrap();
+    let fake = FakeProcess::named(dir.path(), "omp", "exit 88\n").unwrap();
+    std::fs::write(dir.path().join("version"), "19.4.1\n").unwrap();
+    std::fs::write(dir.path().join("help"), "  --no-tools    load no MCP, extensions or custom tools\n").unwrap();
+    let failure = dir.path().join("help-stderr");
+    std::fs::write(&failure, "help temporarily unavailable\n").unwrap();
+    let executable = fake.executable().to_owned();
     let config = OmpAdapterConfig { executable, ..OmpAdapterConfig::new("test-node", dir.path().join("state")) };
     app.register_adapter(Arc::new(OmpAdapter::new(config)), OMP_APPROVAL_MODES);
     let probe = async || tokio::time::timeout(Duration::from_secs(4), capabilities(&app, "parent")).await.unwrap();
     assert_eq!(probe().await["targets"], json!([]));
-    std::fs::write(dir.path().join("probe-ready"), "").unwrap();
+    std::fs::remove_file(failure).unwrap();
     assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]));
     app.shutdown().await.unwrap();
 }
@@ -477,15 +473,12 @@ async fn nested_antigravity_worker_keeps_omp_policy_folder_but_not_native_read_p
 #[tokio::test]
 async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protection() {
     use omgui_harness_antigravity::HARNESS;
-    use omgui_harness::testing::FakeProcess;
 
     let (dir, app) = application();
     let fake = FakeProcess::install(dir.path(), r#"< initialize init
 > {"jsonrpc":"2.0","id":{{init}},"result":{"protocolVersion":1,"agentInfo":{"version":"1.5.29"},"authMethods":[{"id":"oauth-personal"}]}}
 "#).unwrap();
-    let registered = omgui_app::HARNESSES.find(HARNESS).unwrap();
-    let adapter = (registered.build)(&Default::default(), Some(fake.executable().to_owned()));
-    app.register_adapter(adapter, registered.traits.approval_modes);
+    register_cli(&app, HARNESS, fake.executable());
     app.ensure_interop_host().await.unwrap();
     start(&app, "parent").await;
     let args = json!({"harness":HARNESS, "task":"Review the orchard", "access":"read-only"});
@@ -533,12 +526,10 @@ fn assert_opencode_isolated(app: &Application) {
 async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
     let (directory, app) = opencode_host().await;
     let harness = "opencode";
-    let registered = omgui_app::HARNESSES.find(harness).unwrap();
-    let adapter = (registered.build)(&Default::default(), Some(directory.path().join("not-installed")));
     let external = omgui_harness_opencode::OpenCodeAdapter::new(omgui_harness_opencode::DEFAULT_URL);
     assert!(Adapter::interop_restriction(&external).is_some(), "external-URL OpenCode stays restricted");
     assert!(Adapter::caller_restriction(&external).is_some(), "external-URL OpenCode cannot be a caller");
-    app.register_adapter(adapter, registered.traits.approval_modes);
+    register_cli(&app, harness, &directory.path().join("not-installed"));
     assert_opencode_isolated(&app);
     let result = delegate(&app, "parent", json!({"harness":harness, "task":"Review the orchard"})).await;
     assert!(matches!(result, Err("target_interop_restricted")));
@@ -548,7 +539,6 @@ async fn opencode_opt_in_cannot_override_directory_scoped_mcp_restriction() {
 
 #[tokio::test]
 async fn target_only_opencode_candidate_admits_targets_but_restricts_caller_injection() {
-    use omgui_harness::testing::FakeProcess;
     use omgui_harness_opencode::OpenCodeAdapter;
     use omgui_harness_runtime::qualification::{self, Os, Profile, Versions};
 
@@ -628,11 +618,7 @@ async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() 
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
     start(&app, "parent").await;
     let args = json!({"harness":"antigravity", "task":"Inspect the orchard", "access":"ask"});
-    let (_, mut updates, _) = delegate(&app, "parent", args).await
-        .expect("compatibility Ask admits without opt-in");
-    let result = finished(&mut updates).await;
-    assert_eq!(result["status"], "done", "{result}");
-    let launch = target.seen().configs.pop().unwrap();
+    let launch = granted_launch(&app, "parent", &target, args, AccessLevel::Ask).await;
     assert!(launch.allow_unverified, "interop preparation must not clear an admitted caveat's opt-in");
     assert_eq!(launch.delegated_caveat.as_deref(), Some("auto may execute"));
     assert!(launch.mcp_servers.is_empty() && launch.host_tools.is_empty(), "an admitted caveat strips session tools");

@@ -21,33 +21,25 @@ use tempfile::TempDir;
 #[tokio::test]
 async fn omp_and_omp2_share_concurrent_version_probes() {
     use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig};
-    let dir = tempfile::tempdir().unwrap();
     let script = r#"< set_dom_subscription sub
 > {"type":"response","id":{{sub}},"success":true}
 < get_state st
 > {"type":"response","id":{{st}},"success":true,"data":{"sessionId":"native-7"}}
 "#;
-    let fake = FakeProcess::install(dir.path(), script).unwrap();
-    std::fs::write(dir.path().join("help"), r#"
+    let fake = FakeProcess::scripted(script);
+    let dir = fake.dir();
+    std::fs::write(dir.join("help"), r#"
   --no-tools    Allow only the built-in tools named in --tools; load no MCP,
                 LSP, extensions, custom tools or memory
   --approval-mode=<value>    Override tools.approvalMode for this session (always-ask|always-ask-cached|write|yolo)
   --no-extensions    Disable extension discovery
 "#).unwrap();
-    std::fs::write(dir.path().join("version"), "19.5.0\n").unwrap();
-    let count = dir.path().join("version-count");
+    std::fs::write(dir.join("version"), "19.5.0\n").unwrap();
+    let count = dir.join("version-count");
     std::fs::write(&count, "").unwrap();
-    let harness = fake.executable().display();
-    #[cfg(windows)]
-    let wrapper = dir.path().join("wrap.cmd");
-    #[cfg(not(windows))]
-    let wrapper = dir.path().join("wrap");
-    #[cfg(windows)]
-    std::fs::write(&wrapper, format!("@echo off\r\nif \"%~1\"==\"--version\" echo x>>\"{}\"\r\n\"{}\" %*\r\n", count.display(), harness)).unwrap();
-    #[cfg(not(windows))]
-    omgui_exec::exec::write_executable(&wrapper, format!("#!/bin/sh\ncase \"$1\" in --version) printf x >> \"{}\" ;; esac\nexec \"{}\" \"$@\"\n", count.display(), harness)).unwrap();
-    let omp = OmpAdapter::new(OmpAdapterConfig { executable: wrapper.clone(), ..OmpAdapterConfig::new("owner", dir.path().join("state")) });
-    let omp2 = omgui_engine::EngineAdapter::new(&omgui_harness_omp2::DIALECT, wrapper);
+    let executable = fake.executable().to_owned();
+    let omp = OmpAdapter::new(OmpAdapterConfig { executable, ..OmpAdapterConfig::new("owner", dir.join("state")) });
+    let omp2 = omgui_engine::EngineAdapter::new(&omgui_harness_omp2::DIALECT, fake.executable());
     let (omp_ready, omp2_ready) = futures::join!(omp.availability(), omp2.availability());
     assert!(omp_ready.is_ready(), "{omp_ready:?}");
     assert!(omp2_ready.is_ready(), "{omp2_ready:?}");
@@ -374,10 +366,11 @@ impl Plan {
         }));
     }
 
-    async fn reserve(&self) -> (Feed, PendingClose) {
-        let feed = self.app.subscribe();
+    async fn reserve(&self) -> (History, Feed, PendingClose) {
+        let mut feed = self.app.subscribe();
         let (_, close) = start_with_close(&self.app, ScriptedAdapter::new("scripted"), self.config(Some(SessionMode::Plan))).await;
-        (feed, close)
+        journal(&mut feed, |_| true).await;
+        (self.history(), feed, close)
     }
 
     async fn advisors(&self, feed: &mut Feed, expected: &[(NodeId, Option<&str>)]) -> Arc<Dom> {
@@ -393,8 +386,7 @@ impl Plan {
 
     async fn execute_only_and_shutdown(&self, feed: &mut Feed, expected: &str, case: impl std::fmt::Debug) {
         let review = waiting(&self.app, self.id, DecisionKind::Plan, feed).await;
-        let dom = self.app.snapshot(self.id).unwrap();
-        assert_eq!(dom.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected], "{case:?}");
+        assert_eq!(fixture::only_card(&self.app.snapshot(self.id).unwrap(), expected), review, "{case:?}");
         approve_plan(&self.app, self.id, review).await;
         self.assert_executed(expected);
         self.app.shutdown().await.unwrap();
@@ -687,9 +679,7 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
 async fn plan_retries_a_refusal_only_after_the_competing_claim_releases() {
     for (close, burst) in [(false, 4097), (true, 4097), (true, 0)] {
         let plan = Plan::new(1, "claimed");
-        let (mut feed, denied) = plan.reserve().await;
-        let log = plan.history();
-        journal(&mut feed, |_| true).await;
+        let (log, mut feed, denied) = plan.reserve().await;
         let (turn, msg) = log.entry(TurnStatus::Cancelled, "");
         let approval = log.commit(decision(turn, DecisionKind::Approval, "blocked", "blocked"));
         let manual = plan.app.answer(plan.id, approval.node, decide(if close { answer::DENY } else { answer::ALLOW_ONCE }));
@@ -715,9 +705,7 @@ async fn a_paused_denial_preserves_the_next_ready_position_of_an_unsubmitted_tur
     use TurnStatus::{Cancelled, Done};
     for before in [0, 4095, 4096] {
         let plan = Plan::new(1, "retry");
-        let (mut feed, close) = plan.reserve().await;
-        journal(&mut feed, |_| true).await;
-        let log = plan.history();
+        let (log, mut feed, close) = plan.reserve().await;
         let filler = log.lag(Cancelled, before);
         let m = log.propose(Done, "A1").1;
         log.commit(decision(filler, DecisionKind::Approval, "deny", "blocked"));
@@ -742,14 +730,14 @@ async fn a_plan_retry_after_advisor_selection_precedes_the_next_ready_turn() {
         use std::sync::atomic::Ordering;
         let plan = Plan::new(1, "advisor-retry");
         plan.app.config().edit(|config| config.set_session_hook("scripted", SessionHook::Advisor, advisor)).unwrap();
-        let (mut feed, reservation) = if close {
-            let (feed, close) = plan.reserve().await;
-            (feed, Some(close))
+        let (log, mut feed, reservation) = if close {
+            let (log, feed, close) = plan.reserve().await;
+            (log, feed, Some(close))
         } else {
-            (plan.start(Some(SessionMode::Plan)).await.1, None)
+            let (log, mut feed, _) = plan.start(Some(SessionMode::Plan)).await;
+            journal(&mut feed, |_| true).await;
+            (log, feed, None)
         };
-        journal(&mut feed, |_| true).await;
-        let log = plan.history();
         let filler = log.turn(Cancelled);
         let mut answer = close.then(|| {
             let question = log.commit(decision(filler, DecisionKind::Question, "manual", "manual"));
@@ -850,9 +838,7 @@ async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
 async fn cancelled_close_during_last_prefix_denial_preserves_the_only_done_in_replay() {
     let plan = Plan::new(1, "denial");
     plan.advisor(|_| "reviewed");
-    let (mut feed, close) = plan.reserve().await;
-    journal(&mut feed, |_| true).await;
-    let log = plan.history();
+    let (log, mut feed, close) = plan.reserve().await;
     let filler = log.lag(TurnStatus::Running, 4095);
     let approval = log.commit(decision(filler, DecisionKind::Approval, "deny", "blocked")).node;
     let (done, _) = log.propose(TurnStatus::Running, "only plan");
@@ -899,9 +885,29 @@ async fn plan_approval_executes_without_a_frontend() {
     app.shutdown().await.unwrap();
 }
 
-async fn execute_plan(app: &Application, id: &str, feed: &mut Feed) {
-    let review = request(app, id, "write the plan", DecisionKind::Plan, feed).await;
+async fn verify_relaunch_and_shutdown(app: &Application, id: &str, adapter: &ScriptedAdapter, feed: Option<Feed>, check: impl Fn(&SessionConfig)) {
+    app.set_mode(id, SessionMode::Plan).await.unwrap();
+    let configs = adapter.seen().configs;
+    assert_eq!(configs.len(), 2, "entering Plan relaunches the harness");
+    let plan = &configs[1];
+    assert!(plan.app_plan, "Plan mode launches with the verified read-only restriction");
+    assert!(plan.host_tools.is_empty() && plan.mcp_servers.is_empty(), "a restricted launch gets no interop");
+    assert_eq!(app.snapshot(id).unwrap().root().unwrap().str_attr(attr::MODE), Some("plan"));
+    check(plan);
+
+    let mut feed = feed.unwrap_or_else(|| app.subscribe());
+    let review = request(app, id, "write the plan", DecisionKind::Plan, &mut feed).await;
     approve_plan(app, id, review).await;
+    let configs = adapter.seen().configs;
+    assert_eq!(configs.len(), 3, "approving restores an ordinary process before execution");
+    let normal = &configs[2];
+    assert!(!normal.app_plan);
+    assert!(normal.host_tools.iter().any(|tool| tool.name == "delegate"), "ordinary interop is restored");
+    check(normal);
+    let dom = app.snapshot(id).unwrap();
+    assert_eq!(dom.root().unwrap().str_attr(attr::MODE), Some("normal"));
+    assert!(dom.iter().any(|node| node.is_user_message() && node.text.contains("The user approved this plan")));
+    app.shutdown().await.unwrap();
 }
 
 async fn approve_plan(app: &Application, session: &str, review: NodeId) {
@@ -954,22 +960,7 @@ async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
     app.answer("plan", approval, decide(answer::ALLOW_SESSION)).await.unwrap();
     assert_eq!(adapter.seen().configs.len(), 1);
 
-    app.set_mode("plan", SessionMode::Plan).await.unwrap();
-    let configs = adapter.seen().configs;
-    assert_eq!(configs.len(), 2, "entering Plan relaunches the harness");
-    assert!(configs[1].app_plan, "Plan mode launches with the verified read-only restriction");
-    assert!(configs[1].host_tools.is_empty() && configs[1].mcp_servers.is_empty(), "a restricted launch gets no interop");
-    assert_eq!(app.snapshot("plan").unwrap().root().unwrap().str_attr(attr::MODE), Some("plan"));
-
-    execute_plan(&app, "plan", &mut feed).await;
-    let configs = adapter.seen().configs;
-    assert_eq!(configs.len(), 3, "approving restores an ordinary process before execution");
-    assert!(!configs[2].app_plan);
-    assert!(configs[2].host_tools.iter().any(|tool| tool.name == "delegate"), "ordinary interop is restored");
-    let dom = app.snapshot("plan").unwrap();
-    assert_eq!(dom.root().unwrap().str_attr(attr::MODE), Some("normal"));
-    assert!(dom.iter().any(|node| node.is_user_message() && node.text.contains("The user approved this plan")));
-    app.shutdown().await.unwrap();
+    verify_relaunch_and_shutdown(&app, "plan", &adapter, Some(feed), |_| {}).await;
 }
 
 #[tokio::test]
@@ -1047,7 +1038,7 @@ async fn resume_rearms_cancelled_plan_review_once() {
 async fn plan_relaunch_preserves_effective_launch_inputs() {
     use omgui_tools_api::{CallCtx, ToolOutput};
     let (data, app, adapter) = scripted(2, omp());
-    let mut feed = app.subscribe();
+    let feed = app.subscribe();
     let executable = data.path().join("managed-omp");
     let contributed = omgui_tools::typed("project_read", "A contributed tool", |_: CallCtx, _: serde_json::Value| async move {
         Ok(ToolOutput::text(""))
@@ -1061,20 +1052,13 @@ async fn plan_relaunch_preserves_effective_launch_inputs() {
     drop(close.try_recv().unwrap());
     assert!(Arc::ptr_eq(&original, &app.binding("keep").unwrap()));
 
-    app.set_mode("keep", SessionMode::Plan).await.unwrap();
-    let plan = adapter.seen().configs.pop().unwrap();
-    assert_eq!(plan.executable.as_deref(), Some(executable.as_path()), "the managed executable survives entering Plan");
-    assert_eq!(plan.disabled_tools, ["read"], "disabled tools survive entering Plan");
-    assert!(plan.app_plan && plan.host_tools.is_empty() && plan.mcp_servers.is_empty(), "a restricted launch strips contributions");
-
-    execute_plan(&app, "keep", &mut feed).await;
-    let normal = adapter.seen().configs.pop().unwrap();
-    assert!(!normal.app_plan);
-    assert_eq!(normal.executable.as_deref(), Some(executable.as_path()), "the managed executable survives the return to Normal");
-    assert_eq!(normal.disabled_tools, ["read"], "disabled tools survive the return to Normal");
-    assert!(normal.host_tools.iter().any(|tool| tool.name == "project_read"), "caller-contributed tools survive the relaunch");
-    assert!(normal.host_tools.iter().any(|tool| tool.name == "delegate"), "interop is restored on approval");
-    app.shutdown().await.unwrap();
+    verify_relaunch_and_shutdown(&app, "keep", &adapter, Some(feed), |launch| {
+        assert_eq!(launch.executable.as_deref(), Some(executable.as_path()), "the managed executable survives relaunch");
+        assert_eq!(launch.disabled_tools, ["read"], "disabled tools survive relaunch");
+        if !launch.app_plan {
+            assert!(launch.host_tools.iter().any(|tool| tool.name == "project_read"), "caller-contributed tools survive the relaunch");
+        }
+    }).await;
 }
 
 #[tokio::test]
@@ -1129,15 +1113,8 @@ async fn plan_relaunch_refreshes_live_model_and_effort() {
     let log = History::new(app.library().live("live").unwrap().writer);
     log.commit(Draft::set(log.root, attr::EFFORT, "high"));
 
-    app.set_mode("live", SessionMode::Plan).await.unwrap();
-    let plan = adapter.seen().configs.pop().unwrap();
-    assert_eq!(plan.model.as_deref(), Some("example/large"), "the live model survives entering Plan");
-    assert_eq!(plan.effort.as_deref(), Some("high"), "the live effort survives entering Plan");
-
-    let mut feed = app.subscribe();
-    execute_plan(&app, "live", &mut feed).await;
-    let normal = adapter.seen().configs.pop().unwrap();
-    assert_eq!(normal.model.as_deref(), Some("example/large"), "the live model survives the return to Normal");
-    assert_eq!(normal.effort.as_deref(), Some("high"), "the live effort survives the return to Normal");
-    app.shutdown().await.unwrap();
+    verify_relaunch_and_shutdown(&app, "live", &adapter, None, |launch| {
+        assert_eq!(launch.model.as_deref(), Some("example/large"), "the live model survives relaunch");
+        assert_eq!(launch.effort.as_deref(), Some("high"), "the live effort survives relaunch");
+    }).await;
 }
