@@ -324,9 +324,7 @@ impl Importer<'_> {
         };
         let call = call.node;
         let w = self.writer;
-        if let Some(started) = l.payload.get("started_at_ms").and_then(Json::as_i64) {
-            w.set(call, attr::STARTED, started)?;
-        }
+        w.set_if_some(call, attr::STARTED, l.payload.get("started_at_ms").and_then(Json::as_i64))?;
         match status {
             Some(status) => w.set(call, attr::STATUS, status)?,
             None => w.clear(call, attr::STATUS)?,

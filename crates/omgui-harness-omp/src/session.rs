@@ -718,15 +718,11 @@ impl OmpAdapter {
         if !state.session_id.is_empty() {
             w.set(root, attr::NATIVE_ID, state.session_id.as_str())?;
         }
-        if let Some(path) = state.session_file.as_deref() {
-            w.set(root, X_SESSION_FILE, path)?;
-        }
+        w.set_if_some(root, X_SESSION_FILE, state.session_file.as_deref())?;
         if let Some(model) = &state.model {
             w.set(root, attr::MODEL, model.selector())?;
         }
-        if let Some(effort) = state.configured_effort() {
-            w.set(root, attr::EFFORT, effort)?;
-        }
+        w.set_if_some(root, attr::EFFORT, state.configured_effort())?;
         let initial = if state.is_streaming { SessionState::Running } else { SessionState::Idle };
         let queue = state.queued_messages;
         let mut mapper = Mapper::new(root).titled(titled || config.named);
@@ -846,9 +842,7 @@ impl Adapter for OmpAdapter {
         }
         let state = session.client.request::<rpc::SessionState>(Command::GetState).await?;
         let w = DomWriter::new(&*session.shared.sink);
-        if let Some(path) = state.session_file {
-            w.set(root, X_SESSION_FILE, path)?;
-        }
+        w.set_if_some(root, X_SESSION_FILE, state.session_file)?;
         if !state.session_id.is_empty() {
             w.set(root, attr::NATIVE_ID, state.session_id.as_str())?;
             session.shared.mapper.locked().native_output_scope = state.session_id;

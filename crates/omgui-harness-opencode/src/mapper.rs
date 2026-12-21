@@ -450,9 +450,7 @@ impl Mapper {
         }
         let turn = match self.turns.get(&id).copied() {
             Some(turn) => {
-                if let Some(created) = created {
-                    w.set(turn, attr::STARTED, created)?;
-                }
+                w.set_if_some(turn, attr::STARTED, created)?;
                 turn
             }
             None => {

@@ -1365,7 +1365,7 @@ impl Mapper {
             self.w().insert(scope, E::Job, attrs, "")?
         };
         if kind == JobKind::Subagent {
-            if let Some(run) = run_id { self.w().set(job, AGENT_RUN_ID, run)?; }
+            self.w().set_if_some(job, AGENT_RUN_ID, run_id)?;
             self.subagents.entry(task.to_owned()).or_default().push(AgentExecution {
                 job, terminal: None, tool: tool_use_id.map(str::to_owned), run: run_id.map(str::to_owned),
             });
@@ -1574,7 +1574,7 @@ impl Mapper {
         if self.app_capabilities.capture && tool.starts_with("mcp__") && let Some(entry) = &mut entry {
             entry.input = input.take();
         }
-        if let Some(title) = title { w.set(call, attr::TITLE, title)?; }
+        w.set_if_some(call, attr::TITLE, title)?;
         if let Some(entry) = &mut entry { entry.task = TaskProjection::prepare(tool, || input.take()); }
         if !SUBAGENT_TOOLS.contains(&tool) || self.jobs.contains_key(id) { return Ok(()); }
         let mut attrs = vec![(attr::KIND, V::from(JobKind::Subagent)), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, call.into()), (attr::STARTED, V::Int(now_ms()))];

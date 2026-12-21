@@ -155,9 +155,7 @@ impl Mapper {
     pub fn start(config: &SessionConfig, thread_id: &str, model: Option<&str>, w: &DomWriter) -> Result<Self> {
         let session = insert_root(w, HARNESS, config)?;
         w.set(session, attr::NATIVE_ID, thread_id)?;
-        if let Some(model) = model.filter(|m| config.model.as_deref() != Some(*m)) {
-            w.set(session, attr::MODEL, model)?;
-        }
+        w.set_if_some(session, attr::MODEL, model.filter(|m| config.model.as_deref() != Some(*m)))?;
         Ok(Self::new(session, model.map(str::to_owned).or_else(|| config.model.clone())))
     }
 
@@ -483,9 +481,7 @@ impl Mapper {
             }
             None => insert_result(w, entry.node, output.unwrap_or_default(), Some(is_error), [])?,
         };
-        if let Some(code) = exit_code {
-            w.set(result, "x-exit-code", code)?;
-        }
+        w.set_if_some(result, "x-exit-code", exit_code)?;
         if let Some(duration) = item.get("durationMs").and_then(Json::as_i64) {
             w.insert(entry.node, E::Usage, [(attr::DURATION_MS, duration)], "")?;
         }

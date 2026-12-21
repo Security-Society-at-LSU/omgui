@@ -472,12 +472,8 @@ impl<'a> Importer<'a> {
             });
             w.insert(self.root, E::Ext, attrs, text)?;
         }
-        if let Some(model) = self.model {
-            w.set(self.root, attr::MODEL, model)?;
-        }
-        if let Some(title) = self.custom_title.or(self.summary) {
-            w.set(self.root, attr::TITLE, title)?;
-        }
+        w.set_if_some(self.root, attr::MODEL, self.model)?;
+        w.set_if_some(self.root, attr::TITLE, self.custom_title.or(self.summary))?;
         Ok(())
     }
 }

@@ -427,9 +427,7 @@ impl AcpMapper {
             Entry::Occupied(entry) => {
                 let call = entry.into_mut();
                 for (key, value) in [(attr::TITLE, fields.title.as_deref()), (attr::TOOL, tool)] {
-                    if let Some(value) = value {
-                        w.set(call.node, key, value)?;
-                    }
+                    w.set_if_some(call.node, key, value)?;
                 }
                 call
             }

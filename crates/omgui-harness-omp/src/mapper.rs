@@ -52,9 +52,7 @@ struct TextBlock {
 
 fn present_narration(w: &DomWriter, node: NodeId, block: &Json) -> Result<()> {
     if block["type"] != "thinking" || block["narration"] != true { return Ok(()) }
-    if let Some(signature) = block["thinkingSignature"].as_str() {
-        w.set(node, X_THINKING_SIGNATURE, signature)?;
-    }
+    w.set_if_some(node, X_THINKING_SIGNATURE, block["thinkingSignature"].as_str())?;
     w.set(node, X_NARRATION, true)?;
     w.set(node, attr::KIND, MessageKind::Text)
 }
@@ -559,7 +557,7 @@ impl Mapper {
                 w.set(call, attr::TOOL, tool)?;
                 tool.clone_into(&mut state.name);
             }
-            if let Some(intent) = intent { w.set(call, attr::TITLE, intent)?; }
+            w.set_if_some(call, attr::TITLE, intent)?;
             w.set(call, attr::STARTED, started)?;
             call
         } else {
@@ -1258,7 +1256,7 @@ impl Mapper {
         if skipped { w.set(id, attr::REASON, "skipped")?; }
         if let Some(r) = result {
             w.set(id, attr::COVERS, Value::List(self.turns.iter().map(|t| Value::from(*t)).collect()))?;
-            if let Some(t) = r.tokens_before { w.set(id, attr::TOKENS_BEFORE, t)?; }
+            w.set_if_some(id, attr::TOKENS_BEFORE, r.tokens_before)?;
         }
         if let Some(text) = result.map(|r| r.summary.as_str()).or(error_message) { w.set_text(id, text)?; }
         Ok(())
