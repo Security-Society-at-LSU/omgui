@@ -1,5 +1,10 @@
 use super::*;
 
+async fn catch_up(writer: &SessionWriter, feed: &mut Feed) {
+    let boundary = writer.seq();
+    while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= boundary) {}
+}
+
 #[tokio::test]
 async fn only_a_still_permitted_head_can_spend_an_answer_wait() {
     let mut failures = Vec::new();
@@ -26,8 +31,7 @@ async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
     let Started { id, app, writer, mut feed, running, .. } = started;
     let log = History::new(&writer);
     let propose = |text| log.propose(if change == "remove B" { TurnStatus::Done } else { TurnStatus::Running }, text);
-    let answers = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
-    let first = answers.clone().lock_owned().await;
+    let first = locked(&app, id, &running).await;
     let (a, ma) = propose("A1");
     if change != "remove A" {
         log.edit(ma, "");
@@ -44,25 +48,22 @@ async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
     } else {
         log.edit(ma, "A2");
     }
-    let (answers, first) = if schedule == "rebind" {
+    let first = if schedule == "rebind" {
         let retiring = app.retire(id, &running).unwrap();
         drop(first);
         retiring.await.unwrap();
         resume_locked(&app, id, &writer).await
-    } else { (answers, first) };
+    } else { first };
     tokio::task::yield_now().await;
-    let mut next = Box::pin(answers.lock());
-    assert!(futures::poll!(&mut next).is_pending());
-    writer.commit(match change {
-        "remove A" => Draft::remove(a),
-        "remove B" => Draft::remove(b),
-        _ => Draft::set_text(ma, ""),
-    }).unwrap();
-    drop(first);
-    assert!(futures::poll!(&mut next).is_pending(), "observer must already be parked");
-    let second = next.await;
+    let second = pass_answers(first, || {
+        writer.commit(match change {
+            "remove A" => Draft::remove(a),
+            "remove B" => Draft::remove(b),
+            _ => Draft::set_text(ma, ""),
+        }).unwrap();
+    }).await;
     let guard = if change == "remove A" {
-        let mut third = Box::pin(answers.lock());
+        let mut third = Box::pin(Answers::mutex(&second).clone().lock_owned());
         assert!(futures::poll!(&mut third).is_pending());
         drop(second);
         third.await
@@ -93,40 +94,31 @@ async fn successor(change: &str, split: bool) {
     let Started { id, app, writer, mut feed, running, .. } = started;
     let log = History::new(&writer);
     let propose = |text| log.propose(TurnStatus::Running, text);
-    let answers = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
-    let first = answers.clone().lock_owned().await;
+    let first = locked(&app, id, &running).await;
     let (_, a) = propose("A1");
     log.edit(a, "");
     let step = (change == "expose").then(|| log.revise());
-    let through = writer.seq();
-    while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
+    catch_up(&writer, &mut feed).await;
     let (b, _) = propose("B");
     if let Some(step) = step {
         if split { tokio::task::yield_now().await; }
         writer.commit(Draft::remove(step)).unwrap();
     }
     tokio::task::yield_now().await;
-    let mut next = Box::pin(answers.clone().lock_owned());
-    assert!(futures::poll!(&mut next).is_pending());
-    drop(first);
-    assert!(futures::poll!(&mut next).is_pending());
-    let second = next.await;
+    let second = pass_answers(first, || {}).await;
     assert!(!writer.with_dom(|dom| dom.iter().any(waiting)));
     if step.is_none() { log.edit(a, "A2"); }
-    let (answers, second) = if split && step.is_none() {
+    let second = if split && step.is_none() {
         let retiring = app.retire(id, &running).unwrap();
         drop(second);
         retiring.await.unwrap();
         resume_locked(&app, id, &writer).await
-    } else { (answers, second) };
+    } else { second };
     tokio::task::yield_now().await;
-    let mut next = Box::pin(answers.lock());
-    assert!(futures::poll!(&mut next).is_pending());
-    if change == "remove" { writer.commit(Draft::remove(b)).unwrap(); }
-    if change == "reblank" { log.edit(a, ""); }
-    drop(second);
-    assert!(futures::poll!(&mut next).is_pending());
-    let third = next.await;
+    let third = pass_answers(second, || {
+        if change == "remove" { writer.commit(Draft::remove(b)).unwrap(); }
+        if change == "reblank" { log.edit(a, ""); }
+    }).await;
     log.edit(a, "A3");
     drop(third);
     while !writer.with_dom(|dom| dom.iter().any(waiting)) { feed.recv().await.unwrap(); }
@@ -153,8 +145,7 @@ async fn a_withdrawn_rank_cannot_borrow_a_removed_wake_before_an_advisor() {
         let boundary = writer.seq();
         journal(&mut feed, |seq| seq >= boundary).await;
         let selections = fixture::restore_on_selection(&app, &data, &writer, text);
-        let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
-        let guard = serial.lock().await;
+        let guard = locked(&app, id, &running).await;
         let (b, _) = log.entry(TurnStatus::Done, "B");
         if schedule == "parked" { tokio::task::yield_now().await; }
         writer.commit(Draft::remove(b)).unwrap();
@@ -192,10 +183,9 @@ async fn reinstated(effect: &str, parked: bool) -> String {
     let Started { id, app, writer, mut feed, running, adapter, data } = started;
     let log = History::new(&writer);
     let a = log.turn(if effect == "advisor" { TurnStatus::Running } else { TurnStatus::Done });
-    let through = writer.seq();
-    while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
+    catch_up(&writer, &mut feed).await;
     let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
-    let first = serial.lock().await;
+    let first = serial.clone().lock_owned().await;
     let text = log.message(a, "A2");
     let advisor = matches!(effect, "advisor" | "empty advisor");
     if advisor {
@@ -217,11 +207,7 @@ async fn reinstated(effect: &str, parked: bool) -> String {
     log.status(a, TurnStatus::Done);
     if !advisor {
         tokio::task::yield_now().await;
-        let mut next = Box::pin(serial.lock());
-        assert!(futures::poll!(&mut next).is_pending());
-        drop(first);
-        assert!(futures::poll!(&mut next).is_pending());
-        let _second = next.await;
+        let _second = pass_answers(first, || {}).await;
         log.edit(text, "A3");
     } else {
         drop(first);
@@ -259,11 +245,9 @@ async fn adjacent_wakes(restore_b: bool, early: bool) {
     let started = start(15, "adjacent", Some(SessionMode::Plan)).await;
     let Started { id, app, writer, mut feed, running, .. } = started;
     let log = History::new(&writer);
-    let through = writer.seq();
-    while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if seq >= through) {}
+    catch_up(&writer, &mut feed).await;
     let propose = |text| log.propose(TurnStatus::Done, text);
-    let serial = answer_lock(&app.slot(id).unwrap(), &running).unwrap();
-    let first = serial.lock().await;
+    let first = locked(&app, id, &running).await;
     let (a, ma) = propose("A");
     if !restore_b { log.edit(ma, ""); }
     let (b, mb) = propose("B2");
@@ -277,23 +261,15 @@ async fn adjacent_wakes(restore_b: bool, early: bool) {
         propose("C");
     }
     tokio::task::yield_now().await;
-    let mut next = Box::pin(serial.lock());
-    assert!(futures::poll!(&mut next).is_pending());
-    if restore_b { log.status(b, TurnStatus::Done); }
-    drop(first);
-    assert!(futures::poll!(&mut next).is_pending());
-    let second = next.await;
+    let second = pass_answers(first, || {
+        if restore_b { log.status(b, TurnStatus::Done); }
+    }).await;
     let expected = if restore_b {
         log.edit(mb, "B3");
         drop(second);
         "B2"
     } else {
-        let mut third = Box::pin(serial.lock());
-        assert!(futures::poll!(&mut third).is_pending());
-        writer.commit(Draft::remove(b)).unwrap();
-        drop(second);
-        assert!(futures::poll!(&mut third).is_pending());
-        let _guard = third.await;
+        let _guard = pass_answers(second, || { writer.commit(Draft::remove(b)).unwrap(); }).await;
         log.edit(ma, "A3");
         "C"
     };

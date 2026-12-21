@@ -29,12 +29,35 @@ async fn card(writer: &SessionWriter, feed: &mut Feed) -> (NodeId, String) {
     })).await
 }
 
-async fn resume_locked(app: &Application, id: &str, writer: &Arc<SessionWriter>) -> (Arc<AsyncMutex<()>>, tokio::sync::OwnedMutexGuard<()>) {
+type Answers = tokio::sync::OwnedMutexGuard<()>;
+
+async fn locked(app: &Application, id: &str, running: &Arc<dyn HarnessSession>) -> Answers {
+    answer_lock(&app.slot(id).unwrap(), running).unwrap().lock_owned().await
+}
+
+async fn pass_answers(first: Answers, before_release: impl FnOnce()) -> Answers {
+    let mut next = Box::pin(Answers::mutex(&first).clone().lock_owned());
+    assert!(futures::poll!(&mut next).is_pending());
+    before_release();
+    drop(first);
+    assert!(futures::poll!(&mut next).is_pending(), "observer must be first in the FIFO");
+    next.await
+}
+
+async fn rebind(app: &Application, id: &str) {
+    app.retire(id, &app.binding(id).unwrap()).unwrap().await.unwrap();
+    app.resume(id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
+}
+
+async fn resume_locked(app: &Application, id: &str, writer: &Arc<SessionWriter>) -> Answers {
     let replacement = app.resume(id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
     assert!(Arc::ptr_eq(writer, &app.library().live(id).unwrap().writer));
-    let answers = answer_lock(&app.slot(id).unwrap(), &replacement).unwrap();
-    let guard = answers.clone().lock_owned().await;
-    (answers, guard)
+    locked(app, id, &replacement).await
+}
+
+async fn after(writer: &SessionWriter, feed: &mut Feed) {
+    let boundary = writer.seq();
+    journal(feed, |seq| seq > boundary).await;
 }
 
 async fn check_only_plan(app: &Application, id: &str, expected: &str) {
@@ -44,10 +67,9 @@ async fn check_only_plan(app: &Application, id: &str, expected: &str) {
 
 #[tokio::test]
 async fn restored_head_cannot_lend_its_interval_to_a_new_successor() {
-    let id = "restored";
-    let (data, app, _) = scripted(17);
-    app.start("scripted", plan_config(&data, id, Some(SessionMode::Plan))).await.unwrap();
-    let Live { writer, reviews, .. } = app.library().live(id).unwrap();
+    let started = start(17, "restored", Some(SessionMode::Plan)).await;
+    let Started { id, app, writer, .. } = started;
+    let reviews = app.library().live(id).unwrap().reviews;
     let log = History::new(&writer);
     let (a, message) = log.entry(TurnStatus::Done, "A");
     log.edit(message, "");
@@ -89,14 +111,12 @@ async fn check_pre_step_edits(remove_oldest: bool) {
         let step = writer.with_dom(plan::open_step).unwrap();
         log.revise();
         log.turn(TurnStatus::Cancelled);
-        app.retire(id, &app.binding(id).unwrap()).unwrap().await.unwrap();
-        app.resume(id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
+        rebind(&app, id).await;
         log.edit(a, "before removal");
         writer.commit(Draft::remove(step)).unwrap();
     }
     through(&mut feed, writer.seq()).await;
-    let answers = answer_lock(&app.slot(id).unwrap(), &app.binding(id).unwrap()).unwrap();
-    let guard = answers.lock().await;
+    let guard = locked(&app, id, &app.binding(id).unwrap()).await;
     for (before, edits) in [(0, 256), (4096, 256), (4096, 4096)] {
         log.flood(filler, TurnStatus::Cancelled, before);
         log.alternate(a, edits, (before > 0).then_some(noise));
@@ -117,12 +137,9 @@ async fn waiting_card_does_not_retain_obsolete_alternating_edits() {
 }
 
 async fn check_waiting_card_edits(rebind: bool) {
-    let id = "obsolete";
-    let (data, app, _) = scripted(2);
-    let mut feed = app.subscribe();
-    app.start("scripted", plan_config(&data, id, None)).await.unwrap();
+    let started = start(2, "obsolete", None).await;
+    let Started { id, app, writer, mut feed, .. } = started;
     app.set_mode(id, SessionMode::Plan).await.unwrap();
-    let writer = app.library().live(id).unwrap().writer;
     let log = History::new(&writer);
     let (_, first) = log.entry(TurnStatus::Done, "first");
     let (_, second) = log.entry(TurnStatus::Done, "second");
@@ -132,13 +149,11 @@ async fn check_waiting_card_edits(rebind: bool) {
     }).await;
     if rebind {
         log.turn(TurnStatus::Cancelled);
-        app.retire(id, &app.binding(id).unwrap()).unwrap().await.unwrap();
-        app.resume(id, SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await.unwrap();
+        rebind(&app, id).await;
     }
     let order = app.library().live(id).unwrap().reviews;
     let (_, mut projected) = writer.watch(|_| ((), order), Change::project, Revision::apply);
-    let answers = answer_lock(&app.slot(id).unwrap(), &app.binding(id).unwrap()).unwrap();
-    let guard = answers.lock().await;
+    let guard = locked(&app, id, &app.binding(id).unwrap()).await;
     for n in 0..if rebind { 1 } else { 8192 } {
         log.edit(if n % 2 == 0 { first } else { second }, if n % 4 < 2 { "x" } else { "y" });
     }
@@ -173,8 +188,7 @@ async fn seeded_plan_drains_one_turn_not_the_edit_history_or_unrelated_appends()
         assert!(reviews.has_candidates());
         let batch = projected.recv().await.unwrap();
         assert!(matches!(batch.reviews.as_slice(), [Review::Plan(_)]));
-        let boundary = writer.seq();
-        journal(&mut feed, |seq| seq > boundary).await;
+        after(&writer, &mut feed).await;
         let snapshot = app.snapshot(id).unwrap();
         let card = fixture::only_card(&snapshot, "y");
         assert!(!reviews.has_candidates());
@@ -228,22 +242,16 @@ async fn answer_lock_handoff_rechecks_the_earlier_plan_before_the_competitor() {
             plan("B");
             log.edit(a, "");
         }
-        let (answers, initial) = if !matches!(schedule, "unpolled" | "parked") {
-            (answers, initial)
-        } else {
+        let initial = if matches!(schedule, "unpolled" | "parked") {
             if schedule == "parked" { tokio::task::yield_now().await; }
             let retiring = app.retire(id, &running).unwrap();
             drop(initial);
             assert_eq!(answers.try_lock().is_err(), schedule == "parked");
             retiring.await.unwrap();
             resume_locked(&app, id, &writer).await
-        };
+        } else { initial };
         tokio::task::yield_now().await;
-        let mut next = Box::pin(answers.lock());
-        assert!(futures::poll!(&mut next).is_pending());
-        drop(initial);
-        assert!(futures::poll!(&mut next).is_pending(), "observer must be first in the FIFO");
-        let second = tokio::time::timeout(Duration::from_secs(2), next).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), pass_answers(initial, || {})).await.unwrap();
         assert!(!writer.with_dom(|dom| dom.iter().any(waiting)), "premature card: {schedule} {fillers}");
         if restore { log.edit(a, "A3"); }
         drop(second);
@@ -321,8 +329,7 @@ async fn unusable_plan_does_not_hold_up_journal_publication_on_attach() {
         let (_, noise) = log.entry(TurnStatus::Cancelled, "");
         let mut feed = app.subscribe();
         app.bind(id, running).unwrap();
-        let answers = answer_lock(&app.slot(id).unwrap(), &app.binding(id).unwrap()).unwrap();
-        let guard = answers.lock().await;
+        let guard = locked(&app, id, &app.binding(id).unwrap()).await;
         let seq = writer.commit(Draft::append(noise, "noise")).unwrap().seq;
         through(&mut feed, seq).await;
         assert!(!writer.with_dom(|dom| dom.iter().any(waiting)));
@@ -339,8 +346,7 @@ async fn blank_predecessors_leave_one_executable_plan() {
     through(&mut feed, writer.seq()).await;
     let messages = (0..64).map(|i| log.message(log.turn(TurnStatus::Done), format!("Plan {i}"))).collect::<Vec<_>>();
     for &message in &messages[..63] { log.edit(message, " "); }
-    let boundary = writer.seq();
-    journal(&mut feed, |seq| seq > boundary).await;
+    after(&writer, &mut feed).await;
     check_only_plan(&app, id, "Plan 63").await;
     app.shutdown().await.unwrap();
 }
@@ -421,8 +427,7 @@ async fn parked_plan_rechecks_withdrawal_and_the_active_step_before_submitting()
         drop(guard);
         assert!(futures::poll!(&mut next).is_pending(), "observer must be first in the FIFO");
         drop(next);
-        let boundary = writer.seq();
-        journal(&mut feed, |seq| seq > boundary).await;
+        after(&writer, &mut feed).await;
         let expected = if change == "restore" { "A" } else { "B" };
         check_only_plan(&app, id, expected).await;
         app.shutdown().await.unwrap();

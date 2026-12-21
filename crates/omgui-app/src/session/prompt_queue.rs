@@ -35,17 +35,20 @@ impl PromptQueue {
     }
 
     pub(super) fn reject_undelivered(&mut self, writer: &SessionWriter) {
-        let count = self.reject(omgui_util_api::error::err(Errc::Closed, "The session closed before sending the queued message"));
-        report_undelivered(writer, count);
+        report_undelivered(writer, self.reject(closed()));
     }
 
     pub(super) fn pending(&self) -> bool { !self.prompts.is_empty() }
 }
 
+fn closed() -> Error {
+    omgui_util_api::error::err(Errc::Closed, "The session closed before sending the queued message")
+}
+
 impl Drop for PromptQueue {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() { task.abort(); }
-        self.reject(omgui_util_api::error::err(Errc::Closed, "The session closed before sending the queued message"));
+        self.reject(closed());
     }
 }
 
@@ -56,13 +59,11 @@ fn wait_reason(running: &dyn HarnessSession, writer: &SessionWriter) -> Option<D
 
 impl Application {
     pub fn visit_queued_prompts(&self, id: &str, mut visit: impl FnMut(u64, &Prompt)) {
-        let Some(slot) = self.existing_slot(id) else { return };
-        let state = slot.state.locked();
-        let Some(bound) = &state.bound else { return };
-        if state.closing || bound.running.state() == SessionState::Closed { return }
-        for queued in &bound.prompts.prompts {
-            visit(queued.sequence, &queued.prompt);
-        }
+        let _ = self.with_live(id, |bound| {
+            for queued in &bound.prompts.prompts {
+                visit(queued.sequence, &queued.prompt);
+            }
+        });
     }
 
     pub fn withdraw_queued_message(&self, id: &str, sequence: u64) -> bool {
@@ -84,7 +85,7 @@ impl Application {
     {
         let busy = wait_reason(running.as_ref(), writer).is_some();
         let mut state = slot.state.locked();
-        let queue = current_queue(&mut state, running).ok_or_else(|| DeliveryError::Rejected(missing_binding(id)))?;
+        let queue = &mut state.selected_mut(running).ok_or_else(|| DeliveryError::Rejected(missing_binding(id)))?.prompts;
         if !busy && queue.prompts.is_empty() { return Ok(ControlFlow::Continue(prompt)); }
         if queue.prompts.len() == MAX_QUEUED_PROMPTS {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "This session's message queue is full")));
@@ -98,10 +99,6 @@ impl Application {
         }
         Ok(ControlFlow::Break(PromptDelivery::Queued { sequence, receipt: received }))
     }
-}
-
-fn current_queue<'a>(state: &'a mut SlotState, running: &Arc<dyn HarnessSession>) -> Option<&'a mut PromptQueue> {
-    state.bound.as_mut().filter(|bound| Arc::ptr_eq(&bound.running, running)).map(|bound| &mut bound.prompts)
 }
 
 enum Drain { Done, Sent, WaitHarness, WaitJournal }
@@ -118,7 +115,7 @@ async fn drain(inner: Weak<crate::Inner>, id: String, running: Arc<dyn HarnessSe
                 if let Err(error) = running.wait_idle().await { break error; }
             }
             Ok(Drain::WaitJournal) => tokio::select! {
-                () = running.wait_closed() => break omgui_util_api::error::err(Errc::Closed, "The session closed before sending the queued message"),
+                () = running.wait_closed() => break closed(),
                 () = changed.notified() => {}
             },
             Err(error) => break error,
@@ -127,7 +124,7 @@ async fn drain(inner: Weak<crate::Inner>, id: String, running: Arc<dyn HarnessSe
     let Some(app) = inner.upgrade().map(Application) else { return; };
     let Some(slot) = app.existing_slot(&id) else { return; };
     let mut state = slot.state.locked();
-    let Some(bound) = state.bound.as_mut().filter(|bound| Arc::ptr_eq(&bound.running, &running)) else { return; };
+    let Some(bound) = state.selected_mut(&running) else { return; };
     bound.prompts.task = None;
     if running.state() == SessionState::Closed {
         bound.prompts.reject_undelivered(&bound.writer);
@@ -164,7 +161,8 @@ async fn dispatch_next(app: &Application, id: &str, expected: &Arc<dyn HarnessSe
     let _lane = slot.lane.read().await;
     {
         let mut state = slot.state.locked();
-        let Some(queue) = current_queue(&mut state, expected) else { return Ok(Drain::Done); };
+        let Some(bound) = state.selected_mut(expected) else { return Ok(Drain::Done); };
+        let queue = &mut bound.prompts;
         if queue.prompts.is_empty() {
             queue.task = None;
             return Ok(Drain::Done);
@@ -175,7 +173,8 @@ async fn dispatch_next(app: &Application, id: &str, expected: &Arc<dyn HarnessSe
     if let Some(wait) = wait_reason(running.as_ref(), &live.writer) { return Ok(wait); }
     let queued = {
         let mut state = slot.state.locked();
-        let Some(queue) = current_queue(&mut state, &running) else { return Ok(Drain::Done); };
+        let Some(bound) = state.selected_mut(&running) else { return Ok(Drain::Done); };
+        let queue = &mut bound.prompts;
         let Some(queued) = queue.prompts.pop_front() else {
             queue.task = None;
             return Ok(Drain::Done);
