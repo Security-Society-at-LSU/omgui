@@ -393,16 +393,14 @@ impl Net {
         Ok(Connection::open(self.netd.clone(), conn_id, got, alpn, (kind, None), &self.state, None))
     }
 
-    pub async fn scan_tailscale(&self, cli: Option<&Path>, port: u16) -> Result<Vec<NearbyPeer>> {
+    pub async fn scan_tailscale(&self, cli: Option<&Path>, port: u16) -> Result<impl Iterator<Item = NearbyPeer> + use<>> {
         let peers: Value = self.netd.call("p2p.scan_tailscale", &json!({
             "cli_path": cli.map(Path::to_string_lossy),
             "port": port,
             "alpn": String::from_utf8_lossy(wire::CONTROL),
         })).await?;
-        let array = peers.as_array().ok_or_else(|| protocol("p2p.scan_tailscale returned no list"))?;
-        let mut found = Vec::with_capacity(array.len());
-        found.extend(array.iter().filter_map(parse_peer));
-        Ok(found)
+        let Value::Array(peers) = peers else { return Err(protocol("p2p.scan_tailscale returned no list")) };
+        Ok(peers.into_iter().filter_map(|peer| parse_peer(&peer)))
     }
 
     pub async fn tsnet_start(&self, dir: &Path, settings: &TailscaleSettings, auth_key: Option<String>, port: u16) -> Result<()> {

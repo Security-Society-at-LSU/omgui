@@ -1,6 +1,6 @@
 use crate::auth::{Clock, GrantInfo, GrantService};
 use crate::discovery::{Availability, NearbyPeer};
-use crate::peers_db::{DiscoverySource, PeerDirectory, PeerInfo};
+use crate::peers_db::{PeerDirectory, PeerInfo};
 use crate::protocols::extra::AddedProtocol;
 use crate::protocols::folder::{FolderEntry, SharedFolder};
 use crate::protocols::session::{RemoteSession, RemoteView};
@@ -16,7 +16,7 @@ use omgui_bus_api::trust::{Action, Authority, GrantId, GrantSpec, IssuedRecord, 
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use omgui_exec::program::which;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -123,7 +123,7 @@ pub struct Node(pub(crate) Arc<Inner>);
 pub(crate) struct Inner {
     pub(crate) config: NodeConfig,
     key: NodeId,
-    pub(crate) peers: PeerDirectory,
+    pub(crate) peers: Mutex<PeerDirectory>,
     pub(crate) grants: GrantService,
     pub(crate) protocols: ProtocolState,
     pub(crate) sessions: Sessions,
@@ -176,7 +176,7 @@ impl Node {
         let status = NodeStatus { key, name: config.name.clone(), app_version: config.app_version.clone(), key_source, endpoint: Endpoint::Stopped, mdns, tailscale, builtin_tailscale: BuiltinTailscaleState::Stopped };
         let protocols = ProtocolState::new(&config.limits);
         Ok(Self(Arc::new(Inner {
-            peers: PeerDirectory::open(&config.data_dir.join("peers.sqlite"))?,
+            peers: Mutex::new(PeerDirectory::open(&config.data_dir.join("peers.sqlite"))?),
             grants: GrantService::with_limits(grants, config.renew_margin_ms, clock, config.limits.max_inactive_grant_peers),
             protocols,
             sessions: Sessions::new(library),
@@ -214,7 +214,7 @@ impl Node {
                     tracing::debug!(data = %event.data, "unparsable nearby peer");
                     return;
                 };
-                self.0.peers.found(peer);
+                self.0.peers.locked().found(peer);
                 self.changed();
             }
             "tsnet.state_changed" => {
@@ -259,7 +259,7 @@ impl Node {
         if let Some(net) = net {
             net.close().await;
         }
-        self.0.peers.clear_transports();
+        self.0.peers.locked().clear_transports();
         self.status_with(|s| {
             s.endpoint = Endpoint::Stopped;
             if matches!(s.mdns, Availability::Active(_)) {
@@ -278,29 +278,28 @@ impl Node {
         Errc::InvalidArgument.reject_if(key == self.0.key, "this is this node's own key")?;
         let addresses = match address.map(str::trim).filter(|a| !a.is_empty()) {
             Some(address) => resolve(address).await?,
-            None => self.0.peers.hints(&key),
+            None => self.0.peers.locked().hints(&key),
         };
-        let name = self.0.peers.nearby_name(&key);
-        self.0.peers.save(&key, name.as_deref(), &addresses, DiscoverySource::Manual)?;
-        self.changed();
-        self.probe(key).await;
-        Ok(())
+        self.save_peer(key, Some(&addresses)).await
     }
 
     pub async fn add_nearby(&self, key: &str) -> Result<()> {
-        let key = Self::parse_key(key)?;
-        self.0.peers.save_nearby(&key)?;
+        self.save_peer(Self::parse_key(key)?, None).await
+    }
+
+    async fn save_peer(&self, key: NodeId, addresses: Option<&[SocketAddr]>) -> Result<()> {
+        self.0.peers.locked().save(&key, addresses)?;
         self.changed();
         self.probe(key).await;
         Ok(())
     }
 
-    pub fn rename_peer(&self, key: &str, name: &str) -> Result<()> { self.known(key, |node, key| node.0.peers.rename(key, name.trim())) }
+    pub fn rename_peer(&self, key: &str, name: &str) -> Result<()> { self.known(key, |node, key| node.0.peers.locked().rename(key, name.trim())) }
 
     pub fn remove_peer(&self, key: &str) -> Result<()> {
         self.known(key, |node, key| {
             node.0.remote.locked().remove(key);
-            node.0.peers.remove(key)
+            node.0.peers.locked().remove(key)
         })
     }
 
@@ -313,13 +312,14 @@ impl Node {
         Ok(())
     }
 
-    pub fn peers(&self) -> Vec<PeerInfo> { self.0.peers.list() }
-    pub fn nearby(&self) -> Vec<NearbyPeer> { self.0.peers.nearby() }
-    pub fn peer_name(&self, key: &NodeId) -> String { self.0.peers.name(key) }
+    pub fn peers(&self) -> Vec<PeerInfo> { self.0.peers.locked().list() }
+    pub fn nearby(&self) -> Vec<NearbyPeer> { self.0.peers.locked().nearby() }
+    pub fn peer_name(&self, key: &NodeId) -> String { self.0.peers.locked().name(key) }
 
     pub async fn refresh_presence(&self) {
         let mut probes = tokio::task::JoinSet::new();
-        for peer in self.0.peers.keys() {
+        let peers = self.0.peers.locked().saved(|peer| Some(peer.key));
+        for peer in peers {
             let node = self.clone();
             probes.spawn(async move { node.probe(peer).await });
         }
@@ -329,7 +329,7 @@ impl Node {
     async fn probe(&self, peer: NodeId) {
         if let Err(error) = self.control_call(peer, control::presence()).await {
             tracing::debug!(%peer, %error, "peer unreachable");
-            self.0.peers.offline(&peer);
+            self.0.peers.locked().offline(&peer);
             return self.changed();
         }
         if self.0.grants.holds_from(&peer) {
@@ -341,7 +341,7 @@ impl Node {
 
     pub(crate) fn observe(&self, peer: NodeId, hello: &Hello, kind: TransportKind, from: Option<SocketAddr>) {
         let dial_back = from.zip(u16::try_from(hello.port).ok().filter(|port| *port != 0)).map(|(addr, port)| SocketAddr::new(addr.ip().to_canonical(), port));
-        self.0.peers.observe(peer, hello, kind, dial_back);
+        self.0.peers.locked().observe(peer, hello, kind, dial_back);
         self.changed();
     }
 
@@ -356,7 +356,7 @@ impl Node {
     }
 
     pub(crate) async fn dial(&self, peer: NodeId, label: &[u8]) -> Result<Arc<Connection>> {
-        let (net, hints) = (self.network()?, self.0.peers.hints(&peer));
+        let (net, hints) = (self.network()?, self.0.peers.locked().hints(&peer));
         tokio::time::timeout(CALL_TIMEOUT, net.dial(peer, &hints, label)).await.map_err(|_| timed_out("dialing the peer"))?
     }
 
@@ -453,8 +453,8 @@ impl Node {
         };
         let port = self.listening_port().ok_or_else(not_running)?;
         let found = self.network()?.scan_tailscale(executable.as_deref(), port).await.map(|found| {
-            found.into_iter().filter(|peer| peer.key != self.0.key).fold(0, |count, peer| {
-                self.0.peers.found(peer);
+            found.filter(|peer| peer.key != self.0.key).fold(0, |count, peer| {
+                self.0.peers.locked().found(peer);
                 count + 1
             })
         });
@@ -594,21 +594,16 @@ impl Node {
             .filter(|(_, scopes)| scopes.iter().any(|scope| scope.resource == *resource && scope.actions.contains(action)))
             .map(|(root, _)| root)
             .collect();
-        self.peers().into_iter().filter(|peer| peer.online && granting.contains(&peer.key)).map(|peer| peer.key).collect()
+        self.0.peers.locked().saved(|peer| (peer.online && granting.contains(&peer.key)).then_some(peer.key))
     }
 
     pub fn shared_folders(&self) -> Vec<SharedFolder> {
-        let mut out: Vec<SharedFolder> = Vec::new();
+        let mut folders = BTreeMap::new();
         for (peer, scope) in self.live_received().flat_map(|(root, scopes)| scopes.into_iter().map(move |scope| (root, scope))) {
             let Resource::Folder { path } = scope.resource else { continue };
-            let can_write = scope.actions.contains(&Action::Write);
-            match out.iter_mut().find(|folder| folder.peer == peer && folder.path == path) {
-                Some(folder) => folder.can_write |= can_write,
-                None => out.push(SharedFolder { peer, path, can_write }),
-            }
+            *folders.entry((peer, path)).or_default() |= scope.actions.contains(&Action::Write);
         }
-        out.sort_by(|a, b| a.peer.to_string().cmp(&b.peer.to_string()).then_with(|| a.path.cmp(&b.path)));
-        out
+        folders.into_iter().map(|((peer, path), can_write)| SharedFolder { peer, path, can_write }).collect()
     }
 
     pub async fn list_folder(&self, peer: &str, folder: &str, path: &str) -> Result<Vec<FolderEntry>> { folder::list_remote(self, Self::parse_key(peer)?, folder, path).await }

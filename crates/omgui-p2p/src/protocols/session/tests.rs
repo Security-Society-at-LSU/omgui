@@ -33,7 +33,7 @@ async fn an_incoming_session_list_delivers_a_waiting_grant_without_a_presence_pr
     assert!(guest.node.grants().is_empty());
 
     for (local, remote) in [(&owner.node, &guest.node), (&guest.node, &owner.node)] {
-        local.0.peers.found(NearbyPeer::new(remote.key(), NearbySource::Mdns, None, vec![addresses(remote).0]));
+        local.0.peers.locked().found(NearbyPeer::new(remote.key(), NearbySource::Mdns, None, vec![addresses(remote).0]));
     }
     expect_delivery(&guest.node, id, guest.node.list_remote(&owner.node.key().to_string())).await;
 }

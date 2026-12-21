@@ -474,6 +474,7 @@ async fn folder_grants_list_read_and_write_only_inside_the_folder() {
 
     grant(&owner.node, g, Resource::Folder { path: folder.clone() }, Action::Write).await;
     eventually("the write grant at the guest", || g.shared_folders().first().is_some_and(|f| f.can_write)).await;
+    assert_eq!(g.shared_folders().len(), 1);
     for (path, bytes) in [("docs/copy.bin", big.as_slice()), ("empty.txt", b""), ("notes.txt", b"updated")] {
         g.write_folder_file(&owner_key, &folder, path, bytes).await.unwrap();
         assert_eq!(std::fs::read(share.join(path)).unwrap(), bytes);
@@ -530,7 +531,13 @@ async fn an_inbound_sighting_saves_a_dial_back_address() {
     let seen = b.node.nearby().into_iter().find(|n| n.key == a.node.key()).expect("b saw a connect");
     assert_eq!((seen.source, seen.addresses.clone()), (NearbySource::Incoming, vec![a_tcp]));
     b.node.add_nearby(&a.node.key().to_string()).await.unwrap();
-    assert_eq!(b.node.peers().into_iter().find(|p| p.key == a.node.key()).unwrap().addresses, vec![a_tcp]);
+    let saved = b.node.peers().into_iter().find(|p| p.key == a.node.key()).unwrap();
+    assert_eq!(saved.addresses, vec![a_tcp]);
+    assert_eq!(saved.source, omgui_p2p::DiscoverySource::Manual);
+    assert_eq!(saved.app_version, seen.app_version);
+    assert_eq!(saved.protocols, seen.protocols);
+    assert_eq!(saved.shared_protocol, Some(true));
+    assert!(!b.node.nearby().iter().any(|peer| peer.key == saved.key));
     b.node.refresh_presence().await;
     assert!(b.node.peers().iter().any(|p| p.key == a.node.key() && p.online));
 }
