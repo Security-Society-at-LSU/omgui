@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{Either, Null};
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
+use omgui_napi::{Operation, invalid};
 use crate::SessionHandle;
 use omgui_core_api::session::title;
 use omgui_harness_api::Answer;
@@ -195,7 +196,7 @@ pub(crate) async fn pending_decision_notices(data_dir: String, ids: Either<Vec<S
                 notices.truncate(start);
             }
         }
-        serde_json::to_string(&notices).map_err(|error| crate::operation_error("Serialize decision notices", error))
+        serde_json::to_string(&notices).operation("Serialize decision notices")
     }).await.map(|notices| notices.unwrap_or_else(|| "[]".into()))
 }
 
@@ -233,11 +234,6 @@ pub async fn answer(app: &SessionHandle, session: &str, decision: &str, values: 
     let live = app.library().live(session).ok_or_else(|| Error::from_reason("The selected session is not open"))?;
     let (id, reply) = live.writer.with_dom(|dom| validate_in(dom, decision, values, reason))?;
     app.answer(session, id, reply).await.map_err(|err| Error::from_reason(format!("Answer decision: {err}")))
-}
-
-fn invalid(message: impl Into<String>) -> Error {
-    let message: String = message.into();
-    Error::new(Status::InvalidArg, message)
 }
 
 fn decision_id(text: &str) -> Result<NodeId> {

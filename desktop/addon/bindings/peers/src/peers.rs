@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_p2p::binding::{Peers, RemoteBinding};
 use omgui_harness_api::{Answer, Prompt};
@@ -14,7 +14,7 @@ use omgui_p2p::{
 use omgui_settings_api::{TailscaleMode, TailscaleSettings};
 use omgui_bus_api::trust::{Action, GrantId, KeySource, Resource, Scope};
 use omgui_util_api::error::{Context as _, fail};
-use omgui_util_api::error::{Errc, Error as UtilError, Result as UtilResult};
+use omgui_util_api::error::{Errc, Result as UtilResult};
 use omgui_util_api::time::ago;
 use omgui_util_api::time::now_ms;
 use serde::Deserialize;
@@ -23,7 +23,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use omgui_napi::Lease;
 use crate::host;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{Operation, blocking, invalid};
 
 const MAX_HOURS: u64 = 24 * 365 * 10;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
@@ -281,10 +281,6 @@ fn key_problem(input: &str, own: NodeId) -> Option<&'static str> {
         Ok(_) => None,
         Err(_) => Some(INVALID_KEY),
     }
-}
-
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(Status::InvalidArg, message.into())
 }
 
 fn parse_peer(key: &str) -> Result<NodeId> {
@@ -602,7 +598,7 @@ async fn snapshot(Request { lease, app, slot }: &Request) -> Result<Value> {
 }
 
 fn to_string(value: &Value) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| operation_error("Serialize peers", error))
+    serde_json::to_string(value).operation("Serialize peers")
 }
 
 struct Request {
@@ -630,10 +626,6 @@ async fn with_node(data_dir: String) -> Result<(Request, Node)> {
     let request = Request::load(data_dir, false).await?;
     let node = request.app.peer_slot().get().ok_or_else(|| Error::from_reason("The peer node isn't running; see the notice from startup"))?;
     Ok((request, node))
-}
-
-fn failed(operation: &'static str) -> impl FnOnce(UtilError) -> Error {
-    move |error| operation_error(operation, error)
 }
 
 #[napi]
@@ -667,7 +659,7 @@ async fn peers_add_peer(data_dir: String, key: String, address: String) -> Resul
     if let Some(problem) = key_problem(key, node.key()) {
         return Err(invalid(problem));
     }
-    node.add_peer(key, Some(address).filter(|address| !address.is_empty())).await.map_err(failed("Add peer"))?;
+    node.add_peer(key, Some(address).filter(|address| !address.is_empty())).await.operation("Add peer")?;
     request.reply().await
 }
 
@@ -675,7 +667,7 @@ async fn peers_add_peer(data_dir: String, key: String, address: String) -> Resul
 async fn peers_add_nearby(data_dir: String, key: String) -> Result<String> {
     let key = parse_peer(&key)?.to_string();
     let (request, node) = with_node(data_dir).await?;
-    node.add_nearby(&key).await.map_err(failed("Add peer"))?;
+    node.add_nearby(&key).await.operation("Add peer")?;
     request.reply().await
 }
 
@@ -687,7 +679,7 @@ async fn peers_rename_peer(data_dir: String, key: String, name: String) -> Resul
         return Err(invalid("Enter a peer name of at most 128 characters"));
     }
     let (request, node) = with_node(data_dir).await?;
-    node.rename_peer(&key, name).map_err(failed("Rename peer"))?;
+    node.rename_peer(&key, name).operation("Rename peer")?;
     request.reply().await
 }
 
@@ -695,7 +687,7 @@ async fn peers_rename_peer(data_dir: String, key: String, name: String) -> Resul
 async fn peers_remove_peer(data_dir: String, key: String) -> Result<String> {
     let peer = parse_peer(&key)?;
     let (request, node) = with_node(data_dir).await?;
-    node.remove_peer(&peer.to_string()).map_err(failed("Remove peer"))?;
+    node.remove_peer(&peer.to_string()).operation("Remove peer")?;
     request.reply().await
 }
 
@@ -725,8 +717,8 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
     }
     let now = now_ms();
     let ttl = i64::try_from(input.ttl_hours * 3_600_000).unwrap_or(i64::MAX);
-    let scopes = blocking(move || scopes(resource, input.permission, input.future_sessions, now).map_err(failed("Create grant"))).await?;
-    node.issue_grant(&peer.to_string(), scopes, Some(now.saturating_add(ttl)), input.reshare).await.map_err(failed("Create grant"))?;
+    let scopes = blocking(move || scopes(resource, input.permission, input.future_sessions, now).operation("Create grant")).await?;
+    node.issue_grant(&peer.to_string(), scopes, Some(now.saturating_add(ttl)), input.reshare).await.operation("Create grant")?;
     request.reply().await
 }
 
@@ -734,10 +726,10 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
 async fn peers_renew_grant(data_dir: String, grant: String) -> Result<String> {
     let id = parse_grant_id(&grant)?;
     let (request, node) = with_node(data_dir).await?;
-    let record = node.issued_grants().map_err(failed("Renew grant"))?.into_iter().find(|record| record.id == id)
+    let record = node.issued_grants().operation("Renew grant")?.into_iter().find(|record| record.id == id)
         .ok_or_else(|| Error::from_reason("Renew grant: unknown grant"))?;
     let until = record.until_ms.map(|until| now_ms().saturating_add((until - record.created_ms).max(60_000)));
-    node.renew_grant(&id, until).await.map_err(failed("Renew grant"))?;
+    node.renew_grant(&id, until).await.operation("Renew grant")?;
     request.reply().await
 }
 
@@ -745,14 +737,14 @@ async fn peers_renew_grant(data_dir: String, grant: String) -> Result<String> {
 async fn peers_revoke_grant(data_dir: String, grant: String) -> Result<String> {
     let id = parse_grant_id(&grant)?;
     let (request, node) = with_node(data_dir).await?;
-    node.revoke_grant(&id).await.map_err(failed("Revoke grant"))?;
+    node.revoke_grant(&id).await.operation("Revoke grant")?;
     request.reply().await
 }
 
 #[napi]
 async fn peers_scan_tailnet(data_dir: String) -> Result<String> {
     let (request, node) = with_node(data_dir).await?;
-    let found = node.scan_tailscale().await.map_err(failed("Scan the tailnet"))?;
+    let found = node.scan_tailscale().await.operation("Scan the tailnet")?;
     to_string(&json!({ "found": found, "snapshot": snapshot(&request).await? }))
 }
 
@@ -838,7 +830,7 @@ async fn web_start(data_dir: String, port: u32, token: String) -> Result<String>
         return Err(invalid("Invalid web app token"));
     }
     let (_request, node) = with_node(data_dir).await?;
-    node.start_web(port, &token).await.map_err(failed("Start the web app"))
+    node.start_web(port, &token).await.operation("Start the web app")
 }
 
 #[cfg(not(test))]
@@ -846,7 +838,7 @@ async fn web_start(data_dir: String, port: u32, token: String) -> Result<String>
 async fn web_stop(data_dir: String) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
     let Some(node) = (host().load)(&lease).await?.peer_slot().get() else { return Ok(()) };
-    node.stop_web().await.map_err(failed("Stop the web app"))
+    node.stop_web().await.operation("Stop the web app")
 }
 
 #[napi]
@@ -969,7 +961,7 @@ async fn peers_open_remote_session(data_dir: String, peer: String, session: Stri
     let peer = parse_peer(&peer)?;
     let session = parse_session(&session)?;
     let (request, node) = with_node(data_dir).await?;
-    let binding = request.app.open_remote_session(&peer.to_string(), session).await.map_err(failed("Open the remote session"))?;
+    let binding = request.app.open_remote_session(&peer.to_string(), session).await.operation("Open the remote session")?;
     {
         let mut inner = request.slot.inner.lock().await;
         let same = matches!(&inner.screen, Screen::Remote(open) if open.binding.same_binding(&binding));
@@ -1015,7 +1007,7 @@ async fn peers_send_remote_prompt(data_dir: String, screen: String, text: String
     let lease = Lease::acquire(data_dir).await?;
     let binding = remote_binding(&lease, &screen).await?;
     require_drive(&binding)?;
-    binding.send(Prompt { text, ..Default::default() }).await.map_err(failed("Send to the remote session"))
+    binding.send(Prompt { text, ..Default::default() }).await.operation("Send to the remote session")
 }
 
 #[napi]
@@ -1023,9 +1015,9 @@ async fn peers_answer_remote_decision(data_dir: String, screen: String, decision
     let lease = Lease::acquire(data_dir).await?;
     let binding = remote_binding(&lease, &screen).await?;
     require_drive(&binding)?;
-    let dom = binding.snapshot().map_err(failed("Read the remote session"))?;
+    let dom = binding.snapshot().operation("Read the remote session")?;
     let (id, reply) = (host().decision)(&dom, &decision, values, reason)?;
-    binding.answer(id, Answer { by: String::new(), ..reply }).await.map_err(failed("Answer the remote session"))
+    binding.answer(id, Answer { by: String::new(), ..reply }).await.operation("Answer the remote session")
 }
 
 #[napi]
@@ -1033,7 +1025,7 @@ async fn peers_fork_remote_session(data_dir: String, peer: String, session: Stri
     let peer = parse_peer(&peer)?;
     let session = parse_session(&session)?;
     let (request, _) = with_node(data_dir).await?;
-    let id = request.app.fork_remote_session(&peer.to_string(), session).await.map_err(failed("Fork the remote session"))?;
+    let id = request.app.fork_remote_session(&peer.to_string(), session).await.operation("Fork the remote session")?;
     to_string(&json!({ "sessionId": id, "snapshot": snapshot(&request).await? }))
 }
 

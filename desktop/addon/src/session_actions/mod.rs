@@ -30,11 +30,11 @@ use omgui_settings::app::ConfigStore;
 use crate::runtime::Lease;
 use crate::configuration::{notes, sidebar_projects::{configured_folder, is_local_absolute, registered_folder_available}};
 use omgui_node_sessions::{QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
 
 fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(String, omgui_jam::board::Boards, omgui_jam::run::RunStore)>> {
     static JAM: std::sync::LazyLock<omgui_ext_api::Manifest> = std::sync::LazyLock::new(omgui_jam::extension::manifest);
-    let config = app.config().load().map_err(|error| operation_error("Read Jam settings", error))?;
+    let config = app.config().load().operation("Read Jam settings")?;
     if !config.extensions.get(&JAM.id).and_then(|entry| entry.enabled).unwrap_or(JAM.enabled_by_default) {
         return Err(Error::from_reason("unknown or disabled extension tile"));
     }
@@ -44,11 +44,11 @@ fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(S
         Err(error) => return Err(operation_error("Read Jam session", error)),
     };
     let Some(root) = root else { return Ok(None) };
-    let boards = app.extension_history_dir(&JAM, "boards").map_err(|error| operation_error("Find Jam boards", error))?;
-    let runs = app.extension_history_dir(&JAM, "runs").map_err(|error| operation_error("Find Jam runs", error))?;
+    let boards = app.extension_history_dir(&JAM, "boards").operation("Find Jam boards")?;
+    let runs = app.extension_history_dir(&JAM, "runs").operation("Find Jam runs")?;
     Ok(Some((root,
-        omgui_jam::board::Boards::open(boards).map_err(|error| operation_error("Read Jam boards", error))?,
-        omgui_jam::run::RunStore::open(runs).map_err(|error| operation_error("Read Jam runs", error))?,
+        omgui_jam::board::Boards::open(boards).operation("Read Jam boards")?,
+        omgui_jam::run::RunStore::open(runs).operation("Read Jam runs")?,
     )))
 }
 
@@ -70,19 +70,18 @@ async fn jam_snapshot(
     let reviews_only = reviews_only.unwrap_or_default();
     let lease = Lease::acquire(data_dir.clone()).await?;
     let mut changes = if !wait.is_zero() && known.is_some() {
-        lease.application().map(|app| app.extension_changes("jam")).transpose()
-            .map_err(|error| operation_error("Watch Jam", error))?
+        lease.application().map(|app| app.extension_changes("jam")).transpose().operation("Watch Jam")?
     } else { None };
     let read = move |lease: &Lease| {
         let Some(app) = lease.application() else {
             let source = lease.application_history()?.map(|app| archived_jam(&app, &session_id)).transpose()?.flatten();
             return omgui_jam::extension::Jam::history(source, known.as_deref(), detail.as_deref(), reviews_only)
-                .map_err(|error| operation_error("Read Jam", error));
+                .operation("Read Jam");
         };
         let action = if reviews_only { "reviews" } else { "snapshot" };
         let value = app.extension_action("jam", "jam".into(), action.into(),
             serde_json::json!({"session":session_id,"known":known,"detail":detail}), false)
-            .map_err(|error| operation_error("Read Jam", error))?;
+            .operation("Read Jam")?;
         Ok::<_, Error>(match value {
             serde_json::Value::Null => None,
             serde_json::Value::String(text) => Some(text),
@@ -116,10 +115,10 @@ async fn jam_library(data_dir: String, session_id: String, request: String) -> R
     let lease = Lease::acquire(data_dir).await?;
     lease.load().await?;
     blocking(move || {
-        let request: serde_json::Value = serde_json::from_str(&request).map_err(|error| operation_error("Saved jams", error))?;
+        let request: serde_json::Value = serde_json::from_str(&request).operation("Saved jams")?;
         lease.application().expect("the workspace application is loaded")
             .extension_action("jam", "jam".into(), "jamLibrary".into(), serde_json::json!({"session":session_id,"request":request}), true)
-            .map(|result| result.to_string()).map_err(|error| operation_error("Saved jams", error))
+            .map(|result| result.to_string()).operation("Saved jams")
     }).await
 }
 
@@ -133,7 +132,7 @@ async fn jam_action(data_dir: String, session_id: String, action: String) -> Res
     blocking(move || {
         lease.application().expect("the workspace application is loaded")
             .extension_action("jam", "jam".into(), if action["kind"] == "review" { "jamReview" } else { "action" }.into(),
-                serde_json::json!({"session":session_id,"action":action}), action["kind"] == "review").map(drop).map_err(|error| operation_error("Update Jam", error))
+                serde_json::json!({"session":session_id,"action":action}), action["kind"] == "review").map(drop).operation("Update Jam")
     }).await
 }
 
@@ -183,14 +182,14 @@ async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let (default, adapters) = blocking(move || {
         let (default, mut adapters): (_, Vec<_>) = if let Some(app) = lease.application() {
-            let default = app.refresh_harnesses().map_err(|error| operation_error("Load harness settings", error))?;
+            let default = app.refresh_harnesses().operation("Load harness settings")?;
             (default, omgui_app::HARNESSES.entries.iter()
                 .filter(|entry| !only_omp2 || entry.id == "omp2")
                 .filter_map(|entry| app.adapter(entry.id))
                 .collect())
         } else {
             let settings = ConfigStore::in_dir(lease.data_dir()).load()
-                .map_err(|error| operation_error("Load harness settings", error))?.harness;
+                .operation("Load harness settings")?.harness;
             let env = HarnessEnv::default();
             (settings.default, omgui_app::HARNESSES.entries.iter()
                 .filter(|entry| !only_omp2 || entry.id == "omp2")
@@ -219,7 +218,7 @@ async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
             serde_json::json!({ "id": adapter.harness(), "unavailableReason": reason })
         }
     })).await;
-    serde_json::to_string(&choices).map_err(|error| operation_error("Serialize harnesses", error))
+    serde_json::to_string(&choices).operation("Serialize harnesses")
 }
 
 fn infer_workspace_project(projects: &FileSettingsStore, cwd: &Path) -> omgui_util_api::error::Result<Option<String>> {
@@ -265,7 +264,7 @@ async fn start_session(data_dir: String, harness: String, cwd: String, choices: 
             if !cwd.is_absolute() {
                 return Err(Error::new(Status::InvalidArg, "Choose an absolute workspace folder"));
             }
-            let cwd = omgui_exec::paths::canonicalize(&cwd).map_err(|error| operation_error("Open workspace folder", error))?;
+            let cwd = omgui_exec::paths::canonicalize(&cwd).operation("Open workspace folder")?;
             if !cwd.is_dir() {
                 return Err(Error::new(Status::InvalidArg, "The workspace folder must be a directory"));
             }
@@ -355,7 +354,7 @@ fn local_root<'a>(dom: &'a omgui_core_api::Dom, app: &omgui_app::Application, id
 async fn local_session(app: &crate::runtime::AppHandle, id: &str, harness: Option<&'static str>) -> Result<bool> {
     let (app, id) = (app.clone(), id.to_owned());
     blocking(move || {
-        let dom = app.snapshot(&id).map_err(|error| operation_error("Inspect session", error))?;
+        let dom = app.snapshot(&id).operation("Inspect session")?;
         Ok(local_root(&dom, &app, &id).is_some_and(|root| harness.is_none_or(|name| root.str_attr(attr::HARNESS) == Some(name))))
     }).await
 }
@@ -413,13 +412,12 @@ async fn send_prompt(data_dir: String, id: String, mut text: String, images: Vec
             let mut batches = Batches::default();
             if !images.is_empty() {
                 let (batch, attachments, keys) = sent_images::persist(&dir, images)
-                    .map_err(|error| operation_error("Store sent images", error))?;
+                    .operation("Store sent images")?;
                 batches.images = Some(batch);
                 (prompt.attachments, prompt.sent_images) = (attachments, keys);
             }
             if !files.is_empty() {
-                let (batch, manifest) = sent_files::persist(&dir, files)
-                    .map_err(|error| operation_error("Store attached files", error))?;
+                let (batch, manifest) = sent_files::persist(&dir, files).operation("Store attached files")?;
                 batches.files = Some(batch);
                 prompt.context = Some(manifest);
             }

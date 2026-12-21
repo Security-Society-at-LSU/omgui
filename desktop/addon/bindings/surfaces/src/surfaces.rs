@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use napi::bindgen_prelude::Buffer;
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_account_api::McpServerSpec;
 use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceInfo, SurfaceUri};
@@ -25,7 +25,7 @@ use tokio::sync::{OnceCell, watch};
 use tokio::task::AbortHandle;
 
 use omgui_napi::Lease;
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use omgui_napi::{Operation, blocking, invalid, validate_session_id};
 
 #[cfg(not(test))]
 mod preview;
@@ -158,10 +158,6 @@ struct LinkView {
     url: Option<String>,
 }
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::new(Status::InvalidArg, message.into())
-}
-
 fn session_arg(session: Option<&str>) -> Result<()> {
     session.map_or(Ok(()), validate_session_id)
 }
@@ -240,10 +236,6 @@ fn capture_name(capture: CaptureMode) -> &'static str {
         CaptureMode::Screencast => "screencast",
         CaptureMode::VirtualDisplay => "virtualDisplay",
     }
-}
-
-fn surface_error(operation: &str) -> impl Fn(omgui_util_api::error::Error) -> Error + '_ {
-    move |error| operation_error(operation, error)
 }
 
 async fn surfaces(data_dir: String) -> Result<Arc<Surfaces>> {
@@ -408,7 +400,7 @@ impl Surfaces {
 
     fn entry_json(&self, opened: &Opened) -> Result<String> {
         let entry = self.entry(opened.surface.info(), &opened.origin, opened.owner.is_none());
-        serde_json::to_string(&entry).map_err(|error| operation_error("Serialize surface", error))
+        serde_json::to_string(&entry).operation("Serialize surface")
     }
 
     fn opened_entry(&self, opened: &Opened, session: Option<&str>) -> Result<String> {
@@ -442,7 +434,7 @@ impl Surfaces {
             capture_pending,
             open,
             available,
-        }).map_err(|error| operation_error("Serialize surfaces", error))
+        }).operation("Serialize surfaces")
     }
 
     async fn check_files(&self) {
@@ -483,7 +475,7 @@ impl Surfaces {
             viewer.touch();
             return Ok(Arc::clone(viewer));
         }
-        let frames = opened.surface.frames().map_err(surface_error("Follow the surface"))?;
+        let frames = opened.surface.frames().operation("Follow the surface")?;
         let viewer = Arc::new(Viewer::new());
         let task = tokio::spawn(follow(Arc::downgrade(&viewer), Arc::clone(&opened.surface), frames));
         let _ = viewer.task.set(task.abort_handle());
@@ -500,10 +492,10 @@ impl Surfaces {
         if let Some(paper) = self.papers.locked().get(uri).filter(|paper| paper.version == version) {
             return Ok(Arc::clone(paper));
         }
-        let document = opened.surface.document().await.map_err(surface_error("Read the document"))?;
+        let document = opened.surface.document().await.operation("Read the document")?;
         let format = Format::from_mime(&document.mime)
             .ok_or_else(|| Error::from_reason(format!("{uri} is a {} document, which has no pages", document.mime)))?;
-        let pages = blocking(move || open_pages(format, &document.data).map_err(surface_error("Open the document"))).await?;
+        let pages = blocking(move || open_pages(format, &document.data).operation("Open the document")).await?;
         let paper = Arc::new(Paper { version, pages });
         self.papers.locked().insert(uri.clone(), Arc::clone(&paper));
         Ok(paper)
@@ -798,7 +790,7 @@ pub(crate) async fn surfaces_open_url(data_dir: String, session: Option<String>,
     let url = web_url(&url)?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.ensure_running()?;
-    let opened = surfaces.hub.open_browser(&url, session.clone()).await.map_err(surface_error("Open the page"))?;
+    let opened = surfaces.hub.open_browser(&url, session.clone()).await.operation("Open the page")?;
     surfaces.opened_entry(&opened, session.as_deref())
 }
 
@@ -833,7 +825,7 @@ async fn open_file_surface(surfaces: &Surfaces, session: Option<&str>, path: &Pa
         surfaces.hub.open_browser(&file_url(path), session.map(str::to_owned)).await
     } else {
         surfaces.hub.open_document(path, session.map(str::to_owned)).await
-    }.map_err(surface_error("Open the file"))?;
+    }.operation("Open the file")?;
     let entry = surfaces.opened_entry(&opened, session)?;
     let path = path.to_owned();
     let file = blocking(move || Ok(File { stamp: stamp(&path), path, version: 0, problem: None })).await?;
@@ -861,7 +853,7 @@ pub(crate) async fn surfaces_connect(
     let surfaces = surfaces(data_dir).await?;
     surfaces.ensure_running()?;
     let opened = surfaces.hub.open_vm(&address, password, session.clone()).await
-        .map_err(surface_error(&format!("Connect to {address}")))?;
+        .operation(&format!("Connect to {address}"))?;
     surfaces.opened_entry(&opened, session.as_deref())
 }
 
@@ -873,7 +865,7 @@ pub(crate) async fn surfaces_open_available(data_dir: String, session: Option<St
     if surfaces.hub.opened(&uri).is_some() {
         return surfaces.entry_json(&surfaces.visible(&uri, session.as_deref())?);
     }
-    let opened = surfaces.hub.open(&uri, session.clone()).await.map_err(surface_error("Open the surface"))?;
+    let opened = surfaces.hub.open(&uri, session.clone()).await.operation("Open the surface")?;
     surfaces.opened_entry(&opened, session.as_deref())
 }
 
@@ -882,7 +874,7 @@ pub(crate) async fn surfaces_close(data_dir: String, session: Option<String>, ur
     let uri = session_uri(session.as_deref(), &uri)?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.visible(&uri, session.as_deref())?;
-    surfaces.hub.close(&uri).await.map_err(surface_error("Close the surface"))?;
+    surfaces.hub.close(&uri).await.operation("Close the surface")?;
     surfaces.prune();
     Ok(())
 }
@@ -898,7 +890,7 @@ pub(crate) async fn surfaces_set_capture(data_dir: String, capture: String) -> R
     if surfaces.hub.capture() == mode {
         return Ok(());
     }
-    surfaces.hub.set_capture(mode).map_err(surface_error("Change the browser capture"))?;
+    surfaces.hub.set_capture(mode).operation("Change the browser capture")?;
     surfaces.bump();
     let dir = surfaces.data_dir.clone();
     blocking(move || (host().save_capture)(&dir, mode)).await
@@ -930,7 +922,7 @@ pub(crate) async fn surfaces_frame(
     let Some(current) = poll(&viewer.generation, wait_ms, newer).await else { return Ok(None) };
     let problem = viewer.problem.locked().clone();
     let reader = Arc::clone(&viewer);
-    let encoded = blocking(move || reader.encoded().map_err(surface_error("Show the surface"))).await?;
+    let encoded = blocking(move || reader.encoded().operation("Show the surface")).await?;
     viewer.touch();
     Ok(Some(match encoded {
         Some(Encoded { width, height, mime, data, .. }) => SurfaceFrame {
@@ -964,7 +956,7 @@ pub(crate) async fn surfaces_input(data_dir: String, session: Option<String>, ur
     let sent_us = u64::try_from(viewer.started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let event = InputEvent { seq: *next, sent_us, input };
     *next += 1;
-    opened.surface.input(event).await.map_err(surface_error("Send input to the surface"))
+    opened.surface.input(event).await.operation("Send input to the surface")
 }
 
 #[napi]
@@ -975,7 +967,7 @@ pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>,
     let format = Format::from_mime(opened.surface.info().mime.as_deref().unwrap_or_default());
     blocking(move || {
         let pages = (0..paper.pages.page_count()).map(|index| {
-            let size = paper.pages.page_size(index).map_err(surface_error("Read the page size"))?;
+            let size = paper.pages.page_size(index).operation("Read the page size")?;
             let links = paper.pages.links(index).into_iter().take(MAX_LINKS).map(|link| {
                 let (page, url) = match link.target {
                     LinkTarget::Page(page) => (Some(page), None),
@@ -988,7 +980,7 @@ pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>,
         }).collect::<Result<_>>()?;
         let format = format.ok_or_else(|| Error::from_reason("The document has no known format"))?;
         serde_json::to_string(&DocumentView { version: paper.version, format, pages })
-            .map_err(|error| operation_error("Serialize document", error))
+            .operation("Serialize document")
     }).await
 }
 
@@ -1014,10 +1006,10 @@ pub(crate) async fn surfaces_page(
         if index >= paper.pages.page_count() {
             return Err(invalid("Invalid page"));
         }
-        let size = paper.pages.page_size(index).map_err(surface_error("Read the page size"))?;
+        let size = paper.pages.page_size(index).operation("Read the page size")?;
         let scale = page_scale(size.width, size.height, scale)?;
-        let picture = paper.pages.render_page(index, scale, &fonts).map_err(surface_error("Render the page"))?;
-        picture.to_png().map_err(surface_error("Encode the page"))
+        let picture = paper.pages.render_page(index, scale, &fonts).operation("Render the page")?;
+        picture.to_png().operation("Encode the page")
     }).await?;
     Ok(png.into())
 }

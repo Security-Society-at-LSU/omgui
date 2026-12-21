@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::runtime::Lease;
-use omgui_napi::operation_error;
+use omgui_napi::{Operation, operation_error};
 
 pub fn valid_project(project: &str) -> bool {
     !project.is_empty() && project.len() <= 3072 && project.encode_utf16().count() <= 1024 && !project.contains('\0')
@@ -19,7 +19,7 @@ pub fn valid_project(project: &str) -> bool {
 fn session_projects(lease: &Lease) -> Result<BTreeSet<String>> {
     lease.with_history(|app| {
         let Some(app) = app else { return Ok(BTreeSet::new()); };
-        let rows = app.list().map_err(|e| operation_error("List session projects", e))?;
+        let rows = app.list().operation("List session projects")?;
         Ok(rows.into_iter().filter_map(|row| row.project).collect())
     })
 }
@@ -28,7 +28,7 @@ pub fn require_project(lease: &Lease, store: &FileSettingsStore, project: &str) 
     if !valid_project(project) {
         return Err(Error::new(Status::InvalidArg, "Invalid project name"));
     }
-    if !store.has_project(project).map_err(|e| operation_error("Find project", e))?
+    if !store.has_project(project).operation("Find project")?
         && !session_projects(lease)?.contains(project)
     {
         return Err(Error::from_reason("Project not found"));
@@ -53,9 +53,9 @@ struct ProjectNote<'a> {
 }
 
 fn serialize(project: &str, shared: bool, file: &Snapshot) -> Result<String> {
-    let text = file.text().map_err(|e| operation_error("Read project note", e))?;
+    let text = file.text().operation("Read project note")?;
     serde_json::to_string(&ProjectNote { text, shared, revision: revision(project, shared, file) })
-        .map_err(|e| operation_error("Serialize project note", e))
+        .operation("Serialize project note")
 }
 
 fn stale() -> Error {
@@ -66,10 +66,10 @@ fn stale() -> Error {
 async fn list_note_projects(data_dir: String) -> Result<String> {
     Lease::acquire(data_dir).await?.projects(|lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
-        let mut projects = store.note_projects().map_err(|e| operation_error("List projects", e))?;
+        let mut projects = store.note_projects().operation("List projects")?;
         projects.append(&mut session_projects(lease)?);
         projects.retain(|name| valid_project(name));
-        serde_json::to_string(&projects).map_err(|e| operation_error("Serialize projects", e))
+        serde_json::to_string(&projects).operation("Serialize projects")
     }).await
 }
 
@@ -77,8 +77,7 @@ async fn list_note_projects(data_dir: String) -> Result<String> {
 async fn register_note_folder(data_dir: String, cwd: String) -> Result<String> {
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
-        store.register_folder(Path::new(&cwd), &session_projects(lease)?)
-            .map_err(|e| operation_error("Open project folder", e))
+        store.register_folder(Path::new(&cwd), &session_projects(lease)?).operation("Open project folder")
     }).await
 }
 
@@ -86,7 +85,7 @@ async fn project_note(data_dir: String, project: String, edit: Option<(String, S
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
         require_project(lease, &store, &project)?;
-        let base = store.load_note_snapshot(&project).map_err(|e| operation_error("Load project note", e))?;
+        let base = store.load_note_snapshot(&project).operation("Load project note")?;
         let Some((base_revision, text, shared)) = edit else { return serialize(&project, base.0, &base.1) };
         if base_revision != revision(&project, base.0, &base.1) { return Err(stale()); }
         let file = store.save_note_checked(&project, base, &text, shared).map_err(|e| {

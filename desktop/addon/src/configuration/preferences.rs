@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, value};
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, validate_session_id};
 
 const MAX_DOCUMENT: usize = 256 * 1024;
 const MAX_DOCUMENTS: usize = 1024;
@@ -81,14 +81,14 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 fn encode<T: Serialize>(value: T) -> Result<String> {
-    serde_json::to_string(&value).map_err(|e| operation_error("Serialize preferences", e))
+    serde_json::to_string(&value).operation("Serialize preferences")
 }
 
 fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
     if json.len() > 6 * MAX_DOCUMENT + 2048 {
         return Err(Error::from_reason("Preference request is too large"));
     }
-    serde_json::from_str(json).map_err(|e| operation_error("Read preference request", e))
+    serde_json::from_str(json).operation("Read preference request")
 }
 
 fn entry(path: &Path, dir: bool) -> Io<Option<Metadata>> {
@@ -335,7 +335,7 @@ pub(crate) async fn preferences_documents(data_dir: String, project: Option<Stri
             _ => return Err(Error::from_reason("Invalid configuration document tab")),
         };
         let result = Roots::new(project).and_then(|roots| list_documents(&roots, kind));
-        encode(result.map_err(|e| operation_error("List configuration documents", e))?)
+        encode(result.operation("List configuration documents")?)
     }).await
 }
 
@@ -345,7 +345,7 @@ pub(crate) async fn preferences_read_document(data_dir: String, project: Option<
     let key = decode::<Key>(&key)?;
     blocking(move || {
         let result = Roots::new(project).and_then(|roots| read_document(&roots.path(&key, false)?));
-        encode(result.map_err(|e| operation_error("Read configuration document", e))?)
+        encode(result.operation("Read configuration document")?)
     }).await
 }
 
@@ -356,7 +356,7 @@ pub(crate) async fn preferences_edit_rule(data_dir: String, project: Option<Stri
     blocking(move || {
         let _edit = omgui_napi::config_edit();
         let result = Roots::new(project).and_then(|roots| edit_rule(&roots, edit));
-        encode(result.map_err(|e| operation_error("Edit rule", e))?)
+        encode(result.operation("Edit rule")?)
     }).await
 }
 
@@ -397,12 +397,12 @@ struct Settings<'a> {
 
 pub fn store(dir: &Path) -> Result<ConfigStore> {
     let store = ConfigStore::in_dir(dir);
-    entry(store.path(), false).map_err(|e| operation_error("Check app config", e))?;
+    entry(store.path(), false).operation("Check app config")?;
     Ok(store)
 }
 
 fn load(store: &ConfigStore) -> Result<Config> {
-    store.load().map_err(|e| operation_error("Read app config", e))
+    store.load().operation("Read app config")
 }
 
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
@@ -545,8 +545,7 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
             }
             let old = &config.composer_glow;
             if *old != glow {
-                let mut fields = toml_edit::ser::to_document(&glow)
-                    .map_err(|e| operation_error("Encode composer glow", e))?;
+                let mut fields = toml_edit::ser::to_document(&glow).operation("Encode composer glow")?;
                 let default = ComposerGlowSettings::default();
                 let changes: [(&[&str], bool, bool); 7] = [
                     (&["composer_glow", "enabled"], old.enabled != glow.enabled, glow.enabled == default.enabled),
@@ -641,14 +640,14 @@ fn write_setting(mut snapshot: Snapshot, keys: &[&str], item: Option<Item>) -> R
 }
 
 pub fn write_settings<'a>(snapshot: &mut Snapshot, changes: impl IntoIterator<Item = (&'a [&'a str], Option<Item>)>) -> Result<()> {
-    let mut doc = snapshot.text().map_err(|e| operation_error("Read app config", e))?
-        .parse::<DocumentMut>().map_err(|e| operation_error("Read app config", e))?;
+    let mut doc = snapshot.text().operation("Read app config")?
+        .parse::<DocumentMut>().operation("Read app config")?;
     if snapshot.contents().is_none() { doc["version"] = value(i64::from(CURRENT_VERSION)); }
     for (keys, item) in changes {
         set_key(&mut doc, keys, item)?;
     }
-    entry(snapshot.path(), false).map_err(|e| operation_error("Check app config", e))?;
-    snapshot.save_checked(doc.to_string().as_bytes()).map_err(|e| operation_error("Save app config", e))
+    entry(snapshot.path(), false).operation("Check app config")?;
+    snapshot.save_checked(doc.to_string().as_bytes()).operation("Save app config")
 }
 
 pub fn with_config_edit<T>(edit: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -680,7 +679,7 @@ pub fn set_harness_executable(data_dir: &Path, id: &str, executable: Option<&Pat
     }
     let _edit = omgui_napi::config_edit();
     let store = store(data_dir)?;
-    let snapshot = Snapshot::load(store.path()).map_err(|e| operation_error("Read app config", e))?;
+    let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
     let item = executable
         .map(|path| {
             let text = path.to_str().ok_or_else(|| Error::from_reason("Executable path must be valid UTF-8"))?;
@@ -758,9 +757,9 @@ pub(crate) fn edit_sidebar_project(
 }
 
 fn config_snapshot(store: &ConfigStore) -> Result<(Snapshot, Config)> {
-    let snapshot = Snapshot::load(store.path()).map_err(|e| operation_error("Read app config", e))?;
+    let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
     let config = snapshot.contents().map(ConfigStore::decode).transpose()
-        .map_err(|e| operation_error("Read app config", e))?.unwrap_or_default();
+        .operation("Read app config")?.unwrap_or_default();
     Ok((snapshot, config))
 }
 
@@ -776,7 +775,7 @@ fn edit_pins(data_dir: &Path, project: bool, edit: impl FnOnce(&mut BTreeSet<Str
 pub fn edit_app_config<R>(data_dir: &Path, change: impl FnOnce(&mut Config) -> R) -> Result<R> {
     let _edit = omgui_napi::config_edit();
     let store = store(data_dir)?;
-    store.edit(change).map_err(|e| operation_error("Save app config", e))
+    store.edit(change).operation("Save app config")
 }
 
 #[napi]
@@ -817,11 +816,11 @@ pub(crate) fn omp_executable(lease: &Lease) -> Result<PathBuf> {
 async fn omp_config<T: Send + 'static>(
     executable: &Path, read: impl FnOnce(Snapshot) -> omgui_util_api::error::Result<T> + Send + 'static,
 ) -> Result<T> {
-    let files = omgui_app::accounts::files(executable.to_owned()).resolve().await.map_err(|e| operation_error("Locate omp configs", e))?;
+    let files = omgui_app::accounts::files(executable.to_owned()).resolve().await.operation("Locate omp configs")?;
     let path = files.config();
     blocking(move || {
-        entry(&path, false).map_err(|e| operation_error("Check omp config", e))?;
-        Snapshot::load(&path).with_context(|| path.display()).and_then(read).map_err(|e| operation_error("Read omp config", e))
+        entry(&path, false).operation("Check omp config")?;
+        Snapshot::load(&path).with_context(|| path.display()).and_then(read).operation("Read omp config")
     }).await
 }
 
@@ -830,8 +829,8 @@ pub(super) fn path_id(path: &Path) -> String {
 }
 
 fn role_candidates(config: &OmpConfig, role: &str) -> Result<Selectors> {
-    let candidates = config.editable_candidates(role).map_err(|e| operation_error("Read model role", e))?;
-    let fallbacks = config.editable_fallbacks(role).map_err(|e| operation_error("Read model fallback chain", e))?;
+    let candidates = config.editable_candidates(role).operation("Read model role")?;
+    let fallbacks = config.editable_fallbacks(role).operation("Read model fallback chain")?;
     let render = |selectors: &[Selector]| selectors.iter().map(ToString::to_string).collect();
     Ok(Selectors { candidates: render(&candidates), fallbacks: render(&fallbacks) })
 }
@@ -857,7 +856,7 @@ pub(crate) async fn preferences_model_roles(data_dir: String, known: Option<Stri
 pub(crate) async fn preferences_edit_model_role(data_dir: String, input: String) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
     let RoleEdit { target, role, before, after } = decode(&input)?;
-    validate_role_name(&role).map_err(|e| operation_error("Validate model role", e))?;
+    validate_role_name(&role).operation("Validate model role")?;
     if role.len() > 64 { return Err(Error::from_reason("Model role must be at most 64 bytes")); }
     let executable = omp_executable(&lease)?;
     let mut config = omp_config(&executable, OmpConfig::from_snapshot).await?;
@@ -866,24 +865,24 @@ pub(crate) async fn preferences_edit_model_role(data_dir: String, input: String)
     }
     let parse = |selectors: &[String]| -> Result<Vec<Selector>> {
         if selectors.len() > 64 { return Err(Error::from_reason("Too many model selectors")); }
-        selectors.iter().map(|s| Selector::parse_launch(s).map_err(|e| operation_error("Validate model selector", e))).collect()
+        selectors.iter().map(|s| Selector::parse_launch(s).operation("Validate model selector")).collect()
     };
     if before.candidates != after.candidates {
         let changed = if after.candidates.is_empty() { config.clear_model_role(&role).map(drop) }
             else { config.set_model_role(&role, &parse(&after.candidates)?) };
-        changed.map_err(|e| operation_error("Edit model role", e))?;
+        changed.operation("Edit model role")?;
     }
     if before.fallbacks != after.fallbacks {
         let changed = if after.fallbacks.is_empty() { config.clear_fallback_chain(&role).map(drop) }
             else { config.set_fallback_chain(&role, &parse(&after.fallbacks)?) };
-        changed.map_err(|e| operation_error("Edit model fallbacks", e))?;
+        changed.operation("Edit model fallbacks")?;
     }
     if !config.is_edited() { return Ok(()); }
-    config.validate(omgui_app::accounts::validator(executable).as_ref()).await.map_err(|e| operation_error("Validate omp config", e))?;
+    config.validate(omgui_app::accounts::validator(executable).as_ref()).await.operation("Validate omp config")?;
     blocking(move || {
         let _edit = omgui_napi::config_edit();
-        entry(config.snapshot().path(), false).map_err(|e| operation_error("Check omp config", e))?;
-        config.save().map_err(|e| operation_error("Save omp config", e))
+        entry(config.snapshot().path(), false).operation("Check omp config")?;
+        config.save().operation("Save omp config")
     }).await
 }
 

@@ -3,7 +3,7 @@ use napi_derive::napi;
 use omgui_theme::api::{ThemeCommand, ThemeService};
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, config_edit, operation_error};
+use omgui_napi::{blocking, config_edit, Operation};
 
 const EDIT_BYTES: usize = 8192;
 
@@ -13,14 +13,14 @@ pub(crate) async fn theme_read(data_dir: String, dark: bool, revision: Option<St
     lease.observe_theme_system(dark);
     blocking(move || {
         let snapshot = ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).read(dark, revision.as_deref());
-        serde_json::to_string(&snapshot).map_err(|e| operation_error("Serialize theme", e))
+        serde_json::to_string(&snapshot).operation("Serialize theme")
     }).await
 }
 
 #[napi]
 pub(crate) async fn theme_edit(data_dir: String, json: String) -> Result<()> {
     if json.len() > EDIT_BYTES { return Err(Error::from_reason("Theme edit request is too large")); }
-    let command: ThemeCommand = serde_json::from_str(&json).map_err(|e| operation_error("Read theme edit", e))?;
+    let command: ThemeCommand = serde_json::from_str(&json).operation("Read theme edit")?;
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let _edit = config_edit();
         ThemeService::new(lease.data_dir(), &omgui_settings::app::ThemePreferences).edit(lease.theme_system_dark(), command)

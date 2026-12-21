@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::configuration::sidebar_projects::resolve_project_session_folder;
 use omgui_node_accounts::accounts::models_backend;
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation, operation_error};
 use super::preferences::{digest, hex_digest, omp_executable, path_id};
 
 static SETTINGS_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -29,10 +29,10 @@ static AGENT_EDIT: Mutex<()> = Mutex::new(());
 
 fn decode<T: DeserializeOwned>(input: &str) -> Result<T> {
     if input.len() > 768 * 1024 { return Err(Error::from_reason("Configuration edit is too large")); }
-    serde_json::from_str(input).map_err(|err| operation_error("Read configuration edit", err))
+    serde_json::from_str(input).operation("Read configuration edit")
 }
 fn encode(value: impl Serialize) -> Result<String> {
-    serde_json::to_string(&value).map_err(|err| operation_error("Encode configuration", err))
+    serde_json::to_string(&value).operation("Encode configuration")
 }
 fn stale() -> Error { Error::from_reason("Changed on disk. Reload the saved configuration before editing again.") }
 fn require_entry(path: &Path, directory: bool) -> Result<()> {
@@ -47,14 +47,14 @@ fn require_entry(path: &Path, directory: bool) -> Result<()> {
 #[napi]
 pub(crate) async fn models_catalog(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let catalog = models_backend(&lease).await?.catalog().await.map_err(|err| operation_error("Read model catalog", err.message))?;
+    let catalog = models_backend(&lease).await?.catalog().await.operation("Read model catalog")?;
     encode(catalog)
 }
 
 #[napi]
 pub(crate) async fn models_refresh(data_dir: String) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
-    models_backend(&lease).await?.prepare_catalog(true).await.map_err(|err| operation_error("Refresh model catalog", err.message))
+    models_backend(&lease).await?.prepare_catalog(true).await.operation("Refresh model catalog")
 }
 
 async fn settings_stamp(backend: &Backend) -> Result<String> {
@@ -180,8 +180,8 @@ pub(crate) async fn models_settings(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = backend.files().await.map_err(|err| operation_error("Read model settings", err.message))?;
-    let documents = SettingsDocuments::read(&files).map_err(|err| operation_error("Read model settings", err.message))?;
+    let files = backend.files().await.operation("Read model settings")?;
+    let documents = SettingsDocuments::read(&files).operation("Read model settings")?;
     settings_json(backend.load_settings(documents, Section::All).await)
 }
 
@@ -191,10 +191,10 @@ pub(crate) async fn models_edit(data_dir: String, revision: String, input: Strin
     let backend = models_backend(&lease).await?;
     let change: ModelChange = decode(&input)?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = backend.files().await.map_err(|err| operation_error("Locate omp settings", err.message))?;
+    let files = backend.files().await.operation("Locate omp settings")?;
     require_entry(&files.config(), false)?;
     require_entry(&files.models(), false)?;
-    let documents = SettingsDocuments::read(&files).map_err(|err| operation_error("Read model settings", err.message))?;
+    let documents = SettingsDocuments::read(&files).operation("Read model settings")?;
     if revision != file_revision(documents.files()) { return Err(stale()); }
     let section = match change {
         ModelChange::Model { .. } => Section::Models,
@@ -212,7 +212,7 @@ pub(crate) async fn models_edit(data_dir: String, revision: String, input: Strin
 }
 
 async fn agent_dir(lease: &Lease) -> Result<std::path::PathBuf> {
-    Ok(models_backend(lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir)
+    Ok(models_backend(lease).await?.files().await.operation("Locate omp agents")?.agent_dir)
 }
 
 fn agent_dir_check(agent_dir: &Path, project: Option<&Path>) -> Result<()> {
@@ -265,7 +265,7 @@ async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<Strin
         Some(project) => project.to_owned(),
         None => omgui_exec::paths::home().ok_or_else(|| Error::from_reason("Cannot locate home folder"))?,
     };
-    let state = tempfile::tempdir().map_err(|err| operation_error("Prepare omp tool discovery", err))?;
+    let state = tempfile::tempdir().operation("Prepare omp tool discovery")?;
     let mut config = OmpBridgeConfig::new(workspace, state.path());
     config.program = executable;
     let error = match omgui_app::bridge::list_omp_tools(&config).await {
@@ -294,9 +294,8 @@ pub(crate) async fn agent_definition_draft(data_dir: String, project: Option<Str
         agent_dir_check(&dir, project)?;
         let (path, complete) = agents::find_path(&dir, project, |path| path_id(path) == reference.id).ok_or_else(stale)?;
         require_entry(&path, false)?;
-        let definition = fs::read_to_string(&path)
-            .map_err(|err| operation_error("Read agent definition", err))
-            .and_then(|text| agents::parse(&text).map_err(|err| operation_error("Parse agent definition", err.message)))
+        let definition = fs::read_to_string(&path).operation("Read agent definition")
+            .and_then(|text| agents::parse(&text).operation("Parse agent definition"))
             .map_err(|err| {
                 if complete() { err } else { stale() }
             })?;
@@ -401,7 +400,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             }
             let disabled = target.is_some_and(|target| !target.enabled);
             let path = if disabled && target.is_some_and(|target| target.path == disabled_path) {
-                omgui_fs::write_atomic(&disabled_path, def.to_text().as_bytes(), None).map_err(|err| operation_error("Write disabled agent", err))?;
+                omgui_fs::write_atomic(&disabled_path, def.to_text().as_bytes(), None).operation("Write disabled agent")?;
                 disabled_path
             } else {
                 let written = agents::write(&folder, &def, if target.is_some_and(|target| target.path == enabled_path) { Overwrite::Yes } else { Overwrite::No }).map_err(err)?;
@@ -461,9 +460,9 @@ fn workflow_json(items: Vec<Workflow>, revision: String) -> Result<String> {
 
 fn workflow_input(input: WorkflowInput, previous: Option<&str>) -> Result<Workflow> {
     let mut role = input.role.trim().to_owned();
-    let models = input.models.iter().map(|model| Selector::parse(model).map_err(|err| operation_error("Validate workflow model", err.message))).collect::<Result<_>>()?;
+    let models = input.models.iter().map(|model| Selector::parse(model).operation("Validate workflow model")).collect::<Result<_>>()?;
     if previous.is_none() && role.is_empty() && let Rules::Managed { name, .. } = &input.rules {
-        role = workflows::role_for(name).map_err(|err| operation_error("Name workflow role", err.message))?;
+        role = workflows::role_for(name).operation("Name workflow role")?;
     }
     Ok(Workflow { role, models, rules: input.rules })
 }
@@ -472,12 +471,12 @@ fn workflow_input(input: WorkflowInput, previous: Option<&str>) -> Result<Workfl
 pub(crate) async fn workflow_definitions(data_dir: String, known: Option<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
-    let files = backend.files().await.map_err(|err| operation_error("Read workflows", err.message))?;
+    let files = backend.files().await.operation("Read workflows")?;
     let mut probed_revision = String::new();
     let listing = workflows::WorkflowFiles::new(&files).load_if(|snapshot| {
         probed_revision = file_revision(snapshot.files());
         known.as_ref() != Some(&probed_revision)
-    }).map_err(|err| operation_error("Read workflows", err.message))?;
+    }).operation("Read workflows")?;
     match listing {
         Some((items, _)) => workflow_json(items, probed_revision),
         None => encode(Value::Null),
@@ -490,10 +489,10 @@ pub(crate) async fn workflow_edit(data_dir: String, revision: String, input: Str
     let backend = models_backend(&lease).await?;
     let change = decode(&input)?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = workflows::WorkflowFiles::new(&backend.files().await.map_err(|err| operation_error("Locate workflows", err.message))?);
+    let files = workflows::WorkflowFiles::new(&backend.files().await.operation("Locate workflows")?);
     require_entry(&files.config, false)?;
     require_entry(&files.rules, false)?;
-    let (_, snapshot) = backend.load_workflows().await.map_err(|err| operation_error("Read workflows", err.message))?;
+    let (_, snapshot) = backend.load_workflows().await.operation("Read workflows")?;
     if revision != file_revision(snapshot.files()) { return Err(stale()); }
     match change {
         WorkflowChange::Save { previous_role, workflow } => {
@@ -501,8 +500,8 @@ pub(crate) async fn workflow_edit(data_dir: String, revision: String, input: Str
             backend.save_workflow(&workflow, previous_role.as_deref(), &snapshot).await
         }
         WorkflowChange::Delete { role } => backend.delete_workflow(&role, &snapshot).await,
-    }.map_err(|err| operation_error("Save workflows", err.message))?;
-    let (items, snapshot) = backend.load_workflows().await.map_err(|err| operation_error("Read saved workflows", err.message))?;
+    }.operation("Save workflows")?;
+    let (items, snapshot) = backend.load_workflows().await.operation("Read saved workflows")?;
     workflow_json(items, file_revision(snapshot.files()))
 }
 

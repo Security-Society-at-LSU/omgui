@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::Lease;
 use crate::configuration::preferences;
-use omgui_napi::operation_error;
+use omgui_napi::{Operation, operation_error};
 
 mod plans;
 use plans::{ButtonPlans, Plan, PlanSpec, Workspace};
@@ -199,7 +199,7 @@ fn decode_json<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result
 }
 
 fn encode_json<T: Serialize>(value: &T, what: &str) -> Result<String> {
-    serde_json::to_string(value).map_err(|e| operation_error(what, e))
+    serde_json::to_string(value).operation(what)
 }
 
 impl From<Layout> for LayoutDto {
@@ -280,7 +280,7 @@ fn convert_layout(dto: LayoutDto) -> Result<Layout> {
 }
 
 fn load_config(data_dir: &Path) -> Result<Config> {
-    ConfigStore::in_dir(data_dir).load().map_err(|e| operation_error("Read app config", e))
+    ConfigStore::in_dir(data_dir).load().operation("Read app config")
 }
 
 fn default_seed(data_dir: &Path, config: &Config) -> Profile {
@@ -300,7 +300,7 @@ fn load_profile_or_seed(store: &ProfileStore, data_dir: &Path, config: &Config, 
 fn ensure_profile_for_edit(store: &ProfileStore, data_dir: &Path, config: &Config, slug: &str) -> Result<Profile> {
     let (profile, _, exists) = load_profile_or_seed(store, data_dir, config, slug)?;
     if !exists {
-        store.save(slug, &profile).map_err(|e| operation_error("Seed default profile", e))?;
+        store.save(slug, &profile).operation("Seed default profile")?;
     }
     Ok(profile)
 }
@@ -375,7 +375,7 @@ async fn edit_active(
     change_profiles(data_dir, move |dir, store, config| {
         let mut profile = ensure_profile_for_edit(store, dir, config, &config.profile)?;
         change(&mut profile)?;
-        store.save(&config.profile, &profile).map_err(|e| operation_error(what, e))
+        store.save(&config.profile, &profile).operation(what)
     }).await
 }
 
@@ -413,8 +413,7 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
             source.layout = layout;
         }
         let created_slug = store
-            .create_from(&name, &source, &input.source_slug)
-            .map_err(|e| operation_error("Create profile", e))?;
+            .create_from(&name, &source, &input.source_slug).operation("Create profile")?;
         let snapshot = snapshot_locked(data_dir)?;
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -432,7 +431,7 @@ pub(crate) async fn profiles_rename(data_dir: String, slug: String, name: String
     let name = check_name(&name)?.to_owned();
     change_profiles(data_dir, move |data_dir, store, config| {
         ensure_profile_for_edit(store, data_dir, config, &slug)?;
-        store.rename(&slug, &name).map_err(|e| operation_error("Rename profile", e))
+        store.rename(&slug, &name).operation("Rename profile")
     }).await
 }
 
@@ -440,7 +439,7 @@ pub(crate) async fn profiles_rename(data_dir: String, slug: String, name: String
 pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<String> {
     check_slug(&slug)?;
     change_profiles(data_dir, move |_, store, config| {
-        store.delete(&slug, &config.profile).map_err(|e| operation_error("Delete profile", e))
+        store.delete(&slug, &config.profile).operation("Delete profile")
     }).await
 }
 
@@ -462,7 +461,7 @@ pub(crate) async fn profiles_export(data_dir: String, slug: String, dest_path: S
     }
     with_profiles(data_dir, move |data_dir, store, config| {
         ensure_profile_for_edit(store, data_dir, config, &slug)?;
-        let warnings = store.export(&slug, &dest).map_err(|e| operation_error("Export profile", e))?;
+        let warnings = store.export(&slug, &dest).operation("Export profile")?;
         #[derive(Serialize)]
         struct ExportResult {
             path: String,
@@ -481,7 +480,7 @@ pub(crate) async fn profiles_import(data_dir: String, src_path: String) -> Resul
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let data_dir = lease.data_dir();
         let store = ProfileStore::new(data_dir.join("profiles"));
-        let (slug, warnings) = store.import(&src).map_err(|e| operation_error("Import profile", e))?;
+        let (slug, warnings) = store.import(&src).operation("Import profile")?;
         let snapshot = snapshot_locked(data_dir)?;
         #[derive(Serialize)]
         struct ImportResult {
@@ -498,7 +497,7 @@ pub(crate) async fn profiles_active_folder(data_dir: String) -> Result<String> {
     with_profiles(data_dir, move |data_dir, store, config| {
         ensure_profile_for_edit(store, data_dir, config, &config.profile)?;
         let dir = store.dir(&config.profile);
-        let meta = std::fs::symlink_metadata(&dir).map_err(|e| operation_error("Locate profile folder", e))?;
+        let meta = std::fs::symlink_metadata(&dir).operation("Locate profile folder")?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(Error::from_reason("Active profile folder is unsafe or missing"));
         }
@@ -741,10 +740,10 @@ fn trusted_context(
         return Ok(TrustedContext::default());
     };
     let store = FileSettingsStore::in_data_dir(data_dir);
-    if !store.has_project(project).map_err(|error| operation_error("Find project", error))? {
+    if !store.has_project(project).operation("Find project")? {
         return Ok(TrustedContext::default());
     }
-    let settings = store.load(project).map_err(|error| operation_error("Read project", error))?;
+    let settings = store.load(project).operation("Read project")?;
     let workspace = settings.folder
         .and_then(|folder| canonical_workspace(&folder))
         .map(|cwd| TrustedWorkspace {

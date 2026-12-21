@@ -1,6 +1,7 @@
 use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex}};
 use napi::{Error, Result};
 use napi_derive::napi;
+use omgui_napi::Operation;
 use omgui_ext_api::{Capability, ExtensionCall, Host, HostCall, PROTOCOL, Request, Response, RpcResult, Transport};
 use omgui_node_settings::user_tile_store as store;
 use omgui_util_api::LockExt;
@@ -62,7 +63,7 @@ fn reviewed_exec(host: &mut dyn Host, payload: Value) -> RpcResult {
 }
 
 pub(crate) fn load(lease: &Lease, id: &str, revision: &str) -> Result<store::LoadedTile> {
-    let loaded = store::load(lease.data_dir(), id).map_err(|e| omgui_napi::operation_error("Load user tile", e))?;
+    let loaded = store::load(lease.data_dir(), id).operation("Load user tile")?;
     if loaded.revision() != revision {
         return Err(Error::from_reason("The user tile definition changed. Waiting for the updated catalog."));
     }
@@ -119,7 +120,7 @@ async fn dispatch(data_dir: String, instance: String, revision: String,
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?.clone();
     lease.user_tiles(move |lease, _| {
-        let key = store::parse_instance(&instance).map_err(|e| omgui_napi::operation_error("Open user tile instance", e))?;
+        let key = store::parse_instance(&instance).operation("Open user tile instance")?;
         let manifest = *load(lease, key.id, &revision)?.definition.manifest;
         let owner = manifest.id.clone();
         let approval = extensions::approval(lease.data_dir(), &manifest, &revision).map_err(Error::from_reason)?;

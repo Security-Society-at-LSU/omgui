@@ -14,7 +14,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::runtime::{Lease, exclusive};
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation};
 use omgui_napi::{Resource, Shutdown};
 
 const STORE: &str = "electron-updates";
@@ -59,7 +59,7 @@ impl Slot {
         let mut cached = self.cached.lock().await;
         let store = ConfigStore::in_dir(data);
         let settings = blocking(move || {
-            let saved = store.load().map_err(|e| operation_error("Load update settings", e))?;
+            let saved = store.load().operation("Load update settings")?;
             Ok(Settings { updater: saved.updater, executables: saved.harness.executables })
         }).await?;
         if cached.as_ref().is_none_or(|c| c.settings != settings) {
@@ -95,7 +95,7 @@ fn open(data: &Path, settings: Settings) -> Result<Cached> {
             Err(error) => warnings.push(format!("A configured updater trusted key is invalid: {error}")),
         }
     }
-    let updater = Updater::open(config).map_err(|e| operation_error("Open updater", e))?;
+    let updater = Updater::open(config).operation("Open updater")?;
     Ok(Cached { settings, updater, warnings })
 }
 
@@ -224,7 +224,7 @@ async fn snapshot(updater: Updater, channel: UpdateChannel, interval: u64, warni
             products: overview.products.into_iter().map(Product::from).collect(),
             channel, check_interval_secs: interval.min(2_147_483),
             github_requests_left: overview.github_rate_limit.map(|limit| limit.remaining), warnings,
-        }).map_err(|e| operation_error("Read updates", e))
+        }).operation("Read updates")
     }).await
 }
 
@@ -261,7 +261,7 @@ pub(crate) async fn updates_set_channel(data_dir: String, channel: String) -> Re
     };
     exclusive(data_dir.clone(), move |data, _, _| {
         blocking(move || ConfigStore::in_dir(&data).edit(|config| config.updater.channel = channel)
-            .map_err(|e| operation_error("Save app update channel", e)))
+            .operation("Save app update channel"))
     }).await?;
     updates_check(data_dir).await
 }
@@ -284,9 +284,9 @@ pub(crate) async fn updates_download(data_dir: String, id: String, expected: Str
     require_action(&updater, &id, &expected, Action::Download)?;
     if id == APP {
         let version = expected_version(&expected)?;
-        updater.stage_electron_app(&version).await.map_err(|e| operation_error("Download desktop update", e))?;
+        updater.stage_electron_app(&version).await.operation("Download desktop update")?;
     } else {
-        updater.stage(&id).await.map_err(|e| operation_error("Download update", e))?;
+        updater.stage(&id).await.operation("Download update")?;
     }
     snapshot(updater, channel, interval, warnings).await
 }
@@ -306,7 +306,7 @@ pub(crate) async fn updates_install_app(data_dir: String, expected: String) -> R
         return Err(Error::from_reason("Correct the invalid updater trusted keys before installing updates."));
     }
     let exe = updater.install_electron_app(&expected_version(&expected)?).await
-        .map_err(|e| operation_error("Install desktop update", e))?;
+        .operation("Install desktop update")?;
     executable_path(exe)
 }
 
@@ -328,7 +328,7 @@ pub async fn updates_restore_app(data_dir: String, expected: String) -> Result<S
                 return Err(Error::from_reason("Correct the invalid updater trusted keys before restoring the desktop."));
             }
             let exe = updater.restore_electron_app(&expected, &TurnGate::default()).await
-                .map_err(|e| operation_error("Restore previous desktop version", e))?;
+                .operation("Restore previous desktop version")?;
             executable_path(exe)
         }
     }).await
@@ -342,7 +342,7 @@ pub(crate) async fn updates_app_handoff(data_dir: String) -> Result<Option<Strin
     let lease = Lease::acquire(data_dir).await?;
     let (updater, ..) = lease.state().resource::<Slot>().updater(lease.data_dir()).await?;
     blocking(move || {
-        updater.electron_handoff().map_err(|e| operation_error("Start installed desktop update", e))?
+        updater.electron_handoff().operation("Start installed desktop update")?
             .map(executable_path).transpose()
     }).await
 }
@@ -369,7 +369,7 @@ pub(crate) async fn updates_install(data_dir: String, id: String, expected: Stri
                 return Err(Error::from_reason("Correct the invalid updater trusted keys before installing updates."));
             }
             if !updater.config().trusted_keys.is_empty() {
-                let proof = updater.verify(&id).await.map_err(|e| operation_error("Verify update", e))?;
+                let proof = updater.verify(&id).await.operation("Verify update")?;
                 if !matches!(proof, SignatureStatus::Signed | SignatureStatus::Attested) {
                     return Err(Error::from_reason(match proof {
                         SignatureStatus::Rejected(reason) => reason,
@@ -377,9 +377,9 @@ pub(crate) async fn updates_install(data_dir: String, id: String, expected: Stri
                     }));
                 }
             }
-            let report = updater.gate(&id).await.map_err(|e| operation_error("Check update compatibility", e))?;
+            let report = updater.gate(&id).await.operation("Check update compatibility")?;
             if report.is_clean() {
-                updater.swap(&id, &TurnGate::default()).await.map_err(|e| operation_error("Install update", e))?;
+                updater.swap(&id, &TurnGate::default()).await.operation("Install update")?;
             }
             snapshot(updater, channel, interval, warnings).await
         }
@@ -389,7 +389,7 @@ pub(crate) async fn updates_install(data_dir: String, id: String, expected: Stri
 pub async fn installation(lease: &Lease, harness: &str) -> Result<Option<(Updater, String)>> {
     let Some(product) = MANAGED.iter().find_map(|&(id, registered)| (harness == registered).then_some(id)) else { return Ok(None) };
     let active = lease.data_dir().join(STORE).join("versions").join(product).join("active.json");
-    if !blocking(move || active.try_exists().map_err(|e| operation_error("Check for managed harness", e))).await? {
+    if !blocking(move || active.try_exists().operation("Check for managed harness")).await? {
         return Ok(None);
     }
     let (updater, _, _, _) = lease.state().resource::<Slot>().updater(lease.data_dir()).await?;

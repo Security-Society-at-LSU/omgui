@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use napi::Result;
 use omgui_app::Application;
-use omgui_napi::{self as workspace, blocking, operation_error};
+use omgui_napi::{self as workspace, blocking, Operation};
 use omgui_node_sessions::SessionHandle;
 use omgui_node_settings::user_tile_store::Catalog;
 use omgui_p2p::binding::Peers;
@@ -31,7 +31,7 @@ impl workspace::Resource for State {
 
     async fn shutdown(&self) -> Result<()> {
         let shut = match self.app.get() {
-            Some(app) => app.shutdown().await.map_err(|error| operation_error("Shut down workspace", error.message)),
+            Some(app) => app.shutdown().await.operation("Shut down workspace"),
             None => Ok(()),
         };
         self.netd.shutdown().await;
@@ -47,7 +47,7 @@ pub fn history(lease: &workspace::Lease) -> Result<Option<SessionHandle>> {
 impl State {
     fn history(&self, lease: &workspace::Lease) -> Result<Option<AppHandle>> {
         if let Some(app) = self.app.get() { return Ok(Some(app.clone())); }
-        if !lease.data_dir().join("sessions").try_exists().map_err(|error| operation_error("Inspect session store", error))? {
+        if !lease.data_dir().join("sessions").try_exists().operation("Inspect session store")? {
             return Ok(None);
         }
         self.open_history(lease).map(Some)
@@ -57,7 +57,7 @@ impl State {
         let mut history = self.history.locked();
         if let Some(app) = self.app.get().or(history.as_ref()) { return Ok(app.clone()); }
         let app = Arc::new(Application::open_local(lease.data_dir().to_owned(), omgui_bus_api::NodeKey([0; 32]), String::new())
-            .map_err(|error| operation_error("Open session store", error.message))?);
+            .operation("Open session store")?);
         *history = Some(app.clone());
         Ok(app)
     }
@@ -66,7 +66,7 @@ impl State {
         let app = self.app.get_or_try_init(|| async {
             let path = lease.data_dir().to_owned();
             let app = blocking(move || Application::load(path).map(Arc::new)
-                .map_err(|error| operation_error("Load workspace", error.message))).await?;
+                .operation("Load workspace")).await?;
             crate::install_extensions(&app)?;
             omgui_node_sessions::attach(lease.state(), app.clone());
             Ok::<_, napi::Error>(app)

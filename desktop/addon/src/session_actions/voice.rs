@@ -16,7 +16,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::runtime::{AppHandle, Lease};
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
 
 static CAPTURE: Mutex<Option<Arc<Capture>>> = Mutex::new(None);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -124,7 +124,7 @@ impl VoiceStatus {
     }
 
     fn drain(&mut self) -> Result<String> {
-        let json = serde_json::to_string(&*self).map_err(|error| operation_error("Serialize live voice status", error))?;
+        let json = serde_json::to_string(&*self).operation("Serialize live voice status")?;
         self.turns.clear();
         self.sdp_answer = None;
         Ok(json)

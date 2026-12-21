@@ -7,7 +7,7 @@ use omgui_node_surfaces::surfaces;
 use crate::tool_actions::{sandbox, session_tools, tools};
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation};
 
 async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config: &mut SessionConfig) -> Option<tools::SessionToolsLaunch> {
     if config.delegated_access.is_some() || app.binding(&config.session_id).is_some() { return None; }
@@ -20,7 +20,7 @@ async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config:
 pub(super) async fn refresh(lease: &Lease) -> Result<&AppHandle> {
     let app = lease.load().await?;
     let loaded = app.clone();
-    blocking(move || loaded.refresh_harnesses().map_err(|error| operation_error("Load harness settings", error))).await?;
+    blocking(move || loaded.refresh_harnesses().operation("Load harness settings")).await?;
     Ok(app)
 }
 
@@ -32,7 +32,7 @@ pub(super) async fn start(lease: &Lease, app: &AppHandle, harness: &str, config:
         if let (Ok(_), Some(tools)) = (&result, tools) { tools.commit(); }
         result
     }).await
-        .map(drop).map_err(|e| operation_error("Start session", e))
+        .map(drop).operation("Start session")
 }
 
 pub(crate) async fn resume(lease: &Lease, id: &str, config: SessionConfig) -> Result<()> {
@@ -67,5 +67,5 @@ pub(crate) async fn resume(lease: &Lease, id: &str, config: SessionConfig) -> Re
         if let (Ok(_), Some(tools)) = (&result, tools) { tools.commit(); }
         result
     }).await
-        .map(drop).map_err(|e| operation_error("Resume session", e))
+        .map(drop).operation("Resume session")
 }

@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use crate::transcript_stream::{Delta, Stream};
-use crate::{Lease, operation_error};
+use crate::Lease;
+use omgui_napi::Operation;
 
 const REPLAY_LIMIT: usize = 512;
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -78,7 +79,7 @@ impl Changes {
         {
             return Ok((Arc::new(dom), Some(token)));
         }
-        app.snapshot(id).map(|dom| (dom, None)).map_err(|error| operation_error("Read transcript", error))
+        app.snapshot(id).map(|dom| (dom, None)).operation("Read transcript")
     }
 }
 
@@ -239,7 +240,7 @@ impl Feed {
                 }
             }
         }
-        serde_json::to_string(&batch).map(Some).map_err(|error| operation_error("Serialize session changes", error))
+        serde_json::to_string(&batch).map(Some).operation("Serialize session changes")
     }
 
     async fn watch(&self, cursor: Option<&str>, wait: Duration) -> Result<String> {

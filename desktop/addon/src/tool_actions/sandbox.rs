@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::Lease;
 use crate::configuration::preferences;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation};
 use crate::tool_actions::Tools;
 use crate::tool_actions::tools::{ProviderRow, kind_label, provider_row, word};
 
@@ -85,7 +85,7 @@ async fn probe(config: SandboxSettings) -> Vec<omgui_sandbox::ProviderStatus> {
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
-    ConfigStore::in_dir(lease.data_dir()).load().map(|config| config.sandbox).map_err(|e| operation_error("Read sandbox settings", e))
+    ConfigStore::in_dir(lease.data_dir()).load().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
 fn desktop_status(mut status: ProviderStatus) -> ProviderStatus {
@@ -430,7 +430,7 @@ fn apply_run(board: &Board, run: u64, parent_cwd: Option<&Path>) -> AppResult<()
 }
 
 fn revision(settings: &SandboxSettings) -> Result<String> {
-    let json = serde_json::to_string(settings).map_err(|e| operation_error("Serialize sandbox settings", e))?;
+    let json = serde_json::to_string(settings).operation("Serialize sandbox settings")?;
     Ok(preferences::digest(&json))
 }
 
@@ -451,7 +451,7 @@ fn snapshot(settings: &SandboxSettings, statuses: &[ProviderStatus], runs: &[Run
         statuses: statuses.iter().map(provider_row).collect(),
         runs,
     };
-    serde_json::to_string(&view).map_err(|e| operation_error("Serialize sandbox", e))
+    serde_json::to_string(&view).operation("Serialize sandbox")
 }
 
 #[napi]
@@ -478,9 +478,9 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || preferences::with_config_edit(|| {
         let store = preferences::store(lease.data_dir())?;
-        let mut snapshot = omgui_fs::Snapshot::load(store.path()).map_err(|e| operation_error("Read app config", e))?;
+        let mut snapshot = omgui_fs::Snapshot::load(store.path()).operation("Read app config")?;
         let mut config = match snapshot.contents() {
-            Some(bytes) => ConfigStore::decode(bytes).map_err(|e| operation_error("Read app config", e))?,
+            Some(bytes) => ConfigStore::decode(bytes).operation("Read app config")?,
             None => Default::default(),
         };
         if revision(&config.sandbox)? != expected {
@@ -488,10 +488,10 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
         }
         let proposed = apply(edit).map_err(|message| Error::new(Status::InvalidArg, message))?;
         let old = std::mem::replace(&mut config.sandbox, proposed);
-        config.validate().map_err(|e| operation_error("Save app config", e))?;
+        config.validate().operation("Save app config")?;
         let new = &config.sandbox;
         if old == *new { return Ok(()); }
-        let mut fields = toml_edit::ser::to_document(new).map_err(|e| operation_error("Encode sandbox settings", e))?;
+        let mut fields = toml_edit::ser::to_document(new).operation("Encode sandbox settings")?;
         let changes: [(&[&str], bool); 7] = [
             (&["sandbox", "docker_image"], old.docker_image != new.docker_image),
             (&["sandbox", "docker_network"], old.docker_network != new.docker_network),
@@ -511,8 +511,8 @@ pub(crate) async fn sandbox_run_detail(data_dir: String, run: u32) -> Result<Str
     let lease = Lease::acquire(data_dir).await?;
     let runs = board(lease.data_dir());
     drop(lease);
-    let detail = runs.detail(u64::from(run)).map_err(|e| operation_error("Read sandbox run", e))?;
-    serde_json::to_string(&detail).map_err(|e| operation_error("Serialize sandbox run", e))
+    let detail = runs.detail(u64::from(run)).operation("Read sandbox run")?;
+    serde_json::to_string(&detail).operation("Serialize sandbox run")
 }
 
 #[napi]
@@ -525,7 +525,7 @@ pub(crate) async fn sandbox_run_apply(data_dir: String, run: u32) -> Result<()> 
     let parent_cwd = parent.and_then(|parent| {
         app.snapshot(&parent).ok().and_then(|dom| dom.root()?.str_attr(attr::CWD).map(PathBuf::from))
     });
-    blocking(move || apply_run(&board, u64::from(run), parent_cwd.as_deref()).map_err(|e| operation_error("Apply the sandbox patch", e))).await
+    blocking(move || apply_run(&board, u64::from(run), parent_cwd.as_deref()).operation("Apply the sandbox patch")).await
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use omgui_node_surfaces::surfaces;
 use crate::tool_actions::Tools;
 use crate::runtime::Lease;
 use crate::configuration::sidebar_projects::{configured_folder, registered_folder_available};
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
 
 #[napi]
 async fn rename_session(data_dir: String, id: String, title: String) -> Result<()> {
@@ -22,7 +22,7 @@ async fn rename_session(data_dir: String, id: String, title: String) -> Result<(
     let lease = Lease::acquire(data_dir).await?;
     let binding = lease.application().and_then(|app| app.binding(&id));
     if let Some(native) = binding.as_ref().filter(|binding| binding.publishes_rename()) {
-        return native.rename(title).await.map_err(|error| operation_error("Rename session", error));
+        return native.rename(title).await.operation("Rename session");
     }
     let title = lease.history(move |app| {
         let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
@@ -30,7 +30,7 @@ async fn rename_session(data_dir: String, id: String, title: String) -> Result<(
             let root = writer.with_dom(|dom| dom.root().map(|root| root.id));
             let Some(root) = root else { return fail(Errc::NotFound, "Session not found"); };
             writer.commit(Draft::set(root, attr::TITLE, title.as_str())).map(drop)
-        }).map_err(|error| operation_error("Rename session", error))?;
+        }).operation("Rename session")?;
         Ok(title)
     }).await?;
     if let Some(binding) = binding
@@ -61,7 +61,7 @@ async fn move_session(data_dir: String, id: String, project: Option<String>) -> 
                 })?;
                 if let Some(change) = change { writer.commit(change)?; }
                 Ok(())
-            }).map_err(|error| operation_error("Move session", error))
+            }).operation("Move session")
         })
     }).await
 }
@@ -91,7 +91,7 @@ async fn delete_session(data_dir: String, id: String) -> Result<()> {
     let closing = blocking({
         let app = app.clone();
         let id = id.clone();
-        move || app.request_close(&id).map_err(|error| operation_error("Close session", error))
+        move || app.request_close(&id).operation("Close session")
     }).await?;
     lease.tools().forget_session(&id);
     if let Err(error) = closing.finish(true, false).await {
@@ -137,7 +137,7 @@ fn parse_transfer_path(raw: &str, message: &str) -> Result<PathBuf> {
 }
 
 fn exporter(app: &omgui_app::Application, id: &str) -> Result<(&'static str, std::sync::Arc<dyn omgui_harness_runtime::Adapter>)> {
-    let dom = app.snapshot(id).map_err(|error| operation_error("Read session", error))?;
+    let dom = app.snapshot(id).operation("Read session")?;
     let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).filter(|s| !s.is_empty())
         .ok_or_else(|| Error::from_reason("Can't export a session without a harness"))?;
     let adapter = app.adapter(harness).filter(|adapter| adapter.capabilities().export)
@@ -152,7 +152,7 @@ async fn session_export_extension(data_dir: String, id: String, xml: bool) -> Re
     if xml {
         return lease.history(move |app| {
             let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
-            app.snapshot(&id).map_err(|error| operation_error("Read session", error))?;
+            app.snapshot(&id).operation("Read session")?;
             Ok(export_extension("", true).to_owned())
         }).await;
     }
@@ -168,13 +168,13 @@ async fn export_session(data_dir: String, id: String, out_path: String, xml: boo
     let app = lease.load().await?.clone();
     blocking(move || {
         if let Some(parent) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|error| operation_error("Prepare export folder", error))?;
+            std::fs::create_dir_all(parent).operation("Prepare export folder")?;
         }
         if xml {
-            return app.library().export_xml(&id, &out).map_err(|error| operation_error("Export session XML", error));
+            return app.library().export_xml(&id, &out).operation("Export session XML");
         }
         let (_, adapter) = exporter(&app, &id)?;
-        app.library().export(adapter.as_ref(), &id, &out).map_err(|error| operation_error("Export session", error))
+        app.library().export(adapter.as_ref(), &id, &out).operation("Export session")
     }).await
 }
 
@@ -192,8 +192,7 @@ async fn import_session(data_dir: String, native_path: String) -> Result<String>
         let adapter = app.adapter(harness).filter(|adapter| adapter.capabilities().import)
             .ok_or_else(|| Error::from_reason(format!("This app can't import {} sessions", harness_label(harness))))?;
         let id = omgui_id::unique("omgui");
-        app.library().import(adapter.as_ref(), &path, &id, app.node())
-            .map_err(|error| operation_error("Import session", error))?;
+        app.library().import(adapter.as_ref(), &path, &id, app.node()).operation("Import session")?;
         if let Err(error) = app.library().close(&id) {
             eprintln!("Could not close imported session {id}: {error}");
         }

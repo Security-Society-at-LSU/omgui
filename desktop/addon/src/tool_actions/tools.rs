@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use omgui_harness_api::workspace::AppEvent;
 use omgui_remote::host_prompts;
 use omgui_remote::{Prompt, PromptView};
-use napi::{Error, Result, Status as NapiStatus};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_tools_api::{CallCtx, ToolSpec};
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{Operation, blocking, invalid, operation_error};
 use crate::tool_actions::Tools;
 
 const ROW_CHARS: usize = 160;
@@ -267,10 +267,8 @@ impl Runtime {
     }
 }
 
-fn invalid(message: impl Into<String>) -> Error { Error::new(NapiStatus::InvalidArg, message.into()) }
-
 fn encode<T: Serialize>(value: T) -> Result<String> {
-    serde_json::to_string(&value).map_err(|e| operation_error("Serialize tools", e))
+    serde_json::to_string(&value).operation("Serialize tools")
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T> {
@@ -287,7 +285,7 @@ pub(super) fn word(value: &str, max: usize) -> bool {
 }
 
 fn load_config(data_dir: &Path) -> Result<Config> {
-    ConfigStore::in_dir(data_dir).load().map_err(|e| operation_error("Read app config", e))
+    ConfigStore::in_dir(data_dir).load().operation("Read app config")
 }
 
 fn registry_id(id: &str) -> &str {
@@ -312,7 +310,7 @@ fn tool_project(lease: &Lease, config: &Config, project: String) -> Result<Strin
 fn project_folder(lease: &Lease, project: &str) -> Result<Option<PathBuf>> {
     let store = omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir());
     crate::configuration::notes::require_project(lease, &store, project)?;
-    let settings = store.load(project).map_err(|e| operation_error("Read project folder", e))?;
+    let settings = store.load(project).operation("Read project folder")?;
     Ok(settings.folder.filter(|folder| folder.is_absolute() && folder.is_dir()))
 }
 
@@ -556,7 +554,7 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
         let settings = config.project_tools(&project);
         let mut projects: BTreeSet<String> = config.projects.keys().cloned().collect();
         let store = omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir());
-        projects.extend(store.note_projects().map_err(|error| operation_error("List projects", error))?
+        projects.extend(store.note_projects().operation("List projects")?
             .into_iter().filter(|name| crate::configuration::notes::valid_project(name)));
         projects.insert(project.clone());
         projects.remove("");
@@ -895,7 +893,7 @@ pub(crate) async fn tools_audit(data_dir: String, alias: String) -> Result<Strin
     valid_alias(&alias)?;
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
-        let audit = omgui_remote::Audit::open(&lease.data_dir().join("remote-audit.db")).map_err(|e| operation_error("Open the audit log", e))?;
+        let audit = omgui_remote::Audit::open(&lease.data_dir().join("remote-audit.db")).operation("Open the audit log")?;
         let rows = audit.query(Some(&alias), AUDIT_ROWS).map_err(|e| operation_error(&format!("Read the audit log of {alias}"), e))?;
         encode(rows.into_iter().map(|row| AuditRow {
             id: row.id, at_ms: row.at_ms, session_id: row.session_id, action: row.action.as_str(), target: row.target,
@@ -938,7 +936,7 @@ pub(crate) async fn tools_answer_host_prompt(data_dir: String, id: String, value
     if !app.pending_host_prompts().iter().any(|entry| entry.id == id && matches!(&entry.prompt, Prompt::HostKey(_))) {
         return Err(Error::from_reason("This host question is no longer waiting"));
     }
-    app.answer_host_prompt(id, &value).await.map_err(|error| operation_error("Answer host question", error))
+    app.answer_host_prompt(id, &value).await.operation("Answer host question")
 }
 
 fn plugin_harness(id: &str) -> Result<&'static str> {

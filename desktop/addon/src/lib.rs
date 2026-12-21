@@ -14,7 +14,7 @@ mod session_actions;
 mod tool_actions;
 mod viewers;
 
-use omgui_napi::operation_error;
+use omgui_napi::Operation;
 use omgui_node_files as _;
 use omgui_settings::app::{ConfigStore, ProfileStore};
 use omgui_util_api::error::Errc;
@@ -51,17 +51,17 @@ fn install_extensions(app: &omgui_app::Application) -> napi::Result<()> {
     use omgui_jam::extension::{Jam, manifest};
     app.start_orchestration();
     app.set_extension_services(std::sync::Arc::new(ExtensionServices::default()))
-        .map_err(|error| operation_error("Install extension services", error))?;
-    let transport = InProcess::new(Box::new(Jam::default())).map_err(|error| operation_error("Start Jam", error))?;
+        .operation("Install extension services")?;
+    let transport = InProcess::new(Box::new(Jam::default())).operation("Start Jam")?;
     app.install_extension(manifest(), Trust::Bundled, env!("CARGO_PKG_VERSION"), None, Box::new(transport))
-        .map_err(|error| operation_error("Install Jam", error))
+        .operation("Install Jam")
 }
 
 pub fn account_services() -> omgui_node_accounts::Factory {
     omgui_node_accounts::Factory {
         parts: omgui_app::accounts::parts,
         executables: |data| ConfigStore::in_dir(data).load().map(|config| config.harness.executables)
-            .map_err(|error| operation_error("Load account settings", error)),
+            .operation("Load account settings"),
         usage: |data| {
             let config = ConfigStore::in_dir(data).load()
                 .map_err(|_| napi::Error::from_reason("Could not read the workspace configuration."))?;

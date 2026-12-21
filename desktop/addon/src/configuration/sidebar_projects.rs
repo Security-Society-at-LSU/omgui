@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::configuration::notes::{require_project, valid_project};
 use crate::configuration::preferences::{digest, edit_sidebar_project};
 use crate::runtime::Lease;
-use omgui_napi::{operation_error, validate_session_id};
+use omgui_napi::{Operation, operation_error, validate_session_id};
 
 fn validate_source(project: &str) -> Result<()> {
     if !valid_project(project) || project.trim().is_empty() {
@@ -31,7 +31,7 @@ fn check_grants(data_dir: &Path, from: &str, to: Option<&str>) -> Result<()> {
         Ok(_) => {}
     }
     let grants = GrantStore::open_read_only(&path).and_then(|store| store.issued())
-        .map_err(|error| operation_error("Read peer grants", error))?;
+        .operation("Read peer grants")?;
     let now = omgui_util_api::time::now_ms();
     if grants.into_iter().any(|grant| grant.revoked_ms.is_none() && grant.until_ms.is_none_or(|until| now < until)
         && grant.scopes.is_some_and(|scopes| scopes.iter().any(|scope| matches!(&scope.resource,
@@ -62,8 +62,8 @@ async fn edit_project(data_dir: String, project: String, destination: Option<Str
         }
         let service = project_service(lease, FileSettingsStore::in_data_dir(lease.data_dir()))?;
         edit_sidebar_project(lease.data_dir(), &project, to, || match to {
-            Some(to) => service.rename(&project, to).map_err(|error| operation_error("Rename project", error)),
-            None => service.delete(&project).map(drop).map_err(|error| operation_error("Delete project", error)),
+            Some(to) => service.rename(&project, to).operation("Rename project"),
+            None => service.delete(&project).map(drop).operation("Delete project"),
         })
     }).await
 }
@@ -117,7 +117,7 @@ fn serialize_overview(overview: ProjectOverview) -> Result<String> {
         digest_model: overview.settings.digest_model,
     };
     serde_json::to_string(&ProjectOverviewDto { name: overview.name, cwd: overview.cwd, settings, sessions: overview.sessions })
-        .map_err(|error| operation_error("Serialize project overview", error))
+        .operation("Serialize project overview")
 }
 
 fn apply_project_settings_edit(current: ProjectSettings, edit: ProjectSettingsEditDto) -> ProjectSettings {
@@ -149,7 +149,7 @@ pub fn registered_folder_available(folder: &Path) -> bool {
 
 pub fn configured_folder(lease: &Lease, store: &FileSettingsStore, project: &str) -> Result<Option<PathBuf>> {
     require_project(lease, store, project)?;
-    Ok(store.load(project).map_err(|error| operation_error("Read project folder", error))?.folder)
+    Ok(store.load(project).operation("Read project folder")?.folder)
 }
 
 fn validate_project_folder(raw: &str) -> Result<PathBuf> {
@@ -160,8 +160,7 @@ fn validate_project_folder(raw: &str) -> Result<PathBuf> {
     if !is_local_absolute(&folder) {
         return Err(Error::new(Status::InvalidArg, "Choose an absolute local project folder"));
     }
-    let folder = omgui_exec::paths::canonicalize(&folder)
-        .map_err(|error| operation_error("Open project folder", error))?;
+    let folder = omgui_exec::paths::canonicalize(&folder).operation("Open project folder")?;
     if !is_local_absolute(&folder) || !folder.is_dir() {
         return Err(Error::from_reason(format!("{} isn't a local folder", folder.display())));
     }
@@ -175,22 +174,22 @@ async fn list_projects(data_dir: String) -> Result<String> {
             let store = FileSettingsStore::in_data_dir(lease.data_dir());
             let rows = if let Some(app) = app {
                 let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
-                let mut rows = service.projects().map_err(|error| operation_error("List projects", error))?;
+                let mut rows = service.projects().operation("List projects")?;
                 rows.retain(|summary| valid_project(&summary.name));
                 rows
             } else {
                 let mut rows = Vec::new();
-                for name in store.note_projects().map_err(|error| operation_error("List projects", error))? {
+                for name in store.note_projects().operation("List projects")? {
                     if !valid_project(&name) {
                         continue;
                     }
-                    let cwd = store.load(&name).map_err(|error| operation_error("Load project settings", error))?
+                    let cwd = store.load(&name).operation("Load project settings")?
                         .folder.map(|dir| dir.to_string_lossy().into_owned());
                     rows.push(ProjectSummary { name, cwd, sessions: 0, last_active: 0 });
                 }
                 rows
             };
-            serde_json::to_string(&rows).map_err(|error| operation_error("Serialize projects", error))
+            serde_json::to_string(&rows).operation("Serialize projects")
         })
     }).await
 }
@@ -201,24 +200,24 @@ async fn project_overview(data_dir: String, project: String) -> Result<String> {
     Lease::acquire(data_dir).await?.projects(move |lease| {
         lease.with_history(|app| {
             let store = FileSettingsStore::in_data_dir(lease.data_dir());
-            let has_stored = store.has_project(&project).map_err(|error| operation_error("Find project", error))?;
+            let has_stored = store.has_project(&project).operation("Find project")?;
             let overview = match app {
                 Some(app) => {
                     if !has_stored {
-                        let has_session = app.list().map_err(|error| operation_error("List session projects", error))?
+                        let has_session = app.list().operation("List session projects")?
                             .into_iter().any(|row| row.project.as_deref() == Some(project.as_str()));
                         if !has_session {
                             return Err(Error::from_reason("Project not found"));
                         }
                     }
                     let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
-                    service.overview(&project).map_err(|error| operation_error("Load project overview", error))?
+                    service.overview(&project).operation("Load project overview")?
                 }
                 None => {
                     if !has_stored {
                         return Err(Error::from_reason("Project not found"));
                     }
-                    let settings = store.load(&project).map_err(|error| operation_error("Load project settings", error))?;
+                    let settings = store.load(&project).operation("Load project settings")?;
                     let cwd = settings.folder.as_ref().map(|dir| dir.to_string_lossy().into_owned());
                     ProjectOverview { name: project, cwd, settings, sessions: Vec::new() }
                 }
@@ -244,7 +243,7 @@ async fn create_project(data_dir: String, name: String, folder: String, instruct
             folder: Some(folder),
             ..ProjectSettings::default()
         };
-        service.create(&name, &settings).map_err(|error| operation_error("Create project", error))?;
+        service.create(&name, &settings).operation("Create project")?;
         Ok(name)
     }).await
 }
@@ -281,7 +280,7 @@ async fn change_project_folder(data_dir: String, project: String, folder: String
         }
         let folder = validate_project_folder(&folder)?;
         let service = project_service(lease, store)?;
-        let saved = service.set_folder(&project, folder).map_err(|error| operation_error("Set project folder", error))?;
+        let saved = service.set_folder(&project, folder).operation("Set project folder")?;
         Ok(saved.to_string_lossy().into_owned())
     }).await
 }
@@ -300,14 +299,14 @@ async fn save_project_settings(data_dir: String, project: String, input_json: St
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
         require_project(lease, &store, &project)?;
-        let current = store.load(&project).map_err(|error| operation_error("Load project settings", error))?;
+        let current = store.load(&project).operation("Load project settings")?;
         if settings_revision(&current) != edit.revision {
             return Err(Error::from_reason("Project settings changed. Refresh and review them before saving."));
         }
         let updated = apply_project_settings_edit(current, edit);
         let service = project_service(lease, store)?;
-        service.save_settings(&project, updated).map_err(|error| operation_error("Save project settings", error))?;
-        let overview = service.overview(&project).map_err(|error| operation_error("Load project overview", error))?;
+        service.save_settings(&project, updated).operation("Save project settings")?;
+        let overview = service.overview(&project).operation("Load project overview")?;
         serialize_overview(overview)
     }).await
 }
@@ -318,7 +317,7 @@ async fn set_project_session_included(data_dir: String, session_id: String, incl
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
         let service = project_service(lease, store)?;
-        service.set_excluded(&session_id, !included).map_err(|error| operation_error("Update session context", error))
+        service.set_excluded(&session_id, !included).operation("Update session context")
     }).await
 }
 

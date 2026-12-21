@@ -4,7 +4,7 @@ use omgui_core_api::{Dom, ElementKind as Kind, Node, attr};
 use serde::Serialize;
 
 use crate::Lease;
-use omgui_napi::{operation_error, validate_session_id};
+use omgui_napi::{Operation, validate_session_id};
 
 #[derive(Default, Serialize)]
 struct Metric {
@@ -92,7 +92,7 @@ pub async fn session_usage(data_dir: String, id: String) -> Result<String> {
     validate_session_id(&id)?;
     Lease::acquire(data_dir).await?.history(move |app| {
         let app = app.ok_or_else(|| Error::from_reason(format!("Session {id} doesn't exist")))?;
-        let dom = app.snapshot(&id).map_err(|error| operation_error("Read session usage", error.message))?;
+        let dom = app.snapshot(&id).operation("Read session usage")?;
         serde_json::to_string(&totals(&dom)).map_err(|_| Error::from_reason("Could not encode session usage."))
     }).await
 }

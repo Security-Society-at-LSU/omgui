@@ -1,7 +1,7 @@
 mod remote_shell;
 mod rust_sharing;
 
-use omgui_napi::operation_error;
+use omgui_napi::Operation;
 use omgui_settings::app::{ConfigStore, Relay};
 use omgui_updater::model::Standing;
 use omgui_updater::peers::{parse_version, standing};
@@ -41,7 +41,7 @@ pub fn peer_host() -> omgui_node_peers::PeerHost {
                     return Err(error.to_string());
                 }
                 Ok(settings)
-            }).map_err(|error| operation_error("Save Tailscale settings", error))
+            }).operation("Save Tailscale settings")
         },
         relation,
         project: omgui_node_sessions::transcript::project,

@@ -16,7 +16,7 @@ use omgui_util_api::text::is_http_url;
 use serde::Serialize;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use omgui_napi::{Lease, blocking, operation_error};
+use omgui_napi::{Lease, blocking, Operation};
 
 const MAX_WAIT_MS: u32 = 30_000;
 const MAX_FINISHED_SESSIONS: usize = 16;
@@ -280,7 +280,7 @@ fn next_order() -> u64 {
 pub(crate) async fn accounts_list(data_dir: String) -> Result<String> {
     let (workspace, backend) = accounts_backend(data_dir).await?;
     let entries = backend.providers().await;
-    let encoded = serde_json::to_string(&entries).map_err(|e| operation_error("Serialize account providers", e))?;
+    let encoded = serde_json::to_string(&entries).operation("Serialize account providers")?;
     *workspace.providers.locked() = entries;
     Ok(encoded)
 }
@@ -300,7 +300,7 @@ pub(crate) async fn accounts_login(
 
     let session_id = random_hex(16);
     let initial = LoginState::new(session_id.clone(), key.harness == omgui_models::service::OMP);
-    let encoded = serde_json::to_string(&initial).map_err(|e| operation_error("Serialize login state", e));
+    let encoded = serde_json::to_string(&initial).operation("Serialize login state");
     let session = Arc::new(LoginSession {
         key,
         backend,
@@ -374,8 +374,7 @@ pub(crate) async fn accounts_login_updates(
         let _ = tokio::time::timeout(wait, rx.wait_for(ready)).await;
     }
     serde_json::to_string(&*rx.borrow())
-        .map(Some)
-        .map_err(|e| operation_error("Serialize login state", e))
+        .map(Some).operation("Serialize login state")
 }
 
 #[napi]
@@ -420,10 +419,9 @@ pub(crate) async fn accounts_credentials(
         .ok_or_else(|| Error::from_reason("This provider has no removable sign in."))?;
     let credentials = backend
         .credentials(&entry)
-        .await
-        .map_err(|e| operation_error("Read stored sign ins", e))?;
+        .await.operation("Read stored sign ins")?;
     let issued: Vec<_> = credentials.into_iter().map(|credential| Choice { ticket: random_hex(16), credential }).collect();
-    let exported = serde_json::to_string(&issued).map_err(|e| operation_error("Serialize credentials", e));
+    let exported = serde_json::to_string(&issued).operation("Serialize credentials");
     let mut tickets = workspace.tickets.locked();
     if issued.is_empty() {
         tickets.remove(&key);
@@ -453,10 +451,8 @@ pub(crate) async fn accounts_sign_out(
 
     let remaining_source = backend
         .sign_out(&entry, &choice.credential)
-        .await
-        .map_err(|e| operation_error("Sign out", e))?;
-    serde_json::to_string(&SignOutResult { remaining_source })
-        .map_err(|e| operation_error("Serialize sign-out result", e))
+        .await.operation("Sign out")?;
+    serde_json::to_string(&SignOutResult { remaining_source }).operation("Serialize sign-out result")
 }
 
 #[cfg(any(test, feature = "testing"))]

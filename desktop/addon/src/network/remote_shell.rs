@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_remote::{HostKeyChange, Prompt, ShellRead, ShellWriter};
 use omgui_settings::app::ConfigStore;
@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{Operation, blocking, invalid};
 
 const SCROLLBACK: usize = 64 * 1024;
 const MAX_SHELLS: usize = 8;
@@ -139,15 +139,12 @@ impl Slot {
     }
 }
 
-fn invalid(message: &str) -> Error { Error::new(Status::InvalidArg, message.to_owned()) }
-
 fn parse_id(id: &str) -> Result<u64> {
     id.parse().ok().filter(|id| *id > 0).ok_or_else(|| invalid("Invalid remote shell id"))
 }
 
 fn configured_hosts(data: &std::path::Path) -> Result<BTreeMap<String, RemoteHost>> {
-    ConfigStore::in_dir(data).load().map(|config| config.remote_hosts)
-        .map_err(|error| operation_error("Read remote hosts", error))
+    ConfigStore::in_dir(data).load().map(|config| config.remote_hosts).operation("Read remote hosts")
 }
 
 async fn refresh_hosts(lease: &Lease, force: bool) -> Result<()> {
@@ -193,7 +190,7 @@ fn host_prompts(app: &omgui_app::Application) -> Vec<Value> {
 }
 
 fn to_json(value: &Value) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| operation_error("Serialize remote shells", error))
+    serde_json::to_string(value).operation("Serialize remote shells")
 }
 
 #[napi]
@@ -281,7 +278,7 @@ async fn remote_shell_write(data_dir: String, id: String, input: String) -> Resu
     let entry = lease.state().resource::<Slot>().get(&id)?;
     let mut writer = entry.writer.lock().await;
     let writer = writer.as_mut().ok_or_else(|| Error::from_reason("The remote shell isn't connected"))?;
-    writer.write(Bytes::from(input)).await.map_err(|error| operation_error("Send to remote shell", error))
+    writer.write(Bytes::from(input)).await.operation("Send to remote shell")
 }
 
 #[napi]
@@ -303,7 +300,7 @@ async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: b
         return Err(Error::from_reason("This host key question is no longer waiting"));
     }
     let value = if trust { omgui_remote::host_prompts::TRUST } else { omgui_remote::host_prompts::REJECT };
-    app.answer_host_prompt(prompt, value).await.map_err(|error| operation_error("Answer host key", error))
+    app.answer_host_prompt(prompt, value).await.operation("Answer host key")
 }
 
 #[cfg(test)]
@@ -338,11 +335,11 @@ mod tests {
             assert_eq!(page["output"], "last é\n");
             assert_eq!(page["cursor"], 14);
             assert_eq!(page["truncated"], false);
-            assert_eq!(remote_shell_read(dir.into(), id.into(), -1).await.unwrap_err().status, Status::InvalidArg);
+            assert_eq!(remote_shell_read(dir.into(), id.into(), -1).await.unwrap_err().status, napi::Status::InvalidArg);
             let error = remote_shell_write(dir.into(), id.into(), "input\r".into()).await.unwrap_err();
             assert!(error.reason.contains("isn't connected"));
             let error = remote_shell_write(dir.into(), id.into(), "é".repeat(MAX_INPUT / 2 + 1)).await.unwrap_err();
-            assert_eq!(error.status, Status::InvalidArg);
+            assert_eq!(error.status, napi::Status::InvalidArg);
 
             remote_shell_close(dir.into(), id.into()).await.unwrap();
             assert_eq!(response(remote_shell_state(dir.into()).await)["shells"], json!([]));

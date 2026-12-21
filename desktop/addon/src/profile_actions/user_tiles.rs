@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::runtime::Lease;
 use omgui_node_settings::user_tile_store as store;
-use omgui_napi::{operation_error, validate_session_id};
+use omgui_napi::{Operation, operation_error, validate_session_id};
 
 const MAX_INSPECTED_NODES: usize = 4096;
 const MAX_MESSAGES: usize = 32;
@@ -18,14 +18,14 @@ const MAX_MESSAGE_BYTES: usize = 2048;
 #[napi]
 async fn user_tiles(data_dir: String, known: Option<String>) -> Result<Option<String>> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, catalog| {
-        catalog.read(lease.data_dir(), known.as_deref()).map_err(|error| operation_error("List user tiles", error))
+        catalog.read(lease.data_dir(), known.as_deref()).operation("List user tiles")
     }).await
 }
 
 #[napi]
 async fn save_user_tile(data_dir: String, input: String) -> Result<()> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
-        store::save(lease.data_dir(), &input).map_err(|error| operation_error("Save user tile", error))
+        store::save(lease.data_dir(), &input).operation("Save user tile")
     }).await
 }
 
@@ -33,15 +33,15 @@ async fn save_user_tile(data_dir: String, input: String) -> Result<()> {
 async fn grant_user_tile(data_dir: String, id: String, allow: bool, reviewed: Option<String>) -> Result<Option<String>> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         if allow && reviewed.is_none() {
-            return store::grant_review(lease.data_dir(), &id).map(Some).map_err(|error| operation_error("Review user tile grant", error));
+            return store::grant_review(lease.data_dir(), &id).map(Some).operation("Review user tile grant");
         }
         store::set_grant(lease.data_dir(), &id, allow, reviewed.as_deref())
-            .map(|()| None).map_err(|error| operation_error("Change user tile grant", error))
+            .map(|()| None).operation("Change user tile grant")
     }).await
 }
 
 fn load<'a>(lease: &Lease, instance: &'a str, revision: &str) -> Result<(store::LoadedTile, store::Instance<'a>)> {
-    let key = store::parse_instance(instance).map_err(|error| operation_error("Open user tile instance", error))?;
+    let key = store::parse_instance(instance).operation("Open user tile instance")?;
     let loaded = crate::extension_rpc::load(lease, key.id, revision)?;
     Ok((loaded, key))
 }
@@ -53,7 +53,7 @@ async fn user_tile_state(data_dir: String, instance: String, revision: String, s
     }
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let (loaded, key) = load(lease, &instance, &revision)?;
-        let stored = loaded.read_state(&key).map_err(|error| operation_error("Read user tile state", error))?;
+        let stored = loaded.read_state(&key).operation("Read user tile state")?;
         let snapshot = match session {
             Some(id) if loaded.definition.session_read && loaded.definition.granted => snapshot(lease, &id)?,
             _ => None,
@@ -71,8 +71,8 @@ async fn user_tile_state(data_dir: String, instance: String, revision: String, s
 async fn persist_user_tile(data_dir: String, instance: String, revision: String, value: String) -> Result<()> {
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let (loaded, key) = load(lease, &instance, &revision)?;
-        let value: Value = serde_json::from_str(&value).map_err(|error| operation_error("Decode user tile state", error))?;
-        loaded.write_state(&key, &json!({"resume": {"value": value}})).map_err(|error| operation_error("Save user tile state", error))
+        let value: Value = serde_json::from_str(&value).operation("Decode user tile state")?;
+        loaded.write_state(&key, &json!({"resume": {"value": value}})).operation("Save user tile state")
     }).await
 }
 

@@ -10,7 +10,7 @@ use omgui_core_api::{Dom, attr};
 use omgui_surfaces::docs::Format;
 
 use crate::runtime::Lease;
-use omgui_napi::{operation_error, validate_session_id};
+use omgui_napi::{Operation, validate_session_id};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Unavailable { Missing, Disallowed, Unsupported }
@@ -31,7 +31,7 @@ async fn with_local_image<T: Send + 'static>(data_dir: String, id: String, targe
     lease.load().await?;
     lease.history(move |app| {
         let app = app.expect("workspace loaded before reading local images");
-        let dom = app.snapshot(&id).map_err(|error| operation_error("Find local image session", error.message))?;
+        let dom = app.snapshot(&id).operation("Find local image session")?;
         Ok(run(local_root(&dom, &id, app.node()), Path::new(&target)))
     }).await
 }

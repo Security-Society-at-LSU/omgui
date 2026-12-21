@@ -11,7 +11,7 @@ use omgui_settings_api::ProjectTools;
 use omgui_util_api::error::{Errc, Result};
 
 use crate::runtime::Lease;
-use omgui_napi::blocking;
+use omgui_napi::{Operation, blocking};
 use crate::tool_actions::Tools;
 use crate::tool_actions::tools::SessionToolsLaunch;
 
@@ -95,7 +95,7 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         let data_dir = data_dir.clone();
         move || ConfigStore::in_dir(&data_dir).load()
             .map(|saved| (saved.project_tools(&project), saved.remote_hosts))
-            .map_err(|error| omgui_napi::operation_error("Read project tool settings", error))
+            .operation("Read project tool settings")
     }).await;
     let (settings, hosts) = match saved {
         Ok(saved) => saved,

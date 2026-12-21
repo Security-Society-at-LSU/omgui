@@ -11,7 +11,7 @@ pub mod transcript;
 use std::sync::{Arc, OnceLock};
 use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_napi::{self as workspace, blocking, operation_error, validate_session_id};
+use omgui_napi::{self as workspace, blocking, Operation, validate_session_id};
 use serde_json::Value;
 use session_changes::Changes;
 
@@ -172,7 +172,7 @@ pub async fn interrupt(data_dir: String, id: String) -> Result<()> {
     validate_session_id(&id)?;
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.app().ok_or_else(|| not_running(&id))?;
-    app.interrupt(&id).await.map_err(|error| operation_error("Interrupt session", error))
+    app.interrupt(&id).await.operation("Interrupt session")
 }
 
 #[napi]

@@ -19,7 +19,7 @@ use omgui_workload::{
 use serde::Serialize;
 
 use crate::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation, operation_error};
 
 const MAX_STOP_TICKETS: usize = 32;
 const MAX_TITLE_CHARS: usize = 60;
@@ -450,8 +450,7 @@ pub(crate) async fn process_manager_snapshot(data_dir: String) -> Result<String>
             admission,
             sessions,
         );
-        serde_json::to_string(&report)
-            .map_err(|error| operation_error("Serialize workload snapshot", error))
+        serde_json::to_string(&report).operation("Serialize workload snapshot")
     })
     .await
 }
@@ -492,8 +491,7 @@ pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String
     .await?;
     app
         .interrupt_bound(&session_id, &binding)
-        .await
-        .map_err(|error| operation_error("Interrupt workload", error))
+        .await.operation("Interrupt workload")
 }
 
 #[napi]
@@ -578,8 +576,7 @@ pub(crate) async fn process_manager_request_stop(
             ticket,
             group_id: id.to_string(),
             label,
-        })
-        .map_err(|error| operation_error("Serialize stop confirmation", error))
+        }).operation("Serialize stop confirmation")
     })
     .await
 }

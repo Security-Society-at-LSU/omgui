@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 
 use crate::runtime::{AppHandle, Lease};
 use crate::configuration::sidebar_projects::resolve_project_session_folder;
-use omgui_napi::{blocking, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, validate_session_id};
 
 fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
     if input.len() > 65536 { return Err(Error::new(Status::InvalidArg, "Session selection is too long")); }
@@ -16,7 +16,7 @@ fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
 pub(crate) async fn launch_config(app: &AppHandle, harness: &str, choices: Option<String>, mut config: SessionConfig) -> Result<SessionConfig> {
     if let Some(choices) = choices {
         app.configure_session_launch(harness, &mut config, parse::<LaunchChoices>(&choices)?).await
-            .map_err(|error| operation_error("Choose session settings", error.message))?;
+            .operation("Choose session settings")?;
     }
     Ok(config)
 }
@@ -44,22 +44,19 @@ pub(crate) async fn session_controls(data_dir: String, session: Option<String>, 
     let resolved_files = if catalog && harness.as_deref() == Some("omp") {
         let backend = omgui_node_accounts::accounts::models_backend(&lease).await?;
         if draft {
-            let files = backend.files().await
-                .map_err(|error| operation_error("Refresh model choices", error.message))?;
-            backend.prepare_draft_catalog().await
-                .map_err(|error| operation_error("Refresh model choices", error.message))?;
+            let files = backend.files().await.operation("Refresh model choices")?;
+            backend.prepare_draft_catalog().await.operation("Refresh model choices")?;
             Some(files)
         } else {
-            backend.prepare_catalog(false).await
-                .map_err(|error| operation_error("Refresh model choices", error.message))?;
+            backend.prepare_catalog(false).await.operation("Refresh model choices")?;
             None
         }
     } else {
         None
     };
     let state = lease.load().await?.session_controls(session.as_deref(), harness.as_deref(), catalog, cwd, resolved_files).await
-        .map_err(|error| operation_error("Read session controls", error.message))?;
-    serde_json::to_string(&state).map_err(|error| operation_error("Serialize session controls", error))
+        .operation("Read session controls")?;
+    serde_json::to_string(&state).operation("Serialize session controls")
 }
 
 #[napi]
@@ -67,6 +64,5 @@ pub(crate) async fn session_controls_set(data_dir: String, session: String, sele
     validate_session_id(&session)?;
     let selection = parse::<Selection>(&selection)?;
     let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?.set_session_control(&session, selection).await
-        .map_err(|error| operation_error("Change session settings", error.message))
+    lease.load().await?.set_session_control(&session, selection).await.operation("Change session settings")
 }

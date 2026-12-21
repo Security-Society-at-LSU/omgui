@@ -1,5 +1,5 @@
 use crate::runtime::Lease;
-use omgui_napi::{blocking, operation_error};
+use omgui_napi::{blocking, Operation};
 use napi::Result;
 use napi_derive::napi;
 use std::path::Path;
@@ -9,7 +9,7 @@ pub(crate) async fn process_manager_rust_status(data_dir: String) -> Result<Stri
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
         let status = lease.application().map_or_else(|| omgui_app::Application::saved_rust_sharing_status(lease.data_dir()), |peers| peers.rust_sharing_status());
-        serde_json::to_string(&status).map_err(|error| operation_error("Read Rust sharing status", error))
+        serde_json::to_string(&status).operation("Read Rust sharing status")
     }).await
 }
 
@@ -18,7 +18,7 @@ pub(crate) async fn process_manager_rust_trust(data_dir: String, workspace: Stri
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?.clone();
     blocking(move || app.trust_rust_analyzer(Path::new(&workspace), Path::new(&executable), &sha256)
-        .map_err(|error| operation_error("Trust Rust workspace", error.message))).await
+        .operation("Trust Rust workspace")).await
 }
 
 #[napi]
@@ -26,7 +26,7 @@ pub(crate) async fn process_manager_rust_revoke(data_dir: String, workspace: Str
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?.clone();
     blocking(move || app.revoke_rust_analyzer(Path::new(&workspace))
-        .map_err(|error| operation_error("Revoke Rust workspace", error.message))).await
+        .operation("Revoke Rust workspace")).await
 }
 
 #[cfg(test)]
