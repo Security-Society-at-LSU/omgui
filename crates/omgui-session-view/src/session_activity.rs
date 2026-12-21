@@ -222,8 +222,7 @@ pub fn job_detached(job: &Node) -> bool {
 }
 
 pub fn can_stop_job(job: &Node) -> bool {
-    job.kind == ElementKind::Job && job.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str())
-        && job.bool_attr(attr::CANCELLABLE) != Some(false)
+    job.is_running_job() && job.bool_attr(attr::CANCELLABLE) != Some(false)
 }
 
 fn newest_first(jobs: &mut [&Node]) {
@@ -547,42 +546,39 @@ fn project_run(
     }
 }
 
-fn status_presentation(job: &Node, running: bool, pending: bool) -> (&'static str, ActivityTone) {
-    match job_status(job) {
-        _ if running && pending => ("Pending", ActivityTone::Muted),
-        _ if running => ("Running", ActivityTone::Accent),
-        JobStatus::Running | JobStatus::Cancelled => ("Stopped", ActivityTone::Muted),
-        JobStatus::Error => ("Failed", ActivityTone::Danger),
-        JobStatus::Done => ("Done", ActivityTone::Ok),
+impl SessionActivitySnapshot {
+    fn item<T>(&self, job: &Node, title: &str, running: bool, pending: bool, usage: Option<&Node>, extra: T) -> JobItem<T> {
+        let (status_label, tone) = match job_status(job) {
+            _ if running && pending => ("Pending", ActivityTone::Muted),
+            _ if running => ("Running", ActivityTone::Accent),
+            JobStatus::Running | JobStatus::Cancelled => ("Stopped", ActivityTone::Muted),
+            JobStatus::Error => ("Failed", ActivityTone::Danger),
+            JobStatus::Done => ("Done", ActivityTone::Ok),
+        };
+        let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS)).or_else(|| {
+            let start = job.int_attr(attr::STARTED)?;
+            let end = job.int_attr(attr::ENDED).or(running.then_some(self.now_ms))?;
+            Some((end - start).max(0))
+        });
+        let detached = job_detached(job);
+        let short = clip_text(title, TITLE_CHARS);
+        JobItem {
+            node_id: job.id.0,
+            full_title: short.as_ref().map(|_| title.to_owned()),
+            title: short.unwrap_or_else(|| title.to_owned()),
+            status_label: status_label.to_owned(),
+            tone,
+            running,
+            detached,
+            exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
+            elapsed_ms,
+            waiting_on: self.wait_blocked && running,
+            can_stop: !detached && can_stop_job(job),
+            output: job.text.clone(),
+            output_preview: output_preview(&job.text),
+            extra,
+        }
     }
-}
-
-fn job_item<T>(job: &Node, title: &str, running: bool, pending: bool, elapsed_ms: Option<i64>, wait_blocked: bool, extra: T) -> JobItem<T> {
-    let (status_label, tone) = status_presentation(job, running, pending);
-    let detached = job_detached(job);
-    let short = clip_text(title, TITLE_CHARS);
-    JobItem {
-        node_id: job.id.0,
-        full_title: short.as_ref().map(|_| title.to_owned()),
-        title: short.unwrap_or_else(|| title.to_owned()),
-        status_label: status_label.to_owned(),
-        tone,
-        running,
-        detached,
-        exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
-        elapsed_ms,
-        waiting_on: wait_blocked && running,
-        can_stop: !detached && can_stop_job(job),
-        output: job.text.clone(),
-        output_preview: output_preview(&job.text),
-        extra,
-    }
-}
-
-fn elapsed(job: &Node, running: bool, now_ms: i64) -> Option<i64> {
-    let start = job.int_attr(attr::STARTED)?;
-    let end = job.int_attr(attr::ENDED).or(running.then_some(now_ms))?;
-    Some((end - start).max(0))
 }
 
 pub fn project_session_activity(
@@ -593,14 +589,20 @@ pub fn project_session_activity(
     child_state: impl Fn(&str) -> (ChildSessionState, bool),
 ) -> SessionActivitySnapshot {
     let (mut subagents, mut shells) = (Vec::new(), Vec::new());
-    let mut wait_blocked = false;
+    let mut snapshot = SessionActivitySnapshot {
+        session_id: session_id.to_owned(),
+        wait_blocked: false,
+        now_ms,
+        agents: Vec::new(),
+        jobs: Vec::new(),
+    };
     for node in dom.iter() {
         match job_kind(node) {
             Some(JobKind::Subagent) => subagents.push(node),
             Some(JobKind::Shell) => shells.push(node),
             _ if node.kind == ElementKind::Call && node.str_attr(attr::TOOL) == Some("wait")
                 && matches!(node.str_attr(attr::STATUS).and_then(CallStatus::parse), Some(CallStatus::Pending | CallStatus::Running)) =>
-                wait_blocked = true,
+                snapshot.wait_blocked = true,
             _ => {}
         }
     }
@@ -625,14 +627,12 @@ pub fn project_session_activity(
     }).collect();
     ordered.sort_by_key(|&(key, ..)| key);
     let omp = dom.root().and_then(|n| n.str_attr(attr::HARNESS)) == Some("omp");
-    let agents = ordered.into_iter().map(|((presence, waiting_for_input), job, child_id, open_local, detached)| {
+    snapshot.agents = ordered.into_iter().map(|((presence, waiting_for_input), job, child_id, open_local, detached)| {
         let running = presence == AgentPresence::Live;
         let mut details = RunDetails::from_job(job);
         let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
         let pending = running && details.as_ref().and_then(|d| d.pending) == Some(true);
         let title = agent_title(job, details.as_ref());
-        let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS))
-            .or_else(|| elapsed(job, running, now_ms));
         let id = attr_of(job, attr::ID);
         let agent = AgentInfo {
             can_open: id.is_some(),
@@ -649,7 +649,7 @@ pub fn project_session_activity(
             summary: None,
             details: None,
         };
-        let mut item = job_item(job, title, running, pending, elapsed_ms, wait_blocked, agent);
+        let mut item = snapshot.item(job, title, running, pending, usage, agent);
         let tool = linked_call(dom, job).and_then(|call| attr_of(call, attr::TOOL));
         let parent = id.filter(|_| omp || details.is_some()).and_then(|id| {
             let (parent, _) = id.rsplit_once('.')?;
@@ -661,17 +661,11 @@ pub fn project_session_activity(
         item
     }).collect();
 
-    let jobs = shells.into_iter().map(|job| {
+    snapshot.jobs = shells.into_iter().map(|job| {
         let running = !job_detached(job) && job_status(job) == JobStatus::Running;
         let full_output = linked_call(dom, job).and_then(|call| full_output_ref(dom, call));
-        job_item(job, job_label(job), running, false, elapsed(job, running, now_ms), wait_blocked, ShellInfo { full_output })
+        snapshot.item(job, job_label(job), running, false, None, ShellInfo { full_output })
     }).collect();
 
-    SessionActivitySnapshot {
-        session_id: session_id.to_owned(),
-        wait_blocked,
-        now_ms,
-        agents,
-        jobs,
-    }
+    snapshot
 }

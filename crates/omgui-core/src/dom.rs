@@ -1,6 +1,6 @@
 use omgui_util_api::ensure;
 use crate::schema;
-use omgui_core_api::{DOCUMENT, Dom, Draft, ElementKind, Node, NodeId, Op, Patch, Value, JobKind, JobStatus, attr, schema::TEXT};
+use omgui_core_api::{DOCUMENT, Dom, Draft, ElementKind, Node, NodeId, Op, Patch, Value, JobKind, attr, schema::TEXT};
 use omgui_util_api::error::{Errc, Result, err, fail};
 use std::collections::HashSet;
 
@@ -157,10 +157,7 @@ fn update_activity(dom: &mut Dom, id: NodeId, change: Change) {
     };
     if node.is_open_turn() {
         count(&mut dom.activity.open_turns);
-    } else if node.kind == ElementKind::Job && Some(node.parent) == dom.root
-        && node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str())
-        && node.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str())
-    {
+    } else if Some(node.parent) == dom.root && node.is_running_job() && node.str_attr(attr::KIND) == Some(JobKind::Shell.as_str()) {
         count(&mut dom.activity.running_shells);
     } else if node.is_waiting_decision() {
         match change {

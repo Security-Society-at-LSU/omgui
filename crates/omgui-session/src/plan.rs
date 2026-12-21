@@ -9,7 +9,7 @@ use super::no_session;
 use omgui_harness_api::Answer;
 use omgui_harness_runtime::HarnessSession;
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, MessageKind, Node, Op, Patch, PatchSink, Role, SessionMode, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, MessageKind, Node, Op, Patch, PatchSink, SessionMode, TodoState, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result, fail};
@@ -50,11 +50,8 @@ pub fn ensure_step(dom: &Dom, sink: &dyn PatchSink) -> Result<NodeId> {
 
 pub fn rearm(writer: &SessionWriter) -> Result<()> {
     let root = writer.with_dom(|dom| {
-        let root = dom.root()?;
-        if root.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str()) || open_step(dom).is_some()
-            || dom.children_of_kind(root.id, ElementKind::Decision).any(|node| node.is_waiting_decision() && is_app_plan(dom, node.id))
-        { return None; }
-        Some(root.id)
+        let root = plan_root(dom)?;
+        (open_step(dom).is_none() && waiting_reviews(dom).next().is_none()).then_some(root.id)
     });
     if let Some(root) = root { insert_step(writer, root, BEGIN_STEP)?; }
     Ok(())
@@ -65,15 +62,17 @@ fn insert_step(sink: &dyn PatchSink, root: NodeId, text: &str) -> Result<NodeId>
     Ok(sink.commit(Draft::insert(root, ElementKind::Todo, attrs, text))?.node)
 }
 
-fn app_step(node: &Node) -> bool {
-    match node.str_attr(attr::ORIGIN) {
-        Some(origin) => origin == STEP_ORIGIN,
-        None => matches!(node.text.as_str(), BEGIN_STEP | REVISE_STEP),
-    }
+fn is_open_step(node: &Node) -> bool {
+    node.kind == ElementKind::Todo && node.str_attr(attr::STATE) == Some(TodoState::InProgress.as_str())
+        && node.str_attr(attr::ORIGIN).map_or_else(|| matches!(node.text.as_str(), BEGIN_STEP | REVISE_STEP), |origin| origin == STEP_ORIGIN)
 }
 
-fn is_open_step(node: &Node) -> bool {
-    node.kind == ElementKind::Todo && app_step(node) && node.str_attr(attr::STATE) == Some(TodoState::InProgress.as_str())
+fn plan_root(dom: &Dom) -> Option<&Node> {
+    dom.root().filter(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
+}
+
+fn waiting_reviews(dom: &Dom) -> impl Iterator<Item = &Node> {
+    dom.waiting_decisions().filter(|node| is_app_plan(dom, node.id))
 }
 
 type Rank = (u64, Reverse<NodeId>);
@@ -103,12 +102,10 @@ impl ReviewWindow {
             ranks: BTreeMap::new(), candidates: BTreeMap::new(),
             interval_start: 0, yielded: None, usable: OnceCell::new(),
         };
-        if let Some(root) = dom.root().filter(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())) {
+        if let Some(root) = plan_root(dom) {
             window.step = open_step(dom);
-            for &turn in root.children.iter().rev() {
-                if turn > last_card && ready_turn(dom, turn) {
-                    window.offer(turn, 0, 0);
-                }
+            for &turn in root.children.iter().rev().filter(|&&id| id > last_card && ready_turn(dom, id)) {
+                window.offer(turn, 0, 0);
             }
         }
         window
@@ -138,7 +135,7 @@ impl ReviewWindow {
             (old, Some(new)) => {
                 let since = self.interval_start.min(dom.seq());
                 for (&turn, &seq) in self.ranks.range((Excluded(new), old.map_or(Unbounded, Excluded))) {
-                    if dom.get(turn).is_some_and(done_turn) {
+                    if dom.get(turn).is_some_and(Node::is_done_turn) {
                         self.candidates.insert((seq, Reverse(turn)), since);
                     }
                 }
@@ -166,7 +163,7 @@ impl ReviewWindow {
         } else if node.kind == ElementKind::Turn && status {
             if let Some(&seq) = self.ranks.get(&id) {
                 let rank = (seq, Reverse(id));
-                if done_turn(node) && self.includes(id) {
+                if node.is_done_turn() && self.includes(id) {
                     self.candidates.entry(rank).or_insert(self.interval_start);
                 } else {
                     self.candidates.remove(&rank);
@@ -208,7 +205,7 @@ impl ReviewWindow {
         self.usable.take();
         self.reconsider = false;
         self.update_membership(dom, patches, events);
-        if dom.root().is_none_or(|root| root.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str())) {
+        if plan_root(dom).is_none() {
             self.interval_start = dom.seq().saturating_add(1);
             self.ranks.clear();
             self.yielded = None;
@@ -230,7 +227,7 @@ impl ReviewWindow {
     fn usable_from(&self, dom: &Dom, start: std::ops::Bound<Rank>) -> Option<(Rank, u64)> {
         self.candidates.range((start, Unbounded)).find_map(|(&rank, &since)| {
             let (_, Reverse(turn)) = rank;
-            dom.children(turn).any(|message| message_text(message).is_some()).then_some((rank, since))
+            plan_text(dom, turn).map(|_| (rank, since))
         })
     }
 
@@ -292,7 +289,7 @@ impl ReviewOrder {
 pub fn end(dom: &Dom, sink: &dyn PatchSink) -> Result<()> {
     let root = dom.root().ok_or_else(no_session)?.id;
     sink.commit(Draft::set(root, attr::MODE, SessionMode::Normal))?;
-    for review in dom.children_of_kind(root, ElementKind::Decision).filter(|node| node.is_waiting_decision() && is_app_plan(dom, node.id)) {
+    for review in waiting_reviews(dom) {
         sink.commit(Draft::set(review.id, attr::STATUS, DecisionStatus::Cancelled))?;
     }
     for step in dom.children(root).filter(|node| is_open_step(node)) {
@@ -323,9 +320,7 @@ pub fn is_app_plan(dom: &Dom, decision: NodeId) -> bool {
 }
 
 fn message_text(message: &Node) -> Option<&str> {
-    if message.kind != ElementKind::Message || message.str_attr(attr::ROLE) != Some(Role::Assistant.as_str())
-        || message.str_attr(attr::KIND).is_some_and(|k| k != MessageKind::Text.as_str())
-    {
+    if !message.is_assistant_message() || message.str_attr(attr::KIND).is_some_and(|k| k != MessageKind::Text.as_str()) {
         return None;
     }
     let text = message.text.trim();
@@ -336,14 +331,8 @@ pub fn plan_text(dom: &Dom, turn: NodeId) -> Option<&str> {
     dom.children(turn).rev().find_map(message_text)
 }
 
-fn done_turn(turn: &Node) -> bool {
-    turn.kind == ElementKind::Turn && turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str())
-}
-
 fn ready_turn(dom: &Dom, turn: NodeId) -> bool {
-    dom.get(turn).is_some_and(done_turn)
-        && dom.root().is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
-        && dom.children(turn).any(|message| message_text(message).is_some())
+    dom.get(turn).is_some_and(Node::is_done_turn) && plan_root(dom).is_some() && plan_text(dom, turn).is_some()
 }
 
 pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
@@ -355,10 +344,10 @@ pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
         Op::Set { name, .. } if matches!(name.as_str(), omgui_core_api::schema::TEXT | attr::ROLE | attr::KIND) => {}
         _ => return None,
     }
-    if dom.root()?.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str()) { return None; }
+    plan_root(dom)?;
     let message = dom.get(patch.node)?;
     let turn = dom.get(message.parent)?;
-    if !done_turn(turn) { return None; }
+    if !turn.is_done_turn() { return None; }
     if let Op::Append { text } = &patch.op
         && (text.trim().is_empty() || message.text.trim_start().len() > text.len())
     {
@@ -368,7 +357,7 @@ pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
 }
 
 pub fn open_step(dom: &Dom) -> Option<NodeId> {
-    dom.root()?.children.iter().rev().copied().find(|id| dom.get(*id).is_some_and(is_open_step))
+    dom.children(dom.root?).rfind(|node| is_open_step(node)).map(|node| node.id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -168,13 +168,10 @@ pub fn record_note(sink: &dyn PatchSink, turn: NodeId, note: &str) -> Result<Nod
 }
 
 pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option<impl Future<Output = Vec<String>> + Send + 'static> {
-    let root = dom.root()?;
     let (mut chunks, mut size) = (Vec::new(), 0);
-    for &turn in root.children.iter().rev() {
-        if size >= PREDICTION_CONTEXT { break }
-        if dom.get(turn).is_none_or(|node| node.kind != ElementKind::Turn) { continue; }
+    for turn in dom.turns().rev() {
         let (mut chunk, mut reply) = (String::new(), None);
-        for item in dom.children(turn).filter(|item| item.kind == ElementKind::Message && !item.is_thinking()) {
+        for item in dom.children_of_kind(turn.id, ElementKind::Message).filter(|item| !item.is_thinking()) {
             match (item.str_attr(attr::ROLE), item.str_attr(attr::BY)) {
                 (Some("user"), by) if !by.is_some_and(|by| by.starts_with("delegate")) => { let _ = writeln!(chunk, "user: {}", tail(&item.text)); }
                 (Some("assistant"), _) => reply = Some(item.text.as_str()),
@@ -184,6 +181,7 @@ pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option
         if let Some(reply) = reply { let _ = writeln!(chunk, "assistant: {}", tail(reply)); }
         size += chunk.len();
         chunks.push(chunk);
+        if size >= PREDICTION_CONTEXT { break }
     }
     if size == 0 { return None }
     let (ask, shape, reply) = if alternatives {

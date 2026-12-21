@@ -1,4 +1,4 @@
-use crate::{Attrs, DecisionKind, DecisionStatus, ElementKind, MessageKind, NodeId, Role, TurnStatus, Value, attr};
+use crate::{Attrs, DecisionKind, DecisionStatus, ElementKind, JobStatus, MessageKind, NodeId, Role, TurnStatus, Value, attr};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -24,8 +24,11 @@ impl Node {
         self.kind == element && self.str_attr(name) == Some(value.into())
     }
 
+    pub fn is_done_turn(&self) -> bool { self.has(ElementKind::Turn, attr::STATUS, TurnStatus::Done) }
+    pub fn is_running_job(&self) -> bool { self.has(ElementKind::Job, attr::STATUS, JobStatus::Running) }
     pub fn is_waiting_decision(&self) -> bool { self.has(ElementKind::Decision, attr::STATUS, DecisionStatus::Waiting) }
     pub fn is_user_message(&self) -> bool { self.has(ElementKind::Message, attr::ROLE, Role::User) }
+    pub fn is_assistant_message(&self) -> bool { self.has(ElementKind::Message, attr::ROLE, Role::Assistant) }
     pub fn is_thinking(&self) -> bool { self.has(ElementKind::Message, attr::KIND, MessageKind::Thinking) }
 
     pub fn is_waiting_approval(&self) -> bool {
@@ -77,6 +80,10 @@ impl Dom {
 
     pub fn children_of_kind(&self, id: NodeId, kind: ElementKind) -> impl DoubleEndedIterator<Item = &Node> {
         self.children(id).filter(move |n| n.kind == kind)
+    }
+
+    pub fn first_user_message(&self, turn: NodeId) -> Option<&Node> {
+        self.children(turn).find(|node| node.is_user_message())
     }
 
     pub fn turns(&self) -> impl DoubleEndedIterator<Item = &Node> {

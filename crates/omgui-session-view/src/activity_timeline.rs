@@ -92,29 +92,22 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn read(node: &Node, mode: UsageMode, mut recorded: bool) -> Option<Self> {
-        let mut tokens = |name| count(node, name).inspect(|_| recorded = true);
+    fn read(node: &Node, mode: UsageMode, mut recorded: bool, previous: Option<&Self>) -> Option<Self> {
+        let mut tokens = |name, field: fn(&Self) -> Option<i64>| {
+            let sample = count(node, name)?;
+            recorded = true;
+            let total = sample + previous.map_or(Some(0), field)?;
+            (total <= MAX_SAFE_NUMBER).then_some(total)
+        };
         let usage = Self {
             mode,
-            input: tokens(attr::INPUT_TOKENS),
-            output: tokens(attr::OUTPUT_TOKENS),
-            total: tokens(attr::TOTAL_TOKENS),
-            cache_read: tokens(attr::CACHE_READ_TOKENS),
-            cache_write: tokens(attr::CACHE_WRITE_TOKENS),
+            input: tokens(attr::INPUT_TOKENS, |u| u.input),
+            output: tokens(attr::OUTPUT_TOKENS, |u| u.output),
+            total: tokens(attr::TOTAL_TOKENS, |u| u.total),
+            cache_read: tokens(attr::CACHE_READ_TOKENS, |u| u.cache_read),
+            cache_write: tokens(attr::CACHE_WRITE_TOKENS, |u| u.cache_write),
         };
         recorded.then_some(usage)
-    }
-
-    fn add(self, next: Self) -> Self {
-        let add = |a: Option<i64>, b: Option<i64>| a.zip(b).map(|(a, b)| a + b).filter(|&n| n <= MAX_SAFE_NUMBER);
-        Self {
-            mode: UsageMode::Step,
-            input: add(self.input, next.input),
-            output: add(self.output, next.output),
-            total: add(self.total, next.total),
-            cache_read: add(self.cache_read, next.cache_read),
-            cache_write: add(self.cache_write, next.cache_write),
-        }
     }
 }
 
@@ -132,8 +125,8 @@ fn readings(dom: &Dom, owner: &Node, harness: &str) -> Readings {
         (E::Turn, "codex" | "claude-code" | "opencode") | (E::Job, "omp") => UsageMode::Cumulative,
         _ => UsageMode::Step,
     };
-    let mut steps = None;
-    let mut aggregate = None;
+    let mut usage = None;
+    let mut cumulative = None;
     let mut duration = None;
     for node in std::iter::once(first).chain(children) {
         let recorded = UsageMode::recorded(node);
@@ -144,16 +137,17 @@ fn readings(dom: &Dom, owner: &Node, harness: &str) -> Readings {
         {
             duration = Some((node.id, ms));
         }
-        let Some(next) = Usage::read(node, mode, recorded.is_some()) else { continue };
-        match mode {
-            UsageMode::Step => steps = Some(steps.map_or_else(|| next, |current: Usage| current.add(next))),
-            UsageMode::Cumulative if aggregate.as_ref().is_none_or(|(id, _)| node.id > *id) => {
-                aggregate = Some((node.id, next));
-            }
-            UsageMode::Cumulative => {}
+        let previous = match mode {
+            UsageMode::Step if cumulative.is_none() => usage.as_ref(),
+            UsageMode::Cumulative if cumulative.is_none_or(|id| node.id > id) => None,
+            _ => continue,
+        };
+        if let Some(next) = Usage::read(node, mode, recorded.is_some(), previous) {
+            usage = Some(next);
+            if mode == UsageMode::Cumulative { cumulative = Some(node.id); }
         }
     }
-    Readings { usage: aggregate.map(|(_, usage)| usage).or(steps), duration: duration.map(|(_, ms)| ms) }
+    Readings { usage, duration: duration.map(|(_, ms)| ms) }
 }
 
 fn number(node: &Node, name: &str) -> Option<i64> {
@@ -181,10 +175,6 @@ fn metadata(text: &str) -> Option<String> {
 
 fn direct(dom: &Dom, node: &Node) -> bool {
     dom.get(node.parent).is_some_and(|p| matches!(p.kind, E::Session | E::Turn))
-}
-
-fn assistant(node: &Node) -> bool {
-    node.kind == E::Message && node.str_attr(attr::ROLE) == Some("assistant")
 }
 
 fn message_notice(node: &Node) -> bool {
@@ -242,7 +232,7 @@ fn nesting(dom: &Dom, node: &Node, chat: &mut Option<NodeId>) -> (Option<String>
                 return (Some(turn), ids);
             }
             E::Call | E::Job | E::Decision => ids.push(next.id.to_string()),
-            E::Message if assistant(next) => ids.push(next.id.to_string()),
+            _ if next.is_assistant_message() => ids.push(next.id.to_string()),
             _ => {}
         }
         record = next;
@@ -263,18 +253,17 @@ impl<'a> Projection<'a> {
         Self { dom, harness, groups: HashMap::new(), legacy_shells: LegacyShells::default() }
     }
 
-    fn usage_group(&mut self, node: &Node) -> Option<String> {
-        let native = attr_of(node, attr::ID)?;
-        let group = self.groups.entry(node.parent).or_insert_with(|| {
+    fn usage_groups(&mut self, parent: NodeId, mut on_first_scan: impl FnMut(NodeId)) -> &HashMap<&'a str, NodeId> {
+        self.groups.entry(parent).or_insert_with(|| {
             let mut ids = HashMap::new();
-            for sibling in self.dom.children_of_kind(node.parent, E::Message).filter(|n| assistant(n)) {
+            for sibling in self.dom.children(parent).filter(|n| n.is_assistant_message()) {
+                on_first_scan(sibling.id);
                 if let Some(native) = attr_of(sibling, attr::ID) {
                     ids.entry(native).and_modify(|first: &mut NodeId| *first = (*first).min(sibling.id)).or_insert(sibling.id);
                 }
             }
             ids
-        });
-        group.get(native).map(ToString::to_string)
+        })
     }
 
     fn mirrors_shell(&mut self, node: &Node) -> bool {
@@ -285,8 +274,8 @@ impl<'a> Projection<'a> {
     fn row(&mut self, node: &'a Node) -> Option<ActivityRow> {
         let dom = self.dom;
         let (kind, label, detail, mut chat) = match node.kind {
-            E::Turn => (RowKind::Turn, "Turn", None, dom.children_of_kind(node.id, E::Message).find(|n| n.is_user_message()).map(|n| n.id)),
-            E::Message if assistant(node) && direct(dom, node) => {
+            E::Turn => (RowKind::Turn, "Turn", None, dom.first_user_message(node.id).map(|n| n.id)),
+            _ if node.is_assistant_message() && direct(dom, node) => {
                 let label = if node.is_thinking() { "Model reasoning" } else { "Model response" };
                 (RowKind::Model, label, node.str_attr(attr::MODEL).and_then(metadata), Some(node.id))
             }
@@ -359,7 +348,9 @@ impl<'a> Projection<'a> {
             id: node.id.to_string(), kind, turn,
             parent: ancestors.first().cloned(), chat: chat.map(|id| id.to_string()), ancestors,
             label: metadata(label).unwrap_or_else(|| "Tool call".to_owned()), status, started, ended, duration_ms, detail, covers,
-            context, usage: recorded.usage, usage_group: if kind == RowKind::Model { self.usage_group(node) } else { None },
+            context, usage: recorded.usage, usage_group: if kind == RowKind::Model {
+                attr_of(node, attr::ID).and_then(|native| self.usage_groups(node.parent, |_| {}).get(native).map(ToString::to_string))
+            } else { None },
         })
     }
 
@@ -432,10 +423,8 @@ pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUp
                 continue;
             }
             E::Message if identity || inserted && node.is_user_message() => {
-                if identity && scanned.insert((node.parent, E::Message)) {
-                    for sibling in dom.children_of_kind(node.parent, E::Message).filter(|n| assistant(n)) {
-                        changed.entry(sibling.id).or_default();
-                    }
+                if identity {
+                    projection.usage_groups(node.parent, |id| { changed.entry(id).or_default(); });
                 }
                 if dom.get(node.parent).is_some_and(|parent| parent.kind == E::Turn) {
                     changed.entry(node.parent).or_default();

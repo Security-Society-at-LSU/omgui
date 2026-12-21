@@ -128,7 +128,7 @@ pub async fn compact(adapter: &dyn Adapter, library: &Library, summarize: &Summa
     let summary = summary.trim();
     Errc::Protocol.reject_if(summary.is_empty(), "the model returned an empty summary")?;
     let session = source.root().ok_or_else(no_session)?;
-    let covers = source.children_of_kind(session.id, ElementKind::Turn).map(|turn| Value::from(turn.id)).collect();
+    let covers = source.turns().map(|turn| Value::from(turn.id)).collect();
     let attrs = [(attr::COVERS, Value::List(covers)), (attr::MODEL, Value::from(smol_model)), (attr::CREATED, Value::Int(omgui_util_api::time::now_ms()))];
     source_sink.commit(Draft::insert(session.id, ElementKind::Compaction, attrs, summary))?;
     let harness = start_linked(adapter, library, next, summary, session_id(source)?, source.seq()).await?;
