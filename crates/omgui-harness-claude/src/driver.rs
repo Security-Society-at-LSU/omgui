@@ -1866,18 +1866,15 @@ impl HarnessSession for ClaudeSession {
 
     fn disconnect_reason(&self) -> Option<String> { self.rpc.disconnect_reason() }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
     fn has_pending_input(&self) -> bool {
         matches!(self.state(), SessionState::Running | SessionState::Waiting)
     }
 
-    async fn wait_idle(&self) -> Result<()> {
-        let _ = self.shared.state.subscribe().wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await;
-        Ok(())
-    }
+    fn idle_after_close(&self, _sender_dropped: bool) -> Result<()> { Ok(()) }
 
     async fn shutdown(&self) -> Result<()> {
         let settled = self.shared.mapped(Mapper::close_cancelled);

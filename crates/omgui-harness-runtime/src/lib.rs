@@ -15,6 +15,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 pub fn refuse_sandbox_launch(harness: &str, config: &SessionConfig) -> Result<()> {
     if config.sandbox_only { return Err(unsupported(harness, "sandbox-only launches")) }
@@ -293,13 +294,13 @@ pub trait HarnessSession: Send + Sync {
 
     async fn reconnect_mcp(&self, _server: &str) -> Result<()> { Err(unsupported(self.harness(), "MCP reconnect")) }
 
-    fn mcp_apps(&self) -> Option<tokio::sync::watch::Receiver<Vec<Arc<McpApp>>>> { None }
+    fn mcp_apps(&self) -> Option<watch::Receiver<Vec<Arc<McpApp>>>> { None }
 
     async fn call_mcp_app_tool(&self, _view: u64, _app: NodeId, _tool: &str, _arguments: serde_json::Value) -> Result<serde_json::Value> {
         Err(unsupported(self.harness(), "MCP Apps"))
     }
 
-    fn mcp_app_permission(&self) -> Option<tokio::sync::watch::Receiver<Option<Arc<McpAppPermission>>>> { None }
+    fn mcp_app_permission(&self) -> Option<watch::Receiver<Option<Arc<McpAppPermission>>>> { None }
 
     fn answer_mcp_app_permission(&self, _view: u64, _result: NodeId, _request_id: &str, _allow: bool) -> Result<()> {
         Err(unsupported(self.harness(), "MCP app permissions"))
@@ -427,16 +428,32 @@ pub trait HarnessSession: Send + Sync {
     fn state(&self) -> SessionState;
     fn disconnect_reason(&self) -> Option<String> { None }
 
-    async fn wait_closed(&self) { std::future::pending().await }
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> { None }
+
+    async fn wait_closed(&self) {
+        let Some(mut state) = self.state_changes() else { return std::future::pending().await };
+        let _ = state.wait_for(|state| *state == SessionState::Closed).await;
+    }
 
     fn has_pending_input(&self) -> bool { false }
 
-    async fn wait_idle(&self) -> Result<()>;
+    async fn wait_idle(&self) -> Result<()> {
+        let Some(mut state) = self.state_changes() else { return Err(unsupported(self.harness(), "waiting for idle")) };
+        let settled = state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await.map(|s| *s);
+        match settled {
+            Ok(SessionState::Idle) => Ok(()),
+            _ => self.idle_after_close(settled.is_err()),
+        }
+    }
+
+    fn idle_after_close(&self, sender_dropped: bool) -> Result<()> {
+        Errc::Closed.reject_if(sender_dropped, "the session is closed")
+    }
 
     async fn shutdown(&self) -> Result<()>;
 }
 
-pub fn publish_state(state: &tokio::sync::watch::Sender<SessionState>, next: SessionState) {
+pub fn publish_state(state: &watch::Sender<SessionState>, next: SessionState) {
     state.send_if_modified(|current| {
         if *current == SessionState::Closed || *current == next { return false; }
         *current = next;

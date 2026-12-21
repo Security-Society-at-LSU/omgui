@@ -1752,17 +1752,11 @@ impl HarnessSession for OmpSession {
         self.shared.failure.locked().clone().or_else(|| self.client.disconnect_reason())
     }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
-    async fn wait_idle(&self) -> Result<()> {
-        let mut state = self.shared.state.subscribe();
-        match state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await.map(|s| *s) {
-            Ok(SessionState::Idle) => Ok(()),
-            _ => Err(self.shared.closed()),
-        }
-    }
+    fn idle_after_close(&self, _sender_dropped: bool) -> Result<()> { Err(self.shared.closed()) }
 
     async fn shutdown(&self) -> Result<()> {
         self.client.shutdown(self.shutdown_grace).await;

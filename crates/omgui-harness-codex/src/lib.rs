@@ -601,14 +601,8 @@ impl HarnessSession for CodexSession {
 
     fn disconnect_reason(&self) -> Option<String> { self.rpc.disconnect_reason() }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
-    }
-
-    async fn wait_idle(&self) -> Result<()> {
-        let mut state = self.shared.state.subscribe();
-        let idle = state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await;
-        idle.map(drop).map_err(|_| omgui_util_api::error::err(Errc::Closed, "the session is closed"))
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
     async fn shutdown(&self) -> Result<()> {

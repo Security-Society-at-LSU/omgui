@@ -555,18 +555,11 @@ impl HarnessSession for OpenCodeSession {
 
     fn disconnect_reason(&self) -> Option<String> { self.inner.failure.locked().clone() }
 
-    async fn wait_closed(&self) {
-        let _ = self.inner.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.inner.state.subscribe())
     }
 
-    async fn wait_idle(&self) -> Result<()> {
-        let mut state = self.inner.state.subscribe();
-        if state.wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed)).await.is_ok_and(|s| *s == SessionState::Idle) {
-            Ok(())
-        } else {
-            fail(Errc::Closed, "the session is closed")
-        }
-    }
+    fn idle_after_close(&self, _sender_dropped: bool) -> Result<()> { fail(Errc::Closed, "the session is closed") }
 
     async fn shutdown(&self) -> Result<()> {
         omgui_harness_runtime::publish_state(&self.inner.state, SessionState::Closed);

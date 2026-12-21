@@ -314,13 +314,8 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
         if self.shared.closing.load(Ordering::Relaxed) { None } else { self.link.disconnect_reason() }
     }
 
-    async fn wait_closed(&self) {
-        let _ = self.shared.state.subscribe().wait_for(|state| *state == SessionState::Closed).await;
-    }
-
-    async fn wait_idle(&self) -> Result<()> {
-        self.shared.state.subscribe().wait_for(|s| matches!(s, SessionState::Idle | SessionState::Closed))
-            .await.map(drop).map_err(|_| err(Errc::Closed, "the session is closed"))
+    fn state_changes(&self) -> Option<watch::Receiver<SessionState>> {
+        Some(self.shared.state.subscribe())
     }
 
     async fn shutdown(&self) -> Result<()> {
