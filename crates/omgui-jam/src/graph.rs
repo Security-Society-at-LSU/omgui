@@ -361,7 +361,8 @@ pub fn to_toml(graph: &Graph) -> String {
         concurrency: Option<u32>,
         args: Option<&'a BTreeMap<String, ArgReq>>,
         interface: Option<&'a Interface>,
-        node: Vec<Row<'a>>,
+        #[serde(serialize_with = "rows")]
+        node: &'a [Node],
         edge: &'a [Edge],
     }
     #[derive(Serialize)]
@@ -372,43 +373,35 @@ pub fn to_toml(graph: &Graph) -> String {
         after: &'a [String],
         channel: Option<&'a str>,
         description: Option<&'a str>,
-        #[serde(flatten)]
-        kind: Kind<'a>,
+        #[serde(flatten, serialize_with = "kind")]
+        kind: &'a NodeKind,
     }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum Kind<'a> {
-        Agent(&'a AgentNode),
-        Graph { graph: &'a str, args: &'a BTreeMap<String, String> },
-        Program { run: Command<'a>, exit: &'a BTreeMap<String, String>, timeout_ms: Option<u64> },
+    fn rows<S: serde::Serializer>(nodes: &[Node], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(nodes.iter().map(|node| Row {
+            id: &node.id, outcomes: (!node.outcomes.is_empty()).then_some(&node.outcomes),
+            for_each: node.for_each.as_deref(), after: &node.after, channel: node.channel.as_deref(),
+            description: node.description.as_deref(), kind: &node.kind,
+        }))
     }
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum Command<'a> {
-        Argv(&'a [String]),
-        Shell(&'a str),
-    }
-    let node = graph.nodes.iter().map(|node| Row {
-        id: &node.id, outcomes: (!node.outcomes.is_empty()).then_some(&node.outcomes),
-        for_each: node.for_each.as_deref(), after: &node.after, channel: node.channel.as_deref(),
-        description: node.description.as_deref(),
-        kind: match &node.kind {
-            NodeKind::Agent(agent) => Kind::Agent(agent),
-            NodeKind::Graph { graph, args } => Kind::Graph { graph, args },
-            NodeKind::Program(program) => Kind::Program {
-                run: match (&program.argv, &program.shell) {
-                    (Some(argv), None) => Command::Argv(argv),
-                    (None, Some(shell)) => Command::Shell(shell),
-                    _ => unreachable!("a program must specify either argv or shell"),
-                },
-                exit: &program.exit, timeout_ms: program.timeout_ms,
+    fn kind<S: serde::Serializer>(kind: &NodeKind, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Instance<'a> { graph: &'a str, args: &'a BTreeMap<String, String> }
+        #[derive(Serialize)]
+        struct Program<'a, T> { run: T, exit: &'a BTreeMap<String, String>, timeout_ms: &'a Option<u64> }
+        match kind {
+            NodeKind::Agent(agent) => agent.serialize(serializer),
+            NodeKind::Graph { graph, args } => Instance { graph, args }.serialize(serializer),
+            NodeKind::Program(ProgramNode { argv, shell, exit, timeout_ms }) => match (argv, shell) {
+                (Some(run), None) => Program { run, exit, timeout_ms }.serialize(serializer),
+                (None, Some(run)) => Program { run, exit, timeout_ms }.serialize(serializer),
+                _ => unreachable!("a program must specify either argv or shell"),
             },
-        },
-    }).collect();
+        }
+    }
     toml::to_string_pretty(&File {
         name: &graph.name, description: &graph.description, concurrency: graph.concurrency,
         args: graph.interface.is_none().then_some(&graph.args), interface: graph.interface.as_ref(),
-        node, edge: &graph.edges,
+        node: &graph.nodes, edge: &graph.edges,
     }).expect("graph consists of TOML-serializable fields")
 }
 
@@ -476,11 +469,12 @@ pub fn parse_invocation(text: &str) -> Option<(String, BTreeMap<String, String>)
 }
 
 fn word(chars: &mut std::str::Chars<'_>) -> Result<Option<String>, ()> {
-    let Some(mut ch) = chars.find(|ch| !ch.is_whitespace()) else { return Ok(None) };
+    let mut started = false;
     let mut quote = None;
     let mut word = String::new();
-    loop {
+    while let Some(ch) = chars.next() {
         match quote {
+            None if !started && ch.is_whitespace() => continue,
             Some(q) if ch == q => quote = None,
             None if matches!(ch, '\'' | '"') => quote = Some(ch),
             None if ch.is_whitespace() => break,
@@ -492,12 +486,9 @@ fn word(chars: &mut std::str::Chars<'_>) -> Result<Option<String>, ()> {
             }
             _ => word.push(ch),
         }
-        match chars.next() {
-            Some(next) => ch = next,
-            None => break,
-        }
+        started = true;
     }
-    if quote.is_some() { Err(()) } else { Ok(Some(word)) }
+    if quote.is_some() { Err(()) } else { Ok(started.then_some(word)) }
 }
 
 type ParseResult<T> = Result<T, Box<LoadError>>;
@@ -551,7 +542,7 @@ impl<'a, 'text> Table<'a, 'text> {
         }
     }
 
-    fn read<T>(self, key: &str, parse: impl FnOnce(&DeValue<'text>) -> Field<T>) -> ParseResult<Option<T>> {
+    fn read<T>(self, key: &str, parse: impl FnOnce(&'a DeValue<'text>) -> Field<T>) -> ParseResult<Option<T>> {
         self.body.get(key).map(|value| parse(value.get_ref())
             .map_err(|expected| Box::new(self.error(key, format!("{key}: expected {expected}"))))).transpose()
     }
@@ -560,8 +551,8 @@ impl<'a, 'text> Table<'a, 'text> {
         self.read(key, string)
     }
 
-    fn require(self, key: &str) -> ParseResult<String> {
-        self.string(key)?.ok_or_else(|| Box::new(self.error(key, format!("missing {key:?}"))))
+    fn require(self, key: &str) -> ParseResult<&'a str> {
+        self.read(key, |value| value.as_str().ok_or("a string"))?.ok_or_else(|| Box::new(self.error(key, format!("missing {key:?}"))))
     }
 
     fn args(self) -> ParseResult<BTreeMap<String, ArgReq>> {
@@ -642,16 +633,16 @@ fn parse_file(path: &Path, text: &str, roles: Option<&[String]>, errors: &mut Ve
         nodes: node_tables.iter().map(|&table| {
             let id = table.require("id")?;
             let before = errors.len();
-            let node = parse_node(table, &id, roles, errors);
-            for error in &mut errors[before..] { error.node = Some(id.clone()); }
-            node.map_err(|mut error| { error.node = Some(id); error })
+            let node = parse_node(table, id, roles, errors);
+            for error in &mut errors[before..] { error.node = Some(id.into()); }
+            node.map_err(|mut error| { error.node = Some(id.into()); error })
         }).collect::<Result<_, _>>()?,
         edges: edge_tables.iter().map(|table| {
-            let from = table.require("from")?;
-            let on = table.require("on")?;
-            let to = table.require("to")?;
-            let max_visits = table.read("max_visits", count).map_err(|mut error| { error.edge = Some((from.clone(), on.clone(), to.clone())); error })?;
-            Ok(Edge { from, on, to, max_visits })
+            let mut edge = Edge {
+                from: table.require("from")?.into(), on: table.require("on")?.into(), to: table.require("to")?.into(), max_visits: None,
+            };
+            edge.max_visits = table.read("max_visits", count).map_err(|error| Box::new(error.at_edge(&edge)))?;
+            Ok(edge)
         }).collect::<ParseResult<_>>()?,
     };
     validate(&graph, &node_tables, &edge_tables, errors);
@@ -697,13 +688,13 @@ fn parse_program(table: Table<'_, '_>, command: &Spanned<DeValue<'_>>, outcomes:
     };
     let exit: BTreeMap<String, String> = table.read("exit", |value| fields(value, string))?.unwrap_or_default();
     if let Some(entries) = table.body.get("exit").and_then(|v| v.get_ref().as_table()) {
-        for (key, _) in entries {
-            let code = key.get_ref().as_ref();
-            let outcome = &exit[code];
+        for (key, value) in entries {
+            let code: &str = key.get_ref().as_ref();
+            let outcome = value.get_ref().as_str().unwrap();
             if code != "*" && code.parse::<i32>().is_err() {
                 errors.push(table.source.error(key.span().start, format!("invalid exit code {code:?}; use an integer or \"*\"")));
             }
-            if !outcomes.contains(outcome) {
+            if !outcomes.iter().any(|name| name == outcome) {
                 errors.push(table.source.error(key.span().start, format!("unknown outcome {outcome:?} in exit mapping")));
             }
         }
@@ -790,26 +781,7 @@ fn validate(graph: &Graph, nodes: &[Table<'_, '_>], edges: &[Table<'_, '_>], err
         if node.for_each.as_deref().is_some_and(|value| !value.ends_with(".items")) {
             errors.push(table.error("for_each", "for_each must reference <node>.items").at_node(&node.id));
         }
-        match &node.kind {
-            NodeKind::Agent(agent) => {
-                check_template(&agent.prompt, table.offset("prompt"), table.source, graph, node, &ids, errors);
-                if let Some(cwd) = &agent.cwd { check_template(cwd, table.offset("cwd"), table.source, graph, node, &ids, errors); }
-            }
-            NodeKind::Program(ProgramNode { argv: Some(argv), .. }) => {
-                let entries = table.body["run"].get_ref().as_array().unwrap();
-                for (arg, entry) in argv.iter().zip(entries) {
-                    check_template(arg, entry.span().start, table.source, graph, node, &ids, errors);
-                }
-            }
-            NodeKind::Program(_) => {}
-            NodeKind::Graph { args, .. } => {
-                if let Some(args_table) = table.body.get("args").and_then(|v| v.get_ref().as_table()) {
-                    for (key, _) in args_table {
-                        check_template(&args[key.get_ref().as_ref()], key.span().start, table.source, graph, node, &ids, errors);
-                    }
-                }
-            }
-        }
+        check_templates(table, graph, node, &ids, errors);
     }
     for (index, (edge, &table)) in graph.edges.iter().zip(edges).enumerate() {
         let from = ids.get(edge.from.as_str()).copied();
@@ -836,25 +808,44 @@ fn validate(graph: &Graph, nodes: &[Table<'_, '_>], edges: &[Table<'_, '_>], err
     if let Some(table) = nodes.first() { check_cycles(graph, &links, table.source, errors); }
 }
 
-fn check_template(
-    mut text: &str, offset: usize, source: &Source<'_>, graph: &Graph, node: &Node,
-    ids: &HashMap<&str, usize>, errors: &mut Vec<LoadError>,
-) {
-    while let Some((expression, rest)) = text.split_once("{{").and_then(|(_, tail)| tail.split_once("}}")) {
-        text = rest;
-        let expression = expression.trim();
-        let message = if expression == "item" && node.for_each.is_none() {
-            "template {{item}} requires for_each".to_owned()
-        } else if let Some(arg) = expression.strip_prefix("args.") {
-            if graph.args.contains_key(arg) { continue; }
-            format!("unknown argument {arg:?} in template")
-        } else if let Some((id, "summary" | "items")) = expression.rsplit_once('.') {
-            if ids.contains_key(id) { continue; }
-            format!("unknown node {id:?} in template")
-        } else {
-            continue;
-        };
-        errors.push(source.error(offset, message).at_node(&node.id));
+fn check_templates(table: Table<'_, '_>, graph: &Graph, node: &Node, ids: &HashMap<&str, usize>, errors: &mut Vec<LoadError>) {
+    let mut check = |mut text: &str, offset| {
+        while let Some((expression, rest)) = text.split_once("{{").and_then(|(_, tail)| tail.split_once("}}")) {
+            text = rest;
+            let expression = expression.trim();
+            let message = if expression == "item" && node.for_each.is_none() {
+                "template {{item}} requires for_each".to_owned()
+            } else if let Some(arg) = expression.strip_prefix("args.") {
+                if graph.args.contains_key(arg) { continue; }
+                format!("unknown argument {arg:?} in template")
+            } else if let Some((id, "summary" | "items")) = expression.rsplit_once('.') {
+                if ids.contains_key(id) { continue; }
+                format!("unknown node {id:?} in template")
+            } else {
+                continue;
+            };
+            errors.push(table.source.error(offset, message).at_node(&node.id));
+        }
+    };
+    match &node.kind {
+        NodeKind::Agent(agent) => {
+            check(&agent.prompt, table.offset("prompt"));
+            if let Some(cwd) = &agent.cwd { check(cwd, table.offset("cwd")); }
+        }
+        NodeKind::Program(ProgramNode { argv: Some(argv), .. }) => {
+            let entries = table.body["run"].get_ref().as_array().unwrap();
+            for (arg, entry) in argv.iter().zip(entries) {
+                check(arg, entry.span().start);
+            }
+        }
+        NodeKind::Program(_) => {}
+        NodeKind::Graph { .. } => {
+            if let Some(args) = table.body.get("args").and_then(|v| v.get_ref().as_table()) {
+                for (key, value) in args {
+                    check(value.get_ref().as_str().unwrap(), key.span().start);
+                }
+            }
+        }
     }
 }
 
@@ -933,14 +924,10 @@ impl Loader<'_> {
     }
 
     fn read(&mut self, path: &Path) -> Option<Parsed> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match parse_file(path, &text, self.roots.roles.as_deref(), &mut self.errors) {
-                Ok(file) => return Some(file),
-                Err(error) => self.errors.push(*error),
-            },
-            Err(error) => self.errors.push(load_error(path, 0, error.to_string())),
-        }
-        None
+        std::fs::read_to_string(path)
+            .map_err(|error| Box::new(load_error(path, 0, error.to_string())))
+            .and_then(|text| parse_file(path, &text, self.roots.roles.as_deref(), &mut self.errors))
+            .map_err(|error| self.errors.push(*error)).ok()
     }
 
     fn walk(&mut self, file: &mut Parsed, stack: [&Path; JAM_MAX_DEPTH], depth: usize) {
@@ -957,12 +944,13 @@ impl Loader<'_> {
             }
         }
         for (node, site) in file.graph.nodes.iter_mut().zip(&file.nodes) {
+            let target_error = |message: String| load_error(path, site.target, message).at_node(&node.id);
             let NodeKind::Graph { graph: child_name, args } = &node.kind else {
                 if first && let NodeKind::Agent(agent) = &node.kind
                     && let Some(name) = &agent.agent && !self.roots.agents.contains(name)
                     && !folder.zip(self.roots.bundled_agent).is_some_and(|(folder, exists)| exists(folder, name))
                 {
-                    self.errors.push(load_error(path, site.target, format!("unknown agent {name:?}")).at_node(&node.id));
+                    self.errors.push(target_error(format!("unknown agent {name:?}")));
                 }
                 continue;
             };
@@ -971,11 +959,11 @@ impl Loader<'_> {
                 let sibling = folder.map(|dir| dir.join(format!("{child_name}.{JAM_EXT}")))
                     .filter(|path| path.as_path() == top || path.is_file());
                 let Some(child_path) = sibling.or_else(|| find_with_source(child_name, self.roots, Some(top))) else {
-                    self.errors.push(load_error(path, site.target, format!("unknown graph {child_name:?}")).at_node(&node.id));
+                    self.errors.push(target_error(format!("unknown graph {child_name:?}")));
                     continue;
                 };
                 if child_path.as_path() == top {
-                    self.errors.push(load_error(path, site.target, format!("recursive inclusion of graph {child_name:?}")).at_node(&node.id));
+                    self.errors.push(target_error(format!("recursive inclusion of graph {child_name:?}")));
                     continue;
                 }
                 match omgui_exec::paths::canonicalize(&child_path) {
@@ -1003,7 +991,7 @@ impl Loader<'_> {
                 self.files.insert(key, child);
                 continue;
             };
-            self.errors.push(load_error(path, site.target, error).at_node(&node.id));
+            self.errors.push(target_error(error));
         }
     }
 
