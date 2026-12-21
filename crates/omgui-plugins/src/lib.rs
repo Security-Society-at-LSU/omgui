@@ -12,7 +12,7 @@ pub const AGY_MARKETPLACE: &str = "https://antigravity.google/docs/marketplace/#
 
 pub fn agy_executable(program: &Path) -> Result<PathBuf, String> { actions::agy::executable(program) }
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
@@ -83,7 +83,8 @@ impl std::fmt::Display for Source {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ComponentKind { Skill, Command, Agent, Rule, McpServer, Hook, Lsp, Extension }
 
 pub const COMPONENT_KINDS: [ComponentKind; 8] = [
@@ -131,7 +132,8 @@ impl Default for Details {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ActionKind { AddMarketplace, Install, Update, Remove, Enable, Disable }
 
 impl ActionKind {
@@ -194,7 +196,6 @@ impl Preview {
 
     pub fn program(&self) -> &Path { &self.program }
     fn args(&self) -> &[String] { &self.args }
-    fn reload_value(&self) -> Option<&str> { self.reload.as_deref() }
 }
 
 fn shell_safe(word: &str) -> bool {
@@ -225,15 +226,10 @@ impl Inventory {
 }
 
 impl Plugin {
-    fn qualified(id: String, version: Option<String>, scope: Option<String>) -> Self {
+    fn installed(id: String, version: Option<String>, scope: Option<String>, enabled: Option<bool>, local: Option<PathBuf>) -> Self {
         let (name, catalog) = id.rsplit_once('@').filter(|(name, catalog)| !name.is_empty() && !catalog.is_empty())
             .map_or_else(|| (id.clone(), None), |(name, catalog)| (name.to_owned(), Some(catalog.to_owned())));
-        Self { id, name, catalog, version, scope, ..Self::default() }
-    }
-
-    fn installed_at(&mut self, local: Option<PathBuf>) {
-        self.installed = Installed::Yes { enabled: None };
-        self.local = local;
+        Self { id, name, catalog, version, scope, local, installed: Installed::Yes { enabled }, ..Self::default() }
     }
 }
 
@@ -309,63 +305,13 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::err
     serde_json::from_slice(&bytes).map(Some).context(path.display())
 }
 
-struct CatalogPlugin {
-    name: String,
-    version: Option<String>,
-    description: Option<String>,
-    publisher: Option<String>,
-    category: Option<String>,
-    homepage: Option<String>,
-    source: Option<Source>,
-    local: Option<PathBuf>,
-}
-
 fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [Plugin], root: Option<&Path>) {
-    let entries = match read_json::<serde_json::Value>(path) {
-        Ok(Some(manifest)) => catalog_plugins(&manifest, root),
+    use serde_json::Value;
+    let manifest = match read_json::<Value>(path) {
+        Ok(Some(manifest)) => manifest,
         Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
         Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
     };
-    let (entries, invalid) = entries;
-    if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
-    for entry in entries {
-        let mut matched = false;
-        for row in installed.iter_mut().filter(|row| row.name == entry.name && row.catalog.as_deref() == Some(catalog_name)) {
-            matched = true;
-            row.description = row.description.take().or_else(|| entry.description.clone());
-            row.publisher = row.publisher.take().or_else(|| entry.publisher.clone());
-            row.category = row.category.take().or_else(|| entry.category.clone());
-            row.homepage = row.homepage.take().or_else(|| entry.homepage.clone());
-            row.version = row.version.take().or_else(|| entry.version.clone());
-            row.source = row.source.take().or_else(|| entry.source.clone());
-            row.local = row.local.take().or_else(|| entry.local.clone());
-        }
-        if matched { continue }
-        let id = format!("{}@{catalog_name}", entry.name);
-        if out.rows.iter().any(|row| row.id == id) { continue }
-        out.rows.push(Plugin {
-            id,
-            name: entry.name,
-            catalog: Some(catalog_name.into()),
-            version: entry.version,
-            scope: None,
-            description: entry.description,
-            publisher: entry.publisher,
-            category: entry.category,
-            homepage: entry.homepage,
-            source: entry.source,
-            installed: Installed::No,
-            local: entry.local,
-            install_policy: None,
-            auth_policy: None,
-            native_details: None,
-        });
-    }
-}
-
-fn catalog_plugins(manifest: &serde_json::Value, root: Option<&Path>) -> (Vec<CatalogPlugin>, usize) {
-    use serde_json::Value;
-    let mut entries = Vec::new();
     let mut invalid = 0;
     for entry in manifest.get("plugins").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
         if !entry.is_object() || entry.get("version").is_some_and(|version| !version.is_string() && !version.is_null()) {
@@ -373,20 +319,12 @@ fn catalog_plugins(manifest: &serde_json::Value, root: Option<&Path>) -> (Vec<Ca
             continue;
         }
         let Some(name) = string(entry, "name") else { invalid += 1; continue };
-        let (source, local) = match entry.get("source") {
-            Some(value) => match parse_source(value) {
-                Some(source) => {
-                    let local = match &source {
-                        Source::Path(path) => resolve_local(root, path),
-                        _ => None,
-                    };
-                    (Some(source), local)
-                }
-                None => (None, None),
-            },
-            None => (None, None),
+        let source = entry.get("source").and_then(parse_source);
+        let local = match &source {
+            Some(Source::Path(path)) => resolve_local(root, path),
+            _ => None,
         };
-        entries.push(CatalogPlugin {
+        let plugin = Plugin {
             name,
             version: string(entry, "version"),
             description: string(entry, "description"),
@@ -395,9 +333,26 @@ fn catalog_plugins(manifest: &serde_json::Value, root: Option<&Path>) -> (Vec<Ca
             homepage: string(entry, "homepage"),
             source,
             local,
-        });
+            ..Plugin::default()
+        };
+        let mut matched = false;
+        for row in installed.iter_mut().filter(|row| row.name == plugin.name && row.catalog.as_deref() == Some(catalog_name)) {
+            matched = true;
+            row.description = row.description.take().or_else(|| plugin.description.clone());
+            row.publisher = row.publisher.take().or_else(|| plugin.publisher.clone());
+            row.category = row.category.take().or_else(|| plugin.category.clone());
+            row.homepage = row.homepage.take().or_else(|| plugin.homepage.clone());
+            row.version = row.version.take().or_else(|| plugin.version.clone());
+            row.source = row.source.take().or_else(|| plugin.source.clone());
+            row.local = row.local.take().or_else(|| plugin.local.clone());
+        }
+        if matched { continue }
+        let id = format!("{}@{catalog_name}", plugin.name);
+        if !out.rows.iter().any(|row| row.id == id) {
+            out.rows.push(Plugin { id, catalog: Some(catalog_name.into()), ..plugin });
+        }
     }
-    (entries, invalid)
+    if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
 }
 
 fn string(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -466,16 +421,11 @@ fn codex_bundles(rows: &mut [Plugin], codex: &Path) {
         let Some(manifest) = row.local.as_deref()
             .and_then(|root| omgui_exec::paths::confine(root, Path::new(".codex-plugin/plugin.json")).ok())
             .and_then(|path| read_json::<serde_json::Value>(&path).ok().flatten()) else { continue };
-        let text = |value: Option<&serde_json::Value>| value.and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
-        let interface = manifest.get("interface");
-        row.description = row.description.take()
-            .or_else(|| text(manifest.get("description")))
-            .or_else(|| text(interface.and_then(|interface| interface.get("shortDescription"))));
-        row.publisher = row.publisher.take()
-            .or_else(|| text(manifest.get("author").and_then(|author| author.get("name"))))
-            .or_else(|| text(interface.and_then(|interface| interface.get("developerName"))));
-        row.homepage = row.homepage.take().or_else(|| text(manifest.get("homepage")));
-        row.category = row.category.take().or_else(|| text(interface.and_then(|interface| interface.get("category"))));
+        let interface = &manifest["interface"];
+        row.description = row.description.take().or_else(|| string(&manifest, "description")).or_else(|| string(interface, "shortDescription"));
+        row.publisher = row.publisher.take().or_else(|| string(&manifest["author"], "name")).or_else(|| string(interface, "developerName"));
+        row.homepage = row.homepage.take().or_else(|| string(&manifest, "homepage"));
+        row.category = row.category.take().or_else(|| string(interface, "category"));
     }
 }
 
@@ -589,23 +539,16 @@ struct CodexRow {
     name: String,
     marketplace_name: String,
     version: Option<String>,
-    #[serde(default)]
     installed: Option<bool>,
-    #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
     source: Option<CodexSource>,
-    #[serde(default)]
     install_policy: Option<String>,
-    #[serde(default)]
     auth_policy: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CodexSource {
-    #[serde(default)]
     source: Option<String>,
-    #[serde(default)]
     path: Option<PathBuf>,
 }
 

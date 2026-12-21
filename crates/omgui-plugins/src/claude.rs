@@ -1,4 +1,4 @@
-use super::{Installed, Inventory, Listing, Plugin, catalog, read_json};
+use super::{Inventory, Listing, Plugin, catalog, read_json};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -34,49 +34,31 @@ fn read_installed(path: &Path, config: &Path, cwd: &Path, out: &mut Listing) {
     };
     let cwd = omgui_exec::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     let git = git_root(&cwd);
-    match value.get("version").and_then(Value::as_u64) {
-        Some(2) => match serde_json::from_value::<Registry>(value) {
-            Ok(registry) => {
-                for (id, installs) in registry.plugins {
-                    if id.ends_with("@builtin") {
-                        continue;
-                    }
-                    for install in installs {
-                        if visible(&install, &cwd, git) {
-                            let enabled = enabled(&settings_path(config, &install), &id);
-                            let mut plugin = Plugin::qualified(id.clone(), install.version, install.scope);
-                            plugin.installed_at(install.install_path.and_then(|path| super::proven_dir(&path)));
-                            plugin.installed = Installed::Yes { enabled };
-                            out.rows.push(plugin);
-                        }
-                    }
+    let mut add = |id: String, install: Install| {
+        let enabled = scope_enabled(install.scope.as_deref().unwrap_or("user"), install.project_path.as_deref().unwrap_or(&cwd), Some(config), &id);
+        let local = install.install_path.as_deref().and_then(super::proven_dir);
+        out.rows.push(Plugin::installed(id, install.version, install.scope, enabled, local));
+    };
+    let result = match value.get("version").and_then(Value::as_u64) {
+        Some(2) => serde_json::from_value::<Registry>(value).map(|registry| {
+            for (id, installs) in registry.plugins {
+                if id.ends_with("@builtin") { continue }
+                for install in installs.into_iter().filter(|install| visible(install, &cwd, git)) {
+                    add(id.clone(), install);
                 }
             }
-            Err(err) => out.notices.push(format!("Invalid Claude plugin registry: {err}")),
-        },
-        Some(1) => match serde_json::from_value::<LegacyRegistry>(value) {
-            Ok(registry) => {
-                out.rows.extend(registry.plugins.into_iter().filter(|(id, _)| !id.ends_with("@builtin")).map(|(id, install)| {
-                    let enabled = enabled(&config.join("settings.json"), &id);
-                    let mut plugin = Plugin::qualified(id, install.version, Some("user".into()));
-                    plugin.installed_at(install.install_path.and_then(|path| super::proven_dir(&path)));
-                    plugin.installed = Installed::Yes { enabled };
-                    plugin
-                }));
+        }),
+        Some(1) => serde_json::from_value::<LegacyRegistry>(value).map(|registry| {
+            for (id, install) in registry.plugins {
+                if !id.ends_with("@builtin") {
+                    add(id, Install { scope: Some("user".into()), project_path: None, version: install.version, install_path: install.install_path });
+                }
             }
-            Err(err) => out.notices.push(format!("Invalid Claude plugin registry: {err}")),
-        },
-        Some(version) => out.notices.push(format!("Claude's installed plugin registry uses unsupported version {version}.")),
-        None => out.notices.push("Claude's installed plugin registry has no supported version.".into()),
-    }
-}
-
-fn settings_path(config: &Path, install: &Install) -> PathBuf {
-    match (install.scope.as_deref(), &install.project_path) {
-        (Some("project"), Some(project)) => project.join(".claude").join("settings.json"),
-        (Some("local"), Some(project)) => project.join(".claude").join("settings.local.json"),
-        _ => config.join("settings.json"),
-    }
+        }),
+        Some(version) => return out.notices.push(format!("Claude's installed plugin registry uses unsupported version {version}.")),
+        None => return out.notices.push("Claude's installed plugin registry has no supported version.".into()),
+    };
+    if let Err(err) = result { out.notices.push(format!("Invalid Claude plugin registry: {err}")); }
 }
 
 fn enabled(settings: &Path, id: &str) -> Option<bool> {

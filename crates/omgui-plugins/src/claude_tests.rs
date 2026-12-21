@@ -1,4 +1,5 @@
 use super::*;
+use crate::Installed;
 use serde_json::json;
 use std::fs;
 

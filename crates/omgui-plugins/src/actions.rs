@@ -3,6 +3,7 @@ use omgui_rpc::platform::take_output;
 use super::{Action, ActionKind, Capability, Installed, Outcome, Plugin, Preview};
 use std::path::{Component, Path};
 use std::time::Duration;
+use serde_json::Value;
 
 pub(super) mod agy;
 
@@ -39,58 +40,26 @@ pub fn capabilities(harness: &str, plugin: Option<&Plugin>) -> Vec<Capability> {
         return codex_capabilities(plugin, installed, enabled);
     }
     let id = &plugin.id;
-    if plugin.catalog.is_some() && !id.ends_with("@builtin") && matches!(harness, "omp" | "claude") {
-        return if installed {
-            let mut actions = vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove)];
-            match (harness, enabled) {
-                ("claude", Some(true)) => actions.push(Capability::Native(ActionKind::Disable)),
-                ("claude", Some(false)) => actions.push(Capability::Native(ActionKind::Enable)),
-                ("claude", None) => {}
-                _ => actions.push(Capability::Native(if enabled == Some(false) { ActionKind::Enable } else { ActionKind::Disable })),
-            }
-            actions
-        } else {
-            vec![Capability::Native(ActionKind::Install)]
+    if !matches!(harness, "omp" | "claude") {
+        let kind = if installed { ActionKind::Remove } else { ActionKind::Install };
+        return vec![Capability::Unavailable(kind, format!("OMGUI cannot manage {harness} plugins."))];
+    }
+    let native = plugin.catalog.is_some() && !id.ends_with("@builtin");
+    let offer = |kind| {
+        if native { return Capability::Native(kind) }
+        let verb = verb(harness, kind);
+        let command = match (harness, plugin.scope.as_deref()) {
+            ("omp", Some(scope)) => format!("omp plugin {verb} {id} --scope {scope}"),
+            _ => format!("{harness} plugin {verb} {id}"),
         };
+        handoff(kind, command)
+    };
+    if !installed { return vec![offer(ActionKind::Install)] }
+    let mut actions = vec![offer(ActionKind::Update), offer(ActionKind::Remove)];
+    if enabled.is_some() || (native && harness == "omp") {
+        actions.push(offer(toggle(enabled)));
     }
-    if installed {
-        let mut actions = Vec::new();
-        match harness {
-            "omp" => {
-                let scoped = |command: &str| match plugin.scope.as_deref() {
-                    Some(scope) => format!("{command} {id} --scope {scope}"),
-                    None => format!("{command} {id}"),
-                };
-                actions.push(handoff(ActionKind::Update, scoped("omp plugin upgrade")));
-                actions.push(handoff(ActionKind::Remove, scoped("omp plugin uninstall")));
-                match enabled {
-                    Some(true) => actions.push(handoff(ActionKind::Disable, scoped("omp plugin disable"))),
-                    Some(false) => actions.push(handoff(ActionKind::Enable, scoped("omp plugin enable"))),
-                    None => {}
-                }
-            }
-            "claude" => {
-                actions.push(handoff(ActionKind::Update, format!("claude plugin update {id}")));
-                actions.push(handoff(ActionKind::Remove, format!("claude plugin uninstall {id}")));
-                match enabled {
-                    Some(true) => actions.push(handoff(ActionKind::Disable, format!("claude plugin disable {id}"))),
-                    Some(false) => actions.push(handoff(ActionKind::Enable, format!("claude plugin enable {id}"))),
-                    None => {}
-                }
-            }
-            _ => actions.push(Capability::Unavailable(ActionKind::Remove, format!("OMGUI cannot manage {harness} plugins."))),
-        }
-        actions
-    } else {
-        match harness {
-            "omp" => vec![handoff(ActionKind::Install, match plugin.scope.as_deref() {
-                Some(scope) => format!("omp plugin install {id} --scope {scope}"),
-                None => format!("omp plugin install {id}"),
-            })],
-            "claude" => vec![handoff(ActionKind::Install, format!("claude plugin install {id}"))],
-            _ => vec![Capability::Unavailable(ActionKind::Install, format!("OMGUI cannot manage {harness} plugins."))],
-        }
-    }
+    actions
 }
 
 fn handoff(kind: ActionKind, command: String) -> Capability {
@@ -102,7 +71,7 @@ fn codex_capabilities(plugin: &Plugin, installed: bool, enabled: Option<bool>) -
         return vec![
             Capability::Native(ActionKind::Remove),
             Capability::Unavailable(ActionKind::Update, CODEX_UPDATE.into()),
-            Capability::Unavailable(codex_toggle(enabled), CODEX_TOGGLE.into()),
+            Capability::Unavailable(toggle(enabled), CODEX_TOGGLE.into()),
         ];
     }
     if let Some(policy) = plugin.install_policy.as_deref().filter(|policy| *policy != "AVAILABLE") {
@@ -114,7 +83,7 @@ fn codex_capabilities(plugin: &Plugin, installed: bool, enabled: Option<bool>) -
     vec![handoff(ActionKind::Install, format!("codex plugin add {}", plugin.id))]
 }
 
-fn codex_toggle(enabled: Option<bool>) -> ActionKind {
+fn toggle(enabled: Option<bool>) -> ActionKind {
     if enabled == Some(false) { ActionKind::Enable } else { ActionKind::Disable }
 }
 
@@ -127,10 +96,11 @@ fn plugin_id(raw: &str) -> Result<String, String> {
     }
 }
 
-fn verb(kind: ActionKind) -> &'static str {
+fn verb(harness: &str, kind: ActionKind) -> &'static str {
     match kind {
         ActionKind::Install => "install",
-        ActionKind::Update => "upgrade",
+        ActionKind::Update if harness == "omp" => "upgrade",
+        ActionKind::Update => "update",
         ActionKind::Remove => "uninstall",
         ActionKind::Enable => "enable",
         ActionKind::Disable => "disable",
@@ -138,7 +108,7 @@ fn verb(kind: ActionKind) -> &'static str {
     }
 }
 
-fn observed(entry: Option<&serde_json::Value>) -> &'static str {
+fn observed(entry: Option<&Value>) -> &'static str {
     match entry {
         None => "not installed",
         Some(entry) if enabled(entry) == Some(false) => "disabled",
@@ -146,14 +116,11 @@ fn observed(entry: Option<&serde_json::Value>) -> &'static str {
     }
 }
 
-fn claude_verb(kind: ActionKind) -> &'static str {
-    match kind {
-        ActionKind::Install => "install",
-        ActionKind::Update => "update",
-        ActionKind::Remove => "uninstall",
-        ActionKind::Enable => "enable",
-        ActionKind::Disable => "disable",
-        ActionKind::AddMarketplace => "marketplace add",
+fn plugin_scope(action: &Action) -> Result<&str, String> {
+    match (action.harness.as_str(), action.scope.as_deref()) {
+        (_, Some(scope @ ("user" | "project"))) | ("claude", Some(scope @ "local")) => Ok(scope),
+        ("claude", _) => Err("Choose user, project or local scope.".into()),
+        _ => Err("Choose user or project scope.".into()),
     }
 }
 
@@ -169,168 +136,104 @@ fn claude_settings(scope: &str, cwd: &Path) -> String {
 }
 
 pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, String> {
-    let (harness, kind) = (action.harness.clone(), action.kind);
-    match (harness.as_str(), kind) {
-        ("opencode", _) => super::opencode::preview(action, program, cwd, None, TRUSTED),
-        (agy::ID, _) => agy::preview(action, program, cwd),
+    let (harness, kind) = (action.harness.as_str(), action.kind);
+    let mut effects = Vec::new();
+    let mut warnings = Vec::new();
+    let (args, reload) = match (harness, kind) {
+        ("opencode", _) => return super::opencode::preview(action, program, cwd, None, TRUSTED),
+        (agy::ID, _) => return agy::preview(action, program, cwd),
         ("omp", ActionKind::AddMarketplace) => {
             let source = marketplace_source(&action.target, cwd)?;
-            Ok(Preview {
-                action,
-                program: omgui_exec::program::resolve(program),
-                args: vec!["plugin".into(), "marketplace".into(), "add".into(), source.clone()],
-                cwd: cwd.to_owned(),
-                effects: vec![
-                    format!("Registers marketplace {source} for omp (user profile {}).", profile()),
-                    "Fetches its catalog. Installs nothing.".into(),
-                    "Claude Code and other harnesses are not changed.".into(),
-                ],
-                warnings: vec!["Catalogs you add can point at third-party code; install only from publishers you trust.".into()],
-                reload: None,
-                expected: None,
-                opencode_edit: None,
-            })
+            effects.push(format!("Registers marketplace {source} for omp (user profile {}).", profile()));
+            effects.push("Fetches its catalog. Installs nothing.".into());
+            effects.push("Claude Code and other harnesses are not changed.".into());
+            warnings.push("Catalogs you add can point at third-party code; install only from publishers you trust.".into());
+            (vec!["plugin".into(), "marketplace".into(), "add".into(), source], None)
         }
-        ("omp", kind @ (ActionKind::Install | ActionKind::Update | ActionKind::Remove | ActionKind::Enable | ActionKind::Disable)) => {
+        ("omp" | "claude", _) if kind != ActionKind::AddMarketplace => {
+            let claude = harness == "claude";
+            let name = if claude { "Claude Code" } else { "omp" };
             let id = plugin_id(&action.target)?;
-            let scope = match action.scope.as_deref() {
-                Some(scope @ ("user" | "project")) => scope.to_owned(),
-                _ => return Err("Choose user or project scope.".into()),
-            };
-            let mut effects = Vec::new();
-            match kind {
-                ActionKind::Install => {
-                    let at = if scope == "project" {
-                        format!("project scope (this workspace: {}).", cwd.display())
-                    } else {
-                        "user scope (every project).".to_owned()
-                    };
-                    effects.push(format!("Installs {id} for omp at {at}"));
-                    effects.push("Claude Code and other harnesses are not changed.".into());
-                    effects.push(format!("A copy of {id} at the other scope is not changed."));
-                }
-                ActionKind::Update => effects.push(format!("Reinstalls {id} at {scope} scope from its catalog.")),
-                ActionKind::Remove => effects.push(format!("Removes {id} from omp at {scope} scope.")),
-                ActionKind::Enable => effects.push(format!("Turns {id} on at {scope} scope without removing it.")),
-                ActionKind::Disable => effects.push(format!("Turns {id} off at {scope} scope without removing it.")),
-                ActionKind::AddMarketplace => unreachable!(),
-            }
-            let mut warnings = Vec::new();
-            if matches!(kind, ActionKind::Install | ActionKind::Update) {
-                warnings.push(TRUSTED.into());
-                if scope == "project" {
-                    warnings.push("Project scope controls where the plugin loads, not what it can do.".into());
-                }
-            }
-            let reload = match kind {
-                ActionKind::Install | ActionKind::Update | ActionKind::Enable => RELOAD_ACTIVE,
-                ActionKind::Remove | ActionKind::Disable => RELOAD_RESTART,
-                ActionKind::AddMarketplace => unreachable!(),
-            };
-            Ok(Preview {
-                action,
-                program: omgui_exec::program::resolve(program),
-                args: vec!["plugin".into(), verb(kind).into(), id, "--scope".into(), scope],
-                cwd: cwd.to_owned(),
-                effects,
-                warnings,
-                reload: Some(reload.into()),
-                expected: None,
-                opencode_edit: None,
-            })
-        }
-        ("claude", kind @ (ActionKind::Install | ActionKind::Update | ActionKind::Remove | ActionKind::Enable | ActionKind::Disable)) => {
-            let id = plugin_id(&action.target)?;
-            if id.ends_with("@builtin") {
+            if claude && id.ends_with("@builtin") {
                 return Err(format!("{id} is a builtin Claude Code plugin; there is no marketplace copy to act on."));
             }
-            let scope = match action.scope.as_deref() {
-                Some(scope @ ("user" | "project" | "local")) => scope.to_owned(),
-                _ => return Err("Choose user, project or local scope.".into()),
-            };
-            let mut effects = Vec::new();
-            match kind {
+            let scope = plugin_scope(&action)?;
+            effects.push(match kind {
                 ActionKind::Install => {
-                    let at = match scope.as_str() {
+                    let at = match scope {
                         "project" => format!("project scope (this workspace: {}).", cwd.display()),
                         "local" => format!("local scope (this workspace only: {}).", cwd.display()),
                         _ => "user scope (every project).".to_owned(),
                     };
-                    effects.push(format!("Installs {id} for Claude Code at {at}"));
-                    effects.push(claude_settings(&scope, cwd));
+                    format!("Installs {id} for {name} at {at}")
                 }
-                ActionKind::Update => effects.push(format!("Reinstalls {id} at {scope} scope from its catalog.")),
-                ActionKind::Remove => effects.push(format!("Removes {id} from Claude Code at {scope} scope.")),
-                ActionKind::Enable => {
-                    effects.push(format!("Turns {id} on at {scope} scope without removing it."));
-                    effects.push(claude_settings(&scope, cwd));
-                }
-                ActionKind::Disable => {
-                    effects.push(format!("Turns {id} off at {scope} scope without removing it."));
-                    effects.push(claude_settings(&scope, cwd));
-                }
+                ActionKind::Update => format!("Reinstalls {id} at {scope} scope from its catalog."),
+                ActionKind::Remove => format!("Removes {id} from {name} at {scope} scope."),
+                ActionKind::Enable => format!("Turns {id} on at {scope} scope without removing it."),
+                ActionKind::Disable => format!("Turns {id} off at {scope} scope without removing it."),
                 ActionKind::AddMarketplace => unreachable!(),
+            });
+            if claude {
+                if matches!(kind, ActionKind::Install | ActionKind::Enable | ActionKind::Disable) {
+                    effects.push(claude_settings(scope, cwd));
+                }
+                effects.push("omp and other harnesses are not changed.".into());
+                effects.push(format!("A copy of {id} at another scope is not changed."));
+            } else if kind == ActionKind::Install {
+                effects.push("Claude Code and other harnesses are not changed.".into());
+                effects.push(format!("A copy of {id} at the other scope is not changed."));
             }
-            effects.push("omp and other harnesses are not changed.".into());
-            effects.push(format!("A copy of {id} at another scope is not changed."));
-            let mut warnings = Vec::new();
             if matches!(kind, ActionKind::Install | ActionKind::Update) {
                 warnings.push(TRUSTED.into());
                 if scope == "project" {
                     warnings.push("Project scope controls where the plugin loads, not what it can do.".into());
                 }
             }
-            let mut args: Vec<String> = vec!["plugin".into(), claude_verb(kind).into(), id, "-s".into(), scope];
-            if kind == ActionKind::Remove {
-                args.push("-y".into());
-            }
-            args.push("--json".into());
-            Ok(Preview {
-                action,
-                program: omgui_exec::program::resolve(program),
-                args,
-                cwd: cwd.to_owned(),
-                effects,
-                warnings,
-                reload: Some(RELOAD_CLAUDE.into()),
-                expected: None,
-                opencode_edit: None,
-            })
-        }
-        ("codex", kind @ (ActionKind::Install | ActionKind::Remove)) => {
-            let id = plugin_id(&action.target)?;
-            if action.scope.as_deref() != Some("user") {
-                return Err(CODEX_SCOPE.into());
-            }
-            let (verb, effects, warnings) = match kind {
-                ActionKind::Install => (
-                    "add",
-                    vec![
-                        format!("Installs {id} for Codex for your user (every project)."),
-                        format!("Adds `[plugins.\"{id}\"] enabled = true` to Codex's config.toml through the Codex CLI."),
-                        "omp, Claude Code and other harnesses are not changed.".into(),
-                    ],
-                    vec![TRUSTED.into(), CODEX_SIGN_IN.into()],
-                ),
-                _ => ("remove", vec![format!("Uninstalls {id} from Codex and removes its local cache.")], Vec::new()),
+            let flag = if claude { "-s" } else { "--scope" };
+            let mut args = vec!["plugin".into(), verb(harness, kind).into(), id, flag.into(), scope.into()];
+            let reload = if claude {
+                if kind == ActionKind::Remove { args.push("-y".into()); }
+                args.push("--json".into());
+                RELOAD_CLAUDE
+            } else if matches!(kind, ActionKind::Remove | ActionKind::Disable) {
+                RELOAD_RESTART
+            } else {
+                RELOAD_ACTIVE
             };
-            Ok(Preview {
-                action,
-                program: omgui_exec::program::resolve(program),
-                args: vec!["plugin".into(), verb.into(), id, "--json".into()],
-                cwd: cwd.to_owned(),
-                effects,
-                warnings,
-                reload: Some(RELOAD_CODEX.into()),
-                expected: None,
-                opencode_edit: None,
-            })
+            (args, Some(reload))
         }
-        _ => Err(format!(
+        ("codex", ActionKind::Install | ActionKind::Remove) => {
+            let id = plugin_id(&action.target)?;
+            if action.scope.as_deref() != Some("user") { return Err(CODEX_SCOPE.into()) }
+            let verb = if kind == ActionKind::Install {
+                effects.push(format!("Installs {id} for Codex for your user (every project)."));
+                effects.push(format!("Adds `[plugins.\"{id}\"] enabled = true` to Codex's config.toml through the Codex CLI."));
+                effects.push("omp, Claude Code and other harnesses are not changed.".into());
+                warnings.push(TRUSTED.into());
+                warnings.push(CODEX_SIGN_IN.into());
+                "add"
+            } else {
+                effects.push(format!("Uninstalls {id} from Codex and removes its local cache."));
+                "remove"
+            };
+            (vec!["plugin".into(), verb.into(), id, "--json".into()], Some(RELOAD_CODEX))
+        }
+        _ => return Err(format!(
             "{} is not available natively for {harness} in OMGUI. Run the {harness} command in a terminal instead.",
             kind.label()
         )),
-    }
+    };
+    Ok(Preview {
+        action,
+        program: omgui_exec::program::resolve(program),
+        args,
+        cwd: cwd.to_owned(),
+        effects,
+        warnings,
+        reload: reload.map(str::to_owned),
+        expected: None,
+        opencode_edit: None,
+    })
 }
 
 pub fn preview_with_row(action: Action, program: &Path, cwd: &Path, row: Option<Plugin>) -> Result<Preview, String> {
@@ -455,31 +358,19 @@ fn repo_reference(source: &str) -> bool {
 pub async fn run(preview: Preview) -> Outcome {
     if preview.action().harness == "opencode" { return super::opencode::run(preview).await }
     if preview.action().harness == agy::ID { return agy::run(preview).await }
-    {
-        if preview.action().harness == "omp" {
-            return run_with(preview, None).await;
-        }
-    }
-    {
-        if preview.action().harness == "codex" {
-            return run_codex(preview).await;
-        }
-    }
-    {
-        if preview.action().harness == "claude" {
-            let config = omgui_exec::paths::home().map(|home| omgui_exec::paths::tool_home("CLAUDE_CONFIG_DIR", &home, ".claude"));
-            return run_claude(preview, config.as_deref()).await;
-        }
-    }
-    let action = preview.action().clone();
-    Outcome { action, ok: false, summary: "Native plugin actions are unavailable in this build.".into(), code: None, stdout: String::new(), stderr: String::new(), reload: None }
-}
-
-async fn run_with(preview: Preview, paths: Option<super::omp::MarketplacePaths>) -> Outcome {
     let mut outcome = outcome_of(&preview);
-    let result = match preview.action().kind {
-        ActionKind::AddMarketplace => verify_marketplace(&preview, paths, &mut outcome).await,
-        _ => verify_scoped(&preview, &mut outcome).await,
+    let result = match preview.action().harness.as_str() {
+        "omp" if preview.action().kind == ActionKind::AddMarketplace => verify_marketplace(&preview, None, &mut outcome).await,
+        "omp" => verify_scoped(&preview, &mut outcome).await,
+        "codex" => verify_codex(&preview, &mut outcome).await,
+        "claude" => {
+            let config = omgui_exec::paths::home().map(|home| omgui_exec::paths::tool_home("CLAUDE_CONFIG_DIR", &home, ".claude"));
+            verify_claude(&preview, config.as_deref(), &mut outcome).await
+        }
+        _ => {
+            outcome.reload = None;
+            Err("Native plugin actions are unavailable in this build.".into())
+        }
     };
     outcome.finish(result)
 }
@@ -492,7 +383,7 @@ fn outcome_of(preview: &Preview) -> Outcome {
         code: None,
         stdout: String::new(),
         stderr: String::new(),
-        reload: preview.reload_value().map(str::to_owned),
+        reload: preview.reload().map(str::to_owned),
     }
 }
 
@@ -540,7 +431,7 @@ impl Outcome {
         self
     }
 
-    async fn execute_action(&mut self, preview: &Preview) -> Result<(String, Option<serde_json::Value>), String> {
+    async fn execute_action(&mut self, preview: &Preview) -> Result<(String, Option<Value>), String> {
         let executed = execute(preview.program(), preview.args(), preview.cwd(), TIMEOUT).await;
         let truncated = executed.truncated();
         self.code = executed.code;
@@ -561,11 +452,11 @@ impl Outcome {
         let result = if self.action.harness == "claude" {
             let result = last_result(&self.stdout)?;
             if let Some(row) = &result
-                && row.get("outcome").and_then(serde_json::Value::as_str) != Some("ok")
+                && row.get("outcome").and_then(Value::as_str) != Some("ok")
             {
-                let message = row.get("message").and_then(serde_json::Value::as_str).unwrap_or("no message");
-                let code = row.get("failureCode").and_then(serde_json::Value::as_str).map_or_else(String::new, |code| format!(" ({code})"));
-                return Err(format!("Claude Code could not {} {id}: {message}{code}", claude_verb(kind)));
+                let message = row.get("message").and_then(Value::as_str).unwrap_or("no message");
+                let code = row.get("failureCode").and_then(Value::as_str).map_or_else(String::new, |code| format!(" ({code})"));
+                return Err(format!("Claude Code could not {} {id}: {message}{code}", verb("claude", kind)));
             }
             result
         } else {
@@ -586,7 +477,7 @@ impl Outcome {
 }
 
 fn verified(
-    kind: ActionKind, before: Option<&serde_json::Value>, after: Option<&serde_json::Value>,
+    kind: ActionKind, before: Option<&Value>, after: Option<&Value>,
     enabled: Option<bool>, up_to_date: bool,
 ) -> bool {
     match kind {
@@ -600,12 +491,6 @@ fn verified(
         }),
         ActionKind::AddMarketplace => false,
     }
-}
-
-async fn run_codex(preview: Preview) -> Outcome {
-    let mut outcome = outcome_of(&preview);
-    let result = verify_codex(&preview, &mut outcome).await;
-    outcome.finish(result)
 }
 
 async fn verify_codex(preview: &Preview, outcome: &mut Outcome) -> Result<String, String> {
@@ -632,7 +517,7 @@ async fn verify_codex(preview: &Preview, outcome: &mut Outcome) -> Result<String
     }
     Ok(match kind {
         ActionKind::Install => {
-            let version = target.and_then(|row| row.get("version")).and_then(serde_json::Value::as_str);
+            let version = target.and_then(|row| row.get("version")).and_then(Value::as_str);
             match version {
                 Some(version) => format!("Installed {id} for Codex ({version}).{note}"),
                 None => format!("Installed {id} for Codex.{note}"),
@@ -643,7 +528,7 @@ async fn verify_codex(preview: &Preview, outcome: &mut Outcome) -> Result<String
     })
 }
 
-async fn codex_list(preview: &Preview) -> Result<serde_json::Value, String> {
+async fn codex_list(preview: &Preview) -> Result<Value, String> {
     let stdout = preview.list_output().await?;
     match super::codex_json(stdout.as_bytes()) {
         Ok(list) => Ok(list),
@@ -652,18 +537,13 @@ async fn codex_list(preview: &Preview) -> Result<serde_json::Value, String> {
     }
 }
 
-fn codex_row<'a>(list: &'a serde_json::Value, id: &str) -> Result<Option<&'a serde_json::Value>, String> {
-    let mut matches = super::codex_installed_rows(list)?.iter()
-        .filter(|row| codex_row_installed(row) && row.get("pluginId").and_then(serde_json::Value::as_str) == Some(id));
+fn codex_row<'a>(list: &'a Value, id: &str) -> Result<Option<&'a Value>, String> {
+    let mut matches = super::codex_installed_rows(list)?.iter().filter(|row| row["installed"] == true && row["pluginId"] == id);
     let Some(first) = matches.next() else { return Ok(None) };
     if matches.next().is_some() {
         return Err(format!("`codex plugin list --json` lists {id} more than once."));
     }
     Ok(Some(first))
-}
-
-fn codex_row_installed(row: &serde_json::Value) -> bool {
-    row.get("installed").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 async fn verify_marketplace(
@@ -684,15 +564,14 @@ async fn verify_marketplace(
 
 async fn verify_scoped(preview: &Preview, outcome: &mut Outcome) -> Result<String, String> {
     let action = preview.action();
-    let scope = action.scope.as_deref().filter(|scope| matches!(*scope, "user" | "project"))
-        .ok_or("Choose user or project scope.")?;
+    let scope = plugin_scope(action)?;
     let (id, kind) = (action.target.as_str(), action.kind);
     let before = plugin_list(preview).await.map_err(not_run)?;
-    let before_target = entry(&before, id, scope).map_err(not_run)?;
+    let (before_target, other) = omp_entries(&before, id, scope).map_err(not_run)?;
     let (note, _) = outcome.execute_action(preview).await?;
     let after = plugin_list(preview).await.map_err(|e| preview.unverified(e))?;
-    let target = entry(&after, id, scope).map_err(|e| preview.unverified(e))?;
-    if other_scopes(&before, id, scope) != other_scopes(&after, id, scope) {
+    let (target, remaining) = omp_entries(&after, id, scope).map_err(|e| preview.unverified(e))?;
+    if other != remaining {
         return Err(format!("omp reported success but {id} at the other scope changed unexpectedly."));
     }
     let toggle = match kind {
@@ -715,109 +594,73 @@ async fn verify_scoped(preview: &Preview, outcome: &mut Outcome) -> Result<Strin
             first_output(&outcome.stdout, &outcome.stderr),
         ));
     }
-    let version = target.and_then(|entry| entry.get("version")).and_then(serde_json::Value::as_str);
-    Ok(match kind {
+    Ok(scoped_summary(preview, scope, target, &note))
+}
+
+fn scoped_summary(preview: &Preview, scope: &str, target: Option<&Value>, note: &str) -> String {
+    let Action { target: id, kind, .. } = preview.action();
+    match kind {
         ActionKind::Install | ActionKind::Update => {
-            let done = if kind == ActionKind::Install { "Installed" } else { "Updated" };
-            match version {
-                Some(version) => format!("{done} {id} at {scope} scope ({version}).{note}"),
-                None => format!("{done} {id} at {scope} scope.{note}"),
+            let done = if *kind == ActionKind::Install { "Installed" } else { "Updated" };
+            let manager = if preview.action().harness == "claude" { " for Claude Code" } else { "" };
+            match target.and_then(|entry| entry.get("version")).and_then(Value::as_str) {
+                Some(version) => format!("{done} {id}{manager} at {scope} scope ({version}).{note}"),
+                None => format!("{done} {id}{manager} at {scope} scope.{note}"),
             }
         }
-        ActionKind::Remove => format!("Removed {id} from omp at {scope} scope.{note}"),
+        ActionKind::Remove => format!("Removed {id} from {} at {scope} scope.{note}", preview.manager()),
         ActionKind::Enable => format!("Enabled {id} at {scope} scope.{note}"),
         ActionKind::Disable => format!("Disabled {id} at {scope} scope.{note}"),
         ActionKind::AddMarketplace => unreachable!(),
-    })
+    }
 }
 
-async fn plugin_list(preview: &Preview) -> Result<serde_json::Value, String> {
+async fn plugin_list(preview: &Preview) -> Result<Value, String> {
     let stdout = preview.list_output().await?;
-    let list: serde_json::Value = serde_json::from_str(stdout.trim())
-        .map_err(|err| format!("`omp plugin list --json` printed unreadable JSON: {err}"))?;
-    if !recognized_list(&list) {
-        return Err("Unrecognized omp plugin list output.".into());
+    serde_json::from_str(stdout.trim()).map_err(|err| format!("`omp plugin list --json` printed unreadable JSON: {err}"))
+}
+
+fn omp_entries<'a>(list: &'a Value, id: &str, scope: &str) -> Result<(Option<&'a Value>, Vec<&'a Value>), String> {
+    let invalid = "Unrecognized omp plugin list output.";
+    let mut target = None;
+    let mut other = Vec::new();
+    let mut duplicate = false;
+    for item in list["marketplace"].as_array().ok_or(invalid)? {
+        let entries = item["entries"].as_array().ok_or(invalid)?;
+        if item["id"] != id { continue }
+        let fallback = item["scope"].as_str();
+        for entry in entries {
+            if entry["scope"].as_str().or(fallback) == Some(scope) {
+                duplicate |= target.replace(entry).is_some();
+            } else {
+                other.push(entry);
+            }
+        }
     }
-    Ok(list)
+    if duplicate { return Err(format!("`omp plugin list --json` lists {id} more than once at {scope} scope.")) }
+    Ok((target, other))
 }
 
-fn recognized_list(list: &serde_json::Value) -> bool {
-    list.get("marketplace").and_then(serde_json::Value::as_array).is_some_and(|items| {
-        items.iter().all(|item| item.get("entries").and_then(serde_json::Value::as_array).is_some())
-    })
-}
-
-fn marketplace_items(list: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
-    list.get("marketplace").and_then(serde_json::Value::as_array).into_iter().flatten()
-}
-
-fn item_scope(item: &serde_json::Value) -> Option<&str> {
-    item.get("scope").and_then(serde_json::Value::as_str)
-}
-
-fn entries(item: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
-    item.get("entries").and_then(serde_json::Value::as_array).into_iter().flatten()
-}
-
-fn entry_scope<'a>(item: &'a serde_json::Value, entry: &'a serde_json::Value) -> Option<&'a str> {
-    entry.get("scope").and_then(serde_json::Value::as_str).or_else(|| item_scope(item))
-}
-
-fn entry<'a>(list: &'a serde_json::Value, id: &str, scope: &str) -> Result<Option<&'a serde_json::Value>, String> {
-    let mut matches = marketplace_items(list)
-        .filter(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(id))
-        .flat_map(|item| entries(item).filter(|entry| entry_scope(item, entry) == Some(scope)));
-    let Some(first) = matches.next() else { return Ok(None) };
-    if matches.next().is_some() {
-        return Err(format!("`omp plugin list --json` lists {id} more than once at {scope} scope."));
-    }
-    Ok(Some(first))
-}
-
-fn other_scopes<'a>(list: &'a serde_json::Value, id: &str, scope: &str) -> Vec<&'a serde_json::Value> {
-    let mut result = Vec::new();
-    for item in marketplace_items(list).filter(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(id)) {
-        result.extend(entries(item).filter(|entry| entry_scope(item, entry) != Some(scope)));
-    }
-    result
-}
-
-fn enabled(entry: &serde_json::Value) -> Option<bool> {
-    entry.get("enabled").and_then(serde_json::Value::as_bool)
-}
-
-async fn run_claude(preview: Preview, config: Option<&Path>) -> Outcome {
-    let mut outcome = outcome_of(&preview);
-    let result = verify_claude(&preview, config, &mut outcome).await;
-    outcome.finish(result)
+fn enabled(entry: &Value) -> Option<bool> {
+    entry.get("enabled").and_then(Value::as_bool)
 }
 
 async fn verify_claude(preview: &Preview, config: Option<&Path>, outcome: &mut Outcome) -> Result<String, String> {
     let action = preview.action();
-    let scope = action.scope.as_deref().filter(|scope| matches!(*scope, "user" | "project" | "local"))
-        .ok_or("Choose user, project or local scope.")?;
+    let scope = plugin_scope(action)?;
     let (id, kind) = (action.target.as_str(), action.kind);
     let before = claude_list(preview).await.map_err(not_run)?;
     let before_target = claude_entry(&before, id, scope, preview.cwd()).map_err(not_run)?;
     let before_enabled = super::claude::scope_enabled(scope, preview.cwd(), config, id);
-    let precondition = match kind {
-        ActionKind::Install if before_target.is_some() => Some(format!("{id} is already installed at {scope} scope.")),
-        ActionKind::Update | ActionKind::Remove | ActionKind::Enable | ActionKind::Disable if before_target.is_none() => {
-            Some(format!("{id} is not installed at {scope} scope."))
-        }
-        ActionKind::Enable => match before_enabled {
-            Some(false) => None,
-            Some(true) => Some(format!("{id} is already enabled at {scope} scope.")),
-            None => Some(format!("Claude Code does not report whether {id} is enabled at {scope} scope.")),
-        },
-        ActionKind::Disable => match before_enabled {
-            Some(false) => Some(format!("{id} is already disabled at {scope} scope.")),
-            _ => None,
-        },
-        _ => None,
-    };
-    if let Some(message) = precondition {
-        return Err(message);
+    match kind {
+        ActionKind::Install if before_target.is_some() => return Err(format!("{id} is already installed at {scope} scope.")),
+        ActionKind::Install => {}
+        _ if before_target.is_none() => return Err(format!("{id} is not installed at {scope} scope.")),
+        ActionKind::Enable if before_enabled.is_none() =>
+            return Err(format!("Claude Code does not report whether {id} is enabled at {scope} scope.")),
+        ActionKind::Enable if before_enabled == Some(true) => return Err(format!("{id} is already enabled at {scope} scope.")),
+        ActionKind::Disable if before_enabled == Some(false) => return Err(format!("{id} is already disabled at {scope} scope.")),
+        _ => {}
     }
     let before_other_settings = claude_other_settings(scope, preview.cwd(), config, id);
     let (note, result) = outcome.execute_action(preview).await?;
@@ -833,92 +676,69 @@ async fn verify_claude(preview: &Preview, config: Option<&Path>, outcome: &mut O
     let up_to_date = kind == ActionKind::Update
         && before_target.is_some()
         && target.is_some()
-        && result.get("updateOutcome").and_then(serde_json::Value::as_str) == Some("up_to_date");
+        && result.get("updateOutcome").and_then(Value::as_str) == Some("up_to_date");
     if !verified(kind, before_target, target, after_enabled, up_to_date) {
         let state = match kind {
             ActionKind::Remove => "installed",
             ActionKind::Enable => "disabled",
             ActionKind::Disable => "enabled",
             ActionKind::Update if target.is_some() => "unchanged",
-            ActionKind::Update => "not installed",
             _ => "not installed",
         };
         return Err(format!("Claude Code reported success but {id} is still {state} at {scope} scope.{note}"));
     }
-    let version = target.and_then(|entry| entry.get("version")).and_then(serde_json::Value::as_str);
     if up_to_date {
-        let version = version.or_else(|| result.get("newVersion").and_then(serde_json::Value::as_str));
+        let version = target.and_then(|entry| entry["version"].as_str()).or_else(|| result["newVersion"].as_str());
         return Ok(match version {
             Some(version) => format!("Already at the latest version ({version}).{note}"),
             None => format!("Already at the latest version.{note}"),
         });
     }
-    Ok(match kind {
-        ActionKind::Install | ActionKind::Update => {
-            let done = if kind == ActionKind::Install { "Installed" } else { "Updated" };
-            match version {
-                Some(version) => format!("{done} {id} for Claude Code at {scope} scope ({version}).{note}"),
-                None => format!("{done} {id} for Claude Code at {scope} scope.{note}"),
-            }
-        }
-        ActionKind::Remove => format!("Removed {id} from Claude Code at {scope} scope.{note}"),
-        ActionKind::Enable => format!("Enabled {id} at {scope} scope.{note}"),
-        ActionKind::Disable => format!("Disabled {id} at {scope} scope.{note}"),
-        ActionKind::AddMarketplace => unreachable!(),
-    })
+    Ok(scoped_summary(preview, scope, target, &note))
 }
 
-async fn claude_list(preview: &Preview) -> Result<serde_json::Value, String> {
+async fn claude_list(preview: &Preview) -> Result<Value, String> {
     let stdout = preview.list_output().await?;
-    let list: serde_json::Value = serde_json::from_str(stdout.trim())
+    let list: Value = serde_json::from_str(stdout.trim())
         .map_err(|err| format!("`claude plugin list --json` printed unreadable JSON: {err}"))?;
-    let Some(rows) = list.as_array() else {
-        return Err("Unrecognized Claude Code plugin list output.".into());
-    };
-    if !rows.iter().all(claude_list_row) {
+    if !list.as_array().is_some_and(|rows| rows.iter().all(claude_list_row)) {
         return Err("Unrecognized Claude Code plugin list output.".into());
     }
     Ok(list)
 }
 
-fn claude_list_row(entry: &serde_json::Value) -> bool {
-    let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else { return false };
+fn claude_list_row(entry: &Value) -> bool {
+    let Some(id) = entry.get("id").and_then(Value::as_str) else { return false };
     if id.ends_with("@builtin") {
         return true;
     }
-    let scope = entry.get("scope").and_then(serde_json::Value::as_str);
-    if !matches!(scope, Some("user" | "project" | "local" | "managed")) {
-        return false;
+    entry["enabled"].is_boolean() && match entry["scope"].as_str() {
+        Some("user" | "managed") => true,
+        Some("project" | "local") => entry["projectPath"].is_string(),
+        _ => false,
     }
-    if !entry.get("enabled").is_some_and(serde_json::Value::is_boolean) {
-        return false;
-    }
-    if matches!(scope, Some("project" | "local")) && entry.get("projectPath").and_then(serde_json::Value::as_str).is_none() {
-        return false;
-    }
-    true
 }
 
-fn last_result(stdout: &str) -> Result<Option<serde_json::Value>, String> {
+fn last_result(stdout: &str) -> Result<Option<Value>, String> {
     let Some(line) = stdout.lines().rev().map(str::trim).find(|line| line.starts_with('{')) else {
         return Ok(None);
     };
     serde_json::from_str(line).map(Some).map_err(|err| format!("Claude Code's result line is unreadable JSON: {err}"))
 }
 
-fn claude_is_match(entry: &serde_json::Value, id: &str, scope: &str, cwd: &Path) -> bool {
-    entry.get("id").and_then(serde_json::Value::as_str) == Some(id)
-        && entry.get("scope").and_then(serde_json::Value::as_str) == Some(scope)
+fn claude_is_match(entry: &Value, id: &str, scope: &str, cwd: &Path) -> bool {
+    entry.get("id").and_then(Value::as_str) == Some(id)
+        && entry.get("scope").and_then(Value::as_str) == Some(scope)
         && (!matches!(scope, "project" | "local") || claude_project(entry, cwd))
 }
 
-fn claude_project(entry: &serde_json::Value, cwd: &Path) -> bool {
-    let Some(project) = entry.get("projectPath").and_then(serde_json::Value::as_str) else { return false };
+fn claude_project(entry: &Value, cwd: &Path) -> bool {
+    let Some(project) = entry.get("projectPath").and_then(Value::as_str) else { return false };
     let project = Path::new(project);
     omgui_exec::paths::canonicalize(project).unwrap_or_else(|_| project.to_owned()) == cwd
 }
 
-fn claude_entry<'a>(list: &'a serde_json::Value, id: &str, scope: &str, cwd: &Path) -> Result<Option<&'a serde_json::Value>, String> {
+fn claude_entry<'a>(list: &'a Value, id: &str, scope: &str, cwd: &Path) -> Result<Option<&'a Value>, String> {
     let cwd = omgui_exec::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     let mut matches = list.as_array().into_iter().flatten().filter(|entry| claude_is_match(entry, id, scope, &cwd));
     let Some(first) = matches.next() else { return Ok(None) };
@@ -928,20 +748,15 @@ fn claude_entry<'a>(list: &'a serde_json::Value, id: &str, scope: &str, cwd: &Pa
     Ok(Some(first))
 }
 
-fn install_owned(entry: &serde_json::Value) -> String {
+fn install_owned(entry: &Value) -> String {
     const FIELDS: [&str; 7] = ["id", "scope", "version", "installPath", "installedAt", "lastUpdated", "projectPath"];
-    let mut fields: Vec<String> = FIELDS
-        .iter()
-        .map(|key| format!("{key}={}", entry.get(*key).map_or_else(|| "null".into(), |value| value.to_string())))
-        .collect();
-    fields.sort();
-    fields.join("\u{1f}")
+    FIELDS.map(|key| entry[key].to_string()).join("\u{1f}")
 }
 
-fn claude_other_scopes(list: &serde_json::Value, id: &str, scope: &str, cwd: &Path) -> Vec<String> {
+fn claude_other_scopes(list: &Value, id: &str, scope: &str, cwd: &Path) -> Vec<String> {
     let cwd = omgui_exec::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     let mut rows: Vec<String> = list.as_array().into_iter().flatten().filter(|entry| {
-        entry.get("id").and_then(serde_json::Value::as_str) == Some(id) && !claude_is_match(entry, id, scope, &cwd)
+        entry.get("id").and_then(Value::as_str) == Some(id) && !claude_is_match(entry, id, scope, &cwd)
     }).map(install_owned).collect();
     rows.sort();
     rows
@@ -964,6 +779,7 @@ fn first_output(stdout: &str, stderr: &str) -> String {
     if line.is_empty() { first_line(stderr) } else { line }
 }
 
+#[derive(Default)]
 struct Executed {
     code: Option<i32>,
     stdout: String,
@@ -987,15 +803,7 @@ async fn execute(program: &Path, args: &[String], cwd: &Path, timeout: Duration)
 async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Duration, agy: bool) -> Executed {
     let mut child = match spawn_child(program, args, cwd, agy) {
         Ok(child) => child,
-        Err(err) => return Executed {
-            code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-            timed_out: false,
-            error: Some(err.to_string()),
-        },
+        Err(err) => return Executed { error: Some(err.to_string()), ..Executed::default() },
     };
     let (mut stdout, mut stderr) = take_output(&mut child);
     let collected = tokio::time::timeout(timeout, async {
@@ -1018,19 +826,12 @@ async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Du
         }
         Err(_) => {
             kill_tree(&mut child).await;
-            Executed {
-                code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                stdout_truncated: false,
-                stderr_truncated: false,
-                timed_out: true,
-                error: None,
-            }
+            Executed { timed_out: true, ..Executed::default() }
         }
     }
 }
 
+#[derive(Default)]
 struct Captured {
     text: String,
     truncated: bool,
@@ -1039,7 +840,7 @@ struct Captured {
 
 async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Captured {
     use tokio::io::AsyncReadExt;
-    let Some(mut pipe) = pipe else { return Captured { text: String::new(), truncated: false, error: None } };
+    let Some(mut pipe) = pipe else { return Captured::default() };
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;

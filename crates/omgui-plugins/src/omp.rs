@@ -130,10 +130,7 @@ fn read_installed(out: &mut Listing, plugins: &Path, fallback_scope: &str) -> Ve
             if fallback_scope == "user" && let Some(path) = &local {
                 installs.push(path.clone());
             }
-            let mut plugin = Plugin::qualified(id.clone(), version, Some(scope));
-            plugin.installed_at(local);
-            plugin.installed = Installed::Yes { enabled: Some(enabled.unwrap_or(true)) };
-            out.rows.push(plugin);
+            out.rows.push(Plugin::installed(id.clone(), version, Some(scope), Some(enabled.unwrap_or(true)), local));
         }
     }
     installs
