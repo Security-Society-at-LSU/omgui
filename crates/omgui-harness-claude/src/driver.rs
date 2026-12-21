@@ -6,13 +6,13 @@ use omgui_rpc::rpc::{Framing, Inbound, Incoming, RpcError, StdioRpc};
 use omgui_codec::native::NativeCodec;
 use async_trait::async_trait;
 use omgui_harness_runtime::{Adapter, HarnessSession, McpApp, McpAppPermission, PreparedRewindFork, SessionConfig, VerifiedRewindCheckpoint, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, ModelSwitch, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
+use omgui_harness_api::{Answer, Availability, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, McpAuthChallenge, McpAuthStatus, ModelSelection, Prompt, RecoveredInput, RewindBinding, RewindOutcome, RewindReceipt, RewindRecorder, SessionEvent, SessionOption, SessionState, SubagentTranscript};
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SCHEMA_VERSION, SessionMode, Value as V, attr};
+use omgui_core_api::{Dom, Draft, ElementKind, JobStatus, MessageStatus, PatchSink, SessionMode, Value as V, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
@@ -493,10 +493,11 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        let caps = Capabilities::builder().schema(SCHEMA_VERSION).model_switch(ModelSwitch::PerTurn);
-        let caps = caps.features(&[Feature::Fork, Feature::RewindInPlace, Feature::Compaction, Feature::Subagents, Feature::SubagentTranscripts, Feature::CancelSubagent, Feature::PlanMode, Feature::McpAuth, Feature::FastMode, Feature::NativeTitles]);
-        let caps = caps.decisions(&[DecisionKind::Approval, DecisionKind::Question, DecisionKind::Plan]).context(&[ContextDelivery::SystemPrompt]);
-        caps.host_tools().mcp_servers().queue_mid_turn().effort().import().export().build()
+        let features = vec![Feature::Fork, Feature::RewindInPlace, Feature::Compaction, Feature::Subagents, Feature::SubagentTranscripts, Feature::CancelSubagent, Feature::PlanMode, Feature::McpAuth, Feature::FastMode, Feature::NativeTitles];
+        Capabilities {
+            context_delivery: vec![ContextDelivery::SystemPrompt], host_tools: true, mcp_servers: true, queue_mid_turn: true, effort: true, import: true, export: true,
+            ..Capabilities::interactive(features, &[DecisionKind::Plan])
+        }
     }
 
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
@@ -671,11 +672,6 @@ impl Framing for ClaudeControl {
         }
         params["subtype"] = method.into();
         json!({"type": "control_request", "request_id": id, "request": params})
-    }
-
-    fn notification(&self, method: &str, mut params: Value) -> Value {
-        params["type"] = method.into();
-        params
     }
 
     fn response(&self, id: Value, _method: &str, result: std::result::Result<Value, RpcError>) -> Value {

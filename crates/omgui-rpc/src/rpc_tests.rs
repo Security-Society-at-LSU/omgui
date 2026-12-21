@@ -13,7 +13,6 @@ struct TestFraming;
 
 impl Framing for TestFraming {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json { json!({ "id": id, "method": method, "params": params }) }
-    fn notification(&self, _: &str, _: Json) -> Json { unreachable!() }
     fn response(&self, id: Json, _: &str, result: Result<Json>) -> Json {
         json!({ "id": id, "result": result.unwrap() })
     }
@@ -283,7 +282,6 @@ struct PausedReply {
 
 impl Framing for PausedReply {
     fn request(&self, _: &Json, _: &str, _: Json) -> Json { unreachable!() }
-    fn notification(&self, _: &str, _: Json) -> Json { unreachable!() }
 
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json {
         if result.as_ref().is_ok_and(|value| value == "original") {

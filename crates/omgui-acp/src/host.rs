@@ -1,7 +1,7 @@
 use omgui_rpc::rpc::RpcError;
 use omgui_rpc::proc::TailBuffer;
 use omgui_util_api::LockExt;
-use crate::platform::{exit_signal, reap_terminal, spawn_terminal};
+use crate::platform::{exit_signal, spawn_terminal};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value as Json, json};
@@ -170,7 +170,7 @@ impl Host {
         let (exit_tx, exit) = watch::channel(None);
         let (kill, killed) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let status = reap_terminal(child, killed).await;
+            let status = omgui_rpc::platform::reap(child, killed).await;
             for reader in readers.into_iter().flatten() {
                 let _ = reader.await;
             }

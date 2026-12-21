@@ -62,7 +62,7 @@ fn boards(app: &Application) -> Boards {
 
 fn omp_app(dir: &Path) -> (Application, ScriptedAdapter) {
     let app = application(dir);
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     add_omp(&app, adapter.clone());
     (app, adapter)
 }
@@ -120,7 +120,7 @@ fn start_turn(writer: &SessionWriter) -> NodeId {
 }
 
 async fn delegate(app: &Application, root: &str) -> (String, ScriptedAdapter) {
-    let child = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().queue_mid_turn().build())
+    let child = ScriptedAdapter::new("omp").capabilities(Capabilities { queue_mid_turn: true, ..Capabilities::host_tools() })
         .with_delegation_access(&[AccessLevel::ReadOnly]);
     add_omp(app, child.clone());
     let args = json!({"harness":"omp", "role":"reviewer", "title":"Design review", "task":"Review the proposal", "request_id":"review"});
@@ -150,7 +150,7 @@ struct RejectedLaunch {
 impl Adapter for RejectedLaunch {
     fn harness(&self) -> &'static str { "omp" }
     async fn availability(&self) -> Availability { Availability::ready(None, None) }
-    fn capabilities(&self) -> Capabilities { Capabilities::builder().host_tools().build() }
+    fn capabilities(&self) -> Capabilities { Capabilities::host_tools() }
     fn delegation_access(&self) -> &'static [AccessLevel] { &[AccessLevel::ReadOnly] }
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         omgui_harness_runtime::insert_root(&omgui_core_api::writer::DomWriter::new(&*sink), self.harness(), &config)?;
@@ -309,7 +309,7 @@ async fn mention_steers_busy_lead() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
     let lead = ScriptedAdapter::new("omp")
-        .capabilities(Capabilities::builder().host_tools().queue_mid_turn().build());
+        .capabilities(Capabilities { queue_mid_turn: true, ..Capabilities::host_tools() });
     add_omp(&app, lead.clone());
     session(&app, LEAD, "jammin").await;
     let (child, _) = delegate(&app, LEAD).await;
@@ -339,7 +339,7 @@ async fn mcp_call(manager: &Manager, name: &'static str, args: Json) -> String {
 async fn claude_uses_its_authenticated_loa_board_tools() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().mcp_servers().build());
+    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities { mcp_servers: true, ..Capabilities::host_tools() });
     app.register_adapter(Arc::new(claude.clone()), &[]);
     app.ensure_interop_host().await.unwrap();
     app.start("claude", SessionConfig { session_id: LEAD.into(), cwd: dir.path().into(), ..Default::default() }).await.unwrap();
@@ -394,7 +394,7 @@ impl Adapter for ApprovalTool {
 
 async fn approval_jam(dir: &Path, tool: &'static str) -> Application {
     let app = application(dir);
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     add_omp(&app, ApprovalTool(adapter, tool));
     session(&app, LEAD, "jammin").await;
     app
@@ -518,7 +518,7 @@ impl Adapter for WrappedApproval {
 async fn jam_permissions_never_auto_approve_wrapped_acp_tool_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     add_omp(&app, WrappedApproval(adapter));
     session(&app, LEAD, "jammin").await;
     permissions(&app, LEAD, "tools");

@@ -1,6 +1,7 @@
 use omgui_exec::exec::{StderrTail, retry_busy};
 use std::{io, process::Stdio};
-use tokio::{process::{Child, ChildStdin, ChildStdout, Command}, sync::oneshot};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExitCause {
     Other,
@@ -34,17 +35,6 @@ pub fn spawn(cmd: &mut omgui_workload::Tracked) -> io::Result<Child> {
 }
 
 pub use crate::platform::process::{RpcChild, spawn_filtered as spawn_piped_filtered};
-
-pub async fn reap(mut child: Child, kill: Option<oneshot::Receiver<()>>) -> Option<std::process::ExitStatus> {
-    if let Some(kill) = kill {
-        tokio::select! {
-            status = child.wait() => return status.ok(),
-            _ = kill => {}
-        }
-    }
-    let _ = child.kill().await;
-    child.wait().await.ok()
-}
 
 #[derive(Debug, Default)]
 pub struct TailBuffer {

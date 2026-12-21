@@ -21,7 +21,7 @@ use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_tools::interop_tool;
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, ElementKind, JobKind, JobStatus, PatchSink, SCHEMA_VERSION, Value, attr};
+use omgui_core_api::{Dom, ElementKind, JobKind, JobStatus, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
@@ -907,9 +907,11 @@ impl Adapter for OmpAdapter {
     fn capabilities(&self) -> Capabilities {
         let mut features = vec![Feature::Rewind, Feature::Compaction, Feature::ClearContext, Feature::CancelSubagent, Feature::SessionOptions, Feature::Shell, Feature::Subagents, Feature::SubagentMessages, Feature::OmpTools, Feature::AdvisorRules, Feature::RewindInPlace, Feature::SessionExtras, Feature::LiveVoice];
         if self.plugin_dirs.load(Ordering::Acquire) { features.push(Feature::McpPluginDirs); }
-        let decisions = [DecisionKind::Approval, DecisionKind::Question, DecisionKind::Plan, DecisionKind::Form];
-        let builder = Capabilities::builder().schema(SCHEMA_VERSION).features(&features).model_switch(ModelSwitch::PerCall).decisions(&decisions);
-        builder.context(&[ContextDelivery::SystemPrompt]).host_tools().sandbox_only().queue_mid_turn().effort().import().export().build()
+        Capabilities {
+            model_switch: ModelSwitch::PerCall, context_delivery: vec![ContextDelivery::SystemPrompt],
+            host_tools: true, sandbox_only: true, queue_mid_turn: true, effort: true, import: true, export: true,
+            ..Capabilities::interactive(features, &[DecisionKind::Plan, DecisionKind::Form])
+        }
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {

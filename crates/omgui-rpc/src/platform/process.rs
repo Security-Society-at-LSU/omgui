@@ -16,6 +16,16 @@ pub fn take_output(child: &mut ManagedChild) -> (Option<tokio::process::ChildStd
     (child.stdout().take(), child.stderr().take())
 }
 
+pub async fn reap(mut child: ManagedChild, killed: tokio::sync::oneshot::Receiver<()>) -> Option<ExitStatus> {
+    tokio::select! {
+        status = child.inner_mut().wait() => status,
+        _ = killed => {
+            let _ = child.start_kill();
+            child.inner_mut().wait().await
+        }
+    }.ok()
+}
+
 pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
     #[cfg(unix)]
     let guardian = group_guardian(cmd.command_mut())?;

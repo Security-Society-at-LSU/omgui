@@ -364,32 +364,30 @@ impl<M: Send + 'static> EngineAdapter<M> {
         self.dialect.support.is_some() || self.hooks.is_some()
     }
 
-    async fn open(&self, config: &SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
+    async fn open(&self, mut config: SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
         let dialect = self.dialect;
         if let Some(level) = config.delegated_access {
             match self.delegation.locked().as_ref() {
-                Some((_, Some(support))) => qualification::admit(support, config, level).map(drop)?,
+                Some((_, Some(support))) => qualification::admit(support, &config, level).map(drop)?,
                 _ if dialect.qualify.is_none() => return fail(Errc::Unsupported, "target_access_unsupported"),
                 Some((Qualification::Unavailable(reason), _)) => return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
                 _ => (),
             }
         }
-        let program = config.executable.as_ref().unwrap_or(&self.program);
-        let fallback = config.executable.is_none().then(|| SessionConfig { executable: Some(program.clone()), ..config.clone() });
-        let effective = fallback.as_ref().unwrap_or(config);
-        let mut cmd = omgui_rpc::proc::session_command(program, &config.cwd, &config.env);
+        let program = config.executable.get_or_insert_with(|| self.program.clone()).clone();
+        let mut cmd = omgui_rpc::proc::session_command(&program, &config.cwd, &config.env);
         cmd.args(&self.args);
         let guard = self.guard.as_ref().filter(|_| !matches!(start, Start::Probe)).map(|guard| guard.child());
         if let Some(guard) = &guard {
             guard.before_launch().await?;
         }
-        (dialect.launch)(&mut cmd, effective, start)?;
-        if let (Some(_), Some(hooks)) = (effective.delegated_access, self.hooks) {
-            hooks.launch(program, &mut cmd, effective)?;
+        (dialect.launch)(&mut cmd, &config, start)?;
+        if let (Some(_), Some(hooks)) = (config.delegated_access, self.hooks) {
+            hooks.launch(&program, &mut cmd, &config)?;
         }
         let mut mapper = match start {
-            Start::Resume(dom) | Start::Fork(dom) => (dialect.resume_mapper)(dom, config)?,
-            Start::Probe | Start::New => (dialect.new_mapper)(insert_root(&DomWriter::new(&*sink), dialect.harness, config)?, config)?,
+            Start::Resume(dom) | Start::Fork(dom) => (dialect.resume_mapper)(dom, &config)?,
+            Start::Probe | Start::New => (dialect.new_mapper)(insert_root(&DomWriter::new(&*sink), dialect.harness, &config)?, &config)?,
         };
         let state = watch::Sender::new((dialect.ledger)(&mut mapper).state());
         let owner = if matches!(start, Start::Probe) { Owner::Job(format!("{} availability", dialect.harness)) } else { Owner::Session(config.session_id.clone()) };
@@ -397,10 +395,10 @@ impl<M: Send + 'static> EngineAdapter<M> {
         let cmd = track_tokio(cmd, owner).map_err(|error| spawn_error(RpcError::Io(error)))?;
         let (link, shared) = StdioRpc::spawn_bound(cmd, dialect.framing, |writer| Arc::new(Shared {
             dialect, mapper: Mutex::new(mapper), sink, state, writer, closing: AtomicBool::new(false), guard,
-            delegation: self.delegation.clone(), hooks: self.hooks, executable: program.clone(),
+            delegation: self.delegation.clone(), hooks: self.hooks, executable: program,
         })).map_err(spawn_error)?;
         let engine = Engine { shared, link };
-        let answer = (dialect.setup)(&engine, effective, start).await;
+        let answer = (dialect.setup)(&engine, &config, start).await;
         if answer.is_err() {
             let _ = engine.shutdown().await;
         } else if let Some(guard) = &engine.shared.guard {
@@ -414,7 +412,7 @@ impl<M: Send + 'static> EngineAdapter<M> {
         refuse_sandbox_launch(harness, &config)?;
         let previous = start.native();
         ensure!(matches!(start, Start::New | Start::Probe) || previous.is_some(), Errc::Corrupt, "the {harness} session has no native session id");
-        let (engine, native) = self.open(&config, &start, sink).await?;
+        let (engine, native) = self.open(config, &start, sink).await?;
         *self.learned.locked() = Some(engine.with(|m, w| {
             if let Some(native) = native.filter(|native| Some(native.as_str()) != previous) {
                 w.set((self.dialect.ledger)(m).session, attr::NATIVE_ID, native)?;
@@ -442,10 +440,10 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let config = SessionConfig { cwd, executable: found.executable.clone(), session_id: "availability-probe".into(), ..SessionConfig::default() };
         let probe = async {
-            let (engine, answer) = self.open(&config, &Start::Probe, Arc::new(MemorySink::new())).await?;
+            let (engine, answer) = self.open(config, &Start::Probe, Arc::new(MemorySink::new())).await?;
             engine.shutdown().await.map(|()| answer)
         };
-        let shown = config.executable.as_ref().unwrap_or(&self.program).display();
+        let shown = found.executable.as_ref().unwrap_or(&self.program).display();
         let (status, reason) = match tokio::time::timeout(Availability::PROBE_TIMEOUT, probe).await {
             Ok(Ok(detail)) if matches!(self.dialect.probe, Probe::Handshake) => return Availability { detail, ..found },
             Ok(Ok(_)) => return found,

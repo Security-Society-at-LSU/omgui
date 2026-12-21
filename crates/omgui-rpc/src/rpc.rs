@@ -117,7 +117,6 @@ pub enum Incoming {
 
 pub trait Framing: Send + Sync + 'static {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json;
-    fn notification(&self, method: &str, params: Json) -> Json;
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json;
     fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming>;
     fn trace_frame(&self, _frame: &Json) -> bool { true }
@@ -126,7 +125,6 @@ pub trait Framing: Send + Sync + 'static {
 
 impl Framing for &'static dyn Framing {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json { (**self).request(id, method, params) }
-    fn notification(&self, method: &str, params: Json) -> Json { (**self).notification(method, params) }
     fn response(&self, id: Json, method: &str, result: Result<Json>) -> Json { (**self).response(id, method, result) }
     fn classify(&self, msg: Json, is_pending: &dyn Fn(&str) -> bool) -> Option<Incoming> { (**self).classify(msg, is_pending) }
     fn trace_frame(&self, frame: &Json) -> bool { (**self).trace_frame(frame) }
@@ -153,13 +151,10 @@ pub fn id_key(id: &Json) -> String {
     id.as_str().map_or_else(|| id.to_string(), str::to_owned)
 }
 
-pub fn v1_command(id: Option<&Json>, method: &str, params: Json) -> Json {
+pub fn v1_command(id: &Json, method: &str, params: Json) -> Json {
     let mut frame = if let Json::Object(map) = params { map } else { serde_json::Map::new() };
     frame.entry("type").or_insert_with(|| method.into());
-    match id {
-        Some(id) => frame.insert("id".to_owned(), id.clone()),
-        None => frame.remove("id"),
-    };
+    frame.insert("id".to_owned(), id.clone());
     Json::Object(frame)
 }
 
@@ -482,10 +477,6 @@ impl StdioRpc {
 
     pub fn begin_request_as(&self, id: Json, method: &str, params: Json) -> Result<impl Future<Output = Result<Json>> + use<>> {
         self.core.begin_request_as(id, method, params)
-    }
-
-    pub fn notify(&self, method: &str, params: Json) -> Result<()> {
-        self.send(&self.core.framing.notification(method, params))
     }
 
     pub fn send(&self, frame: &Json) -> Result<()> {

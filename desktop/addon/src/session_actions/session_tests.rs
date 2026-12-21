@@ -51,7 +51,7 @@ async fn selected_harness_and_model_survive_reopening_the_session() {
     with_workspace(async |dir| {
         let app = desktop(dir).await;
         let adapter = ScriptedAdapter::new("codex")
-            .capabilities(Capabilities::builder().model_switch(ModelSwitch::PerTurn).build())
+            .capabilities(Capabilities { model_switch: ModelSwitch::PerTurn, ..Default::default() })
             .models(&[("local/model", &[])]);
         app.register_adapter(Arc::new(adapter.clone()), &[]);
         harnesses_set_default(dir.into(), "codex".into()).await.unwrap();

@@ -12,4 +12,4 @@ pub const PATH_OPENER: &str = if cfg!(target_os = "macos") { "open" } else if cf
 
 pub const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
-pub use process::{ManagedChild, take_output};
+pub use process::{ManagedChild, reap, take_output};

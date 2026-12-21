@@ -12,13 +12,12 @@ use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::qualification::Os;
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, qualification, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, ModelSwitch, Prompt, SessionState, unsupported};
+use omgui_harness_api::{Answer, Availability, AvailabilityStatus, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{Dom, Draft, PatchSink, SCHEMA_VERSION, SessionMode, attr};
+use omgui_core_api::{Dom, Draft, PatchSink, SessionMode, attr};
 use omgui_exec::exec;
 use omgui_core_api::NodeId;
-use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use mapper::{Event, Mapper};
@@ -287,16 +286,10 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::builder()
-            .schema(SCHEMA_VERSION)
-            .features(&[Feature::Fork, Feature::Rewind, Feature::Compaction, Feature::Subagents, Feature::PlanMode])
-            .model_switch(ModelSwitch::PerTurn)
-            .decisions(&[DecisionKind::Approval, DecisionKind::Question])
-            .context(&[ContextDelivery::SystemPrompt])
-            .mcp_servers()
-            .import()
-            .export()
-            .build()
+        Capabilities {
+            context_delivery: vec![ContextDelivery::SystemPrompt], mcp_servers: true, import: true, export: true,
+            ..Capabilities::interactive(vec![Feature::Fork, Feature::Rewind, Feature::Compaction, Feature::Subagents, Feature::PlanMode], &[])
+        }
     }
 
     fn can_be_delegation_target(&self) -> bool {

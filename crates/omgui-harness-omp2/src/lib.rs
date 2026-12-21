@@ -6,9 +6,9 @@ pub use mapper::Omp2Mapper;
 
 use omgui_engine::{Cmd, Dialect, Engine, Frame, Probe, Start};
 use omgui_rpc::rpc::{Framing, Incoming, RpcError, id_key, v1_command, v1_result};
-use omgui_harness_api::{Capabilities, DeliveryError, Feature, HarnessModel, ModelSwitch, Prompt, unsupported};
+use omgui_harness_api::{Capabilities, DeliveryError, Feature, HarnessModel, Prompt, unsupported};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{DecisionKind, SCHEMA_VERSION, SessionMode, TurnStatus};
+use omgui_core_api::{SessionMode, TurnStatus};
 use omgui_util_api::error::{Errc, Result, err};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -22,11 +22,7 @@ struct Frames;
 
 impl Framing for Frames {
     fn request(&self, id: &Json, method: &str, params: Json) -> Json {
-        v1_command(Some(id), method, params)
-    }
-
-    fn notification(&self, method: &str, params: Json) -> Json {
-        v1_command(None, method, params)
+        v1_command(id, method, params)
     }
 
     fn response(&self, _: Json, _: &str, result: Result<Json, RpcError>) -> Json {
@@ -44,11 +40,10 @@ impl Framing for Frames {
 pub static DIALECT: Dialect<Omp2Mapper> = Dialect {
     harness: HARNESS,
     framing: &Frames,
-    caps: |_| Capabilities::builder().schema(SCHEMA_VERSION)
-        .features(&[Feature::Compaction, Feature::Subagents, Feature::OmpTools, Feature::AdvisorRules])
-        .model_switch(ModelSwitch::PerTurn)
-        .decisions(&[DecisionKind::Approval, DecisionKind::Question])
-        .effort().build(),
+    caps: |_| Capabilities {
+        effort: true,
+        ..Capabilities::interactive(vec![Feature::Compaction, Feature::Subagents, Feature::OmpTools, Feature::AdvisorRules], &[])
+    },
     launch,
     setup: |e, _, _| Box::pin(async move {
         e.request("set_dom_subscription", json!({ "enabled": true })).await.map_err(|error| match error.code {

@@ -123,9 +123,9 @@ async fn explicit_reads_leave_only_unclaimed_results_for_automatic_delivery() {
 async fn acp_mcp_wrapper_call_starts_the_delegation() {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(parent), &["always-ask"]);
-    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build())
+    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]);
     app.register_adapter(Arc::new(target), &[]);
     app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
@@ -148,9 +148,9 @@ async fn acp_mcp_wrapper_call_starts_the_delegation() {
 async fn acp_mcp_wrapper_for_another_server_does_not_start_a_delegation() {
     let dir = tempfile::tempdir().unwrap();
     let app = crate::Application::open_local(dir.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
-    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(parent), &["always-ask"]);
-    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build())
+    let target = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]);
     app.register_adapter(Arc::new(target), &[]);
     app.start("omp", SessionConfig { session_id: "parent".into(), cwd: dir.path().into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();

@@ -30,7 +30,7 @@ fn running_call(app: &Application, session: &str, tool: &str, args: &serde_json:
 async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_question() {
     let directory = tempfile::tempdir().unwrap();
     let app = application(directory.path());
-    let child_adapter = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build())
+    let child_adapter = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question()
         .with_launch_review(vec![LaunchReviewFile { level: 0, path: "startup.md".into(), content: "Review me".into() }]);
     app.register_adapter(Arc::new(child_adapter.clone()), &[]);
@@ -67,7 +67,7 @@ async fn native_callers_require_opt_in_and_cannot_grant_more_than_their_mode() {
 
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let tools = Capabilities::builder().host_tools().build();
+    let tools = Capabilities::host_tools();
     let target = ScriptedAdapter::new("omp").with_delegation_access(&AccessLevel::ALL);
     app.register_adapter(Arc::new(target.clone()), &["always-ask"]);
     for (harness, modes) in [
@@ -171,7 +171,7 @@ async fn native_targets_require_opt_in_and_only_full_receives_session_tools() {
         app.ensure_interop_host().await.unwrap();
         let levels: &'static [AccessLevel] = if harness == "codex" { &[ReadOnly, Ask, Full] } else { &AccessLevel::ALL };
         let target = ScriptedAdapter::new(harness).with_delegation_access(levels)
-            .capabilities(Capabilities::builder().host_tools().mcp_servers().build());
+            .capabilities(Capabilities { mcp_servers: true, ..Capabilities::host_tools() });
         app.register_adapter(Arc::new(target.clone()), &[]);
         start(&app, dir.path(), "ask").await;
         let args = |grant: AccessLevel| json!({"harness":harness, "task":"Inspect a file", "access":grant.as_str()});
@@ -231,7 +231,7 @@ async fn native_caller_lineage_and_plan_override_the_mode() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
     for (harness, mode) in [("antigravity", "auto"), ("claude-code", "bypassPermissions"), ("codex", "full")] {
-        let fixture = ScriptedAdapter::new(harness).capabilities(Capabilities::builder().host_tools().build());
+        let fixture = ScriptedAdapter::new(harness).capabilities(Capabilities::host_tools());
         app.register_adapter(Arc::new(fixture), &[]);
         app.config().edit(|config| {
             config.interop.allow(harness, true, true);
@@ -311,9 +311,9 @@ esac
 async fn subagent_mcp_is_caller_scoped_and_attributes_same_harness_work() {
     let directory = tempfile::tempdir().unwrap();
     let app = application(directory.path());
-    let omp = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().mcp_servers().build())
+    let omp = ScriptedAdapter::new("omp").capabilities(Capabilities::mcp_servers())
         .with_delegation_access(&[AccessLevel::ReadOnly]);
-    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().mcp_servers().build())
+    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::mcp_servers())
         .with_delegation_access(&[AccessLevel::ReadOnly]);
     app.register_adapter(Arc::new(omp.clone()), &[]);
     app.register_adapter(Arc::new(claude.clone()), &[]);
@@ -373,7 +373,7 @@ async fn subagent_mcp_is_caller_scoped_and_attributes_same_harness_work() {
 async fn disabled_project_tools_are_hidden_and_denied_at_discovery_and_invocation() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().mcp_servers().build());
+    let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::mcp_servers());
     app.register_adapter(Arc::new(claude.clone()), &[]);
     app.config().edit(|config| {
         let project = config.projects.entry("restricted".into()).or_default();
@@ -407,14 +407,14 @@ async fn disabled_project_tools_are_hidden_and_denied_at_discovery_and_invocatio
 async fn prepared_host_tools_filter_disabled_names_and_recheck_at_invocation() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let omp = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let omp = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(omp), &["always-ask"]);
     app.config().edit(|config| {
         let project = config.projects.entry("restricted".into()).or_default();
         project.disabled_mcp_tools.entry("loa".into()).or_default().insert("delegate".into());
     }).unwrap();
     let mut config = SessionConfig { session_id: "host".into(), cwd: dir.path().into(), project: Some("restricted".into()), ..Default::default() };
-    app.prepare_interop_config("omp", &Capabilities::builder().host_tools().build(), &mut config, None);
+    app.prepare_interop_config("omp", &Capabilities::host_tools(), &mut config, None);
     assert!(config.host_tools.iter().any(|tool| tool.name == "session_info"));
     assert!(!config.host_tools.iter().any(|tool| tool.name == "delegate"));
     let tool = config.host_tools.iter().find(|tool| tool.name == "session_info").unwrap();
@@ -430,7 +430,7 @@ async fn prepared_host_tools_filter_disabled_names_and_recheck_at_invocation() {
 async fn waiting_mcp_child_holds_a_slot_can_ask_and_releases_it_when_stopped() {
     let directory = tempfile::tempdir().unwrap();
     let app = application(directory.path());
-    let adapter = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().mcp_servers().build())
+    let adapter = ScriptedAdapter::new("claude").capabilities(Capabilities::mcp_servers())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question();
     app.register_adapter(Arc::new(adapter.clone()), &[]);
     app.config().edit(|config| config.interop.max_children = 1).unwrap();
@@ -481,7 +481,7 @@ async fn waiting_mcp_child_holds_a_slot_can_ask_and_releases_it_when_stopped() {
 async fn nested_antigravity_worker_keeps_omp_policy_folder_but_not_native_read_provenance() {
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
-    let tools = Capabilities::builder().host_tools().build();
+    let tools = Capabilities::host_tools();
     let omp = ScriptedAdapter::new("omp").capabilities(tools.clone()).with_delegation_access(&AccessLevel::ALL);
     app.register_adapter(Arc::new(omp), &["always-ask"]);
     let agy = ScriptedAdapter::new("antigravity").capabilities(tools.clone()).with_delegation_access(&AccessLevel::ALL);
@@ -625,7 +625,7 @@ async fn target_only_opencode_candidate_admits_targets_but_restricts_caller_inje
 async fn subagent_host_tools_require_a_registered_non_omp_caller_and_matching_call() {
     let directory = tempfile::tempdir().unwrap();
     let app = application(directory.path());
-    let adapter = ScriptedAdapter::new("claude").capabilities(Capabilities::builder().host_tools().build())
+    let adapter = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]);
     app.register_adapter(Arc::new(adapter.clone()), &[]);
     start(&app, directory.path(), "omp-parent").await;
@@ -691,7 +691,7 @@ async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() 
     let dir = tempfile::tempdir().unwrap();
     let app = application(dir.path());
     let target = ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())
-        .capabilities(Capabilities::builder().host_tools().build());
+        .capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(target.clone()), &[]);
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
     start(&app, dir.path(), "parent").await;

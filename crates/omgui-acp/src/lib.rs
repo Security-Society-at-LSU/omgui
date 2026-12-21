@@ -98,8 +98,10 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
 };
 
 fn caps(m: Option<&AcpMapper>) -> Capabilities {
-    let builder = Capabilities::builder().schema(SCHEMA_VERSION).decisions(&[DecisionKind::Approval]);
-    let mut caps = builder.context(&[ContextDelivery::McpResource]).mcp_servers().build();
+    let mut caps = Capabilities {
+        schema_version: SCHEMA_VERSION, decisions: vec![DecisionKind::Approval],
+        context_delivery: vec![ContextDelivery::McpResource], ..Capabilities::mcp_servers()
+    };
     if m.is_some_and(|m| m.initial_mode.is_some() && m.modes.iter().any(|mode| mode == "plan")) {
         caps.features.push(Feature::PlanMode);
     }

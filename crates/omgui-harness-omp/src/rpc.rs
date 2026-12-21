@@ -795,7 +795,7 @@ impl RpcClient {
     pub(super) fn send_prompt_as(&self, id: &str, message: String, images: Vec<ImageContent>, streaming_behavior: Option<&'static str>) -> Result<()> {
         let frame = serde_json::to_value(Command::Prompt { message, images, streaming_behavior })?;
         self.begin_work();
-        self.inner.rpc.send(&rpc::v1_command(Some(&json!(id)), "prompt", frame))
+        self.inner.rpc.send(&rpc::v1_command(&json!(id), "prompt", frame))
     }
 
     pub async fn request_as<T: DeserializeOwned>(&self, id: String, command: Command) -> Result<T> {
@@ -900,11 +900,7 @@ impl Chunks {
 
 impl Framing for OmpFrames {
     fn request(&self, id: &Value, method: &str, params: Value) -> Value {
-        rpc::v1_command(Some(id), method, params)
-    }
-
-    fn notification(&self, method: &str, params: Value) -> Value {
-        rpc::v1_command(None, method, params)
+        rpc::v1_command(id, method, params)
     }
 
     fn response(&self, id: Value, method: &str, result: Result<Value>) -> Value {

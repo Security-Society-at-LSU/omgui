@@ -26,12 +26,6 @@ impl Framing for JsonRpc2 {
         self.frame(frame)
     }
 
-    fn notification(&self, method: &str, params: Json) -> Json {
-        let mut frame = json!({ "method": method });
-        if !params.is_null() { frame["params"] = params; }
-        self.frame(frame)
-    }
-
     fn response(&self, id: Json, _method: &str, result: Result<Json, RpcError>) -> Json {
         let mut frame = json!({});
         frame["id"] = id;

@@ -1157,7 +1157,7 @@ async fn approve_plan(app: &Application, session: &str, review: NodeId) {
 fn plan_application() -> (TempDir, Application, ScriptedAdapter) {
     let data = tempfile::tempdir().unwrap();
     let app = Application::open_local(data.path().to_owned(), NodeKey([2; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
     (data, app, adapter)
 }
@@ -1179,8 +1179,8 @@ fn open_plan_steps(app: &Application, id: &str) -> usize {
 
 #[tokio::test]
 async fn omp_interop_probes_before_start_and_resume() {
-    let caps = Capabilities::builder().host_tools().build();
-    let with_plugins = Capabilities::builder().host_tools().features(&[Feature::McpPluginDirs]).build();
+    let caps = Capabilities::host_tools();
+    let with_plugins = Capabilities { features: vec![Feature::McpPluginDirs], ..Capabilities::host_tools() };
     let fresh = || ScriptedAdapter::new("omp").capabilities(caps.clone()).capabilities_after_probe(with_plugins.clone());
     let data = tempfile::tempdir().unwrap();
 
@@ -1238,7 +1238,7 @@ async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
 async fn plan_notice_cannot_be_suppressed_by_send_or_steer() {
     let data = tempfile::tempdir().unwrap();
     let app = Application::open_local(data.path().to_owned(), NodeKey([5; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build()).holding();
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools()).holding();
     app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
     app.start("omp", plan_config(&data, "notice", Some(SessionMode::Plan))).await.unwrap();
     assert!(adapter.seen().configs[0].app_plan);
@@ -1288,7 +1288,7 @@ impl Adapter for FailingPlanResume {
 async fn failed_plan_transition_never_admits_writable_prompt() {
     let data = tempfile::tempdir().unwrap();
     let app = Application::open_local(data.path().to_owned(), NodeKey([6; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     app.register_adapter(Arc::new(FailingPlanResume(adapter)), &["always-ask"]);
     app.start("omp", plan_config(&data, "fail", None)).await.unwrap();
     let error = app.set_mode("fail", SessionMode::Plan).await.unwrap_err();
@@ -1304,7 +1304,7 @@ async fn failed_plan_transition_never_admits_writable_prompt() {
 #[tokio::test]
 async fn resume_rearms_cancelled_plan_review_once() {
     let data = tempfile::tempdir().unwrap();
-    let first = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let first = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     let app = Application::open_local(data.path().to_owned(), NodeKey([7; 32]), "local".into()).unwrap();
     app.register_adapter(Arc::new(first), &["always-ask"]);
     let mut feed = app.subscribe();
@@ -1314,7 +1314,7 @@ async fn resume_rearms_cancelled_plan_review_once() {
     app.shutdown().await.unwrap();
     drop(app);
 
-    let second = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build());
+    let second = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
     let app = Application::open_local(data.path().to_owned(), NodeKey([7; 32]), "local".into()).unwrap();
     app.register_adapter(Arc::new(second), &["always-ask"]);
     let mut feed = app.subscribe();
@@ -1401,7 +1401,7 @@ async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
 async fn plan_approval_is_refused_while_running_or_reviewing() {
     let data = tempfile::tempdir().unwrap();
     let app = Application::open_local(data.path().to_owned(), NodeKey([8; 32]), "local".into()).unwrap();
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build()).holding();
+    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools()).holding();
     app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "busy", Some(SessionMode::Plan))).await.unwrap();
@@ -1426,7 +1426,7 @@ async fn plan_relaunch_refreshes_live_model_and_effort() {
     use omgui_harness_api::workspace::Selection;
     let data = tempfile::tempdir().unwrap();
     let app = Application::open_local(data.path().to_owned(), NodeKey([9; 32]), "local".into()).unwrap();
-    let capabilities = Capabilities::builder().host_tools().model_switch(ModelSwitch::PerCall).build();
+    let capabilities = Capabilities { model_switch: ModelSwitch::PerCall, ..Capabilities::host_tools() };
     let adapter = ScriptedAdapter::new("omp").capabilities(capabilities)
         .models(&[("example/small", &[]), ("example/large", &[])]);
     app.register_adapter(Arc::new(adapter.clone()), &["always-ask"]);

@@ -17,7 +17,7 @@ mod editor_files;
 pub use audio::{AudioCommand, AudioEvent, AudioResponse, AudioRequest, LivePhase, LiveRole};
 pub use availability::{Availability, AvailabilityStatus};
 pub use editor_files::DraftAttachments;
-pub use capabilities::{Capabilities, CapsBuilder, ContextDelivery, Feature, ModelSwitch};
+pub use capabilities::{Capabilities, ContextDelivery, Feature, ModelSwitch};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::{Dom, Node, NodeId, TodoState, attr};
 use omgui_util_api::error::{Errc, Error, Result, err};

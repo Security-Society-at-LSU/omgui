@@ -12,12 +12,12 @@ use omgui_rpc::jsonrpc::JsonRpc2;
 use omgui_codec::native::NativeCodec;
 use async_trait::async_trait;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig, refuse_sandbox_launch};
-use omgui_harness_api::{Answer, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, ModelSwitch, Prompt, SessionState, unsupported};
+use omgui_harness_api::{Answer, Capabilities, ContextDelivery, DeliveryError, Feature, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
 use omgui_account_api::McpTransport;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{Dom, ElementKind, MessageStatus, PatchSink, Role, SCHEMA_VERSION, SessionMode, attr};
+use omgui_core_api::{Dom, ElementKind, MessageStatus, PatchSink, Role, SessionMode, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
@@ -101,18 +101,10 @@ impl Adapter for CodexAdapter {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::builder()
-            .schema(SCHEMA_VERSION)
-            .features(&[Feature::Fork, Feature::Compaction, Feature::Subagents, Feature::PlanMode])
-            .model_switch(ModelSwitch::PerTurn)
-            .decisions(&[DecisionKind::Approval, DecisionKind::Question, DecisionKind::Form])
-            .context(&[ContextDelivery::SystemPrompt])
-            .host_tools()
-            .mcp_servers()
-            .effort()
-            .import()
-            .export()
-            .build()
+        Capabilities {
+            context_delivery: vec![ContextDelivery::SystemPrompt], host_tools: true, mcp_servers: true, effort: true, import: true, export: true,
+            ..Capabilities::interactive(vec![Feature::Fork, Feature::Compaction, Feature::Subagents, Feature::PlanMode], &[DecisionKind::Form])
+        }
     }
 
     async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
@@ -405,7 +397,7 @@ impl CodexSession {
                 "capabilities": { "experimentalApi": true },
             });
             rpc.request("initialize", client).await.map_err(|error| startup_error("Codex", "initialize", error))?;
-            rpc.notify("initialized", Json::Null).map_err(|error| startup_error("Codex", "initialized", error))?;
+            rpc.send(&json!({"method": "initialized"})).map_err(|error| startup_error("Codex", "initialized", error))?;
             let id = rpc.next_id();
             shared.approval.locked().open_id = Some(id.to_string());
             let opened = rpc.request_as(id.into(), method, params).await.map_err(|error| startup_error("Codex", method, error))?;

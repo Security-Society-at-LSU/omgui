@@ -1,4 +1,4 @@
-use omgui_core_api::DecisionKind;
+use omgui_core_api::{DecisionKind, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 
 harness_enum!(Feature + Hash + Serialize + Deserialize {
@@ -26,26 +26,14 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    pub fn builder() -> CapsBuilder { CapsBuilder(Self::default()) }
+    pub fn interactive(features: Vec<Feature>, extra: &[DecisionKind]) -> Self {
+        let decisions = [DecisionKind::Approval, DecisionKind::Question].into_iter().chain(extra.iter().copied()).collect();
+        Self { schema_version: SCHEMA_VERSION, model_switch: ModelSwitch::PerTurn, features, decisions, ..Self::default() }
+    }
+
+    pub fn host_tools() -> Self { Self { host_tools: true, ..Self::default() } }
+
+    pub fn mcp_servers() -> Self { Self { mcp_servers: true, ..Self::default() } }
 
     pub fn has(&self, feature: Feature) -> bool { self.features.contains(&feature) }
-}
-
-#[derive(Clone, Debug)]
-pub struct CapsBuilder(Capabilities);
-
-macro_rules! setters {
-    ($($flag:ident),* ; $($set:ident: $field:ident: $ty:ty),* ; $($add:ident: $list:ident: $item:ty),*) => {
-        $(pub fn $flag(mut self) -> Self { self.0.$flag = true; self })*
-        $(pub fn $set(mut self, v: $ty) -> Self { self.0.$field = v; self })*
-        $(pub fn $add(mut self, v: &[$item]) -> Self { self.0.$list.extend_from_slice(v); self })*
-    };
-}
-
-impl CapsBuilder {
-    setters!(host_tools, mcp_servers, sandbox_only, queue_mid_turn, effort, import, export;
-        schema: schema_version: u32, model_switch: model_switch: ModelSwitch;
-        features: features: Feature, decisions: decisions: DecisionKind, context: context_delivery: ContextDelivery);
-
-    pub fn build(self) -> Capabilities { self.0 }
 }

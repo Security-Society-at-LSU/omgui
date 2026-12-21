@@ -740,7 +740,7 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
     let target = case.direction == Direction::Target;
     let (parent_harness, parent_mode) = if case.harness == Harness::Omp { ("claude-code", "bypassPermissions") } else { ("omp", "yolo") };
     let registered = if target {
-        let parent = ScriptedAdapter::new(parent_harness).capabilities(Capabilities::builder().host_tools().build());
+        let parent = ScriptedAdapter::new(parent_harness).capabilities(Capabilities::host_tools());
         app.register_adapter(Arc::new(parent), SCRIPTED_MODES);
         register_real(app, case.harness, exe, &layout.root)
     } else {

@@ -30,7 +30,7 @@ fn test_app(cwd: &Path) -> Application {
 
 async fn application(cwd: &Path, review: bool) -> (Application, ScriptedAdapter) {
     let app = test_app(cwd);
-    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::builder().host_tools().build())
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question();
     app.register_adapter(Arc::new(parent), &["always-ask"]);
     let child = ScriptedAdapter::new("claude").with_delegation_access(&[AccessLevel::ReadOnly]);
@@ -152,7 +152,7 @@ async fn discarded_branches_cannot_replace_a_live_interop_caller() {
     use omgui_harness_api::Feature;
     let dir = tempfile::tempdir().unwrap();
     let app = test_app(dir.path());
-    let caps = Capabilities::builder().host_tools().features(&[Feature::Compaction]).build();
+    let caps = Capabilities { features: vec![Feature::Compaction], ..Capabilities::host_tools() };
     let adapter = ScriptedAdapter::new("omp").capabilities(caps);
     app.register_adapter(Arc::new(adapter.clone()), &["always-ask", "yolo"]);
     let config = |id: &str, mode: &str| SessionConfig {
