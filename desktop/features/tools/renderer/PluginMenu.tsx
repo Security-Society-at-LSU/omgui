@@ -27,8 +27,9 @@ export function PluginMenu({harness, project, onAccounts, onManage}: {
   const {outcome, error} = actions.state;
   const notice = outcome?.ok ? outcome.reload : outcome?.summary;
   const rows = listing.error ? [] : listing.value?.rows.filter(row => row.installed !== 'no');
-  const message = listing.error ? 'Could not load plugins.' : error
-    ?? (listing.value?.notices.length && !busy ? 'Some plugins could not be loaded.' : notice);
+  const warning = listing.error ? 'Could not load plugins.'
+    : listing.value?.notices.length && !busy ? 'Some plugins could not be loaded.' : undefined;
+  const message = [error ?? notice, warning].filter(Boolean).join(' ');
 
   async function toggle(row: PluginRow, kind: 'enable' | 'disable') {
     if (!source || busy) return;
