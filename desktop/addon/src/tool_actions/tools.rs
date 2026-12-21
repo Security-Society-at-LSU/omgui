@@ -98,7 +98,7 @@ pub struct Runtime {
     session_tools: Mutex<HashMap<String, SessionEndpoint>>,
     host_publication: Mutex<HostPublication>,
     omp_tools: Mutex<OmpTools>,
-    sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Vec<ProviderStatus>)>>,
+    sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Arc<[ProviderStatus]>)>>,
     imports: Mutex<Option<(u64, Vec<Found>)>>,
     listings: Mutex<Listings>,
     preview: Mutex<BTreeMap<u64, (Instant, String, Preview)>>,
@@ -258,11 +258,11 @@ impl Runtime {
 
     fn next(&self) -> u64 { self.stamp.fetch_add(1, Ordering::Relaxed) + 1 }
 
-    pub(crate) fn sandbox_statuses(&self, settings: &omgui_settings_api::SandboxSettings) -> Option<Vec<ProviderStatus>> {
+    pub(crate) fn sandbox_statuses(&self, settings: &omgui_settings_api::SandboxSettings) -> Option<Arc<[ProviderStatus]>> {
         self.sandbox.locked().as_ref().filter(|(probed, _)| probed == settings).map(|(_, statuses)| statuses.clone())
     }
 
-    pub(crate) fn set_sandbox_statuses(&self, settings: omgui_settings_api::SandboxSettings, statuses: Vec<ProviderStatus>) {
+    pub(crate) fn set_sandbox_statuses(&self, settings: omgui_settings_api::SandboxSettings, statuses: Arc<[ProviderStatus]>) {
         *self.sandbox.locked() = Some((settings, statuses));
     }
 }
@@ -409,12 +409,12 @@ fn transport_label(transport: &McpTransport) -> String {
     }
 }
 
-fn status(status: &Status) -> (&'static str, Option<String>) {
+fn status(status: Status) -> (&'static str, Option<String>) {
     match status {
         Status::Running => ("running", None),
         Status::Starting => ("starting", None),
         Status::Stopped => ("stopped", None),
-        Status::Error(error) => ("error", Some(error.clone())),
+        Status::Error(error) => ("error", Some(error)),
     }
 }
 
@@ -567,7 +567,7 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
         let servers_error = match &registry {
             Ok(registry) => {
                 servers.extend(registry.manager().view(&omgui_mcp::allow_all).into_iter().map(|view| {
-                    let (status, error) = status(&view.status);
+                    let (status, error) = status(view.status);
                     let name = view.spec.name;
                     ServerRow {
                         surface: view.tools.iter().any(|tool| tool.tool.name.starts_with(SURFACE_TOOL)),
@@ -617,12 +617,15 @@ pub(crate) async fn tools_set_enabled(data_dir: String, project: String, tools: 
     }).await
 }
 
+async fn registry(data_dir: String) -> Result<Arc<Registry>> {
+    let lease = Lease::acquire(data_dir).await?;
+    lease.tools().mcp_registry(lease.data_dir()).await.map_err(Error::from_reason)
+}
+
 #[napi]
 pub(crate) async fn tools_server_action(data_dir: String, name: String, action: String) -> Result<()> {
     omgui_mcp::validate_name(&name).map_err(|e| invalid(e.message))?;
-    let lease = Lease::acquire(data_dir).await?;
-    let registry = lease.tools().mcp_registry(lease.data_dir()).await.map_err(Error::from_reason)?;
-    drop(lease);
+    let registry = registry(data_dir).await?;
     let result = match action.as_str() {
         "start" => registry.set_enabled(&name, true).await,
         "stop" => registry.set_enabled(&name, false).await,
@@ -663,9 +666,7 @@ fn server_spec(form: &ServerForm, existing: &[ServerSpec]) -> std::result::Resul
 pub(crate) async fn tools_add_server(data_dir: String, form: String, apply: bool) -> Result<String> {
     let form: ServerForm = decode(&form)?;
     if form.name.len() > 255 || form.command.len() > 16 * 1024 || form.url.len() > 4096 { return Err(invalid("Server fields are too long")); }
-    let lease = Lease::acquire(data_dir).await?;
-    let registry = lease.tools().mcp_registry(lease.data_dir()).await.map_err(Error::from_reason)?;
-    drop(lease);
+    let registry = registry(data_dir).await?;
     let spec = match server_spec(&form, &registry.specs().await) {
         Ok(spec) => spec,
         Err(errors) => return encode(FormResult { errors, ..FormResult::default() }),
@@ -781,16 +782,20 @@ pub(crate) fn ssh() -> Result<omgui_remote::OpenSshCli> {
     Ok(omgui_remote::OpenSshCli::new(home.join(".ssh").join("config")))
 }
 
+async fn with_hosts<T: Send + 'static>(data_dir: String, run: impl FnOnce(&Runtime, &Path) -> Result<T> + Send + 'static) -> Result<T> {
+    let lease = Lease::acquire(data_dir).await?;
+    let runtime = lease.tools();
+    blocking(move || run(&runtime, lease.data_dir())).await
+}
+
+fn reload_hosts(runtime: &Runtime, data_dir: &Path) -> Result<Vec<String>> {
+    let saved = load_config(data_dir).inspect_err(|_| runtime.clear_hosts())?;
+    Ok(runtime.refresh_hosts(data_dir, &saved.remote_hosts, true))
+}
+
 fn edit_hosts(runtime: &Runtime, data_dir: &Path, change: impl FnOnce(&mut BTreeMap<String, RemoteHost>) -> std::result::Result<Option<String>, String>) -> Result<Option<String>> {
     let notice = crate::configuration::preferences::edit_app_config(data_dir, |config| change(&mut config.remote_hosts))?.map_err(Error::from_reason)?;
-    let entries = match load_config(data_dir) {
-        Ok(config) => config.remote_hosts,
-        Err(error) => {
-            runtime.clear_hosts();
-            return Err(error);
-        }
-    };
-    let failed = runtime.refresh_hosts(data_dir, &entries, true);
+    let failed = reload_hosts(runtime, data_dir)?;
     let failed = (!failed.is_empty()).then(|| format!("Some Remote hosts can't be reached as configured: {}", failed.join("; ")));
     Ok(match (notice, failed) {
         (Some(notice), Some(failed)) => Some(format!("{notice}. {failed}")),
@@ -801,13 +806,11 @@ fn edit_hosts(runtime: &Runtime, data_dir: &Path, change: impl FnOnce(&mut BTree
 #[napi]
 pub(crate) async fn tools_add_host(data_dir: String, form: String) -> Result<String> {
     let form: HostForm = decode(&form)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let runtime = lease.tools();
-    blocking(move || {
-        if let Err(errors) = host_entry(&form, &load_config(lease.data_dir())?.remote_hosts) {
+    with_hosts(data_dir, move |runtime, dir| {
+        if let Err(errors) = host_entry(&form, &load_config(dir)?.remote_hosts) {
             return encode(FormResult { errors, ..FormResult::default() });
         }
-        let notice = edit_hosts(&runtime, lease.data_dir(), |hosts| {
+        let notice = edit_hosts(runtime, dir, |hosts| {
             let (alias, host) = host_entry(&form, hosts).map_err(|errors| errors.into_values().collect::<Vec<_>>().join("; "))?;
             hosts.insert(alias, host);
             Ok(None)
@@ -818,11 +821,9 @@ pub(crate) async fn tools_add_host(data_dir: String, form: String) -> Result<Str
 
 #[napi]
 pub(crate) async fn tools_import_ssh_hosts(data_dir: String) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let runtime = lease.tools();
-    blocking(move || {
+    with_hosts(data_dir, move |runtime, dir| {
         let ssh = ssh()?;
-        let notice = edit_hosts(&runtime, lease.data_dir(), |hosts| Ok(Some(match omgui_remote::import_aliases(hosts, &ssh).len() {
+        let notice = edit_hosts(runtime, dir, |hosts| Ok(Some(match omgui_remote::import_aliases(hosts, &ssh).len() {
             0 => "No new hosts in ~/.ssh/config".to_owned(),
             n => format!("Imported {n} hosts from ~/.ssh/config, read only until you open their limits"),
         })))?;
@@ -835,21 +836,12 @@ fn valid_alias(alias: &str) -> Result<()> { if word(alias, 255) { Ok(()) } else 
 #[napi]
 pub(crate) async fn tools_remove_host(data_dir: String, alias: String) -> Result<()> {
     valid_alias(&alias)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let runtime = lease.tools();
-    blocking(move || {
-        crate::configuration::preferences::edit_app_config(lease.data_dir(), |config| config.remote_hosts.remove(&alias))?
+    with_hosts(data_dir, move |runtime, dir| {
+        crate::configuration::preferences::edit_app_config(dir, |config| config.remote_hosts.remove(&alias))?
             .map(drop).ok_or_else(|| Error::from_reason(format!("{alias} isn't a Remote host")))?;
-        match load_config(lease.data_dir()) {
-            Ok(config) => {
-                for warning in runtime.refresh_hosts(lease.data_dir(), &config.remote_hosts, true) {
-                    eprintln!("A Remote host is unavailable: {warning}");
-                }
-            }
-            Err(error) => {
-                runtime.clear_hosts();
-                eprintln!("Could not re-read Remote hosts after removal: {}", error.reason);
-            }
+        match reload_hosts(runtime, dir) {
+            Ok(warnings) => for warning in warnings { eprintln!("A Remote host is unavailable: {warning}"); },
+            Err(error) => eprintln!("Could not re-read Remote hosts after removal: {}", error.reason),
         }
         Ok(())
     }).await
@@ -874,9 +866,7 @@ pub(crate) async fn tools_save_limits(data_dir: String, alias: String, limits: S
     valid_alias(&alias)?;
     let limits: Limits = decode(&limits)?;
     check_paths(&limits.allowed_paths).map_err(invalid)?;
-    let lease = Lease::acquire(data_dir).await?;
-    let runtime = lease.tools();
-    blocking(move || edit_hosts(&runtime, lease.data_dir(), |hosts| {
+    with_hosts(data_dir, move |runtime, dir| edit_hosts(runtime, dir, |hosts| {
         let entry = hosts.get_mut(&alias).ok_or_else(|| format!("{alias} isn't a Remote host"))?;
         (entry.allowed_paths, entry.read_only, entry.commands, entry.auto_approve) = (limits.allowed_paths, limits.read_only, limits.commands, limits.auto_approve);
         Ok(None)

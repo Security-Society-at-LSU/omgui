@@ -25,11 +25,6 @@ async fn await_ready(manager: &omgui_mcp::Manager) {
     futures::future::join_all(waits).await;
 }
 
-fn filter(settings: &ProjectTools) -> Arc<omgui_mcp::Filter> {
-    let settings = settings.clone();
-    Arc::new(move |server: &str, tool: &str| settings.mcp_tool_enabled(server, tool))
-}
-
 fn retain_allowed(tools: &mut Vec<ToolSpec>, disabled: &[String]) {
     tools.retain(|tool| !disabled.contains(&tool.name));
 }
@@ -89,12 +84,10 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
 
     let project = config.project.clone().unwrap_or_default();
     let runtime = lease.tools();
-    let data_dir = lease.data_dir().to_path_buf();
-
     let saved = blocking({
-        let data_dir = data_dir.clone();
+        let data_dir = lease.data_dir().to_owned();
         move || ConfigStore::in_dir(&data_dir).load()
-            .map(|saved| (saved.project_tools(&project), saved.remote_hosts))
+            .map(|mut saved| (saved.projects.remove(&project).unwrap_or_default(), saved.remote_hosts))
             .operation("Read project tool settings")
     }).await;
     let (settings, hosts) = match saved {
@@ -106,23 +99,13 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     };
 
-    let service = match runtime.remote_service(lease, lease.application()?).await {
-        Ok(service) => Some(service),
-        Err(error) => {
-            eprintln!("Remote tools are unavailable: {}", error.reason);
-            None
-        }
-    };
+    let service = runtime.remote_service(lease, lease.application()?).await
+        .inspect_err(|error| eprintln!("Remote tools are unavailable: {}", error.reason)).ok();
     if service.is_some() {
-        let refresh = blocking({
-            let runtime = Arc::clone(&runtime);
-            let data_dir = data_dir.clone();
-            move || Ok::<_, napi::Error>(runtime.refresh_hosts(&data_dir, &hosts, false))
-        }).await;
-        match refresh {
-            Ok(refresh) => {
-                for warning in refresh { eprintln!("A Remote host is unavailable: {warning}") }
-            }
+        let runtime = runtime.clone();
+        let data_dir = lease.data_dir().to_owned();
+        match blocking(move || Ok(runtime.refresh_hosts(&data_dir, &hosts, false))).await {
+            Ok(warnings) => for warning in warnings { eprintln!("A Remote host is unavailable: {warning}") },
             Err(error) => eprintln!("Could not refresh Remote hosts: {}", error.reason),
         }
     }
@@ -135,11 +118,14 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     }
 
-    let allowed = filter(&settings);
-    let mut tools = match runtime.mcp_manager(&data_dir).await {
+    let scope = Arc::new(ToolScope {
+        app: app.clone(), session: config.session_id.clone(), harness: harness.to_owned(), project: config.project.clone(), policy: settings,
+    });
+    let mut tools = match runtime.mcp_manager(lease.data_dir()).await {
         Ok(manager) => {
             await_ready(&manager).await;
-            omgui_mcp::host_tools(&manager, Arc::clone(&allowed))
+            let scope = scope.clone();
+            omgui_mcp::host_tools(&manager, Arc::new(move |server, tool| scope.policy.mcp_tool_enabled(server, tool)))
         }
         Err(error) => {
             eprintln!("MCP tools are unavailable: {error}");
@@ -148,30 +134,21 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
     };
     if let Some(service) = service {
         tools.extend(omgui_remote::tools(service).into_iter()
-            .filter(|spec| allowed(omgui_remote::SERVER_NAME, &spec.name)));
+            .filter(|spec| scope.policy.mcp_tool_enabled(omgui_remote::SERVER_NAME, &spec.name)));
     }
-    retain_allowed(&mut tools, &config.disabled_tools);
-    tools.retain(|spec| !settings.disabled_tools.contains(&spec.name));
-    scope_tools(&mut tools, Arc::new(ToolScope {
-        app: app.clone(), session: config.session_id.clone(), harness: harness.to_owned(), project: config.project.clone(), policy: settings,
-    }));
+    tools.retain(|spec| !scope.policy.disabled_tools.contains(&spec.name) && !config.disabled_tools.contains(&spec.name));
+    scope_tools(&mut tools, scope);
     if capabilities.host_tools {
-        config.host_tools.extend(tools);
         retain_allowed(&mut config.host_tools, &config.disabled_tools);
+        config.host_tools.extend(tools);
         return None;
     }
 
     if tools.is_empty() { return None; }
-    match runtime.session_tools_spec(app.subscribe(), &config.session_id, tools).await {
-        Ok((spec, pending)) => {
-            config.mcp_servers.push(spec);
-            Some(pending)
-        }
-        Err(error) => {
-            eprintln!("Session MCP tools are unavailable: {error}");
-            None
-        }
-    }
+    let (spec, pending) = runtime.session_tools_spec(app.subscribe(), &config.session_id, tools).await
+        .inspect_err(|error| eprintln!("Session MCP tools are unavailable: {error}")).ok()?;
+    config.mcp_servers.push(spec);
+    Some(pending)
 }
 
 #[cfg(test)]
@@ -180,8 +157,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use omgui_tools_api::{CallCtx, ToolOutput};
-    use omgui_util_api::error::{Errc, Error};
+    use omgui_tools_api::ToolOutput;
 
     fn spec(name: &str) -> omgui_tools_api::ToolSpec {
         omgui_tools_api::ToolSpec {
@@ -190,9 +166,7 @@ mod tests {
             input_schema: serde_json::json!({}),
             read_only: false,
             destructive: false,
-            run: Arc::new(|_: CallCtx, _: serde_json::Value| Box::pin(async {
-                Err::<ToolOutput, Error>(omgui_util_api::error::err(Errc::Unsupported, "test tool"))
-            })),
+            run: Arc::new(|_, _| Box::pin(std::future::ready(omgui_util_api::error::fail(Errc::Unsupported, "test tool")))),
         }
     }
 
