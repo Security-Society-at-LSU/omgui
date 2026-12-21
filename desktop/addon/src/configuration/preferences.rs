@@ -144,10 +144,7 @@ impl Roots {
             entry(&root, true)?.ok_or_else(|| invalid("Project folder no longer exists"))?;
             Ok(root)
         }).transpose()?;
-        let home = match home().map(canonicalize).transpose() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            result => result?,
-        };
+        let home = omgui_fs::optional(home().map(canonicalize).transpose())?.flatten();
         Ok(Self { home, project })
     }
 

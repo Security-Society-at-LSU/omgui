@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::configuration::notes::{require_project, require_session_project, valid_project};
 use crate::configuration::preferences::{digest, edit_sidebar_project};
 use crate::runtime::Lease;
-use omgui_napi::{Operation, invalid, invalid_if, operation_error, validate_session_id};
+use omgui_napi::{Operation, invalid, invalid_if, validate_session_id};
 
 fn validate_source(project: &str) -> Result<()> {
     invalid_if(!valid_project(project) || project.trim().is_empty(), "Invalid project name")
@@ -21,12 +20,8 @@ fn validate_source(project: &str) -> Result<()> {
 
 fn check_grants(data_dir: &Path, from: &str, to: Option<&str>) -> Result<()> {
     let path = data_dir.join("grants.db");
-    match path.symlink_metadata() {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(operation_error("Inspect peer grant store", error)),
-        Ok(metadata) if !metadata.is_file() => return Err(Error::from_reason("Invalid peer grant store")),
-        Ok(_) => {}
-    }
+    let Some(metadata) = omgui_fs::optional(path.symlink_metadata()).operation("Inspect peer grant store")? else { return Ok(()) };
+    omgui_napi::fail_if(!metadata.is_file(), "Invalid peer grant store")?;
     let grants = GrantStore::open_read_only(&path).and_then(|store| store.issued())
         .operation("Read peer grants")?;
     let now = omgui_util_api::time::now_ms();

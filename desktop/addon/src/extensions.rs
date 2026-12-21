@@ -40,10 +40,7 @@ pub(crate) fn approval(data: &Path, manifest: &Manifest, revision: &str) -> io::
 fn save_approval(data: &Path, manifest: &Manifest, revision: &str, approve: bool) -> io::Result<()> {
     let path = record(data, &manifest.id)?;
     if !approve {
-        return match fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
+        return omgui_fs::optional(fs::remove_file(path)).map(drop);
     }
     write_atomic_checked(&path, &fingerprint(manifest, revision)?, Some(0o600), || {
         record(data, &manifest.id).map(drop)

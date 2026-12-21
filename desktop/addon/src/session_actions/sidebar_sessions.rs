@@ -52,7 +52,7 @@ async fn move_session(data_dir: String, id: String, project: Option<String>) -> 
     validate_session_id(&id)?;
     Lease::acquire(data_dir).await?.projects(move |lease| {
         if let Some(project) = project.as_deref() {
-            crate::configuration::notes::require_project(lease, &FileSettingsStore::in_data_dir(lease.data_dir()), project)?;
+            crate::configuration::notes::require_project(&lease, &FileSettingsStore::in_data_dir(lease.data_dir()), project)?;
         }
         lease.with_history(|app| edit_root(app, &id, "Move session", |root| {
             if root.str_attr(attr::PROJECT) == project.as_deref() { return None; }
@@ -72,8 +72,7 @@ struct ProjectSessionFolder {
 
 #[napi]
 async fn project_session_folder(data_dir: String, project: String) -> Result<ProjectSessionFolder> {
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+    crate::configuration::with_projects(data_dir, move |lease, store| {
         let folder = configured_folder(lease, &store, &project)?;
         let available = folder.as_deref().is_some_and(registered_folder_available);
         Ok(ProjectSessionFolder { folder: folder.map(|path| path.to_string_lossy().into_owned()), available })

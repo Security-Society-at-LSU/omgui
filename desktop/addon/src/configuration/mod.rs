@@ -14,10 +14,10 @@ pub(crate) fn load_config(data_dir: &std::path::Path) -> Result<Config> {
     ConfigStore::in_dir(data_dir).into_config().operation("Read app config")
 }
 
-async fn with_projects<T: Send + 'static>(
+pub(crate) async fn with_projects<T: Send + 'static>(
     data_dir: String, work: impl FnOnce(&Lease, FileSettingsStore) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    Lease::acquire(data_dir).await?.projects(move |lease| work(lease, FileSettingsStore::in_data_dir(lease.data_dir()))).await
+    Lease::acquire(data_dir).await?.projects(move |lease| work(&lease, FileSettingsStore::in_data_dir(lease.data_dir()))).await
 }
 
 #[napi]

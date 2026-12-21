@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 
 use crate::runtime::Lease;
 use crate::configuration::sidebar_projects::resolve_project_session_folder;
-use omgui_napi::{blocking, Operation, invalid, invalid_if, validate_session_id};
+use omgui_napi::{Operation, invalid, invalid_if, validate_session_id};
 
 pub(super) fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
     invalid_if(input.len() > 65536, "Session selection is too long")?;
@@ -20,9 +20,7 @@ pub(crate) async fn session_controls(data_dir: String, session: Option<String>, 
     invalid_if(session.is_some() && project.is_some(), "Only drafts can specify a project")?;
     let lease = Lease::acquire(data_dir).await?;
     let (lease, cwd) = if let Some(project) = project {
-        let transaction = lease.lock_projects().await;
-        blocking(move || {
-            let _transaction = transaction;
+        lease.projects(move |lease| {
             let cwd = resolve_project_session_folder(&lease, &project)?;
             Ok((lease, cwd))
         }).await?

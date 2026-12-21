@@ -150,12 +150,12 @@ impl Lease {
 
     pub async fn projects<T: Send + 'static>(
         self,
-        operation: impl FnOnce(&Self) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let transaction = self.lock_projects().await;
         blocking(move || {
             let _transaction = transaction;
-            operation(&self)
+            operation(self)
         }).await
     }
 }

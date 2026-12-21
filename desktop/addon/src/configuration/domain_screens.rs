@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::{fs, io};
+use std::fs;
 use std::path::Path;
 
 use napi::{Error, Result, Status};
@@ -36,12 +36,9 @@ fn encode(value: impl Serialize) -> Result<String> {
 }
 fn stale() -> Error { Error::from_reason("Changed on disk. Reload the saved configuration before editing again.") }
 fn require_entry(path: &Path, directory: bool) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if if directory { meta.is_dir() } else { meta.is_file() } => Ok(()),
-        Ok(_) => Err(Error::from_reason(format!("{} is not a regular {}", path.display(), if directory { "directory" } else { "file" }))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(operation_error("Inspect configuration path", err)),
-    }
+    let Some(meta) = omgui_fs::optional(path.symlink_metadata()).operation("Inspect configuration path")? else { return Ok(()) };
+    let (valid, kind) = if directory { (meta.is_dir(), "directory") } else { (meta.is_file(), "file") };
+    if valid { Ok(()) } else { Err(Error::from_reason(format!("{} is not a regular {kind}", path.display()))) }
 }
 
 #[napi]
@@ -157,7 +154,7 @@ pub(crate) async fn models_settings_stamp(data_dir: String, project: Option<Stri
     let global = digest(format!("{stamp:?}"));
     let Some(project) = project else { return Ok(global); };
     lease.projects(move |lease| {
-        let root = resolve_project_session_folder(lease, &project)?;
+        let root = resolve_project_session_folder(&lease, &project)?;
         let config = root.as_ref().and_then(|root| fs::metadata(root.join(".omp").join("config.yml")).ok())
             .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
         Ok(digest(format!("{global}\0{project}\0{root:?}\0{config:?}")))
