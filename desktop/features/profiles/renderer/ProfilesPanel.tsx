@@ -22,50 +22,52 @@ interface ProfilesPanelProps {
   toggleLayoutLock: () => void;
 }
 
+const titles = {
+  rename: 'Rename profile', copy: 'Save profile as', preview: 'Chat-first preview', delete: 'Delete profile',
+};
+type ProfileEdit = {slug: string; kind: keyof typeof titles; draft: string};
+
 export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTemplates, toggleLayoutLock}: ProfilesPanelProps) {
   const {snapshot, error, loading, busy, notice, setError, mutate, createProfile, refresh} = useProfileManagement();
-  const [editing, setEditing] = useState<{slug: string; title: string; draft: string; kind: 'rename' | 'copy' | 'preview'}>();
-  const [deleting, setDeleting] = useState<string>();
+  const [editing, setEditing] = useState<ProfileEdit>();
   const [imported, setImported] = useState<string>();
-
-  const nameOf = (slug: string) => snapshot?.profiles.find(row => row.slug === slug)?.name ?? slug;
+  const active = snapshot?.active;
+  const profiles = snapshot?.profiles ?? [];
+  const otherProfiles = profiles.filter(row => !row.isActive);
+  const profile = (slug: string) => profiles.find(row => row.slug === slug);
+  const deleting = editing?.kind === 'delete' && profile(editing.slug);
+  const title = editing && (editing.kind !== 'delete' || deleting) && titles[editing.kind];
+  const close = () => setEditing(undefined);
+  const onOpenChange = (open: boolean) => { if (!open && !busy) close(); };
 
   const switchTo = (slug: string) => void mutate(async () => {
     await switchProfile(slug);
     if (imported === slug) setImported(undefined);
-    return `Switched to profile ${nameOf(slug)}.`;
+    return `Switched to profile ${profile(slug)?.name ?? slug}.`;
   });
 
-  const editName = (slug: string, kind: 'rename' | 'copy' | 'preview') => {
+  const edit = (slug: string, kind: ProfileEdit['kind']) => {
     setError(undefined);
-    const name = nameOf(slug);
-    const draft = kind === 'rename' ? name : kind === 'copy' ? copyProfileName(snapshot?.profiles ?? [], slug) : `${name} Chat-first Preview`;
-    const title = kind === 'rename' ? 'Rename profile' : kind === 'copy' ? 'Save profile as' : 'Chat-first preview';
-    setEditing({slug, title, draft, kind});
+    const name = profile(slug)?.name ?? slug;
+    const draft = kind === 'copy' ? copyProfileName(profiles, slug) : kind === 'preview' ? `${name} Chat-first Preview` : name;
+    setEditing({slug, kind, draft});
   };
 
-  const saveName = () => {
-    if (!editing || busy || !editing.draft.trim()) return;
-    const {slug, kind} = editing;
-    const name = editing.draft.trim();
-    if (kind === 'rename') {
-      void mutate(async commit => {
-        commit(await client().profilesRename(slug, name));
-        setEditing(undefined);
-        return undefined;
+  const submit = () => {
+    if (!editing || busy) return;
+    const {slug, kind, draft} = editing;
+    const name = draft.trim();
+    if (kind !== 'delete' && !name) return;
+    if (kind === 'rename' || kind === 'delete') {
+      return void mutate(async commit => {
+        commit(await (kind === 'delete' ? client().profilesDelete(slug) : client().profilesRename(slug, name)));
+        close();
+        return kind === 'delete' ? `Deleted profile ${slug}.` : undefined;
       });
-      return;
     }
     const layout = kind === 'copy' && slug === snapshot?.activeSlug ? currentLayout() : undefined;
-    void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview', ...(layout ? {layout} : {})},
-      () => setEditing(undefined));
+    void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview', ...(layout ? {layout} : {})}, close);
   };
-
-  const remove = (slug: string) => void mutate(async commit => {
-    commit(await client().profilesDelete(slug));
-    setDeleting(undefined);
-    return `Deleted profile ${slug}.`;
-  });
 
   const importProfile = () => void mutate(async commit => {
     const result = await client().profilesImport();
@@ -89,10 +91,12 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
     });
   };
 
-  const active = snapshot?.active;
-  const deletingRow = snapshot?.profiles.find(row => row.slug === deleting);
-
-  const otherProfiles = snapshot?.profiles.filter(row => !row.isActive) ?? [];
+  const editItems = (slug: string, current: boolean) => <>
+    <DropdownMenuItem label={current ? 'Save profile as…' : 'Duplicate…'} isDisabled={current && !active} onClick={() => edit(slug, 'copy')} />
+    <DropdownMenuItem label="Rename…" onClick={() => edit(slug, 'rename')} />
+    <DropdownMenuItem label="Make chat-first preview…" isDisabled={current && !active} onClick={() => edit(slug, 'preview')} />
+    {!current && <DropdownMenuItem label="Delete…" variant="destructive" onClick={() => edit(slug, 'delete')} />}
+  </>;
 
   return (
     <VStack as="section" aria-label="Profiles" gap={2}>
@@ -105,7 +109,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
             </Button>
           )}>
             <DropdownMenuRadioGroup label="Profile" value={snapshot.activeSlug} onChange={switchTo}>
-              {snapshot.profiles.map(row => <DropdownMenuRadioItem key={row.slug} value={row.slug}
+              {profiles.map(row => <DropdownMenuRadioItem key={row.slug} value={row.slug}
                 label={row.name} description={row.slug} isDisabled={busy} />)}
             </DropdownMenuRadioGroup>
           </DropdownMenu>
@@ -120,15 +124,10 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
           <Button {...trigger} label="Profile actions" variant="ghost" size="sm" isIconOnly
             tooltip="Profile actions" icon={<Icon icon="moreHorizontal" />} isDisabled={busy} />
         )}>
-          {snapshot && <DropdownMenuItem label="Save profile as…" isDisabled={!active} onClick={() => editName(snapshot.activeSlug, 'copy')} />}
-          {snapshot && <DropdownMenuItem label="Rename…" onClick={() => editName(snapshot.activeSlug, 'rename')} />}
-          {snapshot && <DropdownMenuItem label="Make chat-first preview…" isDisabled={!active} onClick={() => editName(snapshot.activeSlug, 'preview')} />}
+          {snapshot && editItems(snapshot.activeSlug, true)}
           {otherProfiles.length > 0 && <DropdownMenuSubMenu label="Other profiles">
             {otherProfiles.map(row => <DropdownMenuSubMenu key={row.slug} label={row.name} description={row.slug}>
-              <DropdownMenuItem label="Duplicate…" onClick={() => editName(row.slug, 'copy')} />
-              <DropdownMenuItem label="Rename…" onClick={() => editName(row.slug, 'rename')} />
-              <DropdownMenuItem label="Make chat-first preview…" onClick={() => editName(row.slug, 'preview')} />
-              <DropdownMenuItem label="Delete…" variant="destructive" onClick={() => { setError(undefined); setDeleting(row.slug); }} />
+              {editItems(row.slug, false)}
             </DropdownMenuSubMenu>)}
           </DropdownMenuSubMenu>}
           <DropdownMenuDivider />
@@ -143,7 +142,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
         </DropdownMenu>
       </HStack>
 
-      {error && !editing && !deletingRow && <Banner status="error" container="section" role="alert" collapsible={false}
+      {error && !title && <Banner status="error" container="section" role="alert" collapsible={false}
         title="Profile action failed" description={error} />}
       {snapshot?.activeError && <Banner status="warning" container="section" role="alert" collapsible={false}
         title={`Can't load profile ${snapshot.activeSlug}`} description={snapshot.activeError} />}
@@ -157,32 +156,18 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
         </HStack>
       )}
 
-      {editing && (
-        <Dialog aria-label={editing.title} isOpen width="min(90vw, 26rem)"
-          onOpenChange={open => { if (!open && !busy) setEditing(undefined); }}>
+      {editing && title && (
+        <Dialog aria-label={title} isOpen width="min(90vw, 26rem)" onOpenChange={onOpenChange}>
           <VStack gap={3}>
-            <DialogHeader title={editing.title} onOpenChange={open => { if (!open && !busy) setEditing(undefined); }} />
-            <TextInput label="Profile name" value={editing.draft} hasAutoFocus isDisabled={busy}
-              onChange={draft => setEditing({...editing, draft})} onEnter={saveName} />
+            <DialogHeader title={title} onOpenChange={onOpenChange} />
+            {deleting ? <Text as="p">Delete profile {deleting.name}?</Text> :
+              <TextInput label="Profile name" value={editing.draft} hasAutoFocus isDisabled={busy}
+                onChange={draft => setEditing({...editing, draft})} onEnter={submit} />}
             {error && <Text role="alert" className="preferences-error">{error}</Text>}
             <HStack gap={2} hAlign="end">
-              <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={() => setEditing(undefined)} />
-              <Button label="Save" size="sm" variant="primary" isLoading={busy} isDisabled={!editing.draft.trim()} onClick={saveName} />
-            </HStack>
-          </VStack>
-        </Dialog>
-      )}
-
-      {deletingRow && (
-        <Dialog aria-label="Delete profile" isOpen width="min(90vw, 26rem)"
-          onOpenChange={open => { if (!open && !busy) setDeleting(undefined); }}>
-          <VStack gap={3}>
-            <DialogHeader title="Delete profile" onOpenChange={open => { if (!open && !busy) setDeleting(undefined); }} />
-            <Text as="p">Delete profile {deletingRow.name}?</Text>
-            {error && <Text role="alert" className="preferences-error">{error}</Text>}
-            <HStack gap={2} hAlign="end">
-              <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={() => setDeleting(undefined)} />
-              <Button label="Delete" size="sm" variant="destructive" isLoading={busy} onClick={() => remove(deletingRow.slug)} />
+              <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={close} />
+              <Button label={deleting ? 'Delete' : 'Save'} size="sm" variant={deleting ? 'destructive' : 'primary'}
+                isLoading={busy} isDisabled={!deleting && !editing.draft.trim()} onClick={submit} />
             </HStack>
           </VStack>
         </Dialog>

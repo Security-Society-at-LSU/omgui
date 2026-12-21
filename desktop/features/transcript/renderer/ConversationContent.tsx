@@ -3,7 +3,7 @@
 import {client} from './client';
 import {useSlots} from './slots';
 
-import {createContext, isValidElement, memo, type ReactNode, type SVGProps, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {createContext, isValidElement, memo, type ReactNode, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -12,13 +12,13 @@ import {Link} from '@astryxdesign/core/Link';
 import {createIncrementalState, Markdown, parseMarkdownIncremental, type MarkdownComponents} from '@astryxdesign/core/Markdown';
 import {createMarkdownPlugin, type MarkdownExtensionNode} from '@astryxdesign/core/Markdown/plugins';
 import {Text} from '@astryxdesign/core/Text';
-import type {TranscriptActivity} from '../shared/api';
+import {FileText, SquareTerminal} from 'lucide-react';
+import {noticeLabel, type TranscriptActivity} from '../shared/api';
 import {isRasterLink, imagePreviewPath, type LocalImageStatus, referenceName} from '../../images/shared/api';
 import {parseTranscriptFileLink} from '../../files/shared/api';
 import {groupPreviews, isSettledPreview, mayGroupPreviews, type PreviewItem} from './previewGalleryModel';
 import {imageSurfaceTarget, surfaceTarget} from '../../surfaces/shared/api';
 import {createTranscriptFootnotes} from './transcriptFootnoteModel';
-import {noticeLabel} from '../shared/api';
 
 const SessionContext = createContext<string | undefined>(undefined);
 const FootnoteScopeContext = createContext('');
@@ -97,7 +97,7 @@ function textLabel(node: ReactNode): string {
 function containsImage(node: ReactNode): boolean {
   if (Array.isArray(node)) return node.some(containsImage);
   return isValidElement<{children?: ReactNode}>(node)
-    && (node.type === markdownComponents.image || containsImage(node.props.children));
+    && (node.type === TranscriptImage || containsImage(node.props.children));
 }
 
 const maxMathLength = 4_096;
@@ -154,43 +154,34 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
   return <Text as="span" type="inherit" color="inherit" display={display} ref={ref}>{null}</Text>;
 }
 
-const markdownComponents: MarkdownComponents = {
-  math: TranscriptMath,
-  link: function Link({href, children}) {
-    const {SurfaceReference, ProjectFileLink} = useSlots();
-    const session = useContext(SessionContext);
-    if (session && !containsImage(children)) {
-      const target = surfaceTarget(href);
-      if (target) {
-        const path = target.kind === 'file' && parseTranscriptFileLink(href);
-        return <SurfaceReference key={`${session}\0${href}`} session={session} target={target} description={textLabel(children).trim()}
-          fallback={path ? <ProjectFileLink session={session} path={path}>{children}</ProjectFileLink> : children} />;
-      }
-    }
-    if (session && isRasterLink(href)) {
-      return <ImageReference key={`${session}\0${href}`} session={session} target={href} description={textLabel(children).trim()} />;
-    }
-    if (session) {
-      const path = parseTranscriptFileLink(href);
-      if (path && !containsImage(children)) {
-        return <ProjectFileLink key={`${session}\0${href}`} session={session} path={path}>{children}</ProjectFileLink>;
-      }
-    }
-    return <>{children}</>;
-  },
-  image: function Image({src, alt}) {
-    const {SurfaceReference} = useSlots();
-    const session = useContext(SessionContext);
-    const target = imageSurfaceTarget(src);
-    if (session && target) {
-      return <SurfaceReference key={`${session}\0${src}`} session={session} target={target} description={alt}
-        fallback={<ImageReference session={session} target={src} description={alt} />} />;
-    }
-    return session
-      ? <ImageReference key={`${session}\0${src}`} session={session} target={src} description={alt} />
-      : <Text type="inherit">{alt ? `[Image: ${alt}]` : '[Image]'}</Text>;
-  },
-};
+function TranscriptLink({href, children}: {href: string; children: ReactNode}) {
+  const {SurfaceReference, ProjectFileLink} = useSlots();
+  const session = useContext(SessionContext);
+  if (!session) return children;
+
+  const key = `${session}\0${href}`;
+  const nestedImage = containsImage(children);
+  const target = nestedImage ? undefined : surfaceTarget(href);
+  if (!target && isRasterLink(href)) {
+    return <ImageReference key={key} session={session} target={href} description={textLabel(children).trim()} />;
+  }
+  const path = !nestedImage && (!target || target.kind === 'file') && parseTranscriptFileLink(href);
+  const fallback = path ? <ProjectFileLink key={key} session={session} path={path}>{children}</ProjectFileLink> : children;
+  return target ? <SurfaceReference key={key} session={session} target={target}
+    description={textLabel(children).trim()} fallback={fallback} /> : fallback;
+}
+
+function TranscriptImage({src, alt}: {src: string; alt: string}) {
+  const {SurfaceReference} = useSlots();
+  const session = useContext(SessionContext);
+  if (!session) return <Text type="inherit">{alt ? `[Image: ${alt}]` : '[Image]'}</Text>;
+  const key = `${session}\0${src}`;
+  const target = imageSurfaceTarget(src);
+  const fallback = <ImageReference key={key} session={session} target={src} description={alt} />;
+  return target ? <SurfaceReference key={key} session={session} target={target} description={alt} fallback={fallback} /> : fallback;
+}
+
+const markdownComponents: MarkdownComponents = {math: TranscriptMath, link: TranscriptLink, image: TranscriptImage};
 
 type Gallery = MarkdownExtensionNode<'previews', 'gallery', PreviewItem[], 'block'>;
 
@@ -202,15 +193,11 @@ const galleries = [createMarkdownPlugin<'previews', Gallery>({
     return children ? {...document, children} : document;
   },
   renderers: {gallery: {
-    render: ({node}) => {
-      const Image = markdownComponents.image!;
-      const Link = markdownComponents.link!;
-      return <Text as="span" type="inherit" className="surface-preview-gallery">
-        {node.data.map(({url, label, image}, index) => <Text as="span" type="inherit" className="surface-preview-item" key={`${index}:${url}`}>
-          {image ? <Image src={url} alt={label} /> : <Link href={url}>{label}</Link>}
-        </Text>)}
-      </Text>;
-    },
+    render: ({node}) => <Text as="span" type="inherit" className="surface-preview-gallery">
+      {node.data.map(({url, label, image}, index) => <Text as="span" type="inherit" className="surface-preview-item" key={`${index}:${url}`}>
+        {image ? <TranscriptImage src={url} alt={label} /> : <TranscriptLink href={url}>{label}</TranscriptLink>}
+      </Text>)}
+    </Text>,
     toText: node => node.data.map(item => item.label).join('\n'),
   }},
 })];
@@ -236,12 +223,10 @@ function FootnoteReference({number}: {number: number}) {
 
 function FootnoteNote({number, content}: {number: number; content: string}) {
   const id = useFootnoteTargetId(number);
-  const {codeFences} = useSlots();
   return <HStack as="aside" role="doc-footnote" id={id} aria-label={`Footnote ${number}`} tabIndex={-1}
     gap={2} align="start" paddingInlineStart={2} style={footnoteStyle}>
     <Text color="secondary" weight="semibold" aria-hidden="true">{number}.</Text>
-    <Markdown density="compact" headingLevelStart={4} components={markdownComponents}
-      plugins={codeFences?.pattern.test(content) ? codeFences.plugins : undefined}>{content}</Markdown>
+    <MarkdownSection text={content} mode="footnote" />
   </HStack>;
 }
 
@@ -259,24 +244,26 @@ const footnotePlugins = [createTranscriptFootnotes({
   },
 })] as const;
 const galleryNotes = [...galleries, ...footnotePlugins];
-function useMessagePlugins(text: string, session: boolean, notes = false) {
+const MarkdownSection = memo(function MarkdownSection({text, mode}: {text: string; mode?: 'message' | 'footnote'}) {
   const {codeFences} = useSlots();
+  const session = useContext(SessionContext);
+  const scope = useId();
+  const notes = mode === 'message' && text.includes('[^');
   const extensions = codeFences?.pattern.test(text) ? codeFences.plugins : undefined;
-  const builtins = session && mayGroupPreviews(text)
+  const builtins = session && mode !== 'footnote' && mayGroupPreviews(text)
     ? (notes ? galleryNotes : galleries)
     : (notes ? footnotePlugins : undefined);
-  return useMemo(() => extensions && builtins ? [...builtins, ...extensions] : extensions ?? builtins, [extensions, builtins]);
-}
-
-const MarkdownSection = memo(function MarkdownSection({text}: {text: string}) {
-  const session = Boolean(useContext(SessionContext));
-  return <Markdown headingLevelStart={4} components={markdownComponents}
-    plugins={useMessagePlugins(text, session)}>{text}</Markdown>;
+  const plugins = useMemo(() => extensions && builtins ? [...builtins, ...extensions] : extensions ?? builtins, [extensions, builtins]);
+  const content = <Markdown headingLevelStart={4} components={markdownComponents} plugins={plugins}
+    density={mode === 'footnote' ? 'compact' : undefined} data-transcript-message={mode === 'message' ? '' : undefined}>
+    {text}
+  </Markdown>;
+  return mode === 'message' ? <FootnoteScopeContext value={scope}>{content}</FootnoteScopeContext> : content;
 });
 
 const minSectionLength = 1024;
 
-function StreamingMarkdown({text, sessionId}: {text: string; sessionId?: string}) {
+function StreamingMarkdown({text}: {text: string}) {
   const completeEnd = text.length > minSectionLength ? text.lastIndexOf('\n') + 1 : 0;
   const canSplit = completeEnd > minSectionLength;
   const parser = useMemo(() => canSplit ? createIncrementalState<true>() : undefined, [canSplit]);
@@ -296,25 +283,10 @@ function StreamingMarkdown({text, sessionId}: {text: string; sessionId?: string}
     }
     return {parts, start};
   }, [completeLines, parser]);
-  return <SessionContext.Provider value={sessionId}>
-    <VStack gap={3} data-transcript-message="">
-      {sections.parts}
-      <MarkdownSection key={sections.start} text={text.slice(sections.start)} />
-    </VStack>
-  </SessionContext.Provider>;
-}
-
-function AssistantMarkdown({text, sessionId}: {text: string; sessionId?: string}) {
-  const scope = useId();
-  const footnotes = text.includes('[^');
-  const plugins = useMessagePlugins(text, Boolean(sessionId), footnotes);
-  return <SessionContext.Provider value={sessionId}>
-    <FootnoteScopeContext.Provider value={scope}>
-      <Markdown headingLevelStart={4} components={markdownComponents} data-transcript-message="" plugins={plugins}>
-        {text}
-      </Markdown>
-    </FootnoteScopeContext.Provider>
-  </SessionContext.Provider>;
+  return <VStack gap={3} data-transcript-message="">
+    {sections.parts}
+    <MarkdownSection key={sections.start} text={text.slice(sections.start)} />
+  </VStack>;
 }
 
 const outputStyle = {...plainStyle, maxHeight: '18rem', overflow: 'auto'} as const;
@@ -355,21 +327,8 @@ function Reasoning({text, full}: {text: string; full: boolean}) {
   );
 }
 
-function FileIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" {...props}>
-    <path d="M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6" />
-  </svg>;
-}
-
-function TerminalIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" {...props}>
-    <rect x="3" y="5" width="18" height="14" rx="2" />
-    <path d="m7 9 3 3-3 3 M13 15h4" />
-  </svg>;
-}
-
 const activityIcons = {
-  file: FileIcon, search: 'search', command: TerminalIcon, agent: 'info', tool: 'wrench', thought: 'moreHorizontal',
+  file: FileText, search: 'search', command: SquareTerminal, agent: 'info', tool: 'wrench', thought: 'moreHorizontal',
 } as const;
 
 const countTitles = {
@@ -450,7 +409,7 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
     <section id={id} hidden={!expanded} className="transcript-activity-detail" aria-label={`${label} details`}
       data-transcript-message={expanded && kind !== 'thought' ? '' : undefined}>
       {filePreview && <header className="transcript-file-header">
-        <Icon icon={FileIcon} size="xsm" />
+        <Icon icon={FileText} size="xsm" />
         <strong>{filePreview.kind === 'edit' ? 'Edit:' : 'Write:'}</strong>
         <samp title={filePreview.path}><bdi>{filePreview.path}</bdi></samp>
         {counts && (counts.added || counts.removed) ? <span className="transcript-file-counts" title={countTitles[counts.source]}>
@@ -479,9 +438,11 @@ export const MessageContent = memo(function MessageContent({role, text, sessionI
   role: string; text: string; sessionId?: string; activity?: TranscriptActivity; autoExpandPreview?: boolean; fullActivity?: boolean; working?: boolean; streaming?: boolean;
 }) {
   if (role === 'assistant') {
-    return streaming && !text.includes('[^') && !text.includes(']:')
-      ? <StreamingMarkdown text={text} sessionId={sessionId} />
-      : <AssistantMarkdown text={text} sessionId={sessionId} />;
+    return <SessionContext value={sessionId}>
+      {streaming && !text.includes('[^') && !text.includes(']:')
+        ? <StreamingMarkdown text={text} />
+        : <MarkdownSection text={text} mode="message" />}
+    </SessionContext>;
   }
   const label = noticeLabel(role, text);
   if (label) {

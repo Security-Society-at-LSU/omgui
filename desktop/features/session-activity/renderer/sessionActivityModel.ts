@@ -11,11 +11,6 @@ import {sessionStateChanged, useSessionChanges} from '../../../ui/sessionFeed';
 export const AGENT_TAIL_LINES = 200;
 const FEED_REFRESH_MS = 200;
 
-interface SnapshotState<T> {
-  snapshot?: T;
-  error?: string;
-}
-
 type ChangeScope<T> = 'all' | 'selected'
   | ((snapshot: T | undefined, changed: readonly string[], removed: readonly string[]) => boolean);
 
@@ -27,8 +22,8 @@ export function useSessionSnapshot<T>(
   pollInterval?: (snapshot: T | undefined) => number | undefined,
 ) {
   const subscribe = useSessionChanges();
-  const [current, setCurrent] = useState<SnapshotState<T> & {id?: string}>({});
-  const requestRef = useRef<(() => void) | undefined>(undefined);
+  const [current, setCurrent] = useState<{id?: string; snapshot?: T; error?: string}>({});
+  const requestRef = useRef<() => void>(undefined);
   const updateVersion = useRef(0);
   const refresh = useCallback(() => {
     if (sessionId) load.invalidate?.(sessionId);
@@ -42,7 +37,7 @@ export function useSessionSnapshot<T>(
 
   useEffect(() => {
     if (!shown || !sessionId) return;
-    const id: string = sessionId;
+    const id = sessionId;
     let active = true;
     let running = false;
     let queued = false;
@@ -66,16 +61,15 @@ export function useSessionSnapshot<T>(
       running = true;
       lastReadAt = performance.now();
       const version = updateVersion.current;
+      const isCurrent = () => active && version === updateVersion.current;
       try {
         const next = await load(id);
-        if (active && version === updateVersion.current) {
-          snapshot = next;
-          setCurrent({id, snapshot: next});
-        }
+        if (!isCurrent()) return;
+        snapshot = next;
+        setCurrent({id, snapshot});
       } catch (error) {
-        if (active && version === updateVersion.current) {
-          setCurrent(prev => ({id, snapshot: prev.id === id ? prev.snapshot : undefined, error: errorMessage(error)}));
-        }
+        if (!isCurrent()) return;
+        setCurrent(prev => ({id, snapshot: prev.id === id ? prev.snapshot : undefined, error: errorMessage(error)}));
       } finally {
         running = false;
         if (active && queued) queueMicrotask(run);
@@ -112,20 +106,6 @@ export function useSessionSnapshot<T>(
   return {current: current.id === sessionId ? current : {}, refresh, updateSnapshot};
 }
 
-function affectsAgents(
-  snapshot: SessionActivitySnapshot | undefined,
-  changed: readonly string[],
-  removed: readonly string[],
-): boolean {
-  if (!snapshot) return changed.length > 0 || removed.length > 0;
-  return snapshot.agents.some(({childSessionId: id}) => id !== undefined
-    && (changed.includes(id) || removed.includes(id)));
-}
-
-function pollDelegatedPresence(snapshot: SessionActivitySnapshot | undefined): number | undefined {
-  if (snapshot?.agents.some(agent => agent.childSessionId && agent.presence !== 'asleep')) return 2_500;
-}
-
 export function createActivityRead(load: (id: string) => Promise<SessionActivitySnapshot>) {
   const pending = new Map<string, Promise<SessionActivitySnapshot>>();
   function read(id: string) {
@@ -149,7 +129,15 @@ export function localActivitySession(session: string | null) {
 
 const selectedSession = {scope: 'selected', poll: undefined} as const;
 export const activityRefresh = {
-  agents: {scope: affectsAgents, poll: pollDelegatedPresence},
+  agents: {
+    scope(snapshot: SessionActivitySnapshot | undefined, changed: readonly string[], removed: readonly string[]) {
+      if (!snapshot) return changed.length > 0 || removed.length > 0;
+      return snapshot.agents.some(({childSessionId: id}) => id !== undefined && (changed.includes(id) || removed.includes(id)));
+    },
+    poll(snapshot?: SessionActivitySnapshot) {
+      if (snapshot?.agents.some(agent => agent.childSessionId && agent.presence !== 'asleep')) return 2_500;
+    },
+  },
   jobs: selectedSession,
   delegated: selectedSession,
 };
@@ -185,58 +173,32 @@ export function usePanelNavigationGuard() {
   return active;
 }
 
-type AgentPresenceCounts = Record<AgentPresence, number>;
-
-export function agentCountsByPresence(agents: readonly AgentItem[]): AgentPresenceCounts {
-  const counts: AgentPresenceCounts = {live: 0, idle: 0, asleep: 0};
-  for (const agent of agents) {
-    counts[agent.presence]++;
-  }
+export function agentCountsByPresence(agents: readonly AgentItem[]) {
+  const counts = {live: 0, idle: 0, asleep: 0};
+  for (const agent of agents) counts[agent.presence]++;
   return counts;
 }
 
-export function filterAgentsByPresence(
-  agents: readonly AgentItem[],
-  presence: AgentPresence,
-): AgentItem[] {
+export function filterAgentsByPresence(agents: readonly AgentItem[], presence: AgentPresence) {
   return agents.filter(agent => agent.presence === presence);
 }
 
 export function chooseInitialAgentPresence(agents: readonly AgentItem[]): AgentPresence {
   const counts = agentCountsByPresence(agents);
-  if (counts.live > 0) return 'live';
-  if (counts.idle > 0) return 'idle';
-  if (counts.asleep > 0) return 'asleep';
-  return 'live';
+  if (!agents.length || counts.live) return 'live';
+  return counts.idle ? 'idle' : 'asleep';
 }
 
-export function runningJobCount(jobs: readonly BackgroundJobItem[]): number {
-  let count = 0;
-  for (const job of jobs) {
-    if (job.running) count++;
-  }
-  return count;
+export function runningJobCount(jobs: readonly BackgroundJobItem[]) {
+  return jobs.reduce((count, job) => job.running ? count + 1 : count, 0);
 }
 
-interface OutputTailView {
-  shown: string;
-  totalLines: number;
-  truncated: boolean;
-}
-
-export function tailLines(output: string, maxLines = AGENT_TAIL_LINES): OutputTailView {
-  if (!output) {
-    return {shown: '', totalLines: 0, truncated: false};
-  }
+export function tailLines(output: string, maxLines = AGENT_TAIL_LINES) {
+  if (!output) return {shown: '', totalLines: 0, truncated: false};
   const lines = output.split(/\r?\n/);
-  if (lines.length <= maxLines) {
-    return {shown: output, totalLines: lines.length, truncated: false};
-  }
-  return {
-    shown: lines.slice(-maxLines).join('\n'),
-    totalLines: lines.length,
-    truncated: true,
-  };
+  const truncated = lines.length > maxLines;
+  const shown = truncated ? lines.slice(-maxLines).join('\n') : output;
+  return {shown, totalLines: lines.length, truncated};
 }
 
 const secondsFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
@@ -261,85 +223,54 @@ export function formatDurationMs(elapsedMs?: number): string {
 export function formatTimestampMs(timestampMs?: number): string {
   if (timestampMs === undefined || !Number.isFinite(timestampMs) || timestampMs <= 0) return '';
   try {
-    return new Date(timestampMs).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
+    return new Date(timestampMs).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
   } catch {
     return String(timestampMs);
   }
 }
 
 export function toneClassName(tone: ActivityTone): string {
-  switch (tone) {
-    case 'accent': return 'activity-tone-accent';
-    case 'ok': return 'activity-tone-ok';
-    case 'warn': return 'activity-tone-warn';
-    case 'danger': return 'activity-tone-danger';
-    case 'muted': return 'activity-tone-muted';
-  }
+  return `activity-tone-${tone}`;
 }
 
-export function toggleSessionCollapsed(
-  collapsed: ReadonlySet<string>,
-  sessionId: string,
-): Set<string> {
+export function toggleSessionCollapsed(collapsed: ReadonlySet<string>, sessionId: string) {
   const next = new Set(collapsed);
-  if (next.has(sessionId)) next.delete(sessionId);
-  else next.add(sessionId);
+  if (!next.delete(sessionId)) next.add(sessionId);
   return next;
 }
 
-export function visibleTreeRows(
-  rows: readonly SessionTreeRow[],
-  collapsedIds: ReadonlySet<string>,
-): SessionTreeRow[] {
-  const visible: SessionTreeRow[] = [];
-  let skipAboveDepth: number | null = null;
-  for (const row of rows) {
-    if (skipAboveDepth !== null) {
-      if (row.depth > skipAboveDepth) continue;
-      skipAboveDepth = null;
-    }
-    visible.push(row);
-    if (row.kind === 'session' && row.hasChildren && collapsedIds.has(row.sessionId)) {
-      skipAboveDepth = row.depth;
-    }
-  }
-  return visible;
+export function visibleTreeRows(rows: readonly SessionTreeRow[], collapsedIds: ReadonlySet<string>) {
+  let collapsedDepth = Infinity;
+  return rows.filter(row => {
+    if (row.depth > collapsedDepth) return false;
+    const collapsed = row.kind === 'session' && row.hasChildren && collapsedIds.has(row.sessionId);
+    collapsedDepth = collapsed ? row.depth : Infinity;
+    return true;
+  });
 }
 
 export function isBtwRecordRunning(record: Pick<BtwRecord, 'status' | 'followUps'>): boolean {
-  if (record.status === 'running') return true;
-  return record.followUps.some(turn => turn.status === 'running');
+  return record.status === 'running' || record.followUps.some(turn => turn.status === 'running');
 }
 
 export function isBtwBusy(snapshot?: Pick<BtwSnapshot, 'running' | 'records'> | null): boolean {
-  if (!snapshot) return false;
-  return snapshot.running || snapshot.records.some(isBtwRecordRunning);
+  return !!snapshot && (snapshot.running || snapshot.records.some(isBtwRecordRunning));
 }
 
-export function canAskBtw(
-  snapshot: Pick<BtwSnapshot, 'available' | 'bound'> | null | undefined,
-  question: string,
-): boolean {
-  return Boolean(snapshot?.available && snapshot?.bound && question.trim().length > 0);
+type BtwAvailability = Pick<BtwSnapshot, 'available' | 'bound' | 'reason'>;
+
+export function canAskBtw(snapshot: Omit<BtwAvailability, 'reason'> | null | undefined, question: string) {
+  return Boolean(snapshot?.available && snapshot.bound && question.trim());
 }
 
-export function btwUnavailableMessage(
-  snapshot: Pick<BtwSnapshot, 'available' | 'bound' | 'reason'> | null | undefined,
-): string {
+export function btwUnavailableMessage(snapshot: BtwAvailability | null | undefined) {
   if (!snapshot) return 'Loading side questions…';
   if (!snapshot.available) return snapshot.reason ?? 'Side questions need an omp session';
   if (!snapshot.bound) return snapshot.reason ?? 'Send a message first to start this session';
   return '';
 }
 
-export function upsertBtwRecord(
-  records: readonly BtwRecord[],
-  updated: BtwRecord,
-): BtwRecord[] {
+export function upsertBtwRecord(records: readonly BtwRecord[], updated: BtwRecord) {
   const index = records.findIndex(record => record.id === updated.id);
   if (index < 0) return [updated, ...records];
   const next = records.slice();
@@ -347,16 +278,15 @@ export function upsertBtwRecord(
   return next;
 }
 
-export function harnessStatusPresentation(status: HarnessAvailabilityStatus): {
-  label: string;
-  tone: ActivityTone;
-} {
-  switch (status) {
-    case 'ready': return {label: 'Ready', tone: 'ok'};
-    case 'notInstalled': return {label: 'Not installed', tone: 'danger'};
-    case 'unreachable': return {label: 'Unreachable', tone: 'warn'};
-    case 'incompatible': return {label: 'Incompatible', tone: 'warn'};
-    case 'failed': return {label: 'Check failed', tone: 'danger'};
-    case 'unknown': return {label: 'Unchecked', tone: 'muted'};
-  }
+const harnessStatuses: Record<HarnessAvailabilityStatus, {readonly label: string; readonly tone: ActivityTone}> = {
+  ready: {label: 'Ready', tone: 'ok'},
+  notInstalled: {label: 'Not installed', tone: 'danger'},
+  unreachable: {label: 'Unreachable', tone: 'warn'},
+  incompatible: {label: 'Incompatible', tone: 'warn'},
+  failed: {label: 'Check failed', tone: 'danger'},
+  unknown: {label: 'Unchecked', tone: 'muted'},
+};
+
+export function harnessStatusPresentation(status: HarnessAvailabilityStatus) {
+  return harnessStatuses[status];
 }

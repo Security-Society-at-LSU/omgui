@@ -1,8 +1,9 @@
+import {fitsUtf8} from '../../../app/shared/validation';
 import {client} from './client';
 import {useSlots} from './slots';
 import {preview, workerHost} from './workerHost';
 import {Button} from '@astryxdesign/core/Button';
-import {Stack, VStack} from '@astryxdesign/core/Layout';
+import {Stack, VStack, type SpacingStep} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
@@ -123,15 +124,9 @@ function length(value: unknown) {
   return value === 'fill' ? '100%' : value === 'shrink' ? 'fit-content' : undefined;
 }
 
-function spacing(value: unknown) {
-  switch (value) {
-    case 'xs': return 1;
-    case 's': return 2;
-    case 'm': return 3;
-    case 'l': return 4;
-    case 'xl': return 6;
-  }
-}
+const spacing = new Map<unknown, SpacingStep>([
+  ['xs', 1], ['s', 2], ['m', 3], ['l', 4], ['xl', 6],
+]);
 
 function TileChildren({node, interaction}: TileViewProps) {
   return node.children?.map((child, index) => (
@@ -202,8 +197,8 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
       const align = props.align;
       return (
         <Stack className={card ? 'user-tile-card' : undefined}
-          direction={row ? 'horizontal' : 'vertical'} gap={spacing(props.spacing) ?? 2}
-          padding={spacing(props.padding) ?? (card ? 2 : 0)}
+          direction={row ? 'horizontal' : 'vertical'} gap={spacing.get(props.spacing) ?? 2}
+          padding={spacing.get(props.padding) ?? (card ? 2 : 0)}
           align={align === 'start' || align === 'center' || align === 'end' ? align : row ? 'center' : 'stretch'}
           wrap={row && props.wrap === true ? 'wrap' : undefined}
           width={length(props.width)} height={length(props.height)} maxWidth="100%"
@@ -347,14 +342,12 @@ function ActiveTile({definition, instance, session, revision}: Parameters<typeof
 }
 
 const previewDelayMs = 250;
-const previewEncoder = new TextEncoder();
 
 export function UserTilePreview({source, sessionRead}: {source: string; sessionRead: boolean}) {
   const draft = useMemo(() => ({source, sessionRead}), [source, sessionRead]);
   const [result, setResult] = useState<{draft: typeof draft; view: View} | null>(null);
   const inProgress = useRef(Promise.resolve());
-  const available = useMemo(() => source.length <= MAX_USER_TILE_SOURCE_BYTES && !!source.trim() &&
-    previewEncoder.encode(source).byteLength <= MAX_USER_TILE_SOURCE_BYTES, [source]);
+  const available = useMemo(() => fitsUtf8(source, MAX_USER_TILE_SOURCE_BYTES) && !!source.trim(), [source]);
 
   useEffect(() => {
     if (!available) return;

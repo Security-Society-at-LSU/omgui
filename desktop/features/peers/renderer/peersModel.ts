@@ -55,7 +55,7 @@ export function keyProblem(input: string, own: string | undefined): string | nul
   return own && bare === own.toLowerCase() ? OWN_KEY : null;
 }
 
-export interface GrantForm {
+interface GrantForm {
   resource: string | null;
   permission: Permission;
   ttlHours: string;

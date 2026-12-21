@@ -10,7 +10,7 @@ import type {ComposerControlAccess} from '../../session-controls/shared/api';
 
 export function AttachFiles({isNonlocal, insert, mention, folder, slash, plugins, rules, controls}: {
   isNonlocal: boolean;
-  insert: (files: File[]) => Promise<string | undefined>;
+  insert: (files: File[]) => Promise<void>;
   mention?: () => void;
   folder?: () => void;
   slash?: () => void;

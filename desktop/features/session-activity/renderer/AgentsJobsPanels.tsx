@@ -1,6 +1,6 @@
 import {client} from './client';
 import {useSlots} from './slots';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {type ReactNode, useEffect, useMemo, useRef, useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
@@ -10,9 +10,8 @@ import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {TileTabs} from '../../../ui/TileTabs';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import type {OutputRef} from '../../../app/shared/api';
 import type {Transcript} from '../../transcript/shared/api';
-import type {AgentItem, AgentPresence, AgentTranscriptPayload, BackgroundJobItem} from '../shared/api';
+import type {AgentItem, AgentPresence, BackgroundJobItem} from '../shared/api';
 import {isLatestNotice, isNotice, latestToolIndex} from '../../transcript/shared/api';
 import {
   AGENT_TAIL_LINES,
@@ -32,12 +31,95 @@ import {paintAnsiRange} from '../../../ui/ansiText';
 import {parseAnsiOutput, type AnsiOutput} from '../../../ui/ansi';
 import './sessionActivity.css';
 
-function toggleId(set: React.Dispatch<React.SetStateAction<ReadonlySet<number>>>, nodeId: number) {
-  set(previous => {
-    const next = new Set(previous);
-    if (!next.delete(nodeId)) next.add(nodeId);
-    return next;
-  });
+interface PanelProps {
+  sessionId: string | null;
+  shown: boolean;
+}
+
+interface LiveAgentsProps extends PanelProps {
+  onSelectSession: (sessionId: string) => void;
+}
+
+function useExpandedNodes() {
+  const [ids, setIds] = useState(() => new Set<number>());
+  function toggle(id: number) {
+    setIds(previous => {
+      const next = new Set(previous);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }
+  return {ids, setIds, toggle};
+}
+
+type NodeAction = 'detach' | 'stop';
+
+function useActivityPanel({sessionId, shown}: PanelProps, view: 'agents' | 'jobs') {
+  const {current: {snapshot, error}, refresh} = useSessionActivity(sessionId, shown, view);
+  const expanded = useExpandedNodes();
+  const showAll = useExpandedNodes();
+  const [busy, setBusy] = useState<Partial<Record<number, NodeAction>>>({});
+  const [actionError, setActionError] = useState<string>();
+  const canNavigate = usePanelNavigationGuard();
+
+  async function run(nodeId: number, kind: NodeAction, onDetach?: (id: string) => void) {
+    if (!sessionId) return;
+    setActionError(undefined);
+    setBusy(prev => ({...prev, [nodeId]: kind}));
+    try {
+      if (kind === 'stop') {
+        await client().sessionJobStop(sessionId, nodeId);
+      } else {
+        const id = await client().sessionAgentDetach(sessionId, nodeId);
+        if (id && canNavigate.current) onDetach?.(id);
+      }
+      refresh();
+    } catch (cause) {
+      setActionError(errorMessage(cause));
+    } finally {
+      setBusy(prev => {
+        const next = {...prev};
+        delete next[nodeId];
+        return next;
+      });
+    }
+  }
+
+  return {
+    view, snapshot, refresh, expanded, showAll, busy, run,
+    loading: !snapshot && !error,
+    error: actionError ?? error,
+  };
+}
+
+type ActivityPanel = ReturnType<typeof useActivityPanel>;
+type ActivityItem = AgentItem | BackgroundJobItem;
+
+function ActivityList({panel, empty, children}: {
+  panel: ActivityPanel;
+  empty: string;
+  children: ReactNode[];
+}) {
+  const agents = panel.view === 'agents';
+  return (
+    <>
+      {panel.snapshot?.waitBlocked && (
+        <section className="activity-wait-banner" role="status">
+          <Text type="supporting" className="activity-tone-warn">
+            {agents ? 'Current turn is waiting on active subagent output.' : 'Current turn is wait-blocked by background work.'}
+          </Text>
+        </section>
+      )}
+      {panel.error && <Text type="supporting" role="alert" className="activity-error">{panel.error}</Text>}
+      {panel.loading ? (
+        <Spinner label={agents ? 'Loading live agents…' : 'Loading background jobs…'} />
+      ) : children.length ? (
+        <VStack gap={2} className="activity-list">{children}</VStack>
+      ) : (
+        <Text color="secondary">{empty}</Text>
+      )}
+    </>
+  );
 }
 
 function Elapsed({elapsedMs, sampledAt, running}: {
@@ -72,35 +154,57 @@ function jobOutputPreview(output: AnsiOutput) {
   return <>{paintAnsiRange(output, start, end)}{end < text.length ? '…' : null}</>;
 }
 
-function OutputSection({
-  output,
-  preview,
-  shell,
-  expanded,
-  sessionId,
-  fullOutput,
-  showAll,
-  onToggleExpand,
-  onToggleShowAll,
-}: {
-  output: string;
-  preview?: string;
-  shell?: boolean;
-  expanded: boolean;
-  sessionId?: string;
-  fullOutput?: OutputRef;
-  showAll: boolean;
-  onToggleExpand: () => void;
-  onToggleShowAll: () => void;
-}) {
+interface ItemProps {
+  item: ActivityItem;
+  panel: ActivityPanel;
+}
+
+function StopButton({item, panel}: ItemProps) {
+  if (!item.canStop) return null;
+  const action = panel.busy[item.nodeId];
+  const [label, pending] = panel.view === 'agents' ? ['Stop', 'Stopping…'] : ['Cancel', 'Cancelling…'];
+  return (
+    <Button size="sm" variant="destructive" label={action === 'stop' ? pending : label}
+      isDisabled={Boolean(action)} onClick={() => void panel.run(item.nodeId, 'stop')} />
+  );
+}
+
+function ItemHeader({item, panel}: ItemProps) {
+  const agent = panel.view === 'agents';
+  return (
+    <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
+      <StackItem size="fill" className={agent ? 'agent-name' : undefined}>
+        <Text weight="semibold" maxLines={2} className="activity-title">{item.title}</Text>
+      </StackItem>
+      <HStack gap={2} wrap="wrap" vAlign="center">
+        <Text type="supporting" className={toneClassName(item.tone)}>{item.statusLabel}</Text>
+        {item.waitingOn && <Text type="supporting" className="activity-tone-warn">Wait-blocked</Text>}
+        {'delegatedAccess' in item && item.delegatedAccess && (
+          <Text type="supporting" color="secondary">{item.delegatedAccess}</Text>
+        )}
+        {item.detached && <Text type="supporting" color="secondary">Detached</Text>}
+        {item.exitCode !== undefined && <Text type="supporting" color="secondary">exit {item.exitCode}</Text>}
+        {item.elapsedMs !== undefined && panel.snapshot && (
+          <Elapsed elapsedMs={item.elapsedMs} sampledAt={panel.snapshot.nowMs} running={item.running} />
+        )}
+        {!agent && <StopButton item={item} panel={panel} />}
+      </HStack>
+    </HStack>
+  );
+}
+
+function OutputSection({item, panel, sessionId}: ItemProps & {sessionId?: string}) {
+  const {nodeId, output, outputPreview: preview} = item;
+  const expanded = panel.expanded.ids.has(nodeId);
+  const showAll = panel.showAll.ids.has(nodeId);
+  const shell = panel.view === 'jobs';
+  const fullOutput = 'fullOutput' in item ? item.fullOutput : undefined;
   const {FullOutputAction} = useSlots();
   const terminal = useMemo(() => shell ? parseAnsiOutput(output) : undefined, [shell, output]);
   const text = terminal?.text ?? output;
   if (!text && (terminal || !preview)) return <FullOutputAction sessionId={sessionId} output={fullOutput} />;
   const collapsed = expanded ? null : terminal && text !== output ? jobOutputPreview(terminal) : preview;
-  const tail = expanded
-    ? (showAll ? {shown: text, totalLines: text.split(/\r?\n/).length, truncated: false} : tailLines(text, AGENT_TAIL_LINES))
-    : undefined;
+  const tail = expanded ? tailLines(text, showAll ? Infinity : AGENT_TAIL_LINES) : undefined;
 
   return (
     <VStack gap={1} className="activity-output">
@@ -114,19 +218,19 @@ function OutputSection({
           size="sm"
           variant="ghost"
           label={expanded ? 'Collapse output' : 'Expand output'}
-          onClick={onToggleExpand}
+          onClick={() => panel.expanded.toggle(nodeId)}
         />
-        {expanded && (tail?.truncated || showAll) && (
+        {tail && (tail.truncated || showAll) && (
           <Button
             size="sm"
             variant="ghost"
             label={showAll ? `Show last ${AGENT_TAIL_LINES} lines`
-              : fullOutput ? `Show all ${tail?.totalLines ?? 0} preview lines` : `Show all (${tail?.totalLines ?? 0} lines)`}
-            onClick={onToggleShowAll}
+              : fullOutput ? `Show all ${tail.totalLines} preview lines` : `Show all (${tail.totalLines} lines)`}
+            onClick={() => panel.showAll.toggle(nodeId)}
           />
         )}
       </HStack>
-      {expanded && tail && (
+      {tail && (
         <pre className="activity-output-pre">
           {tail.shown ? terminal?.spans ? paintAnsiRange(terminal, text.length - tail.shown.length) : tail.shown : '(no output)'}
         </pre>
@@ -136,26 +240,16 @@ function OutputSection({
   );
 }
 
-function formatAgentSummary(agent: AgentItem): string {
-  const summary = agent.summary;
+function formatAgentSummary({summary}: AgentItem) {
   if (!summary) return '';
-  const parts: string[] = [];
-  if (summary.modelShort ?? summary.model) {
-    parts.push(summary.modelShort ?? summary.model ?? '');
-  }
-  if (summary.totalTokens !== undefined) {
-    parts.push(`${summary.totalTokens.toLocaleString()} tok`);
-  }
-  if (summary.contextPercent !== undefined) {
-    parts.push(`${summary.contextPercent}% ctx`);
-  }
-  if (summary.costLabel) {
-    parts.push(summary.costLabel);
-  }
-  if (summary.activity) {
-    parts.push(summary.activity);
-  }
-  return parts.join(' · ');
+  const {modelShort, model, totalTokens, contextPercent, costLabel, activity} = summary;
+  return [
+    modelShort ?? model,
+    totalTokens !== undefined && `${totalTokens.toLocaleString()} tok`,
+    contextPercent !== undefined && `${contextPercent}% ctx`,
+    costLabel,
+    activity,
+  ].filter(Boolean).join(' · ');
 }
 
 function TranscriptPreview({sessionId, agent, refreshVersion}: {
@@ -210,99 +304,34 @@ function TranscriptPreview({sessionId, agent, refreshVersion}: {
   );
 }
 
-function AgentCard({
-  agent,
-  sessionId,
-  previewOpen,
-  onTogglePreview,
-  refreshVersion,
-  sampledAt,
-  busyAction,
-  detailsOpen,
-  outputExpanded,
-  showAllOutput,
-  onToggleDetails,
-  onToggleOutput,
-  onToggleShowAll,
-  onOpenSession,
-  onOpenTranscript,
-  onDetach,
-  onStop,
-}: {
+interface AgentCardProps {
   agent: AgentItem;
+  panel: ActivityPanel;
   sessionId: string | null;
-  previewOpen: boolean;
-  onTogglePreview: () => void;
+  previews: ReturnType<typeof useExpandedNodes>;
+  details: ReturnType<typeof useExpandedNodes>;
   refreshVersion: number;
-  sampledAt: number;
-  busyAction?: string;
-  detailsOpen: boolean;
-  outputExpanded: boolean;
-  showAllOutput: boolean;
-  onToggleDetails: () => void;
-  onToggleOutput: () => void;
-  onToggleShowAll: () => void;
-  onOpenSession: (sessionId: string) => void;
-  onOpenTranscript: (agent: AgentItem) => void;
-  onDetach: (nodeId: number) => void;
-  onStop: (nodeId: number) => void;
-}) {
-  const summaryText = formatAgentSummary(agent);
-  const busy = Boolean(busyAction);
+  onSelectSession: (id: string) => void;
+  openTranscript: (agent: AgentItem) => void;
+}
+
+function AgentCard({
+  agent, panel, sessionId, previews, details, refreshVersion, onSelectSession, openTranscript,
+}: AgentCardProps) {
+  const {nodeId, childSessionId} = agent;
+  const previewOpen = previews.ids.has(nodeId);
+  const detailsOpen = details.ids.has(nodeId);
+  const action = panel.busy[nodeId];
+  const busy = Boolean(action);
+  const summary = formatAgentSummary(agent);
 
   return (
     <VStack as="article" gap={2} padding={2} className="agent-row" data-wait-blocked={agent.waitingOn ? 'true' : undefined}>
-      <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
-        <StackItem size="fill" className="agent-name">
-          <Text weight="semibold" maxLines={2} className="activity-title">
-            {agent.title}
-          </Text>
-        </StackItem>
-        <HStack gap={2} wrap="wrap" vAlign="center">
-          <Text type="supporting" className={toneClassName(agent.tone)}>
-            {agent.statusLabel}
-          </Text>
-          {agent.waitingOn && (
-            <Text type="supporting" className="activity-tone-warn">
-              Wait-blocked
-            </Text>
-          )}
-          {agent.delegatedAccess && (
-            <Text type="supporting" color="secondary">
-              {agent.delegatedAccess}
-            </Text>
-          )}
-          {agent.detached && (
-            <Text type="supporting" color="secondary">
-              Detached
-            </Text>
-          )}
-          {agent.exitCode !== undefined && (
-            <Text type="supporting" color="secondary">
-              exit {agent.exitCode}
-            </Text>
-          )}
-          {agent.elapsedMs !== undefined && (
-            <Elapsed elapsedMs={agent.elapsedMs} sampledAt={sampledAt} running={agent.running} />
-          )}
-        </HStack>
-      </HStack>
-
-      {summaryText && (
-        <Text type="supporting" color="secondary" className="activity-summary-line">
-          {summaryText}
-        </Text>
-      )}
-
+      <ItemHeader item={agent} panel={panel} />
+      {summary && <Text type="supporting" color="secondary" className="activity-summary-line">{summary}</Text>}
       <HStack gap={1} wrap="wrap" vAlign="center" className="agent-actions">
-        {agent.canOpenSession && agent.childSessionId && (
-          <Button
-            size="sm"
-            variant="secondary"
-            label="Open"
-            isDisabled={busy}
-            onClick={() => onOpenSession(agent.childSessionId!)}
-          />
+        {agent.canOpenSession && childSessionId && (
+          <Button size="sm" variant="secondary" label="Open" isDisabled={busy} onClick={() => onSelectSession(childSessionId)} />
         )}
         <Button
           size="sm"
@@ -311,44 +340,20 @@ function AgentCard({
           label="Preview"
           aria-label={`${previewOpen ? 'Collapse' : 'Expand'} transcript preview for ${agent.title}`}
           aria-expanded={previewOpen}
-          onClick={onTogglePreview}
+          onClick={() => previews.toggle(nodeId)}
         />
         {agent.hasTranscript && (
-          <Button
-            size="sm"
-            variant="secondary"
-            label="Transcript"
-            isDisabled={busy}
-            onClick={() => onOpenTranscript(agent)}
-          />
+          <Button size="sm" variant="secondary" label="Transcript" isDisabled={busy} onClick={() => openTranscript(agent)} />
         )}
         {agent.details && agent.details.sections.length > 0 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            label={detailsOpen ? 'Hide details' : 'Details'}
-            aria-expanded={detailsOpen}
-            onClick={onToggleDetails}
-          />
+          <Button size="sm" variant="ghost" label={detailsOpen ? 'Hide details' : 'Details'}
+            aria-expanded={detailsOpen} onClick={() => details.toggle(nodeId)} />
         )}
         {agent.canDetach && (
-          <Button
-            size="sm"
-            variant="secondary"
-            label={busyAction === 'detach' ? 'Detaching…' : 'Detach'}
-            isDisabled={busy}
-            onClick={() => onDetach(agent.nodeId)}
-          />
+          <Button size="sm" variant="secondary" label={action === 'detach' ? 'Detaching…' : 'Detach'}
+            isDisabled={busy} onClick={() => void panel.run(nodeId, 'detach', onSelectSession)} />
         )}
-        {agent.canStop && (
-          <Button
-            size="sm"
-            variant="destructive"
-            label={busyAction === 'stop' ? 'Stopping…' : 'Stop'}
-            isDisabled={busy}
-            onClick={() => onStop(agent.nodeId)}
-          />
-        )}
+        <StopButton item={agent} panel={panel} />
       </HStack>
 
       {previewOpen && sessionId && (
@@ -383,53 +388,46 @@ function AgentCard({
         </VStack>
       )}
 
-      <OutputSection
-        output={agent.output}
-        preview={agent.outputPreview}
-        expanded={outputExpanded}
-        showAll={showAllOutput}
-        onToggleExpand={onToggleOutput}
-        onToggleShowAll={onToggleShowAll}
-      />
+      <OutputSection item={agent} panel={panel} />
     </VStack>
   );
-}
-
-interface LiveAgentsProps {
-  sessionId: string | null;
-  shown: boolean;
-  onSelectSession: (sessionId: string) => void;
 }
 
 export function LiveAgentsPanel(props: LiveAgentsProps) {
   return <LiveAgentsContent key={props.sessionId ?? ''} {...props} />;
 }
 
-function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps) {
+function LiveAgentsContent(props: LiveAgentsProps) {
+  const {sessionId, shown, onSelectSession} = props;
   const {MessageContent} = useSlots();
-  const {current: {snapshot, error}, refresh} = useSessionActivity(sessionId, shown, 'agents');
-  const canNavigate = usePanelNavigationGuard();
+  const panel = useActivityPanel(props, 'agents');
+  const {snapshot, refresh} = panel;
   const [presence, setPresence] = useState<AgentPresence>('live');
   const pickedPresenceRef = useRef(false);
-  const [previewOpenIds, setPreviewOpenIds] = useState<ReadonlySet<number>>(() => new Set());
+  const previews = useExpandedNodes();
+  const details = useExpandedNodes();
   const [refreshVersion, setRefreshVersion] = useState(0);
-  const [detailsOpenIds, setDetailsOpenIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [outputOpenIds, setOutputOpenIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [showAllIds, setShowAllIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [busyByNode, setBusyByNode] = useState<Readonly<Record<number, string>>>({});
-  const [actionError, setActionError] = useState<string>();
-  const [transcriptModal, setTranscriptModal] = useState<{
-    title: string;
-    loading: boolean;
-    payload?: AgentTranscriptPayload;
-    error?: string;
-  }>();
-
+  const [modal, setModal] = useState<{title: string; transcript?: Transcript; error?: string}>();
   const transcriptRequest = useRef(0);
-  const closeTranscript = () => {
+
+  function onOpenChange(open: boolean) {
+    if (open) return;
     transcriptRequest.current++;
-    setTranscriptModal(undefined);
-  };
+    setModal(undefined);
+  }
+
+  async function openTranscript(agent: AgentItem) {
+    if (!sessionId) return;
+    const request = ++transcriptRequest.current;
+    const title = agent.fullTitle ?? agent.title;
+    setModal({title});
+    try {
+      const payload = await client().sessionAgentTranscript(sessionId, agent.nodeId);
+      if (request === transcriptRequest.current) setModal(payload);
+    } catch (cause) {
+      if (request === transcriptRequest.current) setModal({title, error: errorMessage(cause)});
+    }
+  }
 
   useEffect(() => {
     if (snapshot && !pickedPresenceRef.current) {
@@ -438,45 +436,10 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
     }
   }, [snapshot]);
 
-  const runNodeAction = async (nodeId: number, kind: 'detach' | 'stop', fn: () => Promise<void>) => {
-    setActionError(undefined);
-    setBusyByNode(prev => ({...prev, [nodeId]: kind}));
-    try {
-      await fn();
-      refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setBusyByNode(prev => {
-        const next = {...prev};
-        delete next[nodeId];
-        return next;
-      });
-    }
-  };
-
-  const openTranscript = async (agent: AgentItem) => {
-    if (!sessionId) return;
-    const request = ++transcriptRequest.current;
-    setTranscriptModal({title: agent.fullTitle ?? agent.title, loading: true});
-    try {
-      const payload = await client().sessionAgentTranscript(sessionId, agent.nodeId);
-      if (request !== transcriptRequest.current) return;
-      setTranscriptModal({title: payload.title, loading: false, payload});
-    } catch (cause) {
-      if (request !== transcriptRequest.current) return;
-      setTranscriptModal({
-        title: agent.fullTitle ?? agent.title,
-        loading: false,
-        error: errorMessage(cause),
-      });
-    }
-  };
-
   const agents = snapshot?.agents ?? [];
   const counts = agentCountsByPresence(agents);
   const visibleAgents = filterAgentsByPresence(agents, presence);
-  const allExpanded = agents.length > 0 && agents.every(agent => previewOpenIds.has(agent.nodeId));
+  const allExpanded = agents.length > 0 && agents.every(agent => previews.ids.has(agent.nodeId));
 
   return (
     <section className="activity-tile agents-tile" aria-label="Agents">
@@ -497,7 +460,7 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
               label={allExpanded ? 'Collapse All' : 'Expand All'}
               tooltip="Toggle transcript previews across all agent tabs"
               isDisabled={!agents.length}
-              onClick={() => setPreviewOpenIds(allExpanded ? new Set() : new Set(agents.map(agent => agent.nodeId)))}
+              onClick={() => previews.setIds(allExpanded ? new Set() : new Set(agents.map(agent => agent.nodeId)))}
             />
             <Button size="sm" variant="ghost" label="Refresh" onClick={() => {
               refresh();
@@ -507,93 +470,41 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
         </HStack>}
       </header>
 
-      {snapshot?.waitBlocked && (
-        <section className="activity-wait-banner" role="status">
-          <Text type="supporting" className="activity-tone-warn">
-            Current turn is waiting on active subagent output.
-          </Text>
-        </section>
-      )}
-
-      {(error || actionError) && (
-        <Text type="supporting" role="alert" className="activity-error">
-          {actionError ?? error}
-        </Text>
-      )}
-
       {!sessionId ? (
         <VStack gap={2} hAlign="center" className="agents-intro">
           <Icon icon="viewColumns" size="lg" color="secondary" />
           <Heading level={3}>No session selected</Heading>
           <Text color="secondary">Select a chat to view its {presence} agents.</Text>
         </VStack>
-      ) : !snapshot && !error ? (
-        <Spinner label="Loading live agents…" />
-      ) : !snapshot || visibleAgents.length === 0 ? (
-        <Text color="secondary">No {presence} agents in this session.</Text>
       ) : (
-        <VStack gap={2} className="activity-list">
+        <ActivityList panel={panel} empty={`No ${presence} agents in this session.`}>
           {visibleAgents.map(agent => (
-            <AgentCard
-              key={agent.nodeId}
-              agent={agent}
-              sessionId={shown ? sessionId : null}
-              previewOpen={previewOpenIds.has(agent.nodeId)}
-              onTogglePreview={() => toggleId(setPreviewOpenIds, agent.nodeId)}
-              refreshVersion={refreshVersion}
-              sampledAt={snapshot.nowMs}
-              busyAction={busyByNode[agent.nodeId]}
-              detailsOpen={detailsOpenIds.has(agent.nodeId)}
-              outputExpanded={outputOpenIds.has(agent.nodeId)}
-              showAllOutput={showAllIds.has(agent.nodeId)}
-              onToggleDetails={() => toggleId(setDetailsOpenIds, agent.nodeId)}
-              onToggleOutput={() => toggleId(setOutputOpenIds, agent.nodeId)}
-              onToggleShowAll={() => toggleId(setShowAllIds, agent.nodeId)}
-              onOpenSession={onSelectSession}
-              onOpenTranscript={openTranscript}
-              onDetach={nodeId => void runNodeAction(nodeId, 'detach', async () => {
-                const detachedId = await client().sessionAgentDetach(sessionId, nodeId);
-                if (detachedId && canNavigate.current) onSelectSession(detachedId);
-              })}
-              onStop={nodeId => void runNodeAction(nodeId, 'stop', () => client().sessionJobStop(sessionId, nodeId))}
-            />
+            <AgentCard key={agent.nodeId} agent={agent} panel={panel} sessionId={shown ? sessionId : null}
+              previews={previews} details={details} refreshVersion={refreshVersion}
+              onSelectSession={onSelectSession} openTranscript={openTranscript} />
           ))}
-        </VStack>
+        </ActivityList>
       )}
 
-      {sessionId && transcriptModal && (
-        <Dialog
-          isOpen
-          aria-label={`Agent transcript: ${transcriptModal.title}`}
-          width="min(90vw, 48rem)"
-          maxHeight="85dvh"
-          onOpenChange={open => { if (!open) closeTranscript(); }}
-        >
-          <DialogHeader
-            title={transcriptModal.title}
-            onOpenChange={open => { if (!open) closeTranscript(); }}
-          />
+      {sessionId && modal && (
+        <Dialog isOpen aria-label={`Agent transcript: ${modal.title}`} width="min(90vw, 48rem)"
+          maxHeight="85dvh" onOpenChange={onOpenChange}>
+          <DialogHeader title={modal.title} onOpenChange={onOpenChange} />
           <section className="agent-transcript-dialog">
-            {transcriptModal.loading ? (
+            {modal.error !== undefined ? (
+              <Text role="alert" className="activity-error">{modal.error}</Text>
+            ) : !modal.transcript ? (
               <Spinner label="Loading transcript…" />
-            ) : transcriptModal.error ? (
-              <Text role="alert" className="activity-error">{transcriptModal.error}</Text>
-            ) : transcriptModal.payload && transcriptModal.payload.transcript.messages.length === 0 ? (
+            ) : !modal.transcript.messages.length ? (
               <Text color="secondary">No transcript messages yet.</Text>
             ) : (
-              transcriptModal.payload?.transcript.messages.map((message, index, messages) => (
-                <VStack key={message.id} gap={1}>
-                  <Text type="label" color="secondary">
-                    {message.role}
-                  </Text>
-                  <MessageContent
-                    role={message.role}
-                    text={message.text}
-                    sessionId={message.role === 'assistant' ? sessionId : undefined}
-                    activity={message.activity}
+              modal.transcript.messages.map(({id, role, text, activity}, index, messages) => (
+                <VStack key={id} gap={1}>
+                  <Text type="label" color="secondary">{role}</Text>
+                  <MessageContent role={role} text={text} activity={activity}
+                    sessionId={role === 'assistant' ? sessionId : undefined}
                     autoExpandPreview={isLatestNotice(messages, index)}
-                    working={transcriptModal.payload?.transcript.working}
-                  />
+                    working={modal.transcript?.working} />
                 </VStack>
               ))
             )}
@@ -604,117 +515,14 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
   );
 }
 
-function JobCard({
-  sessionId,
-  job,
-  sampledAt,
-  stopping,
-  expanded,
-  showAllOutput,
-  onToggleExpand,
-  onToggleShowAll,
-  onStop,
-}: {
-  sessionId: string;
-  job: BackgroundJobItem;
-  sampledAt: number;
-  stopping: boolean;
-  expanded: boolean;
-  showAllOutput: boolean;
-  onToggleExpand: () => void;
-  onToggleShowAll: () => void;
-  onStop: (nodeId: number) => void;
-}) {
-  return (
-    <Card className="activity-card" data-wait-blocked={job.waitingOn ? 'true' : undefined}>
-      <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
-        <StackItem size="fill">
-          <Text weight="semibold" maxLines={2} className="activity-title">
-            {job.title}
-          </Text>
-        </StackItem>
-        <HStack gap={2} wrap="wrap" vAlign="center">
-          <Text type="supporting" className={toneClassName(job.tone)}>
-            {job.statusLabel}
-          </Text>
-          {job.waitingOn && (
-            <Text type="supporting" className="activity-tone-warn">
-              Wait-blocked
-            </Text>
-          )}
-          {job.detached && (
-            <Text type="supporting" color="secondary">
-              Detached
-            </Text>
-          )}
-          {job.exitCode !== undefined && (
-            <Text type="supporting" color="secondary">
-              exit {job.exitCode}
-            </Text>
-          )}
-          {job.elapsedMs !== undefined && (
-            <Elapsed elapsedMs={job.elapsedMs} sampledAt={sampledAt} running={job.running} />
-          )}
-          {job.canStop && (
-            <Button
-              size="sm"
-              variant="destructive"
-              label={stopping ? 'Cancelling…' : 'Cancel'}
-              isDisabled={stopping}
-              onClick={() => onStop(job.nodeId)}
-            />
-          )}
-        </HStack>
-      </HStack>
-
-      <OutputSection
-        output={job.output}
-        preview={job.outputPreview}
-        shell
-        expanded={expanded}
-        sessionId={sessionId}
-        fullOutput={job.fullOutput}
-        showAll={showAllOutput}
-        onToggleExpand={onToggleExpand}
-        onToggleShowAll={onToggleShowAll}
-      />
-    </Card>
-  );
-}
-
-interface BackgroundJobsProps {
-  sessionId: string | null;
-  shown: boolean;
-}
-
-export function BackgroundJobsPanel(props: BackgroundJobsProps) {
+export function BackgroundJobsPanel(props: PanelProps) {
   return <BackgroundJobsContent key={props.sessionId ?? ''} {...props} />;
 }
 
-function BackgroundJobsContent({sessionId, shown}: BackgroundJobsProps) {
-  const {current: {snapshot, error}, refresh} = useSessionActivity(sessionId, shown, 'jobs');
-  const [expandedIds, setExpandedIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [showAllIds, setShowAllIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [stoppingIds, setStoppingIds] = useState<ReadonlySet<number>>(() => new Set());
-  const [actionError, setActionError] = useState<string>();
-
-  const stopJob = async (nodeId: number) => {
-    if (!sessionId) return;
-    setActionError(undefined);
-    setStoppingIds(prev => new Set(prev).add(nodeId));
-    try {
-      await client().sessionJobStop(sessionId, nodeId);
-      refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setStoppingIds(prev => {
-        const next = new Set(prev);
-        next.delete(nodeId);
-        return next;
-      });
-    }
-  };
+function BackgroundJobsContent(props: PanelProps) {
+  const {sessionId} = props;
+  const panel = useActivityPanel(props, 'jobs');
+  const {snapshot, refresh} = panel;
 
   if (!sessionId) {
     return (
@@ -743,42 +551,14 @@ function BackgroundJobsContent({sessionId, shown}: BackgroundJobsProps) {
         <Button size="sm" variant="ghost" label="Refresh" onClick={refresh} />
       </HStack>
 
-      {snapshot?.waitBlocked && (
-        <section className="activity-wait-banner" role="status">
-          <Text type="supporting" className="activity-tone-warn">
-            Current turn is wait-blocked by background work.
-          </Text>
-        </section>
-      )}
-
-      {(error || actionError) && (
-        <Text type="supporting" role="alert" className="activity-error">
-          {actionError ?? error}
-        </Text>
-      )}
-
-      {!snapshot && !error ? (
-        <Spinner label="Loading background jobs…" />
-      ) : !snapshot || jobs.length === 0 ? (
-        <Text color="secondary">No background jobs in this session.</Text>
-      ) : (
-        <VStack gap={2} className="activity-list">
-          {jobs.map(job => (
-            <JobCard
-              key={job.nodeId}
-              sessionId={sessionId}
-              job={job}
-              sampledAt={snapshot.nowMs}
-              stopping={stoppingIds.has(job.nodeId)}
-              expanded={expandedIds.has(job.nodeId)}
-              showAllOutput={showAllIds.has(job.nodeId)}
-              onToggleExpand={() => toggleId(setExpandedIds, job.nodeId)}
-              onToggleShowAll={() => toggleId(setShowAllIds, job.nodeId)}
-              onStop={nodeId => void stopJob(nodeId)}
-            />
-          ))}
-        </VStack>
-      )}
+      <ActivityList panel={panel} empty="No background jobs in this session.">
+        {jobs.map(job => (
+          <Card key={job.nodeId} className="activity-card" data-wait-blocked={job.waitingOn ? 'true' : undefined}>
+            <ItemHeader item={job} panel={panel} />
+            <OutputSection item={job} panel={panel} sessionId={sessionId} />
+          </Card>
+        ))}
+      </ActivityList>
     </section>
   );
 }

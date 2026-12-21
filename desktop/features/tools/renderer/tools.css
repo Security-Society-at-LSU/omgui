@@ -39,45 +39,49 @@
 }
 
 .tools-panel[data-tool-harness] {
-  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: var(--spacing-2);
   overflow-wrap: anywhere;
 }
 
-.tools-panel[data-tool-harness] :is(.tools-card, .tools-form, .tools-plugin-details, .tools-catalog, .tools-list > li) {
+.tools-panel[data-tool-harness],
+.tools-panel[data-tool-harness] :is(.tools-plugin-details, .tools-catalog, .tools-list > li),
+.standalone-sandbox .tools-audit {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.tools-panel[data-tool-harness] :is(.tools-form > *, .tools-toolbar > *, .tools-inline > *, .tools-actions, .astryx-button) {
+.tools-panel :is(.tools-form > *, .astryx-button),
+.tools-panel[data-tool-harness] :is(.tools-toolbar > *, .tools-inline > *, .tools-actions),
+.standalone-sandbox .tools-chips li {
   min-inline-size: 0;
   max-inline-size: 100%;
 }
 
-.tools-panel[data-tool-harness] :is(.tools-card, .tools-search, .tools-form input, .tools-form textarea,
-  .tools-inline > input, select, .tools-code, .tools-chips li, .tools-row, .tools-list > li, .tools-table :is(th, td)) {
-  border: 0;
-}
-
-.tools-panel[data-tool-harness] .tools-toolbar > label {
+.tools-panel .tools-toolbar > label {
   flex: 1 1 7.5rem;
 }
 
-.tools-panel[data-tool-harness] .tools-toolbar :is(select, input) {
+.tools-panel .tools-toolbar :is(select, input) {
   padding: var(--spacing-1) var(--spacing-2);
   min-block-size: var(--spacing-8);
 }
 
-.tools-panel :is(.tools-toolbar, .tools-inline) {
+.tools-panel :is(.tools-toolbar, .tools-inline, .tools-card-head, .tools-actions, .tools-row-meta, .tools-plugin-row),
+.tools-panel .tools-details li {
   display: flex;
   flex-wrap: wrap;
-  align-items: end;
   gap: var(--spacing-2);
 }
 
-.tools-panel .tools-toolbar > label,
-.tools-panel .tools-form > label,
-.tools-panel .tools-inline > label {
+.tools-panel :is(.tools-card-head, .tools-actions, .tools-row-meta) {
+  align-items: center;
+}
+
+.tools-panel :is(.tools-toolbar, .tools-inline) {
+  align-items: end;
+}
+
+.tools-panel :is(.tools-toolbar, .tools-form, .tools-inline) > label {
   display: grid;
   gap: var(--spacing-1);
   font-size: .875em;
@@ -86,7 +90,6 @@
 
 .tools-panel .tools-search {
   flex: 2 1 12rem;
-  min-inline-size: 0;
 }
 
 .tools-panel :focus-visible {
@@ -94,7 +97,6 @@
 }
 
 .tools-panel .tools-grid {
-  display: grid;
   gap: var(--spacing-3);
   min-inline-size: 0;
   align-items: start;
@@ -106,36 +108,28 @@
   }
 }
 
-.tools-panel .tools-card {
+.tools-panel :is(.tools-card, .tools-form) {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--spacing-2);
   min-inline-size: 0;
+}
+
+.tools-panel .tools-card {
   padding: var(--spacing-3);
-  border: thin solid var(--color-border);
   border-radius: var(--radius-element);
   background: var(--color-background-card);
 }
 
 .tools-panel .tools-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
   justify-content: space-between;
-  gap: var(--spacing-2);
 }
 
 .tools-panel .tools-card-head > .astryx-heading,
-.tools-panel :is(.tools-plugin-details, .tools-preview) dd {
-  margin: 0;
+.tools-panel :is(.tools-plugin-details, .tools-preview) dd,
+.tools-panel .tools-row-copy {
   min-inline-size: 0;
   overflow-wrap: anywhere;
-}
-
-.tools-panel :is(.tools-actions, .tools-row-meta) {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-2);
 }
 
 .tools-panel .tools-row {
@@ -151,19 +145,11 @@
 
 .tools-panel .tools-row-copy {
   grid-column: 1;
-  min-inline-size: 0;
-  overflow-wrap: anywhere;
 }
 
 .tools-panel .tools-row > .astryx-button {
   grid-column: 2;
   grid-row: 1;
-}
-
-.tools-panel :is(.tools-details, .tools-list, .tools-chips, .sandbox-providers) {
-  list-style: none;
-  margin: 0;
-  padding: 0;
 }
 
 .tools-panel :is(.tools-details, .tools-list),
@@ -174,25 +160,26 @@
 
 .tools-panel .tools-details {
   grid-column: 1 / -1;
+}
+
+.tools-panel :is(.tools-details, .tools-preview, .tools-table),
+.tools-panel .tools-plugin-row code,
+.tools-panel .tools-plugin-details dl,
+.tools-panel .tools-chips li {
   font-size: .8125em;
+}
+
+.tools-panel .tools-details,
+.tools-panel .tools-plugin-row code,
+.tools-panel :is(.tools-plugin-details, .tools-preview) dt {
   color: var(--color-text-secondary);
 }
 
-.tools-panel .tools-details li {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacing-2);
-  overflow-wrap: anywhere;
-}
-
 .tools-panel .tools-form {
-  display: grid;
-  gap: var(--spacing-2);
-  min-inline-size: 0;
   justify-items: start;
-  inline-size: 100%;
 }
 
+.tools-panel :is(.tools-form, .tools-table, .tools-plugin-row),
 .tools-panel .tools-form > label {
   inline-size: 100%;
 }
@@ -201,25 +188,19 @@
   font-size: .875em;
 }
 
-.tools-panel :is(.tools-note, .tools-error) {
-  margin: 0;
+.tools-panel :is(.tools-note, .tools-error, .tools-details li, .tools-plugin-row strong) {
   overflow-wrap: anywhere;
 }
 
-.tools-panel .tools-mono,
-.tools-panel .tools-code,
+.tools-panel :is(.tools-mono, .tools-code),
 .tools-panel .tools-plugin-row code {
   font-family: ui-monospace, monospace;
   overflow-wrap: anywhere;
 }
 
 .tools-panel .tools-code {
-  margin: 0;
   max-block-size: 12rem;
   overflow: auto;
-  padding: var(--spacing-2);
-  border-radius: var(--radius-element);
-  background: var(--color-background-body);
   white-space: pre-wrap;
 }
 
@@ -238,39 +219,21 @@
 }
 
 .tools-panel .tools-plugin-row {
-  display: flex;
-  flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--spacing-2);
-  inline-size: 100%;
   padding: var(--spacing-1) var(--spacing-2);
-  border: 0;
   border-radius: var(--radius-element);
-  background: transparent;
-  color: inherit;
-  font: inherit;
   text-align: start;
-  cursor: pointer;
 }
 
 .tools-panel .tools-plugin-row:hover {
   background: var(--color-background-body);
 }
 
-.tools-panel .tools-plugin-row strong {
-  overflow-wrap: anywhere;
-}
-
-.tools-panel .tools-plugin-row code {
-  font-size: .8125em;
-  color: var(--color-text-secondary);
-}
-
 .tools-panel .tools-plugin-details {
   gap: var(--spacing-2);
 }
 
-.tools-panel :is(.tools-plugin-details, .tools-audit) {
+.tools-panel :is(.tools-code, .tools-plugin-details, .tools-audit) {
   padding: var(--spacing-2);
   border-radius: var(--radius-element);
   background: var(--color-background-body);
@@ -281,8 +244,6 @@
   display: grid;
   grid-template-columns: minmax(6rem, max-content) minmax(0, 1fr);
   gap: var(--spacing-1) var(--spacing-3);
-  margin: 0;
-  font-size: .8125em;
 }
 
 @container tools-panel (inline-size < 27rem) {
@@ -296,10 +257,6 @@
   .tools-panel .tools-preview {
     grid-template-columns: minmax(0, 1fr);
   }
-}
-
-.tools-panel :is(.tools-plugin-details, .tools-preview) dt {
-  color: var(--color-text-secondary);
 }
 
 .tools-panel :is(.tools-catalog, .tools-audit) {
@@ -318,19 +275,12 @@
   gap: var(--spacing-1);
   padding: var(--spacing-1) var(--spacing-2);
   border-radius: var(--radius-element);
-  font-size: .8125em;
   overflow-wrap: anywhere;
 }
 
 .tools-panel .tools-table-wrap {
   overflow-x: auto;
   min-inline-size: 0;
-}
-
-.tools-panel .tools-table {
-  border-collapse: collapse;
-  inline-size: 100%;
-  font-size: .8125em;
 }
 
 .tools-panel .tools-table :is(th, td) {
@@ -346,10 +296,8 @@
 }
 
 .standalone-sandbox.tools-panel > .tools-card {
-  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   padding: 0;
-  border: 0;
   background: transparent;
   overflow-wrap: anywhere;
 }
@@ -368,28 +316,8 @@
   min-inline-size: 0;
 }
 
-.standalone-sandbox .tools-form,
-.standalone-sandbox .tools-audit {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.standalone-sandbox .tools-form > *,
-.standalone-sandbox .tools-chips li,
-.standalone-sandbox .astryx-button {
-  min-inline-size: 0;
-  max-inline-size: 100%;
-}
-
 .standalone-sandbox .tools-inline > input {
   flex: 1 1 10rem;
-}
-
-.standalone-sandbox .tools-form > label > input,
-.standalone-sandbox .tools-inline > input,
-.standalone-sandbox .tools-chips li,
-.standalone-sandbox .tools-list > li,
-.standalone-sandbox .tools-code {
-  border: 0;
 }
 
 .standalone-sandbox .astryx-switch-field > * {

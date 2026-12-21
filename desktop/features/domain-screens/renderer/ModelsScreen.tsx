@@ -12,7 +12,7 @@ import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, useEditorAction, ResourceStatus} from './domainScreenControls';
+import {defaultOptions, Feedback, ResourceStatus, submit, useEditorAction} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
 import {PlusIcon} from '../../../ui/SidebarIcons';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
@@ -27,8 +27,9 @@ const overrideLabels: Record<string, string> = {
 };
 const apiName = (api: string) => api === 'openai-completions' ? 'OpenAI compatible (chat)' : api || 'Default API';
 
-function Overrides({settings, busy, change}: {settings: ModelSettings; busy: boolean; change: EditModel}) {
+function Overrides({settings, busy, change}: SettingsProps) {
   const [draft, setDraft] = useState<ModelOverride & {revision: string; existing: boolean}>();
+  const cancel = () => setDraft(undefined);
   const selectorsId = useId();
   const editing = draft !== undefined;
   const selectors = useMemo(() => editing && <datalist id={selectorsId}>
@@ -43,11 +44,8 @@ function Overrides({settings, busy, change}: {settings: ModelSettings; busy: boo
       <Button label="Add override" size="sm" variant="secondary" isDisabled={busy}
         onClick={() => setDraft({selector: '', fields: {}, revision: settings.revision, existing: false})} />
     </HStack>}
-    {draft && <form className="preferences-fields" onSubmit={event => {
-      event.preventDefault();
-      const {selector, fields, revision} = draft;
-      void change({kind: 'override', value: {selector, fields}}, revision).then(saved => {if (saved) setDraft(undefined);});
-    }}>
+    {draft && <form className="preferences-fields" onSubmit={submit(() =>
+      change({kind: 'override', value: {selector: draft.selector, fields: draft.fields}}, draft.revision, cancel))}>
       <label>Model selector<input placeholder="Choose or enter provider/model" list={selectorsId} value={draft.selector} required disabled={busy || draft.existing} onChange={event => setDraft({...draft, selector: event.currentTarget.value})} /></label>
       {selectors}
       <VStack className="models-fields" gap={2}>{settings.overrideFields.map(({key, kind}) => {
@@ -68,14 +66,14 @@ function Overrides({settings, busy, change}: {settings: ModelSettings; busy: boo
       <VStack className="preferences-actions" gap={2}>
         <Button label="Save override" type="submit" isDisabled={busy || !draft.selector.trim()} />
         {draft.existing && <Button label="Remove override" type="button" variant="secondary" isDisabled={busy}
-          onClick={() => void change({kind: 'removeOverride', id: draft.selector}, draft.revision).then(saved => {if (saved) setDraft(undefined);})} />}
-        <Button label="Cancel" type="button" variant="ghost" isDisabled={busy} onClick={() => setDraft(undefined)} />
+          onClick={() => void change({kind: 'removeOverride', id: draft.selector}, draft.revision, cancel)} />}
+        <Button label="Cancel" type="button" variant="ghost" isDisabled={busy} onClick={cancel} />
       </VStack>
     </form>}
   </VStack>;
 }
 
-type EditModel = (change: ModelSettingsChange, revision?: string) => Promise<boolean>;
+type EditModel = (change: ModelSettingsChange, revision?: string, onSaved?: () => void) => Promise<void>;
 type Editor = 'new' | CustomProvider;
 type SettingsProps = {settings: ModelSettings; busy: boolean; change: EditModel};
 
@@ -113,7 +111,8 @@ function ProviderList({settings, busy, change, edit}: SettingsProps & {edit: (pr
     return item && <input type="checkbox" checked={item.enabled} aria-label={`Enable ${id}`} disabled={busy}
       onChange={event => void change({kind: 'provider', id, enabled: event.currentTarget.checked})} />;
   };
-  const other = settings.providers.filter(item => !settings.customProviders.some(custom => custom.id === item.id));
+  const custom = new Set(settings.customProviders.map(item => item.id));
+  const other = settings.providers.filter(item => !custom.has(item.id));
   return <>
     <VStack gap={1}>
       <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
@@ -152,10 +151,10 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
   }));
   const provider = draft.value;
   const modelInput = useRef<HTMLInputElement>(null);
-  const ids = [...new Set([...provider.models, ...splitSelectors(draft.pending)])];
+  const modelIds = (text: string) => [...new Set([...provider.models, ...splitSelectors(text)])];
+  const ids = modelIds(draft.pending);
   function addModels(text: string) {
-    const models = [...new Set([...provider.models, ...splitSelectors(text)])];
-    setDraft({...draft, value: {...provider, models}, pending: ''});
+    setDraft({...draft, value: {...provider, models: modelIds(text)}, pending: ''});
     modelInput.current?.focus();
   }
   const keepAuth = original && original.auth === provider.auth &&
@@ -171,14 +170,13 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
     : keepAuth && original.baseUrl !== provider.baseUrl && provider.auth !== 'none' ? 'Only use a trusted URL. This endpoint will use the existing authentication.'
     : undefined
   );
-  return <form className="preferences-fields models-editor" onSubmit={event => {
-      event.preventDefault();
-      if (duplicate || stale || draft.keyRejected) return;
-      const auth = keepAuth ? 'keep' : provider.auth;
-      const apiKeyEnv = auth === 'apiKey' ? provider.apiKeyEnv ?? '' : '';
-      void change({kind: 'customProvider', value: {...provider, models: ids, auth, apiKeyEnv}}, draft.revision)
-        .then(saved => {if (saved) close();});
-    }}>
+  const invalid = duplicate || stale || draft.keyRejected;
+  return <form className="preferences-fields models-editor" onSubmit={submit(() => {
+    if (invalid) return;
+    const auth = keepAuth ? 'keep' : provider.auth;
+    const apiKeyEnv = auth === 'apiKey' ? provider.apiKeyEnv ?? '' : '';
+    void change({kind: 'customProvider', value: {...provider, models: ids, auth, apiKeyEnv}}, draft.revision, close);
+  })}>
     <VStack gap={3} className="models-fields">
       <label>{original ? 'Provider ID · fixed' : 'Provider ID · required'}<input name="providerId" value={provider.id} required readOnly={!!original} disabled={busy} maxLength={128}
         placeholder="e.g. lab" autoFocus={!original} autoComplete="off" spellCheck={false}
@@ -186,9 +184,7 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
         onChange={event => setDraft({...draft, value: {...provider, id: event.currentTarget.value}})} />
       </label>
       <label>API type<select value={provider.api} disabled={busy} onChange={event => setDraft({...draft, value: {...provider, api: event.currentTarget.value}})}>
-        <option value="">Default</option>
-        {provider.api && !settings.apis.includes(provider.api) && <option value={provider.api}>{provider.api}</option>}
-        {settings.apis.map(api => <option key={api} value={api}>{apiName(api)}</option>)}
+        {defaultOptions(provider.api, settings.apis, apiName)}
       </select></label>
       <label className="models-wide">Base URL<input type="url" maxLength={2048} pattern="https?://.+" title="Use an HTTP or HTTPS URL."
         value={provider.baseUrl} disabled={busy} placeholder="e.g. http://localhost:1234/v1"
@@ -258,11 +254,11 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
       <Feedback error={error} />
       <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="between" paddingBlockStart={3}>
         {original && <Button label="Remove provider…" type="button" variant="ghost" size="sm" isDisabled={busy || stale}
-          onClick={() => void change({kind: 'removeCustomProvider', id: original.id}, draft.revision).then(saved => {if (saved) close();})} />}
+          onClick={() => void change({kind: 'removeCustomProvider', id: original.id}, draft.revision, close)} />}
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Button label="Cancel" type="button" variant="ghost" isDisabled={busy} onClick={() => close(true)} />
           <Button label="Save provider" variant="primary" type="submit" isLoading={busy}
-            isDisabled={busy || duplicate || stale || draft.keyRejected} />
+            isDisabled={busy || invalid} />
         </HStack>
       </HStack>
     </form>;
@@ -270,36 +266,36 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
 
 function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy: boolean; change: EditModel; revision: string}) {
   const [draft, setDraft] = useState<{model: string; effort: string; revision: string; beforeModel: string; beforeEffort: string}>();
-  const value = draft ?? item;
-  return <form className="preferences-fields" onSubmit={event => {
-    event.preventDefault();
-    if (draft) {
-      const {revision: baseline, ...fields} = draft;
-      void change({kind: 'harness', id: item.harness, ...fields}, baseline).then(saved => {if (saved) setDraft(undefined);});
-    }
-  }}>
+  const value = draft ?? {model: item.model, effort: item.effort, revision, beforeModel: item.model, beforeEffort: item.effort};
+  const reset = () => setDraft(undefined);
+  return <form className="preferences-fields" onSubmit={submit(() => {
+    if (!draft) return;
+    const {revision: baseline, ...fields} = draft;
+    void change({kind: 'harness', id: item.harness, ...fields}, baseline, reset);
+  })}>
     <Heading level={4}>{item.name}</Heading>
     {item.configPath && <Text type="supporting">{item.configPath}</Text>}
     <VStack className="models-fields" gap={2}>
       <label>Model<input placeholder="Harness default" value={value.model} disabled={busy}
-        onChange={event => setDraft({...draft ?? {effort: item.effort, revision, beforeModel: item.model, beforeEffort: item.effort}, model: event.currentTarget.value})} /></label>
+        onChange={event => setDraft({...value, model: event.currentTarget.value})} /></label>
       <label>Thinking level<select value={value.effort} disabled={busy}
-        onChange={event => setDraft({...draft ?? {model: item.model, revision, beforeModel: item.model, beforeEffort: item.effort}, effort: event.currentTarget.value})}>
-        <option value="">Default</option>
-        {value.effort && !item.efforts.includes(value.effort) && <option value={value.effort}>{value.effort}</option>}
-        {item.efforts.map(effort => <option key={effort}>{effort}</option>)}
+        onChange={event => setDraft({...value, effort: event.currentTarget.value})}>
+        {defaultOptions(value.effort, item.efforts)}
       </select></label>
     </VStack>
     <HStack gap={2} wrap="wrap">
       <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !draft}>Save defaults</Button>
-      {draft && <Button label="Discard changes" type="button" variant="ghost" size="sm" isDisabled={busy} onClick={() => setDraft(undefined)} />}
+      {draft && <Button label="Discard changes" type="button" variant="ghost" size="sm" isDisabled={busy} onClick={reset} />}
     </HStack>
   </form>;
 }
 
-function Settings({screen, providers, editor, edit}: {
-  screen: PollTarget; providers: boolean; editor?: Editor; edit: (item?: Editor) => void;
-}) {
+function Settings({screen, providers = false}: {screen: PollTarget; providers?: boolean}) {
+  const [editor, setEditor] = useState<Editor>();
+  function edit(item?: Editor) {
+    screen.current?.scrollTo(0, 0);
+    setEditor(item);
+  }
   const {ModelRoles, invalidateModelCatalog} = useSlots();
   const resource = useDomainResource(loadSettings, screen, settingsStamp);
   const {busy, feedback: message, clear, run} = useEditorAction(modelErrorText);
@@ -309,24 +305,25 @@ function Settings({screen, providers, editor, edit}: {
     invalidateModelCatalog();
     resource.reload();
   });
-  const change: EditModel = async (action, revision = settings?.revision) => {
-    if (!revision) return false;
-    return run(async () => {
-      const saved = await client().modelsEdit(revision, action);
-      if (!saved) return false;
-      resource.setValue(saved);
-      invalidateModelCatalog(saved.stamp);
-      let notice = 'Model settings saved.';
-      if (action.kind === 'customProvider' && !saved.catalogError && action.value.models.length) {
-        const enabled = new Set(saved.models.filter(row => row.enabled).map(row => row.selector));
-        const missing = action.value.models.some(id => !enabled.has(`${action.value.id}/${id}`));
-        notice = missing ? 'Provider saved. Check authentication and enabled models for missing IDs.'
-          : `Provider ${action.value.id} saved.`;
-      }
-      return notice;
-    });
-  };
+  const change: EditModel = (action, revision = settings?.revision, onSaved) => run(async () => {
+    if (!revision) return;
+    const saved = await client().modelsEdit(revision, action);
+    if (!saved) return;
+    resource.setValue(saved);
+    invalidateModelCatalog(saved.stamp);
+    onSaved?.();
+    if (action.kind !== 'customProvider' || saved.catalogError || !action.value.models.length) return 'Model settings saved.';
+    const enabled = new Set(saved.models.filter(row => row.enabled).map(row => row.selector));
+    const missing = action.value.models.some(id => !enabled.has(`${action.value.id}/${id}`));
+    return missing ? 'Provider saved. Check authentication and enabled models for missing IDs.'
+      : `Provider ${action.value.id} saved.`;
+  });
   return <>
+    {editor && <HStack gap={2} vAlign="center" wrap="wrap">
+      <InputIcon name="model" />
+      <Heading level={3}>{editor === 'new' ? 'Add provider' : `Edit ${editor.id}`}</Heading>
+      <Text type="supporting" color="secondary">Global</Text>
+    </HStack>}
     {!providers && <ModelRoles inEditor settingsStamp={settings?.stamp} />}
     <ResourceStatus error={resource.error && modelErrorText(resource.error)} reload={resource.reload} loading={!settings} />
     {!settings && editor && <Button label="Cancel" variant="ghost" onClick={() => edit()} />}
@@ -366,7 +363,6 @@ export function ModelsScreen({session = null, sessionProject, harness = null, pr
 } = {}) {
   const screen = useRef<HTMLElement>(null);
   const [page, setPage] = useState<Section>(() => requestedSection(request));
-  const [editor, setEditor] = useState<Editor>();
   const handled = useRef(request?.nonce);
   const navigate = (next: Section) => {
     screen.current?.scrollTo(0, 0);
@@ -377,27 +373,18 @@ export function ModelsScreen({session = null, sessionProject, harness = null, pr
     handled.current = request.nonce;
     navigate(requestedSection(request));
   }, [request]);
-  const edit = (item?: Editor) => {
-    screen.current?.scrollTo(0, 0);
-    setEditor(item);
-  };
   const title = 'OMP editor';
   return <VStack ref={screen} width="100%" className="preferences-panel standalone-domain models-screen" gap={3} role="region" aria-label={title}>
     <TileTabs className="models-nav" label={title + ' sections'} value={page} onChange={navigate}
       options={sections.map(section => ({value: section, label: section, short: shortLabel[section]}))} />
     <Activity mode={page === 'Providers' ? 'visible' : 'hidden'}>
-      {editor && <HStack gap={2} vAlign="center" wrap="wrap">
-        <InputIcon name="model" />
-        <Heading level={3}>{editor === 'new' ? 'Add provider' : `Edit ${editor.id}`}</Heading>
-        <Text type="supporting" color="secondary">Global</Text>
-      </HStack>}
-      <Settings screen={screen} providers editor={editor} edit={edit} />
+      <Settings screen={screen} providers />
     </Activity>
     <Activity mode={page === 'Model settings' ? 'visible' : 'hidden'}>
-      <Settings screen={screen} providers={false} edit={edit} />
+      <Settings screen={screen} />
     </Activity>
     <Activity mode={page === 'Agent definitions' ? 'visible' : 'hidden'}>
-      <AgentDefinitionsScreen inEditor session={session} sessionProject={sessionProject} />
+      <AgentDefinitionsScreen session={session} sessionProject={sessionProject} />
     </Activity>
     <Activity mode={page === 'Workflows' ? 'visible' : 'hidden'}>
       <WorkflowsScreen session={session} project={project} harness={harness} />

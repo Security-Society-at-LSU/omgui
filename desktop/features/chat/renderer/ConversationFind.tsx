@@ -176,7 +176,7 @@ export function useConversationFind(enabled: boolean, detached: boolean,
       aria-controls={open ? panelId : undefined} onClick={open ? closeFind : openFind} onKeyDown={open ? onFindKey : undefined} />,
     panel: open && <HStack id={panelId} role="search" aria-label="Conversation" className="conversation-find"
       gap={1} vAlign="center" paddingBlockEnd={2} onKeyDown={onFindKey}>
-      <StackItem size="fill" className="conversation-find-field">
+      <StackItem size="fill">
         <TextInput ref={input} label="Find in conversation" isLabelHidden placeholder="Find in conversation"
           type="search" width="100%" autoComplete="off" hasSpellCheck={false} value={query}
           onChange={value => {

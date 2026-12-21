@@ -1,12 +1,13 @@
 import {client} from './client';
-import {useEffect, useId, useRef, useState, useSyncExternalStore, type SVGProps} from 'react';
+import {useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type SVGProps} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack, StackItem} from '@astryxdesign/core/Layout';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Text} from '@astryxdesign/core/Text';
 import {USAGE_REFRESH_MS} from '../shared/usage';
-import type {SessionUsage, UsageAccount, UsageLimit, UsageMode, UsageProvider, UsageReport} from '../shared/api';
+import {useDomainResource} from '../../../ui/useDomainResource';
+import type {UsageAccount, UsageLimit, UsageMode, UsageProvider, UsageReport} from '../shared/api';
 import {
   isStale, percent, reportedAge, resetCaption, selectedAccount, usageAccounts, usagePeaks, usageWindows,
   type UsagePeaks,
@@ -39,15 +40,26 @@ function update(changes: Partial<Snapshot>) {
   snapshot = {...snapshot, ...changes, now: Date.now()};
   for (const notify of listeners) notify();
 }
-function subscribe(notify: () => void) {
+function subscribe(mode: UsageMode, notify: () => void) {
   listeners.add(notify);
   if (clock === undefined) clock = window.setInterval(() => update({}), 60_000);
+  if (viewers[mode]++ === 0) {
+    void refresh(mode);
+    timers[mode] = window.setInterval(() => void refresh(mode), USAGE_REFRESH_MS);
+  }
   return () => {
     listeners.delete(notify);
     if (!listeners.size) { window.clearInterval(clock); clock = undefined; }
+    if (--viewers[mode] === 0) window.clearInterval(timers[mode]);
   };
 }
+
 function readSnapshot() { return snapshot; }
+
+function useUsage(mode: UsageMode) {
+  const watch = useCallback((notify: () => void) => subscribe(mode, notify), [mode]);
+  return useSyncExternalStore(watch, readSnapshot);
+}
 
 function refresh(mode: UsageMode, force = false) {
   if (inFlight[mode]) return inFlight[mode];
@@ -67,23 +79,8 @@ function refresh(mode: UsageMode, force = false) {
     };
     update({[mode]: {loading: false, current: result, lastGood, receivedAt: Date.now()}});
   };
-  const pending = work().finally(() => { delete inFlight[mode]; });
-  inFlight[mode] = pending;
-  return pending;
-}
-
-function useUsage(mode: UsageMode) {
-  const value = useSyncExternalStore(subscribe, readSnapshot);
-  useEffect(() => {
-    if (viewers[mode]++ === 0) {
-      void refresh(mode);
-      timers[mode] = window.setInterval(() => { void refresh(mode); }, USAGE_REFRESH_MS);
-    }
-    return () => {
-      if (--viewers[mode] === 0) { window.clearInterval(timers[mode]); delete timers[mode]; }
-    };
-  }, [mode]);
-  return value;
+  inFlight[mode] = work().finally(() => { delete inFlight[mode]; });
+  return inFlight[mode];
 }
 
 async function redeem(ticket: string) {
@@ -262,21 +259,12 @@ function Providers({providers, now, spending, stale = false, recorded = false, s
 }
 
 function SessionTotals({session, revision}: {session: string | null; revision: number}) {
-  const [reading, setReading] = useState<{id: string; revision: number; usage?: SessionUsage; error?: boolean} | null>(null);
-  useEffect(() => {
-    if (!session) return;
-    let active = true;
-    void client().sessionUsage(session).then(
-      usage => { if (active) setReading({id: session, revision, usage}); },
-      () => { if (active) setReading({id: session, revision, error: true}); },
-    );
-    return () => { active = false; };
-  }, [session, revision]);
+  const load = useCallback(() => session ? client().sessionUsage(session) : undefined, [session, revision]);
+  const {value, error} = useDomainResource(load);
   if (!session) return <Text type="supporting" color="secondary">Select a session to see its spend and tokens.</Text>;
-  const current = reading?.id === session && reading.revision === revision ? reading : null;
-  if (current?.error) return <Text role="alert">Could not read saved session usage.</Text>;
-  if (!current?.usage) return <Text role="status">Reading saved session usage…</Text>;
-  const {cost, tokens} = current.usage;
+  if (error !== undefined) return <Text role="alert">Could not read saved session usage.</Text>;
+  if (!value) return <Text role="status">Reading saved session usage…</Text>;
+  const {cost, tokens} = value;
   const amount = cost.value === null ? 'Not reported' : `$${cost.value.toFixed(4)}${cost.partial ? ' (partial)' : ''}`;
   const count = tokens.value === null ? 'Not reported' : `${tokens.value.toLocaleString()}${tokens.partial ? ' (partial)' : ''}`;
   return <Text>Session · {amount} · {count} tokens</Text>;
@@ -292,8 +280,7 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
   const failed = !!report?.reportError;
   const fallback = failed ? live.lastGood ?? history.lastGood : !report ? history.lastGood : undefined;
   const updated = !failed && report?.generatedAt != null ? `Updated ${updatedTime.format(report.generatedAt)}` : '';
-  const source = fallback ?? report;
-  const selected = selection && selectedAccount(selection, source);
+  const selected = selection && selectedAccount(selection, fallback ?? report);
   const unmatched = selection && !selected;
   const selectionView = unmatched ? 'snapshot' : fallback ? 'recorded' : 'current';
   useEffect(() => {
@@ -310,7 +297,7 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
   return <VStack ref={panel} gap={3} className="usage-panel">
     <HStack gap={2} align="center" justify="between" wrap="wrap">
       <Text type="supporting" color="secondary" role="status">{live.loading || !report ? 'Reading subscriptions and usage…' : updated}</Text>
-      <Button label="Refresh" size="sm" isLoading={live.loading} isDisabled={!!spending} onClick={() => { void refresh('live', true); }} />
+      <Button label="Refresh" size="sm" isLoading={live.loading} isDisabled={!!spending} onClick={() => void refresh('live', true)} />
     </HStack>
     <SessionTotals session={session} revision={revision} />
     <Text type="supporting" color="secondary">Account limits span chats. Session totals cover this chat.</Text>

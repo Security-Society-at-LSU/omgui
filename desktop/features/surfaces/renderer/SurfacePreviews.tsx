@@ -18,69 +18,38 @@ const MAX_CACHE = 64;
 const cache = new Map<string, SurfacePreview | null>();
 const pending = new Map<string, Promise<SurfacePreview | null>>();
 const queue: Array<() => void> = [];
-let inFlight = 0;
+let availableSlots = MAX_IN_FLIGHT;
 
-function previewKey(session: string, scope: string, kind: SurfacePreviewTarget['kind'], value: string): string {
-  return `${session}\0${scope}\0${kind}\0${value}`;
-}
-
-function getCachedPreview(key: string): SurfacePreview | null | undefined {
-  if (!cache.has(key)) return undefined;
-  const value = cache.get(key)!;
-  cache.delete(key);
-  cache.set(key, value);
+function getCachedPreview(key: string) {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
   return value;
 }
 
-function setCachedPreview(key: string, value: SurfacePreview | null) {
-  if (cache.has(key)) cache.delete(key);
-  else if (cache.size >= MAX_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(key, value);
-}
-
-function pump() {
-  while (inFlight < MAX_IN_FLIGHT && queue.length > 0) {
-    const start = queue.shift()!;
-    inFlight++;
-    start();
+async function loadPreview(key: string, session: string, target: SurfacePreviewTarget) {
+  if (availableSlots > 0) availableSlots--;
+  else await new Promise<void>(resolve => queue.push(resolve));
+  try {
+    const result = await client().surfacesPreview(session, target);
+    cache.set(key, result);
+    if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
+    return result;
+  } finally {
+    const next = queue.shift();
+    if (next) next();
+    else availableSlots++;
   }
 }
 
-function enqueue<T>(run: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    queue.push(() => {
-      let task: Promise<T>;
-      try {
-        task = run();
-      } catch (error) {
-        inFlight--;
-        pump();
-        reject(error);
-        return;
-      }
-      task.then(resolve, reject).finally(() => {
-        inFlight--;
-        pump();
-      });
-    });
-    pump();
-  });
-}
-
-function thumbnail(key: string, session: string, kind: SurfacePreviewTarget['kind'], value: string) {
+function thumbnail(key: string, session: string, target: SurfacePreviewTarget) {
   const cached = getCachedPreview(key);
   if (cached !== undefined) return Promise.resolve(cached);
   const loading = pending.get(key);
   if (loading) return loading;
-  const request = enqueue(() => client().surfacesPreview(session, {kind, value}))
-    .then(result => {
-      setCachedPreview(key, result);
-      return result;
-    })
-    .finally(() => pending.delete(key));
+  const request = loadPreview(key, session, target).finally(() => pending.delete(key));
   pending.set(key, request);
   return request;
 }
@@ -97,7 +66,7 @@ export function SurfaceReference({session, target, description, fallback, classN
   const scope = useContext(PreviewScope);
   const {kind, value} = target;
   const enabled = navigation?.session === session;
-  const key = previewKey(session, scope, kind, value);
+  const key = `${session}\0${scope}\0${kind}\0${value}`;
   const element = useRef<HTMLSpanElement>(null);
   const [preview, setPreview] = useState<SurfacePreview | null | undefined>(() => (enabled ? getCachedPreview(key) : undefined));
   const [opened, setOpened] = useState<string>();
@@ -106,16 +75,9 @@ export function SurfaceReference({session, target, description, fallback, classN
   const type = cardKind(target);
   const optional = kind === 'url' || (kind === 'file' && type === 'browser');
   useEffect(() => {
-    if (!enabled) {
-      setPreview(undefined);
-      return;
-    }
-    const cached = getCachedPreview(key);
-    if (cached !== undefined) {
-      setPreview(cached);
-      return;
-    }
-    setPreview(undefined);
+    const cached = enabled ? getCachedPreview(key) : undefined;
+    setPreview(cached);
+    if (!enabled || cached !== undefined) return;
     const node = element.current;
     const view = node?.ownerDocument.defaultView;
     if (!view || !node) return;
@@ -123,7 +85,7 @@ export function SurfaceReference({session, target, description, fallback, classN
     const observer = new view.IntersectionObserver(([entry]) => {
       if (!entry?.isIntersecting) return;
       observer.disconnect();
-      void thumbnail(key, session, kind, value).then(result => {
+      void thumbnail(key, session, {kind, value}).then(result => {
         if (!disposed) setPreview(result);
       }, () => { if (!disposed) setPreview(null); });
     }, {rootMargin: '400px'});

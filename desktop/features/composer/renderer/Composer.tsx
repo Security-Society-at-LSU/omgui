@@ -9,7 +9,6 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import type {Transcript} from '../../transcript/shared/api';
-import type {BusySendMode} from '../../preferences/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 import {FolderIcon} from '../../../ui/SidebarIcons';
@@ -32,6 +31,16 @@ import {changeDraftText, hasDraftContent, type Draft, activeImages, addFiles, is
 import {usePaneSlot} from '../../../ui/usePaneSlot';
 import {FileChip} from '../../../ui/FileChip';
 import {harnessNames} from '../../../ui/harnessNames';
+
+type ActiveCompletion = CompletionToken & {kind: 'commands' | 'files'};
+
+function needsModelChoices(token: ActiveCompletion | null) {
+  return token?.kind === 'commands' && !token.query && (token.argument === 'model' || token.argument === 'switch');
+}
+
+function modelChoices({state, efforts}: ComposerControlAccess) {
+  return {models: state.models, roles: state.roles, efforts};
+}
 
 type Todo = NonNullable<Transcript['todos']>[number];
 
@@ -99,7 +108,6 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const commands = transcript?.commands;
   const {todos, branch, stream, activeTurn} = data ?? {};
   const sendBlocked = (reason?: string) => operations.blocked(id, reason);
-  const send = (mode?: BusySendMode, turn?: string) => { if (id) void operations.send(id, drafts.getSnapshot(id).draft, mode, turn); };
   const reconnect = useCallback(async () => Boolean(id && await operations.control(id, 'reconnect') === true), [id, operations]);
   const interrupt = useCallback(() => { if (id) void operations.control(id, 'interrupt'); }, [id, operations]);
   const recovery = data?.disconnect && <HStack gap={2} vAlign="center">
@@ -123,7 +131,6 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const subscribe = useCallback((notify: () => void) => drafts.subscribe(id, notify), [drafts, id]);
   const getSnapshot = useCallback(() => drafts.getSnapshot(id), [drafts, id]);
   const {draft, error} = useSyncExternalStore(subscribe, getSnapshot);
-  type ActiveCompletion = CompletionToken & {kind: 'commands' | 'files'};
   const [completion, setCompletion] = useState<{session: string | null; token: ActiveCompletion} | null>(null);
   const composingCompletion = useRef(false);
   const canMention = !!id && !!project && !isNonlocal;
@@ -170,11 +177,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const commandRows = useMemo(() => {
     if (active?.kind !== 'commands' || !availableCommands) return [];
     if (!active.argument) return commandSuggestions(availableCommands, active.query, ompSession);
-    if (!ompSession) return [];
-    if (!applicableControls) return [];
-    return modelArgumentSuggestions(active, {
-      models: applicableControls.state.models, roles: applicableControls.state.roles, efforts: applicableControls.efforts,
-    });
+    return ompSession && applicableControls ? modelArgumentSuggestions(active, modelChoices(applicableControls)) : [];
   }, [active, availableCommands, applicableControls, ompSession]);
   const fileSuggestions = useProjectSuggestions(id, project, mentionQuery);
   function completionAt(input: HTMLTextAreaElement): ActiveCompletion | null {
@@ -185,8 +188,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     const mention = canMention ? mentionCompletion(value, start, end) : null;
     return mention && {...mention, kind: 'files'};
   }
-  function readCompletion(input: HTMLTextAreaElement) {
-    const token = completionAt(input);
+  function readCompletion(input: HTMLTextAreaElement, token = completionAt(input)) {
     setCompletion(current => token
       ? current?.session === id && current.token.kind === token.kind && sameCompletion(current.token, token) ? current : {session: id, token}
       : null);
@@ -256,8 +258,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     });
   }
   const mentioning = mentionQuery !== undefined;
-  const emptyModelArgument = active?.kind === 'commands' && (active.argument === 'model' || active.argument === 'switch') && !active.query;
-  const argumentStatus = emptyModelArgument && !commandRows.length
+  const argumentStatus = needsModelChoices(active) && !commandRows.length
     ? applicableControls?.state.modelUnavailable ?? 'No model choices are available yet. Use the Model picker or try again.'
     : undefined;
   const suggestions = useComposerSuggestions({rows: mentioning ? fileSuggestions.rows : commandRows,
@@ -287,12 +288,10 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   );
   async function startGoal(snapshot: Draft) {
     if (sendBlock || working || !applicableControls || applicableControls.disabled) {
-      sendBlocked(sendBlock ?? 'Wait for the session to be ready.');
-      return;
+      return sendBlocked(sendBlock ?? 'Wait for the session to be ready.');
     }
     if (!snapshot.text.trim() || snapshot.images.length || snapshot.files.length) {
-      sendBlocked('Enter a text goal without attachments.');
-      return;
+      return sendBlocked('Enter a text goal without attachments.');
     }
     setStartingGoal(true);
     let target = id;
@@ -302,62 +301,43 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       await applicableControls.startGoal(target, snapshot.text);
       drafts.take(target, snapshot);
       drafts.setError(target, undefined);
-      setGoalScope(current => current === scope ? target ?? undefined : current);
     } catch (cause) {
       drafts.setError(target, cause instanceof Error ? cause.message : String(cause));
-      if (target) setGoalScope(current => current === scope ? target ?? undefined : current);
     } finally {
+      if (target) setGoalScope(current => current === scope ? target ?? undefined : current);
       setStartingGoal(false);
     }
   }
   function sendDraft(override = false) {
     if (!hasSubmittableDraft) return;
     editor.current?.focus({preventScroll: true});
-    if (composingGoal) {
-      void startGoal(getSnapshot().draft);
-      return;
-    }
-    const command = harness === 'omp' && !isNonlocal && unavailableOmpSessionCommand(getSnapshot().draft.text);
-    if (command) {
-      sendBlocked(`${command} is not available in the desktop composer.`);
-      return;
-    }
     const snapshot = getSnapshot().draft;
-    const modelCommand = effectiveHarness === 'omp' && draftModelCommand(snapshot.text);
+    if (composingGoal) return void startGoal(snapshot);
+    const command = harness === 'omp' && !isNonlocal && unavailableOmpSessionCommand(snapshot.text);
+    if (command) return sendBlocked(`${command} is not available in the desktop composer.`);
+
+    const modelCommand = ompSession && draftModelCommand(snapshot.text);
     if (modelCommand && (!id || (modelCommand === 'role' && localRole))) {
-      const pick = applicableControls && draftModelSelection(snapshot.text, {
-        models: applicableControls.state.models, roles: applicableControls.state.roles, efforts: applicableControls.efforts,
-      });
+      const pick = applicableControls && draftModelSelection(snapshot.text, modelChoices(applicableControls));
       if (!applicableControls || !pick || images.length || attachedFiles.length) {
-        sendBlocked('Choose a listed model, model role or effort, and run this command without attachments.');
-      } else {
-        void applicableControls.select(pick.kind, pick.value, pick.modelEffort).then(applied => {
-          if (!applied) {
-            sendBlocked('The model selection is not available yet.');
-          } else if (draftSession.current === id && getSnapshot().draft === snapshot) {
-            sendBlocked();
-            updateDraft(id, changeDraftText(snapshot, ''));
-            setCompletion(null);
-          }
-        });
+        return sendBlocked('Choose a listed model, model role or effort, and run this command without attachments.');
       }
-      return;
+      return void applicableControls.select(pick.kind, pick.value, pick.modelEffort).then(applied => {
+        if (!applied) return sendBlocked('The model selection is not available yet.');
+        if (draftSession.current !== id || getSnapshot().draft !== snapshot) return;
+        sendBlocked();
+        updateDraft(id, changeDraftText(snapshot, ''));
+        setCompletion(null);
+      });
     }
     const blocked = sendBlock ?? (!id && !canStart ? 'Choose a model for the new session first.' : undefined);
-    if (blocked) {
-      setDraftBlock({scope, reason: blocked});
-      return;
-    }
-    if (!id) {
-      newSession.start(true);
-      return;
-    }
+    if (blocked) return setDraftBlock({scope, reason: blocked});
+    if (!id) return void newSession.start(true);
     const delivery = working ? (override ? alternate : mode) : undefined;
     if (delivery === 'steer' && !activeTurn) {
-      sendBlocked('Steer is unavailable for this turn. Use Queue to send after it ends.');
-      return;
+      return sendBlocked('Steer is unavailable for this turn. Use Queue to send after it ends.');
     }
-    send(delivery, delivery === 'steer' ? activeTurn : undefined);
+    void operations.send(id, snapshot, delivery, delivery === 'steer' ? activeTurn : undefined);
   }
 
   function onEditorKey(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -366,11 +346,9 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if (event.key === 'Tab' && !event.ctrlKey) {
       const token = completionAt(event.currentTarget);
-      if (token?.kind === 'commands' && !token.query && (token.argument === 'model' || token.argument === 'switch')) {
-        event.preventDefault();
-        readCompletion(event.currentTarget);
-        return;
-      }
+      if (!needsModelChoices(token)) return;
+      event.preventDefault();
+      return readCompletion(event.currentTarget, token);
     }
     if (event.key === 'Escape' && !event.ctrlKey && canEscapeInterrupt) {
       event.preventDefault();
@@ -401,43 +379,30 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     drafts.setError(id, undefined);
   }
 
-  async function attachFiles(selected: File[]): Promise<string | undefined> {
-    if (!selected.length) return undefined;
-    if (isNonlocal) {
-      const message = 'File attachments are only supported in local sessions.';
-      drafts.setError(id, message);
-      return message;
-    }
+  async function attachFiles(selected: File[]) {
+    if (!selected.length) return;
+    if (isNonlocal) return drafts.setError(id, 'File attachments are only supported in local sessions.');
     const input = editor.current;
-    if (!input) return undefined;
+    if (!input) return;
     const {value, selectionStart: start, selectionEnd: end} = input;
-    const classified = await Promise.all(selected.map(async file => ({file, isPng: await isPngFile(file)})));
-    if (draftSession.current !== id || editor.current !== input) return 'The conversation changed. Attach the files again.';
-    const pngs = classified.filter(entry => entry.isPng).map(entry => entry.file);
-    const others = classified.filter(entry => !entry.isPng).map(entry => entry.file);
-    const currentDraft = getSnapshot().draft;
+    const isPng = await Promise.all(selected.map(isPngFile));
+    if (draftSession.current !== id || editor.current !== input) return;
+    const pngs = selected.filter((_, i) => isPng[i]);
     if (pngs.length && (value !== input.value || start !== input.selectionStart || end !== input.selectionEnd)) {
-      const message = 'The draft or selection changed. Attach the images again.';
-      drafts.setError(id, message);
-      return message;
+      return drafts.setError(id, 'The draft or selection changed. Attach the images again.');
     }
-    const imageResult = pngs.length ? pasteImages(currentDraft, pngs, start, end) : {draft: currentDraft, inserted: ''};
-    if (imageResult.warning || !imageResult.draft) {
-      drafts.setError(id, imageResult.warning);
-      return imageResult.warning;
-    }
-    const fileResult = others.length ? addFiles(imageResult.draft, others) : {draft: imageResult.draft};
-    if (fileResult.warning || !fileResult.draft) {
-      drafts.setError(id, fileResult.warning);
-      return fileResult.warning;
-    }
-    drafts.setError(id, undefined);
+    const current = getSnapshot().draft;
+    const images = pngs.length ? pasteImages(current, pngs, start, end) : {draft: current, inserted: ''};
+    if (!images.draft) return drafts.setError(id, images.warning);
+    const files = addFiles(images.draft, selected.filter((_, i) => !isPng[i]));
+    drafts.setError(id, files.warning);
+    if (!files.draft) return;
+
     input.focus({preventScroll: true});
-    if (imageResult.inserted && !input.ownerDocument.execCommand('insertText', false, imageResult.inserted)) {
-      setEditorValue(input, fileResult.draft.text, start + imageResult.inserted.length);
+    if (images.inserted && !input.ownerDocument.execCommand('insertText', false, images.inserted)) {
+      setEditorValue(input, files.draft.text, start + images.inserted.length);
     }
-    updateDraft(id, fileResult.draft);
-    return undefined;
+    updateDraft(id, files.draft);
   }
 
   const toolbar = (
@@ -525,17 +490,10 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
                 }}
                 onFocus={event => readCompletion(event.currentTarget)}
                 onSelect={event => readCompletion(event.currentTarget)}
-                onBlur={() => {
-                  composingCompletion.current = false;
-                  setCompletion(null);
-                }}
-                onCompositionStart={() => {
-                  composingCompletion.current = true;
-                  setCompletion(null);
-                }}
-                onCompositionEnd={event => {
-                  composingCompletion.current = false;
-                  readCompletion(event.currentTarget);
+                onCompositionChange={(composing, completed) => {
+                  composingCompletion.current = composing;
+                  if (completed) readCompletion(completed);
+                  else setCompletion(null);
                 }}
                 onPaste={event => {
                   const files = Array.from(event.clipboardData.files);

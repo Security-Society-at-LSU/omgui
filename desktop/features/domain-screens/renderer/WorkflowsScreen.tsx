@@ -1,12 +1,13 @@
 import {client} from './client';
 import {POLL_MS, useDomainResource} from '../../../ui/useDomainResource';
-import {useMemo, useRef, useState} from 'react';
+import {useEffect, useMemo, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, useEditorAction, ModelSelectors, ResourceStatus, useApplyModel, type SessionTarget} from './domainScreenControls';
+import {Feedback, ModelSelectors, ResourceStatus, submit, useEditorAction} from './domainScreenControls';
+import {useSlots} from './slots';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
 const emptyRules: ManagedRules = {kind: 'managed', name: '', description: '', allowed: [], disallowed: [], notes: '', routing: [], steps: [], blocks: []};
@@ -117,30 +118,32 @@ function ManagedFields({rules, loadAgents, update}: {
   </>;
 }
 
-function copyWorkflow(workflow: Workflow): Workflow {
-  const {rules, models, role} = workflow;
-  switch (rules.kind) {
-    case 'managed': return {role: '', models, rules: {...rules, name: `${rules.name} copy`}};
-    case 'external': case 'handWritten': return {role: '', models, rules: {...emptyRules, name: `${role} copy`, notes: rules.text}};
-    case 'none': return {role: '', models, rules: {...emptyRules, name: `${role} copy`}};
-  }
+function copyWorkflow({rules, models, role}: Workflow): Workflow {
+  const source = rules.kind === 'managed' ? rules : {...emptyRules, name: role, notes: 'text' in rules ? rules.text : ''};
+  return {role: '', models, rules: {...source, name: `${source.name} copy`}};
 }
 
-export function WorkflowsScreen(target: SessionTarget) {
+export function WorkflowsScreen({session, harness, project = null}: {
+  session: string | null; harness: string | null; project?: string | null;
+}) {
   const screen = useRef<HTMLElement>(null);
   const definitions = useDomainResource(loadWorkflows, screen);
-  const {session} = target;
   const [pendingAgents] = useState(() => new Set<string | null>());
   const loadAgents = useMemo(() => routingReader(session, pendingAgents), [session, pendingAgents]);
-  const apply = useApplyModel(target);
+  const {applyModelChoice} = useSlots();
+  const apply = useEditorAction();
+  useEffect(apply.clear, [session, harness, project, apply.clear]);
+  const applyRole = (value: string) => apply.run(async () => {
+    if (harness !== 'omp') return;
+    const warning = await applyModelChoice({session, harness, project}, {kind: 'role', value});
+    return warning ?? (session ? `Selected ${value} for the current session.` : `Selected ${value} for the next omp session.`);
+  });
   const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: Workflow; models: string}>();
   const {busy, feedback, clear, run} = useEditorAction();
   const data = definitions.value;
-  const revision = editor?.revision ?? data?.revision;
-  const previousRole = editor?.previousRole ?? null;
-  const draft = editor?.draft ?? emptyWorkflow;
-  const modelText = editor?.models ?? '';
+  const {revision = data?.revision, previousRole = null, draft = emptyWorkflow, models: modelText = ''} = editor ?? {};
   const conflict = data?.revision !== revision;
+  const {rules} = draft;
   function choose(workflow?: Workflow, copy = false, baseline = data?.revision) {
     const next = workflow && copy ? copyWorkflow(workflow) : workflow ?? emptyWorkflow;
     clear();
@@ -150,11 +153,11 @@ export function WorkflowsScreen(target: SessionTarget) {
     if (!revision) return;
     setEditor({revision, previousRole, draft: next, models});
   }
-  async function save(change: WorkflowChange) {
+  function save(change: WorkflowChange) {
     if (!data || !revision || conflict) return;
-    await run(async () => {
+    return run(async () => {
       const saved = await client().workflowEdit(revision, change);
-      if (!saved) return false;
+      if (!saved) return;
       definitions.setValue(saved);
       let selected;
       if (change.kind === 'save') {
@@ -166,7 +169,7 @@ export function WorkflowsScreen(target: SessionTarget) {
     });
   }
   return <VStack role="region" aria-label="Workflows" ref={screen} gap={3}>
-    <Text type="supporting">Global OMP roles and RULES.md. {apply.enabled
+    <Text type="supporting">Global OMP roles and RULES.md. {harness === 'omp'
       ? session ? 'Use role changes the current OMP chat.' : 'Use role sets the role for your next OMP chat.'
       : 'Select an OMP chat to use a role.'}</Text>
     <ResourceStatus loading={!data} error={definitions.error} reload={definitions.reload} />
@@ -181,28 +184,25 @@ export function WorkflowsScreen(target: SessionTarget) {
         <VStack className="preferences-actions" gap={2}>
           <Button label={`Edit ${workflow.role}`} variant="secondary" size="sm" aria-pressed={previousRole === workflow.role} isDisabled={busy} onClick={() => choose(workflow)} />
           {workflow.rules.kind !== 'none' && <Button label={`Copy ${workflow.role}`} size="sm" variant="ghost" isDisabled={busy} onClick={() => choose(workflow, true)} />}
-          {apply.enabled && <Button label={`Use role ${workflow.role}`} size="sm" variant="ghost" isDisabled={apply.busy} onClick={() => void apply.apply('role', workflow.role)} />}
+          {harness === 'omp' && <Button label={`Use role ${workflow.role}`} size="sm" variant="ghost" isDisabled={apply.busy} onClick={() => void applyRole(workflow.role)} />}
         </VStack>
       </li>)}</ul>
-      <Feedback error={apply.error} notice={apply.notice} />
+      <Feedback {...apply.feedback} />
       <Heading level={3}>{previousRole ? `Edit ${previousRole}` : 'New workflow'}</Heading>
       <Feedback error={feedback.error ?? (conflict ? 'Workflow files changed on disk. Reload the saved workflow before saving.' : undefined)} notice={feedback.notice} />
       {conflict && <Button label="Reload saved workflow" size="sm" onClick={() => choose(data.workflows.find(row => row.role === previousRole))} />}
-      <form className="preferences-fields" onSubmit={event => {
-        event.preventDefault();
-        void save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(modelText)}});
-      }}>
+      <form className="preferences-fields" onSubmit={submit(() =>
+        save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(modelText)}}))}>
         <fieldset disabled={busy} className="preferences-fields">
-          <label>Role<input value={draft.role} maxLength={128} readOnly={draft.rules.kind === 'external'}
+          <label>Role<input value={draft.role} maxLength={128} readOnly={rules.kind === 'external'}
             placeholder={previousRole ? '' : 'Generated from the workflow name if blank'} onChange={event => update({...draft, role: event.currentTarget.value})} /></label>
-          {draft.rules.kind === 'external' && <Text type="supporting">This workflow was edited outside Oh My GUI and cannot be renamed here.</Text>}
+          {rules.kind === 'external' && <Text type="supporting">This workflow was edited outside Oh My GUI and cannot be renamed here.</Text>}
           <ModelSelectors value={modelText} placeholder="provider/model, @default" onChange={value => update(draft, value)} />
-          {draft.rules.kind === 'managed' ?
-            <ManagedFields rules={draft.rules} loadAgents={loadAgents} update={rules => update({...draft, rules})} />
-            : draft.rules.kind === 'none' ? <Text type="supporting">No RULES.md section for this role.</Text>
-            : <label>Rules Markdown<textarea rows={8} value={draft.rules.text} onChange={event => {
-              if (draft.rules.kind === 'external' || draft.rules.kind === 'handWritten') update({...draft, rules: {...draft.rules, text: event.currentTarget.value}});
-            }} /></label>}
+          {rules.kind === 'managed' ?
+            <ManagedFields rules={rules} loadAgents={loadAgents} update={rules => update({...draft, rules})} />
+            : rules.kind === 'none' ? <Text type="supporting">No RULES.md section for this role.</Text>
+            : <label>Rules Markdown<textarea rows={8} value={rules.text}
+              onChange={event => update({...draft, rules: {...rules, text: event.currentTarget.value}})} /></label>}
         </fieldset>
         <VStack className="preferences-actions" gap={2}>
           <Button label="Save workflow" type="submit" isDisabled={busy || conflict || previousRole === 'default'} />

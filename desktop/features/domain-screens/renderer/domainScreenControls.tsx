@@ -1,12 +1,9 @@
 import {client} from './client';
-import {useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
+import {useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Text} from '@astryxdesign/core/Text';
 import type {ModelCatalog} from '../shared/api';
-import {useSlots} from './slots';
 
-export type SessionTarget = {session: string | null; harness: string | null; project?: string | null};
 let queuedCatalog: Promise<ModelCatalog> | undefined;
 function loadCatalog() {
   return queuedCatalog ??= Promise.resolve().then(() => {
@@ -15,31 +12,37 @@ function loadCatalog() {
   });
 }
 
-export function Screen({title, children, embedded = false, ref}: {
-  title: string; children: ReactNode; embedded?: boolean; ref?: RefObject<HTMLElement | null>;
-}) {
-  const body = <><Heading level={2}>{title}</Heading>{children}</>;
-  return embedded ? body : <VStack ref={ref} className="preferences-panel standalone-domain" gap={3} role="region" aria-label={title}>{body}</VStack>;
+export function submit(save: () => void) {
+  return (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    save();
+  };
+}
+
+export function defaultOptions(value: string, options: string[], label = (option: string) => option) {
+  return <>
+    <option value="">Default</option>
+    {value && !options.includes(value) && <option value={value}>{value}</option>}
+    {options.map(option => <option key={option} value={option}>{label(option)}</option>)}
+  </>;
 }
 
 export function useEditorAction(describeError: (cause: unknown) => string = String) {
   const pending = useRef(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{error?: string; notice?: string}>({});
-  const clear = () => setFeedback({});
+  const clear = useCallback(() => setFeedback({}), []);
 
-  async function run(action: () => Promise<string | false | void>) {
-    if (pending.current) return false;
+  async function run(action: () => Promise<string | void>) {
+    if (pending.current) return;
     pending.current = true;
     setBusy(true);
     clear();
     try {
       const notice = await action();
       if (notice) setFeedback({notice});
-      return notice !== false;
     } catch (cause) {
       setFeedback({error: describeError(cause)});
-      return false;
     } finally {
       pending.current = false;
       setBusy(false);
@@ -56,28 +59,6 @@ export function Feedback({error, notice}: {error?: string; notice?: string}) {
 export function ResourceStatus({error, reload, loading}: {error?: string; reload: () => void; loading: boolean}) {
   if (error) return <><Feedback error={error} /><Button label="Retry" size="sm" onClick={reload} /></>;
   return loading ? <Text as="p" role="status">Loading…</Text> : null;
-}
-
-export function useApplyModel({session, harness, project}: SessionTarget) {
-  const {applyModelChoice} = useSlots();
-  const [notice, setNotice] = useState<string>();
-  const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  useEffect(() => { setNotice(undefined); setError(undefined); }, [session, harness, project]);
-  return {
-    notice, error, busy, enabled: harness === 'omp',
-    async apply(kind: 'model' | 'role', value: string) {
-      if (harness !== 'omp' || busy) return;
-      setBusy(true);
-      setError(undefined);
-      setNotice(undefined);
-      try {
-        const warning = await applyModelChoice({session, harness, project: project ?? null}, {kind, value});
-        setNotice(warning ?? (session ? `Selected ${value} for the current session.` : `Selected ${value} for the next omp session.`));
-      } catch (cause) { setError(String(cause)); }
-      finally { setBusy(false); }
-    },
-  };
 }
 
 export function ModelSelectors({value, placeholder, onChange}: {
@@ -109,10 +90,7 @@ export function ModelSelectors({value, placeholder, onChange}: {
         });
       }}
       onKeyDown={event => {
-        if (event.key === 'Enter') {
-          event.preventDefault();
-          return;
-        }
+        if (event.key === 'Enter') return event.preventDefault();
         openOnArrival.current = !catalog && !value && event.key === 'ArrowDown' ? event.currentTarget : null;
       }}
       onBlur={() => { openOnArrival.current = null; }}

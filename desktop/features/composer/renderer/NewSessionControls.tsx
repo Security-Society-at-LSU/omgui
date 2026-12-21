@@ -1,4 +1,4 @@
-import {useMemo, useState} from 'react';
+import {memo, useMemo, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -12,18 +12,27 @@ import {harnessConfigLocation} from './platform';
 import type {useDraftLaunch} from './useDraftLaunch';
 import {useComposer} from './composerContext';
 
-export function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, chooseHarness, retryHarnesses,
+function RecoveryItem({label, reason, action, executableKey, children}: {
+  label: string; reason: string; action: string; executableKey?: string; children?: ReactNode;
+}) {
+  return <VStack as="li" gap={1}>
+    <Text weight="semibold">{label}</Text>
+    <Text as="p" type="supporting" wordBreak="break-word">{reason}</Text>
+    <Text as="p" type="supporting" color="secondary" wordBreak="break-word">{action}{executableKey &&
+      <> TOML key: <code>{executableKey}</code> under <code>[harness.executables]</code>.</>}</Text>
+    {children}
+  </VStack>;
+}
+
+export const HarnessPicker = memo(function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, chooseHarness, retryHarnesses,
   current, mobile}: ReturnType<typeof useDraftLaunch> & {current?: string; mobile?: boolean}) {
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const recovery = useMemo(() => harnesses && harnessRecovery(harnesses), [harnesses]);
-  const options = useMemo(() => harnesses?.map(({id, unavailableReason, deferred}) => {
-    const deferredRow = deferred === true;
-    return {
-      value: id,
-      label: harnessNames[id] ?? id,
-      disabled: !deferredRow && unavailableReason !== null,
-    };
-  }).sort((a, b) => Number(a.disabled) - Number(b.disabled)), [harnesses]);
+  const options = useMemo(() => harnesses?.map(({id, unavailableReason, deferred}) => ({
+    value: id,
+    label: harnessNames[id] ?? id,
+    disabled: deferred !== true && unavailableReason !== null,
+  })).sort((a, b) => Number(a.disabled) - Number(b.disabled)), [harnesses]);
   const checking = harnesses === null && !loadFailed;
   const status = loadFailed ? 'Could not check harnesses.' : checking ? 'Checking harnesses…' : 'No harnesses available.';
   const recoveryRows = recoveryOpen && recovery?.size ? [...recovery] : null;
@@ -55,15 +64,8 @@ export function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, sta
             <Button label="Retry harnesses" size="sm" isLoading={checking} isDisabled={starting} onClick={retryHarnesses} />
             {recoveryRows && (
               <>
-                <VStack as="ul" gap={2} className="harness-recovery-list">
-                  {recoveryRows.map(([id, {label, reason, action, executableKey}]) => (
-                    <VStack as="li" key={id} gap={1}>
-                      <Text weight="semibold">{label}</Text>
-                      <Text as="p" type="supporting" wordBreak="break-word">{reason}</Text>
-                      <Text as="p" type="supporting" color="secondary" wordBreak="break-word">{action}{executableKey &&
-                        <> TOML key: <code>{executableKey}</code> under <code>[harness.executables]</code>.</>}</Text>
-                    </VStack>
-                  ))}
+                <VStack as="ul" gap={2}>
+                  {recoveryRows.map(([id, row]) => <RecoveryItem key={id} {...row} />)}
                 </VStack>
                 {recoveryRows.some(([, row]) => row.executableKey) && (
                   <Text as="p" type="supporting" color="secondary" wordBreak="break-word">
@@ -78,20 +80,15 @@ export function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, sta
               </>
             )}
             {probeFailure && (
-              <VStack as="ul" gap={2} className="harness-recovery-list">
-                <VStack as="li" gap={1}>
-                  <Text weight="semibold">{probeLabel}</Text>
-                  <Text as="p" type="supporting" wordBreak="break-word">
-                    Could not check {probeLabel} availability.{probeFailure.message ? ` ${probeFailure.message}` : ''}
-                  </Text>
-                  <Text as="p" type="supporting" color="secondary" wordBreak="break-word">
-                    Select {probeLabel} in the harness picker to try again, or use Retry harnesses.
-                  </Text>
+              <VStack as="ul" gap={2}>
+                <RecoveryItem label={probeLabel}
+                  reason={`Could not check ${probeLabel} availability.${probeFailure.message ? ` ${probeFailure.message}` : ''}`}
+                  action={`Select ${probeLabel} in the harness picker to try again, or use Retry harnesses.`}>
                   <HStack hAlign="start">
                     <Button label={`Check ${probeLabel} again`} size="sm" variant="secondary" isDisabled={starting}
                       onClick={() => { setRecoveryOpen(false); chooseHarness(probeFailure.id); }} />
                   </HStack>
-                </VStack>
+                </RecoveryItem>
               </VStack>
             )}
             {!recoveryRows && !probeFailure && (
@@ -108,16 +105,15 @@ export function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, sta
       )}
     </>
   );
-}
+});
 
 export function NewSessionControls({mobile}: {mobile?: boolean}) {
   const {newSession, project, openProjects} = useComposer();
+  if (!mobile) return <Button label="Start session" tooltip="Start without sending your draft" variant="ghost" size="sm"
+    isDisabled={!newSession.readiness.ready && !newSession.starting} isLoading={newSession.starting} onClick={() => newSession.start(false)} />;
   return <>
-    {mobile && <HarnessPicker {...newSession} mobile />}
-    {mobile ? <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />} variant="secondary"
-      isDisabled={newSession.starting} onClick={openProjects} /> : <>
-      <Button label="Start session" tooltip="Start without sending your draft" variant="ghost" size="sm"
-        isDisabled={!newSession.readiness.ready && !newSession.starting} isLoading={newSession.starting} onClick={() => newSession.start(false)} />
-    </>}
+    <HarnessPicker {...newSession} mobile />
+    <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />} variant="secondary"
+      isDisabled={newSession.starting} onClick={openProjects} />
   </>;
 }

@@ -37,25 +37,19 @@ function useImagePreview(file: File | undefined, svg = false) {
     const canvas = preview.current!;
     canvas.width = canvas.height = 1;
     setDimensions('');
-    function paint(image: CanvasImageSource, width: number, height: number) {
-      if (!active || !width || !height) return;
-      const scale = Math.min(1, 144 / width, 76 / height);
-      canvas.width = Math.max(1, Math.round(width * scale));
-      canvas.height = Math.max(1, Math.round(height * scale));
-      canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
-      setDimensions(`${width} × ${height}`);
-    }
     async function decode(file: File) {
-      if (svg) {
-        const image = await svgPreview(file, canvas.ownerDocument);
-        paint(image, image.naturalWidth || 300, image.naturalHeight || 150);
-      } else {
-        const bitmap = await createImageBitmap(file);
-        try {
-          paint(bitmap, bitmap.width, bitmap.height);
-        } finally {
-          bitmap.close();
-        }
+      const image = svg ? await svgPreview(file, canvas.ownerDocument) : await createImageBitmap(file);
+      try {
+        const width = 'naturalWidth' in image ? image.naturalWidth || 300 : image.width;
+        const height = 'naturalHeight' in image ? image.naturalHeight || 150 : image.height;
+        if (!active || !width || !height) return;
+        const scale = Math.min(1, 144 / width, 76 / height);
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+        setDimensions(`${width} × ${height}`);
+      } finally {
+        if ('close' in image) image.close();
       }
     }
     void decode(file).catch(() => { if (active) setDimensions('Preview unavailable'); });

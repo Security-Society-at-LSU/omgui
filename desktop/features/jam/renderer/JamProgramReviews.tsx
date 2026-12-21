@@ -3,26 +3,19 @@ import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import type {JamProgram, JamReviews} from '../shared/api';
-import {useJamReviews, type JamReviewFeed as Feed} from './jamSession';
+import {useJamActions, useJamReviews, type JamReviewFeed as Feed} from './jamSession';
 
 function ProgramCard({program, snapshot, feed, onReview, dismiss}: {
   program: JamProgram; snapshot: JamReviews; feed: Feed; onReview(): void; dismiss(): void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const {run: submit, pending, error} = useJamActions(feed.act, feed.refresh);
   const {path, token, state, outcome, exit, output} = program;
   const {title, run, paused} = snapshot;
-  async function answer(allow: boolean) {
-    if (!run || !token || busy) return;
-    setBusy(true);
-    setError('');
+  const disabled = pending.size > 0 || !token || !!feed.state.error;
+  function answer(allow: boolean) {
+    if (!run || !token || disabled) return;
     onReview();
-    try {
-      await feed.act({kind: 'review', run, path, token, allow});
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-      await feed.refresh();
-    } finally { setBusy(false); }
+    void submit('review', {kind: 'review', run, path, token, allow});
   }
   const held = state === 'held';
   return <VStack as="section" gap={2} padding={3} aria-label={`Jam program ${path}`}
@@ -38,8 +31,8 @@ function ProgramCard({program, snapshot, feed, onReview, dismiss}: {
       {!token && <Text role="alert">This saved request cannot be reviewed. Cancel and start a new run.</Text>}
       {error && <Text role="alert">{error}</Text>}
       <HStack gap={2} wrap="wrap">
-        <Button label={paused ? 'Approve' : 'Approve and run'} size="sm" isDisabled={busy || !token || !!feed.state.error} onClick={() => void answer(true)} />
-        <Button label="Deny" size="sm" variant="secondary" isDisabled={busy || !token || !!feed.state.error} onClick={() => void answer(false)} />
+        <Button label={paused ? 'Approve' : 'Approve and run'} size="sm" isDisabled={disabled} onClick={() => answer(true)} />
+        <Button label="Deny" size="sm" variant="secondary" isDisabled={disabled} onClick={() => answer(false)} />
       </HStack>
     </> : <>
       <HStack gap={2} vAlign="center" wrap="wrap">

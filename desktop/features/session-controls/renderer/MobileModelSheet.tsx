@@ -1,7 +1,6 @@
-import {useSlots} from './slots';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {useId, useState} from 'react';
+import {useId, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {BottomSheet} from '@astryxdesign/core/BottomSheet';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -13,6 +12,9 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import {InputIcon} from '../../../ui/InputIcons';
 import {modelMark} from './ModelMarks';
 import {filterModels, type ModelPickerOptionPlan} from './modelIdentity';
+import {useSlots} from './slots';
+
+type EffortOption = {value: string; label: string};
 
 export interface ModelPickerProps {
   isDefaultOpen: boolean;
@@ -23,7 +25,7 @@ export interface ModelPickerProps {
   feedback?: {text: string; error: boolean};
   model: string;
   onModel: (value: string) => void;
-  efforts: readonly {value: string; label: string}[];
+  efforts: readonly EffortOption[];
   effort: string;
   onEffort: (value: string) => void;
   effortNote?: string;
@@ -31,153 +33,73 @@ export interface ModelPickerProps {
   isEffortDisabled: boolean;
 }
 
+function ChoiceSection({title, children}: {title: string; children: ReactNode}) {
+  const heading = useId();
+  return <VStack as="section" gap={2} aria-labelledby={heading}>
+    <Text type="supporting" color="secondary" as="h3" id={heading}>{title}</Text>
+    {children}
+  </VStack>;
+}
+
+function choiceList(label: string, items: readonly (ModelPickerOptionPlan | EffortOption)[], value: string,
+  disabled: boolean, select: (value: string) => void, className?: string) {
+  return <List aria-label={label} edge="flush" density="compact" className={className}>
+    {items.map(item => {
+      const model = 'displayLabel' in item ? item : undefined;
+      const selected = !model?.isAction && item.value === value;
+      return <ListItem key={item.value} label={'displayLabel' in item ? item.displayLabel : item.label}
+        description={model?.description} startContent={model && !model.isAction ? modelMark(model.brand) : undefined}
+        endContent={selected ? <Icon icon="check" size="sm" /> : undefined} isSelected={selected}
+        isDisabled={disabled} onClick={() => select(item.value)} />;
+    })}
+  </List>;
+}
+
 export function MobileModelSheet({
-  isDefaultOpen,
-  modelLabel,
-  effortLabel,
-  models,
-  hasSearch,
-  feedback,
-  model,
-  onModel,
-  efforts,
-  effort,
-  onEffort,
-  effortNote,
-  isDisabled,
-  isEffortDisabled,
+  isDefaultOpen, modelLabel, effortLabel, models, hasSearch, feedback, model, onModel,
+  efforts, effort, onEffort, effortNote, isDisabled, isEffortDisabled,
 }: ModelPickerProps) {
   const {SheetTitle} = useSlots();
   const [open, setOpen] = useState(isDefaultOpen);
   const [query, setQuery] = useState('');
-  const modelHeadingId = useId();
-  const effortHeadingId = useId();
+  const {filteredModels, noMatches} = filterModels(models, hasSearch ? query : '');
+  const longEffortList = efforts.length > 4 || efforts.some(item => item.label.length > 7);
 
-  const close = () => {
+  function close() {
     setOpen(false);
     setQuery('');
-  };
+  }
+  function trigger(icon: 'model' | 'effort', label: string, value: string | null) {
+    return value !== null && <Button label={`${label}: ${value}`} variant="ghost" size="sm"
+      className="session-control-trigger mobile-model-trigger" aria-haspopup="dialog" aria-expanded={open}
+      icon={<InputIcon name={icon} />} endContent={<InputIcon name="down" />} onClick={() => setOpen(true)}>
+      {value}
+    </Button>;
+  }
 
-  const {filteredModels, noMatches} = filterModels(models, hasSearch ? query : '');
-
-  return (
-    <>
-      {modelLabel !== null && (
-        <Button
-          label={`Model: ${modelLabel}`}
-          variant="ghost"
-          size="sm"
-          className="session-control-trigger mobile-model-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          icon={<InputIcon name="model" />}
-          endContent={<InputIcon name="down" />}
-          onClick={() => setOpen(true)}
-        >
-          {modelLabel}
-        </Button>
-      )}
-      {effortLabel !== null && (
-        <Button
-          label={`Reasoning effort: ${effortLabel}`}
-          variant="ghost"
-          size="sm"
-          className="session-control-trigger mobile-model-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          icon={<InputIcon name="effort" />}
-          endContent={<InputIcon name="down" />}
-          onClick={() => setOpen(true)}
-        >
-          {effortLabel}
-        </Button>
-      )}
-      <BottomSheet label="Model & reasoning" isOpen={open} height={hasSearch ? 'tall' : 'hug'} onOpenChange={next => { if (!next) close(); }}>
-        <VStack gap={3} className="mobile-model-sheet-body">
-          <SheetTitle title="Model & reasoning" close={close} />
-          {feedback && <Text role={feedback.error ? 'alert' : 'status'} type="supporting">{feedback.text}</Text>}
-          {models.length > 0 && (
-            <VStack as="section" gap={2} aria-labelledby={modelHeadingId}>
-              <Text type="supporting" color="secondary" as="h3" id={modelHeadingId}>
-                Model
-              </Text>
-              {hasSearch && (
-                <TextInput
-                  label="Search models"
-                  isLabelHidden
-                  placeholder="Search models"
-                  size="md"
-                  value={query}
-                  onChange={setQuery}
-                  autoComplete="off"
-                  hasSpellCheck={false}
-                />
-              )}
-              {noMatches && (
-                <Text role="status" color="secondary">
-                  No matching models
-                </Text>
-              )}
-              {filteredModels.length > 0 && (
-                <List aria-label="Model" edge="flush" density="compact" className="mobile-model-list">
-                  {filteredModels.map(item => {
-                    const selected = !item.isAction && item.value === model;
-                    return (
-                      <ListItem
-                        key={item.value}
-                        label={item.displayLabel}
-                        description={item.description}
-                        startContent={item.isAction ? undefined : modelMark(item.brand)}
-                        endContent={selected ? <Icon icon="check" size="sm" /> : undefined}
-                        isSelected={selected}
-                        isDisabled={isDisabled}
-                        onClick={() => onModel(item.value)}
-                      />
-                    );
-                  })}
-                </List>
-              )}
-            </VStack>
-          )}
-          {efforts.length > 0 && (
-            <VStack as="section" gap={2} aria-labelledby={effortHeadingId}>
-              <Text type="supporting" color="secondary" as="h3" id={effortHeadingId}>
-                Reasoning effort
-              </Text>
-              {efforts.length > 4 || efforts.some(item => item.label.length > 7) ? (
-                <List aria-label="Reasoning effort" edge="flush" density="compact">
-                  {efforts.map(item => <ListItem key={item.value} label={item.label} isSelected={item.value === effort}
-                    endContent={item.value === effort ? <Icon icon="check" size="sm" /> : undefined}
-                    isDisabled={isEffortDisabled} onClick={() => onEffort(item.value)} />)}
-                </List>
-              ) : <SegmentedControl
-                label="Reasoning effort"
-                size="md"
-                layout="fill"
-                value={effort}
-                isDisabled={isEffortDisabled}
-                onChange={onEffort}
-              >
-                {efforts.map(item => (
-                  <SegmentedControlItem key={item.value} value={item.value} label={item.label} />
-                ))}
-              </SegmentedControl>}
-              {effortNote ? (
-                <Text type="supporting" color="secondary">
-                  {effortNote}
-                </Text>
-              ) : null}
-            </VStack>
-          )}
-          <Button
-            label="Done"
-            variant="primary"
-            size="lg"
-            width="100%"
-            onClick={close}
-          />
-        </VStack>
-      </BottomSheet>
-    </>
-  );
+  return <>
+    {trigger('model', 'Model', modelLabel)}
+    {trigger('effort', 'Reasoning effort', effortLabel)}
+    <BottomSheet label="Model & reasoning" isOpen={open} height={hasSearch ? 'tall' : 'hug'} onOpenChange={next => { if (!next) close(); }}>
+      <VStack gap={3} className="mobile-model-sheet-body">
+        <SheetTitle title="Model & reasoning" close={close} />
+        {feedback && <Text role={feedback.error ? 'alert' : 'status'} type="supporting">{feedback.text}</Text>}
+        {models.length > 0 && <ChoiceSection title="Model">
+          {hasSearch && <TextInput label="Search models" isLabelHidden placeholder="Search models"
+            size="md" value={query} onChange={setQuery} autoComplete="off" hasSpellCheck={false} />}
+          {noMatches && <Text role="status" color="secondary">No matching models</Text>}
+          {filteredModels.length > 0 && choiceList('Model', filteredModels, model, isDisabled, onModel, 'mobile-model-list')}
+        </ChoiceSection>}
+        {efforts.length > 0 && <ChoiceSection title="Reasoning effort">
+          {longEffortList ? choiceList('Reasoning effort', efforts, effort, isEffortDisabled, onEffort) :
+            <SegmentedControl label="Reasoning effort" size="md" layout="fill"
+              value={effort} isDisabled={isEffortDisabled} onChange={onEffort}>
+              {efforts.map(item => <SegmentedControlItem key={item.value} value={item.value} label={item.label} />)}
+            </SegmentedControl>}
+          {effortNote && <Text type="supporting" color="secondary">{effortNote}</Text>}
+        </ChoiceSection>}
+        <Button label="Done" variant="primary" size="lg" width="100%" onClick={close} />
+      </VStack>
+    </BottomSheet>
+  </>;
 }

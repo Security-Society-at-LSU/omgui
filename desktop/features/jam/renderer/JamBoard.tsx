@@ -11,6 +11,7 @@ import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {Lock, Plus} from 'lucide-react';
 import type {JamAction, JamSnapshot} from '../shared/api';
 import {utf8Length} from '../../../app/shared/validation';
+import {useJamActions} from './jamSession';
 import './jamBoard.css';
 
 type Props = {snapshot: JamSnapshot; act: (action: JamAction) => Promise<void>};
@@ -61,11 +62,8 @@ function nameOf(channel: Channel) {
   return channel.name.replace(/^#/, '');
 }
 
-function Counts({unread, mentions}: {unread: number; mentions: number}) {
-  return <HStack as="span" className="jam-board-counts" gap={1} align="center">
-    {mentions > 0 && <Text type="inherit" className="jam-board-mention" aria-label={`${mentions} mentions`}>@{mentions}</Text>}
-    {unread > 0 && <Text type="inherit" aria-label={`${unread} unread`}>{unread}</Text>}
-  </HStack>;
+function channelLabel(channel?: Channel) {
+  return channel ? `${channel.name}${channel.private ? ' (private)' : ''}` : 'Channels';
 }
 
 const memberGroups = [
@@ -241,10 +239,6 @@ function readIds(post: Post) {
 }
 
 export function JamBoard({snapshot, act}: Props) {
-  return <Board key={snapshot.root} snapshot={snapshot} act={act} />;
-}
-
-function Board({snapshot, act}: Props) {
   const [channelName, setChannelName] = useState('#main');
   const [picker, setPicker] = useState(false);
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -254,33 +248,14 @@ function Board({snapshot, act}: Props) {
   const [open, setOpen] = useState<string>();
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [replies, setReplies] = useState<Record<string, string>>({});
-  const inFlight = useRef(new Set<string>());
-  const [pending, setPending] = useState<Set<string>>(() => new Set());
-  const [error, setError] = useState<string>();
+  const {run, pending, error, dismiss} = useJamActions(act);
   const channelListId = useId();
   const feed = useRef<HTMLElement>(null);
   const channels = useMemo(() => collectChannels(snapshot.posts), [snapshot.posts]);
   const channel = snapshot.channels.find(item => item.name === channelName) ?? snapshot.channels[0];
   const data = channel && channels.get(channel.name);
-  const unread = data?.unread ?? 0;
-  const mentions = data?.mentions ?? 0;
+  const {unread = 0, mentions = 0} = data ?? {};
   const draft = channel ? drafts[channel.name] ?? emptyDraft : emptyDraft;
-
-  async function run(key: string, action: JamAction, after?: () => void) {
-    if (inFlight.current.has(key)) return;
-    inFlight.current.add(key);
-    setPending(new Set(inFlight.current));
-    setError(undefined);
-    try {
-      await act(action);
-      after?.();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      inFlight.current.delete(key);
-      setPending(new Set(inFlight.current));
-    }
-  }
 
   function choose(name: string) {
     setPicker(false);
@@ -318,20 +293,29 @@ function Board({snapshot, act}: Props) {
     if (!unreadOnly && !mentionsOnly) return data?.posts;
     return data?.posts.filter(post => (!unreadOnly || post.unread || post.id === open) && (!mentionsOnly || post.mentioned));
   }, [data, unreadOnly, mentionsOnly, open]);
+
+  function channelRow(item: Channel | undefined, counts: typeof data, isPicker = false) {
+    const {unread = 0, mentions = 0} = counts ?? {};
+    return <HStack as="span" className="jam-board-row-content" gap={2} align="center">
+      {item && <ChannelSymbol channel={item} />}
+      {isPicker ? <strong className="jam-board-channel-name">{item ? nameOf(item) : 'Channels'}</strong>
+        : item && <Text type="inherit" className="jam-board-channel-name">{nameOf(item)}</Text>}
+      <HStack as="span" className="jam-board-counts" gap={1} align="center">
+        {mentions > 0 && <Text type="inherit" className="jam-board-mention" aria-label={`${mentions} mentions`}>@{mentions}</Text>}
+        {unread > 0 && <Text type="inherit" aria-label={`${unread} unread`}>{unread}</Text>}
+      </HStack>
+      {isPicker && <Icon icon="chevronDown" className="jam-board-disclosure-chevron" size="xsm" aria-hidden />}
+    </HStack>;
+  }
+
   return <StackItem className="jam-board" size="fill">
     <StackItem className="jam-board-layout">
       <nav className="jam-board-channels" aria-label="Channels" data-expanded={picker}>
         <HStack className="jam-board-channel-top" gap={2} align="center">
           <h3 className="jam-board-rail-title">Channels</h3>
           <Button className="jam-board-row jam-board-channel-picker" size="sm" variant="secondary"
-            label={channel ? `${channel.name}${channel.private ? ' (private)' : ''}` : 'Channels'}
-            aria-expanded={picker} aria-controls={channelListId} onClick={() => setPicker(!picker)}>
-            <HStack as="span" className="jam-board-row-content" gap={2} align="center">
-              {channel && <ChannelSymbol channel={channel} />}
-              <strong className="jam-board-channel-name">{channel ? nameOf(channel) : 'Channels'}</strong>
-              <Counts unread={unread} mentions={mentions} />
-              <Icon icon="chevronDown" className="jam-board-disclosure-chevron" size="xsm" aria-hidden />
-            </HStack>
+            label={channelLabel(channel)} aria-expanded={picker} aria-controls={channelListId} onClick={() => setPicker(!picker)}>
+            {channelRow(channel, data, true)}
           </Button>
           <Button label="New channel" tooltip="New channel" icon={<Icon icon={Plus} />} isIconOnly variant="ghost" size="sm"
             isDisabled={creating} onClick={() => { setPicker(false); setCreating(true); }} />
@@ -339,14 +323,10 @@ function Board({snapshot, act}: Props) {
         <StackItem id={channelListId} className="jam-board-scroll jam-board-channel-list" isScrollable aria-label="Channel list">
           {snapshot.channels.map(item => {
             const counts = channels.get(item.name);
-            return <Button className="jam-board-row jam-board-channel" key={item.name} label={`${item.name}${item.private ? ' (private)' : ''}`}
-              tooltip={item.name} size="sm" variant="ghost" aria-current={item === channel ? 'true' : undefined}
+            return <Button key={item.name} className="jam-board-row jam-board-channel"
+              label={channelLabel(item)} tooltip={item.name} size="sm" variant="ghost" aria-current={item === channel ? 'true' : undefined}
               data-unread={!!counts?.unread} onClick={() => choose(item.name)}>
-              <HStack as="span" className="jam-board-row-content" gap={2} align="center">
-                <ChannelSymbol channel={item} />
-                <Text type="inherit" className="jam-board-channel-name">{nameOf(item)}</Text>
-                <Counts unread={counts?.unread ?? 0} mentions={counts?.mentions ?? 0} />
-              </HStack>
+              {channelRow(item, counts)}
             </Button>;
           })}
         </StackItem>
@@ -363,7 +343,7 @@ function Board({snapshot, act}: Props) {
           </HStack>
         </header>}
         {error && <HStack className="jam-board-alert" gap={2} align="center"><p className="jam-board-error" role="alert">{error}</p>
-          <Button label="Dismiss" size="sm" variant="ghost" onClick={() => setError(undefined)} />
+          <Button label="Dismiss" size="sm" variant="ghost" onClick={dismiss} />
         </HStack>}
         <StackItem ref={feed} className="jam-board-scroll jam-board-feed" size="fill" isScrollable aria-label="Threads">
           {creating && <CreateChannel snapshot={snapshot} busy={pending.has('channel')} cancel={() => setCreating(false)}

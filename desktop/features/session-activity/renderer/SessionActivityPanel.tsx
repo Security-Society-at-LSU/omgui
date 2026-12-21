@@ -17,9 +17,7 @@ import {
 import {summarizeActivity, type ActivityMetric, type ActivityMetrics, type ActivitySummary} from './sessionTimelineMetrics';
 import {useSessionTimeline} from './useSessionTimeline';
 
-interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'onForked' | 'onRewound'> {
-  sessionId: string | null;
-  shown: boolean;
+interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'sessionId' | 'shown' | 'onForked' | 'onRewound'> {
   sessions: readonly {id: string; title: string; harness: string}[];
   onOpenTimeline: (id: string) => void;
   onJumpToChat: (sessionId: string, anchor: string) => void;
@@ -63,13 +61,12 @@ function Glyph({name}: {name: keyof typeof paths}) {
     strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
 }
 
-function stateIcon(status?: string) {
+function stateIcon(status?: string): keyof typeof paths {
   switch (status) {
-    case 'answered': case 'done': return 'done';
-    case 'error': return 'error';
-    case 'running': case 'streaming': return 'running';
-    case 'pending': case 'waiting': return 'waiting';
-    case 'cancelled': return 'cancelled';
+    case 'answered': return 'done';
+    case 'streaming': return 'running';
+    case 'pending': return 'waiting';
+    case 'error': case 'done': case 'running': case 'waiting': case 'cancelled': return status;
     default: return 'unknown';
   }
 }
@@ -96,6 +93,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
   Omit<SessionActivityPanelProps, 'shown'>) {
   const [comparisonSessionId, setComparisonSessionId] = useState<string>();
   const comparing = comparisonSessionId !== undefined;
+  const comparisonLabel = comparing ? 'Back to timeline' : 'Compare sessions';
   const {rows, live, harness, error, refresh} = useSessionTimeline(sessionId, !comparing);
   const tree = useMemo(() => rows && buildActivityTree(rows), [rows]);
   const session = sessions.find(entry => entry.id === sessionId);
@@ -119,10 +117,9 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
       </VStack>
       {(sessionId || comparing) && <Button ref={comparisonToggle} size="sm" variant="secondary"
         icon={<Glyph name={comparing ? 'back' : 'compare'} />}
-        aria-label={comparing ? 'Back to timeline' : 'Compare sessions'}
+        aria-label={comparisonLabel} label={comparisonLabel}
         aria-expanded={comparing} aria-controls={comparing ? comparisonId : undefined}
-        onClick={() => setComparisonSessionId(comparing ? undefined : sessionId ?? undefined)}
-        label={comparing ? 'Back to timeline' : 'Compare sessions'}>
+        onClick={() => setComparisonSessionId(comparing ? undefined : sessionId ?? undefined)}>
         {comparing ? 'Timeline' : 'Compare'}
       </Button>}
     </HStack>
@@ -130,7 +127,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
       <SessionTreePanel sessionId={sessionId} shown={showBranches} onSelectSession={onOpenTimeline} onClose={() => onBranchesChange(false)}
         onForked={onForked} onRewound={onRewound} />
     </section>
-    {comparisonSessionId !== undefined ? <VStack id={comparisonId} isScrollable className="activity-scroll" padding={4}>
+    {comparing ? <VStack id={comparisonId} isScrollable className="activity-scroll" padding={4}>
       <SessionActivityComparison sessionId={comparisonSessionId} sessions={sessions} onOpenTimeline={id => {
         setComparisonSessionId(undefined);
         comparisonToggle.current?.focus();
@@ -166,13 +163,11 @@ const Overview = memo(function Overview({tree, readings}: {tree: ActivityTree; r
   const source = tree.context;
   const context = source?.context;
   return <HStack className="activity-overview" aria-label="Session overview">
-    <Stat icon="clock" label="Wall time" value={wallMs.value === undefined ? undefined : duration(wallMs.value)}
-      partial={wallMs.coverage === 'partial'}>
+    <Stat icon="clock" label="Wall time" value={metricValue(wallMs, duration)} partial={wallMs.coverage === 'partial'}>
       {stepMs.value === undefined ? 'No timed steps' : `${formatMetric(stepMs, duration)} in steps`}
     </Stat>
-    <Stat icon="tokens" label="Model tokens" value={tokens.value === undefined ? undefined : formatCount(tokens.value)}
-      partial={tokens.coverage === 'partial'}>
-      {`${inputTokens.value === undefined ? '—' : formatCount(inputTokens.value)} in · ${outputTokens.value === undefined ? '—' : formatCount(outputTokens.value)} out`}
+    <Stat icon="tokens" label="Model tokens" value={metricValue(tokens)} partial={tokens.coverage === 'partial'}>
+      {`${metricValue(inputTokens)} in · ${metricValue(outputTokens)} out`}
     </Stat>
     <VStack data-activity-context data-used={context?.used} data-window={context?.window}>
       <Stat icon="context" label={source ? `${kinds[source.kind]} #${source.id} context` : 'Context'}
@@ -181,8 +176,7 @@ const Overview = memo(function Overview({tree, readings}: {tree: ActivityTree; r
           : tree.hasContext ? 'Incomplete reading' : notRecorded}
       </Stat>
     </VStack>
-    <Stat icon="error" label="Failed calls" value={failures.value === undefined ? undefined : formatCount(failures.value)}
-      partial={failures.coverage === 'partial'}>
+    <Stat icon="error" label="Failed calls" value={metricValue(failures)} partial={failures.coverage === 'partial'}>
       {calls.value === undefined ? notRecorded : `${formatCount(calls.value)} tool call${calls.value === 1 ? '' : 's'}`}
     </Stat>
   </HStack>;
@@ -215,8 +209,6 @@ function Track({row, range}: {row: ActivityRow; range: NonNullable<ActivityTree[
   </HStack>;
 }
 
-interface Viewport {first: number; visible: number}
-
 function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, ...actions}: RowActions &
   Pick<SessionTreeProps, 'onForked' | 'onRewound'> & {
   refresh: () => void;
@@ -233,10 +225,11 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
   const canvas = useRef<HTMLElement>(null);
   const previousTree = useRef<ActivityTree>(undefined);
   const scrollAnchor = useRef(0);
-  const [window, setWindow] = useState<Viewport>({first: 0, visible: initialVisibleActivityRows});
+  const [window, setWindow] = useState({first: 0, visible: initialVisibleActivityRows});
   const [focusedId, setFocusedId] = useState<string>();
-  const [selectedId, setSelectedId] = useState<string>();
-  const [showMetrics, setShowMetrics] = useState(false);
+  const [inspector, setInspector] = useState<'metrics' | {id: string}>();
+  const showMetrics = inspector === 'metrics';
+  const selectedId = showMetrics ? undefined : inspector?.id;
   const selected = selectedId === undefined ? undefined : byId.get(selectedId);
   const candidate = focusedId === undefined ? selected : byId.get(focusedId);
   const firstVisible = Math.min(window.first, count - 1);
@@ -292,24 +285,26 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
     if (selected) bringIntoView(selected);
   }, [selectedId]);
 
-  function select(entry: TimelineEntry, focus: boolean) {
+  function focusRow(entry: TimelineEntry, inspect: boolean) {
     setFocusedId(entry.row.id);
-    setShowMetrics(false);
-    setSelectedId(entry.row.id);
-    if (focus) viewport.current!.focus();
+    if (inspect && selectedId !== entry.row.id) setInspector({id: entry.row.id});
     bringIntoView(entry);
   }
 
+  function select(entry: TimelineEntry) {
+    viewport.current!.focus();
+    focusRow(entry, true);
+  }
+
   function closeInspector() {
-    setShowMetrics(false);
-    setSelectedId(undefined);
+    setInspector(undefined);
     viewport.current!.focus();
   }
 
   function jumpTo(matches: (row: ActivityRow) => boolean) {
     const next = entries.find(entry => entry.index > (selected?.index ?? -1) && matches(entry.row))
       ?? entries.find(entry => matches(entry.row));
-    if (next) select(next, true);
+    if (next) select(next);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
@@ -326,18 +321,12 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
       closeInspector();
       return;
     }
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      event.stopPropagation();
-      select(focused, false);
-      return;
-    }
-    const next = moveActivityFocus(tree, focused, event.key);
+    const inspect = event.key === 'Enter' || event.key === ' ';
+    const next = inspect ? focused : moveActivityFocus(tree, focused, event.key);
     if (!next) return;
     event.preventDefault();
     event.stopPropagation();
-    setFocusedId(next.row.id);
-    bringIntoView(next);
+    focusRow(next, inspect);
   }
 
   const rowId = (entry: TimelineEntry) => `${id}-row-${entry.row.id}`;
@@ -407,10 +396,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
           label={`${tree.pending} pending`} tooltip="Jump to next pending decision"
           onClick={() => jumpTo(row => row.kind === 'decision' && row.status === 'waiting')} />}
         <Button size="sm" variant="ghost" icon={<Glyph name="metrics" />} label="Session metrics" isIconOnly
-          tooltip="Session metrics" aria-expanded={showMetrics} onClick={() => {
-            setSelectedId(undefined);
-            setShowMetrics(!showMetrics);
-          }} />
+          tooltip="Session metrics" aria-expanded={showMetrics} onClick={() => setInspector(showMetrics ? undefined : 'metrics')} />
       </HStack>
     </HStack>
     <HStack className="activity-columns activity-grid" aria-hidden="true" vAlign="center">
@@ -432,7 +418,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
             const label = recordName(entry);
             const turn = row.kind === 'turn' && Number.isSafeInteger(Number(row.id))
               ? {turnNodeId: Number(row.id), rowId: row.id, label} : undefined;
-            const content = <HStack className="activity-grid" height="100%" onClick={() => select(entry, true)}>
+            const content = <HStack className="activity-grid" height="100%" onClick={() => select(entry)}>
               <RowLabel row={row} label={label} />
               {range && <Track row={row} range={range} />}
               <Text className="activity-duration" justify="end" hasTabularNumbers maxLines={1} hasTruncateTooltip={false}>
@@ -468,7 +454,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
       <Metrics readings={metrics.session} />
     </VStack> : selected && <RowDetails key={selected.row.id} entry={selected} tree={tree}
       turnMetrics={metrics.turns.get(selected.row.id)} onClose={closeInspector}
-      onSelectTurn={entry => select(entry, true)} {...actions} />}
+      onSelectTurn={select} {...actions} />}
   </VStack>;
 }
 
@@ -495,26 +481,19 @@ function RowDetails({entry, tree, turnMetrics, onSelectTurn, onClose, sessionId,
         <Button size="sm" variant="ghost" label="Close details" icon={<Glyph name="close" />} isIconOnly onClick={onClose} />
       </HStack>
     </HStack>
-    <VStack as="dl" className="activity-timeline-readings">
-      {turn && <Reading label="Turn" value={`${turn.turnNumber} · #${turn.row.id}`} />}
-      {parent && parent !== turn && <Reading label="Parent" value={`#${parent.row.id} ${parent.row.label}`} />}
-      <Reading label="Started" value={timestamp(row.started)} />
-      <Reading label="Ended" value={timestamp(row.ended)} />
-      <Reading label="Duration" value={row.durationMs === undefined ? notRecorded : duration(row.durationMs)} />
-      {context && <>
-        <Reading label="Context used" value={formatCount(context.used)} />
-        <Reading label="Context window" value={formatCount(context.window)} />
-        {context.estimated && <Reading label="Context source" value="Estimated" />}
-      </>}
-      {usage && <>
-        <Reading label="Usage" value={usage.mode === 'step' ? 'Step observation' : 'Cumulative aggregate'} />
-        <Reading label="Total tokens" value={formatCount(usage.total)} />
-        <Reading label="Input tokens" value={formatCount(usage.input)} />
-        <Reading label="Output tokens" value={formatCount(usage.output)} />
-        <Reading label="Cache read tokens" value={formatCount(usage.cacheRead)} />
-        <Reading label="Cache write tokens" value={formatCount(usage.cacheWrite)} />
-      </>}
-    </VStack>
+    <Readings values={{
+      Turn: turn && `${turn.turnNumber} · #${turn.row.id}`,
+      Parent: parent && parent !== turn ? `#${parent.row.id} ${parent.row.label}` : undefined,
+      Started: timestamp(row.started),
+      Ended: timestamp(row.ended),
+      Duration: row.durationMs === undefined ? notRecorded : duration(row.durationMs),
+      'Context used': context && formatCount(context.used),
+      'Context window': context && formatCount(context.window),
+      'Context source': context?.estimated ? 'Estimated' : undefined,
+      Usage: usage && (usage.mode === 'step' ? 'Step observation' : 'Cumulative aggregate'),
+      'Total tokens': usage && formatCount(usage.total),
+      ...(usage && tokenReadings(field => formatCount(usage[field]))),
+    }} />
     {row.detail && <Text as="p">{row.detail}</Text>}
     {turnMetrics && <VStack gap={1}>
       <Heading level={4}>Turn metrics</Heading>
@@ -571,31 +550,43 @@ function formatCount(value?: number): string {
   return value === undefined ? notRecorded : number.format(value);
 }
 
-function Reading({label, value}: {label: string; value: string}) {
-  return <VStack gap={0.5}>
-    <dt><Text color="secondary">{label}</Text></dt>
-    <dd><Text weight="medium" hasTabularNumbers>{value}</Text></dd>
+function Readings({values}: {values: Record<string, string | undefined>}) {
+  return <VStack as="dl" className="activity-timeline-readings">
+    {Object.entries(values).map(([label, value]) => value !== undefined && <VStack key={label} gap={0.5}>
+      <dt><Text color="secondary">{label}</Text></dt>
+      <dd><Text weight="medium" hasTabularNumbers>{value}</Text></dd>
+    </VStack>)}
   </VStack>;
 }
 
-function formatMetric(metric: ActivityMetric, format: (value: number) => string): string {
+function tokenReadings(read: (field: 'input' | 'output' | 'cacheRead' | 'cacheWrite') => string) {
+  return {
+    'Input tokens': read('input'),
+    'Output tokens': read('output'),
+    'Cache read tokens': read('cacheRead'),
+    'Cache write tokens': read('cacheWrite'),
+  };
+}
+
+function metricValue(metric: ActivityMetric, format: (value: number) => string = formatCount) {
+  return metric.value === undefined ? '—' : format(metric.value);
+}
+
+function formatMetric(metric: ActivityMetric, format: (value: number) => string = formatCount): string {
   if (metric.coverage === 'unreported') return notRecorded;
   const value = format(metric.value);
   return metric.coverage === 'partial' ? `${value} (partial)` : value;
 }
 
 const Metrics = memo(function Metrics({readings}: {readings: ActivityMetrics}) {
-  return <VStack as="dl" className="activity-timeline-readings">
-    <Reading label="Elapsed wall time" value={formatMetric(readings.wallMs, duration)} />
-    <Reading label="Summed step time" value={formatMetric(readings.stepMs, duration)} />
-    <Reading label="Turns" value={formatMetric(readings.turns, formatCount)} />
-    <Reading label="Tool calls" value={formatMetric(readings.calls, formatCount)} />
-    <Reading label="Tool call failures" value={formatMetric(readings.failures, formatCount)} />
-    <Reading label="Compactions" value={formatMetric(readings.compactions, formatCount)} />
-    <Reading label="Parent model tokens" value={formatMetric(readings.tokens, formatCount)} />
-    <Reading label="Input tokens" value={formatMetric(readings.inputTokens, formatCount)} />
-    <Reading label="Output tokens" value={formatMetric(readings.outputTokens, formatCount)} />
-    <Reading label="Cache read tokens" value={formatMetric(readings.cacheReadTokens, formatCount)} />
-    <Reading label="Cache write tokens" value={formatMetric(readings.cacheWriteTokens, formatCount)} />
-  </VStack>;
+  return <Readings values={{
+    'Elapsed wall time': formatMetric(readings.wallMs, duration),
+    'Summed step time': formatMetric(readings.stepMs, duration),
+    Turns: formatMetric(readings.turns),
+    'Tool calls': formatMetric(readings.calls),
+    'Tool call failures': formatMetric(readings.failures),
+    Compactions: formatMetric(readings.compactions),
+    'Parent model tokens': formatMetric(readings.tokens),
+    ...tokenReadings(field => formatMetric(readings[`${field}Tokens` as const])),
+  }} />;
 });

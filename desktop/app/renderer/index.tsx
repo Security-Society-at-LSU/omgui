@@ -11,7 +11,7 @@ import {SessionTile, type SessionTab} from './SessionTile';
 import {TerminalTile} from './TerminalTile';
 import type {BuiltinInstance} from '../../features/tiling/shared/api';
 import {TileTabs} from '../../ui/TileTabs';
-import {Activity, useId, createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
+import {Activity, useId, createRef, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
 import '@astryxdesign/core/reset.css';
 import '@astryxdesign/core/astryx.css';
 import '@astryxdesign/theme-neutral/fonts.css';
@@ -47,7 +47,7 @@ import type {HistoryState} from '../../features/sessions/renderer/api';
 import {
   SessionActionDialog, SessionTitleMenu, createSessionHistoryLoader, groupSessions, sessionSections, showSession, createSessionChangeFeed, sessionDestination, SessionsScreen,
 } from '../../features/sessions/renderer/wiring';
-import {formatShortcut, KEYMAP, matchCustomShortcut, matchShortcut, type WorkspaceShortcutId} from '../../ui/keymap';
+import {formatShortcut, KEYMAP, matchCustomShortcut, matchShortcut, type KeyChord, type WorkspaceShortcutId} from '../../ui/keymap';
 import {
   SheetTitle, MobileHost, MobileNav, MobileChanges, Sidebar, MobileInbox, provideNavigation,
 } from '../../features/navigation/renderer/wiring';
@@ -81,7 +81,7 @@ import {
 import {
   ButtonsPanel, ProfileButtonBar, useButtonRunner, buttonShortcuts, type RendererActionHost, createActionSession, provideButtons,
 } from '../../features/buttons/renderer/wiring';
-import {ModelsScreen, AgentDefinitionsScreen, provideDomainScreens} from '../../features/domain-screens/renderer/wiring';
+import {ModelsScreen, provideDomainScreens} from '../../features/domain-screens/renderer/wiring';
 import {UserTileBody, UserTileAuthor, useTileCatalog, provideUserTiles, UnavailableTile} from '../../features/user-tiles/renderer/wiring';
 import './workspace.css';
 import {ThemeAppearance, editTheme, refreshTheme, attachTheme, useThoughtStream} from '../../features/theme/renderer/wiring';
@@ -117,7 +117,7 @@ const slots = {
   useProfileEditor,
   stepChatTextSize, useGlowSettings,
   useConversationStatus, useOutgoing, imageColor, imageTokens,
-  AccountsPanel, HarnessesPanel, AgentDefinitionsScreen, ChatImage, Composer, DecisionCards, DiffPanel, Elapsed, NewSessionControls, PendingMessage,
+  AccountsPanel, HarnessesPanel, ChatImage, Composer, DecisionCards, DiffPanel, Elapsed, NewSessionControls, PendingMessage,
   FullOutputAction, ImageInspector, ExtensionSlot, LiveVoice, codeFences: mermaidFences, MessageContent,
   MobileChanges, MobileHost, MobileNav, ModelRoles, NotesPanel, PreviewScope, ProjectActionDialog, ProjectFileLink,
   SessionActionDialog, SessionControls, SheetTitle, SurfaceGallery, SurfaceReference, TerminalView,
@@ -137,10 +137,6 @@ const providers = [
   providePreferences, provideRemoteShell, provideTranscript,
 ];
 
-function WorkspaceSlots({children}: {children: ReactNode}) {
-  return providers.reduceRight<ReactNode>((content, provide) => provide(slots, content), children);
-}
-
 type SessionKey = string | null;
 const noRows: SessionRow[] = [];
 const newSessionIcon = <Icon icon={PlusIcon} size="sm" />;
@@ -151,19 +147,6 @@ const manageTilesIcon = (
 );
 
 const projectPanels = {files: FilesPanel, terminal: TerminalPanel, diff: DiffPanel};
-
-function ProjectTool({tile, active, detached, projectsRevision}: {
-  tile: keyof typeof projectPanels; active?: SessionRow; detached: boolean; projectsRevision: number;
-}) {
-  if (!active?.project || active.id.startsWith('peer:')) {
-    const action = tile === 'files' ? 'browse files' : tile === 'diff' ? 'view changes' : 'start a shell';
-    return <Text role="status" color="secondary">Open a local chat in a registered project to {action}.</Text>;
-  }
-  const Panel = projectPanels[tile];
-  const revision = tile === 'terminal' ? '' : projectsRevision;
-  return <Panel key={`${active.id}:${active.project}:${detached}:${revision}`} session={active.id} project={active.project} />;
-}
-
 type FileView = 'files' | 'diff';
 function FilesTile({mode, onChange, browse, diff}: {
   mode: FileView; onChange: (view: FileView) => void; browse: ReactNode; diff: ReactNode;
@@ -201,7 +184,8 @@ type OpenPage = WorkspacePage & {
 };
 
 export function Workspace() {
-  return <PopupPlacementProvider><WorkspaceSlots><WorkspaceContent /></WorkspaceSlots></PopupPlacementProvider>;
+  const content = providers.reduceRight<ReactNode>((child, provide) => provide(slots, child), <WorkspaceContent />);
+  return <PopupPlacementProvider>{content}</PopupPlacementProvider>;
 }
 
 function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | null>, compact: boolean, phone: boolean, setPicker: (open: boolean) => void) {
@@ -251,34 +235,31 @@ function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | nu
 
   function renderPages(id: string | null, revision: number | undefined, localHarness: string | null,
     harnesses: React.ComponentProps<typeof PreferencesPanel>['harnesses']) {
-    return pages.map(page => page.name !== 'Usage' ? (
-      <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} className="preferences-dialog" isOpen variant={phone ? 'fullscreen' : 'standard'}
-        width="min(92dvw, 64rem)" maxHeight="85dvh" padding={0}
-        onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
-        <DialogHeader title={page.name} hasDivider className="preferences-dialog-header"
-          onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }} />
-        {page.host && page.host.ownerDocument !== document && <Text type="supporting">
-          Reattach for native actions.
-        </Text>}
-        {page.editorError && <Text role="alert" type="supporting">{page.editorError}</Text>}
-        {page.name === 'Updates' ? (
-          <section className="page-dialog-body"><UpdatesPanel inDialog /></section>
-        ) : (
-          <PreferencesPanel page={page.name} initialConfig={page.rules ? 'Rules' : page.config}
-            chatRules={page.rules} harness={localHarness} harnesses={harnesses}
-            onAdvanced={() => openEditor(page, 'appearance')} onOpenOmpEditor={tab => openEditor(page, tab)}
-            initialSettings={page.settings} leaveRef={page.leave} />
-        )}
-      </Dialog>
-    ) : (
-      <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} isOpen width="min(90vw, 48rem)" maxHeight="85dvh"
-        onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
-        <section className="page-dialog-body">
-          <UsagePanel selection={page.selection} session={id} revision={revision} />
-        </section>
-        <Button label="Close" size="sm" variant="secondary" onClick={() => changePage(null, undefined, page.host)} />
-      </Dialog>
-    ));
+    return pages.map(page => {
+      const {name, host, key} = page;
+      const close = () => changePage(null, undefined, host);
+      const onOpenChange = (open: boolean) => { if (!open) close(); };
+      const dialog = {host, onOpenChange, isOpen: true, maxHeight: '85dvh'};
+      if (name === 'Usage') return (
+        <Dialog key={key} {...dialog} data-workspace-page="" aria-label={name} width="min(90vw, 48rem)">
+          <section className="page-dialog-body"><UsagePanel selection={page.selection} session={id} revision={revision} /></section>
+          <Button label="Close" size="sm" variant="secondary" onClick={close} />
+        </Dialog>
+      );
+      return (
+        <Dialog key={key} {...dialog} data-workspace-page="" aria-label={name} className="preferences-dialog"
+          variant={phone ? 'fullscreen' : 'standard'} width="min(92dvw, 64rem)" padding={0}>
+          <DialogHeader title={name} hasDivider className="preferences-dialog-header" onOpenChange={onOpenChange} />
+          {host && host.ownerDocument !== document && <Text type="supporting">Reattach for native actions.</Text>}
+          {page.editorError && <Text role="alert" type="supporting">{page.editorError}</Text>}
+          {name === 'Updates' ? <section className="page-dialog-body"><UpdatesPanel inDialog /></section> :
+            <PreferencesPanel page={name} initialConfig={page.rules ? 'Rules' : page.config}
+              chatRules={page.rules} harness={localHarness} harnesses={harnesses}
+              onAdvanced={() => openEditor(page, 'appearance')} onOpenOmpEditor={tab => openEditor(page, tab)}
+              initialSettings={page.settings} leaveRef={page.leave} />}
+        </Dialog>
+      );
+    });
   }
 
   return {activeHost, changePage, openPage, workspaceTarget, setWorkspaceTarget, editorRequest, renderPages,
@@ -291,6 +272,53 @@ const sharedTiles: Pick<TileRenderers, 'chat' | 'process-manager' | 'sandbox'> =
   sandbox: ({detached}) => <section className="standalone-sandbox tools-panel" aria-label="Sandbox"><SandboxPanel detached={detached} /></section>,
 };
 
+function shortcutList(entries: readonly {id: string; label: string; keys: KeyChord; description?: string}[]) {
+  return <List edge="flush" density="compact" hasDividers>
+    {entries.map(({id, label, keys, description}) => (
+      <ListItem key={id} label={label} description={description}
+        endContent={<Text type="code" color="secondary">{formatShortcut(keys, navigator.platform)}</Text>} />
+    ))}
+  </List>;
+}
+
+function withPin(current: Set<string> | null, name: string, pinned: boolean) {
+  const next = new Set(current);
+  if (pinned) next.add(name);
+  else next.delete(name);
+  return next;
+}
+
+function useRevision() {
+  return useReducer((value: number) => value + 1, 0);
+}
+
+function useTileViews<T>() {
+  const [views, setViews] = useState<ReadonlyMap<BuiltinInstance, T>>(() => new Map());
+  const update = useCallback((tile: BuiltinInstance, view: T) => setViews(current => new Map(current).set(tile, view)), []);
+  const reset = useCallback(() => setViews(new Map()), []);
+  return [views, update, reset] as const;
+}
+
+function useFocusRead<T>(read: () => Promise<T> | undefined, apply: (result?: T) => void, revision = 0) {
+  const generation = useRef(0);
+  const reload = useCallback(async () => {
+    const request = ++generation.current;
+    let result: T | undefined;
+    try { result = await read(); }
+    catch { result = undefined; }
+    if (generation.current === request) apply(result);
+  }, [read, apply]);
+  useEffect(() => {
+    void reload();
+    window.addEventListener('focus', reload);
+    return () => {
+      generation.current++;
+      window.removeEventListener('focus', reload);
+    };
+  }, [reload, revision]);
+  return reload;
+}
+
 function WorkspaceContent() {
   const compact = useCompact();
   const mobileWeb = compact && client().host === 'browser';
@@ -298,7 +326,7 @@ function WorkspaceContent() {
   const phone = mobileWeb && !tabletSidebar;
   const busyMessageMode = useDesktopPreferences();
   useExtensionSettings();
-  const [sessionTabs, setSessionTabs] = useState<ReadonlyMap<BuiltinInstance, SessionTab>>(() => new Map());
+  const [sessionTabs, setSessionTab] = useTileViews<SessionTab>();
   const notesCloseRequest = useRef<((id: number) => void) | null>(null);
   useLayoutEffect(() => client().onNotesCloseRequested(id => {
     if (notesCloseRequest.current) notesCloseRequest.current(id);
@@ -323,18 +351,13 @@ function WorkspaceContent() {
   const [pinError, setPinError] = useState<string | null>(null);
   const [projectNames, setProjectNames] = useState<string[]>([]);
   const [projectListError, setProjectListError] = useState(false);
-  const projectListRequest = useRef(0);
-  const loadProjects = useCallback(async () => {
-    const request = ++projectListRequest.current;
-    try {
-      const names = await client().listNoteProjects();
-      if (request !== projectListRequest.current) return;
-      setProjectNames(names);
-      setProjectListError(false);
-    } catch {
-      if (request === projectListRequest.current) setProjectListError(true);
-    }
-  }, []);
+  const loadProjects = useFocusRead(
+    useCallback(() => client().listNoteProjects(), []),
+    useCallback((names?: string[]) => {
+      if (names) setProjectNames(names);
+      setProjectListError(!names);
+    }, []),
+  );
   const loadPins = useCallback(async () => {
     try {
       const [sessions, projects] = await Promise.all([client().listSessionPins(), client().listProjectPins()]);
@@ -351,12 +374,7 @@ function WorkspaceContent() {
       if (kind === 'session') await client().setSessionPinned(name, pinned);
       else await client().setProjectPinned(name, pinned);
       const update = kind === 'session' ? setPins : setProjectPins;
-      update(current => {
-        const next = new Set(current);
-        if (pinned) next.add(name);
-        else next.delete(name);
-        return next;
-      });
+      update(current => withPin(current, name, pinned));
       setPinError(null);
       return true;
     } catch {
@@ -375,7 +393,7 @@ function WorkspaceContent() {
   const [draftWorkspace, setDraftWorkspace] = useState<{project: string; folder?: ProjectWorkspace}>();
   const navigation = useRef(0);
   const didSelectInitial = useRef(false);
-  const [focusRequest, setFocusRequest] = useState(0);
+  const [focusRequest, focusEditor] = useRevision();
   const composerEditor = useRef<HTMLTextAreaElement>(null);
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
   const composerActions = useMemo((): PickerAction[] | undefined => {
@@ -391,38 +409,24 @@ function WorkspaceContent() {
   const {tileCatalog, retryTiles, reloadTiles} = useTileCatalog();
   const [tileAuthor, setTileAuthor] = useState<{initial?: TileAuthorStart; host: HTMLElement | null}>();
   const [shortcuts, setShortcuts] = useState<{host: HTMLElement | null}>();
+  const onShortcutsChange = (open: boolean) => { if (!open) setShortcuts(undefined); };
   const [templates, setTemplates] = useState<{name: string; host: HTMLElement | null}>();
-  const [revealSidebarRequest, setRevealSidebarRequest] = useState(0);
-  const [searchFocusRequest, setSearchFocusRequest] = useState(0);
-  const [projectsRevision, setProjectsRevision] = useState(0);
-  useEffect(() => {
-    if (!newProject) return;
-    let request = 0;
-    const load = async () => {
-      const revision = ++request;
-      try {
-        const folder = await client().projectWorkspace(newProject);
-        if (revision === request) setDraftWorkspace({project: newProject, folder});
-      } catch {
-        if (revision === request) setDraftWorkspace({project: newProject});
-      }
-    };
-    void load();
-    window.addEventListener('focus', load);
-    return () => {
-      request++;
-      window.removeEventListener('focus', load);
-    };
-  }, [newProject, projectsRevision]);
+  const [revealSidebarRequest, revealSidebar] = useRevision();
+  const [searchFocusRequest, focusSearch] = useRevision();
+  const [projectsRevision, refreshProjects] = useRevision();
+  useFocusRead(
+    useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]),
+    useCallback((folder?: ProjectWorkspace) => {
+      if (newProject) setDraftWorkspace({project: newProject, folder});
+    }, [newProject]),
+    projectsRevision,
+  );
 
   const showTileAuthor = useCallback((initial?: TileAuthorStart, host?: HTMLElement | null) => {
     if (tileCatalog.status === 'error') retryTiles();
     setTileAuthor({initial, host: host ?? activeHost()});
   }, [activeHost, tileCatalog.status, retryTiles]);
 
-  const focusEditor = useCallback(() => {
-    setFocusRequest(request => request + 1);
-  }, []);
   const [operations] = useState(() => createSessionOperations({
     api: client(), drafts, transcripts, navigation, focusEditor, invalidateHistory,
   }));
@@ -452,17 +456,18 @@ function WorkspaceContent() {
   useEffect(() => {
     const unsubscribe = sessionChanges.subscribe(invalidateHistory);
     const disconnect = sessionChanges.connect(listener => client().watchSessionChanges(listener));
-    void loadProjects();
-    const refreshSidebar = () => { sessionChanges.resync(); void loadProjects(); };
-    const workspaceChanged = () => { refreshSidebar(); void loadPins(); };
-    window.addEventListener('focus', refreshSidebar);
+    const workspaceChanged = () => {
+      sessionChanges.resync();
+      void loadProjects();
+      void loadPins();
+    };
+    window.addEventListener('focus', sessionChanges.resync);
     window.addEventListener('omgui-workspace-changed', workspaceChanged);
     return () => {
       window.removeEventListener('omgui-workspace-changed', workspaceChanged);
+      window.removeEventListener('focus', sessionChanges.resync);
       disconnect();
       unsubscribe();
-      window.removeEventListener('focus', refreshSidebar);
-      projectListRequest.current++;
       cancel();
     };
   }, [invalidateHistory, cancel, loadProjects, loadPins, sessionChanges]);
@@ -492,7 +497,7 @@ function WorkspaceContent() {
   const setProjectExpanded = useCallback((project: string, open: boolean) => {
     setExpanded(current => new Map(current).set(project, open));
   }, []);
-  const terms = useMemo(() => search.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean), [search]);
+  const terms = useMemo(() => search.toLocaleLowerCase().match(/\S+/g) ?? [], [search]);
   const searching = terms.length > 0;
   const active = rows.find(row => row.id === id);
   const selectedProject = id === null ? newProject : active?.project?.trim();
@@ -511,16 +516,12 @@ function WorkspaceContent() {
   }, [rows, terms, pins, projectNames, showDelegated]);
   const sections = useMemo(() => {
     const result = sessionSections(groups, searching, expanded, id);
-    if (selectedProject) {
-      const selected = result.projects.find(entry => entry.project === selectedProject);
-      if (selected && !selected.active) {
-        selected.active = true;
-        selected.open = searching || (expanded.get(selectedProject) ?? true);
-      }
+    const selected = selectedProject && result.projects.find(entry => entry.project === selectedProject);
+    if (selected && !selected.active) {
+      selected.active = true;
+      selected.open = searching || (expanded.get(selected.project) ?? true);
     }
-    if (projectPins?.size) {
-      result.projects.sort((a, b) => Number(projectPins.has(b.project)) - Number(projectPins.has(a.project)));
-    }
+    if (projectPins?.size) result.projects.sort((a, b) => Number(projectPins.has(b.project)) - Number(projectPins.has(a.project)));
     return result;
   }, [groups, searching, expanded, id, projectPins, selectedProject]);
 
@@ -531,7 +532,6 @@ function WorkspaceContent() {
   const otherDialogOpen = Boolean(overlay || picker || inboxOpen) || [projectDraft, projects, tileAuthor, shortcuts, templates].some(view => view && !view.host);
   const dialogOpen = windowPageOpen || otherDialogOpen;
 
-  const openCommands = useCallback((owner: Document) => workbench.current?.openCommandPalette(owner), []);
   const activitySessions = useMemo(() => visibleRows.map(row => ({
     id: row.id, title: sessionTitle(row), harness: row.harness ?? '',
   })), [visibleRows]);
@@ -544,10 +544,8 @@ function WorkspaceContent() {
     if (!compact) workbench.current?.openTile('chat');
     select(session, project);
   }, [compact, select]);
-  const selectFromSidebar = useCallback((session: SessionKey) => {
-    if (session === null) selectChat(null);
-    else select(session);
-  }, [select, selectChat]);
+  const selectFromSidebar = useCallback((session: SessionKey) =>
+    session === null ? selectChat(null) : select(session), [select, selectChat]);
   const newInProject = useCallback((project: string) => selectChat(null, project), [selectChat]);
   const activeProfile = useProfiles().snapshot?.active ?? null;
   useEffect(() => {
@@ -556,17 +554,15 @@ function WorkspaceContent() {
     window.addEventListener('focus', reload);
     return () => window.removeEventListener('focus', reload);
   }, []);
-  const [fileViews, setFileViews] = useState<ReadonlyMap<BuiltinInstance, FileView>>(() => new Map());
-  const setFileView = useCallback((tile: BuiltinInstance, view: FileView) =>
-    setFileViews(current => new Map(current).set(tile, view)), []);
+  const [fileViews, setFileView, resetFileViews] = useTileViews<FileView>();
   function openFiles(view: FileView) {
     setFileView('files', view);
     workbench.current?.openTile('files');
   }
   const applyProfileLayout = useCallback((layout: ProfileLayout) => {
-    setFileViews(new Map());
+    resetFileViews();
     workbench.current?.applyLayout(profileLayoutToElectronLayout(layout));
-  }, []);
+  }, [resetFileViews]);
   const currentProfileLayout = useCallback(() => {
     const layout = workbench.current?.snapshot?.layout;
     return layout && electronLayoutToProfileLayout(layout);
@@ -581,55 +577,41 @@ function WorkspaceContent() {
   const runWorkspaceCommand = useCallback((command: WorkspaceShortcutId, host?: HTMLElement | null, current = id) => {
     switch (command) {
       case 'project.create':
-        void createProject(host ?? activeHost());
-        break;
+        return void createProject(host ?? activeHost());
       case 'input.focus':
         changePage(null, () => {
           if (composerEditor.current?.checkVisibility({visibilityProperty: true})) focusEditor();
         }, host);
-        break;
+        return;
       case 'sidebar.search':
-        if (!compact) setRevealSidebarRequest(request => request + 1);
+        if (!compact) revealSidebar();
         else if (!tabletSidebar) showPicker();
-        setSearchFocusRequest(request => request + 1);
-        break;
+        return void focusSearch();
       case 'keymap.show':
-        setShortcuts({host: host ?? activeHost()});
-        break;
-      case 'session.new':
-      case 'session.first':
-      case 'session.next':
-      case 'session.previous':
-      case 'project.next':
-      case 'project.previous': {
-        const project = current === id || !command.startsWith('project.') ? undefined
-          : rows.find(row => row.id === current)?.project?.trim() ?? null;
-        const destination = sessionDestination(sections, current, command, project);
-        if (command === 'session.new') selectChat(null);
-        else if (destination !== undefined) select(destination);
-        return destination;
-      }
-      default: command satisfies never;
+        return void setShortcuts({host: host ?? activeHost()});
     }
-  }, [activeHost, changePage, compact, createProject, focusEditor, id, rows, sections, select, selectChat, showPicker, tabletSidebar]);
+    const project = current === id || !command.startsWith('project.') ? undefined
+      : rows.find(row => row.id === current)?.project?.trim() ?? null;
+    const destination = sessionDestination(sections, current, command, project);
+    if (command === 'session.new') selectChat(null);
+    else if (destination !== undefined) select(destination);
+    return destination;
+  }, [activeHost, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, rows, sections, select, selectChat, showPicker, tabletSidebar]);
 
   const actionHost = useRef(createActionHost);
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
   actionHost.current = createActionHost;
   const getActionHost = useCallback(() => actionHost.current(), []);
-  const buttonContext = useCallback((): ProfileButtonContext => ({
-    session: id,
-    project: selectedProject ?? null,
-  }), [id, selectedProject]);
+  const buttonContext = useCallback((): ProfileButtonContext => ({session: id, project: selectedProject ?? null}), [id, selectedProject]);
   const {run: runButton, dialog: buttonDialog} = useButtonRunner(getActionHost, activeProfile, buttonContext);
-  const buttonShortcutState = useMemo(
-    () => buttonShortcuts(activeProfile?.buttons ?? [], navigator.platform, activeProfile?.origin),
-    [activeProfile],
-  );
-  const buttonBindings = buttonShortcutState.bindings;
-  const topbarButtons = useMemo(() => activeProfile ? placedButtons(activeProfile.bars, activeProfile.buttons, 'topbar') : [], [activeProfile]);
-  const workspaceButtons = useMemo(() => activeProfile ? placedButtons(activeProfile.bars, activeProfile.buttons, 'tile') : [], [activeProfile]);
-  const composerButtons = useMemo(() => activeProfile ? placedButtons(activeProfile.bars, activeProfile.buttons, 'composer') : [], [activeProfile]);
+  const {bindings: buttonBindings, notices, topbar, workspaceButtons, composerButtons} = useMemo(() => {
+    const placed = (place: 'topbar' | 'tile' | 'composer') =>
+      activeProfile ? placedButtons(activeProfile.bars, activeProfile.buttons, place) : [];
+    return {
+      ...buttonShortcuts(activeProfile?.buttons ?? [], navigator.platform, activeProfile?.origin),
+      topbar: placed('topbar'), workspaceButtons: placed('tile'), composerButtons: placed('composer'),
+    };
+  }, [activeProfile]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -653,13 +635,15 @@ function WorkspaceContent() {
     newProject, projectsRevision, historyLoading: history.status === 'loading', drafts, operations, navigation,
     didSelectInitial, select, setCreated, focusEditor, invalidateHistory, sessionLaunchChoices, clearSessionLaunchChoices,
     projectRepaired(project, folder, stillHere) {
-      setProjectsRevision(value => value + 1);
+      refreshProjects();
       void loadProjects();
       if (stillHere && project) setDraftWorkspace({project, folder: {folder, available: true}});
     },
   });
-  const {harness, harnesses} = draftLaunch;
-  const localHarness = id ? active?.harness ?? null : harness;
+  const {harnesses} = draftLaunch;
+  const harness = id ? active?.harness : draftLaunch.harness;
+  const localHarness = harness ?? null;
+  const remote = id?.startsWith('peer:') ?? false;
 
   const pinSession = useCallback(async (session: string, pinned: boolean) => { await changePin('session', session, pinned); }, [changePin]);
   const pinProject = useCallback(async (project: string, pinned: boolean) => { await changePin('project', project, pinned); }, [changePin]);
@@ -677,22 +661,13 @@ function WorkspaceContent() {
     invalidateHistory();
     void loadPins();
     void loadProjects();
-    setProjectsRevision(value => value + 1);
-  }, [invalidateHistory, loadPins, loadProjects]);
+    refreshProjects();
+  }, [invalidateHistory, loadPins, loadProjects, refreshProjects]);
 
-  const clearSession = useCallback((session: string) => {
-    operations.clear(session);
-    setCreated(current => current?.id === session ? undefined : current);
-    setPins(current => {
-      if (!current?.has(session)) return current;
-      const next = new Set(current);
-      next.delete(session);
-      return next;
-    });
-    drafts.clear(session);
+  const sessionRemoved = useCallback((session: string) => {
     if (selection.current === session) select(null);
     sessionChanges.publish({resync: false, changed: [], removed: [session]});
-  }, [operations, drafts, select, sessionChanges]);
+  }, [select, sessionChanges]);
 
   const sessionForked = useCallback((session: string) => {
     select(session);
@@ -702,36 +677,31 @@ function WorkspaceContent() {
   const sessionChanged = useCallback((kind: 'rename' | 'move' | 'delete', session: string) => {
     if (kind === 'delete') {
       remove(session);
-      clearSession(session);
+      operations.clear(session);
+      setCreated(current => current?.id === session ? undefined : current);
+      setPins(current => current?.has(session) ? withPin(current, session, false) : current);
+      drafts.clear(session);
+      sessionRemoved(session);
     } else {
       invalidateHistory();
     }
     if (kind !== 'rename') void loadProjects();
-    setProjectsRevision(value => value + 1);
-  }, [remove, clearSession, invalidateHistory, loadProjects]);
+    refreshProjects();
+  }, [remove, operations, drafts, sessionRemoved, invalidateHistory, loadProjects, refreshProjects]);
 
   useEffect(() => {
     if (history.status !== 'ready') return;
     if (created && history.rows.some(row => row.id === created.id)) {
       setCreated(current => current === created ? undefined : current);
     }
-    if (id && history.rows.some(row => row.id === id)) listedSelection.current = id;
-    else if (id && listedSelection.current === id) {
-      listedSelection.current = null;
-      if (selection.current === id) select(null);
-      sessionChanges.publish({resync: false, changed: [], removed: [id]});
-    } else {
-      listedSelection.current = null;
-    }
-  }, [history, created, id, select, sessionChanges]);
+    const previous = listedSelection.current;
+    listedSelection.current = id && history.rows.some(row => row.id === id) ? id : null;
+    if (id && previous === id && !listedSelection.current) sessionRemoved(id);
+  }, [history, created, id, sessionRemoved]);
 
   const openRules = useCallback(() => {
-    changePage({name: 'Configs', host: activeHost(), rules: {
-      harness: id ? active?.harness : harness,
-      project: selectedProject,
-      remote: id?.startsWith('peer:') ?? false,
-    }});
-  }, [activeHost, changePage, id, active?.harness, harness, selectedProject]);
+    changePage({name: 'Configs', rules: {harness, project: selectedProject, remote}});
+  }, [changePage, harness, selectedProject, remote]);
   const answer = useCallback(async (decision: string, values: string[], reason: string) => {
     if (!id) return;
     await client().answer(id, decision, values, reason);
@@ -823,19 +793,12 @@ function WorkspaceContent() {
     ];
   }, [changePage, composerActions, draftLaunch.readiness.ready, draftLaunch.start, id, openProjects]);
 
-  const projectMenu = client().host === 'desktop' && !mobileWeb ? {
-    projects: projectNames, current: selectedProject, onSelect: (project?: string) => selectChat(null, project),
-    onCreate: () => createProject(activeHost()), onManage: () => openProjects(),
-  } : undefined;
-
+  const historyProps = {history, hasDelegated, showDelegated, onShowDelegated: setShowDelegated, pins, onSessionChanged: sessionChanged};
+  const projectProps = {projectPins, onPinProject: pinProject, onProjectChanged: projectChanged};
   const sidebarProps = (host?: HTMLElement) => ({
-    history, sections, search, searching, onSearch: setSearch, onSetProjectExpanded: setProjectExpanded,
-    hasDelegated, showDelegated, onShowDelegated: setShowDelegated,
-    selection: id, newSessionIcon, searchFocusRequest,
-    pins, pinError, projectPins, onRetryPins: loadPins,
-    projectListError, onRetryProjects: loadProjects,
-    onPin: pinSession, onPinProject: pinProject, onNewInProject: newInProject,
-    onProjectChanged: projectChanged, onSessionChanged: sessionChanged,
+    ...historyProps, ...projectProps, sections, search, searching, onSearch: setSearch, onSetProjectExpanded: setProjectExpanded,
+    selection: id, newSessionIcon, searchFocusRequest, pinError, onRetryPins: loadPins,
+    projectListError, onRetryProjects: loadProjects, onPin: pinSession, onNewInProject: newInProject,
     onMoveSession: async (session: string, project: string | null) => {
       await client().moveSession(session, project);
       sessionChanged('move', session);
@@ -854,12 +817,12 @@ function WorkspaceContent() {
   const sessionContext = {
     id,
     project: id === null ? newProject : active?.project,
-    harness: id ? active?.harness : harness,
+    harness,
     openProjects: () => openProjects(),
   };
   const [pluginsRequest, setPluginsRequest] = useState<{project: string}>();
   function openSessionTab(tab: SessionTab) {
-    setSessionTabs(current => new Map(current).set('session', tab));
+    setSessionTab('session', tab);
     workbench.current?.openTile('session');
   }
   const [peerRequest, setPeerRequest] = useState<{manage: boolean}>();
@@ -867,16 +830,17 @@ function WorkspaceContent() {
     setPeerRequest({manage});
     workbench.current?.openTile('peers');
   }
+  const desktop = client().host === 'desktop';
   const composerOptions = {
     ...sessionContext,
     openRules,
-    pluginMenu: client().host === 'desktop' && <PluginMenu key={JSON.stringify([sessionContext.harness, selectedProject])}
+    pluginMenu: desktop && <PluginMenu key={JSON.stringify([sessionContext.harness, selectedProject])}
       harness={sessionContext.harness} project={selectedProject ?? ''} onAccounts={() => openPage('Accounts')}
       onManage={() => {
         setPluginsRequest({project: selectedProject ?? ''});
         workbench.current?.openTile('tools');
       }} />,
-    chooseFolder: client().host === 'desktop' ? async () => (await client().chooseProjectFolder())?.folder : undefined,
+    chooseFolder: desktop ? async () => (await client().chooseProjectFolder())?.folder : undefined,
     openDecisions: () => openSessionTab('decisions'),
     onControlAccess: setControlAccess,
     waiting: active?.waiting ?? false,
@@ -888,20 +852,21 @@ function WorkspaceContent() {
     },
     busyMessageMode,
     mobile: mobileWeb,
-    projectMenu: projectMenu && <ProjectMenu {...projectMenu} workspace={id ? undefined : workspace}
-      disabled={draftLaunch.starting} remote={Boolean(id?.startsWith('peer:'))} />,
-    peerMenu: !mobileWeb && <PeerMenu remote={Boolean(id?.startsWith('peer:'))}
+    projectMenu: desktop && !mobileWeb ? <ProjectMenu projects={projectNames} current={selectedProject}
+      onSelect={project => selectChat(null, project)} onCreate={() => createProject(activeHost())} onManage={() => openProjects()}
+      workspace={id ? undefined : workspace} disabled={draftLaunch.starting} remote={remote} /> : undefined,
+    peerMenu: !mobileWeb && <PeerMenu remote={remote}
       onNew={() => selectChat(null)} onManage={() => openPeers(true)}
       onOpen={() => openPeers(false)} />,
     commandSearch: <Button label="Command palette" className="command-trigger" aria-haspopup="dialog" tooltip="Command palette" variant="ghost" size="sm" isIconOnly
       icon={<InputIcon name="search" />}
-      onClick={event => openCommands(event.currentTarget.ownerDocument)} />,
+      onClick={event => workbench.current?.openCommandPalette(event.currentTarget.ownerDocument)} />,
     composerControls: <ProfileButtonBar label="Composer buttons" buttons={composerButtons} run={runButton} />,
   };
   const conversationOptions = {
     ...sessionContext,
     title: active ? sessionTitle(active) : id ? 'Session' : 'New session',
-    renderTitle: active && !active.id.startsWith('peer:') ? (cwd?: string, branch?: string) =>
+    renderTitle: active && !remote ? (cwd?: string, branch?: string) =>
       <SessionTitleMenu key={active.id} row={active} cwd={cwd} branch={branch} pinned={pins?.has(active.id)}
         onPin={pinSession} onChanged={sessionChanged} onOpen={tile => tile === 'session-activity'
           ? openSessionTab('activity') : tile === 'session' ? openSessionTab('branches')
@@ -912,7 +877,7 @@ function WorkspaceContent() {
     editor: composerEditor,
     workspace,
     answer,
-    topbarControls: topbarButtons.length > 0 && <ProfileButtonBar label="Topbar buttons" buttons={topbarButtons} run={runButton} />,
+    topbarControls: topbar.length > 0 && <ProfileButtonBar label="Topbar buttons" buttons={topbar} run={runButton} />,
     mobileActions: mobileWeb ? {openPage, openRules, manageTiles: () => showTileAuthor(),
       openCommands: () => workbench.current?.openCommandPalette(document)} : undefined,
     compactNav: mobileWeb ? phone && (
@@ -931,18 +896,19 @@ function WorkspaceContent() {
     ),
     compactNew: compact && (
       <Button label="New session" tooltip="New session" size="sm" variant="ghost" isIconOnly
-        icon={newSessionIcon}
-        onClick={newSession} />
+        icon={newSessionIcon} onClick={newSession} />
     ),
   };
 
-  const projectsProps = {
-    projectPins, revision: projectsRevision, onPinProject: pinProject,
-    onNewProject: () => createProject(activeHost()),
-    onSelectSession: selectChat, onNewInProject: newInProject, onProjectChanged: projectChanged,
-  };
-  const projectTool = useCallback((tile: keyof typeof projectPanels, {detached}: TileView) =>
-    <ProjectTool tile={tile} active={active} detached={detached} projectsRevision={projectsRevision} />, [active, projectsRevision]);
+  const projectTool = useCallback((tile: keyof typeof projectPanels, {detached}: TileView) => {
+    if (!active?.project || active.id.startsWith('peer:')) {
+      const action = tile === 'files' ? 'browse files' : tile === 'diff' ? 'view changes' : 'start a shell';
+      return <Text role="status" color="secondary">Open a local chat in a registered project to {action}.</Text>;
+    }
+    const Panel = projectPanels[tile];
+    const revision = tile === 'terminal' ? '' : projectsRevision;
+    return <Panel key={`${active.id}:${active.project}:${detached}:${revision}`} session={active.id} project={active.project} />;
+  }, [active, projectsRevision]);
   const tiles: TileRenderers = {
     ...sharedTiles,
     sidebar: ({host}) => <Sidebar {...sidebarProps(host)} />,
@@ -959,46 +925,29 @@ function WorkspaceContent() {
     agents: useCallback(({shown}) => <LiveAgentsPanel sessionId={id} shown={shown} onSelectSession={select} />, [id, select]),
     session: ({instance, shown, visible, detached}) => {
       const sessionTab = sessionTabs.get(instance) ?? 'decisions';
-      const setSessionTab = (tab: SessionTab) => setSessionTabs(current => new Map(current).set(instance, tab));
+      const selectTab = (tab: SessionTab) => setSessionTab(instance, tab);
       return (
-        <SessionTile tab={sessionTab} onSelect={setSessionTab}
+        <SessionTile tab={sessionTab} onSelect={selectTab}
           decisions={<ConversationTile instance={instance} tile="session" visible={visible} detached={detached} />}
           activity={<SessionActivityPanel branchesOpen={sessionTab === 'branches'}
-            onBranchesChange={open => setSessionTab(open ? 'branches' : 'activity')} sessionId={id} shown={shown} sessions={activitySessions}
+            onBranchesChange={open => selectTab(open ? 'branches' : 'activity')} sessionId={id} shown={shown} sessions={activitySessions}
             onOpenTimeline={activateSession} onJumpToChat={jumpToActivitySource}
             onForked={sessionForked}
-            onRewound={(rewoundSessionId, result) => {
-              if (result.draft) {
-                if (result.status === 'recovery') {
-                  updateDraft(null, {...emptyDraft, text: result.draft});
-                  select(null, active?.project ?? undefined);
-                } else {
-                  updateDraft(rewoundSessionId, {...emptyDraft, text: result.draft});
-                  invalidate(rewoundSessionId);
-                  focusEditor();
-                }
-              } else {
-                invalidate(rewoundSessionId);
+            onRewound={(session, {draft, status}) => {
+              const recovery = draft && status === 'recovery';
+              if (draft) updateDraft(recovery ? null : session, {...emptyDraft, text: draft});
+              if (recovery) select(null, active?.project ?? undefined);
+              else {
+                invalidate(session);
+                if (draft) focusEditor();
               }
               invalidateHistory();
             }}
-            onOpenDecisions={() => setSessionTab('decisions')} />}
+            onOpenDecisions={() => selectTab('decisions')} />}
           jobs={<BackgroundJobsPanel sessionId={id} shown={shown} />}
           notes={<NotesPanel />}
-          history={<SessionsScreen
-            history={history}
-            rows={visibleRows}
-            hasDelegated={hasDelegated}
-            showDelegated={showDelegated}
-            onShowDelegated={setShowDelegated}
-            pins={pins}
-            activeSessionId={id}
-            onSelectSession={selectChat}
-            onNewSession={() => selectChat(null)}
-            onPinSession={pinSession}
-            onSessionChanged={sessionChanged}
-            onRefresh={refreshHistory}
-          />}
+          history={<SessionsScreen {...historyProps} rows={visibleRows} activeSessionId={id}
+            onSelectSession={selectChat} onNewSession={() => selectChat(null)} onPinSession={pinSession} onRefresh={refreshHistory} />}
         />
       );
     },
@@ -1032,8 +981,7 @@ function WorkspaceContent() {
         revealSidebarRequest={revealSidebarRequest} dialogOpen={dialogOpen}
         workspaceDialogOpen={otherDialogOpen} runWorkspaceCommand={runWorkspaceCommand}
         openTemplates={host => setTemplates({name: '', host: host ?? activeHost()})}
-        sessionsPicker={sessionsPicker}
-        workspaceActions={workspaceActions}
+        sessionsPicker={sessionsPicker} workspaceActions={workspaceActions}
         author={{status: tileCatalog.status, open: showTileAuthor, retry: retryTiles}}
         tiles={tiles}
         renderUserTile={(instance, definition) =>
@@ -1069,7 +1017,7 @@ function WorkspaceContent() {
       </TileDialogHost.Provider>}
       {projects && <Dialog host={projects.host} aria-label="Projects" isOpen width="min(92dvw, 56rem)" maxHeight="85dvh" padding={0}
         onOpenChange={open => { if (!open) setProjects(undefined); }}>
-        <ProjectsScreen {...projectsProps} onClose={() => setProjects(undefined)} onNewProject={() => createProject(projects.host)}
+        <ProjectsScreen {...projectProps} revision={projectsRevision} onClose={() => setProjects(undefined)} onNewProject={() => createProject(projects.host)}
           onNewInProject={project => { setProjects(undefined); newInProject(project); }}
           onSelectSession={session => { setProjects(undefined); selectChat(session); }} />
       </Dialog>}
@@ -1084,30 +1032,17 @@ function WorkspaceContent() {
           }} />
       </TileDialogHost.Provider>}
       {shortcuts && <Dialog host={shortcuts.host} aria-label="Keyboard shortcuts" isOpen width="min(90vw, 34rem)" maxHeight="85dvh"
-        onOpenChange={open => { if (!open) setShortcuts(undefined); }}>
-        <DialogHeader title="Keyboard shortcuts" onOpenChange={open => { if (!open) setShortcuts(undefined); }} />
+        onOpenChange={onShortcutsChange}>
+        <DialogHeader title="Keyboard shortcuts" onOpenChange={onShortcutsChange} />
         <VStack className="page-dialog-body" gap={3}>
-          <List edge="flush" density="compact" hasDividers>
-            {KEYMAP.map(entry => (
-              <ListItem key={entry.id} label={entry.label}
-                endContent={<Text type="code" color="secondary">{formatShortcut(entry.keys, navigator.platform)}</Text>} />
-            ))}
-          </List>
-          {buttonBindings.length > 0 && (
-            <VStack gap={1}>
-              <Heading level={3}>Profile buttons</Heading>
-              <List edge="flush" density="compact" hasDividers>
-                {buttonBindings.map(binding => (
-                  <ListItem key={binding.value.id} label={`Button: ${binding.value.label}`}
-                    description={binding.eligibility.summary}
-                    endContent={<Text type="code" color="secondary">
-                      {formatShortcut(binding.keys, navigator.platform)}
-                    </Text>} />
-                ))}
-              </List>
-            </VStack>
-          )}
-          {buttonShortcutState.notices.map(notice => (
+          {shortcutList(KEYMAP)}
+          {buttonBindings.length > 0 && <VStack gap={1}>
+            <Heading level={3}>Profile buttons</Heading>
+            {shortcutList(buttonBindings.map(({value, keys, eligibility}) => ({
+              id: value.id, label: `Button: ${value.label}`, keys, description: eligibility.summary,
+            })))}
+          </VStack>}
+          {notices.map(notice => (
             <Text key={notice} type="supporting" color="secondary">{notice}</Text>
           ))}
         </VStack>

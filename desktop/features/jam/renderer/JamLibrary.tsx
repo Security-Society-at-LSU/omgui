@@ -12,6 +12,15 @@ import type {JamLibraryRequest} from '../shared/api';
 type GraphSource = {name: string; source: string};
 type Confirmation = 'run' | 'discard-edit' | 'discard-close';
 
+type LibraryState = {
+  selected: string | null;
+  preview?: GraphSource;
+  draft?: GraphSource;
+  confirm?: Confirmation;
+  status?: string;
+  error?: string;
+};
+
 function focusButton(button: HTMLButtonElement | null) {
   button?.focus();
 }
@@ -21,13 +30,9 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const [names, setNames] = useState<string[]>();
-  const [selected, setSelected] = useState<string | null>(null);
-  const [preview, setPreview] = useState<GraphSource>();
-  const [draft, setDraft] = useState<GraphSource>();
-  const [confirm, setConfirm] = useState<Confirmation>();
+  const [graph, setGraph] = useState<LibraryState>({selected: null});
+  const {selected, preview, draft, confirm, status, error} = graph;
   const [pending, setPending] = useState<JamLibraryRequest['kind']>();
-  const [error, setError] = useState('');
-  const [status, setStatus] = useState('');
   const inFlight = useRef<JamLibraryRequest>(undefined);
 
   useLayoutEffect(() => () => { inFlight.current = undefined; }, []);
@@ -35,21 +40,14 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
   function close() {
     setIsOpen(false);
     setNames(undefined);
-    setSelected(null);
-    setPreview(undefined);
-    setDraft(undefined);
-    setConfirm(undefined);
-    setError('');
-    setStatus('');
+    setGraph({selected: null});
   }
 
   async function request(action: JamLibraryRequest) {
     if (inFlight.current) return;
     inFlight.current = action;
     setPending(action.kind);
-    setError('');
-    setStatus('');
-    if (action.kind === 'open') setPreview(undefined);
+    setGraph(action.kind === 'open' ? {selected} : {...graph, error: undefined, status: undefined});
     try {
       const result = await client().jamLibrary(sessionId, action);
       if (inFlight.current !== action) return;
@@ -59,15 +57,13 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
         onRun();
       } else if (action.kind === 'open' || action.kind === 'save') {
         if (result.source === undefined) throw new Error('No graph source was returned.');
-        setPreview({name: action.name, source: result.source});
-        setSelected(action.name);
-        setDraft(undefined);
-        setStatus(action.kind === 'save' ? `Saved “${action.name}” as a new copy.` : `Opened “${action.name}”.`);
+        const status = action.kind === 'save' ? `Saved “${action.name}” as a new copy.` : `Opened “${action.name}”.`;
+        setGraph({selected: action.name, preview: {name: action.name, source: result.source}, status});
       }
     } catch (reason) {
       if (inFlight.current !== action) return;
-      setConfirm(undefined);
-      setError(reason instanceof Error ? reason.message : String(reason));
+      const error = reason instanceof Error ? reason.message : String(reason);
+      setGraph(current => ({...current, confirm: undefined, error}));
     } finally {
       if (inFlight.current === action) {
         inFlight.current = undefined;
@@ -80,18 +76,12 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
   const copyName = draft?.name.trim() ?? '';
   const nameTaken = !!names?.includes(copyName);
 
-  function exit(closeLibrary: boolean) {
+  function exit(closeLibrary: boolean, discard = false) {
     if (inFlight.current) return;
-    if (confirm) {
-      setConfirm(undefined);
-    } else if (dirty) {
-      setConfirm(closeLibrary ? 'discard-close' : 'discard-edit');
-    } else if (closeLibrary) {
-      close();
-    } else {
-      setDraft(undefined);
-      setError('');
-    }
+    if (confirm && !discard) setGraph({...graph, confirm: undefined});
+    else if (dirty && !discard) setGraph({...graph, confirm: closeLibrary ? 'discard-close' : 'discard-edit'});
+    else if (closeLibrary) close();
+    else setGraph({selected, preview});
   }
 
   return <>
@@ -110,25 +100,17 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
             : 'Changes to the TOML and copy name will be lost. The saved graph will not change.'}</Text>
           {confirm === 'run' && hasLiveRun && <Text role="status">Finish or cancel the active run first.</Text>}
           <HStack hAlign="end" gap={2} wrap="wrap">
-            <Button label="Back" variant="ghost" ref={focusButton} isDisabled={!!pending} onClick={() => setConfirm(undefined)} />
+            <Button label="Back" variant="ghost" ref={focusButton} isDisabled={!!pending} onClick={() => exit(false)} />
             {confirm === 'run'
               ? <Button label="Start run" variant="primary" isLoading={pending === 'run'} isDisabled={hasLiveRun}
                 onClick={() => { if (!hasLiveRun) void request({kind: 'run', ...preview}); }} />
-              : <Button label="Discard changes" variant="destructive" onClick={() => {
-                if (confirm === 'discard-close') close();
-                else { setDraft(undefined); setConfirm(undefined); setError(''); }
-              }} />}
+              : <Button label="Discard changes" variant="destructive" onClick={() => exit(confirm === 'discard-close', true)} />}
           </HStack>
         </> : <>
           {pending === 'list' && <Text role="status">Loading saved jams…</Text>}
           {names && (names.length === 0 ? <Text>No saved jams in this project.</Text> : <HStack align="end" gap={2} wrap="wrap">
             <Selector label="Project graph" placeholder="Choose a saved jam" options={names} value={selected}
-              hasClear hasSearch isDisabled={!!pending || !!draft} onChange={name => {
-                setSelected(name);
-                setPreview(undefined);
-                setError('');
-                setStatus('');
-              }} />
+              hasClear hasSearch isDisabled={!!pending || !!draft} onChange={name => setGraph({selected: name})} />
             <Button label="Open" variant="secondary" isLoading={pending === 'open'} isDisabled={!selected || !!draft || (!!pending && pending !== 'open')}
               onClick={() => { if (selected) void request({kind: 'open', name: selected}); }} />
           </HStack>)}
@@ -136,11 +118,11 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
             <Text as="h3" weight="semibold" style={{overflowWrap: 'anywhere'}}>{preview.name}</Text>
             {draft ? <>
               <TextArea label="Edit graph TOML" value={draft.source} width="100%" rows={12} hasAutoFocus
-                hasSpellCheck={false} isReadOnly={!!pending} onChange={source => setDraft({...draft, source})} />
+                hasSpellCheck={false} isReadOnly={!!pending} onChange={source => setGraph({...graph, draft: {...draft, source}})} />
               <TextInput label="Copy name" description="Save a new project graph without changing the original."
                 value={draft.name} isReadOnly={!!pending} hasSpellCheck={false}
                 status={nameTaken ? {type: 'error', message: 'Choose a name that is not already in this project.'} : undefined}
-                onChange={name => setDraft({...draft, name})} />
+                onChange={name => setGraph({...graph, draft: {...draft, name}})} />
             </> : <TextArea label="Saved graph TOML" value={preview.source} width="100%" rows={12}
               description="Read-only preview of the full source, including node IDs and edge outcomes." isReadOnly hasSpellCheck={false} />}
           </>}
@@ -155,12 +137,8 @@ export function JamLibrary({sessionId, hasLiveRun, onRun}: {
               <Button label="Save copy" variant="primary" isLoading={pending === 'save'} isDisabled={!copyName || nameTaken || !draft.source.trim()}
                 onClick={() => void request({kind: 'save', from: preview.name, name: copyName, source: draft.source})} />
             </> : <>
-              <Button label="Edit TOML" variant="secondary" onClick={() => {
-                setError(''); setStatus(''); setDraft({name: '', source: preview.source});
-              }} />
-              <Button label="Run" variant="secondary" isDisabled={hasLiveRun} onClick={() => {
-                setError(''); setStatus(''); setConfirm('run');
-              }} />
+              <Button label="Edit TOML" variant="secondary" onClick={() => setGraph({selected, preview, draft: {name: '', source: preview.source}})} />
+              <Button label="Run" variant="secondary" isDisabled={hasLiveRun} onClick={() => setGraph({selected, preview, confirm: 'run'})} />
             </>)}
           </HStack>
         </>}

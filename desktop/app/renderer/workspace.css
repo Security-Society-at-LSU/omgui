@@ -9,7 +9,6 @@ body,
   block-size: 100dvh;
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  min-inline-size: 0;
   overflow: hidden;
   background: var(--color-background-surface);
   color: var(--color-text-primary);
@@ -18,8 +17,6 @@ body,
 .chat-content {
   container: chat-content / size;
   display: flex;
-  min-inline-size: 0;
-  min-block-size: 0;
   overflow: hidden;
 }
 
@@ -38,15 +35,16 @@ body,
 
 .files-tile {
   container: files-pane / size;
-  min-inline-size: 0;
   overflow: auto;
 }
 
-.files-tile > * {
+.files-tile > *,
+.files-tile .files-diff > * {
   min-inline-size: 0;
 }
 
-.files-tile > :first-child {
+.files-tile > :first-child,
+.files-tile .files-diff > * {
   flex-shrink: 0;
 }
 
@@ -68,8 +66,6 @@ body,
 
 .files-browser .files-tree,
 .files-browser > section {
-  min-inline-size: 0;
-  min-block-size: 0;
   overflow: auto;
   scrollbar-width: thin;
 }
@@ -77,11 +73,6 @@ body,
 .files-browser > section pre {
   --file-preview-limit: none;
   flex-shrink: 0;
-}
-
-.files-tile .files-diff > * {
-  flex-shrink: 0;
-  min-inline-size: 0;
 }
 
 @container files-pane (width >= 44rem) or ((height < 24rem) and (width >= 32rem)) {
@@ -96,15 +87,13 @@ body,
 }
 
 @container files-pane (width < 20rem) or (height < 16rem) {
-  .files-tile > :first-child,
-  .files-tile .files-browser,
-  .files-tile .files-diff {
+  .files-tile > :first-child {
     padding-inline: var(--spacing-2);
   }
 
-  .files-tile .files-browser,
-  .files-tile .files-diff {
+  .files-tile :is(.files-browser, .files-diff) {
     padding-block: var(--spacing-1);
+    padding-inline: var(--spacing-2);
     gap: var(--spacing-1);
   }
 
@@ -148,8 +137,6 @@ body,
 .standalone-sandbox {
   inline-size: 100%;
   block-size: 100%;
-  min-inline-size: 0;
-  min-block-size: 0;
   overflow: auto;
   padding: var(--spacing-3);
   scrollbar-width: thin;
@@ -172,10 +159,9 @@ body,
   }
 }
 
-.page-dialog-body {
+.page-dialog-body,
+.sidebar-list {
   flex: 1 1 auto;
-  min-block-size: 0;
-  min-inline-size: 0;
   overflow-y: auto;
   scrollbar-width: thin;
   overscroll-behavior: contain;
@@ -221,7 +207,9 @@ body,
   margin-inline-start: var(--spacing-2);
 }
 
-.new-session {
+.new-session,
+.sidebar-top .sidebar-action,
+.session-sidebar:not([data-mobile]) .session-search {
   justify-content: flex-start;
   color: var(--color-text-primary);
   text-align: start;
@@ -247,21 +235,17 @@ body,
   border-radius: var(--radius-element);
 }
 
-.sidebar-top .sidebar-action,
-.session-sidebar:not([data-mobile]) .session-search {
-  justify-content: flex-start;
+.sidebar-top .sidebar-action {
+  flex: 1 1 auto;
   gap: var(--spacing-2);
   min-block-size: var(--spacing-8);
   padding-inline: var(--spacing-2);
-  border: var(--border-width) solid transparent;
-  border-radius: var(--radius-element);
-  color: var(--color-text-primary);
-  text-align: start;
-  font-weight: var(--text-body-weight);
 }
 
-.sidebar-top .sidebar-action {
-  flex: 1 1 auto;
+.sidebar-top .sidebar-action,
+.session-sidebar:not([data-mobile]) .session-search {
+  border: var(--border-width) solid transparent;
+  font-weight: var(--text-body-weight);
 }
 
 .sidebar-top .sidebar-action[aria-expanded='true'],
@@ -284,20 +268,9 @@ body,
   outline: none;
   background: transparent;
   color: var(--color-text-primary);
-  font: inherit;
-}
-
-.session-search input::placeholder,
-.composer-input::placeholder {
-  color: var(--color-text-secondary);
 }
 
 .sidebar-list {
-  flex: 1 1 auto;
-  min-block-size: 0;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  overscroll-behavior: contain;
   padding-block-end: var(--spacing-2);
 }
 
@@ -342,8 +315,7 @@ body,
   }
 
   .session-sidebar .sidebar-tools {
-    flex-direction: row;
-    flex-wrap: wrap;
+    flex-flow: row wrap;
     justify-content: space-between;
     padding-block-start: 0;
   }
@@ -463,7 +435,6 @@ body,
   contain-intrinsic-block-size: auto var(--spacing-6);
   flex: 1 1 0;
   align-self: stretch;
-  min-inline-size: 0;
   block-size: auto;
   min-block-size: var(--spacing-8);
   justify-content: flex-start;
@@ -485,11 +456,9 @@ body,
 }
 
 .session-entry .sidebar-row-action {
-  box-sizing: border-box;
   flex: 0 0 var(--spacing-6);
   inline-size: var(--spacing-6);
   block-size: var(--spacing-6);
-  min-inline-size: 0;
   min-block-size: 0;
   padding: 0;
 }
@@ -587,10 +556,6 @@ body,
   padding-inline: var(--spacing-6);
 }
 
-.conversation-find-field {
-  min-inline-size: 0;
-}
-
 .conversation-find-status {
   flex: none;
   min-inline-size: 9ch;
@@ -608,10 +573,6 @@ body,
   color: var(--color-on-warning);
 }
 
-.chat-details {
-  min-inline-size: 0;
-}
-
 .chat-title {
   min-inline-size: 0;
   font-size: var(--text-heading-3-size);
@@ -627,11 +588,13 @@ body,
   white-space: nowrap;
 }
 
-.chat-status[data-tone='waiting'] {
+.chat-status[data-tone='waiting'],
+.todo-status[data-state='blocked'] {
   color: var(--color-text-warning);
 }
 
-.chat-status[data-tone='error'] {
+.chat-status[data-tone='error'],
+.transcript-activity[data-status='error'] .transcript-activity-status {
   color: var(--color-text-error);
 }
 
@@ -642,6 +605,7 @@ body,
 }
 
 .chat-layout .astryx-chat-message-list,
+.composer-only-header,
 .composer-area {
   inline-size: min(100%, var(--omgui-chat-width, var(--omgui-layout-composer-width, 43.75rem)));
   margin-inline: auto;
@@ -708,16 +672,10 @@ body,
   background: var(--color-background-surface);
 }
 
-.session-context,
-.session-context-primary,
-.session-context-leading,
-.session-context-trailing,
 .session-context-project,
-.session-context-directory,
 .session-context-folder,
 .session-context-branch,
-.composer-status,
-.composer-status-primary {
+.composer-status {
   min-inline-size: 0;
 }
 
@@ -726,19 +684,13 @@ body,
 .session-context-leading,
 .session-context-trailing,
 .session-context-directory,
-.composer-status-primary {
+.composer-status-primary,
+.composer-harness {
+  min-inline-size: 0;
   max-inline-size: 100%;
 }
 
-.session-context-trailing,
-.session-context-folder,
-.session-context-branch {
-  flex: 0 1 auto;
-}
-
 .composer-only-header {
-  inline-size: min(100%, var(--omgui-chat-width, var(--omgui-layout-composer-width, 43.75rem)));
-  margin-inline: auto;
   margin-block-end: var(--spacing-2);
 }
 
@@ -761,8 +713,6 @@ body,
 }
 
 .todo-list {
-  list-style: none;
-  margin: 0;
   padding: 0 var(--spacing-2);
   max-block-size: min(24dvh, var(--omgui-layout-todos-height, 24dvh));
   overflow-y: auto;
@@ -784,10 +734,6 @@ body,
 
 .todo-status[data-state='done'] {
   color: var(--omgui-color-done, var(--color-text-success));
-}
-
-.todo-status[data-state='blocked'] {
-  color: var(--color-text-warning);
 }
 
 .composer-send-actions {
@@ -865,7 +811,8 @@ body,
   color: var(--prompt-image-color);
 }
 
-.composer-image {
+.composer-image,
+.composer-image-file .composer-image-preview {
   inline-size: min(100%, calc(7 * var(--spacing-4)));
 }
 
@@ -880,7 +827,8 @@ body,
   object-fit: contain;
 }
 
-.composer-image-file {
+.composer-image-file,
+.sent-image-border {
   min-inline-size: 0;
   max-inline-size: 100%;
 }
@@ -889,29 +837,17 @@ body,
   display: contents;
 }
 
-.composer-image-file .composer-image-preview {
-  inline-size: min(100%, calc(7 * var(--spacing-4)));
-}
-
 .conversation .composer-image-preview {
   block-size: calc(2 * var(--spacing-6) * var(--omgui-chat-text-scale, 1));
 }
 
-.sent-image-border {
-  max-inline-size: 100%;
-  min-inline-size: 0;
-}
-
 .user-bubble .sent-image-trigger {
   block-size: auto;
-  max-inline-size: 100%;
-  min-inline-size: 0;
   padding: var(--spacing-1);
   cursor: zoom-in;
 }
 
 .sent-image-preview {
-  display: block;
   inline-size: calc(18rem * var(--omgui-chat-preview-scale, 1));
   max-inline-size: 100%;
   block-size: calc(11rem * var(--omgui-chat-preview-scale, 1));
@@ -1073,17 +1009,6 @@ body,
   outline-offset: calc(-1 * var(--focus-outline-width));
 }
 
-.composer-harness {
-  min-inline-size: 0;
-  max-inline-size: 100%;
-}
-
-.harness-recovery-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
 .action-error,
 .transcript-error {
   border-radius: var(--radius-element);
@@ -1149,15 +1074,9 @@ body,
 
 .transcript-activity > .transcript-activity-trigger {
   align-self: start;
-  min-inline-size: 0;
-  max-inline-size: 100%;
   min-block-size: var(--spacing-6);
   padding-block: var(--spacing-0);
   padding-inline: var(--spacing-2);
-}
-
-.transcript-activity[data-status='error'] .transcript-activity-status {
-  color: var(--color-text-error);
 }
 
 .transcript-activity-status[data-active]::after {
@@ -1261,10 +1180,8 @@ body,
 }
 
 .transcript-activity-preview {
-  min-inline-size: 0;
   max-block-size: 10lh;
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden auto;
   overflow-anchor: none;
   color: var(--color-text-primary);
 }
@@ -1280,11 +1197,9 @@ body,
 
 .transcript-activity-preview-input,
 .transcript-activity-preview-output {
-  box-sizing: border-box;
   min-inline-size: 0;
   inline-size: 100%;
   max-inline-size: 100%;
-  margin: 0;
   padding: 0;
   min-block-size: 1lh;
   flex: none;
@@ -1359,7 +1274,6 @@ body,
 }
 
 .terminal-tile > [role="tabpanel"] {
-  min-inline-size: 0;
   overflow: auto;
   padding: 0 var(--spacing-3) var(--spacing-3);
   overflow-wrap: anywhere;
@@ -1417,8 +1331,6 @@ body,
 
 .tile-view-tabs > button {
   flex: 1 0 auto;
-  min-inline-size: 0;
-  max-inline-size: 100%;
   padding-inline: var(--spacing-2);
   color: var(--color-text-secondary);
 }

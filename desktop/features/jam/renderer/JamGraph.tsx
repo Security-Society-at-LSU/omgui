@@ -1,10 +1,11 @@
+import {observeResize} from '../../../ui/sharedResizeObserver';
 import {TileTabs} from '../../../ui/TileTabs';
 import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type Dispatch, type FocusEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type SetStateAction} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Text} from '@astryxdesign/core/Text';
 import type {DetailedJamRun, JamAction, JamNode} from '../shared/api';
-import {NodeDefinition, NodeIncidents, NodePreview} from './JamNodeInfo';
+import {NodeDefinition, NodeIncidents, NodePreview, stateLabel} from './JamNodeInfo';
 import {COLUMN_PITCH, layoutJamGraph, NODE_HEIGHT, NODE_WIDTH, positionJamGraph, ROW_PITCH, type GraphLayout} from './jamGraphLayout';
 import './jamGraph.css';
 
@@ -14,22 +15,17 @@ type Size = {width: number; height: number};
 type Camera = {x: number; y: number; scale: number};
 type Select = (id: string | null) => void;
 const PANEL_BREAKPOINT = 600;
-const EMPTY_SIZE = {width: 0, height: 0};
 const ZOOM = 1.25;
 const clock = new Intl.DateTimeFormat(undefined, {hour: '2-digit', minute: '2-digit'});
 
 function useSize(ref: {current: HTMLElement | null}) {
-  const [size, setSize] = useState<Size>(EMPTY_SIZE);
+  const [size, setSize] = useState<Size>({width: 0, height: 0});
   useLayoutEffect(() => {
     const element = ref.current!;
-    const update = () => {
+    return observeResize(element, () => {
       const {clientWidth: width, clientHeight: height} = element;
       setSize(previous => previous.width === width && previous.height === height ? previous : {width, height});
-    };
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
+    });
   }, [ref]);
   return size;
 }
@@ -53,14 +49,6 @@ function reveal(camera: Camera, node: GraphLayout['nodes'][number], size: Size) 
   const x = camera.x + (left < pad ? pad - left : Math.min(0, size.width - pad - right));
   const y = camera.y + (top < pad ? pad - top : Math.min(0, size.height - pad - bottom));
   return x === camera.x && y === camera.y ? camera : {...camera, x, y};
-}
-
-function stateLabel(state: string) {
-  switch (state) {
-    case 'held': return 'approval needed';
-    case 'asked': return 'asked for outcome';
-    default: return state;
-  }
 }
 
 function edgeTone(edge: DetailedJamRun['edges'][number], back: boolean) {
@@ -104,14 +92,11 @@ const Scene = memo(function Scene({run, layout, selected, focused}: {
     </svg>
     {run.nodes.map((node, i) => {
       const {x, y} = layout.nodes[i];
-      const active = selected === node.id;
-      return <button key={node.id} className="jam-graph-node" type="button" aria-pressed={active}
+      return <button key={node.id} className="jam-graph-node" type="button" aria-pressed={selected === node.id}
         data-state={node.state} data-jam-index={i} data-node-id={node.id}
         tabIndex={focused === node.id || (focused === null && i === 0) ? 0 : -1}
         title="Click for node details · Drag to move"
         style={{left: x, top: y, width: NODE_WIDTH, height: NODE_HEIGHT}}>
-        <Text type="inherit" color="inherit" className="jam-graph-node-name">{node.label || node.id}</Text>
-        <Text type="inherit" color="inherit" className="jam-graph-state">{stateLabel(node.state)}</Text>
         <NodePreview node={node} />
       </button>;
     })}
@@ -141,9 +126,9 @@ function dragPosition(drag: Extract<Grab, {kind: 'node'}>, dx: number, dy: numbe
   return {id: drag.node, x: drag.origin.x + dx / drag.camera.scale, y: drag.origin.y + dy / drag.camera.scale};
 }
 
-function Canvas({run, savedLayout, position, place, selected, choose, camera, setCamera}: {
+function Canvas({run, savedLayout, position, place, selectedIndex, choose, camera, setCamera}: {
   run: DetailedJamRun; savedLayout: GraphLayout; position: (draft?: Placement) => GraphLayout;
-  place: (placement: Placement) => void; selected: string | null; choose: Select;
+  place: (placement: Placement) => void; selectedIndex: number; choose: Select;
   camera: Camera | null; setCamera: Dispatch<SetStateAction<Camera | null>>;
 }) {
   const surface = useRef<HTMLElement>(null);
@@ -206,35 +191,32 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
     if (grab.current) cancelGrab(grab.current);
   }, []);
 
+  const revealNode = useCallback((index: number) => {
+    flushWheel();
+    setCamera(value => {
+      const next = reveal(value ?? fit, layout.nodes[index], size);
+      return next === fit ? value : next;
+    });
+  }, [layout.nodes, size, fit, flushWheel, setCamera]);
+
+  const selected = run.nodes[selectedIndex]?.id ?? null;
   const selection = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (selection.current === selected || !size.width || !size.height) return;
     selection.current = selected;
-    const at = run.nodes.findIndex(node => node.id === selected);
-    if (at < 0) return;
-    flushWheel();
-    setCamera(value => {
-      const next = reveal(value ?? fit, layout.nodes[at], size);
-      return next === fit ? value : next;
-    });
-  }, [selected, run.nodes, layout, size, fit, flushWheel, setCamera]);
+    if (selectedIndex >= 0) revealNode(selectedIndex);
+  }, [selected, selectedIndex, size, revealNode]);
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const active = grab.current;
-    if (active) {
-      if (event.key === 'Escape') {
-        cancelGrab(active);
-        event.preventDefault();
-        event.stopPropagation();
-      }
-      return;
-    }
+    if (active && event.key !== 'Escape') return;
     const at = targetIndex(event);
     const key = event.key;
     const x = key === 'ArrowLeft' ? 1 : key === 'ArrowRight' ? -1 : 0;
     const y = key === 'ArrowUp' ? 1 : key === 'ArrowDown' ? -1 : 0;
-    if (key === 'f' || key === 'F') resetCamera(null);
+    if (active) cancelGrab(active);
+    else if (key === 'f' || key === 'F') resetCamera(null);
     else if (key === '0') resetCamera(frame(layout.bounds, size, 1));
     else if (key === '+' || key === '=') zoomAt(ZOOM);
     else if (key === '-' || key === '−') zoomAt(1 / ZOOM);
@@ -269,17 +251,13 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
     flushWheel();
     const pointer = {id: event.pointerId, x: event.clientX, y: event.clientY, dx: 0, dy: 0,
       camera: committed.current, moved: false, painted: false};
-    if (at !== undefined) {
-      const capture = (event.target as Element).closest<HTMLButtonElement>('button[data-jam-index]')!;
-      capture.setPointerCapture(event.pointerId);
-      grab.current = {...pointer, capture, kind: 'node', node: run.nodes[at].id, origin: layout.nodes[at]};
-    } else {
-      if (event.button === 1) event.preventDefault();
-      const capture = event.currentTarget;
-      capture.focus({preventScroll: true});
-      capture.setPointerCapture(event.pointerId);
-      grab.current = {...pointer, capture, kind: 'pan', clears: event.button === 0};
-    }
+    const capture = at === undefined ? event.currentTarget : (event.target as Element).closest<HTMLButtonElement>('button[data-jam-index]')!;
+    if (event.button === 1) event.preventDefault();
+    if (at === undefined) capture.focus({preventScroll: true});
+    capture.setPointerCapture(event.pointerId);
+    grab.current = at === undefined
+      ? {...pointer, capture, kind: 'pan', clears: event.button === 0}
+      : {...pointer, capture, kind: 'node', node: run.nodes[at].id, origin: layout.nodes[at]};
   }
 
   function moveGrab(event: PointerEvent<HTMLElement>) {
@@ -291,10 +269,8 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
     drag.moved = true;
     drag.frame ??= requestAnimationFrame(() => {
       drag.frame = undefined;
-      if (!drag.painted) {
-        drag.painted = true;
-        setDragging(true);
-      }
+      if (!drag.painted) setDragging(true);
+      drag.painted = true;
       if (drag.kind === 'node') setDraft({placement: dragPosition(drag, drag.dx, drag.dy), camera: drag.camera});
       else setCamera(panFrom(drag.camera, drag.dx, drag.dy));
     });
@@ -303,13 +279,8 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
   function finishGrab(event: PointerEvent<HTMLElement>) {
     const drag = grab.current;
     if (!drag || event.pointerId !== drag.id) return;
-    if (event.type !== 'pointerup') {
-      cancelGrab(drag);
-      return;
-    }
-    grab.current = null;
-    if (drag.frame !== undefined) cancelAnimationFrame(drag.frame);
-    if (drag.painted) setDragging(false);
+    if (event.type !== 'pointerup') return cancelGrab(drag);
+    clearGrab(drag);
     const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
     const moved = drag.moved || Math.hypot(dx, dy) >= 4;
     if (drag.kind === 'pan') {
@@ -317,7 +288,6 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
       else if (drag.clears) choose(null);
       return;
     }
-    if (drag.painted) setDraft(undefined);
     if (moved) {
       suppressClick.current = true;
       if (dx || dy) {
@@ -330,14 +300,18 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
     }
   }
 
-  function cancelGrab(drag: Grab) {
+  function clearGrab(drag: Grab) {
     grab.current = null;
-    suppressClick.current = true;
     if (drag.frame !== undefined) cancelAnimationFrame(drag.frame);
     if (drag.painted) {
       setDragging(false);
       if (drag.kind === 'node') setDraft(undefined);
     }
+  }
+
+  function cancelGrab(drag: Grab) {
+    clearGrab(drag);
+    suppressClick.current = true;
     if (drag.capture.hasPointerCapture(drag.id)) drag.capture.releasePointerCapture(drag.id);
   }
 
@@ -350,12 +324,7 @@ function Canvas({run, savedLayout, position, place, selected, choose, camera, se
         const index = targetIndex(event);
         if (index === undefined) return;
         setFocus(run.nodes[index].id);
-        if (grab.current || !(event.target as Element).matches(':focus-visible')) return;
-        flushWheel();
-        setCamera(value => {
-          const next = reveal(value ?? fit, layout.nodes[index], size);
-          return next === fit ? value : next;
-        });
+        if (!grab.current && (event.target as Element).matches(':focus-visible')) revealNode(index);
       }} onClick={event => {
         if (suppressClick.current && event.detail !== 0) return;
         const index = targetIndex(event);
@@ -379,8 +348,6 @@ const Outline = memo(function Outline({nodes, selected, choose}: {nodes: JamNode
   return <ol className="jam-graph-outline" aria-label="Graph outline">
     {nodes.map((node, i) => <li key={node.id}>
       <button type="button" aria-pressed={selected === node.id} data-state={node.state} data-jam-index={i} onClick={() => choose(node.id)}>
-        <Text type="inherit" color="inherit" className="jam-graph-node-name">{node.label || node.id}</Text>
-        <Text type="inherit" color="inherit" className="jam-graph-state">{stateLabel(node.state)}</Text>
         <NodePreview node={node} />
       </button>
     </li>)}
@@ -401,10 +368,9 @@ function Connections({run, routes, direction, choose}: {run: DetailedJamRun; rou
   </section>;
 }
 
-const Inspector = memo(function Inspector({run, layout, selected, choose, inspector, close}: {
-  run: DetailedJamRun; layout: GraphLayout; selected: string | null; choose: Select; inspector: {current: HTMLElement | null}; close: () => void;
+const Inspector = memo(function Inspector({run, layout, selectedIndex: at, choose, inspector, close}: {
+  run: DetailedJamRun; layout: GraphLayout; selectedIndex: number; choose: Select; inspector: {current: HTMLElement | null}; close: () => void;
 }) {
-  const at = selected === null ? -1 : run.nodes.findIndex(node => node.id === selected);
   const node = at < 0 ? undefined : run.nodes[at];
   const attention = !node && run.nodes.filter(({state}) => state === 'held' || state === 'asked' || state === 'faulted');
   return <aside className="jam-graph-inspector" ref={inspector} aria-label="Run activity and node details">
@@ -425,8 +391,7 @@ const Inspector = memo(function Inspector({run, layout, selected, choose, inspec
     {attention && attention.length > 0 && <section className="jam-graph-attention" aria-label="Needs you">
       <h3>Needs you</h3>
       {attention.map(item => <button type="button" key={item.id} data-state={item.state} onClick={() => choose(item.id)}>
-        <Text type="inherit" color="inherit" className="jam-graph-node-name">{item.label || item.id}</Text>
-        <Text type="inherit" color="inherit" className="jam-graph-state">{stateLabel(item.state)}</Text>
+        <NodePreview node={item} brief />
       </button>)}
     </section>}
     <section className="jam-graph-activity" aria-label="Activity">
@@ -448,7 +413,7 @@ const Inspector = memo(function Inspector({run, layout, selected, choose, inspec
 
 type LayoutAction = Extract<JamAction, {kind: 'place' | 'resetLayout'}>;
 
-function RunGraph({run: snapshot, act}: {run: DetailedJamRun; act: (action: JamAction) => Promise<void>}) {
+export function JamGraph({run: snapshot, act}: {run: DetailedJamRun; act: (action: JamAction) => Promise<void>}) {
   const root = useRef<HTMLElement>(null);
   const inspector = useRef<HTMLElement>(null);
   const {width} = useSize(root);
@@ -503,15 +468,16 @@ function RunGraph({run: snapshot, act}: {run: DetailedJamRun; act: (action: JamA
     saveLayout({kind: 'place', run: run.id, node: id, position: [x / COLUMN_PITCH, y / ROW_PITCH]});
   }
   const view = mode ?? (narrow ? 'outline' : 'canvas');
-  const selected = useMemo(() => selection !== null && run.nodes.some(node => node.id === selection) ? selection : null, [selection, run.nodes]);
+  const selectedIndex = useMemo(() => selection === null ? -1 : run.nodes.findIndex(node => node.id === selection),
+    [selection, run.nodes]);
+  const selected = selectedIndex < 0 ? null : selection;
   const close = useCallback(() => {
     if (inspector.current?.contains(document.activeElement)) {
-      const index = run.nodes.findIndex(node => node.id === selected);
-      const button = root.current?.querySelector<HTMLButtonElement>(`.jam-graph-stage [data-jam-index="${index}"]`);
+      const button = root.current?.querySelector<HTMLButtonElement>(`.jam-graph-stage [data-jam-index="${selectedIndex}"]`);
       button?.focus();
     }
     choose(null);
-  }, [run.nodes, selected]);
+  }, [selectedIndex]);
 
   useLayoutEffect(() => {
     if (narrow && selected !== null) inspector.current?.scrollIntoView({block: 'nearest'});
@@ -540,13 +506,9 @@ function RunGraph({run: snapshot, act}: {run: DetailedJamRun; act: (action: JamA
     </header>
     <section className="jam-graph-stage" aria-label="Graph visualization">
       {run.nodes.length === 0 ? <p className="jam-graph-empty">This run has no nodes.</p>
-        : view === 'canvas' ? <Canvas run={run} savedLayout={layout} position={position} place={place} selected={selected} choose={choose} camera={camera} setCamera={setCamera} />
+        : view === 'canvas' ? <Canvas run={run} savedLayout={layout} position={position} place={place} selectedIndex={selectedIndex} choose={choose} camera={camera} setCamera={setCamera} />
         : <Outline nodes={run.nodes} selected={selected} choose={choose} />}
     </section>
-    <Inspector run={run} layout={layout} selected={selected} choose={choose} inspector={inspector} close={close} />
+    <Inspector run={run} layout={layout} selectedIndex={selectedIndex} choose={choose} inspector={inspector} close={close} />
   </section>;
-}
-
-export function JamGraph({run, act}: {run: DetailedJamRun; act: (action: JamAction) => Promise<void>}) {
-  return <RunGraph key={run.id} run={run} act={act} />;
 }

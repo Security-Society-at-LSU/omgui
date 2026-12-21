@@ -1,4 +1,5 @@
 import {client} from './client';
+import {errorMessage} from '../../../app/shared/errorMessage';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
@@ -10,46 +11,23 @@ import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
 import {PROCESS_MANAGER_REFRESH_MS} from '../shared/processManager';
-import type {ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket} from '../shared/api';
+import type {
+  ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket,
+} from '../shared/api';
 import {
-  defaultSortDirection,
-  filterWorkloadRows,
-  formatAdmission,
-  formatBytes,
-  formatCgroupPressure,
-  formatCpuPercent,
-  formatEventsSummary,
-  formatLargestWorkload,
-  formatPressureDetails,
-  formatPressureSummary,
-  groupCpuPercent,
-  groupStateTone,
-  ownerKindLabel,
-  sortWorkloadRows,
-  type OwnerFilter,
-  type ProcessSortKey,
-  type SortDirection,
-  type WorkloadRow,
-  type WorkloadTone,
+  defaultSortDirection, filterWorkloadRows, formatAdmission, formatBytes, formatCgroupPressure,
+  formatCpuPercent, formatEventsSummary, formatLargestWorkload, formatPressureDetails, formatPressureSummary,
+  groupCpuPercent, groupStateTone, ownerKindLabel, sortWorkloadRows,
+  type OwnerFilter, type ProcessSortKey, type SortDirection, type WorkloadTone,
 } from './processManagerModel';
 import './processManager.css';
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : String(error);
+function toneClass(tone: WorkloadTone) {
+  return `process-manager-tone-${tone === 'normal' ? 'ok' : tone}`;
 }
 
-function toneClass(tone: WorkloadTone): string {
-  switch (tone) {
-    case 'normal':
-      return 'process-manager-tone-ok';
-    case 'warn':
-      return 'process-manager-tone-warn';
-    case 'danger':
-      return 'process-manager-tone-danger';
-    case 'muted':
-      return 'process-manager-tone-muted';
-  }
-}
+type GroupAction = 'interrupt' | 'pause' | 'resume' | 'requestStop';
+type Control = {groupId: string; action: GroupAction} | WorkloadStopTicket;
 
 const sortOptions: {value: ProcessSortKey; label: string}[] = [
   {value: 'cpu', label: 'CPU'},
@@ -152,7 +130,7 @@ const previewCount = 2;
 
 function RecentMemory({samples}: {samples: WorkloadMemorySample[]}) {
   const [expanded, setExpanded] = useState(false);
-  const visible = !expanded && samples.length > previewCount ? samples.slice(0, previewCount) : samples;
+  const visible = expanded ? samples : samples.slice(0, previewCount);
   return (
     <VStack as="section" aria-label="Recent memory peaks" gap={1}>
       <HStack align="center" justify="between" wrap="wrap" gap={2}>
@@ -187,25 +165,19 @@ function RecentMemory({samples}: {samples: WorkloadMemorySample[]}) {
   );
 }
 
-export function ProcessManagerTile({
-  isVisible,
-  isDetached,
-  api,
-}: {
+export function ProcessManagerTile({isVisible, isDetached, api: backend = client()}: {
   isVisible: boolean;
   isDetached: boolean;
   api?: ProcessManagerApi;
 }) {
-  const backend = api ?? client();
-  const [sample, setSample] = useState<WorkloadSnapshot | null>(null);
+  const [[sample, previous], setSamples] = useState<[WorkloadSnapshot | null, WorkloadSnapshot | null]>([null, null]);
   const [rust, setRust] = useState<PromiseSettledResult<RustSharingStatus> | null>(null);
-  const [previous, setPrevious] = useState<WorkloadSnapshot | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [controlError, setControlError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [pendingGroupId, setPendingGroupId] = useState<string | null>(null);
+  const [pending, setPending] = useState<Control | null>(null);
   const [stopConfirm, setStopConfirm] = useState<WorkloadStopTicket | null>(null);
-  const [stopping, setStopping] = useState(false);
+  const stopping = pending !== null && 'ticket' in pending;
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>('all');
   const [sortBy, setSortBy] = useState<ProcessSortKey>('cpu');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
@@ -213,14 +185,10 @@ export function ProcessManagerTile({
   const mounted = useRef(true);
   const requestSeq = useRef(0);
   const inFlight = useRef(false);
-  const sampleRef = useRef<WorkloadSnapshot | null>(null);
-  sampleRef.current = sample;
 
   useEffect(() => {
     mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
+    return () => { mounted.current = false; };
   }, []);
 
   const refresh = useCallback(async (force = false) => {
@@ -236,16 +204,10 @@ export function ProcessManagerTile({
       setRust(sharing);
       if (snapshot.status === 'rejected') throw snapshot.reason;
       const next = snapshot.value;
-      setPrevious(sampleRef.current);
-      setSample(next);
+      setSamples(([current]) => [next, current]);
       setSampleError(null);
-      setStopConfirm(current => {
-        if (!current) return null;
-        const stillActive =
-          next.protection.kind === 'active' &&
-          next.groups.some(group => group.id === current.groupId && group.usage.tasks > 0);
-        return stillActive ? current : null;
-      });
+      setStopConfirm(ticket => ticket && next.protection.kind === 'active' &&
+        next.groups.some(group => group.id === ticket.groupId && group.usage.tasks > 0) ? ticket : null);
     } catch (error) {
       if (!mounted.current || seq !== requestSeq.current) return;
       setSampleError(errorMessage(error));
@@ -262,25 +224,16 @@ export function ProcessManagerTile({
     let disposed = false;
     let timer: number | undefined;
 
-    const schedule = () => {
-      window.clearTimeout(timer);
-      if (disposed || document.hidden) return;
-      timer = window.setTimeout(() => {
-        if (disposed || document.hidden) return;
-        void refresh().finally(() => {
-          if (!disposed) schedule();
-        });
-      }, PROCESS_MANAGER_REFRESH_MS);
-    };
-
-    const refetchNow = () => {
+    async function poll(force = false) {
       if (disposed || document.hidden) return;
       window.clearTimeout(timer);
-      void refresh(true).finally(() => {
-        if (!disposed) schedule();
-      });
-    };
+      await refresh(force);
+      if (disposed || document.hidden) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(poll, PROCESS_MANAGER_REFRESH_MS);
+    }
 
+    const refetchNow = () => void poll(true);
     refetchNow();
     window.addEventListener('focus', refetchNow);
     document.addEventListener('visibilitychange', refetchNow);
@@ -292,158 +245,93 @@ export function ProcessManagerTile({
     };
   }, [isVisible, isDetached, refresh]);
 
-  const runControl = useCallback(
-    async (groupId: string, action: () => Promise<void>) => {
-      if (pendingGroupId !== null || stopping) return;
-      setPendingGroupId(groupId);
-      setControlError(null);
-      try {
-        await action();
-        await refresh(true);
-      } catch (error) {
-        if (mounted.current) setControlError(errorMessage(error));
-      } finally {
-        if (mounted.current) setPendingGroupId(null);
-      }
-    },
-    [pendingGroupId, refresh, stopping],
-  );
-
-  const handleInterrupt = useCallback(
-    (group: WorkloadGroup) => {
-      void runControl(group.id, () => backend.processManagerInterrupt(group.id));
-    },
-    [backend, runControl],
-  );
-
-  const handlePauseResume = useCallback(
-    (group: WorkloadGroup) => {
-      void runControl(group.id, () =>
-        group.paused
-          ? backend.processManagerResume(group.id)
-          : backend.processManagerPause(group.id),
-      );
-    },
-    [backend, runControl],
-  );
-
-  const handleRequestStop = useCallback(
-    async (group: WorkloadGroup) => {
-      if (pendingGroupId !== null || stopping) return;
-      setPendingGroupId(group.id);
-      setControlError(null);
-      try {
-        const ticket = await backend.processManagerRequestStop(group.id);
-        if (mounted.current) setStopConfirm(ticket);
-      } catch (error) {
-        if (mounted.current) {
-          setControlError(errorMessage(error));
-          void refresh(true);
-        }
-      } finally {
-        if (mounted.current) setPendingGroupId(null);
-      }
-    },
-    [backend, pendingGroupId, refresh, stopping],
-  );
-
-  const handleConfirmStop = useCallback(async () => {
-    if (!stopConfirm || stopping) return;
-    setStopping(true);
+  async function runControl(control: Control) {
+    if (pending) return;
+    const {groupId} = control;
+    setPending(control);
     setControlError(null);
     try {
-      await backend.processManagerConfirmStop(stopConfirm.groupId, stopConfirm.ticket);
-      if (mounted.current) setStopConfirm(null);
+      if ('ticket' in control) {
+        await backend.processManagerConfirmStop(groupId, control.ticket);
+        if (mounted.current) setStopConfirm(null);
+      } else if (control.action === 'requestStop') {
+        const ticket = await backend.processManagerRequestStop(groupId);
+        if (mounted.current) setStopConfirm(ticket);
+        return;
+      } else if (control.action === 'interrupt') {
+        await backend.processManagerInterrupt(groupId);
+      } else if (control.action === 'resume') {
+        await backend.processManagerResume(groupId);
+      } else if (control.action === 'pause') {
+        await backend.processManagerPause(groupId);
+      } else throw new Error(`Unknown process action: ${control.action satisfies never}`);
       await refresh(true);
     } catch (error) {
-      if (mounted.current) {
-        setControlError(errorMessage(error));
-        setStopConfirm(null);
-        void refresh(true);
-      }
+      if (!mounted.current) return;
+      setControlError(errorMessage(error));
+      if ('ticket' in control) setStopConfirm(null);
+      if ('ticket' in control || control.action === 'requestStop') void refresh(true);
     } finally {
-      if (mounted.current) setStopping(false);
+      if (mounted.current) setPending(null);
     }
-  }, [backend, refresh, stopConfirm, stopping]);
+  }
 
-  const rows = useMemo<WorkloadRow[]>(() => {
-    if (!sample || sample.protection.kind !== 'active') return [];
-    return sample.groups.map(group => ({
-      group,
-      cpuPercent: groupCpuPercent(sample, previous, group.id),
-    }));
-  }, [previous, sample]);
-
+  const rows = useMemo(() => {
+    if (sample?.protection.kind !== 'active') return [];
+    return sample.groups.map(group => ({group, cpuPercent: groupCpuPercent(sample, previous, group.id)}));
+  }, [sample, previous]);
   const visibleRows = useMemo(
     () => sortWorkloadRows(filterWorkloadRows(rows, ownerFilter), sortBy, sortDir),
-    [ownerFilter, rows, sortBy, sortDir],
+    [rows, ownerFilter, sortBy, sortDir],
   );
 
-  const activeProtection = sample?.protection.kind === 'active' ? sample.protection : null;
+  const limits = sample?.protection.kind === 'active' ? sample.protection.limits : null;
   const totalCpu = sample ? groupCpuPercent(sample, previous, null) : null;
   const pressureSummary = sample ? formatPressureSummary(sample.pressure, sample.admission) : null;
   const windows = sample?.total.memoryLimitHits !== undefined;
   const cgroup = sample && !windows ? formatCgroupPressure(sample.pressure) : null;
-  const largest = sample && activeProtection ? formatLargestWorkload(sample) : null;
-  const memoryFraction =
-    activeProtection && activeProtection.limits.memoryMax > 0
-      ? Math.min(1, sample!.total.memory / activeProtection.limits.memoryMax)
-      : 0;
-  const anyBusy = pendingGroupId !== null || stopping;
+  const largest = sample && limits ? formatLargestWorkload(sample) : null;
+  const memoryFraction = sample && limits && limits.memoryMax > 0
+    ? Math.min(1, sample.total.memory / limits.memoryMax)
+    : 0;
+
+  function controls({id, owner, paused, canPause, canResume, canInterrupt, canStop}: WorkloadGroup) {
+    const button = (action: GroupAction, label: string, allowed: boolean) => (
+      <Button label={label} size="sm" variant={action === 'requestStop' ? 'ghost' : 'secondary'}
+        isDisabled={!allowed || pending !== null} onClick={() => void runControl({groupId: id, action})} />
+    );
+    return (
+      <HStack gap={1} align="center" wrap="wrap">
+        {owner.kind === 'session' && button('interrupt', 'Interrupt', canInterrupt)}
+        {!windows && owner.kind === 'terminal' && (
+          paused ? button('resume', 'Resume', canResume) : button('pause', 'Pause', canPause)
+        )}
+        {button('requestStop', 'Force Stop…', canStop)}
+      </HStack>
+    );
+  }
 
   return (
-    <VStack
-      as="section"
-      className="process-manager-tile"
-      aria-label="Process Manager"
-      width="100%"
-      height="100%"
-      minHeight={0}
-      padding={3}
-      gap={2}
-      isScrollable>
+    <VStack as="section" className="process-manager-tile" aria-label="Process Manager"
+      width="100%" height="100%" minHeight={0} padding={3} gap={2} isScrollable>
       <HStack gap={2} align="center" justify="between" wrap="wrap">
         <HStack gap={2} align="center" wrap="wrap">
           <Text as="h2" weight="semibold">Process Manager</Text>
-          {activeProtection && <Badge label={sample!.groups.length} />}
+          {sample && limits && <Badge label={sample.groups.length} />}
         </HStack>
-        <Button
-          label="Refresh"
-          size="sm"
-          variant="secondary"
-          isLoading={refreshing}
-          isDisabled={stopping}
-          onClick={() => void refresh(true)}
-        />
+        <Button label="Refresh" size="sm" variant="secondary" isLoading={refreshing}
+          isDisabled={stopping} onClick={() => void refresh(true)} />
       </HStack>
 
-      {sampleError && (
-        <Banner
-          status="error"
-          container="section"
-          role="alert"
-          collapsible={false}
-          title="Could not read workload usage"
-          description={sampleError}
-        />
-      )}
+      {[
+        {title: 'Could not read workload usage', description: sampleError},
+        {title: 'Workload control failed', description: controlError},
+      ].map(({title, description}) => description && (
+        <Banner key={title} status="error" container="section" role="alert" collapsible={false}
+          title={title} description={description} />
+      ))}
 
-      {controlError && (
-        <Banner
-          status="error"
-          container="section"
-          role="alert"
-          collapsible={false}
-          title="Workload control failed"
-          description={controlError}
-        />
-      )}
-
-      {!sample && !sampleError && (
-        <Text as="p" role="status" color="secondary">
-          Reading workload protection…
-        </Text>
-      )}
+      {!sample && !sampleError && <Text as="p" role="status" color="secondary">Reading workload protection…</Text>}
 
       {sample && pressureSummary && (
         <VStack as="section" aria-label="Memory pressure" gap={2}>
@@ -480,19 +368,21 @@ export function ProcessManagerTile({
         </VStack>
       )}
 
-      {sample && activeProtection && (
+      {sample && limits && (
         <VStack as="section" className="process-manager-summary" aria-label="Shared local budget" padding={3} gap={2}>
           <Text type="label" weight="semibold">
             Protection active · Shared local budget
           </Text>
           {largest && <Text weight="semibold" hasTabularNumbers wordBreak="break-word">{largest}</Text>}
           <Text type="supporting" hasTabularNumbers>
-            {sample.groups.length} {sample.groups.length === 1 ? 'workload' : 'workloads'} · {windows ? 'Processes' : 'Tasks'}{' '}
-            {sample.total.tasks} / {activeProtection.limits.tasks} · CPU {formatCpuPercent(totalCpu)} /{' '}
-            {windows && !activeProtection.limits.cpuPercent ? 'cap unavailable' : `${activeProtection.limits.cpuPercent}%`} · {windows ? `Private commit ${formatBytes(sample.total.memory)} (hard limit ${formatBytes(activeProtection.limits.memoryMax)})` : <>Charged memory {formatBytes(sample.total.memory)} (soft limit{' '}
-            {formatBytes(activeProtection.limits.memoryHigh)}, adaptive safety limit {formatBytes(activeProtection.limits.memoryMax)})</>}
+            {sample.groups.length} {sample.groups.length === 1 ? 'workload' : 'workloads'} ·{' '}
+            {windows ? 'Processes' : 'Tasks'} {sample.total.tasks} / {limits.tasks} · CPU {formatCpuPercent(totalCpu)} /{' '}
+            {windows && !limits.cpuPercent ? 'cap unavailable' : `${limits.cpuPercent}%`} ·{' '}
+            {windows ? 'Private commit' : 'Charged memory'} {formatBytes(sample.total.memory)}{' '}
+            {windows ? `(hard limit ${formatBytes(limits.memoryMax)})`
+              : `(soft limit ${formatBytes(limits.memoryHigh)}, adaptive safety limit ${formatBytes(limits.memoryMax)})`}
           </Text>
-          {activeProtection.limits.memoryMax > 0 && (
+          {limits.memoryMax > 0 && (
             <ProgressBar
               label="Shared memory budget"
               isLabelHidden
@@ -518,45 +408,24 @@ export function ProcessManagerTile({
         Only managed local workloads are included. Remote processes and external daemons are not measured or controlled here.
       </Text>
 
-      {sample && activeProtection && (
+      {sample && limits && (
         <VStack as="section" aria-label="Managed workloads" gap={2}>
           <HStack gap={2} align="end" wrap="wrap">
-            <Selector
-              label="Filter workloads"
-              options={ownerFilterOptions}
-              size="sm"
-              value={ownerFilter}
+            <Selector label="Filter workloads" options={ownerFilterOptions} size="sm" value={ownerFilter}
               onChange={value => {
-                if (value === 'all' || value === 'session' || value === 'terminal' || value === 'job') {
-                  setOwnerFilter(value);
-                }
-              }}
-            />
+                const option = ownerFilterOptions.find(item => item.value === value);
+                if (option) setOwnerFilter(option.value);
+              }} />
             <HStack gap={1} align="end" wrap="wrap" maxWidth="100%">
-              <Selector
-                label="Sort by"
-                size="sm"
-                value={sortBy}
-                options={windows ? windowsSortOptions : sortOptions}
+              <Selector label="Sort by" size="sm" value={sortBy} options={windows ? windowsSortOptions : sortOptions}
                 onChange={value => {
-                  if (
-                    value === 'cpu' ||
-                    value === 'memory' ||
-                    value === 'tasks' ||
-                    value === 'group' ||
-                    value === 'label'
-                  ) {
-                    setSortBy(value);
-                    setSortDir(defaultSortDirection(value));
-                  }
-                }}
-              />
-              <Button
-                label={sortDir === 'desc' ? 'Desc' : 'Asc'}
-                size="sm"
-                variant="ghost"
-                onClick={() => setSortDir(current => (current === 'desc' ? 'asc' : 'desc'))}
-              />
+                  const option = sortOptions.find(item => item.value === value);
+                  if (!option) return;
+                  setSortBy(option.value);
+                  setSortDir(defaultSortDirection(option.value));
+                }} />
+              <Button label={sortDir === 'desc' ? 'Desc' : 'Asc'} size="sm" variant="ghost"
+                onClick={() => setSortDir(current => current === 'desc' ? 'asc' : 'desc')} />
             </HStack>
           </HStack>
 
@@ -569,7 +438,9 @@ export function ProcessManagerTile({
           ) : (
             <List edge="flush" hasDividers>
               {visibleRows.map(({group, cpuPercent}) => {
-                const isRowPending = pendingGroupId === group.id;
+                const {tasks, memory, resident} = group.usage;
+                const unit = windows ? (tasks === 1 ? 'process' : 'processes') : (tasks === 1 ? 'task' : 'tasks');
+                const isRowPending = !stopping && pending?.groupId === group.id;
                 const statusText = isRowPending ? 'Applying control…' : group.stateDetail;
                 const statusTone = isRowPending ? 'muted' : groupStateTone(group);
                 return (
@@ -589,45 +460,15 @@ export function ProcessManagerTile({
                     description={
                       <VStack gap={0.5}>
                         <Text type="supporting" color="secondary" hasTabularNumbers>
-                          Group #{group.id} · {ownerKindLabel(group.owner)} · {group.usage.tasks}{' '}
-                          {windows ? (group.usage.tasks === 1 ? 'process' : 'processes') : (group.usage.tasks === 1 ? 'task' : 'tasks')} · CPU {formatCpuPercent(cpuPercent)} · {windows ? 'Private commit' : 'Charged memory'}{' '}
-                          {formatBytes(group.usage.memory)} · {windows ? 'Working set' : 'Anonymous resident'} {formatBytes(group.usage.resident)}
+                          Group #{group.id} · {ownerKindLabel(group.owner)} · {tasks} {unit} · CPU {formatCpuPercent(cpuPercent)} ·{' '}
+                          {windows ? 'Private commit' : 'Charged memory'} {formatBytes(memory)} ·{' '}
+                          {windows ? 'Working set' : 'Anonymous resident'} {formatBytes(resident)}
                         </Text>
-                        <Text
-                          type="supporting"
-                          hasTabularNumbers
-                          className={
-                            group.usage.oomKills > 0 ? 'process-manager-tone-danger' : 'process-manager-tone-muted'
-                          }>
+                        <Text type="supporting" hasTabularNumbers
+                          className={toneClass(group.usage.oomKills > 0 ? 'danger' : 'muted')}>
                           {formatEventsSummary(group.usage)}
                         </Text>
-                        <HStack gap={1} align="center" wrap="wrap">
-                          {group.owner.kind === 'session' && (
-                            <Button
-                              label="Interrupt"
-                              size="sm"
-                              variant="secondary"
-                              isDisabled={!group.canInterrupt || anyBusy}
-                              onClick={() => handleInterrupt(group)}
-                            />
-                          )}
-                          {!windows && group.owner.kind === 'terminal' && (
-                            <Button
-                              label={group.paused ? 'Resume' : 'Pause'}
-                              size="sm"
-                              variant="secondary"
-                              isDisabled={!(group.paused ? group.canResume : group.canPause) || anyBusy}
-                              onClick={() => handlePauseResume(group)}
-                            />
-                          )}
-                          <Button
-                            label="Force Stop…"
-                            size="sm"
-                            variant="ghost"
-                            isDisabled={!group.canStop || anyBusy}
-                            onClick={() => void handleRequestStop(group)}
-                          />
-                        </HStack>
+                        {controls(group)}
                       </VStack>
                     }
                   />
@@ -639,11 +480,7 @@ export function ProcessManagerTile({
       )}
 
       {stopConfirm && (
-        <Dialog
-          aria-label="Stop this workload?"
-          isOpen
-          purpose="required"
-          width="min(90vw, 27rem)"
+        <Dialog aria-label="Stop this workload?" isOpen purpose="required" width="min(90vw, 27rem)"
           onOpenChange={open => {
             if (!open && !stopping) setStopConfirm(null);
           }}>
@@ -654,18 +491,9 @@ export function ProcessManagerTile({
               Unsaved work or session state may be lost.
             </Text>
             <HStack gap={2} hAlign="end" wrap="wrap">
-              <Button
-                label="Cancel"
-                variant="ghost"
-                isDisabled={stopping}
-                onClick={() => setStopConfirm(null)}
-              />
-              <Button
-                label="Force Stop"
-                variant="destructive"
-                isLoading={stopping}
-                onClick={() => void handleConfirmStop()}
-              />
+              <Button label="Cancel" variant="ghost" isDisabled={stopping} onClick={() => setStopConfirm(null)} />
+              <Button label="Force Stop" variant="destructive" isLoading={stopping}
+                onClick={() => void runControl(stopConfirm)} />
             </HStack>
           </VStack>
         </Dialog>

@@ -16,7 +16,18 @@ function identity(node: JamNode) {
     : `Program · ${spec.argv?.[0] ?? configured?.argv?.[0] ?? 'Recorded command'}`;
 }
 
-export const NodePreview = memo(function NodePreview({node}: {node: JamNode}) {
+export function stateLabel(state: string) {
+  if (state === 'held') return 'approval needed';
+  if (state === 'asked') return 'asked for outcome';
+  return state;
+}
+
+export const NodePreview = memo(function NodePreview({node, brief}: {node: JamNode; brief?: boolean}) {
+  const label = <>
+    <Text type="inherit" color="inherit" className="jam-graph-node-name">{node.label || node.id}</Text>
+    <Text type="inherit" color="inherit" className="jam-graph-state">{stateLabel(node.state)}</Text>
+  </>;
+  if (brief) return label;
   const spec = node.runtime ?? node.definition;
   const configured = node.definition;
   const purpose = spec?.kind === 'program'
@@ -24,6 +35,7 @@ export const NodePreview = memo(function NodePreview({node}: {node: JamNode}) {
       || (configured?.kind === 'program' && command(configured.argv, configured.shell))
     : configured?.description || (spec?.kind === 'agent' ? spec.prompt : undefined);
   return <>
+    {label}
     <Text type="inherit" color="inherit" className="jam-node-identity">{identity(node)}</Text>
     {purpose && <Text type="inherit" color="inherit" className="jam-node-purpose">{purpose}</Text>}
   </>;

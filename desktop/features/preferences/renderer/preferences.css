@@ -1,45 +1,35 @@
-.preferences-panel {
-  min-inline-size: 0;
+.preferences-panel,
+.preferences-panel :is(.preferences-content, .preferences-fields, .preferences-nav) {
   display: grid;
   gap: var(--spacing-3);
+  min-inline-size: 0;
 }
 
-.preferences-panel .appearance-settings {
-  inline-size: 100%;
-}
-
-.preferences-panel.standalone-domain {
-  block-size: 100%;
+.preferences-panel.standalone-domain,
+.preferences-panel.preferences-shell > .preferences-content {
   min-block-size: 0;
   align-content: start;
   overflow: auto;
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
-  padding: var(--spacing-3);
 }
 
-.preferences-panel fieldset.preferences-fields {
-  min-inline-size: 0;
-  padding: 0;
-  border: 0;
+.preferences-panel.standalone-domain {
+  block-size: 100%;
+  padding: var(--spacing-3);
 }
 
 .preferences-panel:not(.models-screen) .preferences-fields fieldset label:has(input[type='checkbox']) {
   display: block;
 }
 
-.preferences-panel .preferences-content,
-.preferences-panel .preferences-fields {
-  display: grid;
-  gap: var(--spacing-3);
-  min-inline-size: 0;
+.preferences-panel :is(.preferences-content, .preferences-fields) {
   justify-items: start;
 }
 
 .preferences-panel .preferences-actions {
   display: flex;
-  flex-wrap: wrap;
-  flex-direction: row;
+  flex-flow: row wrap;
   align-items: center;
   gap: var(--spacing-2);
 }
@@ -69,9 +59,7 @@
 
 .preferences-panel.preferences-shell {
   flex: 1 1 auto;
-  display: grid;
   min-block-size: 0;
-  min-inline-size: 0;
   grid-template-columns: minmax(11rem, 13rem) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: 0;
@@ -79,13 +67,10 @@
 }
 
 .preferences-panel .preferences-nav {
-  display: grid;
   align-content: start;
   gap: var(--spacing-4);
   min-block-size: 0;
-  min-inline-size: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden auto;
   padding: var(--spacing-3) var(--spacing-2);
   background: var(--color-background-body);
   border-inline-end: thin solid var(--color-border);
@@ -122,14 +107,8 @@
 
 .preferences-panel.preferences-shell > .preferences-content {
   grid-template-columns: minmax(0, 1fr);
-  align-content: start;
-  min-block-size: 0;
-  min-inline-size: 0;
-  overflow: auto;
-  overflow-wrap: anywhere;
   padding: var(--spacing-6);
   scrollbar-width: thin;
-  overscroll-behavior: contain;
   container: preferences-content / inline-size;
 }
 
@@ -148,10 +127,7 @@
   inline-size: 100%;
 }
 
-.preferences-panel .preferences-groups,
-.preferences-panel .preferences-group,
-.preferences-panel .preferences-setting-row,
-.preferences-panel .preferences-setting-copy {
+.preferences-panel :is(.preferences-groups, .preferences-group, .preferences-setting-row, .preferences-setting-copy) {
   min-inline-size: 0;
 }
 
@@ -180,41 +156,28 @@
   color: var(--color-text-primary);
 }
 
-.preferences-panel .preferences-setting-control {
-  justify-self: end;
+.preferences-panel .preferences-setting-control,
+.preferences-panel .preferences-setting-control select,
+.preferences-panel .preferences-groups .astryx-switch-field {
   min-inline-size: 0;
   max-inline-size: 100%;
+}
+
+.preferences-panel .preferences-setting-control {
+  justify-self: end;
 }
 
 .preferences-panel .preferences-setting-control select {
   inline-size: auto;
-  max-inline-size: 100%;
-  min-inline-size: 0;
   padding: var(--spacing-2);
-  border: none;
   border-radius: var(--radius-element);
   background: var(--color-overlay-pressed);
   color: var(--color-text-primary);
-  font: inherit;
 }
 
-.preferences-panel .preferences-setting-control select:focus-visible {
-  outline: thin solid var(--color-info);
-}
-
-.preferences-panel .preferences-switch-row {
+.preferences-panel .preferences-switch-row:not(:first-child) {
   padding-block-start: var(--spacing-2);
   border-block-start: thin solid var(--color-border);
-}
-
-.preferences-panel .preferences-switch-row:first-child {
-  padding-block-start: 0;
-  border-block-start: none;
-}
-
-.preferences-panel .preferences-groups .astryx-switch-field {
-  min-inline-size: 0;
-  max-inline-size: 100%;
 }
 
 .preferences-panel .preferences-groups .astryx-switch-field > div {
@@ -269,14 +232,13 @@
   }
 }
 
-.preferences-panel .preferences-fields,
-.preferences-panel .preferences-fields label,
-.preferences-panel .preferences-list,
-.preferences-panel .preferences-code {
+.preferences-panel :is(.appearance-settings, .preferences-fields, .preferences-list, .preferences-code),
+.preferences-panel .preferences-fields label {
   inline-size: 100%;
 }
 
-.preferences-panel .preferences-fields label {
+.preferences-panel .preferences-fields label,
+.preferences-panel .preferences-list {
   display: grid;
   gap: var(--spacing-1);
 }
@@ -288,12 +250,10 @@
   cursor: pointer;
 }
 
-.preferences-panel .preferences-fields :focus-visible {
+.preferences-panel .preferences-setting-control select:focus-visible,
+.preferences-panel .preferences-fields :focus-visible,
+.models-screen .models-checks label:has(:focus-visible) {
   outline: thin solid var(--color-info);
-}
-
-.preferences-panel .preferences-fields textarea {
-  resize: vertical;
 }
 
 .preferences-panel .preferences-fields .preferences-code,
@@ -310,14 +270,6 @@
 .preferences-panel pre.preferences-code {
   max-block-size: 22rem;
   overflow: auto;
-}
-
-.preferences-panel .preferences-list {
-  display: grid;
-  gap: var(--spacing-1);
-  list-style: none;
-  padding: 0;
-  margin: 0;
 }
 
 .preferences-panel .preferences-list li {
@@ -380,14 +332,11 @@
 
 .models-screen .preferences-fields {
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--spacing-3);
 }
 
 .models-screen .preferences-fields fieldset {
   min-inline-size: 0;
   inline-size: 100%;
-  padding: 0;
-  border: 0;
 }
 
 .models-screen .preferences-fields legend {
@@ -418,7 +367,6 @@
 
 .models-screen .preferences-fields :is(input, textarea)::placeholder {
   color: color-mix(in srgb, var(--color-text-primary) 67%, var(--color-background-surface));
-  opacity: 1;
 }
 
 .models-screen .preferences-fields :is(input, textarea, select):focus-visible {
@@ -491,10 +439,6 @@
 .models-screen .models-groups .models-section {
   background: transparent;
   padding-inline: 0;
-}
-
-.models-screen .models-checks label:has(:focus-visible) {
-  outline: thin solid var(--color-info);
 }
 
 .models-screen input[type='checkbox'] {
@@ -593,10 +537,6 @@
   .models-screen .models-fields {
     grid-template-columns: minmax(0, 1fr);
   }
-}
-
-:root:not([data-theme]) {
-  color-scheme: light dark;
 }
 
 :root[data-omgui-reduce-motion='true'] :is(#root, .preferences-panel) *,

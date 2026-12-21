@@ -1,5 +1,5 @@
 import {client} from './client';
-import {useMemo, useSyncExternalStore} from 'react';
+import {useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import type {JamAction, JamApi, JamReviews, JamSnapshot} from '../shared/api';
 
 type State<T> = {detail: string | null; snapshot?: T; error?: string};
@@ -101,6 +101,32 @@ function useFeed<T extends {revision: string}>(id: string, feeds: Map<string, Ja
   }), [id, feeds, api]);
   const state = useSyncExternalStore(session.subscribe, session.read);
   return {state, act: session.act, refresh: session.refresh, setDetail: session.setDetail};
+}
+
+export function useJamActions(act: (action: JamAction) => Promise<void>, onError?: () => Promise<void>) {
+  const inFlight = useRef<Set<string>>(null);
+  const [pending, setPending] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState<string>();
+
+  async function run(key: string, action: JamAction, after?: () => void) {
+    const active = inFlight.current ??= new Set<string>();
+    if (active.has(key)) return;
+    active.add(key);
+    setPending(new Set(active));
+    setError(undefined);
+    try {
+      await act(action);
+      after?.();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      if (onError) await onError();
+    } finally {
+      active.delete(key);
+      setPending(new Set(active));
+    }
+  }
+
+  return {run, pending, error, dismiss: () => setError(undefined)};
 }
 
 export function useJamSession(id: string) {

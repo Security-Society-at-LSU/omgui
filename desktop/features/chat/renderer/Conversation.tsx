@@ -12,12 +12,10 @@ import {Spinner} from '@astryxdesign/core/Spinner';
 import {TileTabs} from '../../../ui/TileTabs';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
-import type {Transcript} from '../../transcript/shared/api';
 import type {ProjectWorkspace} from '../../projects/shared/api';
-import type {TranscriptRead} from '../../transcript/shared/api';
 import type {VoiceSignal} from '../../composer/shared/api';
 import type {VoiceTurn} from '../../voice/shared/api';
-import {activityHistory, activityPageStart, isLatestNotice, latestToolIndex} from '../../transcript/shared/api';
+import {activityHistory, activityPageStart, isLatestNotice, latestToolIndex, type Transcript, type TranscriptRead} from '../../transcript/shared/api';
 import {builtinKind, type Tile, type BuiltinInstance} from '../../tiling/shared/api';
 import {TileDialogHost} from '../../../ui/TileDialog';
 import type {VoiceBlock} from '../../voice/renderer/api';
@@ -175,69 +173,50 @@ interface ConversationOptions {
   answer: (decisionId: string, values: string[], reason: string) => Promise<void>;
 }
 
-type SessionContextProps = {
-  id: string | null;
+type SessionContextProps = Pick<ConversationOptions, 'id' | 'project' | 'harness' | 'workspace'> & {
   title?: ReactNode;
-  project?: string | null;
-  harness?: string | null;
   context?: Pick<Transcript, 'cwd' | 'branch' | 'mode'>;
-  workspace?: ProjectWorkspace | null;
 };
+
+function modeToken(mode?: string, highlight = false) {
+  if (!mode || mode === 'normal') return null;
+  return <Token size="sm" className="session-context-mode" label={mode === 'plan' ? 'Plan mode' : mode}
+    color={highlight || mode === 'plan' ? 'yellow' : 'default'} />;
+}
 
 function SessionContext({id, title, project, harness, context, workspace}: SessionContextProps) {
   const {NewSessionControls} = useSlots();
-  const harnessLabel = harness ? (harnessNames[harness] ?? harness) : undefined;
-  const modeLabel = context?.mode && context.mode !== 'normal'
-    ? (context.mode === 'plan' ? 'Plan mode' : context.mode)
-    : undefined;
-  const showNewControls = !id;
-  const cwd = id ? context?.cwd : showNewControls ? workspace?.folder : undefined;
-
-  return (
-    <VStack gap={1} className="session-context" aria-label="Session context">
-      <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="session-context-primary">
-        <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-leading">
-          {title}
-        </HStack>
-        {(showNewControls || harnessLabel || modeLabel) && (
-          <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-trailing">
-            {showNewControls ? (
-              <NewSessionControls />
-            ) : (
-              harnessLabel && <Token size="sm" label={harnessLabel} className="session-context-harness" />
-            )}
-            {modeLabel && <Token size="sm" color={context?.mode === 'plan' ? 'yellow' : 'default'} label={modeLabel} className="session-context-mode" />}
-          </HStack>
-        )}
-      </HStack>
-      {cwd && (
-        <HStack gap={2} vAlign="center" className="session-context-directory">
-          <Icon icon={FolderIcon} size="sm" color="secondary" />
-          <Text type="supporting" color="secondary" maxLines={id ? 1 : undefined} wordBreak="break-word"
-            className="session-context-folder">{cwd}</Text>
-          {context?.branch && <Token size="sm" label={context.branch} className="session-context-branch" />}
-        </HStack>
-      )}
-      {showNewControls && (
-        <Text type="supporting" color="secondary">
-          {!project ? 'Choose a folder when you start, or select a project below.'
-            : workspace === undefined ? 'Checking the project’s working folder…'
-            : workspace === null ? 'Could not read the project’s working folder.'
-            : !workspace.available ? 'The project’s folder is unavailable. Start or send to review repair options.'
-            : 'New chats in this project start in this folder.'}
-        </Text>
-      )}
-    </VStack>
-  );
+  const mode = modeToken(context?.mode);
+  const cwd = id ? context?.cwd : workspace?.folder;
+  return <VStack gap={1} className="session-context" aria-label="Session context">
+    <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="session-context-primary">
+      <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-leading">{title}</HStack>
+      {(!id || harness || mode) && <HStack gap={2} vAlign="center" wrap="wrap" className="session-context-trailing">
+        {!id ? <NewSessionControls /> : harness && <Token size="sm" label={harnessNames[harness] ?? harness} className="session-context-harness" />}
+        {mode}
+      </HStack>}
+    </HStack>
+    {cwd && <HStack gap={2} vAlign="center" className="session-context-directory">
+      <Icon icon={FolderIcon} size="sm" color="secondary" />
+      <Text type="supporting" color="secondary" maxLines={id ? 1 : undefined} wordBreak="break-word"
+        className="session-context-folder">{cwd}</Text>
+      {context?.branch && <Token size="sm" label={context.branch} className="session-context-branch" />}
+    </HStack>}
+    {!id && <Text type="supporting" color="secondary">
+      {!project ? 'Choose a folder when you start, or select a project below.'
+        : workspace === undefined ? 'Checking the project’s working folder…'
+        : workspace === null ? 'Could not read the project’s working folder.'
+        : !workspace.available ? 'The project’s folder is unavailable. Start or send to review repair options.'
+        : 'New chats in this project start in this folder.'}
+    </Text>}
+  </VStack>;
 }
 
 function ReadError({message, retry}: {message: string; retry: () => void}) {
-  return (
-    <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="transcript-error">
-      <Text role="alert" type="supporting">Could not load the conversation. {message} Retrying automatically.</Text>
-      <Button label="Retry conversation" size="sm" variant="secondary" onClick={retry} />
-    </HStack>
-  );
+  return <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap" className="transcript-error">
+    <Text role="alert" type="supporting">Could not load the conversation. {message} Retrying automatically.</Text>
+    <Button label="Retry conversation" size="sm" variant="secondary" onClick={retry} />
+  </HStack>;
 }
 
 const followThreshold = 10;
@@ -250,7 +229,7 @@ const messagePageSize = 32;
 type ReadingPosition = {first: number; top: number};
 type PrependMode = 'page' | 'fill' | 'all' | 'home';
 type PrependAnchor = 'top' | 'bottom' | {bottomOffset: number; row: Element | null; top: number};
-type RestoreInput = {mode: Exclude<PrependMode, 'fill'>} | {pixels: number};
+type RestoreInput = Exclude<PrependMode, 'fill'> | number;
 
 function isNearHistoryEdge(scroller: HTMLElement) {
   return scroller.scrollTop <= scroller.clientHeight / 2;
@@ -308,13 +287,19 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
   const anchorRef = useRef<PrependAnchor | undefined>(undefined);
   const afterRestore = useRef<RestoreInput | undefined>(undefined);
 
+  const rememberPosition = useCallback((top: number, follow: boolean) => {
+    lastTopRef.current = top;
+    followingRef.current = follow;
+    if (!id) return;
+    if (follow) positions.delete(id);
+    else positions.set(id, {first: firstRef.current, top});
+  }, [id, positions]);
+
   const prepend = useCallback((mode: PrependMode) => {
     const scroller = ref.current;
     if (!scroller?.clientHeight) return;
     if (restoringRef.current) {
-      if (mode !== 'fill' && (mode !== 'page' || !afterRestore.current || 'pixels' in afterRestore.current)) {
-        afterRestore.current = {mode};
-      }
+      if (mode !== 'fill' && (mode !== 'page' || typeof afterRestore.current !== 'string')) afterRestore.current = mode;
       return;
     }
     const onePage = mode === 'page' || mode === 'fill';
@@ -337,9 +322,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
         scroller.ownerDocument.activeElement !== earlier.current) prepend('fill');
   }, [prepend]);
   const queueUp = useCallback((pixels: number) => {
-    const requested = afterRestore.current;
-    if (!requested) afterRestore.current = {pixels};
-    else if ('pixels' in requested) requested.pixels += pixels;
+    if (typeof afterRestore.current !== 'string') afterRestore.current = (afterRestore.current ?? 0) + pixels;
   }, []);
   const upwardInput = useCallback((pixels: number) => {
     const scroller = ref.current;
@@ -385,35 +368,26 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     const anchor = anchorRef.current;
     if (!scroller || anchor === undefined) return;
     anchorRef.current = undefined;
-    const rememberAnchor = () => {
-      lastTopRef.current = scroller.scrollTop;
-      if (id && !followingRef.current) positions.set(id, {first, top: scroller.scrollTop});
-    };
     if (anchor === 'top') {
       const goHome = () => {
         scroller.scrollTop = 0;
-        followingRef.current = false;
-        rememberAnchor();
+        rememberPosition(scroller.scrollTop, false);
       };
       const waitForGrowth = followingRef.current && scroller.scrollTop === 0;
       goHome();
-      if (waitForGrowth) {
-        return afterScrollFrame(scroller, goHome, true);
-      }
-    } else {
-      if (anchor === 'bottom') scroller.scrollTop = scroller.scrollHeight;
-      else if (anchor.row?.isConnected) {
-        const shift = anchor.row.getBoundingClientRect().top - anchor.top;
-        scroller.scrollTop += shift;
-      } else scroller.scrollTop = scroller.scrollHeight - anchor.bottomOffset;
-      rememberAnchor();
+      if (waitForGrowth) return afterScrollFrame(scroller, goHome, true);
+      return;
     }
+    if (anchor === 'bottom') scroller.scrollTop = scroller.scrollHeight;
+    else if (anchor.row?.isConnected) scroller.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top;
+    else scroller.scrollTop = scroller.scrollHeight - anchor.bottomOffset;
+    rememberPosition(scroller.scrollTop, followingRef.current);
     if (anchor === 'bottom' && first) {
       const view = scroller.ownerDocument.defaultView!;
       const frame = view.requestAnimationFrame(fillHistory);
       return () => view.cancelAnimationFrame(frame);
     }
-  }, [first, id, positions, fillHistory]);
+  }, [first, rememberPosition, fillHistory]);
 
   const completedJump = useRef<ActivityChatJump>(undefined);
   useLayoutEffect(() => {
@@ -430,13 +404,11 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       completedJump.current = jump;
       restoringRef.current = false;
       afterRestore.current = undefined;
-      followingRef.current = false;
       target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
       target.focus({preventScroll: true});
-      lastTopRef.current = scroller.scrollTop;
-      positions.set(id, {first, top: scroller.scrollTop});
+      rememberPosition(scroller.scrollTop, false);
     }, true);
-  }, [id, ready, first, jump, jumpIndex, positions]);
+  }, [id, ready, first, jump, jumpIndex, rememberPosition]);
 
   useEffect(() => {
     const scroller = ref.current;
@@ -446,13 +418,9 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     followingRef.current = saved === undefined;
     restoringRef.current = true;
     const view = scroller.ownerDocument.defaultView!;
-    let stopRestore: (() => void) | undefined;
     let focusingEarlier = false;
-    let touch: {x: number; y: number} | undefined;
+    let touch: Touch | undefined;
     let queuedGesture = false;
-    const preserveButtonFocus = (event: FocusEvent) => {
-      focusingEarlier = event.target === earlier.current;
-    };
     const clearButtonFocusScroll = () => { focusingEarlier = false; };
     const remember = () => {
       const {clientHeight, scrollTop} = scroller;
@@ -473,11 +441,9 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       }
       const towardHistory = firstRef.current > 0 && movedTowardHistory && isNearHistoryEdge(scroller);
       if (remaining <= followThreshold && !towardHistory) {
-        positions.delete(id);
-        followingRef.current = true;
+        rememberPosition(scrollTop, true);
       } else if (movement < 0 || !followingRef.current) {
-        positions.set(id, {first: firstRef.current, top: scrollTop});
-        followingRef.current = false;
+        rememberPosition(scrollTop, false);
         if (towardHistory) prepend('page');
       }
     };
@@ -494,75 +460,55 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       if (!event.ctrlKey && event.deltaY < 0 &&
           -event.deltaY >= Math.abs(event.deltaX) && overHistory(event)) requestUp(-event.deltaY * unit);
     };
-    const onTouchStart = (event: TouchEvent) => {
-      touch = undefined;
-      if ((firstRef.current || restoringRef.current) && event.touches.length === 1 && overHistory(event)) {
-        const point = event.touches[0];
-        touch = {x: point.clientX, y: point.clientY};
-      }
-    };
-    const onTouchMove = (event: TouchEvent) => {
+    const listeners = new view.AbortController();
+    const {signal} = listeners;
+    const passive = {passive: true, signal};
+    scroller.addEventListener('scroll', remember, passive);
+    scroller.addEventListener('focusin', event => { focusingEarlier = event.target === earlier.current; }, {signal});
+    scroller.addEventListener('focusout', clearButtonFocusScroll, {signal});
+    scroller.addEventListener('pointerdown', clearButtonFocusScroll, passive);
+    scroller.addEventListener('wheel', onWheel, passive);
+    scroller.addEventListener('touchstart', event => {
+      touch = (firstRef.current || restoringRef.current) && event.touches.length === 1 && overHistory(event)
+        ? event.touches[0] : undefined;
+    }, passive);
+    scroller.addEventListener('touchmove', event => {
       if (!touch || event.touches.length !== 1) return;
-      const {clientX: x, clientY: y} = event.touches[0];
-      if (y - touch.y > Math.abs(x - touch.x)) requestUp(y - touch.y);
-      touch.x = x;
-      touch.y = y;
-    };
-    const jumpToLatest = (event: MouseEvent) => {
+      const next = event.touches[0];
+      const dy = next.clientY - touch.clientY;
+      if (dy > Math.abs(next.clientX - touch.clientX)) requestUp(dy);
+      touch = next;
+    }, passive);
+    scroller.addEventListener('click', event => {
       if (!(event.target as Element).closest('.astryx-chat-layout-scroll-button button')) return;
-      stopRestore?.();
-      stopRestore = undefined;
+      stopRestore();
       restoringRef.current = false;
       afterRestore.current = undefined;
-      positions.delete(id);
-      followingRef.current = true;
-      lastTopRef.current = scroller.scrollTop;
-    };
-    stopRestore = afterScrollFrame(scroller, () => {
+      rememberPosition(scroller.scrollTop, true);
+    }, {capture: true, signal});
+    const stopRestore = afterScrollFrame(scroller, () => {
       if (!restoringRef.current) return;
       const requested = afterRestore.current;
       afterRestore.current = undefined;
-      const up = requested && 'pixels' in requested ? requested.pixels : 0;
-      const home = requested && 'mode' in requested && requested.mode === 'home';
-      if (saved || up || home) {
-        const top = home ? 0 : (saved?.top ?? scroller.scrollHeight - scroller.clientHeight) - up;
+      const up = typeof requested === 'number' ? requested : 0;
+      const move = up || requested === 'home';
+      if (saved || move) {
+        const top = requested === 'home' ? 0 : (saved?.top ?? scroller.scrollHeight - scroller.clientHeight) - up;
         scroller.scrollTo({top, behavior: 'instant'});
       }
-      lastTopRef.current = scroller.scrollTop;
       restoringRef.current = false;
-      if (saved || ((up || home) && !isNearBottom(scroller))) {
-        followingRef.current = false;
-        positions.set(id, {first: firstRef.current, top: scroller.scrollTop});
-      }
-      if (requested) {
-        if ('mode' in requested) prepend(requested.mode);
-        else if (isNearHistoryEdge(scroller)) prepend('page');
-      } else {
-        fillHistory();
-      }
+      rememberPosition(scroller.scrollTop, !saved && (!move || isNearBottom(scroller)));
+      if (typeof requested === 'string') prepend(requested);
+      else if (requested === undefined) fillHistory();
+      else if (isNearHistoryEdge(scroller)) prepend('page');
     });
-    scroller.addEventListener('scroll', remember, {passive: true});
-    scroller.addEventListener('focusin', preserveButtonFocus);
-    scroller.addEventListener('focusout', clearButtonFocusScroll);
-    scroller.addEventListener('pointerdown', clearButtonFocusScroll, {passive: true});
-    scroller.addEventListener('wheel', onWheel, {passive: true});
-    scroller.addEventListener('touchstart', onTouchStart, {passive: true});
-    scroller.addEventListener('touchmove', onTouchMove, {passive: true});
-    scroller.addEventListener('click', jumpToLatest, true);
     return () => {
-      stopRestore?.();
+      listeners.abort();
+      stopRestore();
       restoringRef.current = false;
       afterRestore.current = undefined;
-      scroller.removeEventListener('scroll', remember);
-      scroller.removeEventListener('focusin', preserveButtonFocus);
-      scroller.removeEventListener('focusout', clearButtonFocusScroll);
-      scroller.removeEventListener('pointerdown', clearButtonFocusScroll);
-      scroller.removeEventListener('wheel', onWheel);
-      scroller.removeEventListener('touchstart', onTouchStart);
-      scroller.removeEventListener('touchmove', onTouchMove);
-      scroller.removeEventListener('click', jumpToLatest, true);
     };
-  }, [id, ready, positions, prepend, upwardInput, queueUp, fillHistory]);
+  }, [id, ready, positions, rememberPosition, prepend, upwardInput, queueUp, fillHistory]);
 
   const hasEarlier = first > 0;
   useEffect(() => {
@@ -585,8 +531,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     const reattached = previousAttachment?.id === id && previousAttachment.ready === true && !previousAttachment.hasComposer;
     if (reattached && !restoringRef.current && followingRef.current && scroller.clientHeight) {
       scroller.scrollTo({top: scroller.scrollHeight, behavior: 'instant'});
-      lastTopRef.current = scroller.scrollTop;
-      positions.delete(id);
+      rememberPosition(scroller.scrollTop, true);
     }
     const view = scroller.ownerDocument.defaultView!;
     viewportHeight.current = scroller.clientHeight;
@@ -612,8 +557,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
           if (restoringRef.current || !followingRef.current || scroller.scrollTop !== start) return;
           if (scroller.scrollHeight - scroller.clientHeight !== bottom) return;
           scroller.scrollTo({top: bottom, behavior: 'instant'});
-          lastTopRef.current = scroller.scrollTop;
-          positions.delete(id);
+          rememberPosition(scroller.scrollTop, true);
         });
       });
     });
@@ -624,9 +568,14 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       view.cancelAnimationFrame(frame);
       viewportHeight.current = 0;
     };
-  }, [id, ready, hasComposer, positions]);
+  }, [id, ready, hasComposer, rememberPosition]);
 
-  return {scroll: ref, transcript, first, earlier, revealHistory, showEarlier, onTranscriptClick, onTranscriptKeyDown};
+  return {
+    first, revealHistory,
+    layout: {ref, className: 'chat-layout', density: 'balanced' as const, onClick: onTranscriptClick},
+    list: {ref: transcript, align: 'top' as const, gap: 4 as const, onKeyDown: onTranscriptKeyDown},
+    earlier: hasEarlier && <Button ref={earlier} label="Show earlier messages" variant="ghost" size="sm" onClick={showEarlier} />,
+  };
 }
 
 function DelegatedTranscript({agent, positions, stopChild, openChildSession, thoughtStream}: {
@@ -637,24 +586,21 @@ function DelegatedTranscript({agent, positions, stopChild, openChildSession, tho
   const id = agent.childSessionId;
   const {useDelegatedTranscript} = useSlots();
   const {read: {data, error, streamingId}, retry} = useDelegatedTranscript(id);
-  const [stopping, setStopping] = useState(false);
-  const [stopError, setStopError] = useState<string>();
+  const [stopState, setStopState] = useState<'pending' | {error: string}>();
+  const stopping = stopState === 'pending';
   const messages = data?.messages;
-  const {scroll, transcript, first, earlier, showEarlier, onTranscriptClick, onTranscriptKeyDown} =
-    useTranscriptScroll(id, Boolean(messages?.length), false, positions, messages);
+  const {layout, list, first, earlier} = useTranscriptScroll(id, Boolean(messages?.length), false, positions, messages);
   const model = data?.model ?? agent.summary?.model;
   const harness = agent.harness && (harnessNames[agent.harness] ?? agent.harness);
 
   async function stop() {
     if (stopping) return;
-    setStopping(true);
-    setStopError(undefined);
+    setStopState('pending');
     try {
       await stopChild(agent.nodeId);
+      setStopState(undefined);
     } catch (cause) {
-      setStopError(errorMessage(cause));
-    } finally {
-      setStopping(false);
+      setStopState({error: errorMessage(cause)});
     }
   }
 
@@ -670,14 +616,13 @@ function DelegatedTranscript({agent, positions, stopChild, openChildSession, tho
       {agent.canStop && <Button label={stopping ? 'Stopping…' : 'Stop child'} variant="destructive" size="sm"
         isDisabled={stopping} onClick={() => void stop()} />}
     </HStack>
-    {stopError && <Text type="supporting" role="alert">{stopError}</Text>}
-    <ChatLayout ref={scroll} className="chat-layout" density="balanced" composer={null} onClick={onTranscriptClick}>
-      <ChatMessageList ref={transcript} align="top" gap={4} aria-label="Delegated transcript"
-        isStreaming={data?.working === true && !agent.waitingForInput} onKeyDown={onTranscriptKeyDown}>
+    {!stopping && stopState?.error && <Text type="supporting" role="alert">{stopState.error}</Text>}
+    <ChatLayout {...layout} composer={null}>
+      <ChatMessageList {...list} aria-label="Delegated transcript" isStreaming={data?.working === true && !agent.waitingForInput}>
         {!data && agent.running ? <Spinner label="Waiting for child transcript…" /> : error && !agent.output ? <ReadError message={error} retry={retry} /> : null}
         {!messages?.length && agent.output && <Text as="p">{agent.output}</Text>}
         {data && !messages?.length && <Text role="status" color="secondary">No transcript messages yet.</Text>}
-        {first > 0 && <Button ref={earlier} label="Show earlier messages" variant="ghost" size="sm" onClick={showEarlier} />}
+        {earlier}
         {messages?.slice(first).map((message, index) =>
           <Message key={message.id} sessionId={id} {...message} thoughtStream={thoughtStream} autoExpandPreview={first + index === messages.length - 1}
             streaming={message.id === streamingId}
@@ -726,9 +671,10 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const working = data?.working ?? false;
   const mobile = options.mobileActions;
   const welcome = !id && !mobile && composer && !readFailed;
+  const reviewBanner = id && shown && <ExtensionSlot slot="chat.reviewBanner" sessionId={id} />;
   const emptyState = id ? (
     <VStack gap={2} hAlign="center" className="chat-empty">
-      {shown && <ExtensionSlot slot="chat.reviewBanner" sessionId={id} />}
+      {reviewBanner}
       {data
         ? <Text color="secondary" role="status">{working ? 'Waiting for the first message…' : 'No messages yet'}</Text>
         : <Spinner label="Loading conversation…" />}
@@ -749,25 +695,23 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const transcriptReady = data !== undefined;
   const hasMessages = Boolean(messages?.length || (transcriptReady && voiceHistory.length));
   const streamingVoice = transcriptReady && voiceHistory.some(block => !block.ended && block.turns.some(turn => !turn.isFinal));
-  const {scroll, transcript, first, earlier, revealHistory, showEarlier, onTranscriptClick, onTranscriptKeyDown} =
-    useTranscriptScroll(id, parentVisible && (hasMessages || Boolean(decisions)), Boolean(composer), positions,
-      messages, jump, jumpIndex);
-  const find = useConversationFind(parentVisible && Boolean(id && hasMessages), detached, transcript, scroll, revealHistory);
+  const {layout, list, first, earlier, revealHistory} = useTranscriptScroll(id,
+    parentVisible && (hasMessages || Boolean(decisions)), Boolean(composer), positions, messages, jump, jumpIndex);
+  const find = useConversationFind(parentVisible && Boolean(id && hasMessages), detached, list.ref, layout.ref, revealHistory);
   useEffect(() => {
-    const document = scroll.current?.ownerDocument;
+    const document = layout.ref.current?.ownerDocument;
     if (!parentVisible || !document) return;
     const copy = (event: ClipboardEvent) => copyTranscriptMath(event, document);
     document.addEventListener('copy', copy);
     return () => document.removeEventListener('copy', copy);
-  }, [detached, scroll, parentVisible]);
+  }, [detached, layout.ref, parentVisible, copyTranscriptMath]);
   const cwd = live.data?.cwd ?? data?.cwd;
   const galleryMessages = working ? layoutMessages : messages;
-  const previousGalleries = useRef<{id: string; map: ReadonlyMap<string, readonly SurfaceReferenceItem[]>}>(undefined);
+  const previousGalleries = useRef(emptyGalleries);
   const galleries = useMemo(() => {
     if (!id || id.startsWith('peer:') || !galleryMessages) return emptyGalleries;
-    const previous = previousGalleries.current?.id === id ? previousGalleries.current.map : undefined;
-    const next = turnSurfaceReferences(galleryMessages, {working, cwd, previous});
-    previousGalleries.current = {id, map: next};
+    const next = turnSurfaceReferences(galleryMessages, {working, cwd, previous: previousGalleries.current});
+    previousGalleries.current = next;
     return next;
   }, [id, galleryMessages, working, cwd, turnSurfaceReferences]);
   const anchors = useMemo(() => transcriptReady && voiceHistory.length ? voiceAnchors(layoutMessages, voiceHistory) : undefined,
@@ -775,7 +719,6 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const messageRows = useMemo(() => {
     if (!messages) return;
     const latest = thoughtStream.expandLatest ? latestToolIndex(messages) : -1;
-    const groupHistory = thoughtStream.groupHistory;
     const rows: ReactNode[] = [];
     const appendVoice = (start: number, end = start) => {
       if (!anchors) return;
@@ -792,7 +735,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
         continue;
       }
       if (!id) continue;
-      const history = groupHistory && activityHistory(messages, index, latest);
+      const history = thoughtStream.groupHistory && activityHistory(messages, index, latest);
       if (history) {
         rows.push(<ActivityHistory key={`history:${thoughtStream.key}:${message.id}`} messages={messages} sessionId={id} thoughtStream={thoughtStream}
           start={index} {...history} working={working} target={index <= jumpIndex && jumpIndex < history.end ? jump : undefined} />);
@@ -820,84 +763,64 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
     });
   }, [shown, toast]);
 
-  return (
-    <Layout ref={bindChatZoom} tabIndex={-1} height="fill" role="main" padding={0} className="conversation" header={welcome ? (
-      <LayoutHeader padding={0} hasDivider={false}>
-        <HStack gap={3} vAlign="center" className="chat-header-row">
-          {compactNav}
-          {topbarControls}
-          {collapse}
-        </HStack>
-      </LayoutHeader>
-    ) : (
-      <LayoutHeader hasDivider padding={0} className="chat-header">
-        <HStack gap={3} vAlign="center" className="chat-header-row" data-existing-session={Boolean(id)}>
-          {compactNav}
-          <StackItem size="fill" className="chat-details">
-            {mobile ? <VStack gap={0} className="mobile-title">
-              <Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>
-              <MobileHost project={project || (id?.startsWith('peer:') ? 'Remote workspace' : 'Workspace')} />
-            </VStack> : id && options.renderTitle ? (
-              <HStack gap={1} vAlign="center" aria-label="Session context" aria-description={data?.cwd}>
-                {options.renderTitle(data?.cwd, data?.branch)}
-                {data?.mode && data.mode !== 'normal' && <Token size="sm" color="yellow" className="session-context-mode"
-                  label={data.mode === 'plan' ? 'Plan mode' : data.mode} />}
-              </HStack>
-            ) : <SessionContext id={id} title={<Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>}
-              project={project} harness={harness}
-              context={data} workspace={workspace} />}
-          </StackItem>
-          {!mobile && !selectedChild && topbarControls}
-          {!selectedChild && status && (
-            <Text type="supporting" color="secondary" role="status" className="chat-status"
-              data-tone={['Error', 'Disconnected', 'Unavailable'].includes(status) ? 'error' : needsInput ? 'waiting' : undefined}>{status}</Text>
-          )}
-          {!mobile && find.trigger}
-          {!mobile && !selectedChild && collapse}
-          {compactNew}
-          {mobile && <MobileNav id={id} title={title} actions={mobile}
-            openProjects={options.openProjects} find={find.show}>
-            <SessionContext id={id} project={project} harness={harness}
-              context={data} workspace={workspace} />
-            {!selectedChild && topbarControls}
-          </MobileNav>}
-        </HStack>
-        {find.panel}
-        {jump && jumpIndex === -1 && transcriptReady && !read.revalidating && parentVisible &&
-          <Text role="status" type="supporting" color="secondary">That activity source is no longer available in Chat.</Text>}
-        {Boolean(children?.length) && <HStack paddingInline={2}>
-          <TileTabs label="Delegated sessions" scroll value={selectedChild?.childSessionId ?? 'parent'} onChange={setChildTab}
-            options={[{value: 'parent', label: 'Parent session'}, ...(children ?? []).map(child => ({value: child.childSessionId, label: child.title}))]} />
-        </HStack>}
-      </LayoutHeader>
-    )} content={
-      <LayoutContent padding={0} isScrollable={false} className="chat-content">
-        {id && shown && selectedChild ? <DelegatedTranscript key={selectedChild.childSessionId} agent={selectedChild}
-          positions={positions} stopChild={stopChild} openChildSession={openChildSession} thoughtStream={thoughtStream} /> : (
-        <ChatLayout
-          ref={scroll}
-          className="chat-layout"
-          onClick={onTranscriptClick}
-          density="balanced"
-          emptyState={emptyState}
-          composer={welcome ? null : composer}
-        >
-          {hasMessages || decisions || readFailed ? (
-            <ChatMessageList ref={transcript} align="top" gap={4} aria-label="Transcript"
-              isStreaming={streamingVoice || (working && !needsInput)}
-              onKeyDown={onTranscriptKeyDown}>
-              {readFailed && <ReadError message={readFailed} retry={retry} />}
-              {first > 0 && <Button ref={earlier} label="Show earlier messages" variant="ghost" size="sm" onClick={showEarlier} />}
-              {messageRows}
-              {decisions}
-              {id && shown && <ExtensionSlot slot="chat.reviewBanner" sessionId={id} />}
-            </ChatMessageList>
-          ) : null}
-        </ChatLayout>
+  const session = {id, project, harness, workspace, context: data};
+  const showControls = welcome || (!mobile && !selectedChild);
+  const heading = <Heading level={1} className="chat-title" maxLines={1}>{title}</Heading>;
+  return <Layout ref={bindChatZoom} tabIndex={-1} height="fill" role="main" padding={0} className="conversation" header={
+    <LayoutHeader hasDivider={!welcome} padding={0} className={welcome ? undefined : 'chat-header'}>
+      <HStack gap={3} vAlign="center" className="chat-header-row" data-existing-session={welcome ? undefined : Boolean(id)}>
+        {compactNav}
+        {!welcome && <StackItem size="fill">
+          {mobile ? <VStack gap={0} className="mobile-title">
+            {heading}
+            <MobileHost project={project || (id?.startsWith('peer:') ? 'Remote workspace' : 'Workspace')} />
+          </VStack> : id && options.renderTitle ? (
+            <HStack gap={1} vAlign="center" aria-label="Session context" aria-description={data?.cwd}>
+              {options.renderTitle(data?.cwd, data?.branch)}
+              {modeToken(data?.mode, true)}
+            </HStack>
+          ) : <SessionContext {...session} title={heading} />}
+        </StackItem>}
+        {showControls && topbarControls}
+        {!welcome && !selectedChild && status && (
+          <Text type="supporting" color="secondary" role="status" className="chat-status"
+            data-tone={['Error', 'Disconnected', 'Unavailable'].includes(status) ? 'error' : needsInput ? 'waiting' : undefined}>{status}</Text>
         )}
-      </LayoutContent>
-    } />
-  );
+        {!welcome && !mobile && find.trigger}
+        {showControls && collapse}
+        {!welcome && compactNew}
+        {mobile && <MobileNav id={id} title={title} actions={mobile}
+          openProjects={options.openProjects} find={find.show}>
+          <SessionContext {...session} />
+          {!selectedChild && topbarControls}
+        </MobileNav>}
+      </HStack>
+      {!welcome && find.panel}
+      {!welcome && jump && jumpIndex === -1 && transcriptReady && !read.revalidating && parentVisible &&
+        <Text role="status" type="supporting" color="secondary">That activity source is no longer available in Chat.</Text>}
+      {!welcome && children?.length ? <HStack paddingInline={2}>
+        <TileTabs label="Delegated sessions" scroll value={selectedChild?.childSessionId ?? 'parent'} onChange={setChildTab}
+          options={[{value: 'parent', label: 'Parent session'}, ...children.map(child => ({value: child.childSessionId, label: child.title}))]} />
+      </HStack> : null}
+    </LayoutHeader>
+  } content={
+    <LayoutContent padding={0} isScrollable={false} className="chat-content">
+      {id && shown && selectedChild ? <DelegatedTranscript key={selectedChild.childSessionId} agent={selectedChild}
+        positions={positions} stopChild={stopChild} openChildSession={openChildSession} thoughtStream={thoughtStream} /> : (
+      <ChatLayout {...layout} emptyState={emptyState} composer={welcome ? null : composer}>
+        {hasMessages || decisions || readFailed ? (
+          <ChatMessageList {...list} aria-label="Transcript" isStreaming={streamingVoice || (working && !needsInput)}>
+            {readFailed && <ReadError message={readFailed} retry={retry} />}
+            {earlier}
+            {messageRows}
+            {decisions}
+            {reviewBanner}
+          </ChatMessageList>
+        ) : null}
+      </ChatLayout>
+      )}
+    </LayoutContent>
+  } />;
 }
 
 type ConversationView = 'chat' | 'session';
@@ -975,7 +898,8 @@ export function ConversationTilesProvider({options, children, sessionTabs}: {
 
   const renderTile: RenderConversationTile = ({tile, instance, visible, detached, composerOnly, toggle}, positions, localEditor) => {
     const shown = visible.has(instance);
-    const first = (kind: ConversationView) => [...visible].find(item =>
+    const instances = [...visible];
+    const first = (kind: ConversationView) => instances.find(item =>
       builtinKind(item) === kind && (kind !== 'session' || (sessionTabs.get(item as BuiltinInstance) ?? 'decisions') === 'decisions'));
     const chat = first('chat');
     const decisionsInSession = first('session');
@@ -983,56 +907,47 @@ export function ConversationTilesProvider({options, children, sessionTabs}: {
       ? <section className="decision-slot" ref={decision.attach} />
       : <section className="decision-slot"><DecisionCards key={id} decisions={decisions} onAnswer={answer} /></section>
       : null;
-    const composerSlot = chat === instance ? <>
+    const title = <Text type="supporting" color="secondary" maxLines={1}>{options.title}</Text>;
+    const error = readFailed && <ReadError message={readFailed} retry={retry} />;
+    if (tile === 'session') {
+      const empty = id && !data ? <Spinner label="Loading decisions…" />
+        : <Text color="secondary" role="status">No pending decisions.</Text>;
+      return <section className="standalone-decisions" aria-label="Pending decisions">
+        <VStack gap={3}>
+          <Heading level={2}>Pending decisions</Heading>
+          {title}
+          {shown && <>
+            {!chat && error}
+            {decisionSlot}
+            {id ? <ExtensionSlot slot="chat.reviewBanner" sessionId={id} empty={!decisionSlot && !readFailed && empty} /> : empty}
+          </>}
+        </VStack>
+      </section>;
+    }
+    const composerSlot = !shown ? undefined : chat === instance ? <>
       {id && <ExtensionSlot slot="composer.accessory" sessionId={id} />}
       <section ref={composer.attach} />
       {!detached && createPortal(<LiveVoice session={id} controlsHost={voiceTrigger.host} after={voiceAfter}
         transcriptReady={data !== undefined && !revalidating} onSignal={setSignal}
         onLabel={setVoiceLabel} />, voice.host)}
     </> : renderComposer(localEditor, false);
-    switch (tile) {
-      case 'chat': {
-        const label = composerOnly ? 'Show conversation' : 'Composer only';
-        const modeButton = <Button label={label} tooltip={label} isIconOnly size="sm" variant="ghost"
-          icon={<Icon icon={composerOnly ? 'arrowUp' : 'arrowDown'} size="sm" />} onClick={toggle} />;
-        const inlineDecisions = shown && !decisionsInSession ? decisionSlot : undefined;
-        if (composerOnly) return <section className="chat-composer-only" aria-label="Session composer">
-          <HStack gap={2} vAlign="center" hAlign="between" className="composer-only-header">
-            {options.compactNav}
-            <Text type="supporting" color="secondary" maxLines={1}>{options.title}</Text>
-            {modeButton}
-          </HStack>
-          {shown && <>
-            {readFailed && <ReadError message={readFailed} retry={retry} />}
-            {inlineDecisions}
-            {composerSlot}
-          </>}
-        </section>;
-        return <Conversation key={id} options={options} read={read} shown={shown} detached={detached} positions={positions}
-          thoughtStream={thoughtStream} collapse={modeButton}
-          needsInput={needsInput} status={status} retry={retry}
-          composer={shown ? composerSlot : undefined} decisions={inlineDecisions} />;
-      }
-      case 'session':
-        return (
-          <section className="standalone-decisions" aria-label="Pending decisions">
-            <VStack gap={3}>
-              <Heading level={2}>Pending decisions</Heading>
-              <Text type="supporting" color="secondary" maxLines={1}>{options.title}</Text>
-              {shown && (
-                <>
-                  {readFailed && !chat && <ReadError message={readFailed} retry={retry} />}
-                  {decisionSlot}
-                  {id ? <ExtensionSlot slot="chat.reviewBanner" sessionId={id} empty={!decisionSlot && !readFailed && (data
-                    ? <Text color="secondary" role="status">No pending decisions.</Text>
-                    : <Spinner label="Loading decisions…" />)} />
-                    : <Text color="secondary" role="status">No pending decisions.</Text>}
-                </>
-              )}
-            </VStack>
-          </section>
-        );
-    }
+    const label = composerOnly ? 'Show conversation' : 'Composer only';
+    const modeButton = <Button label={label} tooltip={label} isIconOnly size="sm" variant="ghost"
+      icon={<Icon icon={composerOnly ? 'arrowUp' : 'arrowDown'} size="sm" />} onClick={toggle} />;
+    const inlineDecisions = shown && !decisionsInSession ? decisionSlot : undefined;
+    if (composerOnly) return <section className="chat-composer-only" aria-label="Session composer">
+      <HStack gap={2} vAlign="center" hAlign="between" className="composer-only-header">
+        {options.compactNav}
+        {title}
+        {modeButton}
+      </HStack>
+      {shown && error}
+      {inlineDecisions}
+      {composerSlot}
+    </section>;
+    return <Conversation key={id} options={options} read={read} shown={shown} detached={detached} positions={positions}
+      thoughtStream={thoughtStream} collapse={modeButton} needsInput={needsInput} status={status} retry={retry}
+      composer={composerSlot} decisions={inlineDecisions} />;
   };
 
   return <VoiceHistory>

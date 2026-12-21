@@ -1,4 +1,4 @@
-import {useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {useId, useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
 import {Text} from '@astryxdesign/core/Text';
 
 export type ComposerSuggestion = {key: string; label: string; description?: string};
@@ -36,25 +36,11 @@ export function suggestionScrollOffset(top: number, bottom: number, viewportTop:
   return Math.max(0, Math.ceil(bottom - viewportTop - height));
 }
 
-function revealOption(list: HTMLUListElement, option: HTMLLIElement) {
+function optionBounds(list: HTMLUListElement, option: HTMLLIElement) {
   const {top, bottom} = option.getBoundingClientRect();
   const viewportTop = list.getBoundingClientRect().top + list.clientTop;
-  const offset = suggestionScrollOffset(top, bottom, viewportTop, list.clientHeight);
-  if (offset) list.scrollTop += offset;
+  return {top, bottom, viewportTop, height: list.clientHeight};
 }
-
-function isVisible(list: HTMLUListElement, option: HTMLLIElement) {
-  const viewportTop = list.getBoundingClientRect().top + list.clientTop;
-  const {top, bottom} = option.getBoundingClientRect();
-  return list.clientHeight > 0 && top >= viewportTop - 1 && bottom <= viewportTop + list.clientHeight + 1;
-}
-
-type ComposerSuggestions = {
-  listbox: ReactNode;
-  controls: string | undefined;
-  activeDescendant: string | undefined;
-  onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): boolean;
-};
 
 export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   rows: readonly ComposerSuggestion[];
@@ -62,7 +48,7 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   status?: string;
   accept: (row: ComposerSuggestion) => void;
   dismiss: () => void;
-}): ComposerSuggestions {
+}) {
   const listboxId = useId();
   const popupRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
@@ -76,6 +62,15 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   const hasPopup = surface !== null;
   const optionId = (key: string) => `${listboxId}-option-${encodeURIComponent(key)}`;
   const activeDescendant = hasList ? optionId(selected.key) : undefined;
+
+  function revealSelected() {
+    const list = listRef.current;
+    const option = optionRef.current;
+    if (!list || !option) return;
+    const {top, bottom, viewportTop, height} = optionBounds(list, option);
+    const offset = suggestionScrollOffset(top, bottom, viewportTop, height);
+    if (offset) list.scrollTop += offset;
+  }
 
   useLayoutEffect(() => {
     const overlay = popupRef.current;
@@ -92,7 +87,7 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
       }
       const height = Math.max(0, Math.floor(overlay.getBoundingClientRect().bottom - top));
       overlay.style.setProperty('--composer-suggestions-available-height', `${height}px`);
-      if (listRef.current && optionRef.current) revealOption(listRef.current, optionRef.current);
+      revealSelected();
     };
     fit();
     const resize = new ResizeObserver(fit);
@@ -109,9 +104,7 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
     };
   }, [hasPopup]);
 
-  useLayoutEffect(() => {
-    if (listRef.current && optionRef.current) revealOption(listRef.current, optionRef.current);
-  }, [activeDescendant, rows, statusMessage]);
+  useLayoutEffect(revealSelected, [activeDescendant, rows, statusMessage]);
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     const action = suggestionKeyAction(event, surface);
@@ -123,11 +116,11 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
     } else if (action === 'accept') {
       const list = listRef.current;
       const option = optionRef.current;
-      if (selected && list && option && option.id === activeDescendant && isVisible(list, option)) {
-        accepted = selected;
-      } else if (event.key === 'Tab') {
-        return false;
+      if (selected && list && option && option.id === activeDescendant) {
+        const {top, bottom, viewportTop, height} = optionBounds(list, option);
+        if (height > 0 && top >= viewportTop - 1 && bottom <= viewportTop + height + 1) accepted = selected;
       }
+      if (!accepted && event.key === 'Tab') return false;
     }
     event.preventDefault();
     event.stopPropagation();
