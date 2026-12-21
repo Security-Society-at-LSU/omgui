@@ -54,7 +54,7 @@ import {
 import {PluginMenu, ToolPreview, SandboxPanel, ToolsPanel, filePreviewLineCounts} from '../../features/tools/renderer/wiring';
 import type {ComposerControlAccess} from '../../features/session-controls/shared/api';
 import {
-  SessionControls, sessionLaunchChoices, clearSessionLaunchChoices, effortLabel, applyModelChoice, invalidateModelCatalog, provideSessionControls,
+  SessionControls, sessionLaunchChoices, clearSessionLaunchChoices, effortLabel, applyModelChoice, invalidateModelCatalog, watchModelSettings, provideSessionControls,
 } from '../../features/session-controls/renderer/wiring';
 import type {UsageSelection} from '../../features/usage/renderer/api';
 import {UsageSummary, UsagePanel} from '../../features/usage/renderer/wiring';
@@ -108,7 +108,7 @@ const slots = {
   filePreviewLineCounts,
   attachTheme, useThoughtStream,
   turnSurfaceReferences,
-  applyModelChoice, invalidateModelCatalog,
+  applyModelChoice, invalidateModelCatalog, watchModelSettings,
   useDelegatedChildren,
   useProfileEditor,
   stepChatTextSize, useGlowSettings,

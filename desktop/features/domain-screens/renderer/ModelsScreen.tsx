@@ -5,6 +5,7 @@ import {Button, HStack, Heading, Icon, Text, VStack} from '@astryxdesign/core';
 import {useSlots} from './slots';
 import {client} from './client';
 import {filterGroups, groupModels} from './groupModels';
+import {harnessUnchanged, overrideUnchanged} from './modelDrafts';
 import {WorkflowsScreen} from './WorkflowsScreen';
 import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
@@ -16,7 +17,6 @@ import {PlusIcon} from 'lucide-react';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
 
 const loadSettings = () => client().modelsSettings();
-const settingsStamp = () => client().modelsSettingsStamp();
 
 const overrideLabels: Record<string, string> = {
   name: 'Display name', contextWindow: 'Context window (tokens)', maxContextWindow: 'Maximum context (tokens)',
@@ -25,10 +25,24 @@ const overrideLabels: Record<string, string> = {
 };
 const apiName = (api: string) => api === 'openai-completions' ? 'OpenAI compatible (chat)' : api || 'Default API';
 
+function resumeDraft(unchanged: boolean, resume: () => void, busy: boolean) {
+  return unchanged ? <>
+    <Feedback notice="Other settings changed on disk. Your draft is still here." />
+    {action('Continue draft with latest settings', resume, busy)}
+  </> : <Feedback error="These settings changed on disk. Copy any edits you want to keep, then discard your draft to see the latest values." />;
+}
+
 function Overrides({settings, busy, change}: SettingsProps) {
-  const [draft, setDraft] = useState<ModelOverride & {revision: string; existing: boolean}>();
+  const [draft, setDraft] = useState<ModelOverride & {revision: string; existing?: ModelOverride}>();
   const cancel = () => setDraft(undefined);
-  const edit = (item?: ModelOverride) => setDraft({...(item ?? {selector: '', fields: {}}), revision: settings.revision, existing: !!item});
+  const edit = (item?: ModelOverride) => setDraft({...(item ?? {selector: '', fields: {}}), revision: settings.revision, existing: item});
+  const stale = draft && draft.revision !== settings.revision;
+  const selector = draft?.existing?.selector ?? draft?.selector.trim();
+  const current = draft && settings.overrides.find(item => item.selector === selector);
+  const duplicate = !draft?.existing && current;
+  const unsupportedOnly = draft?.existing && !Object.keys(draft.existing.fields).length;
+  const invalid = !draft || !selector || stale || !!duplicate ||
+    ((!draft.existing || unsupportedOnly) && !Object.keys(draft.fields).length);
   const {id, suggestions} = useModelSuggestions(draft && settings.models);
   return <VStack gap={2}>
     {!draft && <HStack gap={1} wrap="wrap">
@@ -38,13 +52,19 @@ function Overrides({settings, busy, change}: SettingsProps) {
       </Button>)}
       {action('Add override', () => edit(), busy)}
     </HStack>}
-    {draft && <form className="preferences-fields" onSubmit={submit(() =>
-      change({kind: 'override', value: {selector: draft.selector, fields: draft.fields}}, draft.revision, cancel))}>
+    {draft && <form className="preferences-fields" onSubmit={submit(() => {
+      if (!invalid && selector) void change({kind: 'override', value: {selector, fields: draft.fields}}, draft.revision, cancel);
+    })}>
       <label>Model selector
         <input placeholder="Choose or enter provider/model" list={id} required
-          {...textFields(draft, setDraft, busy || draft.existing)('selector')} />
+          {...textFields(draft, setDraft, busy || !!draft.existing)('selector')} />
       </label>
       {suggestions}
+      {duplicate && <>
+        <Feedback error="This model already has an override. Edit it to review your changes alongside its saved settings." />
+        {action('Edit existing override', () => setDraft({selector: duplicate.selector, existing: duplicate,
+          revision: settings.revision, fields: {...duplicate.fields, ...draft.fields}}), busy)}
+      </>}
       <VStack className="models-fields" gap={2}>{settings.overrideFields.map(({key, kind}) => {
         const field = draft.fields[key];
         const update = (value?: string | number | boolean) => {
@@ -60,9 +80,11 @@ function Overrides({settings, busy, change}: SettingsProps) {
           : <input type={kind === 'count' ? 'number' : 'text'} min={0} placeholder="Default" value={typeof field === 'boolean' ? '' : field ?? ''} disabled={busy}
             onChange={event => update(event.currentTarget.value === '' ? undefined : kind === 'count' ? event.currentTarget.valueAsNumber : event.currentTarget.value)} />}</label>;
       })}</VStack>
+      {unsupportedOnly && !stale && <Feedback notice="This override has no editable fields. Remove it directly in models.yml." />}
+      {stale && !duplicate && resumeDraft(overrideUnchanged(draft.existing, current), () => setDraft({...draft, revision: settings.revision}), busy)}
       <VStack className="preferences-actions" gap={2}>
-        <Button label="Save override" type="submit" isDisabled={busy || !draft.selector.trim()} />
-        {draft.existing && <Button label="Remove override" isDisabled={busy}
+        <Button label="Save override" type="submit" isDisabled={busy || invalid} />
+        {draft.existing && <Button label="Remove override" isDisabled={busy || stale || unsupportedOnly}
           onClick={() => void change({kind: 'removeOverride', id: draft.selector}, draft.revision, cancel)} />}
         <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={cancel} />
       </VStack>
@@ -258,11 +280,14 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
 
 function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy: boolean; change: EditModel; revision: string}) {
   const {model, effort} = item;
-  const {draft, dirty, revision: baseline, field, reset} = useEditor({
-    draft: {model, effort, beforeModel: model, beforeEffort: effort}, revision,
+  const {draft, dirty, revision: baseline, original, field, reset, select} = useEditor({
+    draft: {model, effort}, original: item, revision,
   }, busy);
+  const unchanged = harnessUnchanged(original, item);
+  const stale = dirty && (baseline !== revision || !unchanged);
   return <form className="preferences-fields" onSubmit={submit(() => {
-    if (dirty) void change({kind: 'harness', id: item.harness, ...draft}, baseline, reset);
+    if (dirty && !stale) void change({kind: 'harness', id: item.harness, ...draft,
+      beforeModel: original.model, beforeEffort: original.effort}, baseline, reset);
   })}>
     <Heading level={4}>{item.name}</Heading>
     {item.configPath && <Text type="supporting">{item.configPath}</Text>}
@@ -270,8 +295,9 @@ function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy
       <label>Model<input placeholder="Harness default" {...field('model')} /></label>
       {defaultSelect('Thinking level', field('effort'), item.efforts)}
     </VStack>
+    {stale && resumeDraft(unchanged, () => select({draft, original, revision, dirty}), busy)}
     <HStack gap={2} wrap="wrap">
-      <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !dirty}>Save defaults</Button>
+      <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !dirty || stale}>Save defaults</Button>
       {dirty && ghostAction('Discard changes', reset, busy)}
     </HStack>
   </form>;
@@ -283,9 +309,9 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
     screen.current?.scrollTo(0, 0);
     setEditor(item);
   }
-  const {ModelRoles, invalidateModelCatalog} = useSlots();
-  const resource = useDomainResource(loadSettings, screen, settingsStamp);
-  const {busy, feedback: message, clear, run} = useFormAction(modelErrorText);
+  const {ModelRoles, invalidateModelCatalog, watchModelSettings} = useSlots();
+  const resource = useDomainResource(loadSettings, screen, watchModelSettings);
+  const {busy, feedback: message, clear, run, reportError} = useFormAction(modelErrorText);
   const settings = resource.value;
   const reload = () => run(async () => {
     await client().modelsRefresh();
@@ -299,6 +325,11 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
     resource.setValue(saved);
     invalidateModelCatalog(saved.stamp);
     onSaved?.();
+    const removed = action.kind === 'removeOverride' ? action.id
+      : action.kind === 'override' && !Object.keys(action.value.fields).length ? action.value.selector : undefined;
+    if (removed && saved.overrides.some(item => item.selector === removed)) {
+      return reportError('Only editable fields were removed. Remove the remaining override directly in models.yml.');
+    }
     if (action.kind !== 'customProvider' || saved.catalogError || !action.value.models.length) return 'Model settings saved.';
     const enabled = new Set(saved.models.filter(row => row.enabled).map(row => row.selector));
     const missing = action.value.models.some(id => !enabled.has(`${action.value.id}/${id}`));

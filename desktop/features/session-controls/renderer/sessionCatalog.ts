@@ -1,8 +1,8 @@
+import type {StampListener, StampWatch} from '../../../ui/useDomainResource';
+import {client} from './client';
 import type {SessionControlState} from '../shared/api';
 import {missingOmpDefault} from './draftModel';
 import {modelErrorText} from '../shared/api';
-
-type SessionCatalogWatch = (page: Pick<Document, 'hidden'>, listener: (watchError: string) => void) => () => void;
 
 const invalidations = new Set<(stamp?: string) => void>();
 
@@ -12,8 +12,8 @@ export function invalidateModelCatalog(stamp?: string) {
 
 export function createCatalogWatches(stamp: (project?: string) => Promise<string>) {
   const global = createSessionCatalogWatch(stamp);
-  const projects = new Map<string, SessionCatalogWatch>();
-  return (session: string | null, project: string | null): SessionCatalogWatch => session || !project ? global : (page, listener) => {
+  const projects = new Map<string, StampWatch>();
+  const watchSessionCatalog = (session: string | null, project: string | null): StampWatch => session || !project ? global : (page, listener) => {
     let watch = projects.get(project);
     if (!watch) {
       watch = createSessionCatalogWatch(() => stamp(project), {projectScoped: true, onIdle: () => projects.delete(project)});
@@ -21,36 +21,43 @@ export function createCatalogWatches(stamp: (project?: string) => Promise<string
     }
     return watch(page, listener);
   };
+  const watchModelSettings: StampWatch = (page, listener) => global(page, listener, true);
+  return {watchSessionCatalog, watchModelSettings};
 }
 
 export function createSessionCatalogWatch(stamp: () => Promise<string>,
-  {projectScoped = false, onIdle}: {projectScoped?: boolean; onIdle?: () => void} = {}): SessionCatalogWatch {
-  const listeners = new Map<(watchError: string) => void, Pick<Document, 'hidden'>>();
+  {projectScoped = false, onIdle}: {projectScoped?: boolean; onIdle?: () => void} = {}) {
+  const listeners = new Map<StampListener, {page: Pick<Document, 'hidden'>; everyStamp: boolean}>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let pending: Promise<string> | undefined;
   let revision: string | undefined;
   let error = '';
 
-  function publish() {
-    for (const listener of listeners.keys()) listener(error);
+  function publish(changed: boolean, sampled = true) {
+    for (const [listener, {everyStamp, page}] of listeners) {
+      if (everyStamp ? sampled && !page.hidden : changed) listener(error, revision);
+    }
   }
   async function check(force = false) {
     if (force) pending = undefined;
     else if (pending) return;
     let request: Promise<string> | undefined;
+    let changed = force;
     try {
       request = pending = stamp();
       const next = await request;
-      if (pending !== request || (!force && next === revision && !error)) return;
+      if (pending !== request) return;
+      changed ||= next !== revision || !!error;
       revision = next;
       error = '';
     } catch (cause) {
-      if (pending !== request || (!force && error)) return;
+      if (pending !== request) return;
+      changed ||= !error;
       error = `Cannot watch model settings. ${modelErrorText(cause)}`;
     } finally {
       if (pending === request) pending = undefined;
     }
-    publish();
+    publish(changed);
   }
   function refresh(savedStamp?: string) {
     if (projectScoped) {
@@ -62,18 +69,20 @@ export function createSessionCatalogWatch(stamp: () => Promise<string>,
       revision = savedStamp;
       error = '';
     }
-    publish();
+    publish(true, savedStamp !== undefined);
   }
-  return (page: Pick<Document, 'hidden'>, listener: (watchError: string) => void) => {
+  return (page: Pick<Document, 'hidden'>, listener: StampListener, everyStamp = false) => {
     if (!listeners.size) {
       invalidations.add(refresh);
       timer = setInterval(() => {
-        for (const doc of listeners.values()) if (!doc.hidden) return void check();
+        for (const {page} of listeners.values()) if (!page.hidden) return void check();
       }, 1_500);
     }
-    listeners.set(listener, page);
-    if (revision === undefined && !error) void check();
-    else listener(error);
+    listeners.set(listener, {page, everyStamp});
+    if (!everyStamp) {
+      if (revision === undefined && !error) void check();
+      else listener(error, revision);
+    }
     return () => {
       if (!listeners.delete(listener) || listeners.size) return;
       onIdle?.();
@@ -84,6 +93,8 @@ export function createSessionCatalogWatch(stamp: () => Promise<string>,
     };
   };
 }
+
+export const {watchSessionCatalog, watchModelSettings} = createCatalogWatches(folder => client().modelsSettingsStamp(folder));
 
 export function mergeSessionCatalog(previous: SessionControlState | undefined, next: SessionControlState,
   catalog: boolean, draft: boolean): SessionControlState {

@@ -1,7 +1,7 @@
-import {useFormAction} from '../../../ui/useFormAction';
+import {useFormAction, useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {client} from './client';
 import {useDomainResource} from '../../../ui/useDomainResource';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useMemo, useRef, useState} from 'react';
 import {Button, Heading, Text, VStack} from '@astryxdesign/core';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
@@ -117,6 +117,13 @@ function copyWorkflow({rules, models, role}: Workflow): Workflow {
   return {role: '', models, rules: {...source, name: `${source.name} copy`}};
 }
 
+type RoleTarget = {session: string | null; harness: string | null; project: string | null};
+type RoleResult = {target: RoleTarget; feedback: SaveFeedback};
+
+export function RoleFeedback({target, result}: {target: RoleTarget; result?: RoleResult}) {
+  return result?.target === target ? <Feedback {...result.feedback} /> : null;
+}
+
 export function WorkflowsScreen({session, harness, project = null}: {
   session: string | null; harness: string | null; project?: string | null;
 }) {
@@ -125,8 +132,9 @@ export function WorkflowsScreen({session, harness, project = null}: {
   const [pendingAgents] = useState(() => new Set<string | null>());
   const loadAgents = useMemo(() => routingReader(session, pendingAgents), [session, pendingAgents]);
   const {applyModelChoice} = useSlots();
-  const apply = useFormAction();
-  useEffect(apply.clear, [session, harness, project, apply.clear]);
+  const target = useMemo(() => ({session, harness, project}), [session, harness, project]);
+  const [result, setResult] = useState<RoleResult>();
+  const apply = useFormSubmission(feedback => setResult({target, feedback}));
   const applyRole = (value: string) => apply.run(async () => {
     if (harness !== 'omp') return;
     const warning = await applyModelChoice({session, harness, project}, {kind: 'role', value});
@@ -179,7 +187,7 @@ export function WorkflowsScreen({session, harness, project = null}: {
           {harness === 'omp' && ghostAction(`Use role ${workflow.role}`, () => void applyRole(workflow.role), apply.busy)}
         </VStack>
       </li>)}</ul>
-      <Feedback {...apply.feedback} />
+      <RoleFeedback target={target} result={result} />
       <Heading level={3}>{previousRole ? `Edit ${previousRole}` : 'New workflow'}</Heading>
       <Feedback error={feedback.error ?? (conflict ? 'Workflow files changed on disk. Reload the saved workflow before saving.' : undefined)} notice={feedback.notice} />
       {conflict && action('Reload saved workflow', () => choose(data.workflows.find(row => row.role === previousRole)))}

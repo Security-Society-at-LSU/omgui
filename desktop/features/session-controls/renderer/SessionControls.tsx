@@ -14,7 +14,7 @@ import {modelErrorText} from '../shared/api';
 import {controlChanges} from './controlChanges';
 import {buildModelControlPlan, rolePreset} from './modelIdentity';
 import {DesktopModelMenu} from './DesktopModelMenu';
-import {createCatalogWatches, mergeSessionCatalog} from './sessionCatalog';
+import {watchSessionCatalog, mergeSessionCatalog} from './sessionCatalog';
 import {useSessionChanges} from '../../../ui/sessionFeed';
 import {MobileModelSheet} from './MobileModelSheet';
 import {useMobileBrowser} from '../../../ui/responsive';
@@ -22,7 +22,6 @@ import './sessionControls.css';
 
 const emptyChoice = '\0';
 const resetChoice = '\0reset-model';
-const catalogWatches = createCatalogWatches(async folder => client().modelsSettingsStamp(folder));
 const draftChoices = new Map<string, SessionLaunchChoices>();
 const {subscribe, notify} = createSubscriptions();
 
@@ -250,7 +249,7 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
       void read(true);
     };
     refreshControls.current = read;
-    const unwatchCatalog = isOmp ? catalogWatches(session, project)(settingsHost.ownerDocument, error => {
+    const unwatchCatalog = isOmp ? watchSessionCatalog(session, project)(settingsHost.ownerDocument, error => {
       setWatchError(error);
       void read(true);
     }) : undefined;

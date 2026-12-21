@@ -1,4 +1,4 @@
-import {useFormAction} from '../../../ui/useFormAction';
+import {useFormAction, type SaveFeedback} from '../../../ui/useFormAction';
 import {client} from './client';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {useCallback, useLayoutEffect, useRef, useState} from 'react';
@@ -55,17 +55,27 @@ export function AgentDefinitionsScreen({session, sessionProject}: {session: stri
       {(project || session && scope === 'session') && ghostAction('Show user agents only', () => setScope('user'), disabled, 'User only')}
       {session && scope !== 'session' && ghostAction('Use current session project', () => setScope('session'), disabled, 'Follow chat')}
     </HStack>
-    {draftTarget && <Text as="p" type="supporting" role="status">{changedChat
-      ? 'This draft belongs to the previous selection.'
-      : 'Save or discard edits to switch agents or folders.'}</Text>}
-    {changedChat && action('Discard draft and follow chat', () => dirtyChanged(false), picker.busy)}
     <Feedback {...picker.feedback} />
     <Definitions key={project ? `folder:${project.token}` : listingSession ? `session:${listingSession}` : 'user'}
-      actions={actions} session={listingSession} projectToken={project?.token ?? null} onDirtyChange={dirtyChanged} />
+      actions={actions} session={listingSession} projectToken={project?.token ?? null} onDirtyChange={dirtyChanged}
+      changedChat={changedChat} pickerBusy={picker.busy} />
   </>;
 }
 
-function Definitions({actions, session, projectToken, onDirtyChange}: {
+export function AgentDraftStatus({changedChat, pickerBusy, editor, onDiscard}: {
+  changedChat: boolean; pickerBusy: boolean; editor: {busy: boolean; feedback: SaveFeedback}; onDiscard: () => void;
+}) {
+  return <>
+    <Text as="p" type="supporting" role="status">{changedChat
+      ? 'This draft belongs to the previous selection.'
+      : 'Save or discard edits to switch agents or folders.'}</Text>
+    {changedChat && action('Discard draft and follow chat', onDiscard, pickerBusy || editor.busy)}
+    <Feedback {...editor.feedback} />
+  </>;
+}
+
+function Definitions({actions, session, projectToken, onDirtyChange, changedChat, pickerBusy}: {
+  changedChat: boolean; pickerBusy: boolean;
   actions: PollTarget; session: string | null; projectToken: string | null; onDirtyChange: (dirty: boolean) => void;
 }) {
   const target = {session, projectToken};
@@ -81,7 +91,8 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
   const choices = useDomainResource(tools, actions, deferred);
   const {base, template, draft, dirty, select, update, field, reset} = useEditor(selection());
   useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
-  const {busy, feedback, clear, run} = useFormAction();
+  const editor = useFormAction();
+  const {busy, feedback, clear, run} = editor;
   const agents = listing.value?.agents ?? [];
   const source = base ?? template;
   const selected = agents.find(agent => agent.id === source?.id);
@@ -107,6 +118,7 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
       ? change.enabled ? 'Agent enabled.' : 'Agent disabled.' : 'Agent definition saved.';
   });
   return <>
+    {dirty && <AgentDraftStatus changedChat={changedChat} pickerBusy={pickerBusy} editor={editor} onDiscard={() => onDirtyChange(false)} />}
     {resourceStatus(listing, choices)}
     {listing.value && <VStack gap={2}>
       <HStack className="preferences-fields models-agent-picker" gap={2} wrap="wrap" vAlign="end">
@@ -129,7 +141,8 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
       {clash && current && clash.scope !== current.scope && <Text role="alert" type="supporting">
         Replacing this agent also removes the original {current.scope === 'project' ? 'project' : 'global'} definition.
       </Text>}
-      <Feedback error={feedback.error ?? (conflict ? 'This definition changed on disk. Reload it before saving.' : undefined)} notice={feedback.notice} />
+      {!dirty && <Feedback {...feedback} />}
+      {conflict && !feedback.error && <Feedback error="This definition changed on disk. Reload it before saving." />}
       {conflict && action('Reload definition', () => void choose(selected, !!template), busy)}
       <form className="preferences-fields" onSubmit={submit(() => {
         if (conflict || !choices.value) return;
