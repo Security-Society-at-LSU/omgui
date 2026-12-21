@@ -147,13 +147,9 @@ impl Loader<'_, '_> {
             for c in &p.children {
                 let text = || c.child("t").map(|t| t.text.clone()).unwrap_or_default();
                 let (text, kind) = match c.name.as_str() {
-                    "r" => (text(), RunKind::Text),
+                    "fld" if c.attr("type") == Some("slidenum") => ((s.index + 1).to_string(), RunKind::Text),
+                    "r" | "fld" => (text(), RunKind::Text),
                     "br" => ("\n".to_owned(), RunKind::Break),
-                    "fld" => match c.attr("type").unwrap_or_default() {
-                        "slidenum" => ((s.index + 1).to_string(), RunKind::Field(Field::SlideNumber)),
-                        t if t.starts_with("datetime") => (text(), RunKind::Field(Field::DateTime(t.to_owned()))),
-                        t => (text(), RunKind::Field(Field::Other(t.to_owned()))),
-                    },
                     "endParaRPr" => {
                         self.apply_rpr(s, &mut end, c);
                         continue;

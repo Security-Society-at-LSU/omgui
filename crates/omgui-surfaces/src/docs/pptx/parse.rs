@@ -235,16 +235,17 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
             None => Err(invalid(Format::Pptx, format!("slide relationship {rid} is missing"))),
         };
         let mut slide = parsed.unwrap_or_else(|e| SlideModel {
-            index, part: part.unwrap_or_default().to_owned(), error: Some(e.message), ..SlideModel::default()
+            index, error: Some(e.message), ..SlideModel::default()
         });
         slide.unsupported = std::mem::take(&mut loader.notices);
         slides.push(slide);
     }
     let sections = root.items("extLst", "ext").flat_map(|ext| ext.items("sectionLst", "section"))
         .enumerate().map(|(index, section)| {
-            let members = section.items("sldIdLst", "sldId").filter_map(|s| by_id.get(s.attr("id")?).copied())
-                .inspect(|&i| { slides[i].section.get_or_insert(index); }).collect();
-            Section { name: section.attr("name").unwrap_or_default().to_owned(), slides: members }
+            for i in section.items("sldIdLst", "sldId").filter_map(|s| by_id.get(s.attr("id")?).copied()) {
+                slides[i].section.get_or_insert(index);
+            }
+            section.attr("name").unwrap_or_default().to_owned()
         }).collect();
     Ok(Presentation { size, slides, sections, media: loader.media })
 }
@@ -275,7 +276,6 @@ impl Line {
             join: LineJoin::Round,
             head: None,
             tail: None,
-            compound: "sng".into(),
         }
     }
 }
@@ -372,12 +372,11 @@ impl Loader<'_, '_> {
         let notes = self.related_xml(&rels, "/notesSlide")?.as_ref().and_then(notes_text);
         Ok(SlideModel {
             index,
-            part: part.to_owned(),
             hidden: root.attr("show").is_some_and(|v| v == "0" || v == "false"),
             background,
             elements,
             notes,
-            timing: root.child("timing").map(|t| parse_timing(t, colors)),
+            timing: root.child("timing").and_then(parse_timing),
             transition: root.child("transition").map(parse_transition),
             ..SlideModel::default()
         })
@@ -470,11 +469,9 @@ impl Loader<'_, '_> {
                 |b| self.image_fill(s, b),
             );
             let media = non_visual(node).and_then(|n| n.child("nvPr")).and_then(|pr| {
-                let (kind, el) = [("videoFile", MediaKind::Video), ("quickTimeFile", MediaKind::Video), ("audioFile", MediaKind::Audio), ("wavAudioFile", MediaKind::Audio)]
+                [("videoFile", MediaKind::Video), ("quickTimeFile", MediaKind::Video), ("audioFile", MediaKind::Audio), ("wavAudioFile", MediaKind::Audio)]
                     .into_iter()
-                    .find_map(|(name, kind)| pr.child(name).map(|el| (kind, el)))?;
-                let rid = pr.find("media").and_then(|m| m.rel_attr("embed")).or_else(|| el.rel_attr("link").or_else(|| el.rel_attr("embed")));
-                Some(Media { kind, target: rid.and_then(|id| s.rels.get(id)).map(|r| r.target.clone()) })
+                    .find_map(|(name, kind)| pr.child(name).map(|_| kind))
             });
             let (geometry, line, shadow) = appearance(self);
             return ElementKind::Picture(Picture { fill, geometry, line, shadow, media });
@@ -500,7 +497,7 @@ impl Loader<'_, '_> {
             body.rect = node.child("txXfrm").map(|t| s.map.place(Some(t), false).xfrm);
             body
         });
-        ElementKind::Shape(ShapeElement { geometry, fill, line, shadow, text, connector: node.name == "cxnSp" })
+        ElementKind::Shape(ShapeElement { geometry, fill, line, shadow, text })
     }
 
     pub fn line<'n>(&mut self, s: &Scope<'_>, style: Option<&Node>, lines: impl IntoIterator<Item = &'n Node>) -> Option<Line> {
@@ -521,9 +518,6 @@ impl Loader<'_, '_> {
             Some("sq") => line.cap = LineCap::Square,
             Some("flat") => line.cap = LineCap::Flat,
             _ => {}
-        }
-        if let Some(c) = ln.attr("cmpd") {
-            line.compound = c.to_owned();
         }
         for c in &ln.children {
             match c.name.as_str() {

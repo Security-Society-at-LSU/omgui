@@ -30,26 +30,19 @@ impl Default for ShapeState {
 pub struct Presentation {
     pub size: PageSize,
     pub slides: Vec<SlideModel>,
-    pub sections: Vec<Section>,
+    pub sections: Vec<String>,
     pub media: HashMap<String, Arc<[u8]>>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Section {
-    pub name: String,
-    pub slides: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SlideModel {
     pub index: usize,
-    pub part: String,
     pub hidden: bool,
     pub section: Option<usize>,
     pub background: Option<Fill>,
     pub elements: Vec<Element>,
     pub notes: Option<String>,
-    pub timing: Option<Timing>,
+    pub timing: Option<TimeNode>,
     pub transition: Option<SlideTransition>,
     pub error: Option<String>,
     pub unsupported: Vec<String>,
@@ -108,7 +101,6 @@ pub struct ShapeElement {
     pub line: Option<Line>,
     pub shadow: Option<Shadow>,
     pub text: Option<TextBody>,
-    pub connector: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,7 +169,6 @@ pub struct Line {
     pub join: LineJoin,
     pub head: Option<LineEnd>,
     pub tail: Option<LineEnd>,
-    pub compound: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -224,13 +215,7 @@ pub struct Picture {
     pub geometry: Geometry,
     pub line: Option<Line>,
     pub shadow: Option<Shadow>,
-    pub media: Option<Media>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Media {
-    pub kind: MediaKind,
-    pub target: Option<String>,
+    pub media: Option<MediaKind>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -345,14 +330,6 @@ pub struct Run {
 pub enum RunKind {
     Text,
     Break,
-    Field(Field),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Field {
-    SlideNumber,
-    DateTime(String),
-    Other(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -448,33 +425,21 @@ pub enum LegendPosition {
 pub struct Axis {
     pub kind: String,
     pub deleted: bool,
-    pub position: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SlideTransition {
     pub effect: Option<String>,
-    pub speed: String,
     pub duration_ms: u32,
     pub direction: Option<String>,
-    pub options: Vec<(String, String)>,
-    pub advance_on_click: bool,
-    pub advance_after_ms: Option<u32>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Timing {
-    pub root: Option<TimeNode>,
-    pub builds: Vec<BuildParagraph>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimeNode {
     Par(Container),
-    Seq(Sequence),
-    Excl(Container),
+    Seq(Container),
     Behavior(Behavior),
-    Media { common: CommonTime, target: Option<Target>, command: Option<String> },
+    Media(CommonTime),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -483,34 +448,16 @@ pub struct Container {
     pub children: Vec<TimeNode>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Sequence {
-    pub common: CommonTime,
-    pub children: Vec<TimeNode>,
-    pub concurrent: bool,
-    pub next_action: Option<String>,
-    pub prev_action: Option<String>,
-    pub next_conditions: Vec<Condition>,
-    pub prev_conditions: Vec<Condition>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommonTime {
-    pub id: u32,
     pub preset_class: Option<PresetClass>,
     pub preset_id: Option<u32>,
-    pub preset_subtype: Option<u32>,
     pub node_type: Option<NodeType>,
     pub duration: Option<Time>,
     pub repeat_count: Option<f32>,
     pub fill: Option<String>,
-    pub restart: Option<String>,
-    pub accelerate: f32,
-    pub decelerate: f32,
     pub auto_reverse: bool,
-    pub group_id: Option<u32>,
     pub start: Vec<Condition>,
-    pub end: Vec<Condition>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -522,8 +469,6 @@ pub enum Time {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Condition {
     pub delay: Time,
-    pub event: Option<String>,
-    pub node: Option<u32>,
     pub target: Option<Target>,
 }
 
@@ -539,15 +484,8 @@ pub enum PresetClass {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NodeType {
-    ClickEffect,
-    WithEffect,
-    AfterEffect,
     MainSequence,
     InteractiveSequence,
-    ClickPar,
-    WithGroup,
-    AfterGroup,
-    TimingRoot,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -559,10 +497,7 @@ pub struct Target {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TargetSub {
     Whole,
-    Background,
     Paragraphs(u32, u32),
-    Characters(u32, u32),
-    SubShape(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -570,7 +505,6 @@ pub struct Behavior {
     pub common: CommonTime,
     pub target: Option<Target>,
     pub attributes: Vec<String>,
-    pub additive: Option<String>,
     pub kind: BehaviorKind,
 }
 
@@ -579,17 +513,16 @@ pub enum BehaviorKind {
     Set(AnimValue),
     Anim {
         calc_mode: Option<String>,
-        value_type: Option<String>,
         from: Option<String>,
         to: Option<String>,
         by: Option<String>,
         keyframes: Vec<Keyframe>,
     },
-    Effect { transition: Option<String>, filter: Option<String>, progress: Option<AnimValue> },
-    Scale { from: Option<(f32, f32)>, to: Option<(f32, f32)>, by: Option<(f32, f32)>, zoom_contents: bool },
+    Effect { transition: Option<String>, filter: Option<String> },
+    Scale { from: Option<(f32, f32)>, to: Option<(f32, f32)>, by: Option<(f32, f32)> },
     Rotate { from: Option<f32>, to: Option<f32>, by: Option<f32> },
-    Motion { path: Vec<MotionSegment>, origin: Option<String>, path_edit_mode: Option<String>, rotate: f32 },
-    Color { space: Option<String>, direction: Option<String>, from: Option<Color>, to: Option<Color>, by: Option<String> },
+    Motion { path: Vec<MotionSegment> },
+    Color,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -605,7 +538,6 @@ pub enum AnimValue {
     Float(f64),
     Int(i64),
     Bool(bool),
-    Color(Color),
     None,
 }
 
@@ -617,11 +549,3 @@ pub enum MotionSegment {
     Close,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct BuildParagraph {
-    pub shape: u32,
-    pub group_id: u32,
-    pub build: String,
-    pub animate_background: bool,
-    pub reverse: bool,
-}

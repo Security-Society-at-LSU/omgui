@@ -131,7 +131,7 @@ fn slide_view(model: &Presentation, slide: &SlideModel) -> Slide {
         notes: slide.notes.clone(),
         shapes,
         hidden: slide.hidden,
-        section: slide.section.and_then(|i| model.sections.get(i)).map(|s| s.name.clone()),
+        section: slide.section.and_then(|i| model.sections.get(i)).cloned(),
         error: slide.error.clone(),
         builds: anim::SlideAnimation::new(model, slide).steps().into_iter().map(|s| s.summary).collect(),
     }

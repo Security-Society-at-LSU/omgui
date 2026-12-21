@@ -97,7 +97,7 @@ fn steps_states_and_transitions_follow_the_timing_tree() {
     assert!(anim.frame(1, 100).shape(3).visible && !anim.frame(1, 300).shape(3).visible);
     assert_eq!(anim.frame(2, 0).shape(4).reveal, None);
 
-    let t = SlideTransition { effect: Some("vortex".into()), speed: "med".into(), duration_ms: 1500, direction: Some("l".into()), options: Vec::new(), advance_on_click: true, advance_after_ms: None };
+    let t = SlideTransition { effect: Some("vortex".into()), duration_ms: 1500, direction: Some("l".into()) };
     let (tr, note) = transition(&t);
     assert_eq!((tr.kind, tr.duration_ms, tr.direction), (TransitionKind::Fade, 1500, (0.0, 0.0)));
     assert!(note.unwrap().contains("vortex"));

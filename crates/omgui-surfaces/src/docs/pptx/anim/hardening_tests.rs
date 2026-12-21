@@ -1,6 +1,5 @@
 use super::*;
 use crate::docs::pptx::PptxDoc;
-use crate::docs::pptx::theme::{ClrMap, Colors, Theme};
 use crate::docs::pptx::{timing, xml};
 
 pub(super) fn fixture() -> PptxDoc {
@@ -11,9 +10,8 @@ pub(super) fn fixture() -> PptxDoc {
 pub(super) fn with_seqs(doc: &PptxDoc, seqs: &str) -> SlideModel {
     let src = format!(r#"<p:timing xmlns:p="p"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst>{seqs}</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#);
     let n = xml::parse(&src).unwrap();
-    let (theme, map) = (Theme::default(), ClrMap::default());
     let mut slide = doc.model().slides[0].clone();
-    slide.timing = Some(timing::parse_timing(&n, Colors { theme: &theme, map: &map, placeholder: None }));
+    slide.timing = timing::parse_timing(&n);
     slide
 }
 

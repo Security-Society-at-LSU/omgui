@@ -407,7 +407,7 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
             let fill = Fill::Image(pic.fill.clone());
             let style = OutlineStyle { fill: &fill, line: pic.line.as_ref() };
             draw_outline(ctx, px, &outline, style, pic.shadow.as_ref(), xf.rotation, space);
-            if let Some(media) = &pic.media {
+            if let Some(media) = pic.media {
                 draw_play_badge(px, media, w, h, ts, alpha);
             }
         }
@@ -673,13 +673,13 @@ fn image_pixmap(pres: &Arc<Presentation>, fill: &ImageFill, want_w: u32, want_h:
     cached(pres, &IMAGES, (data.as_ptr() as usize, 0, 0), true, || decode_raster(data))
 }
 
-fn draw_play_badge(px: &mut PixmapMut, media: &Media, w: f32, h: f32, ts: Transform, alpha: f32) {
+fn draw_play_badge(px: &mut PixmapMut, media: MediaKind, w: f32, h: f32, ts: Transform, alpha: f32) {
     let r = (w.min(h) * 0.12).clamp(8.0, 30.0);
     let (cx, cy) = (w / 2.0, h / 2.0);
     if let Some(circle) = PathBuilder::from_circle(cx, cy, r) {
         px.fill_path(&circle, &text_layout::paint(Color([0, 0, 0, 150]), alpha), FillRule::Winding, ts, None);
     }
-    let points: &[(f32, f32)] = match media.kind {
+    let points: &[(f32, f32)] = match media {
         MediaKind::Video => &[(cx - r * 0.35, cy - r * 0.5), (cx + r * 0.55, cy), (cx - r * 0.35, cy + r * 0.5)],
         MediaKind::Audio => &[
             (cx - r * 0.55, cy - r * 0.2), (cx - r * 0.25, cy - r * 0.2), (cx + r * 0.2, cy - r * 0.55),

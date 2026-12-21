@@ -1,58 +1,32 @@
 use super::model::*;
-use super::theme::Colors;
 use super::xml::Node;
 
-pub(crate) fn parse_timing(node: &Node, colors: Colors<'_>) -> Timing {
-    let root = node.child("tnLst").and_then(|l| l.children.iter().find_map(|c| time_node(c, colors)));
-    let builds = node.items("bldLst", "bldP").filter_map(|b| {
-        Some(BuildParagraph {
-            shape: b.attr("spid")?.parse().ok()?,
-            group_id: b.int("grpId").unwrap_or(0) as u32,
-            build: b.attr("build").unwrap_or("whole").to_owned(),
-            animate_background: b.flag("animBg").unwrap_or(false),
-            reverse: b.flag("rev").unwrap_or(false),
-        })
-    }).collect();
-    Timing { root, builds }
+pub(crate) fn parse_timing(node: &Node) -> Option<TimeNode> {
+    node.child("tnLst")?.children.iter().find_map(time_node)
 }
 
-fn time_node(node: &Node, colors: Colors<'_>) -> Option<TimeNode> {
+fn time_node(node: &Node) -> Option<TimeNode> {
     Some(match node.name.as_str() {
         tag @ ("par" | "excl" | "seq") => {
             let ctn = node.child("cTn");
             let common = common_time(ctn);
             let mut children = Vec::new();
             for child in ctn.and_then(|c| c.child("childTnLst")).into_iter().flat_map(|list| &list.children) {
-                children.extend(time_node(child, colors));
+                children.extend(time_node(child));
             }
-            match tag {
-                "par" => TimeNode::Par(Container { common, children }),
-                "excl" => TimeNode::Excl(Container { common, children }),
-                _ => TimeNode::Seq(Sequence {
-                    common,
-                    children,
-                    concurrent: node.flag("concurrent").unwrap_or(false),
-                    next_action: node.attr("nextAc").map(str::to_owned),
-                    prev_action: node.attr("prevAc").map(str::to_owned),
-                    next_conditions: conditions(node, "nextCondLst"),
-                    prev_conditions: conditions(node, "prevCondLst"),
-                }),
-            }
+            let container = Container { common, children };
+            if tag == "seq" { TimeNode::Seq(container) } else { TimeNode::Par(container) }
         }
         "audio" | "video" | "cmd" => {
             let base = node.child("cMediaNode").unwrap_or(node);
             let behavior = node.child("cBhvr").or_else(|| base.child("cBhvr"));
-            TimeNode::Media {
-                common: common_time(base.child("cTn").or_else(|| behavior.and_then(|b| b.child("cTn")))),
-                target: base.child("tgtEl").or_else(|| behavior.and_then(|b| b.child("tgtEl"))).and_then(target),
-                command: node.attr("cmd").map(|c| format!("{}:{c}", node.attr("type").unwrap_or("call"))),
-            }
+            TimeNode::Media(common_time(base.child("cTn").or_else(|| behavior?.child("cTn"))))
         }
-        _ => TimeNode::Behavior(behavior(node, colors)?),
+        _ => TimeNode::Behavior(behavior(node)?),
     })
 }
 
-fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
+fn behavior(node: &Node) -> Option<Behavior> {
     let bhvr = node.child("cBhvr")?;
     let point = |name: &str| {
         let p = node.child(name)?;
@@ -62,58 +36,43 @@ fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
     let angle = |name: &str| node.num(name).map(|v| v as f32 / 60_000.0);
     let str_attr = |name: &str| node.attr(name).map(str::to_owned);
     let kind = match node.name.as_str() {
-        "set" => BehaviorKind::Set(node.child("to").map_or(AnimValue::None, |v| value(v, colors))),
+        "set" => BehaviorKind::Set(node.child("to").map_or(AnimValue::None, value)),
         "anim" => BehaviorKind::Anim {
             calc_mode: str_attr("calcmode"),
-            value_type: str_attr("valueType"),
             from: str_attr("from"),
             to: str_attr("to"),
             by: str_attr("by"),
             keyframes: node.items("tavLst", "tav").map(|tav| Keyframe {
                 time: tav.attr("tm").and_then(|t| t.parse::<f32>().ok()).map(|t| t / 100_000.0),
-                value: tav.child("val").map_or(AnimValue::None, |v| value(v, colors)),
+                value: tav.child("val").map_or(AnimValue::None, value),
                 formula: tav.attr("fmla").map(str::to_owned),
             }).collect(),
         },
         "animEffect" => BehaviorKind::Effect {
             transition: str_attr("transition"),
             filter: str_attr("filter"),
-            progress: node.child("progress").map(|v| value(v, colors)),
         },
         "animScale" => BehaviorKind::Scale {
             from: point("from"),
             to: point("to"),
             by: point("by"),
-            zoom_contents: node.flag("zoomContents").unwrap_or(false),
         },
         "animRot" => BehaviorKind::Rotate { from: angle("from"), to: angle("to"), by: angle("by") },
         "animMotion" => BehaviorKind::Motion {
             path: node.attr("path").map_or_else(Vec::new, motion_path),
-            origin: str_attr("origin"),
-            path_edit_mode: str_attr("pathEditMode"),
-            rotate: angle("rAng").unwrap_or(0.0),
         },
-        "animClr" => BehaviorKind::Color {
-            space: str_attr("clrSpc"),
-            direction: str_attr("dir"),
-            from: node.child("from").and_then(|f| colors.color_in(f)),
-            to: node.child("to").and_then(|f| colors.color_in(f)),
-            by: node.child("by").and_then(|b| b.children.first()).map(|c| {
-                super::join_text(c.attrs.iter().map(|(k, v)| format!("{k}={v}")), " ")
-            }),
-        },
+        "animClr" => BehaviorKind::Color,
         _ => return None,
     };
     Some(Behavior {
         common: common_time(bhvr.child("cTn")),
         target: bhvr.child("tgtEl").and_then(target),
         attributes: bhvr.items("attrNameLst", "attrName").map(|a| a.text.trim().to_owned()).collect(),
-        additive: bhvr.attr("additive").map(str::to_owned),
         kind,
     })
 }
 
-fn value(node: &Node, colors: Colors<'_>) -> AnimValue {
+fn value(node: &Node) -> AnimValue {
     let Some(v) = node.children.first() else { return AnimValue::None };
     let val = v.attr("val");
     match v.name.as_str() {
@@ -121,7 +80,6 @@ fn value(node: &Node, colors: Colors<'_>) -> AnimValue {
         "fltVal" => val.and_then(|s| s.parse().ok()).map_or(AnimValue::None, AnimValue::Float),
         "intVal" => val.and_then(|s| s.parse().ok()).map_or(AnimValue::None, AnimValue::Int),
         "boolVal" => AnimValue::Bool(matches!(val, Some("1" | "true"))),
-        "clrVal" => colors.color_in(v).map_or(AnimValue::None, AnimValue::Color),
         _ => AnimValue::None,
     }
 }
@@ -136,7 +94,6 @@ fn time(v: Option<&str>) -> Option<Time> {
 fn common_time(ctn: Option<&Node>) -> CommonTime {
     let Some(ctn) = ctn else { return CommonTime::default() };
     CommonTime {
-        id: ctn.uint("id").unwrap_or(0),
         preset_class: match ctn.attr("presetClass") {
             Some("entr") => Some(PresetClass::Entrance),
             Some("exit") => Some(PresetClass::Exit),
@@ -147,17 +104,9 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
             _ => None,
         },
         preset_id: ctn.uint("presetID"),
-        preset_subtype: ctn.uint("presetSubtype"),
         node_type: match ctn.attr("nodeType") {
-            Some("clickEffect") => Some(NodeType::ClickEffect),
-            Some("withEffect") => Some(NodeType::WithEffect),
-            Some("afterEffect") => Some(NodeType::AfterEffect),
             Some("mainSeq") => Some(NodeType::MainSequence),
             Some("interactiveSeq") => Some(NodeType::InteractiveSequence),
-            Some("clickPar") => Some(NodeType::ClickPar),
-            Some("withGroup") => Some(NodeType::WithGroup),
-            Some("afterGroup") => Some(NodeType::AfterGroup),
-            Some("tmRoot") => Some(NodeType::TimingRoot),
             _ => None,
         },
         duration: time(ctn.attr("dur")),
@@ -166,44 +115,19 @@ fn common_time(ctn: Option<&Node>) -> CommonTime {
             r => r.parse::<f32>().ok().map(|v| v / 1000.0),
         }),
         fill: ctn.attr("fill").map(str::to_owned),
-        restart: ctn.attr("restart").map(str::to_owned),
-        accelerate: ctn.percent("accel", 0.0),
-        decelerate: ctn.percent("decel", 0.0),
         auto_reverse: ctn.flag("autoRev").unwrap_or(false),
-        group_id: ctn.uint("grpId"),
-        start: conditions(ctn, "stCondLst"),
-        end: conditions(ctn, "endCondLst"),
-    }
-}
-
-fn conditions(parent: &Node, list: &str) -> Vec<Condition> {
-    parent.items(list, "cond")
-        .map(|c| Condition {
+        start: ctn.items("stCondLst", "cond").map(|c| Condition {
             delay: time(c.attr("delay")).unwrap_or(Time::Ms(0)),
-            event: c.attr("evt").map(str::to_owned),
-            node: c.child("tn").and_then(|t| t.uint("val")),
             target: c.child("tgtEl").and_then(target),
-        })
-        .collect()
+        }).collect(),
+    }
 }
 
 fn target(tgt: &Node) -> Option<Target> {
     let sp = tgt.child("spTgt")?;
     let shape = sp.attr("spid")?.trim().parse().ok()?;
-    let sub = if sp.child("bg").is_some() {
-        TargetSub::Background
-    } else if let Some(el) = sp.child("txEl") {
-        let range = |node: &Node, make: fn(u32, u32) -> TargetSub| {
-            make(node.uint("st").unwrap_or(0), node.uint("end").unwrap_or(0))
-        };
-        el.child("pRg").map(|p| range(p, TargetSub::Paragraphs))
-            .or_else(|| el.child("charRg").map(|c| range(c, TargetSub::Characters)))
-            .unwrap_or(TargetSub::Whole)
-    } else if let Some(sub) = sp.child("subSp") {
-        TargetSub::SubShape(sub.attr("spid").unwrap_or_default().to_owned())
-    } else {
-        TargetSub::Whole
-    };
+    let range = sp.child("txEl").filter(|_| sp.child("bg").is_none()).and_then(|el| el.child("pRg"));
+    let sub = range.map_or(TargetSub::Whole, |p| TargetSub::Paragraphs(p.uint("st").unwrap_or(0), p.uint("end").unwrap_or(0)));
     Some(Target { shape, sub })
 }
 
@@ -267,10 +191,9 @@ pub(crate) fn motion_path(mut path: &str) -> Vec<MotionSegment> {
 }
 
 pub(crate) fn parse_transition(node: &Node) -> SlideTransition {
-    let speed = node.attr("spd").unwrap_or("fast").to_owned();
-    let speed_ms = match speed.as_str() {
-        "slow" => 1000,
-        "med" => 750,
+    let speed_ms = match node.attr("spd") {
+        Some("slow") => 1000,
+        Some("med") => 750,
         _ => 500,
     };
     let effect = node.children.iter().find(|c| !matches!(c.name.as_str(), "sndAc" | "extLst" | super::xml::UNSUPPORTED));
@@ -281,12 +204,7 @@ pub(crate) fn parse_transition(node: &Node) -> SlideTransition {
             .or_else(|| node.rel_attr("dur"))
             .and_then(|d| d.trim().parse::<u32>().ok())
             .unwrap_or(speed_ms),
-        speed,
         direction: effect.and_then(|e| e.attr("dir")).map(str::to_owned),
-        options: effect.into_iter().flat_map(|e| &e.attrs)
-            .filter(|(k, _)| k != "dir" && !k.starts_with("xmlns")).cloned().collect(),
-        advance_on_click: node.flag("advClick").unwrap_or(true),
-        advance_after_ms: node.uint("advTm"),
     }
 }
 

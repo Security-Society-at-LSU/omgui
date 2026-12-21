@@ -16,7 +16,6 @@ pub(super) fn shape(id: u32, xfrm: Xfrm, fill: Fill, text: Option<TextBody>) -> 
             line: None,
             shadow: None,
             text,
-            connector: false,
         }),
     }
 }

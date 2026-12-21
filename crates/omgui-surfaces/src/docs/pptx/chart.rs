@@ -31,7 +31,6 @@ pub(crate) fn parse_chart(root: &Node, colors: Colors<'_>) -> Chart {
         .map(|a| Axis {
             kind: a.name.clone(),
             deleted: a.child("delete").and_then(|d| d.flag("val")).unwrap_or(false),
-            position: val(a, "axPos").unwrap_or("b").to_owned(),
         })
         .collect();
     let text_size = root.path(&["txPr", "p", "pPr", "defRPr"]).and_then(|d| d.int("sz")).map(|sz| sz as f32 / 100.0);

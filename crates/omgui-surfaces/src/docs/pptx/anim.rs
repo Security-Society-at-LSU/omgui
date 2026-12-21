@@ -77,7 +77,7 @@ struct Plan {
 pub(crate) struct SlideAnimation<'a> {
     effects: Vec<Effect<'a>>,
     plans: Vec<Plan>,
-    interactive: Vec<&'a Sequence>,
+    interactive: Vec<&'a Container>,
     elements: HashMap<u32, &'a Element>,
     paragraphs: ParagraphCounts,
     size: (f32, f32),
@@ -126,7 +126,7 @@ fn delay(c: &CommonTime) -> Option<f32> {
     if c.start.is_empty() { Some(0.0) } else { c.start.iter().find_map(|c| milliseconds(c.delay)) }
 }
 
-fn sequences<'a>(node: &'a TimeNode, main: &mut Option<&'a Sequence>, interactive: &mut Vec<&'a Sequence>, nested: bool) {
+fn sequences<'a>(node: &'a TimeNode, main: &mut Option<&'a Container>, interactive: &mut Vec<&'a Container>, nested: bool) {
     let (children, nested) = match node {
         TimeNode::Seq(s) => {
             let trigger = s.common.node_type == Some(NodeType::InteractiveSequence);
@@ -137,7 +137,7 @@ fn sequences<'a>(node: &'a TimeNode, main: &mut Option<&'a Sequence>, interactiv
             }
             (&s.children, nested || trigger)
         }
-        TimeNode::Par(c) | TimeNode::Excl(c) => (&c.children, nested),
+        TimeNode::Par(c) => (&c.children, nested),
         _ => return,
     };
     if !nested || main.is_none() {
@@ -154,7 +154,7 @@ fn supported(b: &Behavior) -> bool {
         BehaviorKind::Set(_) | BehaviorKind::Anim { .. } => b.attributes.iter().all(|a| SUPPORTED_ATTRS.contains(&a.as_str())),
         BehaviorKind::Effect { filter, .. } => filter.as_deref().is_none_or(|f| f == "fade" || f.starts_with("wipe") || f.starts_with("barn")),
         BehaviorKind::Scale { .. } | BehaviorKind::Rotate { .. } | BehaviorKind::Motion { .. } => true,
-        BehaviorKind::Color { .. } => false,
+        BehaviorKind::Color => false,
     }
 }
 
@@ -173,7 +173,7 @@ impl<'a> SlideAnimation<'a> {
 
     fn walk(&mut self, node: &'a TimeNode, begin: f32, inherited: Option<f32>, effect: Option<usize>) -> f32 {
         match node {
-            TimeNode::Par(Container { common, children }) | TimeNode::Excl(Container { common, children }) => {
+            TimeNode::Par(Container { common, children }) => {
                 let b = begin + delay(common).unwrap_or(0.0);
                 let effect = effect.or_else(|| common.preset_class.map(|_| self.new_effect(common, b)));
                 let own = common.duration.and_then(milliseconds);
@@ -200,7 +200,7 @@ impl<'a> SlideAnimation<'a> {
                 e.items.push(item);
                 end
             }
-            TimeNode::Media { common, .. } => {
+            TimeNode::Media(common) => {
                 let b = begin + delay(common).unwrap_or(0.0);
                 let e = effect.unwrap_or_else(|| self.new_effect(common, b));
                 self.effects[e].media = true;
@@ -211,7 +211,7 @@ impl<'a> SlideAnimation<'a> {
 
     pub fn new(pres: &Presentation, slide: &'a SlideModel) -> Self {
         let mut anim = Self { size: (pres.size.width, pres.size.height), ..Self::default() };
-        let Some(root) = slide.timing.as_ref().and_then(|t| t.root.as_ref()) else { return anim };
+        let Some(root) = slide.timing.as_ref() else { return anim };
         super::visit_elements(&slide.elements, false, &mut |e| {
             anim.elements.entry(e.id).or_insert(e);
             if let ElementKind::Shape(s) = &e.kind {
@@ -224,7 +224,7 @@ impl<'a> SlideAnimation<'a> {
         for click in &main.children {
             let first = anim.effects.len();
             let (auto, end) = match click {
-                TimeNode::Par(c) | TimeNode::Excl(c) => {
+                TimeNode::Par(c) => {
                     let delay = delay(&c.common);
                     let start = delay.unwrap_or(0.0);
                     let end = c.children.iter().fold(start, |end, child| end.max(anim.walk(child, start, None, None)));
@@ -391,7 +391,7 @@ impl<'a> SlideAnimation<'a> {
                 acc.effects.offset.0 += x * sw;
                 acc.effects.offset.1 += y * sh;
             }
-            BehaviorKind::Color { .. } => {}
+            BehaviorKind::Color => {}
         }
     }
 }
@@ -461,7 +461,7 @@ fn value_of<'a>(v: &'a AnimValue, vars: &Vars) -> (Option<f32>, Option<&'a str>)
         AnimValue::Float(f) => (Some(*f as f32), None),
         AnimValue::Int(i) => (Some(*i as f32), None),
         AnimValue::Bool(b) => (Some(f32::from(u8::from(*b))), None),
-        AnimValue::Color(_) | AnimValue::None => (None, None),
+        AnimValue::None => (None, None),
     }
 }
 
