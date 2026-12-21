@@ -43,54 +43,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTRICTION: &str = "OpenCode shares MCP registrations by directory, not by session.";
 pub const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
 const EXTERNAL_UNSUPPORTED: &str = "requires an OMGUI-owned OpenCode server";
-const AUTHORIZATION: &str = "authorization";
-
-fn base64(text: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(text.len().div_ceil(3) * 4);
-    for chunk in text.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
-    }
-    out
-}
 
 fn protocol(what: &str, error: impl std::fmt::Display) -> Error {
     omgui_util_api::error::err(Errc::Protocol, format!("{what}: {error}"))
 }
 
-#[derive(Clone)]
 struct Client {
     http: reqwest::Client,
     base: String,
     directory: String,
-    authorization: Option<String>,
-    owned: bool,
+    password: Option<String>,
 }
 
 impl Client {
     fn new(base: &str, directory: &str) -> Self {
-        Client { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), directory: directory.to_owned(), authorization: None, owned: false }
-    }
-
-    fn with_password(base: &str, directory: &str, password: &str) -> Self {
-        let credentials = base64(format!("opencode:{password}").as_bytes());
-        Client { authorization: Some(format!("Basic {credentials}")), owned: true, ..Client::new(base, directory) }
+        Client { http: reqwest::Client::new(), base: base.trim_end_matches('/').to_owned(), directory: directory.to_owned(), password: None }
     }
 
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let request = self.http.request(method, format!("{}{path}", self.base)).header("x-opencode-directory", &self.directory);
-        match &self.authorization {
-            Some(value) => match reqwest::header::HeaderValue::from_str(value) {
-                Ok(mut value) => {
-                    value.set_sensitive(true);
-                    request.header(AUTHORIZATION, value)
-                }
-                Err(_) => request,
-            },
+        match &self.password {
+            Some(password) => request.basic_auth("opencode", Some(password)),
             None => request,
         }
     }
@@ -107,14 +80,11 @@ impl Client {
         if status.is_success() {
             return Ok(resp);
         }
-        if self.owned {
+        if self.password.is_some() {
             return fail(Errc::Protocol, format!("{what}: HTTP {status}"));
         }
         let body = resp.text().await.unwrap_or_default();
-        let body: String = body.lines().filter(|line| {
-            let lower = line.to_ascii_lowercase();
-            !["password", "authorization", "basic ", "bearer ", "opencode:"].iter().any(|needle| lower.contains(needle))
-        }).collect::<Vec<_>>().join("\n");
+        let body = body.lines().filter(|line| !owned::leaks(line.as_bytes(), "")).collect::<Vec<_>>().join("\n");
         fail(Errc::Protocol, format!("{what}: HTTP {status}: {body}"))
     }
 
@@ -162,7 +132,7 @@ impl OpenCodeAdapter {
         self.probe.probe(executable, HARNESS, |exe, error| format!("`{} --version` failed: {error}", exe.display())).await
     }
 
-    async fn owned(&self, config: &SessionConfig) -> Result<owned::OwnedServer> {
+    async fn owned(&self, config: &SessionConfig) -> Result<(Client, owned::OwnedServer)> {
         let Some(executable) = &self.executable else {
             return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
         };
@@ -184,45 +154,25 @@ impl OpenCodeAdapter {
 
     async fn attach(&self, config: SessionConfig, sink: Arc<dyn PatchSink>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
         refuse_sandbox_launch(HARNESS, &config)?;
-        if config.delegated_access.is_some() && self.executable.is_none() {
-            return fail(Errc::Unsupported, "this OpenCode adapter is attached to an external server and cannot isolate an interop session");
-        }
-        let interop = self.executable.is_some() && (config.delegated_access.is_some() || !config.mcp_servers.is_empty());
-        let owned = if interop { Some(self.owned(&config).await?) } else { None };
-        self.attach_with(&config, sink, owned, mapper).await
-    }
-
-    async fn attach_with(&self, config: &SessionConfig, sink: Arc<dyn PatchSink>, mut server: Option<owned::OwnedServer>, mapper: impl AsyncFnOnce(&Client, &DomWriter, &SessionConfig) -> Result<Mapper>) -> Result<Box<dyn HarnessSession>> {
-        let client = match &server {
-            Some(server) => {
-                client_health(&server.client).await.inspect_err(|_| server.kill_now())?;
-                server.client.clone()
-            }
-            None => Client::new(&self.base, &config.cwd.to_string_lossy()),
+        // The owned server guard reaps the child on any setup error or cancellation.
+        let (client, mut owned) = if config.delegated_access.is_some() || (self.executable.is_some() && !config.mcp_servers.is_empty()) {
+            let (client, server) = self.owned(&config).await?;
+            client.endpoint(Method::GET, "/global/health", None).await?;
+            (client, Some(server))
+        } else {
+            (Client::new(&self.base, &config.cwd.to_string_lossy()), None)
         };
-        let events = match client.endpoint(Method::GET, "/event", None).await {
-            Ok(events) => events,
-            Err(error) => { if let Some(server) = &server { server.kill_now(); } return Err(error); }
-        };
-        let mapper = match mapper(&client, &DomWriter::new(&*sink), config).await {
-            Ok(mapper) => mapper,
-            Err(error) => { if let Some(server) = &server { server.kill_now(); } return Err(error); }
-        };
-        if let Some(server) = &server {
-            if let Err(error) = DomWriter::new(&*sink).set(mapper.root(), mapper::X_OWNED, "true") {
-                server.kill_now();
-                return Err(error);
-            }
-            if let Err(error) = register_mcp(&server.client, &config.mcp_servers).await {
-                server.kill_now();
-                return Err(error);
-            }
-            server.set_mcp(config.mcp_servers.iter().map(|s| s.name.clone()).collect());
+        let events = client.endpoint(Method::GET, "/event", None).await?;
+        let writer = DomWriter::new(&*sink);
+        let mapper = mapper(&client, &writer, &config).await?;
+        if let Some(server) = &mut owned {
+            writer.set(mapper.root(), mapper::X_OWNED, "true")?;
+            register_mcp(&client, &config.mcp_servers).await?;
+            server.mcp = config.mcp_servers.into_iter().map(|s| s.name).collect();
         }
         let state = watch::Sender::new(mapper.state());
         let mode = Mutex::new(config.mode.unwrap_or(SessionMode::Normal));
-        let owned = server.take().map(Arc::new);
-        let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context.clone(), mode, failure: Mutex::default() });
+        let inner = Arc::new(Inner { client, sink, mapper: Mutex::new(mapper), state, context: config.context, mode, failure: Mutex::default() });
         let worker = tokio::spawn(read_events(inner.clone(), events));
         Ok(Box::new(OpenCodeSession { inner, worker, owned }))
     }
@@ -239,10 +189,6 @@ async fn register_mcp(client: &Client, servers: &[McpServerSpec]) -> Result<()> 
         client.endpoint(Method::POST, "/mcp", Some(json!({ "name": server.name, "config": config }))).await?;
     }
     Ok(())
-}
-
-async fn client_health(client: &Client) -> Result<()> {
-    client.endpoint(Method::GET, "/global/health", None).await.map(drop)
 }
 
 fn resumed(dom: &Dom) -> Result<Mapper> {
@@ -338,10 +284,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn caller_restriction(&self) -> Option<&'static str> {
-        if !self.owned_caller_qualified() {
-            return Some(RESTRICTION);
-        }
-        None
+        (!self.owned_caller_qualified()).then_some(RESTRICTION)
     }
 
     fn launch_review(&self, cwd: &Path) -> Result<Vec<LaunchReviewFile>> {
@@ -388,9 +331,7 @@ impl Adapter for OpenCodeAdapter {
     }
 
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        if dom.root().is_some_and(|root| root.attr(mapper::X_OWNED).is_some()) {
-            return fail(Errc::Unsupported, "forking an owned OpenCode session is not supported");
-        }
+        self.prepare_fork(dom)?;
         let mut mapper = resumed(dom)?;
         self.attach(config, sink, async move |client: &Client, w: &DomWriter, _: &SessionConfig| {
             let native: Json = client.json(Method::POST, &format!("/session/{}/fork", mapper.native_id()), Some(json!({}))).await?;
@@ -489,17 +430,14 @@ async fn read_events(inner: Arc<Inner>, mut events: Response) {
 }
 
 struct OpenCodeSession {
+    owned: Option<owned::OwnedServer>,
     inner: Arc<Inner>,
     worker: JoinHandle<()>,
-    owned: Option<Arc<owned::OwnedServer>>,
 }
 
 impl Drop for OpenCodeSession {
     fn drop(&mut self) {
         self.worker.abort();
-        if let Some(owned) = &self.owned {
-            owned.kill_now();
-        }
     }
 }
 
@@ -638,7 +576,7 @@ impl HarnessSession for OpenCodeSession {
         omgui_harness_runtime::publish_state(&self.inner.state, SessionState::Closed);
         self.worker.abort();
         if let Some(owned) = &self.owned {
-            owned.shutdown().await;
+            owned.shutdown(&self.inner.client).await;
         }
         Ok(())
     }

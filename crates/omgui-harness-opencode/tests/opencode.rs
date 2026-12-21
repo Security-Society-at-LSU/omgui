@@ -5,7 +5,7 @@ use axum::{Json, Router};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::{Answer, AvailabilityStatus, Prompt, SessionState};
 use omgui_core::MemorySink;
-use omgui_core_api::{ElementKind as K, attr};
+use omgui_core_api::{ElementKind as K, NodeId, attr};
 use omgui_core_api::answer;
 use omgui_harness_opencode::OpenCodeAdapter;
 use serde_json::{Value, json};
@@ -44,6 +44,17 @@ async fn serve(fake: Fake) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     (format!("http://{addr}"), tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }))
+}
+
+async fn next_decision(sink: &MemorySink, previous: Option<NodeId>) -> (NodeId, Vec<String>) {
+    loop {
+        let decision = sink.with_dom(|dom| {
+            let node = dom.iter().find(|n| n.kind == K::Decision && Some(n.id) != previous)?;
+            Some((node.id, node.attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect()))
+        });
+        if let Some(decision) = decision { return decision; }
+        tokio::task::yield_now().await;
+    }
 }
 
 #[tokio::test]
@@ -106,24 +117,13 @@ async fn a_session_prompts_answers_and_aborts_against_a_fake_server() {
     for event in events {
         events_tx.send(event.to_string()).await.unwrap();
     }
-    let decision = loop {
-        if let Some(id) = sink.with_dom(|dom| dom.iter().find(|n| n.kind == K::Decision).map(|n| n.id)) {
-            break id;
-        }
-        tokio::task::yield_now().await;
-    };
-    let opts = |id| sink.with_dom(|dom| dom.iter().find(|n| n.id == id).unwrap().attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect::<Vec<_>>());
-    assert_eq!(opts(decision), [answer::ALLOW_ONCE, answer::DENY]);
+    let (decision, options) = next_decision(&sink, None).await;
+    assert_eq!(options, [answer::ALLOW_ONCE, answer::DENY]);
     session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "me".into(), ..Answer::default() }).await.unwrap();
     assert_eq!(requests.recv().await.unwrap(), ("permission/perm_1/reply".into(), json!({"reply":"once"})));
     events_tx.send(json!({"type":"permission.asked","properties":{"id":"perm_2","sessionID":"ses_1","permission":"bash","patterns":["*"],"always":["*"]}}).to_string()).await.unwrap();
-    let decision2 = loop {
-        if let Some(id) = sink.with_dom(|dom| dom.iter().find(|n| n.kind == K::Decision && n.id != decision).map(|n| n.id)) {
-            break id;
-        }
-        tokio::task::yield_now().await;
-    };
-    assert_eq!(opts(decision2), [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
+    let (decision2, options) = next_decision(&sink, Some(decision)).await;
+    assert_eq!(options, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
     session.answer(decision2, Answer { values: vec![answer::ALLOW_SESSION.into()], by: "me".into(), ..Answer::default() }).await.unwrap();
     assert_eq!(requests.recv().await.unwrap(), ("permission/perm_2/reply".into(), json!({"reply":"always"})));
     events_tx.send(json!({"type":"session.idle","properties":{"sessionID":"ses_1"}}).to_string()).await.unwrap();
@@ -364,8 +364,11 @@ server.serve_forever()
         CandidateGuard { _profile: profile, _lock: lock }
     }
 
-    async fn candidate() -> CandidateGuard {
-        candidate_for(true).await
+    async fn owned_adapter() -> (CandidateGuard, tempfile::TempDir, OpenCodeAdapter) {
+        let guard = candidate_for(true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = OpenCodeAdapter::with_executable(fake_cli(dir.path()));
+        (guard, dir, adapter)
     }
 
     fn private_config(dir: &Path, session: &str, access: AccessLevel) -> SessionConfig {
@@ -386,10 +389,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_session_spawns_isolated_authenticated_server_and_registers_loa_after_health() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         adapter.ensure_capabilities().await;
         assert_eq!(adapter.delegation_access(), ACCESS);
         assert_eq!(adapter.interop_restriction(), None);
@@ -417,15 +417,9 @@ server.serve_forever()
         let permission: Value = serde_json::from_str(env["OPENCODE_CONFIG_CONTENT"].as_str().unwrap()).unwrap();
         let policy = permission["permission"].as_object().unwrap();
         assert_eq!(policy.keys().next().map(String::as_str), Some("*"), "restrictive wildcard comes first");
-        assert_eq!(policy["*"], json!("deny"));
-        assert_eq!(policy["edit"], json!("deny"));
-        assert_eq!(policy["write"], json!("deny"));
-        assert_eq!(policy["bash"], json!("deny"));
-        assert_eq!(policy["webfetch"], json!("deny"));
-        assert_eq!(policy["websearch"], json!("deny"));
-        assert_eq!(policy["external_directory"], json!("deny"));
-        assert_eq!(policy["mcp_*"], json!("deny"));
-        assert_eq!(policy["loa_*"], json!("deny"));
+        for key in ["*", "edit", "write", "bash", "webfetch", "websearch", "external_directory", "mcp_*", "loa_*"] {
+            assert_eq!(policy[key], json!("deny"), "{key}");
+        }
         assert_eq!(policy["read"], json!("allow"));
         assert!(env.get("OPENCODE_TEST_SECRET").is_none(), "session env is not passed through");
         assert!(env.get("XDG_CONFIG_HOME").is_some());
@@ -444,10 +438,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn concurrent_owned_sessions_in_one_directory_get_distinct_servers_and_credentials() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         let a = adapter.start(private_config(dir.path(), "a", AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap();
         let b = adapter.start(private_config(dir.path(), "b", AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap();
         assert!(wait_for(|| entries(dir.path()).iter().filter(|e| e["event"] == "start").count() == 2));
@@ -464,10 +455,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn closing_an_owned_session_kills_its_server_and_removes_private_state() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         let sink = Arc::new(MemorySink::new());
         let config = private_config(dir.path(), "close", AccessLevel::Ask);
         let private = config.private_dir.clone().unwrap();
@@ -486,10 +474,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn resume_starts_a_fresh_server_with_fresh_credentials() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         let sink = Arc::new(MemorySink::new());
         let mut config = private_config(dir.path(), "resume", AccessLevel::Ask);
         config.mcp_servers = mcp_loa();
@@ -516,19 +501,12 @@ server.serve_forever()
 
     #[tokio::test]
     async fn delegated_permission_asked_answers_without_always_below_full() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         let sink = Arc::new(MemorySink::new());
         let config = private_config(dir.path(), "perm", AccessLevel::Edits);
         let session = adapter.start(config, sink.clone()).await.unwrap();
         session.send(Prompt { text: "run".into(), ..Prompt::default() }).await.unwrap();
-        let decision = loop {
-            if let Some(id) = sink.with_dom(|dom| dom.iter().find(|n| n.kind == K::Decision).map(|n| n.id)) { break id; }
-            tokio::task::yield_now().await;
-        };
-        let options: Vec<_> = sink.with_dom(|dom| dom.iter().find(|n| n.id == decision).unwrap().attr(attr::OPTIONS).unwrap().str_items().map(str::to_owned).collect());
+        let (decision, options) = next_decision(&sink, None).await;
         assert_eq!(options, [answer::ALLOW_ONCE, answer::DENY], "always is not offered to delegated sessions below Full");
         let err = session.answer(decision, Answer { values: vec![answer::ALLOW_SESSION.into()], by: "me".into(), ..Answer::default() }).await.unwrap_err();
         assert_eq!(err.code, omgui_util_api::error::Errc::InvalidArgument);
@@ -596,7 +574,7 @@ server.serve_forever()
         const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
         let dir = tempfile::tempdir().unwrap();
         {
-            let _guard = candidate().await;
+            let _guard = candidate_for(true).await;
             let adapter = OpenCodeAdapter::with_executable(fake_cli(dir.path()));
             adapter.ensure_capabilities().await;
             let support = adapter.delegation_support();
@@ -624,8 +602,7 @@ server.serve_forever()
     async fn unverified_owned_delegation_requires_opt_in_and_matching_caveat() {
         let _lock = CANDIDATE_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let adapter = OpenCodeAdapter::with_executable(fake_cli(dir.path()));
         let mut config = private_config(dir.path(), "unverified", AccessLevel::ReadOnly);
         let err = adapter.start(config.clone(), Arc::new(MemorySink::new())).await.err().unwrap();
         assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
@@ -639,7 +616,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn cold_owned_target_is_discoverable_without_external_server() {
-        let _guard = candidate().await;
+        let _guard = candidate_for(true).await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
@@ -680,7 +657,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn failed_probe_clears_cached_qualification_and_launch_uses_launch_time_probe() {
-        let _guard = candidate().await;
+        let _guard = candidate_for(true).await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli(dir.path());
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -696,10 +673,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_launch_rejects_a_server_that_accepts_unauthenticated_requests() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         std::fs::write(dir.path().join("no_auth"), "").unwrap();
         let config = private_config(dir.path(), "noauth", AccessLevel::ReadOnly);
         let private = config.private_dir.clone().unwrap();
@@ -718,7 +692,7 @@ server.serve_forever()
     #[tokio::test]
     async fn versions_without_startup_isolation_are_unsupported_targets() {
         use omgui_harness_runtime::LevelStatus;
-        let _guard = candidate().await;
+        let _guard = candidate_for(true).await;
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli_reporting(dir.path(), "1.19.5");
         let adapter = OpenCodeAdapter::with_executable(&exe);
@@ -768,10 +742,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_launch_refuses_workspace_startup_files() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         adapter.ensure_capabilities().await;
         let files = adapter.launch_review(dir.path()).unwrap();
         assert!(files.is_empty());
@@ -784,10 +755,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn cancelled_shutdown_and_startup_still_reap_process_and_transient_state() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         adapter.ensure_capabilities().await;
         let mut config = private_config(dir.path(), "cancel", AccessLevel::Ask);
         config.mcp_servers = mcp_loa();
@@ -812,10 +780,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_caller_persists_state_for_resume_and_rejects_fork() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         let sink = Arc::new(MemorySink::new());
         let config = SessionConfig {
             session_id: "caller-resume".into(), cwd: dir.path().into(), mcp_servers: mcp_loa(),
@@ -844,7 +809,7 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_startup_failures_are_content_free_and_clean_private_state() {
-        let _guard = candidate().await;
+        let _guard = candidate_for(true).await;
         for (mode, expected) in [
             ("bad_url", "OpenCode printed an unexpected server address"),
             ("exit_early", "OpenCode exited before it was listening"),
@@ -867,14 +832,14 @@ server.serve_forever()
 
     #[tokio::test]
     async fn owned_response_errors_do_not_echo_server_text() {
-        let _guard = candidate().await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli(dir.path());
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (_guard, dir, adapter) = owned_adapter().await;
         std::fs::write(dir.path().join("error_body"), "").unwrap();
         let err = adapter.start(private_config(dir.path(), "errbody", AccessLevel::ReadOnly), Arc::new(MemorySink::new())).await.err().unwrap();
         assert_eq!(err.code, omgui_util_api::error::Errc::Protocol);
         assert_eq!(err.message, "GET /global/health: HTTP 500 Internal Server Error", "owned errors omit the response body");
+        let root = dir.path().join("private-errbody").join("opencode");
+        assert!(root.join("data").exists(), "authenticated store survives a health error");
+        assert!(!root.join("tmp").exists(), "failed attachment removes transient state");
     }
 
     #[tokio::test]
