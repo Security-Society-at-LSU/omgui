@@ -4021,6 +4021,7 @@ dependencies = [
  "omgui-workload",
  "rusqlite",
  "schemars",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",

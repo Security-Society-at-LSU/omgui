@@ -2,6 +2,7 @@
 use tokio::process::Command;
 use super::*;
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt as _;
 #[cfg(windows)]
@@ -19,6 +20,24 @@ impl Inbound for TestInbound {
     async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
 }
 
+fn failed_process(code: u8, stderr: &str) -> Exit {
+    #[cfg(unix)]
+    let status = ExitStatus::from_raw(i32::from(code) << 8);
+    #[cfg(windows)]
+    let status = ExitStatus::from_raw(u32::from(code));
+    Exit { status: Some(status), stderr: stderr.into(), stream_failure: None, cause: ExitCause::Other }
+}
+
+fn assert_exit(expected: &Exit, error: RpcError) {
+    let RpcError::Exited { status, stderr, stream_failure, cause } = error else {
+        panic!("expected an exit error, got {error:?}");
+    };
+    assert_eq!(status, expected.status);
+    assert_eq!(stderr, expected.stderr);
+    assert_eq!(stream_failure, expected.stream_failure);
+    assert_eq!(cause, expected.cause);
+}
+
 #[test]
 fn failed_writes_release_output_before_reporting_exit() {
     #[derive(Default)]
@@ -30,19 +49,7 @@ fn failed_writes_release_output_before_reporting_exit() {
         }
     }
 
-    #[cfg(unix)]
-    let status = ExitStatus::from_raw(1 << 8);
-    #[cfg(windows)]
-    let status = ExitStatus::from_raw(1);
-    let exit = Arc::new(Exit { status: Some(status), stderr: "test process failed".to_owned(), stream_failure: None, cause: ExitCause::Other });
-    let assert_exit = |error| match error {
-        RpcError::Exited { status, stderr, .. } => {
-            assert_eq!(status, exit.status);
-            assert_eq!(stderr, exit.stderr);
-        }
-        other => panic!("expected an exit error, got {other:?}"),
-    };
-
+    let exit = Arc::new(failed_process(1, "test process failed"));
     for sender_present in [false, true] {
         let (core, frames) = Core::channel(FRAMING);
         let mut pending = std::pin::pin!(core.begin_request_as(json!("pending"), "test", Json::Null).unwrap());
@@ -62,13 +69,13 @@ fn failed_writes_release_output_before_reporting_exit() {
             std::thread::scope(|scope| scope.spawn(|| core.exited(&exit)).join().unwrap());
             Err(core.gone())
         });
-        assert_exit(failed_write.unwrap_err());
+        assert_exit(&exit, failed_write.unwrap_err());
         assert!(wake.0.load(Ordering::Relaxed), "exit did not wake the pending request");
         let Poll::Ready(result) = pending.as_mut().poll(&mut cx) else {
             panic!("request was still pending after exit");
         };
-        assert_exit(result.unwrap_err());
-        assert_exit(core.send(&Json::Null, true).unwrap_err());
+        assert_exit(&exit, result.unwrap_err());
+        assert_exit(&exit, core.send(&Json::Null, true).unwrap_err());
     }
 }
 
@@ -216,8 +223,6 @@ async fn numeric_and_string_host_call_ids_can_reply_independently() {
 
 #[tokio::test]
 async fn transport_exit_releases_a_pending_stdin_write() {
-    use tokio::io::AsyncReadExt;
-
     let (mut input, mut peer) = tokio::io::duplex(1);
     let writer = async move { let _ = input.write_all(b"ok").await; };
     let core = Core { framing: FRAMING, out: Mutex::default(), state: Mutex::default() };
@@ -297,20 +302,7 @@ async fn check_paused_reply(cancel: Option<&[u8]>) {
 
 #[tokio::test]
 async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
-    use tokio::io::AsyncReadExt;
-
-    #[cfg(unix)]
-    let status = ExitStatus::from_raw(7 << 8);
-    #[cfg(windows)]
-    let status = ExitStatus::from_raw(7);
-    let assert_diagnostic = |err| match err {
-        RpcError::Exited { status: received, stderr, .. } => {
-            assert_eq!(received, Some(status));
-            assert_eq!(stderr, "final stderr");
-        }
-        other => panic!("expected exit diagnostics, got {other:?}"),
-    };
-
+    let exit = failed_process(7, "final stderr");
     tokio::time::timeout(Duration::from_secs(3), async {
         let (core, mut lines) = Core::channel(FRAMING);
         let (mut stdin, mut peer) = tokio::io::duplex(1);
@@ -336,7 +328,7 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
         assert_eq!(first, *b"0");
-        exiting.send(status).unwrap();
+        exiting.send(exit.status.unwrap()).unwrap();
         drain_started.await.unwrap();
         assert_eq!(peer.read(&mut first).await.unwrap(), 0, "stdin must already be closed during stderr drain");
 
@@ -344,31 +336,33 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
             .expect("a request during stderr drain should wait for the diagnostic"));
         assert!(overlap.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         release.send(()).unwrap();
-        assert_diagnostic(overlap.await.unwrap_err());
+        assert_exit(&exit, overlap.await.unwrap_err());
         transport.await.unwrap();
-        assert_diagnostic(core.begin_request_as(json!(2), "test", Json::Null).err().expect("request after exit"));
+        assert_exit(&exit, core.begin_request_as(json!(2), "test", Json::Null).err().expect("request after exit"));
     }).await.expect("transport should close stdin and finish diagnostics");
+}
+
+#[cfg(unix)]
+async fn failed_request(script: &str) -> (RpcError, String) {
+    let rpc = shell(script, TestInbound);
+    let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
+        .await.expect("a pending command must receive the exit diagnostic").unwrap_err();
+    (error, rpc.disconnect_reason().unwrap())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn losing_stdout_rejects_pending_commands_even_when_the_process_keeps_running() {
-    let rpc = shell("read -r frame; exec 1>&-; read -r another", TestInbound);
-    let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
-        .await.expect("a pending command must not hang after stdout closes").unwrap_err();
+    let (error, reason) = failed_request("read -r frame; exec 1>&-; read -r another").await;
     assert!(matches!(&error, RpcError::Exited { stream_failure: Some(cause), cause: ExitCause::StreamCleanup, .. } if cause == "the harness output stream closed"));
-    let reason = rpc.disconnect_reason().unwrap();
     assert!(reason.contains("OMGUI stopped") && !reason.contains("oomd"), "{reason}");
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn sigkill_without_a_managed_group_stays_unknown_even_with_suggestive_stderr() {
-    let rpc = shell("read -r frame; echo 'systemd-oomd: private detail' >&2; kill -KILL $$", TestInbound);
-    let error = tokio::time::timeout(Duration::from_secs(3), rpc.request_as(json!(1), "test", Json::Null))
-        .await.expect("a pending command must receive the SIGKILL diagnostic").unwrap_err();
+    let (error, reason) = failed_request("read -r frame; echo 'systemd-oomd: private detail' >&2; kill -KILL $$").await;
     assert!(matches!(error, RpcError::Exited { cause: ExitCause::UnknownKill, .. }));
-    let reason = rpc.disconnect_reason().unwrap();
     assert!(reason.contains("SIGKILL") && reason.contains("unknown source") && !reason.contains("oomd"), "{reason}");
     let startup = startup_error("omp", "ready", error);
     assert!(startup.message.contains("unknown source") && !startup.message.contains("private detail"));

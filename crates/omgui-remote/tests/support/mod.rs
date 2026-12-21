@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
@@ -23,19 +24,16 @@ pub enum Node {
 }
 
 #[derive(Deserialize)]
-struct Started {
-    port: u16,
-    known_line: String,
-    authorized: String,
+pub struct Started {
+    pub port: u16,
+    pub known_line: String,
+    pub authorized: String,
     agent: String,
 }
 
 pub struct TestServer {
-    pub port: u16,
-    pub known_line: String,
+    pub started: Started,
     root: PathBuf,
-    authorized: String,
-    agent: String,
     _child: Child,
 }
 
@@ -62,21 +60,17 @@ impl TestServer {
         let mut line = String::new();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         stdout.read_line(&mut line).await.unwrap();
-        let Started {
-            port,
-            known_line,
-            authorized,
-            agent,
-        } = serde_json::from_str(&line)
+        let started = serde_json::from_str(&line)
             .expect("SSH fixture did not start. Build netd with -tags omgui_netd_test");
-        Self {
-            port,
-            known_line,
-            root,
-            authorized,
-            agent,
-            _child: child,
-        }
+        Self { started, root, _child: child }
+    }
+
+    pub async fn wait_for(&self, prefix: &str, value: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.seen(prefix).iter().any(|item| item == value) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("SSH fixture did not receive {prefix} {value}"));
     }
 
     pub fn local(&self, path: &str) -> PathBuf {
@@ -116,7 +110,6 @@ impl TestServer {
 
 pub struct Rig {
     pub dir: tempfile::TempDir,
-    pub agent: String,
     pub server: TestServer,
     pub known_hosts: PathBuf,
     pub asked: Arc<Mutex<Vec<Prompt>>>,
@@ -161,38 +154,30 @@ impl Rig {
         entry: RemoteHost,
         known: Option<&str>,
         accept_keys: bool,
-        mut approvals: Vec<Approval>,
+        approvals: Vec<Approval>,
         in_place: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = TestServer::start_mode("", dir.path().join("box"), in_place).await;
-        let socket = PathBuf::from(&server.agent);
+        let socket = PathBuf::from(&server.started.agent);
         let known_hosts = dir.path().join("known_hosts");
-        std::fs::write(&known_hosts, known.unwrap_or(&server.known_line)).unwrap();
-        let (queue, asked) = (
-            Arc::new(PromptQueue::new()),
-            Arc::new(Mutex::new(Vec::new())),
-        );
-        let (answering, log) = (queue.clone(), asked.clone());
+        std::fs::write(&known_hosts, known.unwrap_or(&server.started.known_line)).unwrap();
+        let queue = Arc::new(PromptQueue::new());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut changes = queue.subscribe();
+        let (answering, log) = (Arc::downgrade(&queue), asked.clone());
         tokio::spawn(async move {
-            let mut changes = answering.subscribe();
-            loop {
-                for view in answering.pending() {
-                    log.lock().unwrap().push(view.prompt.clone());
-                    match view.prompt {
-                        Prompt::HostKey(_) => answering.answer(view.id, accept_keys),
-                        Prompt::Approval(_) => answering.answer(
-                            view.id,
-                            if approvals.is_empty() {
-                                Approval::Deny { reason: None }
-                            } else {
-                                approvals.remove(0)
-                            },
-                        ),
-                    };
-                }
-                if changes.changed().await.is_err() {
-                    return;
+            let mut approvals = approvals.into_iter();
+            while changes.changed().await.is_ok() {
+                let Some(queue) = answering.upgrade() else { break };
+                for view in queue.pending() {
+                    let host_key = matches!(view.prompt, Prompt::HostKey(_));
+                    log.lock().unwrap().push(view.prompt);
+                    if host_key {
+                        queue.answer(view.id, accept_keys);
+                    } else {
+                        queue.answer(view.id, approvals.next().unwrap_or(Approval::Deny { reason: None }));
+                    }
                 }
             }
         });
@@ -206,14 +191,12 @@ impl Rig {
         }));
         service.hosts().replace_all([Host {
             name: "box".into(),
-            target: endpoint(server.port),
+            target: endpoint(server.started.port),
             jumps: Vec::new(),
             entry,
         }]);
-        let agent = server.authorized.clone();
         Self {
             dir,
-            agent,
             server,
             known_hosts,
             asked,
@@ -228,21 +211,9 @@ impl Rig {
         tool: &str,
         args: serde_json::Value,
     ) -> Result<String, String> {
-        match call(
-            &self.tools,
-            CallCtx {
-                session_id: session.into(),
-                ..Default::default()
-            },
-            tool,
-            args,
-        )
-        .await
-        {
-            Ok(out) if !out.is_error => Ok(out.joined_text()),
-            Ok(out) => Err(out.joined_text()),
-            Err(e) => Err(e.message),
-        }
+        let ctx = CallCtx { session_id: session.into(), ..Default::default() };
+        let out = call(&self.tools, ctx, tool, args).await.map_err(|e| e.message)?;
+        if out.is_error { Err(out.joined_text()) } else { Ok(out.joined_text()) }
     }
 
     pub fn last(&self) -> AuditRecord {

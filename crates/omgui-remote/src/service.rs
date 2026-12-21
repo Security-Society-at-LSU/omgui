@@ -177,22 +177,28 @@ impl RemoteService {
         *self.peer_authority.locked() = Some(Arc::new(check));
     }
 
-    fn peer_allows(&self, session_id: &str, host: &str, action: Action) -> Result<()> {
+    fn check_peer_access(
+        &self,
+        session_id: &str,
+        host: &str,
+        action: Action,
+        path: Option<&str>,
+        approved: Option<&Arc<Host>>,
+    ) -> Result<Vec<String>> {
+        let current = self.host(host)?;
+        if approved.is_some_and(|grant| !Arc::ptr_eq(&current, grant)) {
+            return fail(Errc::Rejected, format!("host `{host}` changed while approval was pending; ask again"));
+        }
+        current.entry.check_action(action)?;
+        let prefixes = match path {
+            Some(path) => current.entry.check_path(&normalize(path)?)?,
+            None => Vec::new(),
+        };
         let check = self.peer_authority.locked().clone();
         if let Some(check) = check && !check(session_id, host, ssh_action(action)) {
-            return omgui_util_api::error::fail(Errc::PermissionDenied, format!("the peer driving this session has no live SSH grant for `{host}`"));
+            return fail(Errc::PermissionDenied, format!("the peer driving this session has no live SSH grant for `{host}`"));
         }
-        Ok(())
-    }
-
-    fn check_peer_access(&self, session_id: &str, host: &str, action: Action, path: Option<&str>) -> Result<Arc<Host>> {
-        let current = self.host(host)?;
-        current.entry.check_action(action)?;
-        if let Some(path) = path {
-            current.entry.check_path(&normalize(path)?)?;
-        }
-        self.peer_allows(session_id, &current.name, action)?;
-        Ok(current)
+        Ok(prefixes)
     }
 
     pub fn hosts(&self) -> &HostRegistry {
@@ -253,18 +259,6 @@ impl RemoteService {
         }
     }
 
-    fn approved_host(&self, approved: &Arc<Host>, action: Action, path: Option<&str>) -> Result<Arc<Host>> {
-        let current = self.host(&approved.name)?;
-        if !Arc::ptr_eq(&current, approved) {
-            return fail(Errc::Rejected, format!("host `{}` changed while approval was pending; ask again", approved.name));
-        }
-        current.entry.check_action(action)?;
-        if let Some(path) = path {
-            current.entry.check_path(&normalize(path)?)?;
-        }
-        Ok(current)
-    }
-
     async fn bash(&self, session_id: &str, args: &BashArgs, cancel: &CancellationToken) -> Result<ExecOutput> {
         let command = match &args.cwd {
             Some(cwd) => format!("cd {} && {}", shell_quote(cwd), args.command),
@@ -296,7 +290,8 @@ impl RemoteService {
         if let Some(cwd) = args.cwd.as_deref() {
             host.entry.check_path(&normalize(cwd)?)?;
         }
-        self.check_peer_access(session_id, &host.name, Action::Command, args.cwd.as_deref())?;
+        let check_access = |approved: Option<&Arc<Host>>| self.check_peer_access(session_id, &host.name, Action::Command, args.cwd.as_deref(), approved);
+        check_access(None)?;
         let secs = args.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, MAX_TIMEOUT_SECS);
         let detail = match &args.cwd {
             Some(cwd) => format!("in {cwd}, timeout {secs}s"),
@@ -305,21 +300,17 @@ impl RemoteService {
         let session = tokio::select! {
             r = async {
                 self.approve(session_id, &host, Action::Command, &args.command, detail).await?;
-                let host = self.approved_host(&host, Action::Command, args.cwd.as_deref())?;
-                self.check_peer_access(session_id, &host.name, Action::Command, args.cwd.as_deref())?;
+                check_access(Some(&host))?;
                 self.connector.session(&host).await
             } => r?,
             () = cancel.cancelled() => return Err(cancelled()),
         };
-        let current = self.check_peer_access(session_id, &host.name, Action::Command, args.cwd.as_deref())?;
-        if let Some(cwd) = args.cwd.as_deref() {
-            let prefixes = current.entry.check_path(&normalize(cwd)?)?;
-            if !prefixes.iter().any(|p| p == "/") {
-                real_target(&current, &session, cwd, false, &prefixes, &mut String::new()).await?;
-            }
+        let prefixes = check_access(None)?;
+        if let Some(cwd) = args.cwd.as_deref() && !prefixes.iter().any(|p| p == "/") {
+            real_target(&host, &session, cwd, false, &prefixes, &mut String::new()).await?;
         }
         let output = session.exec(command, secs, cancel).await?;
-        self.check_peer_access(session_id, &host.name, Action::Command, args.cwd.as_deref())?;
+        check_access(None)?;
         Ok(output)
     }
 
@@ -365,16 +356,14 @@ impl RemoteService {
             FileOp::Edit { old, .. } if old.is_empty() => return fail(Errc::InvalidArgument, "edit needs a non-empty `old` string"),
             _ => {}
         }
-        let check_access = || self.check_peer_access(session_id, &host.name, action, Some(&requested));
-        check_access()?;
+        let check_access = |approved: Option<&Arc<Host>>| self.check_peer_access(session_id, &host.name, action, Some(&requested), approved);
+        check_access(None)?;
         let sftp = self.connector.session(&host).await?;
-        let current = check_access()?;
-        let prefixes = current.entry.check_path(&requested)?;
-        let path = real_target(&current, &sftp, &requested, matches!(op, FileOp::Write(_)), &prefixes, target).await?;
+        let prefixes = check_access(None)?;
+        let path = real_target(&host, &sftp, &requested, matches!(op, FileOp::Write(_)), &prefixes, target).await?;
         let write = async |bytes: &[u8], detail: String| {
             self.approve(session_id, &host, action, &path, detail).await?;
-            self.approved_host(&host, action, Some(&requested))?;
-            check_access()?;
+            check_access(Some(&host))?;
             sftp.write(&path, bytes).await
         };
         let output = match op {
@@ -407,7 +396,7 @@ impl RemoteService {
                 FileOutput::Edit { bytes: edited.len() as u64, path, mode }
             }
         };
-        check_access()?;
+        check_access(None)?;
         Ok(output)
     }
 }
@@ -502,46 +491,62 @@ mod tests {
         }
     }
 
-    fn service() -> Arc<RemoteService> {
-        let service = Arc::new(RemoteService::new(
+    fn service() -> RemoteService {
+        let service = RemoteService::new(
             Audit::memory(),
             Arc::new(PromptQueue::new()),
             RemoteServiceConfig { known_hosts: Vec::new(), known_hosts_write: std::path::PathBuf::from("known_hosts"), agent: None },
             || omgui_trust::NodeIdentity::generate().map(|id| Arc::new(id) as _),
-        ));
+        );
         service.hosts().replace_all([host(entry())]);
         service
     }
 
     #[test]
     fn advertised_tools_match_the_registered_commands() {
-        let registered = tools(service());
+        let registered = tools(Arc::new(service()));
         assert!(registered.iter().map(|t| (t.name.as_str(), t.description.as_str())).eq(TOOL_DESCRIPTIONS));
     }
 
-    async fn approval_id(prompts: &PromptQueue) -> u64 {
-        for _ in 0..200 {
-            if let Some(view) = prompts.pending().into_iter().find(|view| matches!(&view.prompt, Prompt::Approval(_))) {
-                return view.id;
+    async fn answer<T>(service: &RemoteService, work: impl Future<Output = T>, change: impl FnOnce(&HostRegistry), reply: Approval) -> T {
+        let mut changes = service.prompts.subscribe();
+        let approve = async {
+            loop {
+                changes.changed().await.unwrap();
+                if let Some(view) = service.prompts.pending().into_iter().find(|v| matches!(v.prompt, Prompt::Approval(_))) {
+                    change(service.hosts());
+                    assert!(service.prompts.answer(view.id, reply));
+                    return;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("no approval prompt appeared");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(work, approve).0 })
+            .await.expect("a new host must ask again")
     }
 
     fn bash(host: &str) -> BashArgs {
         BashArgs { host: host.to_owned(), command: "true".into(), cwd: None, timeout_secs: Some(5) }
     }
 
-    async fn answer_command(service: &Arc<RemoteService>, host: Arc<Host>, answer: Approval) -> Result<()> {
-        let task = tokio::spawn({
-            let service = Arc::clone(service);
-            async move { service.approve("s", &host, Action::Command, "true", String::new()).await }
-        });
-        let id = tokio::time::timeout(Duration::from_secs(5), approval_id(&service.prompts))
-            .await.expect("a new host must ask again");
-        assert!(service.prompts.answer(id, answer));
-        task.await.unwrap()
+    async fn answer_command(service: &RemoteService, host: Arc<Host>, reply: Approval) -> Result<()> {
+        let command = service.approve("s", &host, Action::Command, "true", String::new());
+        answer(service, command, |_| {}, reply).await
+    }
+
+    #[test]
+    fn dropping_an_unanswered_command_withdraws_its_prompt() {
+        let service = service();
+        let host = service.host("build").unwrap();
+        let mut pending = Box::pin(service.approve("s", &host, Action::Command, "true", String::new()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        let id = service.prompts.pending()[0].id;
+        assert!(!service.prompts.answer(id, true));
+        let changes = service.prompts.subscribe();
+        drop(pending);
+        assert!(changes.has_changed().unwrap());
+        assert!(service.prompts.pending().is_empty());
+        assert!(!service.prompts.answer(id, Approval::AllowSession));
     }
 
     #[tokio::test]
@@ -577,15 +582,11 @@ mod tests {
         assert!(answer_command(&service, readded, deny).await.is_err());
     }
 
-    async fn change_during_command(service: &Arc<RemoteService>, change: impl FnOnce(&HostRegistry), answer: Approval) -> Error {
-        let task = tokio::spawn({
-            let service = Arc::clone(service);
-            async move { service.bash("s", &bash("build"), &CancellationToken::new()).await }
-        });
-        let id = approval_id(&service.prompts).await;
-        change(service.hosts());
-        assert!(service.prompts.answer(id, answer));
-        task.await.unwrap().expect_err("a stale grant must be refused before connecting")
+    async fn change_during_command(service: &RemoteService, change: impl FnOnce(&HostRegistry), reply: Approval) -> Error {
+        let args = bash("build");
+        let cancel = CancellationToken::new();
+        let command = service.bash("s", &args, &cancel);
+        answer(service, command, change, reply).await.expect_err("a stale grant must be refused before connecting")
     }
 
     #[tokio::test]
@@ -646,38 +647,41 @@ mod tests {
         remote.set_peer_authority(move |session, host, action| {
             permit.load(Ordering::SeqCst) && session == "s" && host == "build" && action == SshAction::Read
         });
+        let permitted = |session: &str, host: &str, action, path: Option<&str>| {
+            remote.check_peer_access(session, host, action, path, None)
+        };
         let mut restricted = entry();
         restricted.allowed_paths = vec!["/srv".into()];
         restricted.read_only = true;
         restricted.commands = false;
         remote.hosts().replace_all([host(restricted.clone())]);
-        remote.check_peer_access("s", "build", Action::Read, Some("/srv/x")).unwrap();
-        remote.check_peer_access("s", "build", Action::List, Some("/srv")).unwrap();
-        assert!(remote.check_peer_access("s", "build", Action::Read, Some("/etc/x")).is_err());
-        assert!(remote.check_peer_access("s", "build", Action::Write, Some("/srv/x")).is_err());
-        assert!(remote.check_peer_access("s", "build", Action::Command, None).is_err());
-        assert!(remote.check_peer_access("other", "build", Action::Read, Some("/srv/x")).is_err());
-        assert!(remote.check_peer_access("s", "other", Action::Read, None).is_err());
+        permitted("s", "build", Action::Read, Some("/srv/x")).unwrap();
+        permitted("s", "build", Action::List, Some("/srv")).unwrap();
+        assert!(permitted("s", "build", Action::Read, Some("/etc/x")).is_err());
+        assert!(permitted("s", "build", Action::Write, Some("/srv/x")).is_err());
+        assert!(permitted("s", "build", Action::Command, None).is_err());
+        assert!(permitted("other", "build", Action::Read, Some("/srv/x")).is_err());
+        assert!(permitted("s", "other", Action::Read, None).is_err());
 
         let mut open = restricted;
         open.read_only = false;
         open.commands = true;
         remote.hosts().replace_all([host(open)]);
-        assert!(remote.check_peer_access("s", "build", Action::Write, Some("/srv/x")).is_err(), "the grant must match the action");
+        assert!(permitted("s", "build", Action::Write, Some("/srv/x")).is_err(), "the grant must match the action");
         let mut retargeted = entry();
         retargeted.allowed_paths = vec!["/other".into()];
         retargeted.commands = true;
         remote.hosts().replace_all([host(retargeted)]);
-        assert!(remote.check_peer_access("s", "build", Action::Read, Some("/srv/x")).is_err(), "current host paths apply");
+        assert!(permitted("s", "build", Action::Read, Some("/srv/x")).is_err(), "current host paths apply");
 
         allowed.store(false, Ordering::SeqCst);
-        assert!(remote.check_peer_access("s", "build", Action::Read, None).is_err(), "a revoked grant stops access");
+        assert!(permitted("s", "build", Action::Read, None).is_err(), "a revoked grant stops access");
 
         let local = service();
         let mut open = entry();
         open.allowed_paths = vec!["/srv".into()];
         local.hosts().replace_all([host(open)]);
-        local.check_peer_access("local", "build", Action::Command, Some("/srv/x")).unwrap();
+        local.check_peer_access("local", "build", Action::Command, Some("/srv/x"), None).unwrap();
     }
 
     #[tokio::test]
@@ -687,13 +691,11 @@ mod tests {
         let mut open = entry();
         open.allowed_paths = vec!["/srv".into()];
         service.hosts().replace_all([host(open)]);
-        let mut target = String::new();
-        let error = service.file_inner("s", "build", "/srv/x", &FileOp::Read, Action::Read, &mut target).await.expect_err("read needs a grant");
-        assert_eq!(error.code, Errc::PermissionDenied);
-        assert!(error.message.contains("live SSH grant"), "unexpected error: {}", error.message);
-        let error = service.file_inner("s", "build", "/srv/x", &FileOp::Write(b"x".to_vec()), Action::Write, &mut target).await.expect_err("write needs a grant");
-        assert_eq!(error.code, Errc::PermissionDenied);
-        assert!(error.message.contains("live SSH grant"), "unexpected error: {}", error.message);
+        for (op, action) in [(FileOp::Read, Action::Read), (FileOp::Write(b"x".to_vec()), Action::Write)] {
+            let error = service.file_inner("s", "build", "/srv/x", &op, action, &mut String::new()).await.expect_err("file access needs a grant");
+            assert_eq!(error.code, Errc::PermissionDenied);
+            assert!(error.message.contains("live SSH grant"), "unexpected error: {}", error.message);
+        }
         assert!(service.prompts.pending().is_empty(), "writes must not ask for approval without a grant");
     }
 }

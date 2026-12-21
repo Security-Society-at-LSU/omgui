@@ -84,16 +84,6 @@ pub struct PromptQueue {
     changed: watch::Sender<u64>,
 }
 
-struct Parked<'a>(&'a PromptQueue, u64);
-
-impl Drop for Parked<'_> {
-    fn drop(&mut self) {
-        if self.0.queue.locked().pending.remove(&self.1).is_some() {
-            self.0.bump();
-        }
-    }
-}
-
 impl PromptQueue {
     pub fn new() -> Self {
         Self::default()
@@ -113,7 +103,11 @@ impl PromptQueue {
             id
         };
         self.bump();
-        let _parked = Parked(self, id);
+        let _parked = scopeguard::guard(id, |id| {
+            if self.queue.locked().pending.remove(&id).is_some() {
+                self.bump();
+            }
+        });
         rx.await.ok()
     }
 

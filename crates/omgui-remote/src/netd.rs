@@ -45,17 +45,6 @@ struct Prompt {
 
 type Connections = Mutex<HashMap<String, CancellationToken>>;
 
-struct PendingConnection<'a> {
-    connections: &'a Connections,
-    operation: String,
-}
-
-impl Drop for PendingConnection<'_> {
-    fn drop(&mut self) {
-        self.connections.locked().remove(&self.operation);
-    }
-}
-
 pub(crate) enum Signer {
     Shared(Arc<dyn TlsVerifySigner>),
     Standalone(LazyLock<Result<Arc<dyn TlsVerifySigner>>>),
@@ -138,13 +127,15 @@ impl Connector {
         }).collect::<Vec<_>>();
         let netd = self.client().await?;
         let operation = omgui_id::random_hex(16);
-        let _pending = PendingConnection { connections: &self.connections, operation: operation.clone() };
-        let params = json!({"host": host.name, "hops": hops, "known_hosts": self.config.known_hosts, "known_hosts_write": self.config.known_hosts_write, "operation": operation});
+        let pending = scopeguard::guard(operation, |id| {
+            self.connections.locked().remove(&id);
+        });
+        let params = json!({"host": host.name, "hops": hops, "known_hosts": self.config.known_hosts, "known_hosts_write": self.config.known_hosts_write, "operation": pending.as_str()});
         let client = netd.clone();
         let id = omgui_task::detached(|cancel| {
-            self.connections.locked().insert(operation.clone(), cancel.clone());
+            self.connections.locked().insert(pending.to_string(), cancel.clone());
             async move {
-                cancellable_call(&client, "ssh.connect", "ssh.cancel_connect", &params, &operation, &cancel).await
+                cancellable_call(&client, "ssh.connect", "ssh.cancel_connect", &params, &cancel).await
             }
         }).await?;
         Ok(Session {
@@ -210,15 +201,7 @@ impl Session {
     ) -> Result<ExecOutput> {
         let operation = omgui_id::random_hex(16);
         let params = json!({"session": self.id, "command": command, "timeout_secs": timeout_secs, "operation": operation});
-        cancellable_call(
-            &self.netd,
-            "ssh.exec",
-            "ssh.cancel_exec",
-            &params,
-            &operation,
-            cancel,
-        )
-        .await
+        cancellable_call(&self.netd, "ssh.exec", "ssh.cancel_exec", &params, cancel).await
     }
 
     pub(crate) async fn open_shell(self, cols: u16, rows: u16) -> Result<Shell> {
@@ -257,31 +240,25 @@ async fn cancellable_call<T: DeserializeOwned>(
     method: &str,
     cancel_method: &str,
     params: &Value,
-    operation: &str,
     cancel: &CancellationToken,
 ) -> Result<T> {
     if cancel.is_cancelled() {
         return Err(omgui_util_api::error::err(Errc::Cancelled, "SSH operation was cancelled"));
     }
-    let run = client.call(method, params);
-    tokio::pin!(run);
+    let mut run = std::pin::pin!(client.call(method, params));
+    let stop = async {
+        cancel.cancelled().await;
+        let request = json!({"operation": params["operation"]});
+        while !client.call::<_, bool>(cancel_method, &request).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, Error>(())
+    };
     tokio::select! {
         result = &mut run => return result,
-        () = cancel.cancelled() => {}
+        stopped = stop => stopped?,
     }
-    let params = json!({"operation": operation});
-    loop {
-        tokio::select! {
-            result = &mut run => return result,
-            found = client.call::<_, bool>(cancel_method, &params) => {
-                if found? { return run.await; }
-            }
-        }
-        tokio::select! {
-            result = &mut run => return result,
-            () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-        }
-    }
+    run.await
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -360,47 +337,32 @@ impl ShellReader {
         if let Some(closed) = &self.closed {
             return closed.clone();
         }
-        let result = self
-            .next_frame()
-            .await
-            .unwrap_or(ShellRead::Closed { exit_status: None });
-        if matches!(result, ShellRead::Closed { .. }) {
-            self.closed = Some(result.clone());
-        }
-        result
-    }
-
-    async fn next_frame(&mut self) -> std::io::Result<ShellRead> {
-        match self.pipe.read_u8().await? {
-            DATA => {
-                let len = self.pipe.read_u32().await? as usize;
-                if len > MAX_DATA {
-                    return Err(std::io::ErrorKind::InvalidData.into());
+        let exit_status = match self.pipe.read_u8().await {
+            Ok(DATA) => {
+                if let Ok(len) = self.pipe.read_u32().await && len as usize <= MAX_DATA {
+                    let mut bytes = vec![0; len as usize];
+                    if self.pipe.read_exact(&mut bytes).await.is_ok() {
+                        return ShellRead::Data(bytes.into());
+                    }
                 }
-                let mut bytes = vec![0; len];
-                self.pipe.read_exact(&mut bytes).await?;
-                Ok(ShellRead::Data(bytes.into()))
+                None
             }
-            EXIT_STATUS => {
-                let present = self.pipe.read_u8().await?;
-                let code = self.pipe.read_u32().await?;
-                Ok(ShellRead::Closed {
-                    exit_status: (present == 1).then_some(code),
-                })
-            }
-            CLOSE => Ok(ShellRead::Closed { exit_status: None }),
-            _ => Err(std::io::ErrorKind::InvalidData.into()),
-        }
+            Ok(EXIT_STATUS) => match self.pipe.read_u8().await {
+                Ok(present) => self.pipe.read_u32().await.ok().filter(|_| present == 1),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        let closed = ShellRead::Closed { exit_status };
+        self.closed = Some(closed.clone());
+        closed
     }
 }
 
-struct ShellFrame {
-    frame: Vec<u8>,
-    sent: oneshot::Sender<std::io::Result<()>>,
-}
+type ShellFrame = (Vec<u8>, oneshot::Sender<std::io::Result<()>>);
 
 async fn write_shell_frames(mut pipe: BoxWriter, mut receiver: mpsc::Receiver<ShellFrame>) {
-    while let Some(ShellFrame { frame, sent }) = receiver.recv().await {
+    while let Some((frame, sent)) = receiver.recv().await {
         let closing = frame == [CLOSE];
         let result = pipe.write_all(&frame).await;
         let done = closing || result.is_err();
@@ -427,10 +389,7 @@ impl ShellWriter {
     async fn send(&self, frame: Vec<u8>) -> Result<()> {
         let sender = self.frames.as_ref().ok_or_else(|| self.closed())?;
         let (sent, result) = oneshot::channel();
-        sender
-            .send(ShellFrame { frame, sent })
-            .await
-            .map_err(|_| self.closed())?;
+        sender.send((frame, sent)).await.map_err(|_| self.closed())?;
         result.await.map_err(|_| self.closed())??;
         Ok(())
     }

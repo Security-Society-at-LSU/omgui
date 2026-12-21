@@ -32,7 +32,7 @@ async fn limits_refuse_before_connecting_and_every_refusal_is_audited() {
         ("srv", RemoteHost { allowed_paths: vec!["/srv".into(), "rel".into()], ..open() }),
         ("none", limits(&[], false, true, false)),
     ];
-    rig.service.hosts().replace_all(limits.map(|(name, entry)| Host { name: name.into(), target: endpoint(rig.server.port), jumps: Vec::new(), entry }));
+    rig.service.hosts().replace_all(limits.map(|(name, entry)| Host { name: name.into(), target: endpoint(rig.server.started.port), jumps: Vec::new(), entry }));
     let x = json!({"content": "x"});
     let cases = [
         (REMOTE_FILE, file("ro", "write", "/srv/x", x.clone()), Action::Write, Outcome::Refused),
@@ -60,13 +60,13 @@ async fn limits_refuse_before_connecting_and_every_refusal_is_audited() {
 async fn new_host_keys_are_asked_once_and_changed_ones_refused() {
     let rig = Rig::new(open(), Some(""), true, Vec::new()).await;
     rig.call("s", REMOTE_BASH, bash("box", "echo 1")).await.unwrap();
-    assert_eq!(std::fs::read_to_string(&rig.known_hosts).unwrap(), rig.server.known_line);
+    assert_eq!(std::fs::read_to_string(&rig.known_hosts).unwrap(), rig.server.started.known_line);
     rig.service.disconnect("box").await;
     rig.call("s", REMOTE_BASH, bash("box", "echo 2")).await.unwrap();
-    assert_eq!((rig.server.seen("connect").len(), rig.asked().0), (2, vec![rig.server.port]));
+    assert_eq!((rig.server.seen("connect").len(), rig.asked().0), (2, vec![rig.server.started.port]));
 
     let rig = Rig::new(open(), None, false, Vec::new()).await;
-    let known = format!("[127.0.0.1]:{} {}\n", rig.server.port, rig.agent);
+    let known = format!("[127.0.0.1]:{} {}\n", rig.server.started.port, rig.server.started.authorized);
     std::fs::write(&rig.known_hosts, &known).unwrap();
     let err = rig.call("s", REMOTE_BASH, bash("box", "echo pwned")).await.unwrap_err();
     assert!(err.contains("CHANGED"), "{err}");
@@ -78,9 +78,9 @@ async fn new_host_keys_are_asked_once_and_changed_ones_refused() {
 #[tokio::test]
 async fn proxyjump_chains_resolve_with_ssh_g_and_tunnel_through_each_hop() {
     let rig = Rig::new(open(), None, true, Vec::new()).await;
-    let inner = TestServer::start(&rig.agent, rig.dir.path().join("inner")).await;
-    let target = TestServer::start(&rig.agent, rig.dir.path().join("target")).await;
-    let (outer, mid, end) = (rig.server.port, inner.port, target.port);
+    let inner = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("inner")).await;
+    let target = TestServer::start(&rig.server.started.authorized, rig.dir.path().join("target")).await;
+    let (outer, mid, end) = (rig.server.started.port, inner.started.port, target.started.port);
     let config = rig.dir.path().join("ssh_config");
     let text = format!(
         "Host outer\n HostName 127.0.0.1\n Port {outer}\nHost inner\n HostName 127.0.0.1\n Port {mid}\n ProxyJump outer\n\
@@ -159,7 +159,7 @@ async fn approvals_gate_writes_and_commands_per_session_and_class() {
         assert!(matched && rig.asked().1.len() == asked, "step {i}: {got:?} {:?}", rig.asked());
     }
     assert_eq!(rig.asked().1[2], "fail");
-    wait_for_kill(&rig).await;
+    rig.server.wait_for("signal", "KILL").await;
     let rows = rig.service.audit().query(None, 100).unwrap();
     let outcomes: Vec<_> = rows.iter().rev().map(|r| (r.session_id.as_str(), r.outcome)).collect();
     let (ok, denied) = (Outcome::Ok, Outcome::Denied);
@@ -213,25 +213,12 @@ async fn exec_caps_each_output_stream_and_cancellation_signals_the_server() {
     assert_eq!(out["stderr_dropped"], 11);
 
     let mut hang = Box::pin(rig.call("s", REMOTE_BASH, bash("box", "hang")));
-    let wait_for_exec = async {
-        while !rig.server.seen("exec").contains(&"hang".to_owned()) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
     tokio::select! {
         result = &mut hang => panic!("unexpected command result: {result:?}"),
-        result = tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_exec) => result.unwrap(),
+        () = rig.server.wait_for("exec", "hang") => {},
     }
     drop(hang);
-    wait_for_kill(&rig).await;
-}
-
-async fn wait_for_kill(rig: &Rig) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !rig.server.seen("signal").iter().any(|signal| signal == "KILL") {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }).await.expect("SSH server did not receive KILL");
+    rig.server.wait_for("signal", "KILL").await;
 }
 
 #[tokio::test]
@@ -245,17 +232,16 @@ async fn interactive_shell_delivers_data_resize_and_exit_status() {
     shell.writer.write(bytes::Bytes::from_static(b"echo")).await.unwrap();
     assert_eq!(shell.reader.read().await, ShellRead::Data(bytes::Bytes::from_static(b"echo")));
     assert_eq!(shell.reader.read().await, ShellRead::Closed { exit_status: Some(7) });
+    assert_eq!(shell.reader.read().await, ShellRead::Closed { exit_status: Some(7) });
     assert_eq!(rig.server.seen("pty"), ["80 24"]);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while rig.server.seen("resize").is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }).await.unwrap();
+    rig.server.wait_for("resize", "120 40").await;
     assert_eq!(rig.server.seen("resize"), ["120 40"]);
 
     let mut shell = rig.service.open_shell("box", 80, 24).await.unwrap();
     assert_eq!(shell.reader.read().await, ShellRead::Data(bytes::Bytes::from_static(b"ready")));
     shell.writer.close().await.unwrap();
+    shell.writer.close().await.unwrap();
+    assert!(shell.writer.resize(80, 24).await.is_err());
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), shell.reader.read()).await.unwrap();
     assert_eq!(closed, ShellRead::Closed { exit_status: None });
 }

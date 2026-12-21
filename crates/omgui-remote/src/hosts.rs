@@ -142,14 +142,13 @@ impl OpenSshCli {
     }
 
     pub fn lookup(&self, host: &str, user: Option<&str>, port: Option<u16>) -> Result<ResolvedHost> {
-        let config = if self.config.is_file() { self.config.display().to_string() } else { "none".to_owned() };
-        let mut args = vec!["-F".to_owned(), config];
-        args.extend(user.into_iter().flat_map(|u| ["-l".to_owned(), u.to_owned()]));
-        args.extend(port.into_iter().flat_map(|p| ["-p".to_owned(), p.to_string()]));
         let mut command = std::process::Command::new(&self.program);
-        command.no_window().arg("-G").args(&args).arg("--").arg(host);
-        let command = track(&mut command, Owner::Job("OpenSSH configuration".into()))?;
-        let output = command.output();
+        let config = if self.config.is_file() { self.config.display().to_string() } else { "none".to_owned() };
+        command.no_window().arg("-G").arg("-F").arg(config);
+        if let Some(user) = user { command.arg("-l").arg(user); }
+        if let Some(port) = port { command.arg("-p").arg(port.to_string()); }
+        command.arg("--").arg(host);
+        let output = track(&mut command, Owner::Job("OpenSSH configuration".into()))?.output();
         let output = output.map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => omgui_util_api::error::err(
                 Errc::NotFound,
@@ -181,13 +180,13 @@ impl ResolvedHost {
     fn parse(text: &str) -> Self {
         let mut out = Self::default();
         for (key, value) in text.lines().filter_map(|l| l.trim().split_once(' ')) {
-            let set = (!value.eq_ignore_ascii_case("none")).then(|| value.to_owned());
+            let set = || (!value.eq_ignore_ascii_case("none")).then(|| value.to_owned());
             match key {
                 "hostname" => out.hostname = value.to_owned(),
                 "user" => out.user = value.to_owned(),
                 "port" => out.port = value.parse().unwrap_or(0),
-                "proxyjump" => out.proxy_jump = set,
-                "identityagent" => out.identity_agent = set,
+                "proxyjump" => out.proxy_jump = set(),
+                "identityagent" => out.identity_agent = set(),
                 _ => {}
             }
         }
