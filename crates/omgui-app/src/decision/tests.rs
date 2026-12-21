@@ -1,23 +1,13 @@
 use super::*;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
 use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::Prompt;
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::{Draft, PatchSink, Value};
 use omgui_harness::testing::ScriptedAdapter;
-use omgui_session::library::Library;
 use tempfile::TempDir;
 
 const SESSION: &str = "decisions";
-
-struct LocalOnly;
-
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        Err(omgui_util_api::error::err(Errc::PermissionDenied, "local only"))
-    }
-}
 
 struct TestSession {
     app: Application,
@@ -27,9 +17,7 @@ struct TestSession {
 impl TestSession {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path().join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-        let app = Application::new(library, directory.path().to_owned(), "test-node".into());
+        let app = Application::open_local(directory.path().into(), NodeKey([1; 32]), "test-node".into()).unwrap();
         let adapter = ScriptedAdapter::new("omp").with_delegation_access(&[AccessLevel::Ask]);
         app.register_adapter(Arc::new(adapter), &["always-ask"]);
         Self { app, directory }
@@ -78,9 +66,12 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     let test = TestSession::new();
     let mut feed = test.app.subscribe();
     let (_, writer, id) = test.start().await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(feed.recv().await.unwrap(), crate::AppEvent::Journal { seq, .. } if seq == writer.seq()) {}
-    }).await.unwrap();
+    let mut wait_for = async |expected: u64| {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(feed.recv().await.unwrap(), crate::AppEvent::Journal { seq, .. } if seq == expected) {}
+        }).await.unwrap();
+    };
+    wait_for(writer.seq()).await;
     let mut delayed = policy(answer::DENY);
     delayed.approval.as_mut().unwrap().timeout_secs = 600;
     test.app.set_unattended(delayed);
@@ -89,18 +80,14 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     let msg = writer.commit(Draft::insert(turn, omgui_core_api::ElementKind::Message, [(attr::ROLE, "assistant")], "")).unwrap().node;
     for _ in 0..4097 { writer.commit(Draft::append(msg, "x")).unwrap(); }
     let removed = writer.commit(Draft::remove(id)).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(feed.recv().await.unwrap(), crate::AppEvent::Journal { seq, .. } if seq == removed.seq) {}
-    }).await.unwrap();
+    wait_for(removed.seq).await;
     assert!(armed_token(&test.app, id).is_none());
 
     let next = writer.commit(Draft::insert(turn, omgui_core_api::ElementKind::Decision, [
         (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, Value::from(DecisionStatus::Waiting)),
     ], "next")).unwrap().node;
     let removed = writer.commit(Draft::remove(msg)).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(feed.recv().await.unwrap(), crate::AppEvent::Journal { seq, .. } if seq == removed.seq) {}
-    }).await.unwrap();
+    wait_for(removed.seq).await;
     assert!(armed_token(&test.app, next).is_some());
     test.app.shutdown().await.unwrap();
 }
@@ -120,11 +107,10 @@ async fn a_queued_allow_cannot_survive_a_policy_change_or_disable() {
         if enabled {
             let mut current = take_timeout(&test.app, id);
             test.app.dispatch_answer(SESSION, &mut current).await.unwrap();
-            assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
         } else {
             test.app.answer(SESSION, id, reply(answer::DENY)).await.unwrap();
-            assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
         }
+        assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
         test.app.shutdown().await.unwrap();
     }
 }

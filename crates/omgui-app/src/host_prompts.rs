@@ -5,14 +5,14 @@ use omgui_bus::SessionWriter;
 use omgui_harness_api::Answer;
 use omgui_harness_runtime::HarnessSession;
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{DecisionStatus, Draft, ElementKind, Node, PatchSink, Value, attr};
+use omgui_core_api::{DecisionStatus, ElementKind, Node, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_remote::{Approval, Audit, Prompt, PromptQueue, PromptView, RemoteService, RemoteServiceConfig};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
+use crate::remote::Listener;
 
 use crate::{Application, TIMEOUT_BY};
 
@@ -25,7 +25,7 @@ pub(crate) struct HostPrompts {
     queue: Arc<PromptQueue>,
     service: OnceLock<Arc<RemoteService>>,
     cards: Mutex<HashMap<u64, Card>>,
-    task: OnceLock<AbortHandle>,
+    task: OnceLock<Listener>,
 }
 
 type Target = (String, Arc<dyn HarnessSession>, Arc<SessionWriter>, NodeId);
@@ -35,12 +35,6 @@ impl HostPrompts {
         let cards = self.cards.locked();
         let card = cards.get(&prompt)?;
         Some((card.session.clone(), card.binding.upgrade()?, card.writer.upgrade()?, card.decision))
-    }
-}
-
-impl Drop for HostPrompts {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get() { task.abort(); }
     }
 }
 
@@ -88,21 +82,20 @@ impl Application {
         self.0.host_prompts.task.get_or_init(|| {
             let weak = Arc::downgrade(&self.0);
             let mut changes = self.subscribe_host_prompts();
-            tokio::spawn(async move {
+            Listener(tokio::spawn(async move {
                 loop {
                     let Some(inner) = weak.upgrade() else { return };
                     Application(inner).sync_host_prompts();
                     if changes.changed().await.is_err() { return; }
                 }
-            }).abort_handle()
+            }))
         });
     }
 
     pub async fn answer_host_prompt(&self, prompt: u64, value: &str) -> Result<()> {
         let prompts = &self.0.host_prompts;
-        match value {
-            TRUST | REJECT if prompts.queue.answer(prompt, value == TRUST) => return Ok(()),
-            _ => {}
+        if matches!(value, TRUST | REJECT) && prompts.queue.answer(prompt, value == TRUST) {
+            return Ok(());
         }
         let (session, binding, writer, decision) = prompts.target(prompt).or_else(|| {
             self.sync_host_prompts();
@@ -143,27 +136,20 @@ impl Application {
         let mut cards = prompts.cards.locked();
         let card = cards.iter().find(|(_, card)| card.matches(session, writer, decision));
         let expected = card.map(|(id, _)| format!("{REQUEST_PREFIX}{id}"));
-        let (marked, matching_marker) = writer.with_dom(|dom| {
-            let Some(node) = dom.get(decision).filter(|node| node.is_waiting_decision() && is_host_card(node)) else {
-                return (false, false);
-            };
-            (true, node.str_attr(attr::REQUEST_ID) == expected.as_deref())
+        let marker = writer.with_dom(|dom| {
+            let node = dom.get(decision).filter(|node| node.is_waiting_decision() && is_host_card(node))?;
+            Some(node.str_attr(attr::REQUEST_ID) == expected.as_deref())
         });
         let Some((&id, card)) = card else {
-            return marked.then(|| cancel(writer, decision).and(Err(unavailable())));
+            return marker.map(|_| cancel(writer, decision).and(Err(unavailable())));
         };
-        if !matching_marker || !card.binding.upgrade().is_some_and(|registered| Arc::ptr_eq(&registered, binding)) {
+        if marker != Some(true) || !std::ptr::addr_eq(card.binding.as_ptr(), Arc::as_ptr(binding)) {
             return Some(Err(unavailable()));
         }
-        let approval = match (reply.by.as_str(), reply.values.as_slice()) {
-            (by, [value]) if by != TIMEOUT_BY => Approval::from_answer(value, reply.reason.clone()),
+        let (value, approval) = match reply.values.as_slice() {
+            [value] if reply.by != TIMEOUT_BY => Approval::from_answer(value, reply.reason.clone()).map(|approval| (value.as_str(), approval)),
             _ => None,
-        }.unwrap_or_else(|| Approval::Deny { reason: reply.reason.clone() });
-        let value = match &approval {
-            Approval::AllowOnce => answer::ALLOW_ONCE,
-            Approval::AllowSession => answer::ALLOW_SESSION,
-            Approval::Deny { .. } => answer::DENY,
-        };
+        }.unwrap_or_else(|| (answer::DENY, Approval::Deny { reason: reply.reason.clone() }));
         cards.remove(&id);
         Some(if prompts.queue.answer(id, approval) {
             DomWriter::new(writer.as_ref()).answer(decision, vec![value.to_owned()], &reply.by, reply.reason.as_deref())
@@ -210,7 +196,7 @@ fn raise(writer: &SessionWriter, prompt: &PromptView) -> Result<NodeId> {
         (attr::REQUEST_ID, format!("{REQUEST_PREFIX}{}", prompt.id).into()),
         (attr::CREATED, Value::Int(omgui_util_api::time::now_ms())),
     ];
-    writer.commit(Draft::insert(parent, ElementKind::Decision, attrs, body(&prompt.prompt))).map(|patch| patch.node)
+    DomWriter::new(writer).insert(parent, ElementKind::Decision, attrs, body(&prompt.prompt))
 }
 
 fn cancel(writer: &SessionWriter, decision: NodeId) -> Result<()> {

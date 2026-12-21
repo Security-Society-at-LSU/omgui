@@ -34,25 +34,16 @@ struct Driver {
 impl RemoteSessions {
     pub(crate) fn new(peer: NodeSlot) -> Self { Self { peer, ..Self::default() } }
 
-    fn record_driver(&self, session: &str, peer: PeerId, writer: &Arc<SessionWriter>) {
+    fn peer_writer(&self, session: &str, peer: PeerId, origin: Weak<SessionWriter>) -> Result<Arc<SessionWriter>> {
+        let writer = origin.upgrade().ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "the peer's target journal was replaced or closed"))?;
         let mut drivers = self.drivers.locked();
-        let entry = drivers.entry(session.to_owned()).or_insert_with(|| Driver { writer: Arc::downgrade(writer), peers: Vec::new() });
-        if entry.writer.upgrade().is_some_and(|current| Arc::ptr_eq(&current, writer)) {
-            if !entry.peers.contains(&peer) { entry.peers.push(peer); }
-        } else {
-            *entry = Driver { writer: Arc::downgrade(writer), peers: vec![peer] };
+        let entry = drivers.entry(session.to_owned()).or_insert_with(|| Driver { writer: origin.clone(), peers: Vec::new() });
+        if !entry.writer.ptr_eq(&origin) {
+            entry.writer = origin;
+            entry.peers.clear();
         }
-    }
-
-    fn drivers(&self, session: &str, live: Option<&Arc<SessionWriter>>) -> Vec<PeerId> {
-        let mut drivers = self.drivers.locked();
-        let matches = drivers.get(session).and_then(|entry| entry.writer.upgrade())
-            .is_some_and(|writer| live.is_some_and(|live| Arc::ptr_eq(&writer, live)));
-        if !matches {
-            drivers.remove(session);
-            return Vec::new();
-        }
-        drivers.get(session).map(|entry| entry.peers.clone()).unwrap_or_default()
+        if !entry.peers.contains(&peer) { entry.peers.push(peer); }
+        Ok(writer)
     }
 }
 
@@ -60,12 +51,18 @@ impl RemoteSessions {
 struct Bindings {
     generation: u64,
     open: HashMap<SessionId, OpenRemote>,
-    events: Option<PeerEvents>,
+    events: Option<Listener>,
 }
 
-struct PeerEvents(JoinHandle<()>);
+impl Bindings {
+    fn active(&self, id: &SessionId) -> Option<RemoteBinding> {
+        self.open.get(id).filter(|open| open.view.ended().is_none()).map(|open| open.binding.clone())
+    }
+}
 
-impl Drop for PeerEvents {
+pub(super) struct Listener(pub(super) JoinHandle<()>);
+
+impl Drop for Listener {
     fn drop(&mut self) { self.0.abort(); }
 }
 
@@ -95,12 +92,18 @@ impl Application {
 
     pub fn peer_drivers(&self, session: &str) -> Vec<PeerId> {
         let live = self.library().live(session);
-        self.0.remote.drivers(session, live.as_ref().map(|live| &live.writer))
+        let mut drivers = self.0.remote.drivers.locked();
+        if let Some(entry) = drivers.get(session)
+            && live.as_ref().is_some_and(|live| Arc::as_ptr(&live.writer) == entry.writer.as_ptr())
+        {
+            return entry.peers.clone();
+        }
+        drivers.remove(session);
+        Vec::new()
     }
 
     pub fn peer_remote_guard(&self) -> impl Fn(&str, &str, Action) -> bool + Send + Sync + 'static {
         let weak = Arc::downgrade(&self.0);
-        let peers = self.peer_slot().clone();
         move |session, host, action| {
             let Some(inner) = weak.upgrade() else { return false };
             let app = Application(inner);
@@ -112,12 +115,8 @@ impl Application {
                 }
             }
             if drivers.is_empty() { return true; }
-            peers.get().is_some_and(|node| drivers.iter().all(|peer| node.allows_ssh(peer, host, action)))
+            app.peer_slot().get().is_some_and(|node| drivers.iter().all(|peer| node.allows_ssh(peer, host, action)))
         }
-    }
-
-    fn record_peer_driver(&self, session: &str, peer: PeerId, writer: &Arc<SessionWriter>) {
-        self.0.remote.record_driver(session, peer, writer);
     }
 
     pub async fn start_peer_node(&self, config: NodeConfig) -> Result<()> {
@@ -126,13 +125,9 @@ impl Application {
             let data = app.data_dir();
             let grants = {
                 let mut slot = app.0.remote.grants.locked();
-                match slot.as_ref() {
+                match &*slot {
                     Some(store) => Arc::clone(store),
-                    None => {
-                        let store = Arc::new(GrantStore::open(&data.join("grants.db"))?);
-                        *slot = Some(Arc::clone(&store));
-                        store
-                    }
+                    None => slot.insert(Arc::new(GrantStore::open(&data.join("grants.db"))?)).clone(),
                 }
             };
             let (identity, source) = match omgui_trust::load_app_identity(data) {
@@ -147,7 +142,7 @@ impl Application {
                 return Err(omgui_util_api::error::err(Errc::AlreadyExists, "a peer node is already attached"));
             }
             let events = node.events();
-            bindings.events = Some(PeerEvents(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
+            bindings.events = Some(Listener(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
             self.peer_slot().set(Some(node.clone()));
             bindings.generation += 1;
             bindings.generation
@@ -191,18 +186,14 @@ impl Application {
         let id = key(&peer, session);
         let (node, generation) = {
             let bindings = self.0.remote.bindings.locked();
-            if let Some(open) = bindings.open.get(&id).filter(|open| open.view.ended().is_none()) {
-                return Ok(open.binding.clone());
-            }
+            if let Some(binding) = bindings.active(&id) { return Ok(binding); }
             (self.peer_slot().get().ok_or_else(no_peer)?, bindings.generation)
         };
         let view = node.open_remote(&peer, session).await?;
         let (binding, retired) = {
             let mut bindings = self.0.remote.bindings.locked();
             if bindings.generation != generation { return Err(closed()); }
-            if let Some(open) = bindings.open.get(&id).filter(|open| open.view.ended().is_none()) {
-                return Ok(open.binding.clone());
-            }
+            if let Some(binding) = bindings.active(&id) { return Ok(binding); }
             let open = OpenRemote::new(id.clone(), view);
             (open.binding.clone(), bindings.open.insert(id, open))
         };
@@ -229,23 +220,16 @@ impl Application {
     async fn apply_peer_request(&self, event: NodeEvent) {
         let (peer, session, action, result) = match event {
             NodeEvent::PromptRequested { peer, session, origin, text } => {
-                let prompt = Prompt { text, by: peer.to_string(), ..Default::default() };
-                let result = match origin.upgrade() {
-                    Some(writer) => {
-                        self.record_peer_driver(&session, peer, &writer);
-                        self.send_peer_prompt(&session, &writer, prompt).await
-                    }
-                    None => Err(expired_origin()),
+                let result = match self.0.remote.peer_writer(&session, peer, origin) {
+                    Ok(writer) => self.send_peer_prompt(&session, &writer, Prompt { text, by: peer.to_string(), ..Default::default() }).await,
+                    Err(error) => Err(error),
                 };
                 (peer, session, "prompt", result)
             }
             NodeEvent::AnswerRequested { peer, session, origin, decision, values, reason } => {
-                let result = match origin.upgrade() {
-                    Some(writer) => {
-                        self.record_peer_driver(&session, peer, &writer);
-                        self.answer_in(&session, &writer, decision, Answer { values, reason, by: peer.to_string() }).await
-                    }
-                    None => Err(expired_origin()),
+                let result = match self.0.remote.peer_writer(&session, peer, origin) {
+                    Ok(writer) => self.answer_in(&session, &writer, decision, Answer { values, reason, by: peer.to_string() }).await,
+                    Err(error) => Err(error),
                 };
                 (peer, session, "answer", result)
             }
@@ -265,8 +249,6 @@ impl Application {
         self.send_in(session, writer, prompt).await
     }
 }
-
-fn expired_origin() -> Error { omgui_util_api::error::err(Errc::Conflict, "the peer's target journal was replaced or closed") }
 
 async fn accept_peer_requests(app: Weak<Inner>, events: broadcast::Receiver<NodeEvent>) {
     let app = &app;
@@ -293,10 +275,12 @@ mod tests {
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Value, attr};
     use omgui_harness::testing::ScriptedAdapter;
 
-    fn owner(directory: &std::path::Path) -> Application {
-        let app = Application::open_local(directory.to_owned(), NodeKey([1; 32]), "owner".to_owned()).unwrap();
+    async fn owner(session: &str) -> (tempfile::TempDir, Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Application::open_local(dir.path().into(), NodeKey([1; 32]), "owner".into()).unwrap();
         app.register_adapter(Arc::new(ScriptedAdapter::new("omp").with_question()), &[]);
-        app
+        start(&app, session).await;
+        (dir, app)
     }
 
     async fn start(app: &Application, session: &str) {
@@ -314,10 +298,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_owner_without_a_frontend_resumes_and_records_the_peers_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
         let session = "shared";
-        start(&app, session).await;
+        let (_dir, app) = owner(session).await;
         app.close(session, false).await.unwrap();
         let writer = app.library().open(session).unwrap().writer;
         let origin = Arc::downgrade(&writer);
@@ -338,16 +320,15 @@ mod tests {
         assert_eq!(answer.str_attr(attr::STATUS), Some(DecisionStatus::Answered.as_str()));
         assert_eq!(answer.str_attr(attr::BY), Some(author.as_str()));
         assert_eq!(answer.str_attr(attr::REASON), Some("Peer preference"));
+        assert_eq!(app.peer_drivers(session), vec![peer], "a prompt and an answer share one authenticated driver");
         app.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn queued_peer_requests_cannot_target_a_replacement_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
         let session = "shared";
+        let (_dir, app) = owner(session).await;
         let prompt = || Prompt { text: "Choose a color".to_owned(), ..Default::default() };
-        start(&app, session).await;
         app.send(session, prompt()).await.unwrap();
         let old_writer = app.library().live(session).unwrap().writer;
         let decision = old_writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_decision()).unwrap().id);
@@ -366,6 +347,7 @@ mod tests {
         }).await;
 
         let dom = app.snapshot(session).unwrap();
+        assert!(app.peer_drivers(session).is_empty(), "stale requests cannot claim the new journal");
         assert_eq!(dom.iter().filter(|node| node.is_user_message()).count(), 1);
         assert!(dom.get(decision).unwrap().is_waiting_decision());
         app.shutdown().await.unwrap();
@@ -373,10 +355,8 @@ mod tests {
 
     #[tokio::test]
     async fn peer_drivers_follow_authenticated_requests_not_journal_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
         let session = "shared";
-        start(&app, session).await;
+        let (_dir, app) = owner(session).await;
         let writer = app.library().live(session).unwrap().writer;
         let peer = omgui_trust::PublicKey([2; 32]);
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
@@ -402,9 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_launched_by_a_peer_driven_session_inherit_its_peer_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let app = owner(dir.path());
-        start(&app, "lead").await;
+        let (_dir, app) = owner("lead").await;
         start(&app, "child").await;
         let child = app.library().live("child").unwrap().writer;
         let root = child.with_dom(|dom| dom.root().unwrap().id);
