@@ -131,7 +131,16 @@ pub struct StyleSpec {
 }
 
 impl StyleSpec {
-    fn over(self, base: Self) -> Self {
+    pub(super) fn with_defaults(mut self) -> Self {
+        if self.border.is_some() { self.border_width.get_or_insert(1.0); }
+        if self.rail_color.is_some() && self.rail_width != Some(0.0) {
+            self.rail_width.get_or_insert(1.0);
+            self.rail_gap.get_or_insert(0.0);
+        }
+        self
+    }
+
+    fn over(self, base: &Self) -> Self {
         Self {
             bg: self.bg.or(base.bg),
             fg: self.fg.or(base.fg),
@@ -248,28 +257,25 @@ impl TokenSet {
         }
     }
 
-    fn state_entry(&self, key: StyleKey, state: StyleState) -> Option<StyleSpec> {
-        self.styles.get(&key)?.0[state as usize]
-    }
-
     pub(super) fn field_slot(&self, key: StyleKey, state: Interaction, get: fn(&StyleSpec) -> Option<Value>) -> Option<(StyleKey, StyleState)> {
-        self.interaction_slots(key, state).find(|&(key, state)| self.state_entry(key, state).is_some_and(|spec| get(&spec).is_some()))
+        self.interaction_slots(key, state).find_map(|(key, state, spec)| get(spec).map(|_| (key, state)))
     }
 
-    fn interaction_slots(&self, key: StyleKey, interaction: Interaction) -> impl Iterator<Item = (StyleKey, StyleState)> {
+    fn interaction_slots(&self, key: StyleKey, interaction: Interaction) -> impl Iterator<Item = (StyleKey, StyleState, &StyleSpec)> {
         use StyleState::*;
-        std::iter::successors(Some((key, interaction)), |&(key, mut state)| {
-            if (key.component, key.part) == ("editor", "field") && self.state_entry(key, Hover).is_none() {
+        let slot = move |key, state| (key, state, self.styles.get(&key));
+        std::iter::successors(Some(slot(key, interaction)), move |&(key, mut state, entry)| {
+            if (key.component, key.part) == ("editor", "field") && entry.is_none_or(|e| e.0[Hover as usize].is_none()) {
                 state.hovered = false;
             }
-            Some((key.fallback()?, state))
+            Some(slot(key.fallback()?, state))
         })
-        .flat_map(move |(key, state)| {
+        .flat_map(|(key, state, entry)| {
             let selected = state.selected.then_some(Selected);
             let states = if state.disabled {
                 [Some(Disabled), selected, None, None, None, Some(Base)]
             } else {
-                let pressed = state.pressed && self.state_entry(key, Pressed).is_some();
+                let pressed = state.pressed && entry.is_some_and(|e| e.0[Pressed as usize].is_some());
                 let hovered = state.hovered || (state.pressed && !pressed);
                 [
                     state.focused.then_some(Focused),
@@ -280,7 +286,7 @@ impl TokenSet {
                     Some(Base),
                 ]
             };
-            states.into_iter().flatten().map(move |s| (key, s))
+            states.into_iter().flatten().filter_map(move |s| Some((key, s, entry?.0[s as usize].as_ref()?)))
         })
     }
 
@@ -290,13 +296,21 @@ impl TokenSet {
 
     pub fn spec_with(&self, key: StyleKey, interaction: Interaction) -> StyleSpec {
         self.interaction_slots(key, interaction)
-            .filter_map(|(key, state)| self.state_entry(key, state))
-            .fold(StyleSpec::default(), |stronger, weaker| stronger.over(weaker))
+            .fold(StyleSpec::default(), |stronger, (_, _, weaker)| stronger.over(weaker))
     }
 
-    fn look_from(&self, s: StyleSpec) -> Look {
+    pub(super) fn transparent_ground(&self, key: StyleKey, bg: Option<Paint>) -> bool {
+        (key.component, key.part) == ("container", "ground") && bg == Some(Paint::Role(ColorRole::Ground)) && self.active_ground().is_some()
+    }
+
+    pub fn look(&self, key: StyleKey, state: StyleState) -> Look {
+        self.look_with(key, state.into())
+    }
+
+    pub fn look_with(&self, key: StyleKey, interaction: Interaction) -> Look {
+        let s = self.spec_with(key, interaction).with_defaults();
         let radius = s.radius.map_or(0.0, |r| self.radius(r));
-        let (color, width) = s.border.map_or((Color::TRANSPARENT, 0.0), |p| (self.paint(p), s.border_width.unwrap_or(1.0)));
+        let (color, width) = s.border.map_or((Color::TRANSPARENT, 0.0), |p| (self.paint(p), s.border_width.unwrap_or_default()));
         let shadow = Shadow {
             color: s.shadow.map_or(Color::TRANSPARENT, |p| self.paint(p)),
             x: s.shadow_x.unwrap_or(0.0),
@@ -304,7 +318,7 @@ impl TokenSet {
             blur_radius: s.shadow_blur.unwrap_or(0.0),
         };
         Look {
-            bg: s.bg.map(|p| self.paint(p)),
+            bg: s.bg.filter(|_| !self.transparent_ground(key, s.bg)).map(|p| self.paint(p)),
             fg: s.fg.map(|p| self.paint(p)),
             border: Border { color, width, radius },
             shadow,
@@ -313,25 +327,10 @@ impl TokenSet {
             cut: s.cut.map(|size| size.unwrap_or_default()),
             rail: s.rail_color.filter(|_| s.rail_width != Some(0.0)).map(|p| Rail {
                 color: self.paint(p),
-                width: s.rail_width.unwrap_or(1.0),
+                width: s.rail_width.unwrap_or_default(),
                 gap: s.rail_gap.unwrap_or_default(),
             }),
         }
-    }
-
-    pub fn look(&self, key: StyleKey, state: StyleState) -> Look {
-        self.look_for(key, self.spec_of(key, state))
-    }
-
-    pub fn look_with(&self, key: StyleKey, interaction: Interaction) -> Look {
-        self.look_for(key, self.spec_with(key, interaction))
-    }
-
-    pub(super) fn look_for(&self, key: StyleKey, mut spec: StyleSpec) -> Look {
-        if self.active_ground().is_some() && key.component == "container" && key.part == "ground" && spec.bg == Some(Paint::Role(ColorRole::Ground)) {
-            spec.bg = None;
-        }
-        self.look_from(spec)
     }
 
     pub fn apply(&mut self, key: &str, v: TokenValue) -> Result<(), Error> {
@@ -437,11 +436,7 @@ impl TokenSet {
     }
 
     pub fn apply_table(&mut self, t: &toml::Table) -> Vec<Error> {
-        self.apply_table_in(t, None)
-    }
-
-    pub fn apply_table_in(&mut self, t: &toml::Table, folder: Option<&Path>) -> Vec<Error> {
-        self.apply_table_traced(t, folder, |_, _| {})
+        self.apply_table_traced(t, None, |_, _| {})
     }
 
     pub(super) fn apply_table_traced<'a>(

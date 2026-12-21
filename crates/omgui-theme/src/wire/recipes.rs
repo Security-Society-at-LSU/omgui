@@ -21,10 +21,6 @@ impl Recipes {
         };
         Some(&recipe.faces[recipe.states[mask] as usize])
     }
-
-    pub fn solid_background(&self) -> Option<&str> {
-        self.0.get("container.ground")?.solid_bg.as_deref()
-    }
 }
 
 #[derive(Serialize)]
@@ -56,7 +52,6 @@ pub(super) fn resolve(set: &TokenSet, declared: &Values) -> Recipes {
     Recipes(set.styles.keys().map(|&key| {
         let base = set.spec_of(key, StyleState::Base);
         let bare = matches!((key.component, key.part), ("editor" | "input", "bare"));
-        let ground = (key.component, key.part) == ("container", "ground") && set.active_ground().is_some();
         let mut solid_bg = None;
         let mut specs: Vec<StyleSpec> = Vec::new();
         let states = std::array::from_fn(|mask| {
@@ -72,7 +67,7 @@ pub(super) fn resolve(set: &TokenSet, declared: &Values) -> Recipes {
                     spec.border_width = Some(0.0);
                 }
             }
-            if ground && let Some(bg) = spec.bg && set.look_for(key, spec).bg.is_none() {
+            if let Some(bg) = spec.bg && set.transparent_ground(key, spec.bg) {
                 if mask == 0 { solid_bg = Some(hex_string(set.paint(bg))); }
                 spec.bg = Some(Paint::Literal(Color::TRANSPARENT));
             }

@@ -87,46 +87,36 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
     }
 
     let spec = set.spec_with(key, state);
-    let look = set.look_for(key, spec);
+    let resolved = spec.with_defaults();
     FIELDS.into_iter().filter_map(|(name, get)| {
+        let Some(value) = get(&spec) else {
+            let (value, source) = match get(&resolved) {
+                Some(Value::Pixels(n)) => (px(n), "Built-in recipe default".into()),
+                _ if name.starts_with("cut.") || name.starts_with("rail.") => return None,
+                _ => ("Not set".into(), String::new()),
+            };
+            return Some(Field { name, value, source });
+        };
         let mut source = set.field_slot(key, state, get).map_or_else(String::new, |(slot, state)| {
             let path = format!("{}.{}.{}", slot.component, slot.part, state);
             let layer = deps.declared.get(&format!("style.{path}.{name}")).unwrap_or(&deps.builtin);
             format!("{layer} · {path}")
         });
-        let value = match get(&spec) {
-            Some(Value::Paint(_)) if name == "bg" && look.bg.is_none() => {
-                "Transparent (window ground)".into()
-            }
-            Some(Value::Paint(paint)) => {
+        let value = match value {
+            Value::Paint(_) if name == "bg" && set.transparent_ground(key, spec.bg) => "Transparent (window ground)".into(),
+            Value::Paint(paint) => {
                 deps.paint(paint, &mut source);
                 hex_string(set.paint(paint))
             }
-            Some(Value::Radius(role)) => {
+            Value::Radius(role) => {
                 deps.note(&mut source, &format!("radius.{role}"));
                 px(set.radius(role))
             }
-            Some(Value::Padding(n)) => {
+            Value::Padding(n) => {
                 deps.note(&mut source, "scale.space");
                 px(n * set.space_scale)
             }
-            Some(Value::Pixels(n)) => px(n),
-            None => {
-                let default = match name {
-                    "border_width" if spec.border.is_some() => Some(look.border.width),
-                    "rail.width" => look.rail.map(|rail| rail.width),
-                    "rail.gap" => look.rail.map(|rail| rail.gap),
-                    _ => None,
-                };
-                match default {
-                    Some(n) => {
-                        source = "Built-in recipe default".into();
-                        px(n)
-                    }
-                    None if name.starts_with("cut.") || name.starts_with("rail.") => return None,
-                    None => "Not set".into(),
-                }
-            }
+            Value::Pixels(n) => px(n),
         };
         Some(Field { name, value, source })
     }).collect()

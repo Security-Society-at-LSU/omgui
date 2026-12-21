@@ -26,22 +26,6 @@ pub struct ThemeService<'a, C> {
     codec: &'a C,
 }
 
-impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
-    pub fn new(data: &'a Path, codec: &'a C) -> Self { Self { data, codec } }
-
-    pub fn catalog(&self) -> (ThemeCatalog, Vec<String>) {
-        ThemeCatalog::scan(&self.data.join("themes"))
-    }
-
-    pub fn read(&self, dark: bool, known: Option<&str>) -> Option<ThemeSnapshot> {
-        read(self.data, self.codec, dark, known)
-    }
-
-    pub fn edit(&self, dark: bool, command: ThemeCommand) -> Result<()> {
-        edit(self.data, self.codec, dark, command)
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeSnapshot {
@@ -237,48 +221,6 @@ fn stamp_tree(path: &Path, depth: usize, remaining: &mut usize, hash: &mut Defau
     }
 }
 
-fn read(data: &Path, codec: &impl ThemeCodec<toml::Table>, dark: bool, known: Option<&str>) -> Option<ThemeSnapshot> {
-    let raw = optional_document(&codec.config_path(data));
-    let settings = raw.as_ref().ok().and_then(|c| codec.config(c.as_deref()).ok());
-    let valid = settings.is_some();
-    let config = settings.unwrap_or_default();
-    let source = ProfileSource::read(data, codec, &config);
-    let themes = data.join("themes");
-    let revision = revision(data, dark, &raw, &source, &themes);
-    if known == Some(revision.as_str()) { return None; }
-    let preferred = preferred(&config, dark);
-    let mut notices = Vec::new();
-    if !valid { notices.push("Appearance preferences could not be read; using defaults".into()); }
-    let profile = source.as_ref().map_err(|e| omgui_util_api::error::err(Errc::Io, format!("Read active profile: {e}"))).and_then(ProfileSource::profile);
-    let (appearance, profile_name) = match profile {
-        Ok((profile, warnings)) => {
-            notices.extend(warnings);
-            let (name, appearance) = codec.appearance(profile);
-            (appearance, (valid && !name.trim().is_empty()).then_some(name))
-        }
-        Err(e) => { notices.push(e.to_string()); (Appearance::default(), None) }
-    };
-    let (catalog, warnings) = ThemeCatalog::scan(&themes);
-    notices.extend(warnings);
-    let (set, mut wire, errors) = wire::resolve(&catalog, &appearance, preferred);
-    let mut choices: Vec<_> = THEMES.iter().map(|&(id, name, _)| ThemeChoice { id: id.into(), name: name.into(), extends: None }).collect();
-    choices.extend(catalog.user_themes().iter().map(|t| ThemeChoice { id: t.id.clone(), name: t.name.clone(), extends: t.extends.clone() }));
-    let active = if choices.iter().any(|c| c.id == appearance.theme.as_str()) { appearance.theme.0 } else { ThemeRef::SYSTEM.into() };
-    notices.extend(errors.into_iter().map(|e| e.to_string()));
-    let profile_fonts = source.ok().map(|profile| profile.path.with_file_name("fonts"));
-    let assets = assets::collect(&set, profile_fonts.as_deref(), &mut wire, &mut notices);
-    notices.truncate(DIAGNOSTICS);
-    for notice in &mut notices {
-        if !notice.starts_with("Theme:") { notice.insert_str(0, "Theme: "); }
-        notice.truncate(notice.floor_char_boundary(2048));
-    }
-    Some(ThemeSnapshot {
-        schema_version: SCHEMA_VERSION,
-        revision, active, profile_name, variant: set.variant.as_str(), choices, values: wire.values,
-        overrides: wire.overrides, sources: wire.sources, recipes: wire.recipes, notices, assets,
-    })
-}
-
 fn checked_value(key: &str, input: &str) -> Result<Value> {
     let input = input.trim();
     if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
@@ -315,57 +257,107 @@ fn validate_name(name: &str) -> Result<&str> {
     else { fail(Errc::InvalidArgument, "A theme name must be nonempty and at most 256 bytes") }
 }
 
-fn edit(data: &Path, codec: &impl ThemeCodec<toml::Table>, dark: bool, command: ThemeCommand) -> Result<()> {
-    let path = codec.config_path(data);
-    let raw = optional_document(&path).context("Read appearance preferences")?;
-    let config = codec.config(raw.as_deref()).context("Read appearance preferences")?;
-    let preferred = preferred(&config, dark);
-    let source = ProfileSource::read(data, codec, &config).context("Read active profile")?;
-    let (_, before) = codec.appearance(source.profile()?.0);
-    let mut appearance = before.clone();
-    let dir = data.join("themes");
-    match command {
-        ThemeCommand::Select { id } => {
-            if !THEMES.iter().any(|&(builtin, ..)| builtin == id)
-                && !ThemeCatalog::scan(&dir).0.user_themes().iter().any(|t| t.id == id) {
-                return fail(Errc::InvalidArgument, "Unknown theme");
-            }
-            appearance.theme = ThemeRef(id);
-            if appearance.theme.as_str() == ThemeRef::SYSTEM && config.color_scheme.is_some() && let Some(original) = raw.as_deref() {
-                clear_legacy_color_scheme(&path, original)?;
-            }
-        }
-        ThemeCommand::Override { key, value } => {
-            if key.len() > 128 || !key.contains('.') || !key.split('.').all(|part| !part.is_empty()
-                && part.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))) {
-                return fail(Errc::InvalidArgument, "Invalid theme token name");
-            }
-            let value = value.as_deref().map(|input| checked_value(&key, input)).transpose()?;
-            crate::set_override(&mut appearance.overrides, &key, value);
-        }
-        ThemeCommand::Plain { value } => {
-            let base = if value { false } else {
-                ThemeCatalog::scan(&dir).0.resolve(&Appearance { theme: appearance.theme.clone(), ..Appearance::default() }, preferred).0.window.plain
-            };
-            crate::set_override(&mut appearance.overrides, "window.plain", (value || base).then_some(Value::Boolean(value)));
-        }
-        ThemeCommand::Save { id, name, include_sizing, extend } => {
-            validate_id(&id)?;
-            let options = crate::SaveOptions { variant: preferred, include_sizing, extend };
-            appearance = ThemeCatalog::scan(&dir).0.save_as_theme_named(&dir, &id, validate_name(&name)?, &appearance, options)
-                .context("Save theme")?;
-        }
-        ThemeCommand::Export { id, name } => {
-            validate_id(&id)?;
-            let set = ThemeCatalog::scan(&dir).0.resolve(&appearance, preferred).0;
-            return crate::export_theme_named(&dir, &id, validate_name(&name)?, &set).context("Export theme");
-        }
-        ThemeCommand::Delete { id } => {
-            validate_id(&id)?;
-            crate::delete_theme(&dir, &id).context("Delete theme")?;
-            if appearance.theme.as_str() == id { appearance.theme = ThemeRef::default(); }
-        }
+impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
+    pub fn new(data: &'a Path, codec: &'a C) -> Self { Self { data, codec } }
+
+    pub fn catalog(&self) -> (ThemeCatalog, Vec<String>) {
+        ThemeCatalog::scan(&self.data.join("themes"))
     }
-    if appearance != before { source.write(&appearance)?; }
-    Ok(())
+
+    pub fn read(&self, dark: bool, known: Option<&str>) -> Option<ThemeSnapshot> {
+        let raw = optional_document(&self.codec.config_path(self.data));
+        let settings = raw.as_ref().ok().and_then(|c| self.codec.config(c.as_deref()).ok());
+        let valid = settings.is_some();
+        let config = settings.unwrap_or_default();
+        let source = ProfileSource::read(self.data, self.codec, &config);
+        let themes = self.data.join("themes");
+        let revision = revision(self.data, dark, &raw, &source, &themes);
+        if known == Some(revision.as_str()) { return None; }
+        let preferred = preferred(&config, dark);
+        let mut notices = Vec::new();
+        if !valid { notices.push("Appearance preferences could not be read; using defaults".into()); }
+        let profile = source.as_ref().map_err(|e| omgui_util_api::error::err(Errc::Io, format!("Read active profile: {e}"))).and_then(ProfileSource::profile);
+        let (appearance, profile_name) = match profile {
+            Ok((profile, warnings)) => {
+                notices.extend(warnings);
+                let (name, appearance) = self.codec.appearance(profile);
+                (appearance, (valid && !name.trim().is_empty()).then_some(name))
+            }
+            Err(e) => { notices.push(e.to_string()); (Appearance::default(), None) }
+        };
+        let (catalog, warnings) = ThemeCatalog::scan(&themes);
+        notices.extend(warnings);
+        let (set, mut wire, errors) = wire::resolve(&catalog, &appearance, preferred);
+        let mut choices: Vec<_> = THEMES.iter().map(|&(id, name, _)| ThemeChoice { id: id.into(), name: name.into(), extends: None }).collect();
+        choices.extend(catalog.user_themes().iter().map(|t| ThemeChoice { id: t.id.clone(), name: t.name.clone(), extends: t.extends.clone() }));
+        let active = if choices.iter().any(|c| c.id == appearance.theme.as_str()) { appearance.theme.0 } else { ThemeRef::SYSTEM.into() };
+        notices.extend(errors.into_iter().map(|e| e.to_string()));
+        let profile_fonts = source.ok().map(|profile| profile.path.with_file_name("fonts"));
+        let assets = assets::collect(&set, profile_fonts.as_deref(), &mut wire, &mut notices);
+        notices.truncate(DIAGNOSTICS);
+        for notice in &mut notices {
+            if !notice.starts_with("Theme:") { notice.insert_str(0, "Theme: "); }
+            notice.truncate(notice.floor_char_boundary(2048));
+        }
+        Some(ThemeSnapshot {
+            schema_version: SCHEMA_VERSION,
+            revision, active, profile_name, variant: set.variant.as_str(), choices, values: wire.values,
+            overrides: wire.overrides, sources: wire.sources, recipes: wire.recipes, notices, assets,
+        })
+    }
+
+    pub fn edit(&self, dark: bool, command: ThemeCommand) -> Result<()> {
+        let path = self.codec.config_path(self.data);
+        let raw = optional_document(&path).context("Read appearance preferences")?;
+        let config = self.codec.config(raw.as_deref()).context("Read appearance preferences")?;
+        let preferred = preferred(&config, dark);
+        let source = ProfileSource::read(self.data, self.codec, &config).context("Read active profile")?;
+        let (_, before) = self.codec.appearance(source.profile()?.0);
+        let mut appearance = before.clone();
+        let dir = self.data.join("themes");
+        match command {
+            ThemeCommand::Select { id } => {
+                if !THEMES.iter().any(|&(builtin, ..)| builtin == id)
+                    && !ThemeCatalog::scan(&dir).0.user_themes().iter().any(|t| t.id == id) {
+                    return fail(Errc::InvalidArgument, "Unknown theme");
+                }
+                appearance.theme = ThemeRef(id);
+                if appearance.theme.as_str() == ThemeRef::SYSTEM && config.color_scheme.is_some() && let Some(original) = raw.as_deref() {
+                    clear_legacy_color_scheme(&path, original)?;
+                }
+            }
+            ThemeCommand::Override { key, value } => {
+                if key.len() > 128 || !key.contains('.') || !key.split('.').all(|part| !part.is_empty()
+                    && part.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))) {
+                    return fail(Errc::InvalidArgument, "Invalid theme token name");
+                }
+                let value = value.as_deref().map(|input| checked_value(&key, input)).transpose()?;
+                crate::set_override(&mut appearance.overrides, &key, value);
+            }
+            ThemeCommand::Plain { value } => {
+                let base = if value { false } else {
+                    ThemeCatalog::scan(&dir).0.resolve(&Appearance { theme: appearance.theme.clone(), ..Appearance::default() }, preferred).0.window.plain
+                };
+                crate::set_override(&mut appearance.overrides, "window.plain", (value || base).then_some(Value::Boolean(value)));
+            }
+            ThemeCommand::Save { id, name, include_sizing, extend } => {
+                validate_id(&id)?;
+                let options = crate::SaveOptions { variant: preferred, include_sizing, extend };
+                appearance = ThemeCatalog::scan(&dir).0.save_as_theme_named(&dir, &id, validate_name(&name)?, &appearance, options)
+                    .context("Save theme")?;
+            }
+            ThemeCommand::Export { id, name } => {
+                validate_id(&id)?;
+                let set = ThemeCatalog::scan(&dir).0.resolve(&appearance, preferred).0;
+                return crate::export_theme_named(&dir, &id, validate_name(&name)?, &set).context("Export theme");
+            }
+            ThemeCommand::Delete { id } => {
+                validate_id(&id)?;
+                crate::delete_theme(&dir, &id).context("Delete theme")?;
+                if appearance.theme.as_str() == id { appearance.theme = ThemeRef::default(); }
+            }
+        }
+        if appearance != before { source.write(&appearance)?; }
+        Ok(())
+    }
 }

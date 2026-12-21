@@ -80,10 +80,6 @@ omgui_util_api::str_enum! {
 const _: () = assert!(ColorRole::COUNT <= u128::BITS as usize, "explicit colour bits live in a u128");
 
 impl ColorRole {
-    pub fn term(n: usize) -> Self { Self::ALL[Self::Term0 as usize + n.min(15)] }
-
-    pub fn chip(n: u32) -> Self { Self::ALL[Self::Chip1 as usize + (n.saturating_sub(1) as usize % 5)] }
-
     fn inherited(self, explicit: impl Fn(Self) -> bool) -> Option<Paint> {
         if explicit(self) { return None; }
         self.syntax_source().filter(|&role| explicit(role)).map(Paint::Role).or_else(|| self.fallback())
@@ -106,9 +102,8 @@ impl ColorRole {
     pub fn fallback(self) -> Option<Paint> {
         Some(match self {
             Self::ShimmerBase => Paint::Role(Self::Text2),
-            Self::ShimmerPeak => Paint::Role(Self::Accent),
+            Self::ShimmerPeak | Self::Loader => Paint::Role(Self::Accent),
             Self::ShimmerMid => Paint::Alpha(Self::ShimmerPeak, AlphaRole::Muted),
-            Self::Loader => Paint::Role(Self::Accent),
             Self::Done => Paint::Role(Self::Ok),
             _ => return None,
         })

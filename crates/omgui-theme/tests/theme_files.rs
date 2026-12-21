@@ -474,11 +474,18 @@ fn field_alias_forms_apply() {
     let (t, wire) = dark_wire(r##"
         style.input.field.base."border.width" = 3
         style.button.primary.base.padding = 9
+        style.sidebar.list.base.rail.color = "accent"
     "##);
     for (key, value) in [("input.field.base.border_width", "3"), ("button.primary.base.padding_x", "9"), ("button.primary.base.padding_y", "9")] {
         let path = format!("style.{key}");
         assert_eq!(wire.sources[&path], "Profile override");
         assert_eq!(wire.values[&path], value);
+    }
+    for (field, expected) in [("rail.width", "1"), ("rail.gap", "0")] {
+        let path = format!("style.sidebar.list.base.{field}");
+        assert_eq!(wire.values[&path], expected);
+        assert_eq!(wire.sources[&path], "Built-in (dark)");
+        assert!(!wire.recipes.style("sidebar.list", Interaction::default()).unwrap().contains_key(field));
     }
     assert_eq!(t.look(key("input", "field"), StyleState::Base).border.width, 3.0, "`border.width` aliases `border_width`");
     let primary = t.look(key("button", "primary"), StyleState::Base);

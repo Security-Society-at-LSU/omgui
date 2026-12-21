@@ -103,22 +103,14 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
     }
     for &key in set.styles.keys() {
         for &state in StyleState::ALL {
-            let spec = set.spec_of(key, state);
-            let look = set.look_for(key, spec);
-            let mut add = |field, value, source: &str| {
-                let key = recipe_key(key, state, field);
-                sources.insert(key.clone(), source.to_owned());
-                values.insert(key, value);
-            };
+            let mut spec = set.spec_of(key, state).with_defaults();
+            if set.transparent_ground(key, spec.bg) { spec.bg = Some(Paint::Literal(crate::model::Color::TRANSPARENT)); }
             fields(&set, spec, |field, value| {
                 let source = recipes::origin(&set, &declared, key, state.into(), field).unwrap_or(&builtin);
-                add(field.0, if field.0 == "bg" && look.bg.is_none() { "#00000000".to_owned() } else { value }, source);
+                let path = recipe_key(key, state, field.0);
+                sources.insert(path.clone(), source.to_owned());
+                values.insert(path, value);
             });
-            if spec.border.is_some() && spec.border_width.is_none() { add("border_width", look.border.width.to_string(), &builtin); }
-            if let Some(rail) = look.rail {
-                if spec.rail_width.is_none() { add("rail.width", rail.width.to_string(), &builtin); }
-                if spec.rail_gap.is_none() { add("rail.gap", rail.gap.to_string(), &builtin); }
-            }
         }
     }
     let mut overrides = Values::new();
