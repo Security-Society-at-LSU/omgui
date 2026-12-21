@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import type {Permission, ResourceRow} from '../shared/api';
 import {
   arrangeContacts, chosenFolderResource, emptyGrantForm, folderCrumbs, formatBytes, grantRequest, joinFolderPath,
-  keyProblem, selectResource, type Contact,
+  keyProblem, saveFolderDraft, selectResource, type Contact,
 } from './peersModel';
 
 function contact(key: string, name: string, online: boolean, lastSeenMs: number | null, appVersion: string, source = 'LAN (mDNS)'): Contact {
@@ -75,4 +75,17 @@ test('formatBytes picks a readable unit', () => {
   assert.equal(formatBytes(1023), '1023 B');
   assert.equal(formatBytes(1024), '1.0 KiB');
   assert.equal(formatBytes(1024 * 1024 * 12), '12 MiB');
+});
+
+test('two editors cannot overwrite a newer shared file or save over an in-flight write', async () => {
+  let saved = 'original';
+  const save = (base: string, draft: string) => saveFolderDraft('screen', 'notes.txt', base,
+    async () => saved, async () => { saved = draft; });
+  const first = save('original', 'first edit');
+  await assert.rejects(save('original', 'overlap'), /Another tile/);
+  await first;
+  await assert.rejects(save('original', 'stale'), /file changed/);
+  assert.equal(saved, 'first edit');
+  await save('first edit', 'merged');
+  assert.equal(saved, 'merged');
 });

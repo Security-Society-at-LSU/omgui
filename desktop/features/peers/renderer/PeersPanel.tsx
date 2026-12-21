@@ -14,7 +14,7 @@ import {remoteFeed} from '../../../ui/remoteFeed';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {
   arrangeContacts, chosenFolderResource, emptyGrantForm, filterContacts, formatBytes, folderCrumbs, grantRequest, joinFolderPath,
-  keyProblem, PEER_SORTS, scanNotice, selectResource, type PeerSort,
+  keyProblem, PEER_SORTS, saveFolderDraft, scanNotice, selectResource, type PeerSort,
 } from './peersModel';
 
 const peersFeed = remoteFeed(() => client().peersSnapshot(), PEERS_REFRESH_MS);
@@ -503,7 +503,9 @@ function FolderFile({id, file, canWrite, busy, command}: Controls & {
         <Text type="code" wordBreak="break-all">{file.path}</Text>
         <HStack {...wrapRow}>
           {canWrite && !file.binary && text != null && actionButton('Save', 'primary',
-            command(() => client().peersSaveFolderFile(id, file.path, draft), 'File saved', () => setText(draft)), busy || draft === text)}
+            command(() => saveFolderDraft(id, file.path, text,
+              () => client().peersFolderFileText(id, file.path),
+              () => client().peersSaveFolderFile(id, file.path, draft)), 'File saved', () => setText(draft)), busy || draft === text)}
           {canWrite && text == null && !file.binary && <Text type="supporting">View only</Text>}
           {actionButton('Close file', 'ghost', command(() => client().peersCloseFolderFile(id)), busy)}
         </HStack>

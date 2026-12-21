@@ -113,3 +113,18 @@ export function folderCrumbs(folder: string, path: string): [string, string][] {
 export function scanNotice(found: number): string {
   return `Tailnet scan found ${found} node${found === 1 ? '' : 's'}`;
 }
+
+const savingFiles = new Set<string>();
+
+export async function saveFolderDraft<T>(screen: string, path: string, base: string,
+  read: () => Promise<string | null>, write: () => Promise<T>) {
+  const key = JSON.stringify([screen, path]);
+  if (savingFiles.has(key)) throw new Error('Another tile is saving this file. Try again when it finishes.');
+  savingFiles.add(key);
+  try {
+    if (await read() !== base) throw new Error('This file changed. Copy your edits before reopening it to see the latest version.');
+    return await write();
+  } finally {
+    savingFiles.delete(key);
+  }
+}
