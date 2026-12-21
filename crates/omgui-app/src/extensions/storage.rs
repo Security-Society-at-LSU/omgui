@@ -78,25 +78,18 @@ impl Storage {
             Set { key, value } => Some(self.write(key_path(&key)?, &serde_json::to_vec(&value)?)?),
             Delete { key } => {
                 let path = key_path(&key)?;
-                match fs::remove_file(self.path(&path)?) {
-                    Ok(()) => Some(path),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error),
-                }
+                omgui_fs::optional(fs::remove_file(self.path(&path)?))?.map(|()| path)
             }
             FileRead { path } => return Ok((Value::String(fs::read_to_string(self.path(Path::new(&path))?)?), None)),
             FileWrite { path, content } => Some(self.write(path.into(), content.as_bytes())?),
             FileList { path } => {
                 let mut names = Vec::new();
-                match fs::read_dir(self.path(Path::new(&path))?) {
-                    Ok(entries) => for entry in entries {
-                        let entry = entry?;
-                        if !omgui_fs::is_link(&fs::symlink_metadata(entry.path())?) {
-                            names.push(entry.file_name().to_string_lossy().into_owned());
-                        }
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                let entries = omgui_fs::optional(fs::read_dir(self.path(Path::new(&path))?))?;
+                for entry in entries.into_iter().flatten() {
+                    let entry = entry?;
+                    if !omgui_fs::is_link(&fs::symlink_metadata(entry.path())?) {
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
                 }
                 names.sort_unstable();
                 return Ok((json!(names), None));

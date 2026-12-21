@@ -200,11 +200,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn optional_text(path: &Path) -> Result<Option<String>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| path.display()),
-    }
+    omgui_fs::optional(fs::read_to_string(path)).with_context(|| path.display())
 }
 
 fn graph_path(dir: &Path, revision: u32) -> PathBuf {

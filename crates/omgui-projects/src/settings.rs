@@ -22,10 +22,7 @@ fn at(path: &Path, code: Errc, e: impl std::fmt::Display) -> Error {
 }
 
 fn optional<T>(path: &Path, result: io::Result<T>) -> Result<Option<T>> {
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        other => other.map(Some).with_context(|| path.display()),
-    }
+    omgui_fs::optional(result).with_context(|| path.display())
 }
 
 fn exists(path: &Path) -> Result<bool> {

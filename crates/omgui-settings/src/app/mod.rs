@@ -55,11 +55,7 @@ pub fn valid_path_component(name: &str) -> bool {
 
 pub fn checked_entry(path: &Path, directory: bool, context: &str) -> std::io::Result<Option<std::fs::Metadata>> {
     use std::io::{Error, ErrorKind};
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let Some(meta) = omgui_fs::optional(path.symlink_metadata())? else { return Ok(None) };
     let expected = if directory { meta.is_dir() } else { meta.is_file() };
     if omgui_fs::is_link(&meta) || !expected {
         return Err(Error::new(ErrorKind::PermissionDenied, format!("Unsafe {context} path: {}", path.display())));

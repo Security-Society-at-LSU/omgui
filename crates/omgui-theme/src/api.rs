@@ -147,20 +147,15 @@ fn clear_legacy_color_scheme(path: &Path, original: &[u8]) -> Result<()> {
 }
 
 fn optional_dir(path: &Path) -> io::Result<bool> {
-    match local_metadata(path) {
-        Ok(meta) if meta.is_dir() => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} isn't a directory", path.display()))),
+    match omgui_fs::optional(local_metadata(path))? {
+        None => Ok(false),
+        Some(meta) if meta.is_dir() => Ok(true),
+        Some(_) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} isn't a directory", path.display()))),
     }
 }
 
 fn optional_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match read_local(path, PROFILE_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+    omgui_fs::optional(read_local(path, PROFILE_BYTES))
 }
 
 fn preferred(config: &Config, dark: bool) -> Variant {

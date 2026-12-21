@@ -77,11 +77,7 @@ fn project_dir(cwd: &Path, relative: &Path) -> Result<PathBuf, String> {
 
 fn list(dir: &Path) -> io::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(names),
-        Err(error) => return Err(error),
-    };
+    let Some(entries) = omgui_fs::optional(fs::read_dir(dir))? else { return Ok(names) };
     for entry in entries {
         let path = entry?.path();
         let Some(meta) = metadata(&path)? else { continue };
@@ -114,11 +110,7 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    omgui_fs::optional(fs::symlink_metadata(path))
 }
 
 fn regular_file(path: &Path) -> io::Result<bool> {
