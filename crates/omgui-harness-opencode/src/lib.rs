@@ -119,9 +119,11 @@ impl OpenCodeAdapter {
         self
     }
 
-    fn isolation_support_reason(version: &str) -> String {
+    fn isolation_restriction(&self) -> Option<String> {
+        if self.executable.is_none() { return Some(EXTERNAL_UNSUPPORTED.into()) }
+        let ProbeState::Probed { version, .. } = self.probe.state() else { return None };
         let (major, minor, patch) = owned::MIN_ISOLATION_VERSION;
-        format!("OpenCode {version} startup isolation not available; version {major}.{minor}.{patch} or newer is required")
+        (!isolation_available(&version)).then(|| format!("OpenCode {version} startup isolation not available; version {major}.{minor}.{patch} or newer is required"))
     }
 
     fn owned_caller_qualified(&self) -> bool {
@@ -257,23 +259,12 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn delegation_support(&self) -> DelegationSupport {
-        if self.executable.is_none() {
-            return DelegationSupport::unsupported(EXTERNAL_UNSUPPORTED);
-        }
-        if let ProbeState::Probed { version, .. } = self.probe.state() && !isolation_available(&version) {
-            return DelegationSupport::unsupported(&Self::isolation_support_reason(&version));
-        }
+        if let Some(reason) = self.isolation_restriction() { return DelegationSupport::unsupported(&reason) }
         self.probe.support(HARNESS, |_, level| Some((CAVEAT.to_owned(), level)))
     }
 
     fn delegation_reason(&self) -> Option<String> {
-        if self.executable.is_none() {
-            return Some(EXTERNAL_UNSUPPORTED.to_owned());
-        }
-        if let ProbeState::Probed { version, .. } = self.probe.state() && !isolation_available(&version) {
-            return Some(Self::isolation_support_reason(&version));
-        }
-        self.probe.reason(HARNESS, |_, level| Some((CAVEAT.to_owned(), level)))
+        self.isolation_restriction().or_else(|| self.probe.reason(HARNESS, |_, level| Some((CAVEAT.to_owned(), level))))
     }
 
     fn interop_restriction(&self) -> Option<&'static str> {
@@ -389,35 +380,28 @@ impl Inner {
 }
 
 async fn read_events(inner: Arc<Inner>, mut events: Response) {
-    let (mut buf, mut data) = (Vec::new(), None::<String>);
+    let (mut buf, mut data) = (Vec::new(), String::new());
     let reason = loop {
         let chunk = match events.chunk().await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break "the OpenCode event stream ended".to_owned(),
             Err(error) => break format!("the OpenCode event stream failed: {}", error.without_url()),
         };
+        let prior = buf.len();
         buf.extend_from_slice(&chunk);
-        let mut start = 0;
-        while let Some(end) = buf[start..].iter().position(|b| *b == b'\n') {
-            let line = &buf[start..start + end];
-            start += end + 1;
+        let Some(end) = chunk.iter().rposition(|&b| b == b'\n') else { continue };
+        for line in buf[..prior + end].split(|&b| b == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() {
-                if let Some(data) = data.take() {
-                    inner.event(&data);
+                if let Some(event) = std::mem::take(&mut data).strip_suffix('\n') {
+                    inner.event(event);
                 }
             } else if let Some(value) = if line == b"data" { Some(&b""[..]) } else { line.strip_prefix(b"data:") } {
-                let value = String::from_utf8_lossy(value.strip_prefix(b" ").unwrap_or(value));
-                match &mut data {
-                    Some(data) => {
-                        data.push('\n');
-                        data.push_str(&value);
-                    }
-                    None => data = Some(value.into_owned()),
-                }
+                data.push_str(&String::from_utf8_lossy(value.strip_prefix(b" ").unwrap_or(value)));
+                data.push('\n');
             }
         }
-        buf.drain(..start);
+        buf.drain(..=prior + end);
     };
     *inner.failure.locked() = Some(reason);
     omgui_harness_runtime::publish_state(&inner.state, SessionState::Closed);
@@ -564,7 +548,10 @@ impl HarnessSession for OpenCodeSession {
     async fn shutdown(&self) -> Result<()> {
         omgui_harness_runtime::publish_state(&self.inner.state, SessionState::Closed);
         self.worker.abort();
-        let mut server = self.owned.lock().await;
+        let mut server = match self.owned.try_lock() {
+            Ok(server) => server,
+            Err(_) => self.owned.lock().await,
+        };
         if let Some(owned) = server.take() {
             owned.shutdown(&self.inner.client).await;
         }

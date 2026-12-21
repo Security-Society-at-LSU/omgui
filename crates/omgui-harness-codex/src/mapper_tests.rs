@@ -126,3 +126,16 @@ fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
         }
     }
 }
+
+#[test]
+fn duplicate_tool_starts_keep_one_call_and_mixed_results_retain_metadata() {
+    let sink = MemorySink::new();
+    let (w, mut mapper) = setup(&sink);
+    let params = json!({"item":{"id":"lookup","type":"mcpToolCall","result":{"content":[{"text":"one"},{"z":1,"a":2}]}}});
+    for event in ["item/started", "item/started", "item/completed"] {
+        mapper.handle(None, event, params.clone(), &w).unwrap();
+    }
+    let dom = sink.dom();
+    assert_eq!(dom.iter().filter(|node| node.kind == E::Call).count(), 1);
+    assert_eq!(dom.iter().find(|node| node.kind == E::Result).unwrap().text, r#"[{"text":"one"},{"a":2,"z":1}]"#);
+}

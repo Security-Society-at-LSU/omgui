@@ -213,16 +213,13 @@ fn call(dom: &Dom, node: &Node) -> Result<Json> {
     let mut part = oc(node)?;
     let started = node.int_attr(attr::STARTED);
     let id = node.str_attr(X_PART).map_or_else(|| ascending("prt", started.unwrap_or(0)), str::to_owned);
-    let status = str_at(&part, "/state/status").map_or_else(
-        || match node.str_attr(attr::STATUS).and_then(CallStatus::parse) {
-            Some(CallStatus::Pending) => "pending".to_owned(),
-            Some(CallStatus::Running) => "running".to_owned(),
-            Some(CallStatus::Error | CallStatus::Cancelled) => "error".to_owned(),
-            _ => "completed".to_owned(),
-        },
-        str::to_owned,
-    );
-    let call_id = node.str_attr(attr::CALL_ID).unwrap_or(&id).to_owned();
+    let status = str_at(&part, "/state/status").unwrap_or_else(|| match node.str_attr(attr::STATUS).and_then(CallStatus::parse) {
+        Some(CallStatus::Pending) => "pending",
+        Some(CallStatus::Running) => "running",
+        Some(CallStatus::Error | CallStatus::Cancelled) => "error",
+        _ => "completed",
+    }).to_owned();
+    let call_id = node.str_attr(attr::CALL_ID).unwrap_or(&id);
     fill(&mut part, [("/id", json!(id)), ("/type", json!("tool")), ("/callID", json!(call_id)), ("/tool", json!(node.str_attr(attr::TOOL).unwrap_or(""))), ("/state/status", json!(status))]);
     let text = |kind| dom.children_of_kind(node.id, kind).next().map_or("", |n| n.text.as_str());
     let input = text(K::Input);

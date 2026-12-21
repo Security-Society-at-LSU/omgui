@@ -64,7 +64,7 @@ struct InputGroup {
     answers: Map<String, Json>,
 }
 
-type Notification = fn(&mut Mapper, &Json, &DomWriter) -> Result<()>;
+type Notification = fn(&mut Mapper, &mut Json, &DomWriter) -> Result<()>;
 type Request = fn(&mut Mapper, Json, &mut Json, &DomWriter) -> Result<Option<Reply>>;
 
 const NOTIFICATIONS: &[(&str, Notification)] = &[
@@ -153,10 +153,10 @@ fn changes(item: &Json) -> impl Iterator<Item = &Json> {
     item.get("changes").and_then(Json::as_array).into_iter().flatten()
 }
 
-fn content_text(items: Option<&Json>) -> String {
-    let Some(items) = items.and_then(Json::as_array) else { return String::new() };
+fn content_text(items: Option<&mut Json>) -> String {
+    let Some(Json::Array(items)) = items.map(Json::take) else { return String::new() };
     let texts: Vec<&str> = items.iter().filter_map(|i| str_at(i, "text")).collect();
-    if texts.len() == items.len() { texts.join("\n") } else { canonical(Json::Array(items.clone())) }
+    if texts.len() == items.len() { texts.join("\n") } else { canonical(Json::Array(items)) }
 }
 
 fn first_line(text: &str) -> String {
@@ -250,24 +250,21 @@ impl Mapper {
     }
 
     pub fn handle(&mut self, id: Option<Json>, method: &str, mut params: Json, w: &DomWriter) -> Result<Option<Reply>> {
-        match id {
-            Some(id) => match REQUESTS.iter().find(|(name, _)| *name == method) {
+        if let Some(id) = id {
+            return match REQUESTS.iter().find(|(name, _)| *name == method) {
                 Some((_, handler)) => handler(self, id, &mut params, w),
                 None => Ok(Some(Reply::Error { id, code: omgui_rpc::jsonrpc::METHOD_NOT_FOUND, message: format!("{method} isn't supported") })),
-            },
-            None if self.ledger.state() == SessionState::Closed => Ok(None),
-            None => match NOTIFICATIONS.iter().find(|(name, _)| *name == method) {
-                Some((_, handler)) => handler(self, &params, w).map(|()| None),
-                None => {
-                    if let (Some(turn), Some(id)) = (self.ledger.turn(), str_at(&params, "turnId"))
-                        && self.turn_id.as_deref() == Some(id)
-                    {
-                        w.ext(turn.node, HARNESS, method, canonical(params))?;
-                    }
-                    Ok(None)
-                }
-            },
+            };
         }
+        if self.ledger.state() == SessionState::Closed { return Ok(None) }
+        if let Some((_, handler)) = NOTIFICATIONS.iter().find(|(name, _)| *name == method) {
+            handler(self, &mut params, w)?;
+        } else if let (Some(turn), Some(id)) = (self.ledger.turn(), str_at(&params, "turnId"))
+            && self.turn_id.as_deref() == Some(id)
+        {
+            w.ext(turn.node, HARNESS, method, canonical(params))?;
+        }
+        Ok(None)
     }
 
     fn matching_turn(&self, id: Option<&str>) -> Option<NodeId> {
@@ -288,7 +285,7 @@ impl Mapper {
         Ok(node)
     }
 
-    fn error(&mut self, params: &Json, w: &DomWriter) -> Result<()> {
+    fn error(&mut self, params: &mut Json, w: &DomWriter) -> Result<()> {
         let Some(node) = self.matching_turn(str_at(params, "turnId")) else { return Ok(()) };
         let message = params.get("error").and_then(|e| str_at(e, "message")).unwrap_or_default();
         if params.get("willRetry").and_then(Json::as_bool) == Some(true) {
@@ -327,12 +324,12 @@ impl Mapper {
         Ok(node)
     }
 
-    fn track(&mut self, id: &str, node: NodeId, kind: Kind) {
+    fn track(&mut self, id: &str, node: NodeId, kind: Kind) -> &mut Item {
         let id = Arc::<str>::from(id);
         if kind != Kind::User {
             self.ledger.open(id.clone(), node);
         }
-        self.items.insert(id, Item { node, kind, has_text: false, result: None, diff: String::new() });
+        self.items.entry(id).insert_entry(Item { node, kind, has_text: false, result: None, diff: String::new() }).into_mut()
     }
 
     fn text_delta(&mut self, params: &Json, kind: Kind, item_type: &str, w: &DomWriter) -> Result<()> {
@@ -345,14 +342,14 @@ impl Mapper {
         Ok(())
     }
 
-    fn summary_part(&mut self, params: &Json, w: &DomWriter) -> Result<()> {
+    fn summary_part(&mut self, params: &mut Json, w: &DomWriter) -> Result<()> {
         if let Some(item) = str_at(params, "itemId").and_then(|id| self.items.get(id)).filter(|item| item.has_text) {
             w.append(item.node, "\n\n")?;
         }
         Ok(())
     }
 
-    fn output_delta(&mut self, params: &Json, w: &DomWriter) -> Result<()> {
+    fn output_delta(&mut self, params: &mut Json, w: &DomWriter) -> Result<()> {
         let (Some(id), Some(delta)) = (str_at(params, "itemId"), str_at(params, "delta")) else { return Ok(()) };
         let Some(item) = self.items.get_mut(id) else { return Ok(()) };
         match item.result {
@@ -362,12 +359,22 @@ impl Mapper {
         Ok(())
     }
 
-    fn start_call(&mut self, turn_id: Option<&str>, item: &Json, w: &DomWriter) -> Result<bool> {
+    fn start_call(&mut self, turn_id: Option<&str>, id: &str, item: &Json, w: &DomWriter) -> Result<()> {
         let s = |key| str_at(item, key).unwrap_or_default();
+        let mut diff = String::new();
         let (tool, title, input) = match s("type") {
             "commandExecution" => ("exec_command".into(), Some(s("command").into()), json!({ "command": s("command"), "cwd": item.get("cwd") })),
             "fileChange" => {
-                let paths: Vec<&str> = changes(item).filter_map(|c| str_at(c, "path")).collect();
+                let mut paths = Vec::new();
+                for change in changes(item) {
+                    paths.extend(str_at(change, "path"));
+                    diff.push_str(&change_line(change));
+                    diff.push('\n');
+                    if let Some(patch) = str_at(change, "diff") {
+                        diff.push_str(patch);
+                        if !patch.ends_with('\n') { diff.push('\n'); }
+                    }
+                }
                 ("apply_patch".into(), Some(format!("Edit {}", paths.join(", "))), json!({ "changes": item.get("changes") }))
             }
             "mcpToolCall" => (format!("mcp__{}__{}", s("server"), s("tool")), Some(format!("{}: {}", s("server"), s("tool"))), item.get("arguments").cloned().unwrap_or_default()),
@@ -383,9 +390,8 @@ impl Mapper {
             }
             "webSearch" => ("web_search".into(), Some(s("query").into()), json!({ "query": s("query") })),
             "imageView" => ("view_image".into(), Some(s("path").into()), json!({ "path": s("path") })),
-            _ => return Ok(false),
+            _ => return Ok(()),
         };
-        let Some(id) = str_at(item, "id").filter(|id| !self.items.contains_key(*id)) else { return Ok(true) };
         let started = item.get("startedAtMs").and_then(Json::as_i64).unwrap_or_else(now_ms);
         let mut attrs: Attrs = vec![(attr::TOOL, tool.into()), (attr::CALL_ID, id.into()), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, started.into())];
         attrs.extend(title.map(|t| (attr::TITLE, t.into())));
@@ -393,43 +399,33 @@ impl Mapper {
         self.clear_retry(w)?;
         let node = w.insert(parent, E::Call, attrs, "")?;
         w.insert(node, E::Input, Attrs::new(), canonical(input))?;
-        self.track(id, node, Kind::Call);
-        if s("type") == "fileChange"
-            && let Some(entry) = self.items.get_mut(id)
-        {
-            for change in changes(item) {
-                entry.diff.push_str(&change_line(change));
-                entry.diff.push('\n');
-                if let Some(diff) = str_at(change, "diff") {
-                    entry.diff.push_str(diff);
-                    if !diff.ends_with('\n') {
-                        entry.diff.push('\n');
-                    }
-                }
-            }
-        }
-        Ok(true)
+        self.track(id, node, Kind::Call).diff = diff;
+        Ok(())
     }
 
-    fn item(&mut self, params: &Json, started: bool, w: &DomWriter) -> Result<()> {
-        let (turn_id, Some(item)) = (str_at(params, "turnId"), params.get("item")) else { return Ok(()) };
-        let Some(id) = str_at(item, "id") else { return Ok(()) };
-        let ty = str_at(item, "type").unwrap_or_default();
+    fn item(&mut self, params: &mut Json, started: bool, w: &DomWriter) -> Result<()> {
+        let Some(item) = params.get_mut("item").map(Json::take) else { return Ok(()) };
+        let Some(id) = str_at(&item, "id") else { return Ok(()) };
+        let turn_id = str_at(params, "turnId");
+        let ty = str_at(&item, "type").unwrap_or_default();
         let (kind, text) = match ty {
-            "userMessage" => return self.user_message(turn_id, id, item, w),
-            "agentMessage" | "plan" => (Kind::Message, str_at(item, "text").map(Cow::Borrowed)),
-            "reasoning" => (Kind::Thinking, Some(Cow::Owned(reasoning_text(item)))),
+            "userMessage" => return self.user_message(turn_id, id, &item, w),
+            "agentMessage" | "plan" => (Kind::Message, str_at(&item, "text").map(Cow::Borrowed)),
+            "reasoning" => (Kind::Thinking, Some(Cow::Owned(reasoning_text(&item)))),
             "contextCompaction" if !started => {
                 let attrs = compaction(&mut self.turns, now_ms());
                 return w.insert(self.ledger.session, E::Compaction, attrs, "").map(drop);
             }
-            _ if started => return self.start_call(turn_id, item, w).map(drop),
             _ => {
-                if !self.items.contains_key(id) && !self.start_call(turn_id, item, w)? {
-                    let parent = self.ensure_turn(turn_id, w)?;
-                    return w.ext(parent, HARNESS, &format!("item:{ty}"), canonical(item.clone())).map(drop);
+                if !self.items.contains_key(id) {
+                    self.start_call(turn_id, id, &item, w)?;
                 }
-                return self.finish_call(id, item, w);
+                if started { return Ok(()) }
+                if let Some(entry) = self.take_item(id) {
+                    return self.finish_call(entry, item, w);
+                }
+                let parent = self.ensure_turn(turn_id, w)?;
+                return w.ext(parent, HARNESS, &format!("item:{ty}"), canonical(item)).map(drop);
             }
         };
         let node = self.message_item(turn_id, id, kind, ty, w)?;
@@ -454,15 +450,15 @@ impl Mapper {
         if self.items.contains_key(id) {
             return Ok(());
         }
-        if self.prompted {
-            self.track(id, turn, Kind::User);
-            return Ok(());
-        }
-        self.prompted = true;
-        let content = item.get("content").and_then(Json::as_array).into_iter().flatten();
-        let text = content.filter_map(|i| str_at(i, "text")).collect::<Vec<_>>().join("\n");
-        let attrs = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::ID, id)];
-        let node = w.insert(turn, E::Message, attrs, text)?;
+        let node = if self.prompted {
+            turn
+        } else {
+            self.prompted = true;
+            let content = item.get("content").and_then(Json::as_array).into_iter().flatten();
+            let text = content.filter_map(|i| str_at(i, "text")).collect::<Vec<_>>().join("\n");
+            let attrs = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::ID, id)];
+            w.insert(turn, E::Message, attrs, text)?
+        };
         self.track(id, node, Kind::User);
         Ok(())
     }
@@ -473,37 +469,40 @@ impl Mapper {
         Some(item)
     }
 
-    fn finish_call(&mut self, id: &str, item: &Json, w: &DomWriter) -> Result<()> {
-        let Some(entry) = self.take_item(id) else { return Ok(()) };
-        let exit_code = item.get("exitCode").and_then(Json::as_i64).filter(|_| str_at(item, "type") == Some("commandExecution"));
-        let (output, status) = match str_at(item, "type").unwrap_or_default() {
-            "commandExecution" => (str_at(item, "aggregatedOutput").map(Cow::Borrowed), CallStatus::Done),
-            "fileChange" => (Some(Cow::Owned(changes(item).map(change_line).collect::<Vec<_>>().join("\n"))), CallStatus::Done),
-            "mcpToolCall" => match item.get("error").and_then(|e| str_at(e, "message")) {
-                Some(message) => (Some(Cow::Borrowed(message)), CallStatus::Error),
-                None => (Some(Cow::Owned(content_text(item.pointer("/result/content")))), CallStatus::Done),
+    fn finish_call(&mut self, entry: Item, mut item: Json, w: &DomWriter) -> Result<()> {
+        let text = |value: Option<&mut Json>| match value?.take() {
+            Json::String(text) => Some(text),
+            _ => None,
+        };
+        let exit_code = item.get("exitCode").and_then(Json::as_i64).filter(|_| str_at(&item, "type") == Some("commandExecution"));
+        let (output, status) = match str_at(&item, "type").unwrap_or_default() {
+            "commandExecution" => (text(item.get_mut("aggregatedOutput")), CallStatus::Done),
+            "fileChange" => (Some(changes(&item).map(change_line).collect::<Vec<_>>().join("\n")), CallStatus::Done),
+            "mcpToolCall" => match text(item.pointer_mut("/error/message")) {
+                Some(message) => (Some(message), CallStatus::Error),
+                None => (Some(content_text(item.pointer_mut("/result/content"))), CallStatus::Done),
             },
             "dynamicToolCall" => {
                 let failed = item.get("success").and_then(Json::as_bool) == Some(false);
-                (Some(Cow::Owned(content_text(item.get("contentItems")))), if failed { CallStatus::Error } else { CallStatus::Done })
+                (Some(content_text(item.get_mut("contentItems"))), if failed { CallStatus::Error } else { CallStatus::Done })
             }
             "collabAgentToolCall" => {
-                self.agent_jobs(entry.node, item, w)?;
-                (Some(Cow::Owned(item.get("agentsStates").map(|v| canonical(v.clone())).unwrap_or_default())), CallStatus::Done)
+                self.agent_jobs(entry.node, &item, w)?;
+                (Some(item.get_mut("agentsStates").map(|v| canonical(v.take())).unwrap_or_default()), CallStatus::Done)
             }
             _ => (None, CallStatus::Done),
         };
-        let status = call_status(item, exit_code).unwrap_or(status);
+        let status = call_status(&item, exit_code).unwrap_or(status);
         let is_error = status == CallStatus::Error;
         let result = match entry.result {
             Some(result) => {
                 if let Some(output) = output {
-                    w.reconcile_text(result, TextUpdate::Final(output))?;
+                    w.reconcile_text(result, TextUpdate::Final(output.into()))?;
                 }
                 w.set(result, attr::IS_ERROR, is_error)?;
                 result
             }
-            None => w.insert(entry.node, E::Result, [(attr::IS_ERROR, is_error)], output.unwrap_or_default().into_owned())?,
+            None => w.insert(entry.node, E::Result, [(attr::IS_ERROR, is_error)], output.unwrap_or_default())?,
         };
         if let Some(code) = exit_code {
             w.set(result, "x-exit-code", code)?;
@@ -541,7 +540,7 @@ impl Mapper {
         Ok(())
     }
 
-    fn plan_updated(&mut self, params: &Json, w: &DomWriter) -> Result<()> {
+    fn plan_updated(&mut self, params: &mut Json, w: &DomWriter) -> Result<()> {
         let Some(steps) = params.get("plan").and_then(Json::as_array) else { return Ok(()) };
         for (index, step) in steps.iter().enumerate() {
             let state = match str_at(step, "status") {

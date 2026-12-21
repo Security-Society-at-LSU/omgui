@@ -129,10 +129,11 @@ fn configure(cmd: &mut tokio::process::Command, config: &SessionConfig, root: &P
     builder.recursive(true).create(base)?;
     verify_private_dir(base, "Unsafe private directory")?;
     builder.create(root)?;
-    for sub in SUBDIRS {
-        builder.create(root.join(sub))?;
+    let dirs = SUBDIRS.map(|sub| root.join(sub));
+    for dir in &dirs {
+        builder.create(dir)?;
     }
-    let (config_dir, data, state, cache, tmp) = (root.join("config"), root.join("data"), root.join("state"), root.join("cache"), root.join("tmp"));
+    let [config_dir, data, state, cache, tmp] = dirs;
     base_environment(cmd);
     cmd.env("OPENCODE_CONFIG_DIR", &config_dir)
         .env("XDG_CONFIG_HOME", &config_dir)
@@ -192,7 +193,7 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
         .map_err(|_| err(Errc::Io, "could not start OpenCode"))?;
     drop(stdin);
     server.child = Some(child);
-    let base = match tokio::time::timeout(START_TIMEOUT, async {
+    let base = tokio::time::timeout(START_TIMEOUT, async {
         let mut lines = BufReader::new(&mut stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(url) = line.strip_prefix(LISTENING) {
@@ -200,17 +201,9 @@ pub(super) async fn launch(config: &SessionConfig, executable: &Path) -> Result<
             }
         }
         None
-    }).await {
-        Ok(Some(url)) if valid_url(&url) => url,
-        other => {
-            let reason = match other {
-                Ok(Some(_)) => "OpenCode printed an unexpected server address",
-                Ok(None) => "OpenCode exited before it was listening",
-                Err(_) => "OpenCode did not start listening in time",
-            };
-            return fail(Errc::Io, reason);
-        }
-    };
+    }).await.map_err(|_| err(Errc::Io, "OpenCode did not start listening in time"))?
+        .ok_or_else(|| err(Errc::Io, "OpenCode exited before it was listening"))?;
+    Errc::Io.reject_if(!valid_url(&base), "OpenCode printed an unexpected server address")?;
     let unauthenticated = reqwest::Client::new()
         .get(format!("{base}/global/health"))
         .timeout(Duration::from_secs(5))

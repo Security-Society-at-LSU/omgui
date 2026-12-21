@@ -11,7 +11,7 @@ use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 pub const HARNESS: &str = "opencode";
@@ -667,24 +667,24 @@ impl Mapper {
         let turn = msg.turn;
         let user = msg.ext.is_none();
         match str_at(&part, "/type") {
-            Some("text") if part["synthetic"] != true => self.text_part(w, &id, &message, part, (turn, user), false),
-            Some("reasoning") => self.text_part(w, &id, &message, part, (turn, user), true),
-            Some("tool") => self.tool_part(w, &id, &message, part, turn),
-            _ => self.ext_part(w, &id, &message, &part, turn),
+            Some("text") if part["synthetic"] != true => self.text_part(w, id, message, part, (turn, user), false),
+            Some("reasoning") => self.text_part(w, id, message, part, (turn, user), true),
+            Some("tool") => self.tool_part(w, id, message, part, turn),
+            _ => self.ext_part(w, id, message, &part, turn),
         }
     }
 
-    fn text_part(&mut self, w: &DomWriter, id: &str, message: &str, mut part: Json, (turn, user): (NodeId, bool), thinking: bool) -> Result<()> {
+    fn text_part(&mut self, w: &DomWriter, id: String, message: String, mut part: Json, (turn, user): (NodeId, bool), thinking: bool) -> Result<()> {
         remove(&mut part, "type");
         let full = take_string(&mut part, "text").unwrap_or_default();
         let oc = residual_text(&part);
         let status = if user || int_at(&part, "/time/end").is_some() { MessageStatus::Done } else { MessageStatus::Streaming };
-        match self.parts.get_mut(id) {
+        match self.parts.get_mut(&id) {
             Some(Part { kind: PartKind::Text { node, text, status: current }, oc: old, .. }) => {
                 sync_text(w, *node, text, &full)?;
                 *text = full;
                 sync_attr(w, *node, X_OC, old, oc)?;
-                if *current == MessageStatus::Streaming && status == MessageStatus::Done {
+                if *current == MessageStatus::Streaming {
                     sync_attr(w, *node, attr::STATUS, current, status)?;
                 }
                 return Ok(());
@@ -694,7 +694,7 @@ impl Mapper {
         }
         let node = match self.bind.take_if(|bind| user && !thinking && bind.0 == message) {
             Some((_, node, text)) => {
-                w.set(node, attr::ID, id)?;
+                w.set(node, attr::ID, id.as_str())?;
                 if !oc.is_empty() {
                     w.set(node, X_OC, oc.as_str())?;
                 }
@@ -703,43 +703,39 @@ impl Mapper {
             }
             None => {
                 let role = if user { Role::User } else { Role::Assistant };
-                let mut attrs: Attrs = vec![(attr::ROLE, role.into()), (attr::ID, id.into()), (attr::STATUS, status.into()), (X_MESSAGE, message.into())];
+                let mut attrs: Attrs = vec![(attr::ROLE, role.into()), (attr::ID, id.as_str().into()), (attr::STATUS, status.into()), (X_MESSAGE, message.as_str().into())];
                 attrs.extend(thinking.then(|| (attr::KIND, MessageKind::Thinking.into())));
-                attrs.extend(self.messages[message].model.as_deref().filter(|_| !user).map(|model| (attr::MODEL, model.into())));
+                attrs.extend(self.messages[&message].model.as_deref().filter(|_| !user).map(|model| (attr::MODEL, model.into())));
                 attrs.extend((!oc.is_empty()).then(|| (X_OC, oc.as_str().into())));
                 w.at(int_at(&part, "/time/start").unwrap_or_else(|| w.now())).insert(turn, K::Message, attrs, full.as_str())?
             }
         };
         let kind = PartKind::Text { node, text: full, status };
-        self.parts.insert(id.to_owned(), Part { turn, message: message.to_owned(), oc, kind });
+        self.parts.insert(id, Part { turn, message, oc, kind });
         Ok(())
     }
 
-    fn tool_part(&mut self, w: &DomWriter, id: &str, message: &str, part: Json, turn: NodeId) -> Result<()> {
+    fn tool_part(&mut self, w: &DomWriter, id: String, message: String, part: Json, turn: NodeId) -> Result<()> {
         let mut tool = ToolState::of(part);
-        match self.parts.get_mut(id) {
-            Some(Part { kind: PartKind::Call(call), oc, .. }) => update_call(w, call, oc, &mut tool)?,
-            Some(_) => {}
-            None => {
-                let call = new_call(w, turn, id, message, &tool)?;
-                self.calls.insert(std::mem::take(&mut tool.call_id), (call.node, turn));
-                self.parts.insert(id.to_owned(), Part { turn, message: message.to_owned(), oc: std::mem::take(&mut tool.oc), kind: PartKind::Call(call) });
-            }
-        }
-        match tool.tool.as_str() {
-            "task" => self.task_job(w, id, turn, &tool),
-            "todowrite" if matches!(tool.output, Some((_, false))) => {
-                match Vec::<Todo>::deserialize(&tool.input["todos"]) {
-                    Ok(todos) => self.sync_todos(&w.at(tool.ended.unwrap_or_else(|| w.now())), todos),
-                    Err(_) => Ok(()),
+        let part = match self.parts.entry(id) {
+            Entry::Occupied(slot) => {
+                let part = slot.into_mut();
+                if let PartKind::Call(call) = &mut part.kind {
+                    update_call(w, call, &mut part.oc, &mut tool)?;
                 }
+                part
             }
-            _ => Ok(()),
+            Entry::Vacant(slot) => {
+                let call = new_call(w, turn, slot.key(), &message, &tool)?;
+                self.calls.insert(std::mem::take(&mut tool.call_id), (call.node, turn));
+                slot.insert(Part { turn, message, oc: std::mem::take(&mut tool.oc), kind: PartKind::Call(call) })
+            }
+        };
+        if tool.tool == "todowrite" && matches!(tool.output, Some((_, false))) {
+            let Ok(todos) = Vec::<Todo>::deserialize(&tool.input["todos"]) else { return Ok(()) };
+            return self.sync_todos(&w.at(tool.ended.unwrap_or_else(|| w.now())), todos);
         }
-    }
-
-    fn task_job(&mut self, w: &DomWriter, part: &str, turn: NodeId, tool: &ToolState) -> Result<()> {
-        let Some(Part { kind: PartKind::Call(call), .. }) = self.parts.get_mut(part) else { return Ok(()) };
+        let ("task", PartKind::Call(call)) = (tool.tool.as_str(), &mut part.kind) else { return Ok(()) };
         let job = match call.job {
             Some(job) => job,
             None => {
@@ -762,40 +758,41 @@ impl Mapper {
             CallStatus::Cancelled => JobStatus::Cancelled,
             CallStatus::Pending | CallStatus::Running => return Ok(()),
         };
-        let ended = call.ended;
         if finish_child(&mut self.children, job) {
             w.set(job, attr::STATUS, status)?;
-            w.set(job, attr::ENDED, ended.unwrap_or_else(|| w.now()))?;
+            w.set(job, attr::ENDED, call.ended.unwrap_or_else(|| w.now()))?;
         }
         Ok(())
     }
 
-    fn ext_part(&mut self, w: &DomWriter, id: &str, message: &str, part: &Json, turn: NodeId) -> Result<()> {
+    fn ext_part(&mut self, w: &DomWriter, id: String, message: String, part: &Json, turn: NodeId) -> Result<()> {
         let payload = part.to_string();
-        let file = str_at(part, "/type") == Some("file");
-        let text = if file { omgui_journal::shared::FILE_PART_PLACEHOLDER } else { &payload };
-        if str_at(part, "/type") == Some("step-finish") && self.active() == Some(turn) {
+        let file = part["type"] == "file";
+        let (oc, text) = if file {
+            (payload, std::borrow::Cow::Borrowed(omgui_journal::shared::FILE_PART_PLACEHOLDER))
+        } else {
+            (String::new(), std::borrow::Cow::Owned(payload))
+        };
+        if part["type"] == "step-finish" && self.active() == Some(turn) {
             let tokens = ["input", "output", "reasoning", "cache/read", "cache/write"].map(|key| int_at(part, &format!("/tokens/{key}")).unwrap_or(0));
             self.current.steps.insert(id.to_owned(), (tokens, part.pointer("/cost").and_then(Json::as_f64).unwrap_or(0.0)));
         }
-        match self.parts.get_mut(id) {
-            Some(Part { kind: PartKind::Ext { node }, oc, .. }) => {
-                if file && *oc != payload {
-                    w.set(*node, X_FILE, payload.as_str())?;
-                    oc.clone_from(&payload);
-                } else if !file && !oc.is_empty() {
+        match self.parts.get_mut(&id) {
+            Some(Part { kind: PartKind::Ext { node }, oc: previous, .. }) => {
+                if file {
+                    sync_attr(w, *node, X_FILE, previous, oc)?;
+                } else if !previous.is_empty() {
                     w.clear(*node, X_FILE)?;
-                    oc.clear();
+                    previous.clear();
                 }
-                w.reconcile_text(*node, TextUpdate::Final(text.into()))?;
+                w.reconcile_text(*node, TextUpdate::Final(text))?;
             }
             Some(_) => {}
             None => {
-                let mut attrs = vec![(attr::HARNESS, HARNESS), (attr::TYPE, EXT_PART), (X_PART, id), (X_MESSAGE, message)];
-                if file { attrs.push((X_FILE, &payload)); }
-                let node = w.insert(turn, K::Ext, attrs, text)?;
-                self.parts.insert(id.to_owned(), Part { turn, message: message.to_owned(), kind: PartKind::Ext { node },
-                    oc: if file { payload } else { String::new() } });
+                let mut attrs = vec![(attr::HARNESS, HARNESS), (attr::TYPE, EXT_PART), (X_PART, id.as_str()), (X_MESSAGE, message.as_str())];
+                if file { attrs.push((X_FILE, &oc)); }
+                let node = w.insert(turn, K::Ext, attrs, text.into_owned())?;
+                self.parts.insert(id, Part { turn, message, kind: PartKind::Ext { node }, oc });
             }
         }
         Ok(())
