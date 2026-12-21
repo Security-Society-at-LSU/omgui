@@ -35,8 +35,8 @@ impl Application {
 
     fn enabled_hooks(&self, harness: &str) -> impl Fn(SessionHook) -> bool {
         let settings = self.adapter(harness).filter(|adapter| !adapter.capabilities().has(Feature::AdvisorRules))
-            .and_then(|_| self.config().load().ok()).map(|config| config.interop);
-        move |hook| settings.as_ref().is_some_and(|settings| settings.hook(harness, hook))
+            .and_then(|_| self.config().load_shared().ok());
+        move |hook| settings.as_ref().is_some_and(|settings| settings.interop.hook(harness, hook))
     }
 
     pub(super) fn create_turn_hooks(&self, harness: &str, config: &mut SessionConfig) -> TurnHooks {

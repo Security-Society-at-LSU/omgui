@@ -113,7 +113,7 @@ struct Watch {
 
 impl State {
     fn policy(&mut self, app: &Application) -> &UnattendedSettings {
-        self.policy.get_or_insert_with(|| app.config().load().map(|config| config.unattended).unwrap_or_else(|error| {
+        self.policy.get_or_insert_with(|| app.config().load_shared().map(|config| config.unattended.clone()).unwrap_or_else(|error| {
             tracing::warn!(%error, "unattended prompt settings unavailable; waiting decisions wait for someone");
             UnattendedSettings::default()
         }))

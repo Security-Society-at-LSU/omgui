@@ -4,7 +4,7 @@ use std::sync::Arc;
 use omgui_bus::{JournalOptions, Store};
 use omgui_bus_api::NodeKey;
 use omgui_base_api::Summarize;
-use omgui_harness_omp::{OmpProgram, OneShot};
+use omgui_harness_omp::OneShot;
 use omgui_harness_runtime::registry::HarnessEnv;
 use crate::HARNESSES;
 use omgui_projects::Summarizers;
@@ -26,34 +26,30 @@ impl Application {
 
     pub fn refresh_harnesses(&self) -> Result<String> {
         let mut registered = self.0.configured_executables.locked();
-        let mut settings = self.config().load()?.harness;
-        let acp = crate::acp::BACKEND.id;
-        if !settings.executables.contains_key(acp)
-            && let Some(program) = crate::acp::detected_acp_executable()
-        {
-            settings.executables.insert(acp.to_owned(), program);
-        }
-        let opencode = omgui_harness_opencode::HARNESS;
-        if !settings.executables.contains_key(opencode)
-            && let Some(program) = omgui_exec::program::which("opencode")
-        {
-            settings.executables.insert(opencode.to_owned(), program);
-        }
-        if registered.as_ref() != Some(&settings.executables) {
+        let config = self.config().load_shared()?;
+        let mut executables = config.harness.executables.clone();
+        let mut detect = |id: &str, find: fn() -> Option<PathBuf>| {
+            if !executables.contains_key(id) && let Some(program) = find() {
+                executables.insert(id.to_owned(), program);
+            }
+        };
+        detect(crate::acp::BACKEND.id, crate::acp::detected_acp_executable);
+        detect(omgui_harness_opencode::HARNESS, || omgui_exec::program::which("opencode"));
+        if registered.as_ref() != Some(&executables) {
             let env = HarnessEnv {
                 node: self.node().to_owned(),
                 omp_dir: self.data_dir().join("omp"),
                 agy_rate_dir: omgui_harness_antigravity::default_dir(),
             };
             for harness in HARNESSES.entries {
-                let executable = settings.executables.get(harness.id);
+                let executable = executables.get(harness.id);
                 if registered.as_ref().is_none_or(|previous| previous.get(harness.id) != executable) {
                     self.register_adapter((harness.build)(&env, executable.cloned()), harness.traits.approval_modes);
                 }
             }
-            *registered = Some(settings.executables);
+            *registered = Some(executables);
         }
-        Ok(settings.default)
+        Ok(config.harness.default.clone())
     }
 
     pub fn open_local(data: PathBuf, key: NodeKey, node: String) -> Result<Self> {
@@ -64,10 +60,10 @@ impl Application {
     }
 
     pub(super) fn small_model(&self) -> Summarize {
-        let config = self.config().load().ok();
+        let config = self.config().load_shared().ok();
         let executable = config.and_then(|cfg| cfg.harness.executables.get(omgui_harness_omp::HARNESS).cloned());
-        let path = executable.unwrap_or_else(|| PathBuf::from("omp"));
-        small_model_summarizers(OneShot::with_program(OmpProgram::from(path), self.data_dir().to_owned()))(Some(SMALL_MODEL)).0
+        let launch = crate::accounts::omp_launch(executable);
+        small_model_summarizers(OneShot::with_program(launch.executable, self.data_dir().to_owned()))(Some(SMALL_MODEL)).0
     }
 }
 

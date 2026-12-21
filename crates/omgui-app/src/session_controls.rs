@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::session::role_note;
@@ -15,7 +15,7 @@ use omgui_settings_api::OmpFiles;
 use omgui_util_api::LockExt as _;
 use omgui_util_api::error::{Errc, Result, fail};
 
-use crate::{Application, RegisteredAdapter, policy::project_access};
+use crate::{Application, RegisteredAdapter, accounts::omp_launch, policy::project_access, read_journal};
 
 const APPROVAL: &str = "x-omgui-host-session-approval";
 const NEXT_MODEL: &str = "x-omgui-host-next-model";
@@ -113,22 +113,18 @@ pub(super) fn permission_ceiling(root: &Node) -> Option<AccessLevel> {
     Some(value.as_str().and_then(|mode| AccessLevel::parse(mode).ok()).unwrap_or(AccessLevel::ReadOnly))
 }
 
-fn omp_probe(launch: &OmpLaunch) -> OmpService {
-    OmpService::new(OmpLaunch { cwd: None, ..launch.clone() })
-}
-
-async fn omp_roles(launch: &OmpLaunch, locate: bool, resolved: Option<OmpFiles>) -> Result<(Vec<RoleAssignment>, bool)> {
+async fn omp_roles(launch: &OmpLaunch, cwd: Option<&Path>, locate: bool, resolved: Option<OmpFiles>) -> Result<(Vec<RoleAssignment>, bool)> {
     let files = if let Some(files) = resolved {
         files
     } else if locate {
-        OmpLaunch { cwd: None, ..launch.clone() }.resolve().await?
+        launch.resolve().await?
     } else {
         let path = std::env::var_os("PI_CODING_AGENT_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from)
             .or_else(|| omgui_exec::paths::home().map(|home| home.join(".omp/agent")))
             .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Can't locate OMP's agent folder"))?;
         OmpFiles::new(path)
     };
-    let project = launch.cwd.as_ref().map(|cwd| cwd.join(".omp/config.yml"));
+    let project = cwd.map(|cwd| cwd.join(".omp/config.yml"));
     tokio::task::spawn_blocking(move || {
         let mut roles = OmpConfig::load(&files.config())?.model_roles()?;
         let mut project_default = false;
@@ -173,12 +169,6 @@ fn idle(running: &dyn HarnessSession) -> Result<()> {
         "Wait until the current turn ends")
 }
 
-fn omp_launch(cwd: Option<PathBuf>, executable: Option<PathBuf>) -> OmpLaunch {
-    let mut launch = OmpLaunch { cwd, ..OmpLaunch::default() };
-    if let Some(executable) = executable { launch.executable = executable.into(); }
-    launch
-}
-
 impl Application {
     pub async fn configure_session_launch(&self, harness: &str, config: &mut SessionConfig, choices: LaunchChoices) -> Result<()> {
         let reg = self.require_adapter(harness)?;
@@ -191,14 +181,14 @@ impl Application {
             if harness != OMP { return fail(Errc::Unsupported, "Start the session to load its effort choices"); }
             let executable = match &config.executable {
                 Some(executable) => Some(executable.clone()),
-                None => self.config().load()?.harness.executables.remove(harness),
+                None => self.config().load_shared()?.harness.executables.get(harness).cloned(),
             };
-            let launch = omp_launch(Some(config.cwd.clone()), executable);
-            let omp = omp_probe(&launch);
+            let launch = omp_launch(executable);
+            let omp = OmpService::new(launch.clone());
             let model = if config.model.is_some() && config.model_role.is_none() {
                 config.model.clone()
             } else {
-                let (roles, project_default) = omp_roles(&launch, true, None).await?;
+                let (roles, project_default) = omp_roles(&launch, Some(&config.cwd), true, None).await?;
                 match config.model_role.as_deref().or(project_default.then_some("default")) {
                     Some(role) => Some(role_pick(&roles, role.to_owned())?.model),
                     None => omp.session_model().await?.0,
@@ -224,19 +214,12 @@ impl Application {
 
     pub(super) async fn resolve_launch_role(&self, harness: &str, config: &mut SessionConfig) -> Result<()> {
         let Some(role) = config.model_role.clone().filter(|_| config.model.is_none() && harness == OMP) else { return Ok(()); };
-        let launch = omp_launch(Some(config.cwd.clone()), config.executable.clone());
-        let (roles, _) = omp_roles(&launch, true, None).await?;
+        let launch = omp_launch(config.executable.clone());
+        let (roles, _) = omp_roles(&launch, Some(&config.cwd), true, None).await?;
         let mut pick = role_pick(&roles, role)?;
         if config.effort.is_some() { pick.effort = config.effort.take(); }
         pick.apply(config);
         Ok(())
-    }
-
-    fn read_controls<T>(&self, id: &str, read: impl FnOnce(&Dom) -> Result<T>) -> Result<T> {
-        match self.library().live(id) {
-            Some(live) => live.writer.with_dom(read),
-            None => read(self.snapshot(id)?.as_ref()),
-        }
     }
 
     pub async fn session_controls(&self, session: Option<&str>, harness: Option<&str>, with_catalog: bool,
@@ -246,7 +229,7 @@ impl Application {
         let bound = running.is_some();
         let draft = session.is_none();
         let live_effective = running.as_deref().and_then(HarnessSession::effective_approval_mode);
-        let settings = self.config().load()?;
+        let settings = self.config().load_shared()?;
         let project = |dom: Option<&Dom>| -> Result<_> {
             let root = dom.map(root).transpose()?;
             let harness = match root { Some(root) => root.str_attr(attr::HARNESS), None => harness }
@@ -278,7 +261,7 @@ impl Application {
             Ok((controls, reg.adapter, cwd))
         };
         let (mut controls, adapter, cwd) = match session {
-            Some(id) => self.read_controls(id, |dom| project(Some(dom)))?,
+            Some(id) => read_journal(self.library(), id, |dom| project(Some(dom)))??,
             None => project(None)?,
         };
         let caps = adapter.capabilities();
@@ -295,11 +278,12 @@ impl Application {
         if !with_catalog { return Ok(controls); }
 
         let harness = &controls.harness;
-        let omp = (harness == OMP).then(|| omp_launch(if draft { draft_cwd } else { cwd }, settings.harness.executables.get(harness).cloned()));
-        let probe = omp.as_ref().filter(|_| draft).map(omp_probe);
+        let cwd = if draft { draft_cwd } else { cwd };
+        let omp = (harness == OMP).then(|| omp_launch(settings.harness.executables.get(harness).cloned()));
+        let probe = omp.as_ref().filter(|_| draft).cloned().map(OmpService::new);
         let (role_result, (), observed) = tokio::join!(async {
             match &omp {
-                Some(launch) => omp_roles(launch, draft || bound, if draft { resolved_files } else { None }).await,
+                Some(launch) => omp_roles(launch, cwd.as_deref(), draft || bound, if draft { resolved_files } else { None }).await,
                 None => Ok((Vec::new(), false)),
             }
         }, async {
@@ -354,15 +338,15 @@ impl Application {
     }
 
     pub async fn set_session_control(&self, id: &str, selection: Selection) -> Result<Option<String>> {
-        let locked = |dom: &Dom| root(dom).map(permission_is_locked);
+        let locked = || read_journal(self.library(), id, |dom| root(dom).map(permission_is_locked))?;
         if let Selection::Mode(mode) = &selection {
-            Errc::PermissionDenied.reject_if(self.read_controls(id, locked)?, "Chat mode is fixed for delegated sessions")?;
+            Errc::PermissionDenied.reject_if(locked()?, "Chat mode is fixed for delegated sessions")?;
             self.set_mode(id, parse_mode(mode)?).await?;
             return Ok(None);
         }
         let slot = self.slot(id)?;
         let _lane = slot.lane.write().await;
-        if matches!(selection, Selection::Permission(_)) && self.read_controls(id, locked)? {
+        if matches!(selection, Selection::Permission(_)) && locked()? {
             return fail(Errc::PermissionDenied, "Delegated access is fixed by its grant");
         }
         let running = slot.binding();
@@ -407,9 +391,9 @@ impl Application {
             Selection::Role(role) => {
                 check_role(&reg, &role)?;
                 if let Some(running) = &running { idle(running.as_ref())?; }
-                let settings = self.config().load()?;
-                let launch = omp_launch(root.str_attr(attr::CWD).map(PathBuf::from), settings.harness.executables.get(harness).cloned());
-                let (roles, _) = omp_roles(&launch, running.is_some(), None).await?;
+                let settings = self.config().load_shared()?;
+                let launch = omp_launch(settings.harness.executables.get(harness).cloned());
+                let (roles, _) = omp_roles(&launch, root.str_attr(attr::CWD).map(Path::new), running.is_some(), None).await?;
                 match running {
                     Some(running) => {
                         let assignment = assignment(&roles, &role)?;
@@ -472,13 +456,6 @@ fn role_pick(roles: &[RoleAssignment], role: String) -> Result<ModelPick> {
 fn clear_if_set(sink: &dyn PatchSink, root: &Node, name: &str) -> Result<()> {
     if root.attr(name).is_some() { sink.commit(Draft::clear(root.id, name))?; }
     Ok(())
-}
-
-pub(super) fn saved_launch_approval(config: &mut SessionConfig, dom: &Dom) {
-    if config.approval_mode.is_none() && config.delegated_access.is_none() && let Some(pref) = journal_approval(dom) {
-        config.approval_mode = Some(pref.mode);
-        config.approval_selection = Some(pref.selection);
-    }
 }
 
 pub(super) fn record_launch_approval(sink: &omgui_bus::SessionWriter, pref: Option<&ApprovalPreference>) -> Result<()> {

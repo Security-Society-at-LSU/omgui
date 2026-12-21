@@ -30,27 +30,30 @@ impl Application {
         }
 
         let delegated = config.delegated_access.is_some();
-        if let Some(dom) = dom { crate::session_controls::saved_launch_approval(&mut config, dom); }
+        if !delegated && config.approval_mode.is_none() && let Some(pref) = dom.and_then(crate::session_controls::journal_approval) {
+            config.approval_mode = Some(pref.mode);
+            config.approval_selection = Some(pref.selection);
+        }
         if (config.executable.is_none() || (!delegated && config.approval_mode.is_none()))
-            && let Ok(saved) = self.config().load()
+            && let Ok(saved) = self.config().load_shared()
         {
-            let mut prefs = saved.harness;
+            let prefs = &saved.harness;
             if !delegated && config.approval_mode.is_none()
-                && let Some(pref) = prefs.approval_modes.remove(harness)
+                && let Some(pref) = prefs.approval_modes.get(harness)
                 && self.registered(harness).is_some_and(|reg| reg.approval_modes.contains(&pref.mode.as_str()))
             {
-                config.approval_mode = Some(pref.mode);
+                config.approval_mode = Some(pref.mode.clone());
                 if config.approval_selection.is_none() && !pref.selection.is_empty() {
-                    config.approval_selection = Some(pref.selection);
+                    config.approval_selection = Some(pref.selection.clone());
                 }
             }
-            if config.executable.is_none() { config.executable = prefs.executables.remove(harness); }
+            if config.executable.is_none() { config.executable = prefs.executables.get(harness).cloned(); }
         }
 
         if delegated {
             config.approval_mode = None;
             config.approval_selection = None;
-            config.allow_unverified = config.delegated_caveat.is_some() || self.config().load().is_ok_and(|saved| saved.interop.allow_unverified_levels(harness));
+            config.allow_unverified = config.delegated_caveat.is_some() || self.config().load_shared().is_ok_and(|saved| saved.interop.allow_unverified_levels(harness));
             if config.private_dir.is_none() { config.private_dir = Some(self.delegated_harness_dir(&config.session_id)); }
         } else {
             if config.mode.is_none() {
@@ -94,17 +97,13 @@ impl Application {
     }
 
     fn usage_parent(&self, id: &str) -> Option<UsageParent> {
-        let read = |dom: &Dom| {
+        crate::read_journal(self.library(), id, |dom| {
             let root = dom.root()?;
             Some(UsageParent {
                 session_id: root.str_attr(attr::NATIVE_ID)?.to_owned(),
                 session_file: root.str_attr(OMP_SESSION_FILE).filter(|file| !file.is_empty()).map(PathBuf::from),
             })
-        };
-        match self.library().live(id) {
-            Some(live) => live.writer.with_dom(read),
-            None => read(self.library().load(id).ok()?.as_ref()),
-        }
+        }).ok()?
     }
 
     pub fn delegated_harness_dir(&self, id: &str) -> PathBuf { self.data_dir().join("delegated-harness").join(id) }

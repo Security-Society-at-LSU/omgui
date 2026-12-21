@@ -12,7 +12,7 @@ pub trait Services: Send + Sync {
 pub(super) struct Broker<'a, 'b> {
     pub runtime: &'a mut Runtime<'b>,
     pub entry: &'a Installed,
-    pub invocation: Option<&'a ExtensionCall>,
+    pub invocation: CallSource,
 }
 
 impl Host for Broker<'_, '_> {
@@ -20,20 +20,17 @@ impl Host for Broker<'_, '_> {
         use HostCall::*;
         let owner = &self.entry.manifest.id;
         let bundled = self.entry.manifest.trust == Trust::Bundled;
-        let activating = matches!(self.invocation, Some(ExtensionCall::Activate {}));
-        let gesture = match self.invocation {
-            Some(ExtensionCall::Action { gesture: true, payload, .. }) => Some(payload),
-            _ => None,
-        };
+        let activating = matches!(self.invocation, CallSource::Activating);
+        let gesture = if let CallSource::Gesture(payload) = &self.invocation { Some(payload) } else { None };
         if !activating && !self.entry.enabled() { return Err("inactive extension".into()); }
         let permission = call.capability();
         if !self.entry.grants.contains(&permission) { return Err(format!("undeclared or ungranted capability: {permission:?}")); }
         let app = &mut *self.runtime;
         let services = || app.state.interop.extensions.services.as_deref().ok_or("host service unavailable");
         let policy = |session: &str| -> Result<_, String> {
-            let config = app.handle.config().load().map_err(|error| error.to_string())?;
+            let config = app.handle.config().load_shared().map_err(|error| error.to_string())?;
             let access = delegation::caller_access(app, session, Some(&config))?;
-            Ok((config.interop, access))
+            Ok((config, access))
         };
         match call {
             Unique {} => return Ok(json!(omgui_id::unique("omgui"))),
@@ -77,16 +74,16 @@ impl Host for Broker<'_, '_> {
             Ancestors { session } => return Ok(json!(delegation::ancestors(app, &session)?)),
             Access { session } => return Ok(json!(policy(&session)?.1.as_str())),
             Targets { session, probe } => {
-                let (policy, access) = policy(&session)?;
-                if let Some(harness) = probe.filter(|name| policy.target(name) && app.needs_target_probe(name)) {
+                let (config, access) = policy(&session)?;
+                if let Some(harness) = probe.filter(|name| config.interop.target(name) && app.needs_target_probe(name)) {
                     app.spawn(move |app| async move { app.probe_delegation_targets(Some(&harness)).await; });
                 }
-                return Ok(delegation::targets(app, &policy, access));
+                return Ok(delegation::targets(app, &config.interop, access));
             }
             Capacity { session, harness } => {
-                let (policy, _) = policy(&session)?;
-                if !policy.target(&harness) { return Err("target_disabled".into()); }
-                delegation::check_capacity(app, &session, "", &policy, false)?;
+                let (config, _) = policy(&session)?;
+                if !config.interop.target(&harness) { return Err("target_disabled".into()); }
+                delegation::check_capacity(app, &session, "", &config.interop, false)?;
                 return Ok(json!({"ready": app.state.admission.has_task_room(delegation::admission::SESSION_TASKS)}));
             }
             Spawn(spawn) if spawn.native => {
@@ -114,7 +111,7 @@ impl Host for Broker<'_, '_> {
                 return services()?.push_state(owner, &tile, state);
             }
             Approval { session, action } => {
-                if bundled && self.invocation.is_none() { return Err("approval requires an active invocation".into()); }
+                if bundled && matches!(self.invocation, CallSource::External) { return Err("approval requires an active invocation".into()); }
                 if !bundled {
                     let payload = gesture.ok_or("gesture required")?;
                     if payload["session"].as_str() != Some(&session) || action != json!({"cmd":payload["cmd"]}) || !action["cmd"].is_string() {

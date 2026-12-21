@@ -49,6 +49,13 @@ use omgui_settings::app::ConfigStore;
 use omgui_util_api::LockExt;
 use tokio::sync::broadcast;
 
+fn read_journal<T>(library: &Library, id: &str, read: impl FnOnce(&omgui_core_api::Dom) -> T) -> omgui_util_api::error::Result<T> {
+    match library.live(id) {
+        Some(live) => Ok(live.writer.with_dom(read)),
+        None => Ok(read(library.load(id)?.as_ref())),
+    }
+}
+
 #[derive(Clone)]
 pub struct Application(pub(crate) Arc<Inner>);
 
@@ -134,8 +141,7 @@ impl Application {
     }
 
     pub fn adapter(&self, id: &str) -> Option<Arc<dyn Adapter>> {
-        self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id).map(|adapter| Arc::clone(&adapter.adapter))
+        self.registered(id).map(|reg| reg.adapter)
     }
 
     fn registered(&self, id: &str) -> Option<RegisteredAdapter> {

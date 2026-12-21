@@ -38,7 +38,7 @@ pub(super) fn call(app: &Runtime, entry: &Installed, session: &str, op: &str, mu
         let owner = app.session(session).and_then(|s| s.live_harness()).ok_or("native_worker_owner_lost")?;
         (owner, None)
     } else {
-        let config = app.handle.config().load().map_err(|e| e.to_string())?;
+        let config = app.handle.config().load_shared().map_err(|e| e.to_string())?;
         let delegate = serde_json::from_value::<delegation::Delegate>(args["delegate"].take()).map_err(|e| e.to_string())?;
         if delegate.harness != "omp" || !matches!(delegate.isolation, delegation::Isolation::Shared) || delegate.cwd.is_some() { return Err("native_worker_workspace_unsupported".into()); }
         let Some((owner, access)) = delegation::native_run_owner(app, session, &delegate, &config)? else { return Err("native_worker_owner_unavailable".into()); };

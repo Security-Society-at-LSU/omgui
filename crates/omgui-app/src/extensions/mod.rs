@@ -20,6 +20,13 @@ pub use registry::{Approval, available_grants};
 pub use services::Services;
 pub(crate) use registry::Registry;
 
+enum CallSource {
+    External,
+    Activating,
+    Gesture(Value),
+    Callback,
+}
+
 pub(crate) struct Installed {
     pub(crate) manifest: Manifest,
     grants: Vec<Capability>,
@@ -68,8 +75,13 @@ impl Installed {
 
     fn dispatch(&self, runtime: &mut Runtime, call: ExtensionCall) -> RpcResult {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = Request { jsonrpc: JsonRpc::V2, id, call: call.clone() };
-        self.endpoint.locked().exchange(Ok(request), &mut services::Broker { runtime, entry: self, invocation: Some(&call) })?.result(id)
+        let invocation = match &call {
+            ExtensionCall::Activate {} => CallSource::Activating,
+            ExtensionCall::Action { gesture: true, payload, .. } => CallSource::Gesture(payload.clone()),
+            _ => CallSource::Callback,
+        };
+        let request = Request { jsonrpc: JsonRpc::V2, id, call };
+        self.endpoint.locked().exchange(Ok(request), &mut services::Broker { runtime, entry: self, invocation })?.result(id)
     }
 
     fn prepare_activation(&self, runtime: &mut Runtime, settings: &Value, starting: bool) -> Result<(), String> {
@@ -132,8 +144,8 @@ impl Application {
 
     pub fn install_extension(&self, manifest: Manifest, origin: Trust, revision: &str, approval: Option<&Approval>, transport: Box<dyn Transport>) -> Result<(), String> {
         let grants = registry::grants(&manifest, origin, revision, approval)?;
-        let mut config = self.config().load().map_err(|e| e.to_string())?;
-        let saved = config.extensions.remove(&manifest.id).unwrap_or_default();
+        let config = self.config().load_shared().map_err(|e| e.to_string())?;
+        let saved = config.extensions.get(&manifest.id).cloned().unwrap_or_default();
         let enabled = saved.enabled.unwrap_or(manifest.enabled_by_default);
         self.with_orchestration(|runtime| {
             let interop = &mut runtime.state.interop;
@@ -174,7 +186,7 @@ impl Application {
     pub fn extension_request(&self, id: &str, request: Request<HostCall>) -> RpcResult {
         let result = self.with_orchestration(|runtime| {
             let entry = runtime.state.interop.extensions.active(id)?;
-            services::Broker { runtime, entry: &entry, invocation: None }.call(request.call)
+            services::Broker { runtime, entry: &entry, invocation: CallSource::External }.call(request.call)
         });
         serde_json::to_value(Response::new(request.id, result)).map_err(|e| e.to_string())
     }
