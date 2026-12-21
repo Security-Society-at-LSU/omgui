@@ -44,7 +44,7 @@ const browser = {
 const web = new URL('dist/web/', desktop);
 const renderer = new URL('dist/renderer/', desktop);
 await rm(web, {recursive: true, force: true});
-await mkdir(web);
+await mkdir(web, {recursive: true});
 await mkdir(renderer, {recursive: true});
 const launch = (folder, entry) => writeFile(new URL('index.js', folder),
   `import {${entry}} from './workspace.js'; ${entry}();\n`);
