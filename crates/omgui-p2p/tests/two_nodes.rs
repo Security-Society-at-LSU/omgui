@@ -501,8 +501,7 @@ async fn folder_grants_list_read_and_write_only_inside_the_folder() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folder_operations_fail_closed_on_unsupported_platforms() {
     let (owner, guest) = pair("owner-box", "guest-box").await;
-    let files = tempfile::tempdir().unwrap();
-    let share = omgui_exec::paths::canonicalize(files.path()).unwrap();
+    let (_files, _, share) = peers::shared_folder();
     std::fs::write(share.join("notes.txt"), "hello").unwrap();
     let folder = share.to_str().unwrap().to_owned();
     let (owner_key, g) = (owner.node.key().to_string(), &guest.node);

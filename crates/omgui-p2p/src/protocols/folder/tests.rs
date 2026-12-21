@@ -47,7 +47,11 @@ impl Transfer {
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    async fn cancelled(mut self) {
+    async fn cancel(mut self, release: Option<Sender<()>>) {
+        self.disconnect();
+        if let Some(release) = release {
+            release.send(()).unwrap();
+        }
         assert_eq!(self.server.await.unwrap().unwrap_err().code, Errc::Cancelled);
         assert!(wire::expect::<FolderReply>(&mut self.client.recv).await.is_err());
     }
@@ -65,9 +69,7 @@ struct FolderHarness {
 
 impl FolderHarness {
     fn new(access: Option<Action>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(dir.path()).unwrap();
-        let share_dir = base.join("share");
+        let (dir, base, share_dir) = crate::test_peers::shared_folder();
         std::fs::create_dir_all(share_dir.join("docs")).unwrap();
         #[cfg(any(target_os = "linux", windows))]
         let outside_dir = {
@@ -133,20 +135,42 @@ impl FolderHarness {
         FolderRequest { op: op.as_str().into(), folder: self.folder(), path: path.into(), size: size as u64, data: Vec::new() }
     }
 
-    async fn start(&self, op: Op, path: &str, upload: &[u8], state: State) -> Result<Transfer> {
-        let request = self.request(op, path, upload.len());
+    async fn start(&self, request: FolderRequest, upload: &[u8], state: State) -> Result<Transfer> {
         let mut transfer = self.open(&self.guest_grants, request, state).await?;
         transfer.upload(upload).await;
         Ok(transfer)
     }
 
     async fn exchange(&self, op: Op, path: &str, upload: &[u8], state: State) -> Result<FolderReply> {
-        self.start(op, path, upload, state).await?.finish().await
+        self.start(self.request(op, path, upload.len()), upload, state).await?.finish().await
     }
 }
 
 #[cfg(any(target_os = "linux", windows))]
 impl FolderHarness {
+    async fn wait_for_cleanup(release: Sender<()>, done: Receiver<()>, budget: &PeerQuota) {
+        release.send(()).unwrap();
+        done.await.unwrap();
+        budget.wait_empty(200, Duration::from_millis(2)).await;
+    }
+
+    fn other_reader(&self) -> GrantService {
+        let guest = GrantService::fixture(&self.outside_dir.join("guest_b.db"), Clock::simulated(&self.now), DEFAULT_MAX_INACTIVE_PEERS);
+        self.issue(&guest, Action::Read, 10_000);
+        guest
+    }
+
+    async fn assert_reader(&self, guest: &GrantService, state: State, path: &str, bytes: &[u8]) {
+        let transfer = self.open(guest, self.request(Op::Read, path, 0), state).await.unwrap();
+        assert_eq!(transfer.finish().await.unwrap().data, bytes);
+    }
+
+    async fn detach_read(&self, path: &str, state: State) -> (Sender<()>, Receiver<()>) {
+        let (transfer, release, done) = self.pause(Stage::Blocking(Op::Read), path, &[], state).await;
+        transfer.cancel(None).await;
+        (release, done)
+    }
+
     fn memory_limits(peer: usize, global: usize) -> ResourceLimits {
         ResourceLimits {
             max_transfer_bytes_per_peer: peer,
@@ -166,7 +190,7 @@ impl FolderHarness {
             Stage::WriteCommit => Op::Write,
             Stage::Blocking(op) => op,
         };
-        let mut transfer = self.start(op, path, upload, state).await.unwrap();
+        let mut transfer = self.start(self.request(op, path, upload.len()), upload, state).await.unwrap();
         if let Stage::ReadRelease(n) = stage {
             for _ in 0..n {
                 let chunk = wire::expect::<FolderReply>(&mut transfer.client.recv).await.unwrap();
@@ -215,7 +239,7 @@ async fn authorized_list_read_and_write_succeed_before_expiry() {
     assert!(empty.done);
     assert!(empty.data.is_empty());
 
-    let mut transfer = h.start(Op::Read, "docs/big.bin", &[], State::default()).await.unwrap();
+    let mut transfer = h.start(h.request(Op::Read, "docs/big.bin", 0), &[], State::default()).await.unwrap();
     for chunk in big.chunks(CHUNK).take(2) {
         let reply = wire::expect::<FolderReply>(&mut transfer.client.recv).await.unwrap();
         assert!(!reply.done);
@@ -315,9 +339,7 @@ async fn cancellation_aborts_list_and_read_before_data_release() {
 
     for (stage, path) in [(Stage::ListRelease, ""), (Stage::ReadRelease(1), "docs/big.bin")] {
         let (transfer, release, _) = h.pause(stage, path, &[], State::default()).await;
-        transfer.disconnect();
-        release.send(()).unwrap();
-        transfer.cancelled().await;
+        transfer.cancel(Some(release)).await;
     }
 }
 
@@ -327,16 +349,13 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     let h = FolderHarness::new(Some(Action::Write));
 
     let request = h.request(Op::Write, "notes.txt", 1024);
-    let mut partial = h.open(&h.guest_grants, request, State::default()).await.unwrap();
-    partial.upload(&[b'x'; 256]).await;
+    let partial = h.start(request, &[b'x'; 256], State::default()).await.unwrap();
     partial.disconnect();
     assert_eq!(partial.server.await.unwrap().unwrap_err().code, Errc::Cancelled);
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
     let (transfer, release, _) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", State::default()).await;
-    transfer.disconnect();
-    release.send(()).unwrap();
-    transfer.cancelled().await;
+    transfer.cancel(Some(release)).await;
     assert!(!h.share_dir.join("new_sub").exists());
 
     let (mut transfer, _release, _) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", State::default()).await;
@@ -350,14 +369,11 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     let (blocked, release, done) = h.pause(Stage::Blocking(Op::Write), "notes.txt", b"x", state).await;
     blocked.server.abort();
     assert!(blocked.server.await.unwrap_err().is_cancelled());
-    release.send(()).unwrap();
-    done.await.unwrap();
-    budget.wait_empty(200, Duration::from_millis(2)).await;
+    FolderHarness::wait_for_cleanup(release, done, &budget).await;
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
     let request = h.request(Op::Write, "notes.txt", 100);
-    let mut partial = h.open(&h.guest_grants, request, State::default()).await.unwrap();
-    partial.upload(b"part").await;
+    let mut partial = h.start(request, b"part", State::default()).await.unwrap();
     drop(partial.client.send);
     let reply = wire::expect::<FolderReply>(&mut partial.client.recv).await;
     assert!(matches!(reply, Err(e) if e.code == Errc::Rejected));
@@ -469,27 +485,6 @@ async fn folder_list_enforces_frame_entry_and_byte_caps() {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-impl FolderHarness {
-    fn other_reader(&self) -> GrantService {
-        let guest = GrantService::fixture(&self.outside_dir.join("guest_b.db"), Clock::simulated(&self.now), DEFAULT_MAX_INACTIVE_PEERS);
-        self.issue(&guest, Action::Read, 10_000);
-        guest
-    }
-
-    async fn assert_reader(&self, guest: &GrantService, state: State, path: &str, bytes: &[u8]) {
-        let transfer = self.open(guest, self.request(Op::Read, path, 0), state).await.unwrap();
-        assert_eq!(transfer.finish().await.unwrap().data, bytes);
-    }
-
-    async fn detach_read(&self, path: &str, state: State) -> (Sender<()>, Receiver<()>) {
-        let (transfer, release, done) = self.pause(Stage::Blocking(Op::Read), path, &[], state).await;
-        transfer.disconnect();
-        transfer.cancelled().await;
-        (release, done)
-    }
-}
-
-#[cfg(any(target_os = "linux", windows))]
 #[tokio::test]
 async fn per_peer_memory_limit_isolates_unrelated_peers_and_reclaims_on_completion() {
     let h = FolderHarness::new(Some(Action::Write));
@@ -529,9 +524,7 @@ async fn detached_blocking_work_retains_owned_memory_reservation_until_finish() 
     assert_eq!(budget.peer_used(&h.guest_grants.key()), 1024);
     assert_rejected(h.exchange(Op::Write, "over.bin", &[b'x'; 128], state).await, "peer");
 
-    release.send(()).unwrap();
-    done.await.unwrap();
-    budget.wait_empty(200, Duration::from_millis(2)).await;
+    FolderHarness::wait_for_cleanup(release, done, &budget).await;
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -545,8 +538,7 @@ async fn idle_deadlines_timeout_stalls_but_allow_active_slow_progress() {
     });
     let budget = state.transfer_memory.clone();
     let request = h.request(Op::Write, "stalled.bin", 1024);
-    let mut stalled = h.open(&h.guest_grants, request, state.clone()).await.unwrap();
-    stalled.upload(&[b's'; 256]).await;
+    let stalled = h.start(request, &[b's'; 256], state.clone()).await.unwrap();
     assert_eq!(stalled.server.await.unwrap().unwrap_err().code, Errc::Timeout);
     drop(stalled.client);
     assert_eq!(budget.used(), (0, 0));
@@ -581,9 +573,7 @@ async fn detached_blocking_jobs_are_bounded_per_peer_without_starving_unrelated_
     assert_rejected(h.exchange(Op::Read, "empty.txt", &[], state.clone()).await, "blocking work");
     h.assert_reader(&guest_b, state, "notes.txt", b"original").await;
 
-    release.send(()).unwrap();
-    done.await.unwrap();
-    blocking_jobs.wait_empty(200, Duration::from_millis(2)).await;
+    FolderHarness::wait_for_cleanup(release, done, &blocking_jobs).await;
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

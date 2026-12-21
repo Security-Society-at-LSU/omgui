@@ -23,6 +23,7 @@ impl Authorize for AllowAll {
 struct Env {
     _dir: tempfile::TempDir,
     library: Arc<Library>,
+    sessions: LiveSessions,
     service: ProjectService,
     outcomes: tokio::sync::mpsc::UnboundedReceiver<RebuildOutcome>,
 }
@@ -42,8 +43,8 @@ fn env() -> Env {
         (summarize, model.map(str::to_owned))
     });
     let sessions = LiveSessions::new(library.clone());
-    let (service, outcomes) = ProjectService::start(sessions, FileSettingsStore::new(dir.path().join("projects")), summarizers);
-    Env { _dir: dir, library, service, outcomes }
+    let (service, outcomes) = ProjectService::start(sessions.clone(), FileSettingsStore::new(dir.path().join("projects")), summarizers);
+    Env { _dir: dir, library, sessions, service, outcomes }
 }
 
 fn open(env: &Env, id: &str, project: Option<&str>, cwd: &str, at: i64) -> Arc<SessionWriter> {
@@ -340,11 +341,9 @@ async fn projects_are_listed_created_moved_and_deleted_with_their_folders_links_
     assert!(!moved.join(LINKS_DIR).exists());
     let rows = rows();
     assert!(rows.len() == 2 && rows[0] == "docs 1 /u/docs" && rows[1].starts_with("my/proj 0 "), "{rows:?}");
-    assert!(LiveSessions::new(env.library.clone()).load("a").unwrap().is_some(), "sessions are kept");
-
-    let sessions = LiveSessions::new(env.library.clone());
+    assert!(env.sessions.load("a").unwrap().is_some(), "sessions are kept");
     let settings = FileSettingsStore::in_data_dir(env._dir.path());
-    let context = || project_context(&sessions, &settings, "docs", None, "").unwrap();
+    let context = || project_context(&env.sessions, &settings, "docs", None, "").unwrap();
     let seen = settings.load_note_snapshot("docs").unwrap();
     assert_eq!(settings.save_note_checked("other", seen.clone(), "x", false).unwrap_err().code, Errc::InvalidArgument);
     let stale_settings = svc.overview("docs").unwrap().settings;
@@ -401,35 +400,35 @@ async fn warm_project_queries_leave_unrelated_histories_out_of_the_snapshot_cach
     assert!(svc.overview("chosen").unwrap().sessions.is_empty());
 }
 
+fn closed_import(env: &Env, id: &str, cwd: &str) -> (Arc<SessionWriter>, NodeId) {
+    let writer = open(env, id, None, cwd, 10);
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
+    writer.commit(Draft::set(root, attr::NATIVE_ID, "imported")).unwrap();
+    env.library.close(id).unwrap();
+    (writer, root)
+}
+
 #[tokio::test]
 async fn native_sessions_ignore_copied_journals_without_a_project() {
     let env = env();
-    let writer = open(&env, "z", None, "/work", 10);
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    writer.commit(Draft::set(root, attr::NATIVE_ID, "imported")).unwrap();
-    env.library.close("z").unwrap();
+    let (_writer, _) = closed_import(&env, "z", "/work");
     let store = env.library.store().root();
     std::fs::create_dir(store.join("backup")).unwrap();
     std::fs::copy(store.join("z/journal.loaj"), store.join("backup/journal.loaj")).unwrap();
 
-    let sessions = LiveSessions::new(env.library.clone());
     for _ in 0..2 {
-        assert_eq!(sessions.library.native_sessions("omp").unwrap()["imported"], "z");
+        assert_eq!(env.sessions.library.native_sessions("omp").unwrap()["imported"], "z");
     }
     env.library.delete("z").unwrap();
-    assert!(sessions.library.native_sessions("omp").unwrap().is_empty());
+    assert!(env.sessions.library.native_sessions("omp").unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn warm_project_queries_follow_live_and_closing_edits_without_turn_end() {
     let env = env();
-    let writer = open(&env, "s", None, "/before", 10);
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    writer.commit(Draft::set(root, attr::NATIVE_ID, "imported")).unwrap();
-    env.library.close("s").unwrap();
+    let (_writer, root) = closed_import(&env, "s", "/before");
     assert!(env.service.projects().unwrap().is_empty());
-    let sessions = LiveSessions::new(env.library.clone());
-    assert_eq!(sessions.library.native_sessions("omp").unwrap()["imported"], "s");
+    assert_eq!(env.sessions.library.native_sessions("omp").unwrap()["imported"], "s");
 
     let writer = env.library.open("s").unwrap().writer;
     writer.commit(Draft::set(root, attr::PROJECT, "one")).unwrap();

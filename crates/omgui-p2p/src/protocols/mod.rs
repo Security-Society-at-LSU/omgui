@@ -329,25 +329,21 @@ mod tests {
     #[test]
     fn peer_quota_bounds_per_peer_before_global_without_starving_unrelated_peers() {
         let quota = PeerQuota::new(2, 4, "stream");
-        let peer_a = NodeIdentity::generate().unwrap().public_key();
-        let peer_b = NodeIdentity::generate().unwrap().public_key();
-
-        let a1 = quota.try_reserve(peer_a, 1).unwrap();
-        let a2 = quota.try_reserve(peer_a, 1).unwrap();
-        let err = quota.try_reserve(peer_a, 1).err().unwrap();
-        assert_eq!(err.code, Errc::Busy);
-        assert!(err.message.contains("peer"), "{err:?}");
-
-        let b1 = quota.try_reserve(peer_b, 1).unwrap();
-        let b2 = quota.try_reserve(peer_b, 1).unwrap();
-        let err = quota.try_reserve(peer_b, 1).err().unwrap();
-        assert_eq!(err.code, Errc::Busy);
+        let peers = [(); 2].map(|()| NodeIdentity::generate().unwrap().public_key());
+        let held = peers.map(|peer| {
+            let reservations = [(); 2].map(|()| quota.try_reserve(peer, 1).unwrap());
+            let err = quota.try_reserve(peer, 1).err().unwrap();
+            assert_eq!(err.code, Errc::Busy, "{peer}");
+            assert!(err.message.contains("peer"), "{peer}: {err:?}");
+            reservations
+        });
         assert_eq!(quota.used(), (4, 2));
 
-        drop((a1, a2, b1, b2));
+        drop(held);
         assert_eq!(quota.used(), (0, 0));
-        assert_eq!(quota.peer_used(&peer_a), 0);
-        assert_eq!(quota.peer_used(&peer_b), 0);
+        for peer in peers {
+            assert_eq!(quota.peer_used(&peer), 0, "{peer}");
+        }
     }
 
     #[test]

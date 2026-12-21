@@ -67,7 +67,6 @@ pub(crate) fn addresses(node: &Node) -> (SocketAddr, SocketAddr) {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn shared_folder() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();

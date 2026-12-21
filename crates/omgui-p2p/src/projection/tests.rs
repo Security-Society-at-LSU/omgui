@@ -80,6 +80,16 @@ fn peer_forks_keep_todo_series_through_seed_live_updates_and_rewind() {
     }
 }
 
+fn replay_replica(received: &[&Patch]) -> Dom {
+    let mut replica = Dom::new();
+    for &encoded in received {
+        let patch = crate::wire::replica_patch(&replica, encoded.into()).unwrap();
+        assert!(!format!("{patch:?}").contains("private-"));
+        replica.apply(&patch).unwrap();
+    }
+    replica
+}
+
 #[test]
 fn legacy_native_file_parts_and_checkpoints_are_private_on_seed_updates_and_receipt() {
     use omgui_core_api::schema::native_attr;
@@ -102,15 +112,10 @@ fn legacy_native_file_parts_and_checkpoints_are_private_on_seed_updates_and_rece
     assert_eq!(view.get(file.node).unwrap().text, omgui_journal::shared::FILE_PART_PLACEHOLDER);
     view.apply(&accepted(&mut projection, &update, &|_, _, _| true).unwrap()).unwrap();
     assert!(accepted(&mut projection, &lineage, &|_, _, _| true).is_none());
-    let mut replica = Dom::new();
     assert!(accepted(&mut projection, &metadata, &|_, _, _| true).is_none());
     view.apply(&accepted(&mut projection, &changed, &|_, _, _| true).unwrap()).unwrap();
     assert_eq!(view.get(message.node).unwrap().text, "{}");
-    for encoded in [&root, &file, &message, &update, &lineage, &metadata, &changed] {
-        let patch = crate::wire::replica_patch(&replica, encoded.into()).unwrap();
-        assert!(!format!("{patch:?}").contains("private-"));
-        replica.apply(&patch).unwrap();
-    }
+    let replica = replay_replica(&[&root, &file, &message, &update, &lineage, &metadata, &changed]);
     assert_eq!(view.get(file.node).unwrap().text, replica.get(file.node).unwrap().text);
     assert!(replica.get(root.node).unwrap().attr(native_attr::CLAUDE_FORK).is_none());
 }
@@ -142,12 +147,7 @@ fn local_attachments_stay_out_of_seed_and_live_patches_and_older_peer_replicas()
     }
 
     let append = source.commit(Draft::append(second.node, " done"), 6).unwrap();
-    let received = [&root, &first, &second, &marker, &update, &append];
-    let mut replica = Dom::new();
-    for encoded in received {
-        let patch = crate::wire::replica_patch(&replica, encoded.into()).unwrap();
-        replica.apply(&patch).unwrap();
-    }
+    let replica = replay_replica(&[&root, &first, &second, &marker, &update, &append]);
     assert!(replica.iter().all(|node| node.attrs.keys().all(|name| !is_host_only_field(node.kind, name))));
     assert_eq!(replica.get(second.node).unwrap().text, format!("{} done", prompt.text));
 }
@@ -176,16 +176,16 @@ fn legacy_omp_subagent_session_paths_stay_private_while_delegated_links_survive(
     assert_eq!(hidden_node.str_attr(attr::STATUS), Some("running"));
     assert_eq!(projection.visible.get(visible_delegated).unwrap().str_attr(attr::SESSION), Some("shared-delegated-id"));
 
-    let set_path = source.commit(Draft::set(hidden, attr::SESSION, "file:///owner/new-private-run.jsonl"), 4).unwrap();
-    assert!(accepted(&mut projection, &set_path, &|_, _, _| true).is_none());
-    let set_details = source.commit(Draft::set(hidden, attr::RUN_DETAILS, details.encode()), 5).unwrap();
-    assert!(accepted(&mut projection, &set_details, &|_, _, _| true).is_none());
-    let set_tool = source.commit(Draft::set(hidden, attr::CURRENT_TOOL, "bash"), 6).unwrap();
-    let patch = accepted(&mut projection, &set_tool, &|_, _, _| true).unwrap();
-    assert_eq!(patch.op, Op::Set { name: attr::CURRENT_TOOL.into(), value: Some("bash".into()) });
-    let set_delegated = source.commit(Draft::set(delegated, attr::SESSION, "shared-new-id"), 7).unwrap();
-    let patch = accepted(&mut projection, &set_delegated, &|_, _, _| true).unwrap();
-    assert_eq!(patch.op, Op::Set { name: attr::SESSION.into(), value: Some("shared-new-id".into()) });
+    let mut check = |ts, node, field: &str, value: &str, shared: bool| {
+        let update = source.commit(Draft::set(node, field, value), ts).unwrap();
+        let patch = accepted(&mut projection, &update, &|_, _, _| true);
+        let expected = shared.then(|| Op::Set { name: field.into(), value: Some(value.into()) });
+        assert_eq!(patch.map(|p| p.op), expected, "{node:?} {field}");
+    };
+    check(4, hidden, attr::SESSION, "file:///owner/new-private-run.jsonl", false);
+    check(5, hidden, attr::RUN_DETAILS, &details.encode(), false);
+    check(6, hidden, attr::CURRENT_TOOL, "bash", true);
+    check(7, delegated, attr::SESSION, "shared-new-id", true);
 
     let (reseed, _) = Projection::seeded(source, &|_, _, _| true, true, &[]).unwrap();
     let reseen_hidden = reseed.visible.get(reseed.ids[&hidden]).unwrap();

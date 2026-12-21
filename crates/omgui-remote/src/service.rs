@@ -469,11 +469,12 @@ mod tests {
 
     use crate::{AgentSocket, Endpoint, Prompt};
 
-    fn host() -> Host {
+    fn host(allowed_paths: Vec<String>) -> Host {
         let target = Endpoint { alias: "build".into(), hostname: "127.0.0.1".into(), port: 1, user: "tester".into(), agent: AgentSocket::Default };
         let entry = RemoteHost {
             user: Some(target.user.clone()),
             port: Some(target.port),
+            allowed_paths,
             read_only: false,
             commands: true,
             ..crate::remote_host(target.hostname.clone())
@@ -488,7 +489,7 @@ mod tests {
             RemoteServiceConfig { known_hosts: Vec::new(), known_hosts_write: std::path::PathBuf::from("known_hosts"), agent: None },
             || omgui_trust::NodeIdentity::generate().map(|id| Arc::new(id) as _),
         );
-        service.hosts().replace_all([host()]);
+        service.hosts().replace_all([host(Vec::new())]);
         service
     }
 
@@ -589,7 +590,7 @@ mod tests {
     async fn removing_and_readding_an_identical_host_while_pending_refuses() {
         let error = change_during_command(&service(), |hosts| {
             hosts.replace_all([]);
-            hosts.replace_all([host()]);
+            hosts.replace_all([host(Vec::new())]);
         }, Approval::AllowOnce).await;
         assert!(error.message.contains("changed while approval was pending"), "unexpected error: {}", error.message);
     }
@@ -597,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn tightening_a_host_while_approval_is_pending_refuses_before_connecting() {
         let error = change_during_command(&service(), |hosts| {
-            let mut tightened = host();
+            let mut tightened = host(Vec::new());
             tightened.entry.commands = false;
             hosts.replace_all([tightened]);
         }, Approval::AllowSession).await;
@@ -606,12 +607,10 @@ mod tests {
 
     #[test]
     fn remote_actions_map_to_ssh_grant_actions() {
-        assert_eq!(ssh_action(Action::Read), SshAction::Read);
-        assert_eq!(ssh_action(Action::List), SshAction::Read);
-        assert_eq!(ssh_action(Action::Write), SshAction::Write);
-        assert_eq!(ssh_action(Action::Edit), SshAction::Write);
-        assert_eq!(ssh_action(Action::Command), SshAction::Exec);
-        assert_eq!(ssh_action(Action::Terminal), SshAction::Exec);
+        let check = |actions: [Action; 2], expected| assert_eq!(actions.map(ssh_action), [expected; 2], "{actions:?}");
+        check([Action::Read, Action::List], SshAction::Read);
+        check([Action::Write, Action::Edit], SshAction::Write);
+        check([Action::Command, Action::Terminal], SshAction::Exec);
     }
 
     #[tokio::test]
@@ -642,11 +641,11 @@ mod tests {
         let permitted = |session: &str, host: &str, action, path: Option<&str>| {
             remote.check_peer_access(session, host, action, path, None)
         };
-        let mut restricted = host();
-        restricted.entry.allowed_paths = vec!["/srv".into()];
+        let open = host(vec!["/srv".into()]);
+        let mut restricted = open.clone();
         restricted.entry.read_only = true;
         restricted.entry.commands = false;
-        remote.hosts().replace_all([restricted.clone()]);
+        remote.hosts().replace_all([restricted]);
         permitted("s", "build", Action::Read, Some("/srv/x")).unwrap();
         permitted("s", "build", Action::List, Some("/srv")).unwrap();
         assert!(permitted("s", "build", Action::Read, Some("/etc/x")).is_err());
@@ -655,23 +654,16 @@ mod tests {
         assert!(permitted("other", "build", Action::Read, Some("/srv/x")).is_err());
         assert!(permitted("s", "other", Action::Read, None).is_err());
 
-        let mut open = restricted;
-        open.entry.read_only = false;
-        open.entry.commands = true;
         remote.hosts().replace_all([open]);
         assert!(permitted("s", "build", Action::Write, Some("/srv/x")).is_err(), "the grant must match the action");
-        let mut retargeted = host();
-        retargeted.entry.allowed_paths = vec!["/other".into()];
-        remote.hosts().replace_all([retargeted]);
+        remote.hosts().replace_all([host(vec!["/other".into()])]);
         assert!(permitted("s", "build", Action::Read, Some("/srv/x")).is_err(), "current host paths apply");
 
         allowed.store(false, Ordering::SeqCst);
         assert!(permitted("s", "build", Action::Read, None).is_err(), "a revoked grant stops access");
 
         let local = service();
-        let mut open = host();
-        open.entry.allowed_paths = vec!["/srv".into()];
-        local.hosts().replace_all([open]);
+        local.hosts().replace_all([host(vec!["/srv".into()])]);
         local.check_peer_access("local", "build", Action::Command, Some("/srv/x"), None).unwrap();
     }
 
@@ -679,9 +671,7 @@ mod tests {
     async fn peer_driven_file_operations_are_refused_before_connecting_without_a_grant() {
         let service = service();
         service.set_peer_authority(|_, _, _| false);
-        let mut open = host();
-        open.entry.allowed_paths = vec!["/srv".into()];
-        service.hosts().replace_all([open]);
+        service.hosts().replace_all([host(vec!["/srv".into()])]);
         for (op, action) in [(FileOp::Read, Action::Read), (FileOp::Write(b"x".to_vec()), Action::Write)] {
             let error = service.file_inner("s", "build", &op, action, &mut "/srv/x".to_owned()).await.expect_err("file access needs a grant");
             assert_eq!(error.code, Errc::PermissionDenied);
