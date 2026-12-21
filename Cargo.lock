@@ -3314,7 +3314,6 @@ dependencies = [
  "omgui-harness-api",
  "omgui-journal",
  "omgui-util-api",
- "serde_json",
  "tempfile",
  "tokio",
 ]

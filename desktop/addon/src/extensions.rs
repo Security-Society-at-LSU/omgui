@@ -87,7 +87,7 @@ fn encode(value: impl Serialize) -> Result<String> {
 #[napi]
 pub(crate) async fn extension_list(data_dir: String, ids: Vec<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
+    let app = lease.load().await?.clone();
     blocking(move || {
         let manifests = ids.iter().map(|id| app.extension_manifest(id).map_err(Error::from_reason)).collect::<Result<Vec<_>>>()?;
         let config = app.config().load().map_err(|e| Error::from_reason(e.to_string()))?;
@@ -102,7 +102,7 @@ pub(crate) async fn extension_list(data_dir: String, ids: Vec<String>) -> Result
 #[napi]
 pub(crate) async fn extension_set_enabled(data_dir: String, id: String, enabled: bool) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
+    let app = lease.load().await?.clone();
     blocking(move || {
         let _edit = config_edit();
         let mut config = app.config().load().map_err(|e| Error::from_reason(e.to_string()))?;
@@ -168,7 +168,7 @@ pub(crate) async fn extension_frame_source(root: String, id: String, entry: Stri
 #[napi]
 pub(crate) async fn extension_frame_action(data_dir: String, id: String, tile: String, action: String, payload: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
+    let app = lease.load().await?.clone();
     blocking(move || {
         let m = app.extension_manifest(&id).map_err(Error::from_reason)?;
         if !matches!(m.trust, Trust::Bundled | Trust::Trusted)

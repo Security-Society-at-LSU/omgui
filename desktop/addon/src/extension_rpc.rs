@@ -117,7 +117,7 @@ async fn user_tile_action(data_dir: String, instance: String, revision: String, 
 async fn dispatch(data_dir: String, instance: String, revision: String,
     run: impl FnOnce(&omgui_app::Application, &str) -> RpcResult + Send + 'static) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
+    let app = lease.load().await?.clone();
     lease.user_tiles(move |lease, _| {
         let key = store::parse_instance(&instance).map_err(|e| omgui_napi::operation_error("Open user tile instance", e))?;
         let manifest = *load(lease, key.id, &revision)?.definition.manifest;
