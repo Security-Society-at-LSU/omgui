@@ -471,13 +471,12 @@ impl Application {
                 let node = dom.get(decision)?;
                 Some((node.kind, node.str_attr(attr::REQUEST_ID)?.to_owned()))
             })?;
-            match (kind, request.as_str()) {
-                (omgui_core_api::ElementKind::Decision, launch_review::REQUEST) =>
-                    Some(launch_review::answer_card(runtime, &writer, id, decision, answer).map_err(str::to_owned)),
-                (omgui_core_api::ElementKind::Decision, child_decisions::QUESTION_REQUEST) =>
-                    Some(child_decisions::answer_card(runtime, &writer, id, decision, answer).map_err(str::to_owned)),
-                _ => crate::extensions::answer_card(runtime, id, decision, answer, &request),
-            }
+            let answer_card = match (kind, request.as_str()) {
+                (omgui_core_api::ElementKind::Decision, launch_review::REQUEST) => launch_review::answer_card,
+                (omgui_core_api::ElementKind::Decision, child_decisions::QUESTION_REQUEST) => child_decisions::answer_card,
+                _ => return crate::extensions::answer_card(runtime, id, decision, answer, &request),
+            };
+            Some(answer_card(runtime, &writer, id, decision, answer).map_err(str::to_owned))
         })
     }
 
@@ -539,19 +538,19 @@ impl Application {
                 if same_binding && previous_seq.is_some_and(|seq| seq >= cursor.revision.load(Ordering::Relaxed)) {
                     return Some(changes);
                 }
-                if first { changes.push(EventKind::Loaded); }
                 let previous = cursor.turn;
-                cursor.turn = None;
-                for node in dom.turns() {
-                    let open = node.is_open_turn();
-                    cursor.turn = Some((node.id, open));
-                    if first || previous.is_some_and(|(last, _)| node.id < last) { continue; }
-                    let new = previous.is_none_or(|(last, _)| node.id > last);
-                    if new { changes.push(EventKind::TurnStarted); }
-                    if !open && (new || previous.is_some_and(|(_, was_open)| was_open))
-                        && let Some(status) = node.str_attr(attr::STATUS).and_then(TurnStatus::parse)
-                    {
-                        changes.push(EventKind::TurnEnded { turn: node.id.0, status: status.as_str().into() });
+                cursor.turn = dom.turns().next_back().map(|turn| (turn.id, turn.is_open_turn()));
+                if first {
+                    changes.push(EventKind::Loaded);
+                } else {
+                    for node in dom.turns().filter(|node| previous.is_none_or(|(last, _)| node.id >= last)) {
+                        let new = previous.is_none_or(|(last, _)| node.id > last);
+                        if new { changes.push(EventKind::TurnStarted); }
+                        if !node.is_open_turn() && (new || previous.is_some_and(|(_, was_open)| was_open))
+                            && let Some(status) = node.str_attr(attr::STATUS).and_then(TurnStatus::parse)
+                        {
+                            changes.push(EventKind::TurnEnded { turn: node.id.0, status: status.as_str().into() });
+                        }
                     }
                 }
                 let previous = cursor.waiting.len();

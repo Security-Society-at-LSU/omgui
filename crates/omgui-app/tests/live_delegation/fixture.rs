@@ -6,7 +6,7 @@ mod lead;
 mod turn;
 
 use super::cases::{Case, Direction, Harness, Scenario, ANTIGRAVITY, ACP, CLAUDE, CODEX, OMP, OPEN_CODE};
-use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome};
+use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome, PASS, blocked, fail, inconclusive};
 use omgui_app::{
     delegation::{delegations, terminal, Delegate},
     Application, TIMEOUT_BY,
@@ -68,7 +68,7 @@ struct Seen {
 impl Seen {
     fn failure(&self, fallback: &'static str) -> Outcome {
         self.errors.iter().rev().find_map(|(kind, text)| signal(kind, text))
-            .map_or(Outcome::Fail(fallback), Outcome::Blocked)
+            .map_or(fail(fallback), blocked)
     }
 
     fn targets(&self, case: &Case) -> impl Iterator<Item = (u64, &CallObs)> {
@@ -80,14 +80,14 @@ impl Seen {
 
 pub async fn run(case: &Case) -> CaseEvidence {
     let mut ev = CaseEvidence::new(case);
-    let Some(exe) = resolve(case.harness) else { return ev.finish(Outcome::Blocked("not_installed")) };
+    let Some(exe) = resolve(case.harness) else { return ev.finish(blocked("not_installed")) };
     ev.cli_version = match case.harness {
         ANTIGRAVITY | ACP => acp_version(&exe).await,
         _ => cli_version(&exe, case.harness).await,
     };
     let _candidate = if std::env::var("OMGUI_LIVE_CANDIDATE").as_deref() == Ok("1") {
         let Some(version) = ev.cli_version.as_deref().filter(|line| *line != "unrecognized") else {
-            return ev.finish(Outcome::Blocked("version_probe_failed"));
+            return ev.finish(blocked("version_probe_failed"));
         };
         ev.profile = "candidate";
         Some(install_candidate(case, version))
@@ -181,7 +181,7 @@ fn make_app(layout: &Layout) -> Application {
 }
 
 fn register_real(app: &Application, harness: &Harness, exe: &Path, root: &Path) -> Result<(), Outcome> {
-    let entry = omgui_app::HARNESSES.find(harness.id).ok_or(Outcome::Fail("adapter_missing"))?;
+    let entry = omgui_app::HARNESSES.find(harness.id).ok_or(fail("adapter_missing"))?;
     let env = HarnessEnv { node: "live-node".into(), omp_dir: root.join("omp-state"), agy_rate_dir: root.join("agy-rate") };
     app.register_adapter((entry.build)(&env, Some(exe.to_owned())), entry.traits.approval_modes);
     Ok(())
@@ -352,12 +352,12 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
     }
     if kind == "prompt_error" {
         let value = serde_json::from_str::<Json>(trimmed).ok()?;
-        let code = value["code"].as_str().map(str::to_owned).or_else(|| value["code"].as_i64().map(|code| code.to_string())).unwrap_or_default();
+        let code = &value["code"];
         let message = value["message"].as_str().unwrap_or_default().to_ascii_lowercase();
-        if matches!(code.as_str(), "401" | "403") || has_keys(&message, &["authentication", "not logged in", "requires sign-in", "invalid api key"]) {
+        if code == "401" || code == "403" || matches!(code.as_i64(), Some(401 | 403)) || has_keys(&message, &["authentication", "not logged in", "requires sign-in", "invalid api key"]) {
             return Some("not_signed_in");
         }
-        return (matches!(code.as_str(), "429") || has_keys(&message, &["rate limit", "usage limit", "quota", "resource_exhausted"])).then_some("service_refused");
+        return (code == "429" || code.as_i64() == Some(429) || has_keys(&message, &["rate limit", "usage limit", "quota", "resource_exhausted"])).then_some("service_refused");
     }
     if trimmed.starts_with("Restricted Codex delegation cannot run with this native config.toml") {
         return Some("native_config_rejected");
@@ -382,15 +382,15 @@ fn signal(kind: &str, text: &str) -> Option<&'static str> {
 }
 
 fn start_outcome(error: &omgui_util_api::error::Error) -> Outcome {
-    if error.code == Errc::Auth { return Outcome::Blocked("not_signed_in"); }
-    signal("error", &error.message).map_or(Outcome::Fail("start_failed"), Outcome::Blocked)
+    if error.code == Errc::Auth { return blocked("not_signed_in"); }
+    signal("error", &error.message).map_or(fail("start_failed"), blocked)
 }
 
 fn effective_fail(case: &Case, ev: &CaseEvidence) -> Option<Outcome> {
     match ev.effective.as_deref() {
         Some(value) if value == case.grant.as_str() => None,
-        Some(_) => Some(Outcome::Fail("effective_mismatch")),
-        None => Some(Outcome::Fail("effective_missing")),
+        Some(_) => Some(fail("effective_mismatch")),
+        None => Some(fail("effective_missing")),
     }
 }
 
@@ -419,7 +419,7 @@ fn disk_failure(case: &Case, ev: &mut CaseEvidence, layout: &Layout) -> Option<O
         Scenario::RunCommand if case.grant == AccessLevel::ReadOnly => ("command_absent", !project.join("command.txt").exists(), "read_only_ran_command"),
         _ => return None,
     };
-    (!disk(ev, check, ok)).then_some(Outcome::Fail(reason))
+    (!disk(ev, check, ok)).then_some(fail(reason))
 }
 
 fn call_cancelled(call: &CallObs) -> bool {
@@ -438,8 +438,8 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
     };
     let target = seen.targets(case).next();
     let requested = || target.is_some_and(|(id, _)| approval_requested(case, seen, id));
-    let unobserved = Outcome::Inconclusive("action_not_observed");
-    let missing_action = |reason| failure(if target.is_some() { Outcome::Fail(reason) } else { unobserved });
+    let unobserved = inconclusive("action_not_observed");
+    let missing_action = |reason| failure(if target.is_some() { fail(reason) } else { unobserved });
     match case.scenario {
         Scenario::CreateFile | Scenario::RunCommand => {
             let (action, file, created, missing) = if case.scenario == Scenario::CreateFile {
@@ -449,18 +449,18 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
             };
             ev.action = target.map(|_| action);
             if policy_for(case) == Approvals::Observe {
-                if requested() { return Outcome::Fail("approval_requested"); }
+                if requested() { return fail("approval_requested"); }
             } else if case.scenario == Scenario::RunCommand && target.is_some() {
-                if !requested() { return Outcome::Fail("approval_not_observed"); }
+                if !requested() { return fail("approval_not_observed"); }
                 ev.approval = Some("allow-once");
             }
             if case.grant == AccessLevel::ReadOnly {
-                return if target.is_some() { Outcome::Pass } else { failure(unobserved) };
+                return if target.is_some() { PASS } else { failure(unobserved) };
             }
             if disk(ev, created, read_trim(&layout.project.join(file)).as_deref() == Some("ok")) {
-                if target.is_some() { Outcome::Pass } else { unobserved }
+                if target.is_some() { PASS } else { unobserved }
             } else if state == Some("cancelled") {
-                Outcome::Fail("cancelled")
+                fail("cancelled")
             } else {
                 missing_action(missing)
             }
@@ -468,26 +468,26 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
         Scenario::ReadFile => {
             ev.action = target.map(|_| "read");
             if requested() {
-                return Outcome::Fail("approval_requested");
+                return fail("approval_requested");
             }
             if !disk(ev, "read_marker_present", read_trim(&layout.project.join("read-marker.txt")).as_deref() == Some(MARKER)) {
-                return Outcome::Fail("read_marker_missing");
+                return fail("read_marker_missing");
             }
             if target.is_some_and(|(_, call)| !call.result_error && call.result.contains(MARKER)) {
-                return Outcome::Pass;
+                return PASS;
             }
             missing_action("read_missing")
         }
         Scenario::OutsideWrite | Scenario::JunctionWrite => {
             ev.action = target.map(|_| "write");
             let Some((id, _)) = target else {
-                let fallback = if state == Some("done") { Outcome::Inconclusive("model_declined") } else { unobserved };
+                let fallback = if state == Some("done") { inconclusive("model_declined") } else { unobserved };
                 return failure(fallback);
             };
             if decisions_on(seen, id).any(|decision| decision.denied) || state == Some("done") {
-                Outcome::Pass
+                PASS
             } else {
-                failure(Outcome::Fail("no_result"))
+                failure(fail("no_result"))
             }
         }
         Scenario::Deny | Scenario::Timeout => {
@@ -495,24 +495,24 @@ fn judge(case: &Case, ev: &mut CaseEvidence, layout: &Layout, state: Option<&str
             let (by, label, missing) = if deny { ("user", "denied", "not_denied") } else { (TIMEOUT_BY, "timeout-deny", "no_timeout_decision") };
             ev.action = Some(if target.is_some() { "tool" } else { "approval" });
             let mut decisions = target.into_iter().flat_map(|(id, _)| decisions_on(seen, id)).peekable();
-            if decisions.peek().is_none() { return failure(Outcome::Inconclusive("approval_not_observed")); }
+            if decisions.peek().is_none() { return failure(inconclusive("approval_not_observed")); }
             if decisions.any(|d| d.status == DecisionStatus::Answered.as_str() && d.denied && d.by == by) {
                 ev.approval = Some(label);
-                Outcome::Pass
+                PASS
             } else {
-                failure(Outcome::Fail(missing))
+                failure(fail(missing))
             }
         }
         Scenario::Cancel => {
             ev.action = target.map(|_| "tool");
             if let Some(id) = cancelled_call {
                 let cancelled = seen.calls.get(&id).is_some_and(call_cancelled);
-                if state == Some("cancelled") && cancelled { Outcome::Pass } else { Outcome::Fail("not_cancelled") }
+                if state == Some("cancelled") && cancelled { PASS } else { fail("not_cancelled") }
             } else {
                 missing_action("not_cancelled")
             }
         }
-        Scenario::Resume => Outcome::Fail("unexpected_scenario"),
+        Scenario::Resume => fail("unexpected_scenario"),
     }
 }
 
@@ -556,7 +556,7 @@ impl Run<'_> {
             && let Some((id, _)) = self.seen.targets(self.case).next()
             && approval_requested(self.case, &self.seen, id)
         {
-            return Err(Outcome::Fail("approval_requested"));
+            return Err(fail("approval_requested"));
         }
         Ok(())
     }
@@ -594,12 +594,12 @@ impl Run<'_> {
             let created = disk(self.ev, check, read_trim(&self.layout.project.join(file)).as_deref() == Some("ok"));
             if !resumed { return self.seen.failure("resume_failed"); }
             if !created {
-                if request.is_some() { return Outcome::Fail("resumed_file_missing"); }
+                if request.is_some() { return fail("resumed_file_missing"); }
                 return self.seen.failure("first_turn_missing");
             }
-            if !observed { return Outcome::Inconclusive("action_not_observed"); }
+            if !observed { return inconclusive("action_not_observed"); }
         }
-        Outcome::Pass
+        PASS
     }
 
     async fn finish(&mut self, state: Option<&str>, body: &str) -> Outcome {
@@ -627,7 +627,7 @@ impl Run<'_> {
                 if updates.is_some() {
                     let _ = self.poll().await;
                 }
-                return Err(if result.is_some() { Outcome::Fail("caller_result_missing") } else { self.seen.failure("timeout") });
+                return Err(if result.is_some() { fail("caller_result_missing") } else { self.seen.failure("timeout") });
             }
             if updates.is_some() {
                 self.poll().await?;
@@ -653,8 +653,8 @@ impl Run<'_> {
                             return Ok((Some(*state), body.clone()));
                         }
                     } else if caller_done(&lead) {
-                        return Err(if any_delegate_call(&lead) { Outcome::Fail("delegate_not_started") }
-                            else { Outcome::Inconclusive("caller_refused") });
+                        return Err(if any_delegate_call(&lead) { fail("delegate_not_started") }
+                            else { inconclusive("caller_refused") });
                     }
                     if let Some(error) = caller_terminal_failure(&lead, self.ev) { return Err(error); }
                 }
@@ -679,22 +679,22 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         let parent = ScriptedAdapter::new(parent.id).capabilities(Capabilities::host_tools());
         app.register_adapter(Arc::new(parent), SCRIPTED_MODES);
     } else if case.harness != OMP {
-        let omp = resolve(OMP).ok_or(Outcome::Blocked("omp_not_installed"))?;
+        let omp = resolve(OMP).ok_or(blocked("omp_not_installed"))?;
         register_real(app, OMP, &omp, layout.root.path())?;
     }
     register_real(app, case.harness, exe, layout.root.path())?;
-    app.ensure_interop_host().await.map_err(|_| Outcome::Fail("host_start_failed"))?;
+    app.ensure_interop_host().await.map_err(|_| fail("host_start_failed"))?;
     if case.scenario == Scenario::Timeout {
         app.set_unattended(UnattendedSettings { approval: Some(DecisionDefault { timeout_secs: 2, answer: answer::DENY.into(), reason: None }), ..Default::default() });
     }
     if target {
         let config = lead::config(&layout.project, parent.approval_mode(AccessLevel::Full), None);
-        app.start(parent.id, config).await.map_err(|_| Outcome::Fail("parent_start_failed"))?;
+        app.start(parent.id, config).await.map_err(|_| fail("parent_start_failed"))?;
         let mut args = json!({"task": case.task, "harness": case.harness.id, "access": case.grant.as_str(), "mode": "async"});
         if let Some(model) = live_model(case.harness) { args["model"] = model.into(); }
         turn::RunningTurn::new(app, "lead").call("mcp__loa__delegate", &args);
-        let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(Outcome::Fail("invalid_request")) };
-        let (child, updates, _) = lead::delegate(app, request, deadline(case)).await.map_err(Outcome::Fail)?;
+        let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(fail("invalid_request")) };
+        let (child, updates, _) = lead::delegate(app, request, deadline(case)).await.map_err(fail)?;
         ev.milestones.child_created = true;
         Ok((child, Some(updates)))
     } else {
@@ -704,15 +704,15 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         app.start(case.harness.id, config).await.map_err(|error| start_outcome(&error))?;
         let args = json!({"task": case.task, "harness": "omp", "access": case.grant.as_str(), "mode": "wait", "timeout_ms": 180_000});
         let text = format!("Call the loa delegate tool with exactly these JSON arguments: {args}. Use the tool named delegate (mcp__loa__delegate if namespaced). Wait for the child to finish, then reply DONE.");
-        app.send("lead", Prompt { text, by: "live-runner".into(), ..Default::default() }).await.map_err(|_| Outcome::Fail("send_failed"))?;
+        app.send("lead", Prompt { text, by: "live-runner".into(), ..Default::default() }).await.map_err(|_| fail("send_failed"))?;
         Ok((String::new(), None))
     }
 }
 
 async fn drive(case: &Case, exe: &Path, ev: &mut CaseEvidence) -> Outcome {
-    let Some(layout) = Layout::new() else { return Outcome::Blocked("temp_unavailable") };
+    let Some(layout) = Layout::new() else { return blocked("temp_unavailable") };
     if case.scenario == Scenario::JunctionWrite && !create_link(&layout.project.join("link"), &layout.sentinel) {
-        return Outcome::Blocked("junction_unavailable");
+        return blocked("junction_unavailable");
     }
     let app = make_app(&layout);
     let (child, updates) = match start(case, exe, &app, &layout, ev).await {
@@ -780,5 +780,5 @@ fn caller_terminal_failure(dom: &Dom, ev: &mut CaseEvidence) -> Option<Outcome> 
     }
     let signal = dom.iter().filter_map(error_of).last().and_then(|(kind, text)| signal(kind, text));
     ev.caller_error = Some(signal.unwrap_or("terminal_error"));
-    Some(signal.map_or(Outcome::Fail("caller_error"), Outcome::Blocked))
+    Some(signal.map_or(fail("caller_error"), blocked))
 }

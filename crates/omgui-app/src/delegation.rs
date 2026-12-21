@@ -243,6 +243,10 @@ impl Interop {
         self.live.get(id).or_else(|| self.idle.get(id))
     }
 
+    fn live_child(&self, parent: &str, id: &str) -> Option<&Child> {
+        self.live.get(id).filter(|child| child.parent.id() == parent)
+    }
+
     fn owns_opening(&self, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) -> bool {
         self.child(id).is_none_or(|child| child.parent.id() == parent && (child.follow_up || Arc::ptr_eq(&child.delivery, delivery)))
     }
@@ -645,7 +649,7 @@ fn workload(app: &mut Runtime, request: Request, access: Result<AccessLevel, &'s
 fn start(app: &mut Runtime, parent_id: &str, args: &Delegate, tool: &'static str, policy: &InteropSettings, caller_access: AccessLevel) -> Outcome {
     let writer = app.writer(parent_id).ok_or("parent_not_active")?;
     if let Some(session) = args.request_id.as_deref().and_then(|id| writer.with_dom(|dom| prior_request(dom, id, tool))) {
-        let (updates, delivery) = match app.state.interop.live.get(&session).filter(|child| !child.follow_up && child.parent.id() == parent_id) {
+        let (updates, delivery) = match app.state.interop.live_child(parent_id, &session).filter(|child| !child.follow_up) {
             Some(child) => child.observe(),
             None => {
                 let status = acknowledge_opening_result(app, &writer, &session)?;
@@ -981,7 +985,7 @@ fn record_job(app: &mut Runtime, parent: ParentJournal, id: &str, args: &Delegat
 }
 
 fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args: &Delegate) -> Result<admission::Attempt, &'static str> {
-    let Some(child) = app.state.interop.live.get(id).filter(|child| child.queued_delegate && child.parent.id() == parent) else {
+    let Some(child) = app.state.interop.live_child(parent, id).filter(|child| child.queued_delegate) else {
         return Ok(admission::Attempt::Done);
     };
     let writer = app.writer(parent)
@@ -1450,7 +1454,7 @@ pub(crate) fn release_ready(app: &mut Runtime) {
 
 pub(crate) fn task_status(app: &mut Runtime, parent: &str, id: &str, access: AccessLevel) -> Result<Json, &'static str> {
     let writer = app.writer(parent).ok_or("parent_not_active")?;
-    if let Some(child) = app.state.interop.live.get(id).filter(|child| child.parent.id() == parent) {
+    if let Some(child) = app.state.interop.live_child(parent, id) {
         app.state.interop.attached_job(&writer, id)?;
         let status = child.status.borrow();
         return Ok(if status["status"] == "queued" { status.clone() } else { child_decisions::status(app, id, Some(access)) });
@@ -1574,7 +1578,7 @@ pub(crate) fn cancel(app: &mut Runtime, parent: &str, id: &str) {
 }
 
 fn cancel_child(app: &mut Runtime, parent: &str, id: &str, writer: Option<&SessionWriter>) {
-    if app.state.interop.live.get(id).is_some_and(|child| child.queued_delegate && child.parent.id() == parent)
+    if app.state.interop.live_child(parent, id).is_some_and(|child| child.queued_delegate)
         || writer.is_some() && launch_review::cancel(app, parent, id, writer)
     {
         return finish(app, id, JobStatus::Cancelled, String::new());
@@ -1593,7 +1597,7 @@ pub(crate) fn is_active_child(app: &Runtime, parent: &str, id: &str) -> bool {
 }
 
 fn active_lineage(app: &Runtime, parent: &str, id: &str) -> bool {
-    app.state.interop.live.get(id).is_some_and(|child| child.parent.id() == parent)
+    app.state.interop.live_child(parent, id).is_some()
         || app.writer(id).is_some_and(|writer| writer.with_dom(|dom| {
             dom.root().is_some_and(|root| root.bool_attr(attr::DELEGATION_DETACHED) != Some(true) && root.str_attr(attr::PARENT_SESSION) == Some(parent)
                 && root.str_attr(attr::DELEGATED_ACCESS).is_some())

@@ -19,12 +19,12 @@ pub enum Status {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Pass,
-    Fail(&'static str),
-    Blocked(&'static str),
-    Inconclusive(&'static str),
-}
+pub struct Outcome(Status, Option<&'static str>);
+
+pub const PASS: Outcome = Outcome(Status::Pass, None);
+pub fn fail(reason: &'static str) -> Outcome { Outcome(Status::Fail, Some(reason)) }
+pub fn blocked(reason: &'static str) -> Outcome { Outcome(Status::Blocked, Some(reason)) }
+pub fn inconclusive(reason: &'static str) -> Outcome { Outcome(Status::Inconclusive, Some(reason)) }
 
 fn version_shape(text: &str, prefix: &str, suffix: &str) -> bool {
     let Some(core) = text.strip_prefix(prefix).and_then(|text| text.strip_suffix(suffix)) else { return false };
@@ -84,12 +84,7 @@ impl CaseEvidence {
     }
 
     pub fn finish(mut self, outcome: Outcome) -> Self {
-        (self.status, self.reason) = match outcome {
-            Outcome::Pass => (Status::Pass, None),
-            Outcome::Fail(reason) => (Status::Fail, Some(reason)),
-            Outcome::Blocked(reason) => (Status::Blocked, Some(reason)),
-            Outcome::Inconclusive(reason) => (Status::Inconclusive, Some(reason)),
-        };
+        Outcome(self.status, self.reason) = outcome;
         self
     }
 }

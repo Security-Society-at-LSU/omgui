@@ -80,7 +80,7 @@ pub(super) fn resume(app: &mut Runtime, id: &str) -> Result<Attempt, &'static st
     }
     app.state.admission.session_room()?;
     let pending = &review.spawn;
-    let child = app.state.interop.live.get(&pending.config.session_id).filter(|child| child.parent.id() == pending.parent).ok_or("parent_not_active")?;
+    let child = app.state.interop.live_child(&pending.parent, &pending.config.session_id).ok_or("parent_not_active")?;
     let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
     let policy = &config.interop;
     let harness = pending.adapter.harness();
