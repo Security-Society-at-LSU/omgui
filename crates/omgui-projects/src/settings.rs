@@ -99,32 +99,24 @@ impl FileSettingsStore {
         .map(|entries| entries.into_iter().flatten())
     }
 
-    pub(crate) fn names(&self) -> Result<Vec<String>> {
-        let mut names = Vec::new();
+    pub(crate) fn names(&self, include_notes: bool) -> Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
         for entry in self.entries()? {
             let entry = entry?;
             let file = entry.file_name();
-            let Some(name) = file.to_str().and_then(|f| f.strip_suffix(SETTINGS)).and_then(decode_name) else { continue };
-            if self.file(&name, SETTINGS).file_name() == Some(file.as_os_str()) && entry.file_type()?.is_file() {
-                names.push(name);
+            let Some(filename) = file.to_str() else { continue };
+            let suffix = if include_notes && filename.ends_with(NOTES) { NOTES } else { SETTINGS };
+            let Some(name) = filename.strip_suffix(suffix).and_then(decode_name) else { continue };
+            if self.file(&name, suffix).file_name() == Some(file.as_os_str()) {
+                let kind = entry.file_type()?;
+                if kind.is_file() || (suffix == NOTES && kind.is_symlink()) { names.insert(name); }
             }
         }
-        names.sort();
         Ok(names)
     }
 
     pub fn note_projects(&self) -> Result<BTreeSet<String>> {
-        let mut names: BTreeSet<_> = self.names()?.into_iter().collect();
-        for entry in self.entries()? {
-            let entry = entry?;
-            let file = entry.file_name();
-            let Some(name) = file.to_str().and_then(|f| f.strip_suffix(NOTES)).and_then(decode_name) else { continue };
-            if self.file(&name, NOTES).file_name() == Some(file.as_os_str()) {
-                let kind = entry.file_type()?;
-                if kind.is_file() || kind.is_symlink() { names.insert(name); }
-            }
-        }
-        Ok(names)
+        self.names(true)
     }
 
     pub fn has_project(&self, name: &str) -> Result<bool> {
@@ -133,7 +125,7 @@ impl FileSettingsStore {
 
     fn matching_folders(&self, folder: &Path) -> Result<Vec<String>> {
         let mut matches = Vec::new();
-        for name in self.names()? {
+        for name in self.names(false)? {
             if let Some(existing) = self.load(&name)?.folder
                 && (existing == folder || omgui_exec::paths::canonicalize(&existing).is_ok_and(|path| path == folder))
             {

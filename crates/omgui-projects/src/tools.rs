@@ -35,7 +35,7 @@ pub(crate) fn tools(sessions: LiveSessions) -> Vec<ToolSpec> {
 }
 
 fn project_of(sessions: &LiveSessions, session: &str) -> Result<String> {
-    session_project(&*sessions.get(session)?).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "this session is not in a project"))
+    session_project(&*sessions.get(session)?).map(str::to_owned).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "this session is not in a project"))
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -105,7 +105,7 @@ fn search(sessions: &LiveSessions, caller: &str, args: SearchArgs) -> Result<Too
             tracing::warn!(session = %info.id, %error, "skipping an unreadable session journal");
         }) else { continue };
         if dom.root().and_then(|r| r.str_attr(attr::ID)) != Some(info.id.as_str())
-            || session_project(&dom).as_ref() != Some(&project) || (!args.include_excluded && is_excluded(&dom)) { continue; }
+            || session_project(&dom) != Some(project.as_str()) || (!args.include_excluded && is_excluded(&dom)) { continue; }
         let mut title = None;
         for node in dom.iter() {
             let Some(snippet) = matches(&args, kind, &needles, &dom, node) else { continue };

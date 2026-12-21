@@ -19,34 +19,31 @@ const OWN_PATCHES: &str = "x-own_patches";
 pub(crate) struct Digest {
     pub content: DigestContent,
     pub stale: bool,
-    pub model: Option<String>,
 }
 
-fn digest_node(dom: &Dom) -> Option<&Node> {
-    dom.children_of_kind(dom.root()?.id, K::Digest).last()
-}
-
-fn uint(node: &Node, name: &str) -> u64 {
-    node.int_attr(name).unwrap_or(0).max(0) as u64
+pub(crate) fn digest_node(dom: &Dom) -> Option<(&Node, DigestState)> {
+    let node = dom.children_of_kind(dom.root()?.id, K::Digest).last()?;
+    let uint = |name| node.int_attr(name).unwrap_or(0).max(0) as u64;
+    let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(attr::SOURCE_SEQ).saturating_add(uint(OWN_PATCHES));
+    Some((node, if stale { DigestState::Stale } else { DigestState::Fresh }))
 }
 
 pub(crate) fn digest_of(dom: &Dom) -> Option<Digest> {
-    let node = digest_node(dom)?;
-    let list = |name: &str| -> Vec<String> { node.attr(name).map(|v| v.str_items().map(str::to_owned).collect()).unwrap_or_default() };
+    let (node, state) = digest_node(dom)?;
+    let list = |name: &str| node.attr(name).into_iter().flat_map(Value::str_items);
     let pointers = node.attr(attr::POINTERS).and_then(Value::as_list).unwrap_or_default();
     let content = DigestContent {
         summary: node.text.clone(),
-        decisions: list(attr::DECISIONS),
-        files: list(attr::FILES).iter().map(|f| FileNote::parse(f)).collect(),
-        open_items: list(attr::OPEN_ITEMS),
+        decisions: list(attr::DECISIONS).map(str::to_owned).collect(),
+        files: list(attr::FILES).map(FileNote::parse).collect(),
+        open_items: list(attr::OPEN_ITEMS).map(str::to_owned).collect(),
         pointers: pointers.iter().filter_map(Value::as_int).map(|id| NodeId(id.max(0) as u64)).collect(),
     };
-    let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(node, attr::SOURCE_SEQ).saturating_add(uint(node, OWN_PATCHES));
-    Some(Digest { content, stale, model: node.str_attr(attr::MODEL).map(str::to_owned) })
+    Some(Digest { content, stale: state == DigestState::Stale })
 }
 
 pub(crate) fn digest_state(dom: &Dom) -> DigestState {
-    digest_of(dom).map_or(DigestState::Missing, |d| if d.stale { DigestState::Stale } else { DigestState::Fresh })
+    digest_node(dom).map_or(DigestState::Missing, |(_, state)| state)
 }
 
 pub(crate) fn write_drafts(dom: &Dom, content: &DigestContent, source_seq: u64, model: Option<&str>, created: i64) -> Vec<Draft> {
@@ -297,7 +294,7 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         return RebuildOutcome::Skipped { session };
     }
     let rebuilt = async {
-        let model = session_project(&dom).map(|project| settings.load(&project)).transpose()?.and_then(|s| s.digest_model);
+        let model = session_project(&dom).map(|project| settings.load(project)).transpose()?.and_then(|s| s.digest_model);
         let prompt = build_prompt(&dom)?;
         let (summarize, model) = summarizers(model.as_deref());
         let answer = summarize(INSTRUCTIONS.to_owned(), prompt.text.clone()).await.map_err(|e| omgui_util_api::error::err(e.code, format!("summarizer failed: {e}")))?;
@@ -311,7 +308,7 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         Ok(source_seq) => RebuildOutcome::Rebuilt { session, source_seq },
         Err(error) => {
             let mut error = error.to_string();
-            let stale = digest_node(&dom).filter(|node| node.bool_attr(attr::STALE) != Some(true)).map(|node| Draft::set(node.id, attr::STALE, true));
+            let stale = digest_node(&dom).filter(|(node, _)| node.bool_attr(attr::STALE) != Some(true)).map(|(node, _)| Draft::set(node.id, attr::STALE, true));
             if let Some(Err(e)) = stale.map(|draft| sessions.commit(&session, draft)) {
                 error = format!("{error}; flagging the old digest stale failed: {e}");
             }

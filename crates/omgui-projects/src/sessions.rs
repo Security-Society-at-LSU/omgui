@@ -4,9 +4,8 @@ use omgui_util_api::error::{Errc, Error, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub(crate) fn session_project(dom: &Dom) -> Option<String> {
-    let project = dom.root()?.str_attr(attr::PROJECT)?.trim();
-    (!project.is_empty()).then(|| project.to_owned())
+pub(crate) fn session_project(dom: &Dom) -> Option<&str> {
+    dom.root()?.str_attr(attr::PROJECT).map(str::trim).filter(|name| !name.is_empty())
 }
 
 pub(crate) fn is_excluded(dom: &Dom) -> bool {
@@ -55,10 +54,7 @@ impl LiveSessions {
 
     pub(crate) fn in_project(&self, project: &str, id: &str) -> Result<Arc<Dom>> {
         let dom = self.get(id)?;
-        match session_project(&dom) {
-            Some(p) if p == project => Ok(dom),
-            _ => Err(not_found(id)),
-        }
+        (session_project(&dom) == Some(project)).then_some(dom).ok_or_else(|| not_found(id))
     }
 
     pub(crate) fn commit(&self, session: &str, draft: Draft) -> Result<Patch> {

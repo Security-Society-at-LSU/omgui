@@ -230,7 +230,7 @@ async fn tools_search_and_read_the_callers_project() {
 
 fn candidate(session: &str, summary: &str, last_active: i64) -> Candidate {
     let content = DigestContent { summary: summary.to_owned(), ..Default::default() };
-    Candidate { session: session.into(), title: None, digest: Digest { content, stale: false, model: None }, last_active }
+    Candidate { session: session.into(), title: None, digest: Digest { content, stale: false }, last_active }
 }
 
 #[test]
@@ -260,7 +260,8 @@ async fn digests_rebuild_once_per_burst_and_failures_flag_them_stale() {
     (0..3).for_each(|_| assert!(env.service.notify("s")));
     assert!(matches!(env.outcomes.recv().await, Some(RebuildOutcome::Rebuilt { .. })));
     let digest = digest_of(&dom()).unwrap();
-    assert_eq!((digest.content.summary.as_str(), digest.content.pointers, digest.model.as_deref()), ("digest 1", vec![t1], Some("fast")));
+    assert_eq!((digest.content.summary.as_str(), digest.content.pointers), ("digest 1", vec![t1]));
+    assert_eq!(env.service.overview("omgui").unwrap().sessions[0].digest_model.as_deref(), Some("fast"));
     assert_eq!(digest_state(&dom()), DigestState::Fresh);
 
     turn(&s, "More", "Sure.", 3);
@@ -511,6 +512,8 @@ async fn rename_validates_sources_and_refuses_session_and_file_collisions() {
     assert_eq!(svc.rename("implicit", "settings").unwrap_err().code, Errc::AlreadyExists);
     let path = env._dir.path().join("projects/other.ideas.md");
     std::fs::write(&path, "orphaned notes").unwrap();
+    let files = FileSettingsStore::in_data_dir(env._dir.path());
+    assert_eq!(files.note_projects().unwrap().into_iter().collect::<Vec<_>>(), ["other", "settings"]);
     assert_eq!(svc.rename("implicit", "other").unwrap_err().code, Errc::AlreadyExists);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "orphaned notes");
     if env._dir.path().join("projects/Settings.json").exists() {

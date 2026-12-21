@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use omgui_projects::model::{DigestState, PinnedFile, ProjectOverview, ProjectSettings, SessionRow};
+use omgui_projects::model::{PinnedFile, ProjectOverview, ProjectSettings, SessionRow};
 use omgui_projects::{FileSettingsStore, LiveSessions, ProjectService, ProjectSummary};
 use omgui_trust::{GrantStore, Resource};
 use serde::{Deserialize, Serialize};
@@ -46,17 +46,21 @@ fn check_grants(data_dir: &Path, from: &str, to: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn project_service(lease: &Lease, store: FileSettingsStore) -> Result<ProjectService> {
+    let library = match lease.app() {
+        Some(app) => Arc::clone(app.library()),
+        None => Arc::clone(lease.open_history()?.library()),
+    };
+    Ok(ProjectService::local(LiveSessions::new(library), store))
+}
+
 async fn edit_project(data_dir: String, project: String, destination: Option<String>) -> Result<()> {
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let to = destination.as_deref();
         if to != Some(project.as_str()) {
             check_grants(lease.data_dir(), &project, to)?;
         }
-        let library = match lease.app() {
-            Some(app) => Arc::clone(app.library()),
-            None => Arc::clone(lease.open_history()?.library()),
-        };
-        let service = ProjectService::local(LiveSessions::new(library), FileSettingsStore::in_data_dir(lease.data_dir()));
+        let service = project_service(lease, FileSettingsStore::in_data_dir(lease.data_dir()))?;
         edit_sidebar_project(lease.data_dir(), &project, to, || match to {
             Some(to) => service.rename(&project, to).map_err(|error| operation_error("Rename project", error)),
             None => service.delete(&project).map(drop).map_err(|error| operation_error("Delete project", error)),
@@ -81,46 +85,17 @@ async fn delete_project(data_dir: String, project: String) -> Result<()> {
     edit_project(data_dir, project, None).await
 }
 
-const MAX_SHOWN_DECISIONS: usize = 3;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectSummaryDto {
-    name: String,
-    cwd: Option<String>,
-    sessions: usize,
-    last_active: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ProjectSessionDto {
-    id: String,
-    title: Option<String>,
-    harness: Option<String>,
-    created: i64,
-    last_active: i64,
-    turns: usize,
-    excluded: bool,
-    digest_state: &'static str,
-    digest_model: Option<String>,
-    digest_summary: Option<String>,
-    digest_decisions: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectOverviewDto {
     name: String,
     cwd: Option<String>,
-    revision: String,
-    instructions: String,
-    pinned: Vec<PinnedFile>,
-    digest_model: Option<String>,
-    sessions: Vec<ProjectSessionDto>,
+    #[serde(flatten)]
+    settings: ProjectSettingsEditDto,
+    sessions: Vec<SessionRow>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectSettingsEditDto {
     revision: String,
@@ -129,61 +104,20 @@ struct ProjectSettingsEditDto {
     digest_model: Option<String>,
 }
 
-fn map_project_summary(summary: ProjectSummary) -> ProjectSummaryDto {
-    ProjectSummaryDto {
-        name: summary.name,
-        cwd: summary.cwd,
-        sessions: summary.sessions,
-        last_active: summary.last_active,
-    }
-}
-
-fn map_digest_state(state: DigestState) -> &'static str {
-    match state {
-        DigestState::Missing => "missing",
-        DigestState::Fresh => "fresh",
-        DigestState::Stale => "stale",
-    }
-}
-
-fn map_project_session(row: SessionRow) -> ProjectSessionDto {
-    let (digest_summary, digest_decisions) = match row.digest {
-        Some(digest) => (
-            Some(digest.summary),
-            digest.decisions.into_iter().take(MAX_SHOWN_DECISIONS).collect(),
-        ),
-        None => (None, Vec::new()),
-    };
-    ProjectSessionDto {
-        id: row.id,
-        title: row.title,
-        harness: row.harness,
-        created: row.created,
-        last_active: row.last_active,
-        turns: row.turns,
-        excluded: row.excluded,
-        digest_state: map_digest_state(row.digest_state),
-        digest_model: row.digest_model,
-        digest_summary,
-        digest_decisions,
-    }
-}
-
 fn settings_revision(settings: &ProjectSettings) -> String {
     let fields = (&settings.instructions, &settings.pinned, &settings.digest_model);
     digest(serde_json::to_string(&fields).expect("project settings contain only strings and lists"))
 }
 
-fn map_project_overview(overview: ProjectOverview) -> ProjectOverviewDto {
-    ProjectOverviewDto {
-        name: overview.name,
-        cwd: overview.cwd,
+fn serialize_overview(overview: ProjectOverview) -> Result<String> {
+    let settings = ProjectSettingsEditDto {
         revision: settings_revision(&overview.settings),
         instructions: overview.settings.instructions,
         pinned: overview.settings.pinned,
         digest_model: overview.settings.digest_model,
-        sessions: overview.sessions.into_iter().map(map_project_session).collect(),
-    }
+    };
+    serde_json::to_string(&ProjectOverviewDto { name: overview.name, cwd: overview.cwd, settings, sessions: overview.sessions })
+        .map_err(|error| operation_error("Serialize project overview", error))
 }
 
 fn apply_project_settings_edit(current: ProjectSettings, edit: ProjectSettingsEditDto) -> ProjectSettings {
@@ -202,9 +136,7 @@ fn apply_project_settings_edit(current: ProjectSettings, edit: ProjectSettingsEd
         instructions: edit.instructions.trim_end().to_owned(),
         pinned,
         digest_model,
-        folder: current.folder,
-        notes_in_context: current.notes_in_context,
-        jam: current.jam,
+        ..current
     }
 }
 
@@ -241,7 +173,12 @@ async fn list_projects(data_dir: String) -> Result<String> {
     Lease::acquire(data_dir).await?.projects(|lease| {
         lease.with_history(|app| {
             let store = FileSettingsStore::in_data_dir(lease.data_dir());
-            let Some(app) = app else {
+            let rows = if let Some(app) = app {
+                let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
+                let mut rows = service.projects().map_err(|error| operation_error("List projects", error))?;
+                rows.retain(|summary| valid_project(&summary.name));
+                rows
+            } else {
                 let mut rows = Vec::new();
                 for name in store.note_projects().map_err(|error| operation_error("List projects", error))? {
                     if !valid_project(&name) {
@@ -249,18 +186,10 @@ async fn list_projects(data_dir: String) -> Result<String> {
                     }
                     let cwd = store.load(&name).map_err(|error| operation_error("Load project settings", error))?
                         .folder.map(|dir| dir.to_string_lossy().into_owned());
-                    rows.push(ProjectSummaryDto { name, cwd, sessions: 0, last_active: 0 });
+                    rows.push(ProjectSummary { name, cwd, sessions: 0, last_active: 0 });
                 }
-                rows.sort_by(|a, b| a.name.cmp(&b.name));
-                return serde_json::to_string(&rows).map_err(|error| operation_error("Serialize projects", error));
+                rows
             };
-            let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
-            let rows: Vec<ProjectSummaryDto> = service.projects()
-                .map_err(|error| operation_error("List projects", error))?
-                .into_iter()
-                .filter(|summary| valid_project(&summary.name))
-                .map(map_project_summary)
-                .collect();
             serde_json::to_string(&rows).map_err(|error| operation_error("Serialize projects", error))
         })
     }).await
@@ -294,8 +223,7 @@ async fn project_overview(data_dir: String, project: String) -> Result<String> {
                     ProjectOverview { name: project, cwd, settings, sessions: Vec::new() }
                 }
             };
-            serde_json::to_string(&map_project_overview(overview))
-                .map_err(|error| operation_error("Serialize project overview", error))
+            serialize_overview(overview)
         })
     }).await
 }
@@ -310,11 +238,7 @@ async fn create_project(data_dir: String, name: String, folder: String, instruct
     let folder = validate_project_folder(&folder)?;
     let name = trimmed.to_owned();
     Lease::acquire(data_dir).await?.projects(move |lease| {
-        let library = match lease.app() {
-            Some(app) => Arc::clone(app.library()),
-            None => Arc::clone(lease.open_history()?.library()),
-        };
-        let service = ProjectService::local(LiveSessions::new(library), FileSettingsStore::in_data_dir(lease.data_dir()));
+        let service = project_service(lease, FileSettingsStore::in_data_dir(lease.data_dir()))?;
         let settings = ProjectSettings {
             instructions: instructions.trim_end().to_owned(),
             folder: Some(folder),
@@ -356,11 +280,7 @@ async fn change_project_folder(data_dir: String, project: String, folder: String
             }
         }
         let folder = validate_project_folder(&folder)?;
-        let library = match lease.app() {
-            Some(app) => Arc::clone(app.library()),
-            None => Arc::clone(lease.open_history()?.library()),
-        };
-        let service = ProjectService::local(LiveSessions::new(library), store);
+        let service = project_service(lease, store)?;
         let saved = service.set_folder(&project, folder).map_err(|error| operation_error("Set project folder", error))?;
         Ok(saved.to_string_lossy().into_owned())
     }).await
@@ -385,15 +305,10 @@ async fn save_project_settings(data_dir: String, project: String, input_json: St
             return Err(Error::from_reason("Project settings changed. Refresh and review them before saving."));
         }
         let updated = apply_project_settings_edit(current, edit);
-        let library = match lease.app() {
-            Some(app) => Arc::clone(app.library()),
-            None => Arc::clone(lease.open_history()?.library()),
-        };
-        let service = ProjectService::local(LiveSessions::new(library), store);
+        let service = project_service(lease, store)?;
         service.save_settings(&project, updated).map_err(|error| operation_error("Save project settings", error))?;
         let overview = service.overview(&project).map_err(|error| operation_error("Load project overview", error))?;
-        serde_json::to_string(&map_project_overview(overview))
-            .map_err(|error| operation_error("Serialize project overview", error))
+        serialize_overview(overview)
     }).await
 }
 
@@ -402,11 +317,7 @@ async fn set_project_session_included(data_dir: String, session_id: String, incl
     validate_session_id(&session_id)?;
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
-        let library = match lease.app() {
-            Some(app) => Arc::clone(app.library()),
-            None => Arc::clone(lease.open_history()?.library()),
-        };
-        let service = ProjectService::local(LiveSessions::new(library), store);
+        let service = project_service(lease, store)?;
         service.set_excluded(&session_id, !included).map_err(|error| operation_error("Update session context", error))
     }).await
 }
@@ -431,7 +342,7 @@ mod tests {
         let root = app.snapshot("s").unwrap().root().unwrap().id;
         app.library().commit("s", omgui_core_api::Draft::set(root, omgui_core_api::attr::PROJECT, project)).unwrap();
     }
-    use omgui_projects::model::DigestContent;
+    use omgui_projects::model::DigestState;
     use omgui_trust::{Action, GrantSpec, NodeIdentity, Scope};
     use serde_json::json;
 
@@ -448,6 +359,8 @@ mod tests {
             let history = response(project_overview(dir.into(), project.into()).await);
             assert_eq!(history["sessions"][0]["id"], "s");
             assert_eq!(history["sessions"][0]["excluded"], true);
+            assert_eq!(history["sessions"][0]["digestState"], "missing");
+            assert_eq!(history["sessions"][0]["digestDecisions"], json!([]));
             assert!(set_project_session_included(dir.into(), "s".into(), true).await.unwrap());
 
             let folder = tempfile::tempdir_in(dir).unwrap();
@@ -532,64 +445,53 @@ mod tests {
 
     #[test]
     fn maps_project_summary_fields_and_digest_states() {
-        let dto = map_project_summary(ProjectSummary {
+        let summary = ProjectSummary {
             name: "Orchard".into(),
             cwd: Some("/work/orchard".into()),
             sessions: 4,
             last_active: 1_700_000_000_000,
-        });
-        assert_eq!(dto, ProjectSummaryDto {
-            name: "Orchard".into(),
-            cwd: Some("/work/orchard".into()),
-            sessions: 4,
-            last_active: 1_700_000_000_000,
-        });
-        assert_eq!(map_digest_state(DigestState::Missing), "missing");
-        assert_eq!(map_digest_state(DigestState::Fresh), "fresh");
-        assert_eq!(map_digest_state(DigestState::Stale), "stale");
+        };
+        assert_eq!(json!(summary), json!({
+            "name": "Orchard", "cwd": "/work/orchard", "sessions": 4, "lastActive": 1_700_000_000_000_i64
+        }));
+        assert_eq!(json!(DigestState::Missing), "missing");
+        assert_eq!(json!(DigestState::Fresh), "fresh");
+        assert_eq!(json!(DigestState::Stale), "stale");
     }
 
-    #[test]
-    fn maps_overview_and_limits_shown_decisions() {
-        let overview = ProjectOverview {
-            name: "Orchard".into(),
-            cwd: Some("/work/orchard".into()),
-            settings: ProjectSettings {
-                instructions: "Keep commits clean.".into(),
-                pinned: vec![PinnedFile { path: "README.md".into(), note: Some("Entry".into()) }],
-                digest_model: Some("@smol".into()),
-                folder: Some(PathBuf::from("/work/orchard")),
-                notes_in_context: true,
-                jam: Default::default(),
-            },
-            sessions: vec![SessionRow {
-                id: "s1".into(),
-                title: Some("First session".into()),
-                harness: Some("omp".into()),
-                created: 10,
-                last_active: 20,
-                turns: 3,
-                excluded: false,
-                digest_state: DigestState::Fresh,
-                digest: Some(DigestContent {
-                    summary: "Built parser.".into(),
-                    decisions: vec!["d1".into(), "d2".into(), "d3".into(), "d4".into()],
-                    files: Vec::new(),
-                    open_items: Vec::new(),
-                    pointers: Vec::new(),
-                }),
-                digest_model: Some("smol".into()),
-            }],
-        };
-
-        let dto = map_project_overview(overview);
-        assert_eq!(dto.name, "Orchard");
-        assert_eq!(dto.instructions, "Keep commits clean.");
-        assert_eq!(dto.digest_model.as_deref(), Some("@smol"));
-        assert_eq!(dto.sessions.len(), 1);
-        assert_eq!(dto.sessions[0].digest_state, "fresh");
-        assert_eq!(dto.sessions[0].digest_summary.as_deref(), Some("Built parser."));
-        assert_eq!(dto.sessions[0].digest_decisions, vec!["d1", "d2", "d3"]);
+    #[tokio::test]
+    async fn maps_overview_and_limits_shown_decisions() {
+        use omgui_core_api::{Draft, ElementKind, Value, attr};
+        with_workspace(async |dir| {
+            seed_project_history(dir, "Orchard").await;
+            let lease = Lease::acquire(dir.into()).await.unwrap();
+            let app = lease.application().unwrap();
+            let dom = app.library().load("s").unwrap();
+            let decisions = Vec::from(["d1", "d2", "d3", "d4"].map(String::from));
+            app.library().commit("s", Draft::insert(dom.root().unwrap().id, ElementKind::Digest, [
+                (attr::SOURCE_SEQ, Value::from(dom.seq() + 1)),
+                (attr::DECISIONS, Value::from(decisions)),
+                (attr::MODEL, Value::from("smol")),
+            ], "Built parser.")).unwrap();
+            drop(lease);
+            let overview = response(project_overview(dir.into(), "Orchard".into()).await);
+            let edit = json!({
+                "revision": overview["revision"], "instructions": "Keep commits clean.",
+                "pinned": [{"path": "README.md", "note": "Entry"}], "digestModel": "@smol"
+            });
+            let updated = response(save_project_settings(dir.into(), "Orchard".into(), edit.to_string()).await);
+            assert_eq!(updated["name"], "Orchard");
+            assert_eq!(updated["instructions"], "Keep commits clean.");
+            assert_eq!(updated["digestModel"], "@smol");
+            assert_eq!(updated["pinned"], edit["pinned"]);
+            assert_ne!(updated["revision"], overview["revision"]);
+            assert_eq!(updated["sessions"].as_array().unwrap().len(), 1);
+            let row = &updated["sessions"][0];
+            assert_eq!(row["digestState"], "fresh");
+            assert_eq!(row["digestModel"], "smol");
+            assert_eq!(row["digestSummary"], "Built parser.");
+            assert_eq!(row["digestDecisions"], json!(["d1", "d2", "d3"]));
+        }).await;
     }
 
     #[test]

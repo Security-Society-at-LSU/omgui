@@ -1,5 +1,5 @@
 use crate::Summarizers;
-use crate::digest::{RebuildOutcome, digest_of, spawn_rebuilds};
+use crate::digest::{RebuildOutcome, digest_node, spawn_rebuilds};
 use crate::sessions::{LiveSessions, blocking, exclude_draft, is_excluded, not_found};
 use crate::settings::FileSettingsStore;
 use omgui_tools_api::ToolSpec;
@@ -19,7 +19,8 @@ use tokio::sync::mpsc;
 
 const DEBOUNCE: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
     pub name: String,
     pub cwd: Option<String>,
@@ -32,11 +33,19 @@ fn session_row(info: &ProjectMember, dom: &Dom) -> SessionRow {
     let title = omgui_core_api::session::title(dom);
     let harness = dom.root().and_then(|r| r.str_attr(attr::HARNESS)).map(str::to_owned);
     let turns = dom.children_of_kind(info.root, ElementKind::Turn).count();
-    let (digest_state, digest_model, digest) = match digest_of(dom) {
-        Some(d) => (if d.stale { DigestState::Stale } else { DigestState::Fresh }, d.model, Some(d.content)),
-        None => (DigestState::Missing, None, None),
+    const MAX_SHOWN_DECISIONS: usize = 3;
+    let (digest_state, digest_model, digest_summary, digest_decisions) = match digest_node(dom) {
+        Some((node, state)) => {
+            let decisions = node.attr(attr::DECISIONS).into_iter().flat_map(|v| v.str_items())
+                .take(MAX_SHOWN_DECISIONS).map(str::to_owned).collect();
+            (state, node.str_attr(attr::MODEL).map(str::to_owned), Some(node.text.clone()), decisions)
+        }
+        None => (DigestState::Missing, None, None, Vec::new()),
     };
-    SessionRow { id, title, harness, created, last_active, turns, excluded: is_excluded(dom), digest_state, digest_model, digest }
+    SessionRow {
+        id, title, harness, created, last_active, turns, excluded: is_excluded(dom),
+        digest_state, digest_model, digest_summary, digest_decisions,
+    }
 }
 
 pub const LINKS_DIR: &str = ".omgui";
@@ -141,7 +150,7 @@ impl ProjectService {
             last_active: i64,
             cwd: Option<(i64, &'a str)>,
         }
-        let names = self.settings.names()?;
+        let names = self.settings.names(false)?;
         let mut projects = BTreeMap::new();
         for name in &names {
             projects.insert(name.as_str(), Project { folder: self.settings.load(name)?.folder, ..Project::default() });
@@ -174,7 +183,7 @@ impl ProjectService {
             return fail(Errc::InvalidArgument, "the project name is empty");
         }
         let _write = self.settings_write.locked();
-        if self.settings.names()?.iter().any(|stored| stored == name) {
+        if self.settings.names(false)?.contains(name) {
             return fail(Errc::AlreadyExists, format!("a project named {name} already exists"));
         }
         let settings = ProjectSettings { folder: settings.folder.clone().map(isolated).transpose()?, ..settings.clone() };

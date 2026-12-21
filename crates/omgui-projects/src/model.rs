@@ -53,10 +53,12 @@ pub struct DigestContent {
     pub pointers: Vec<NodeId>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DigestState { Missing, Fresh, Stale }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionRow {
     pub id: String,
     pub title: Option<String>,
@@ -66,8 +68,9 @@ pub struct SessionRow {
     pub turns: usize,
     pub excluded: bool,
     pub digest_state: DigestState,
-    pub digest: Option<DigestContent>,
     pub digest_model: Option<String>,
+    pub digest_summary: Option<String>,
+    pub digest_decisions: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
