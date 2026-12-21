@@ -1,32 +1,26 @@
+#[path = "common/fixture.rs"]
+mod fixture;
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use omgui_app::{Application, TIMEOUT_BY};
-use omgui_bus::{Authorize, Event, JournalOptions, Policy, SessionId, Store};
-use omgui_bus_api::NodeKey;
+use omgui_bus::{Event, Policy};
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_tools::call;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, Value, attr};
+use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_remote::{AgentSocket, Audit, Endpoint, Host, REMOTE_BASH, RemoteServiceConfig};
-use omgui_session::library::Library;
 use omgui_settings::app::{DecisionDefault, UnattendedSettings};
 use omgui_settings_api::RemoteHost;
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::error::Errc;
 use serde_json::json;
 
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { fail(Errc::PermissionDenied, "local only") }
-}
-
 fn application(directory: &Path) -> (Application, Vec<ToolSpec>) {
-    let store = Store::new(directory.join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-    let app = Application::new(library, directory.to_owned(), "test-node".into());
+    let app = fixture::local(directory.join("sessions"), directory.to_owned(), "test-node");
     app.register_adapter(Arc::new(ScriptedAdapter::new("omp").with_question()), &[]);
     let service = app.configure_ssh(Audit::memory(), RemoteServiceConfig::from_home(directory), None);
     service.hosts().replace_all([Host {

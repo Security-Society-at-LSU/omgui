@@ -4,23 +4,20 @@ use futures::future::join_all;
 use omgui_app::Application;
 #[path = "common/extension_worker.rs"]
 mod extension_worker;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
+#[path = "common/fixture.rs"]
+mod fixture;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::ToolRun;
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::Capabilities;
-use omgui_core_api::{Dom, Draft};
 use omgui_harness_omp::{configure_lsp_broker, rpc::SpawnOptions};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_mcp::bridge::OmpBridgeConfig;
 use omgui_app::bridge::OmpExecutor;
-use omgui_session::library::Library;
 use omgui_settings::app::ApprovalPreference;
 use sha2::{Digest, Sha256};
 use omgui_exec::exec::{shell_quote, write_executable};
 use omgui_exec::program::which;
-use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -61,13 +58,6 @@ pub fn third() -> u32 {
     crate::value()
 }
 ";
-
-struct Local;
-impl Authorize for Local {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Linux, git, cargo, rust-analyzer and OMP on PATH; set OMGUI_LSP_BRIDGE to the absolute omgui-bridge executable"]
@@ -272,9 +262,7 @@ async fn exited(pid: u32) {
 
 async fn exercise(d: &Path) {
     let (root, other) = worktrees(d).await;
-    let store = Store::new(d.join("journals"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Local)));
-    let app = Application::new(library, d.join("app"), "live-lsp".into());
+    let app = fixture::local(d.join("journals"), d.join("app"), "live-lsp");
     let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
         .with_delegation_access(&AccessLevel::ALL).holding();
     let target: Arc<dyn Adapter> = Arc::new(adapter.clone());

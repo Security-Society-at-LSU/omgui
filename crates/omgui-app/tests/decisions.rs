@@ -1,19 +1,19 @@
+#[path = "common/fixture.rs"]
+mod fixture;
+
 use std::sync::Arc;
 
 use omgui_app::Application;
 use omgui_app::decision::{Secs, unattended_answer};
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
 use omgui_harness_api::{Answer, Prompt};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{DecisionStatus, Dom, Draft, ElementKind, PatchSink, attr};
+use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_session::decision::{Decision, TIMEOUT_BY};
-use omgui_session::library::Library;
 use omgui_settings::app::{DecisionDefault, UnattendedSettings};
-use omgui_util_api::error::{Errc, Result, fail};
+use omgui_util_api::error::Errc;
 
 fn approval() -> Decision {
     Decision {
@@ -85,32 +85,13 @@ fn timeouts_read_as_minutes_when_whole() {
     assert_eq!([Secs(30), Secs(60), Secs(90), Secs(1800)].map(|s| s.to_string()), ["30 s", "1 min", "90 s", "30 min"]);
 }
 
-struct LocalOnly;
-
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
-
 #[tokio::test]
 async fn a_closing_binding_settles_its_waiting_decision_without_touching_another_binding() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::new(directory.path().join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-    let app = Application::new(library, directory.path().to_owned(), "test-node".into());
-    app.register_adapter(Arc::new(ScriptedAdapter::new("omp")), &["always-ask"]);
-    let start = |name: &'static str| {
-        let app = app.clone();
-        let cwd = directory.path().to_owned();
-        async move {
-            app.start("omp", SessionConfig {
-                session_id: name.into(), cwd, approval_mode: Some("always-ask".into()), ..Default::default()
-            }).await.unwrap();
-            app.send(name, Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
-            let writer = app.library().live(name).unwrap().writer;
-            writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id)
-        }
+    let (app, cwd) = app_in(&directory);
+    let start = async |name: &str| {
+        app.start("omp", config(name, cwd.clone())).await.unwrap();
+        waiting_approval(&app, name).await
     };
     let closing = start("exiting").await;
     let live = start("staying").await;
@@ -134,9 +115,7 @@ async fn a_closing_binding_settles_its_waiting_decision_without_touching_another
 }
 
 fn app_in(directory: &tempfile::TempDir) -> (Application, std::path::PathBuf) {
-    let store = Store::new(directory.path().join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-    let app = Application::new(library, directory.path().to_owned(), "test-node".into());
+    let app = fixture::local(directory.path().join("sessions"), directory.path().to_owned(), "test-node");
     app.register_adapter(Arc::new(ScriptedAdapter::new("omp")), &["always-ask"]);
     (app, directory.path().to_owned())
 }
@@ -246,19 +225,12 @@ async fn closing_a_binding_leaves_orchestration_decisions_alone() {
 #[tokio::test]
 async fn a_queued_answer_and_its_cleanup_cannot_move_to_a_recreated_session() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::new(directory.path().join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly)));
-    let app = Application::new(library, directory.path().to_owned(), "test-node".into());
-    app.register_adapter(Arc::new(ScriptedAdapter::new("omp")), &["always-ask"]);
+    let (app, cwd) = app_in(&directory);
     let name = "recreated";
     let start = || async {
-        let running = app.start("omp", SessionConfig {
-            session_id: name.into(), cwd: directory.path().into(), approval_mode: Some("always-ask".into()), ..Default::default()
-        }).await.unwrap();
-        app.send(name, Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
-        let writer = app.library().live(name).unwrap().writer;
-        let decision = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id);
-        (running, writer, decision)
+        let running = app.start("omp", config(name, cwd.clone())).await.unwrap();
+        let decision = waiting_approval(&app, name).await;
+        (running, app.library().live(name).unwrap().writer, decision)
     };
     let reply = |value: &str| Answer { values: vec![value.into()], ..Default::default() };
     let (old, old_writer, original) = start().await;

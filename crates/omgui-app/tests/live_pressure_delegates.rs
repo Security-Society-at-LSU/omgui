@@ -1,13 +1,14 @@
 #![cfg(target_os = "linux")]
-use omgui_app::{Application, delegation::Delegate};
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
+
+#[path = "common/fixture.rs"]
+mod fixture;
+#[path = "common/turn.rs"]
+mod turn;
+
+use omgui_app::delegation::Delegate;
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{CallStatus, Dom, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
-use omgui_session::library::Library;
 use omgui_workload::{PressureState, Protection};
-use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::json;
 use std::{
     fs,
@@ -15,12 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> {
-        fail(Errc::PermissionDenied, "local only")
-    }
-}
 struct Scope;
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -42,12 +37,7 @@ async fn ten_real_omp_delegates_hold_simultaneous_tool_calls() {
     let _guard = Scope;
     let pressure = omgui_workload::pressure_status();
     assert!(pressure.enforce && pressure.state != PressureState::Hold);
-    let store = Store::new(dir.path().join("journals"), JournalOptions::default()).unwrap();
-    let app = Application::new(
-        Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly))),
-        dir.path().join("app"),
-        "benchmark".into(),
-    );
+    let app = fixture::local(dir.path().join("journals"), dir.path().join("app"), "benchmark");
     app.config()
         .edit(|cfg| cfg.interop.max_children = 10)
         .unwrap();
@@ -66,41 +56,12 @@ async fn ten_real_omp_delegates_hold_simultaneous_tool_calls() {
     )
     .await
     .unwrap();
-    let parent = app.library().live("lead").unwrap().writer;
-    let root = parent.with_dom(|dom| dom.root().unwrap().id);
-    let turn = parent
-        .commit(Draft::insert(
-            root,
-            ElementKind::Turn,
-            [(attr::STATUS, TurnStatus::Running)],
-            "",
-        ))
-        .unwrap()
-        .node;
+    let turn = turn::RunningTurn::new(&app, "lead");
     let start = Instant::now();
     let mut updates = Vec::new();
     for i in 0..10 {
         let args = json!({"task":format!("Run exactly this blocking bash tool call: python3 hold.py {i} . Wait for it to return, then answer done. Do not background it."),"harness":"omp","access":"full","model":model,"mode":"async","request_id":format!("capacity-{i}")});
-        let call = parent
-            .commit(Draft::insert(
-                turn,
-                ElementKind::Call,
-                [
-                    (attr::TOOL, Value::from("mcp__loa__delegate")),
-                    (attr::STATUS, CallStatus::Running.into()),
-                ],
-                "",
-            ))
-            .unwrap()
-            .node;
-        parent
-            .commit(Draft::insert(
-                call,
-                ElementKind::Input,
-                [(attr::FORMAT, "json")],
-                args.to_string(),
-            ))
-            .unwrap();
+        turn.call("mcp__loa__delegate", &args);
         let req: Delegate = serde_json::from_value(args).unwrap();
         loop {
             match app.delegate("lead", req.clone()).await {

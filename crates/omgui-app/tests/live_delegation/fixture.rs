@@ -1,3 +1,8 @@
+#[path = "../common/fixture.rs"]
+mod environment;
+#[path = "../common/turn.rs"]
+mod turn;
+
 use super::cases::{Case, Direction, Harness, Scenario};
 use super::evidence::{acp_version, cli_version, CaseEvidence, DiskAssertion, Outcome};
 use omgui_app::{
@@ -5,13 +10,9 @@ use omgui_app::{
     Application, TIMEOUT_BY,
 };
 use omgui_base_api::delegation::AccessLevel;
-use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-use omgui_bus_api::NodeKey;
 use omgui_harness_api::{Answer, Capabilities, Prompt};
 use omgui_harness_runtime::SessionConfig;
-use omgui_core_api::{Draft, NodeId, PatchSink, attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus};
-use omgui_session::library::Library;
-use omgui_util_api::error::{Result, fail};
+use omgui_core_api::{attr, CallStatus, DecisionStatus, Dom, ElementKind, MessageStatus, Node, TurnStatus};
 use omgui_core_api::{answer, DecisionKind};
 use omgui_harness_runtime::qualification::{install_candidate as install_profile, Os, Profile, Versions, CODEX_TARGET};
 use omgui_harness_runtime::registry::HarnessEnv;
@@ -174,27 +175,8 @@ fn create_link(link: &Path, target: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
 }
 
-struct LocalOnly;
-impl Authorize for LocalOnly {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { fail(Errc::PermissionDenied, "local only") }
-}
-
-fn library(journals: std::path::PathBuf) -> Library {
-    let store = Store::new(journals, JournalOptions::default()).unwrap();
-    Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly))
-}
-
-fn running_call(app: &Application, session: &str, tool: &str, args: &Json) -> NodeId {
-    let writer = app.library().live(session).unwrap().writer;
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
-    let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, CallStatus::Running.as_str())], "")).unwrap().node;
-    writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
-    call
-}
-
 fn make_app(layout: &Layout) -> Application {
-    let app = Application::new(Arc::new(library(layout.root.join("journals"))), layout.root.join("app"), "live-node".into());
+    let app = environment::local(layout.root.join("journals"), layout.root.join("app"), "live-node");
     app.config()
         .edit(|config| {
             for harness in TARGET_HARNESSES {
@@ -767,7 +749,7 @@ async fn start(case: &Case, exe: &Path, app: &Application, layout: &Layout, ev: 
         }
         let mut args = json!({"task": task_text(case), "harness": case.harness.id(), "access": case.grant.as_str(), "mode": "async"});
         if let Some(model) = live_model(case.harness) { args["model"] = model.into(); }
-        running_call(app, "lead", "mcp__loa__delegate", &args);
+        turn::RunningTurn::new(app, "lead").call("mcp__loa__delegate", &args);
         let Ok(request) = serde_json::from_value::<Delegate>(args) else { return Err(Outcome::Fail("invalid_request")) };
         let deadline = Instant::now() + Duration::from_secs(if case.scenario == Scenario::Cancel { 90 } else { 300 });
         let started = loop {
