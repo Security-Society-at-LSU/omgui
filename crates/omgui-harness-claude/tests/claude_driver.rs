@@ -7,11 +7,11 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, ElementKind, Node, NodeId, SessionMode, attr};
+use omgui_core_api::{Dom, Draft, ElementKind, Node, NodeId, SessionMode, attr};
 use omgui_core_api::answer;
 use omgui_harness_claude::{ClaudeAdapter, HOST_SERVER};
 use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, vote};
-use omgui_util_api::error::Errc;
+use omgui_util_api::error::{Errc, Error};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +37,18 @@ impl Files {
 
     fn args(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.path().join("args")).unwrap().lines().map(str::to_owned).collect()
+    }
+
+    fn native_launch(&self, native: &str, forked: bool) -> Vec<String> {
+        let args = self.args();
+        assert!(args.contains(&format!("--resume={native}")), "{args:?}");
+        assert_eq!(args.iter().any(|arg| arg == "--fork-session"), forked, "{args:?}");
+        args
+    }
+
+    async fn finish(&self, session: &dyn HarnessSession) -> Vec<Value> {
+        session.shutdown().await.unwrap();
+        self.stdin()
     }
 
     fn stdin(&self) -> Vec<Value> {
@@ -99,23 +111,45 @@ impl Files {
                 destructive: false,
                 run: Arc::new(move |ctx: CallCtx, args: Value| {
                     calls.lock().unwrap().push((ctx.session_id, "project_search".into(), args));
-                    async { Ok::<_, omgui_util_api::error::Error>(ToolOutput::text("3 hits in auth.rs")) }.boxed()
+                    async { Ok::<_, Error>(ToolOutput::text("3 hits in auth.rs")) }.boxed()
                 }),
             }];
         }
-        config.env.insert("ARGS_FILE".into(), self.dir.path().join("args").display().to_string());
-        config.env.insert("ENV_FILE".into(), self.dir.path().join("env").display().to_string());
-        config.env.insert("LOG_FILE".into(), self.dir.path().join("stdin").display().to_string());
+        for (key, file) in [("ARGS_FILE", "args"), ("ENV_FILE", "env"), ("LOG_FILE", "stdin")] {
+            config.env.insert(key.into(), config.cwd.join(file).display().to_string());
+        }
         config
     }
+}
+
+fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].as_str())
+}
+
+fn requests<'a>(frames: &'a [Value], subtype: &'a str) -> impl Iterator<Item = &'a Value> {
+    frames.iter().filter(move |frame| frame["request"]["subtype"] == subtype)
+}
+
+fn reply<'a>(frames: &'a [Value], id: &str) -> &'a Value {
+    &frames.iter().find(|frame| frame["response"]["request_id"] == id).unwrap()["response"]["response"]
 }
 
 fn claude() -> ClaudeAdapter {
     ClaudeAdapter::with_executable(FAKE_CLAUDE)
 }
 
+async fn start_error(adapter: &ClaudeAdapter, config: SessionConfig) -> Error {
+    adapter.start(config, Arc::<WatchSink>::default()).await.err().unwrap()
+}
+
 async fn start(config: SessionConfig) -> (Arc<WatchSink>, Box<dyn HarnessSession>) {
     WatchSink::start(&claude(), config).await
+}
+
+async fn resume(config: SessionConfig, dom: &Dom) -> (Arc<WatchSink>, Box<dyn HarnessSession>) {
+    let sink = sink_from(dom);
+    let session = claude().resume(config, dom, sink.clone()).await.unwrap();
+    (sink, session)
 }
 
 async fn fixture() -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
@@ -132,6 +166,11 @@ async fn configured(mode: Option<&str>, env: &[(&str, &str)]) -> (Files, Arc<Wat
 
 async fn send_and_wait(session: &dyn HarnessSession, text: &str) {
     session.send(prompt(text)).await.unwrap();
+    session.wait_idle().await.unwrap();
+}
+
+async fn answer_and_wait(session: &dyn HarnessSession, decision: NodeId, answer: Answer) {
+    session.answer(decision, answer).await.unwrap();
     session.wait_idle().await.unwrap();
 }
 
@@ -167,6 +206,10 @@ async fn capture_app(session: &dyn HarnessSession) -> Arc<McpApp> {
     app
 }
 
+fn model(id: &str) -> ModelSelection {
+    ModelSelection { model: id.into(), role: None }
+}
+
 fn prompt(text: &str) -> Prompt {
     Prompt { text: text.into(), by: "alice".into(), ..Default::default() }
 }
@@ -175,21 +218,25 @@ fn find(dom: &Dom, kind: ElementKind) -> Vec<&Node> {
     dom.iter().filter(|n| n.kind == kind).collect()
 }
 
-fn status_of(dom: &Dom, kind: ElementKind) -> Option<String> {
-    find(dom, kind).last().and_then(|n| n.str_attr(attr::STATUS)).map(str::to_owned)
+fn messages(dom: &Dom) -> Vec<&str> {
+    dom.iter().filter(|node| node.kind == ElementKind::Message).map(|node| node.text.as_str()).collect()
 }
 
-fn approval(dom: &Dom) -> Option<&Node> {
-    let mut decisions = dom.iter().filter(|node| node.kind == ElementKind::Decision);
-    let first = decisions.next()?;
-    decisions.last().unwrap_or(first).is_waiting_decision().then_some(first)
+fn warnings(dom: &Dom) -> Vec<&Node> {
+    dom.iter().filter(|node| node.kind == ElementKind::Message && node.str_attr(attr::KIND) == Some("warning")).collect()
+}
+
+fn status_of(dom: &Dom, kind: ElementKind) -> Option<String> {
+    dom.iter().filter(|node| node.kind == kind).last()?.str_attr(attr::STATUS).map(str::to_owned)
 }
 
 async fn request_approval(sink: &WatchSink, session: &dyn HarnessSession, text: &str, native: Option<&str>) -> NodeId {
     session.send(prompt(text)).await.unwrap();
     sink.wait_map(text, |dom| {
-        let decision = approval(dom)?;
-        native.is_none_or(|mode| dom.root().unwrap().str_attr(NATIVE_MODE) == Some(mode)).then_some(decision.id)
+        let mut decisions = dom.iter().filter(|node| node.kind == ElementKind::Decision);
+        let first = decisions.next()?;
+        let waiting = decisions.last().unwrap_or(first).is_waiting_decision();
+        (waiting && native.is_none_or(|mode| dom.root().unwrap().str_attr(NATIVE_MODE) == Some(mode))).then_some(first.id)
     }).await
 }
 
@@ -221,19 +268,19 @@ async fn claude_titles_travel_in_both_directions_without_adding_turns() {
 
     send_and_wait(&*session, "native title fixture").await;
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Claude title"));
-    session.rename("App title before native change".into()).await.unwrap();
-    assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Newer native title"));
-    session.rename("App title during native round trip".into()).await.unwrap();
-    assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Newer native title"));
+    let titles = ["App title", "Slash title", "Rejected title", "App title before native change", "App title during native round trip"];
+    for &title in &titles[3..] {
+        session.rename(title.into()).await.unwrap();
+        assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Newer native title"));
+    }
     assert_eq!(find(&sink.inner.dom(), ElementKind::Turn).len(), 1);
 
-    session.shutdown().await.unwrap();
-    let stdin = files.stdin();
-    let titles: Vec<_> = stdin.iter().filter(|line| line["request"]["subtype"] == "rename_session").map(|line| {
+    let stdin = files.finish(&*session).await;
+    let submitted: Vec<_> = requests(&stdin, "rename_session").map(|line| {
         assert_eq!(line["request"]["source"], "host");
         line["request"]["title"].as_str().unwrap()
     }).collect();
-    assert_eq!(titles, ["App title", "Slash title", "Rejected title", "App title before native change", "App title during native round trip"]);
+    assert_eq!(submitted, titles);
 }
 
 #[tokio::test]
@@ -241,7 +288,7 @@ async fn recovered_rename_requires_the_bound_destination_and_distinguishes_denia
     let (files, sink, session) = fixture().await;
     let recover = |title: &str| session.deliver_recovered(RecoveredInput::Prompt(prompt(&format!("/rename {title}"))));
     assert!(matches!(recover("Unconfirmed title").await, Err(DeliveryError::Rejected(_))));
-    assert!(!files.stdin().iter().any(|frame| frame["request"]["subtype"] == "rename_session"));
+    assert!(requests(&files.stdin(), "rename_session").next().is_none());
     send_and_wait(&*session, "native title fixture").await;
     assert!(matches!(recover("Rejected title").await, Err(DeliveryError::Rejected(error)) if error.message == "rename denied"));
     assert!(matches!(recover("Unsupported title").await, Err(DeliveryError::Rejected(error)) if error.code == Errc::Unsupported));
@@ -278,34 +325,32 @@ async fn a_turn_with_approval_and_a_host_tool_runs_end_to_end() {
     let (sink, session) = start(config).await;
 
     let args = files.args();
-    let pair = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
-    let flags = [("--input-format", "stream-json"), ("--output-format", "stream-json"), ("--permission-prompt-tool", "stdio"), ("--model", "fake-model")];
-    for (flag, value) in flags.into_iter().chain([("--append-system-prompt", "Project digest: uses SQLite."), ("--disallowedTools", "WebFetch")]) {
-        assert_eq!(pair(flag).as_deref(), Some(value), "{flag}");
+    for (flag, value) in [
+        ("--input-format", "stream-json"), ("--output-format", "stream-json"), ("--permission-prompt-tool", "stdio"),
+        ("--model", "fake-model"), ("--append-system-prompt", "Project digest: uses SQLite."), ("--disallowedTools", "WebFetch"),
+    ] {
+        assert_eq!(option(&args, flag), Some(value), "{flag}");
     }
-    let mcp: Value = serde_json::from_str(&pair("--mcp-config").unwrap()).unwrap();
+    let mcp: Value = serde_json::from_str(option(&args, "--mcp-config").unwrap()).unwrap();
     assert_eq!(mcp["mcpServers"][HOST_SERVER]["type"], "sdk");
     assert!(mcp["mcpServers"].get("browser").is_none());
 
     let decision = request_approval(&sink, &*session, "please use the tool", None).await;
     assert_eq!(session.state(), SessionState::Waiting);
     assert_eq!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some("cc-fake"));
-    session.answer(decision, allow_once("alice")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    answer_and_wait(&*session, decision, allow_once("alice")).await;
 
     let dom = sink.inner.dom();
     assert_eq!(status_of(&dom, ElementKind::Turn).as_deref(), Some("done"));
     assert_eq!(find(&dom, ElementKind::Call)[0].str_attr(attr::STATUS), Some("done"));
     assert_eq!(find(&dom, ElementKind::Result)[0].text, "file-a\nfile-b");
-    let texts: Vec<&str> = find(&dom, ElementKind::Message).iter().map(|m| m.text.as_str()).collect();
-    assert_eq!(texts, ["please use the tool", "Listing.", "Done."]);
+    assert_eq!(messages(&dom), ["please use the tool", "Listing.", "Done."]);
     assert_eq!(find(&dom, ElementKind::Usage)[0].int_attr(attr::OUTPUT_TOKENS), Some(7));
     assert_eq!(*calls.lock().unwrap(), [("app-1".to_owned(), "project_search".to_owned(), json!({"query": "auth"}))]);
 
-    session.shutdown().await.unwrap();
+    let stdin = files.finish(&*session).await;
     assert_eq!(session.state(), SessionState::Closed);
-    let stdin = files.stdin();
-    let registration = stdin.iter().find(|line| line["request"]["subtype"] == "mcp_set_servers").unwrap();
+    let registration = requests(&stdin, "mcp_set_servers").next().unwrap();
     assert!(registration["request_id"].as_str().unwrap().starts_with("omgui_mcp_"));
     let servers = &registration["request"]["servers"];
     assert!(servers.get(HOST_SERVER).is_none(), "external registration preserves the app-owned SDK server");
@@ -314,10 +359,8 @@ async fn a_turn_with_approval_and_a_host_tool_runs_end_to_end() {
     let user = stdin.iter().find(|l| l["type"] == "user").unwrap();
     assert_eq!(user["message"]["content"], "please use the tool");
     assert_eq!(user["uuid"].as_str(), find(&dom, ElementKind::Turn)[0].str_attr(attr::ID));
-    let permission = stdin.iter().find(|l| l["response"]["request_id"] == "perm-1").unwrap();
-    assert_eq!(permission["response"]["response"], json!({"behavior": "allow", "updatedInput": {"command": "ls"}}));
-    let mcp = stdin.iter().find(|l| l["response"]["request_id"] == "mcp-1").unwrap();
-    let reply = &mcp["response"]["response"]["mcp_response"];
+    assert_eq!(reply(&stdin, "perm-1"), &json!({"behavior": "allow", "updatedInput": {"command": "ls"}}));
+    let reply = &reply(&stdin, "mcp-1")["mcp_response"];
     assert_eq!((&reply["id"], &reply["result"]["content"][0]["text"], &reply["result"]["isError"]), (&json!(3), &json!("3 hits in auth.rs"), &json!(false)));
 }
 
@@ -335,13 +378,10 @@ async fn a_loa_server_is_registered_and_its_preapproved_tools_reach_the_launch_a
     let (_, session) = start(config).await;
 
     let args = files.args();
-    let pair = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
-    assert_eq!(pair("--allowedTools").as_deref(), Some("mcp__loa__session_info,mcp__loa__delegate"));
-    assert_eq!(pair("--disallowedTools").as_deref(), Some("WebFetch"));
-    session.shutdown().await.unwrap();
-
-    let stdin = files.stdin();
-    let servers = &stdin.iter().find(|line| line["request"]["subtype"] == "mcp_set_servers").unwrap()["request"]["servers"];
+    assert_eq!(option(&args, "--allowedTools"), Some("mcp__loa__session_info,mcp__loa__delegate"));
+    assert_eq!(option(&args, "--disallowedTools"), Some("WebFetch"));
+    let stdin = files.finish(&*session).await;
+    let servers = &requests(&stdin, "mcp_set_servers").next().unwrap()["request"]["servers"];
     let loa = &servers["loa"];
     assert_eq!((loa["type"].as_str(), loa["url"].as_str()), (Some("http"), Some("http://127.0.0.1:9/loa")));
     assert_eq!(loa["headers"]["Authorization"], "Bearer loa-token");
@@ -380,19 +420,17 @@ async fn mcp_sign_in_uses_private_control_frames_and_reconnects() {
     let status = session.mcp_auth_status().await.unwrap();
     assert!(status.required.is_empty());
     assert_eq!(status.connected, ["browser"]);
-    session.shutdown().await.unwrap();
+    let stdin = files.finish(&*session).await;
 
     let dom = sink.inner.dom();
-    let warnings: Vec<_> = find(&dom, ElementKind::Message).into_iter().filter(|m| m.str_attr(attr::KIND) == Some("warning")).collect();
+    let warnings = warnings(&dom);
     assert_eq!(warnings.len(), 2);
     assert_ne!(warnings[0].parent, warnings[1].parent);
     assert!(warnings.iter().all(|m| m.text == "MCP server browser needs sign-in"));
     assert!(dom.iter().all(|node| !node.text.contains("test-code") && !node.text.contains("example.test")));
 
-    let stdin = files.stdin();
-    let actions: Vec<_> = stdin.iter().filter_map(|line| {
-        let request = line.get("request")?;
-        matches!(request["subtype"].as_str()?, "mcp_authenticate" | "mcp_oauth_callback_url" | "mcp_reconnect").then_some(request)
+    let actions: Vec<_> = stdin.iter().filter_map(|line| line.get("request")).filter(|request| {
+        matches!(request["subtype"].as_str(), Some("mcp_authenticate" | "mcp_oauth_callback_url" | "mcp_reconnect"))
     }).collect();
     assert_eq!(actions, [
         &json!({"subtype": "mcp_authenticate", "serverName": "browser", "liveReply": true}),
@@ -416,17 +454,15 @@ async fn interrupt_model_and_mode_go_through_control_requests() {
     assert_eq!(session.state(), SessionState::Idle);
     assert_eq!(sink.inner.with_dom(|dom| status_of(dom, ElementKind::Turn)).as_deref(), Some("cancelled"));
 
-    session.set_model(ModelSelection { model: "other-model".into(), role: None }).await.unwrap();
-    assert!(session.set_model(ModelSelection { model: "bad-model".into(), role: None }).await.is_err());
+    session.set_model(model("other-model")).await.unwrap();
+    assert!(session.set_model(model("bad-model")).await.is_err());
     assert_eq!(root_attr(&sink, attr::MODEL).as_deref(), Some("other-model"));
     session.set_mode(SessionMode::Plan).await.unwrap();
     assert_eq!(root_attr(&sink, attr::MODE).as_deref(), Some("plan"));
-    session.shutdown().await.unwrap();
-
-    let stdin = files.stdin();
+    let stdin = files.finish(&*session).await;
     let subtypes: Vec<&str> = stdin.iter().filter_map(|l| l["request"]["subtype"].as_str()).collect();
     assert_eq!(subtypes, ["initialize", "mcp_set_servers", "get_settings", "interrupt", "set_model", "get_settings", "set_model", "set_permission_mode"]);
-    assert_eq!(stdin.iter().find(|l| l["request"]["subtype"] == "set_permission_mode").unwrap()["request"]["mode"], "plan");
+    assert_eq!(requests(&stdin, "set_permission_mode").next().unwrap()["request"]["mode"], "plan");
 }
 
 #[tokio::test]
@@ -458,12 +494,12 @@ async fn check_stop_order(initial_prompt: &str, release: &str) {
     let stopping = session.clone();
     let mut stopped = tokio::spawn(async move { stopping.interrupt().await });
     files.wait_for_interrupt().await;
-    session.set_model(ModelSelection { model: "fixture-model".into(), role: None }).await.unwrap();
+    session.set_model(model("fixture-model")).await.unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(100), &mut stopped).await.is_err());
     assert_eq!(session.state(), SessionState::Running);
     assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Busy);
 
-    session.set_model(ModelSelection { model: release.into(), role: None }).await.unwrap();
+    session.set_model(model(release)).await.unwrap();
     stopped.await.unwrap().unwrap();
     assert_eq!(session.state(), SessionState::Idle);
     next_after_stop(&*session, &sink, "cancelled").await;
@@ -482,11 +518,13 @@ async fn stop_without_a_terminal_closes_the_cli_and_allows_resume() {
     assert_eq!(session.send(prompt("next after stop")).await.unwrap_err().code, Errc::Closed);
     session.shutdown().await.unwrap();
 
-    let original = sink.inner.dom();
-    let resumed_sink = sink_from(&original);
-    let resumed = claude().resume(files.config(None), &original, resumed_sink.clone()).await.unwrap();
+    let (resumed_sink, resumed) = resume(files.config(None), &sink.inner.dom()).await;
     next_after_stop(&*resumed, &resumed_sink, "error").await;
     resumed.shutdown().await.unwrap();
+}
+
+fn project_slug(config: &SessionConfig) -> String {
+    config.cwd.to_string_lossy().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect()
 }
 
 fn write_transcript<'a>(path: &std::path::Path, rows: impl IntoIterator<Item = &'a Value>) -> String {
@@ -499,24 +537,24 @@ fn rewind_binding(target: NodeId) -> RewindBinding {
     RewindBinding { session_id: "app-1".into(), operation_id: "rewind-fixture".into(), target }
 }
 
-fn confirmed_rewind(outcome: RewindOutcome) -> RewindReceipt {
-    match outcome {
-        RewindOutcome::Confirmed(receipt) => receipt,
-        other => panic!("expected a confirmed rewind, got {other:?}"),
-    }
+async fn confirm_rewind(session: &dyn HarnessSession, sink: &Arc<WatchSink>, dom: &Dom, index: usize, user: &Node) {
+    let binding = rewind_binding(user.id);
+    let record = rewind_recorder(sink.clone());
+    let outcome = session.rewind_in_place(&binding, dom, index, &user.text, &record).await;
+    let RewindOutcome::Confirmed(receipt) = outcome else { panic!("expected a confirmed rewind, got {outcome:?}") };
+    assert_eq!(receipt.binding, binding);
+    assert_eq!(receipt.editor_text, user.text);
 }
 
-fn apply_rewind_receipt(sink: &WatchSink, receipt: &RewindReceipt) -> omgui_util_api::error::Result<()> {
-    let writer = DomWriter::new(&sink.inner);
-    let root = sink.inner.with_dom(|dom| dom.root().unwrap().id);
-    for (name, value) in &receipt.root_attrs {
-        if let Some(value) = value {
-            writer.set(root, name, value.as_str())?;
-        } else {
-            writer.clear(root, name)?;
+fn rewind_recorder(sink: Arc<WatchSink>) -> impl Fn(&RewindReceipt) -> Result<(), Error> {
+    move |receipt| {
+        let writer = DomWriter::new(&sink.inner);
+        let node = sink.inner.with_dom(|dom| dom.root().unwrap().id);
+        for (name, value) in &receipt.root_attrs {
+            writer.commit(Draft::Set { node, name: name.clone(), value: value.as_deref().map(Into::into) })?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
 async fn rollback_fixture(env: &[(&str, &str)]) -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
@@ -533,8 +571,7 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
     let source = sink.inner.dom();
     let users: Vec<_> = source.iter().filter(|node| node.is_user_message()).collect();
     let second = rewind_binding(users[1].id);
-    let record_sink = sink.clone();
-    let record = move |receipt: &RewindReceipt| apply_rewind_receipt(&record_sink, receipt);
+    let record = rewind_recorder(sink.clone());
     let old = root_attr(&sink, attr::NATIVE_ID).unwrap();
     session.send(prompt("rollback fixture hang")).await.unwrap();
     assert!(matches!(session.rewind_in_place(&second, &sink.inner.dom(), 1, &users[1].text, &record).await,
@@ -543,24 +580,17 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
 
     assert!(matches!(session.rewind_in_place(&second, &source, 1, "wrong prompt", &record).await,
         RewindOutcome::Unchanged(error) if error.code == Errc::InvalidArgument));
-    let receipt = confirmed_rewind(session.rewind_in_place(&second, &sink.inner.dom(), 1, &users[1].text, &record).await);
-    assert_eq!(receipt.binding, second);
-    assert_eq!(receipt.editor_text, users[1].text);
+    confirm_rewind(&*session, &sink, &sink.inner.dom(), 1, users[1]).await;
     assert_eq!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some(old.as_str()), "rollback keeps the current native session");
     assert!(files.stdin().iter().any(|line| line["request"] == json!({"subtype":"rewind_conversation","target_message_uuid":users[1].str_attr(attr::ID).unwrap()})));
     let dom = sink.inner.dom();
     session.shutdown().await.unwrap();
     let resumed = claude().resume(files.config(None), &dom, sink.clone()).await.unwrap();
-    let args = files.args();
-    assert!(args.iter().any(|arg| arg == &format!("--resume={old}")));
+    let args = files.native_launch(&old, false);
     assert!(args.iter().any(|arg| arg == "--resume-session-at=11111111-2222-4333-8444-555555555555"));
-    assert!(!args.iter().any(|arg| arg == "--fork-session"));
 
-    let first = rewind_binding(users[0].id);
     let before_reset = (root_attr(&sink, attr::MODEL), root_attr(&sink, attr::MODE));
-    let receipt = confirmed_rewind(resumed.rewind_in_place(&first, &dom, 0, &users[0].text, &record).await);
-    assert_eq!(receipt.binding, first);
-    assert_eq!(receipt.editor_text, users[0].text);
+    confirm_rewind(&*resumed, &sink, &dom, 0, users[0]).await;
     assert_eq!((root_attr(&sink, attr::MODEL), root_attr(&sink, attr::MODE)), before_reset);
     assert_ne!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some(old.as_str()));
     assert_eq!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some("99999999-2222-4333-8444-555555555555"));
@@ -568,8 +598,8 @@ async fn claude_rewind_pins_native_resume_and_resets_root_to_a_fresh_session() {
     let dom = sink.inner.dom();
     resumed.shutdown().await.unwrap();
     let reset = claude().resume(files.config(None), &dom, sink.clone()).await.unwrap();
-    assert!(files.args().iter().any(|arg| arg == "--resume=99999999-2222-4333-8444-555555555555"));
-    assert!(!files.args().iter().any(|arg| arg.starts_with("--resume-session-at")));
+    let args = files.native_launch("99999999-2222-4333-8444-555555555555", false);
+    assert!(!args.iter().any(|arg| arg.starts_with("--resume-session-at")));
     reset.shutdown().await.unwrap();
 }
 
@@ -638,17 +668,14 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
     config.session_id = "recovery-app".into();
     assert!(checkpoint.prepare(&config, &sink.inner.dom()).is_err());
     let (forked_sink, forked) = launch_recovery(&checkpoint, &prefix, &config).await;
-    let fork_args = fork_files.args();
+    let fork_args = fork_files.native_launch(&source, true);
     let destination = fork_args.iter().find_map(|arg| arg.strip_prefix("--session-id=")).unwrap();
     assert!(uuid::Uuid::parse_str(destination).is_ok());
     assert_ne!(destination, source);
-    assert!(fork_args.contains(&format!("--resume={source}")));
-    assert!(fork_args.iter().any(|arg| arg == "--fork-session"));
     assert!(fork_args.iter().any(|arg| arg == "--resume-session-at=11111111-2222-4333-8444-555555555555"));
     assert_eq!(root_attr(&forked_sink, attr::NATIVE_ID), None);
     assert_eq!(forked_sink.inner.with_dom(|dom| find(dom, ElementKind::Turn).len()), 1);
-    forked.shutdown().await.unwrap();
-    assert!(fork_files.stdin().iter().all(|frame| frame["type"] != "user"));
+    assert!(fork_files.finish(&*forked).await.iter().all(|frame| frame["type"] != "user"));
     assert!(!transcripts.join(destination).exists());
 
     let reopened_sink = sink_from(&forked_sink.inner.dom());
@@ -662,9 +689,8 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
     reopened.shutdown().await.unwrap();
 
     let confirmed = adapter.resume(config.clone(), &reopened_sink.inner.dom(), reopened_sink.clone()).await.unwrap();
-    let confirmed_args = fork_files.args();
-    assert!(confirmed_args.contains(&format!("--resume={destination}")));
-    assert!(!confirmed_args.iter().any(|arg| arg == "--fork-session" || arg.starts_with("--resume-session-at=")));
+    let confirmed_args = fork_files.native_launch(destination, false);
+    assert!(!confirmed_args.iter().any(|arg| arg.starts_with("--resume-session-at=")));
     send_and_wait(&*confirmed, "rollback fixture subsequent message").await;
     confirmed.shutdown().await.unwrap();
     let destination_transcript = std::fs::read_to_string(transcripts.join(destination)).unwrap();
@@ -717,8 +743,7 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
             assert_eq!(forked.state(), SessionState::Idle);
             assert_eq!(root_attr(&forked_sink, attr::NATIVE_ID).as_deref(), Some(destination));
         }
-        forked.shutdown().await.unwrap();
-        let sent = files.stdin().into_iter().rfind(|frame| frame["type"] == "user").unwrap();
+        let sent = files.finish(&*forked).await.into_iter().rfind(|frame| frame["type"] == "user").unwrap();
         assert_eq!(sent["session_id"], destination);
     }
     assert!(!std::fs::read_to_string(files.dir.path().join(source)).unwrap().contains("recovered draft"));
@@ -743,9 +768,7 @@ async fn claude_rewind_audits_only_retained_history_and_does_not_replay_an_inter
     let resumed = claude().resume_for_rewind(legacy, &dom, sink.clone()).await.unwrap();
     let target_turn = turns[2].id;
     let selected = dom.children(target_turn).find(|node| node.is_user_message()).unwrap();
-    let record_sink = sink.clone();
-    let record = move |receipt: &RewindReceipt| apply_rewind_receipt(&record_sink, receipt);
-    confirmed_rewind(resumed.rewind_in_place(&rewind_binding(selected.id), &dom, 2, &selected.text, &record).await);
+    confirm_rewind(&*resumed, &sink, &dom, 2, selected).await;
     resumed.shutdown().await.unwrap();
     DomWriter::new(&sink.inner).remove(target_turn).unwrap();
     let rewound = sink.inner.dom();
@@ -782,10 +805,8 @@ async fn crashes_and_missing_executables_fail_cleanly() {
     assert_eq!(sink.inner.with_dom(|dom| status_of(dom, ElementKind::Turn)).as_deref(), Some("error"));
     assert_eq!(session.send(prompt("again")).await.unwrap_err().code, Errc::Closed);
 
-    let mut config = files.config(None);
-    config.executable = Some(files.dir.path().join("no-such-claude"));
-    let started = claude().start(config, Arc::<WatchSink>::default()).await;
-    assert_eq!(started.err().map(|e| e.code), Some(Errc::NotFound));
+    let config = SessionConfig { executable: Some(files.dir.path().join("no-such-claude")), ..files.config(None) };
+    assert_eq!(start_error(&claude(), config).await.code, Errc::NotFound);
 }
 
 #[tokio::test]
@@ -800,8 +821,7 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
     for (kind, code, guidance) in rows {
         let (_files, mut config) = Files::setup();
         config.env.insert("STARTUP_KIND".into(), kind.into());
-        let error = claude().start(config, Arc::<WatchSink>::default()).await.err().unwrap();
-        assert_startup_error(&error, code, guidance);
+        assert_startup_error(&start_error(&claude(), config).await, code, guidance);
     }
 
     let (files, sink, session) = fixture().await;
@@ -821,10 +841,8 @@ async fn resume_and_fork_pass_the_native_session_to_the_cli() {
     request_approval(&sink, &*session, "use the tool", None).await;
     session.shutdown().await.unwrap();
     let dom = sink.inner.dom();
-    let resumed_sink = sink_from(&dom);
-    let resumed = claude().resume(files.config(None), &dom, resumed_sink.clone()).await.unwrap();
-    assert!(files.args().contains(&"--resume=cc-fake".to_owned()));
-    assert!(!files.args().contains(&"--fork-session".to_owned()));
+    let (resumed_sink, resumed) = resume(files.config(None), &dom).await;
+    files.native_launch("cc-fake", false);
     for kind in [ElementKind::Turn, ElementKind::Decision] {
         assert_eq!(resumed_sink.inner.with_dom(|dom| status_of(dom, kind)).as_deref(), Some("cancelled"));
     }
@@ -832,10 +850,8 @@ async fn resume_and_fork_pass_the_native_session_to_the_cli() {
     resumed.shutdown().await.unwrap();
 
     let forked = claude().fork(files.config(None), &dom, sink_from(&dom)).await.unwrap();
-    let args = files.args();
-    for arg in ["--resume=cc-fake", "--fork-session", "--resume-session-at=a-1b"] {
-        assert!(args.iter().any(|a| a == arg), "{arg} in {args:?}");
-    }
+    let args = files.native_launch("cc-fake", true);
+    assert!(args.iter().any(|a| a == "--resume-session-at=a-1b"), "{args:?}");
     forked.shutdown().await.unwrap();
 }
 
@@ -843,7 +859,6 @@ async fn resume_and_fork_pass_the_native_session_to_the_cli() {
 async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
     use omgui_bus_api::NodeKey;
-    use omgui_core_api::Draft;
     use omgui_session::library::Library;
     use omgui_util_api::error::Result;
 
@@ -902,14 +917,12 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     assert!(child.root().unwrap().attr(RECOVERY).is_none());
     assert!(child.root().unwrap().str_attr(attr::NATIVE_ID).is_none());
     let launched = adapter.resume(branch_config("legacy-child"), &child, cloned.writer.clone()).await.unwrap();
-    assert!(files.args().contains(&format!("--resume={destination}")));
-    assert!(files.args().iter().any(|arg| arg == "--fork-session"));
+    files.native_launch(destination, true);
     launched.shutdown().await.unwrap();
 
     let config = branch_config("branch");
     let fork = omgui_session::fork(&adapter, &library, &original, config.clone()).await.unwrap();
-    let args = files.args();
-    assert!(args.contains(&format!("--resume={native}")) && args.iter().any(|arg| arg == "--fork-session"));
+    let args = files.native_launch(native, true);
     fork.shutdown().await.unwrap();
     library.close("branch").unwrap();
     let branch = library.open("branch").unwrap();
@@ -926,8 +939,7 @@ async fn ordinary_fork_reopens_before_its_first_native_receipt() {
     let destination = confirmed.root().unwrap().str_attr(attr::NATIVE_ID).unwrap();
     assert_ne!(destination, native);
     let resumed = adapter.resume(config, &confirmed, branch.writer.clone()).await.unwrap();
-    assert!(files.args().contains(&format!("--resume={destination}")));
-    assert!(!files.args().iter().any(|arg| arg == "--fork-session"));
+    files.native_launch(destination, false);
     resumed.shutdown().await.unwrap();
     assert_eq!(source.writer.with_dom(Dom::seq), original.seq());
     assert_eq!(std::fs::read(transcripts.path().join(native)).unwrap(), transcript);
@@ -947,28 +959,26 @@ async fn gateway_version_requirement_names_the_endpoint_during_startup_and_turns
 
     let mut rejected = config.clone();
     rejected.env.insert("CLAUDE_TEST_REJECT_INIT".into(), "yes".into());
-    let error = claude().start(rejected.clone(), Arc::<WatchSink>::default()).await.err().unwrap();
+    let error = start_error(&claude(), rejected.clone()).await;
     assert_eq!(error.code, Errc::Protocol);
-    assert!(error.message.contains("gateway.example.org"));
-    assert!(error.message.contains("2.1.320"));
-    for hidden in ["secret", "example-user", "key=hidden", "claude update"] {
-        assert!(!error.message.contains(hidden));
-    }
 
     let (sink, session) = start(config).await;
     send_and_wait(&*session, "reject version").await;
     let dom = sink.inner.dom();
     assert_eq!(status_of(&dom, ElementKind::Turn).as_deref(), Some("error"));
-    let warnings: Vec<_> = find(&dom, ElementKind::Message).into_iter().filter(|node| node.str_attr(attr::KIND) == Some("warning")).collect();
+    let warnings = warnings(&dom);
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].text.contains("gateway.example.org"));
-    assert!(warnings[0].text.contains("2.1.320"));
-    assert!(!warnings[0].text.contains("claude update"));
+    for message in [&error.message, &warnings[0].text] {
+        assert!(message.contains("gateway.example.org"));
+        assert!(message.contains("2.1.320"));
+        for hidden in ["secret", "example-user", "key=hidden", "claude update"] {
+            assert!(!message.contains(hidden));
+        }
+    }
     session.shutdown().await.unwrap();
 
     std::fs::remove_file(settings_dir.join("settings.json")).unwrap();
-    let error = claude().start(rejected, Arc::<WatchSink>::default()).await.err().unwrap();
-    assert!(error.message.contains("claude update"));
+    assert!(start_error(&claude(), rejected).await.message.contains("claude update"));
 }
 
 #[tokio::test]
@@ -983,8 +993,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
 
     let (config, path) = files.resume_transcript(SESSION);
     let dir = path.parent().unwrap();
-    let project: String = config.cwd.to_string_lossy().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
-    std::fs::create_dir_all(dir.parent().unwrap().join(project).join(SESSION).join("subagents")).unwrap();
+    std::fs::create_dir_all(dir.parent().unwrap().join(project_slug(&config)).join(SESSION).join("subagents")).unwrap();
     let row = |kind, uuid, message: Value| json!({"type":kind,"uuid":uuid,"sessionId":SESSION,"message":message});
     let known = row("assistant", "a-1b", json!({"content": [{"type":"tool_use","id":"toolu_1"}]}));
     let external = row("user", "terminal", json!({"content": "A terminal prompt"}));
@@ -1003,13 +1012,9 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
         (vec![&external, &known], vec![], None),
     ] {
         let transcript = write_transcript(&path, rows);
-        let resumed_sink = sink_from(&dom);
-        let resumed = claude().resume(config.clone(), &dom, resumed_sink.clone()).await.unwrap();
-        assert!(files.args().contains(&format!("--resume={SESSION}")));
-        assert_eq!(
-            files.args().into_iter().find(|arg| arg.starts_with("--resume-session-at=")),
-            cursor.map(|cursor| format!("--resume-session-at={cursor}"))
-        );
+        let (resumed_sink, resumed) = resume(config.clone(), &dom).await;
+        let args = files.native_launch(SESSION, false);
+        assert_eq!(args.iter().find_map(|arg| arg.strip_prefix("--resume-session-at=")), cursor);
         assert_eq!(std::fs::read_to_string(files.dir.path().join("env")).unwrap(), "user_resume\n\n");
         let notices = resumed_sink.inner.with_dom(|dom| dom.iter()
             .filter(|node| node.kind == ElementKind::Ext && node.str_attr(attr::TYPE) == Some("Resume"))
@@ -1022,8 +1027,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
     std::fs::create_dir_all(&ambiguous).unwrap();
     let interrupted = format!("{known}\n{stop}\n");
     for location in [&path, &ambiguous.join(format!("{SESSION}.jsonl"))] { std::fs::write(location, &interrupted).unwrap(); }
-    let resumed_sink = sink_from(&dom);
-    let resumed = claude().resume(config, &dom, resumed_sink.clone()).await.unwrap();
+    let (resumed_sink, resumed) = resume(config, &dom).await;
     assert!(!resumed_sink.inner.dom().iter().any(|node| node.str_attr(attr::TYPE) == Some("Resume")));
     resumed.shutdown().await.unwrap();
 
@@ -1083,9 +1087,8 @@ async fn claude_steer_detaches_only_the_foreground_agent_and_survives_the_previo
     assert_eq!(jobs.len(), 2);
     assert_eq!(settled.get(agent.id).unwrap().str_attr(attr::STATUS), Some("cancelled"));
     assert_eq!(jobs.iter().find(|job| job.str_attr(attr::ID) == Some("foreground-shell")).unwrap().str_attr(attr::STATUS), Some("running"));
-    session.shutdown().await.unwrap();
-    let frames = files.stdin();
-    assert!(!frames.iter().any(|frame| frame["request"]["subtype"] == "interrupt"));
+    let frames = files.finish(&*session).await;
+    assert!(requests(&frames, "interrupt").next().is_none());
     let detaches: Vec<_> = frames.iter().enumerate().filter(|(_, frame)| frame["request"]["subtype"] == "background_tasks").collect();
     assert_eq!(detaches.len(), 1);
     assert_eq!(detaches[0].1["request"]["tool_use_id"], "toolu_foreground");
@@ -1188,13 +1191,10 @@ async fn shell_tail_streams_live_text_and_drains_the_last_line() {
 
 #[tokio::test]
 async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_confirmed() {
-    use omgui_harness_api::Feature;
-
     let (files, mut config) = Files::setup();
     config.env.insert("CLAUDE_CONFIG_DIR".into(), "claude-config".into());
     let subagents = config.cwd.join("claude-config/projects/hashed-project/11111111-2222-4333-8444-555555555555/subagents");
-    let project: String = config.cwd.to_string_lossy().chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect();
-    let canonical_project = config.cwd.join("claude-config/projects").join(project);
+    let canonical_project = config.cwd.join("claude-config/projects").join(project_slug(&config));
     std::fs::create_dir_all(&canonical_project).unwrap();
     std::fs::write(canonical_project.join("11111111-2222-4333-8444-555555555555.jsonl"), "").unwrap();
     let members = subagents.join("workflows").join("run-demo");
@@ -1217,11 +1217,11 @@ async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_con
     assert_eq!(find(&parent, ElementKind::Job).iter().filter(|n| n.bool_attr(attr::CANCELLABLE) == Some(false)).count(), 2);
     let read = session.subagent_transcript("wf-demo#1").await.unwrap();
     assert!(!read.addressable);
-    assert!(!find(&read.dom, ElementKind::Message).is_empty());
+    assert!(!messages(&read.dom).is_empty());
     assert_ne!(read.dom.root().unwrap().str_attr(attr::TITLE), Some("Review · Reader"));
     let preview = session.subagent_transcript("wf-demo#2").await.unwrap();
     assert_eq!(preview.dom.root().unwrap().str_attr(attr::TITLE), Some("Review · Writer"));
-    assert_eq!(find(&preview.dom, ElementKind::Message).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["Summarize findings", "Summary ready"]);
+    assert_eq!(messages(&preview.dom), ["Summarize findings", "Summary ready"]);
     assert!(!session.subagent_transcript("agent-other").await.unwrap().addressable);
     assert_eq!(session.message_subagent("agent-other", "hello".into()).await.unwrap_err().code, Errc::Unsupported);
     assert!(!session.cancel_subagent("wf-demo#1").await.unwrap());
@@ -1230,20 +1230,17 @@ async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_con
     assert_eq!(job_status("wf-demo#2").as_deref(), Some("done"));
     assert_eq!(job_status("agent-other").as_deref(), Some("running"));
     assert!(session.cancel_subagent("agent-other").await.unwrap());
-    session.shutdown().await.unwrap();
-    let frames = files.stdin();
-    let stops: Vec<_> = frames.iter().filter(|frame| frame["request"]["subtype"] == "stop_task").map(|frame| frame["request"]["task_id"].as_str().unwrap()).collect();
+    let frames = files.finish(&*session).await;
+    let stops: Vec<_> = requests(&frames, "stop_task").map(|frame| frame["request"]["task_id"].as_str().unwrap()).collect();
     assert_eq!(stops, ["wf-demo", "agent-other"]);
 
-    let dom = sink.inner.dom();
-    let reopened = claude().resume(config, &dom, sink_from(&dom)).await.unwrap();
+    let (_, reopened) = resume(config, &sink.inner.dom()).await;
     assert!(!reopened.subagent_transcript("agent-other").await.unwrap().addressable);
     assert!(!reopened.cancel_subagent("agent-other").await.unwrap());
     let member = reopened.subagent_transcript("wf-demo#1").await.unwrap();
-    assert_eq!(find(&member.dom, ElementKind::Message).iter().map(|n| &n.text).collect::<Vec<_>>(),
-        find(&read.dom, ElementKind::Message).iter().map(|n| &n.text).collect::<Vec<_>>());
+    assert_eq!(messages(&member.dom), messages(&read.dom));
     let preview = reopened.subagent_transcript("wf-demo#2").await.unwrap();
-    assert_eq!(find(&preview.dom, ElementKind::Message).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["Summarize findings", "Summary ready"]);
+    assert_eq!(messages(&preview.dom), ["Summarize findings", "Summary ready"]);
     assert!(!member.addressable && !preview.addressable);
     std::fs::create_dir_all(files.dir.path().join("claude-config/projects/another-copy/11111111-2222-4333-8444-555555555555/subagents")).unwrap();
     assert_eq!(reopened.subagent_transcript("agent-other").await.err().unwrap().code, Errc::NotFound);
@@ -1252,7 +1249,7 @@ async fn workflow_members_open_read_only_transcripts_and_coordinator_stop_is_con
 
 #[tokio::test]
 async fn effort_and_fast_mode_update_on_the_same_claude_process() {
-    use omgui_harness_api::{Feature, SessionOption};
+    use omgui_harness_api::SessionOption;
 
     assert!(claude().capabilities().has(Feature::FastMode));
     assert!(!claude().capabilities().has(Feature::SessionOptions));
@@ -1271,12 +1268,9 @@ async fn effort_and_fast_mode_update_on_the_same_claude_process() {
     assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some("plan"));
     assert_eq!(session.set_option(SessionOption::Slow(true)).await.unwrap_err().code, Errc::Unsupported);
     assert_eq!(session.state(), SessionState::Idle);
-    session.shutdown().await.unwrap();
-
-    let frames = files.stdin();
-    let requests: Vec<_> = frames.iter().filter_map(|frame| frame.get("request")).collect();
-    assert_eq!(requests.iter().filter(|request| request["subtype"] == "initialize").count(), 1);
-    let flags: Vec<_> = requests.iter().filter(|request| request["subtype"] == "apply_flag_settings").map(|request| request["settings"].clone()).collect();
+    let frames = files.finish(&*session).await;
+    assert_eq!(requests(&frames, "initialize").count(), 1);
+    let flags: Vec<_> = requests(&frames, "apply_flag_settings").map(|frame| frame["request"]["settings"].clone()).collect();
     assert_eq!(flags, [json!({"effortLevel": "medium"}), json!({"effortLevel": "xhigh"}), json!({"fastMode": true}), json!({"fastMode": false})]);
     assert!(find(&sink.inner.dom(), ElementKind::Turn).is_empty());
 }
@@ -1287,15 +1281,13 @@ async fn native_effort_tracks_the_model_and_remains_inherited_after_reopening() 
     config.env.insert("FAKE_NATIVE_EFFORT".into(), "medium".into());
     let (sink, session) = start(config.clone()).await;
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("medium"));
-    session.set_model(ModelSelection { model: "low-effort".into(), role: None }).await.unwrap();
+    session.set_model(model("low-effort")).await.unwrap();
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("low"));
     session.shutdown().await.unwrap();
 
-    let dom = sink.inner.dom();
-    let sink = sink_from(&dom);
     config.model = None;
     config.env.insert("FAKE_NATIVE_EFFORT".into(), "high".into());
-    let reopened = claude().resume(config, &dom, sink.clone()).await.unwrap();
+    let (sink, reopened) = resume(config, &sink.inner.dom()).await;
     assert!(!files.args().iter().any(|arg| arg == "--effort"));
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("high"));
     reopened.shutdown().await.unwrap();
@@ -1307,7 +1299,7 @@ async fn acknowledged_effort_survives_reopening_before_the_first_turn() {
     let (sink, session) = start(config.clone()).await;
     session.set_effort("high".into()).await.unwrap();
     assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), Some("medium"));
-    session.set_model(ModelSelection { model: "no-effort".into(), role: None }).await.unwrap();
+    session.set_model(model("no-effort")).await.unwrap();
     assert_eq!(root_attr(&sink, attr::EFFORT), None);
     session.shutdown().await.unwrap();
     let dom = sink.inner.dom();
@@ -1323,10 +1315,8 @@ async fn acknowledged_effort_survives_reopening_before_the_first_turn() {
         config.effort = effort.map(str::to_owned);
         if legacy { config.env.insert("FAKE_CLAUDE_LEGACY_SETTINGS".into(), "yes".into()); }
         config.approval_mode = Some("acceptEdits".into());
-        let sink = sink_from(&dom);
-        let reopened = claude().resume(config, &dom, sink.clone()).await.unwrap();
-        let args = files.args();
-        assert_eq!(args.windows(2).find(|pair| pair[0] == "--effort").map(|pair| pair[1].as_str()), launched);
+        let (sink, reopened) = resume(config, &dom).await;
+        assert_eq!(option(&files.args(), "--effort"), launched);
         assert_eq!(root_attr(&sink, attr::EFFORT).as_deref(), applied);
         reopened.shutdown().await.unwrap();
     }
@@ -1337,7 +1327,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
     for mode in ["default", "plan", "dontAsk", "acceptEdits", "bypassPermissions", "auto"] {
         let (files, sink, session) = configured(Some(mode), &[]).await;
         check_modes(&sink, &*session, mode, mode);
-        assert!(files.args().windows(2).any(|pair| pair[0] == "--permission-mode" && pair[1] == mode));
+        assert_eq!(option(&files.args(), "--permission-mode"), Some(mode));
         session.shutdown().await.unwrap();
     }
 
@@ -1349,7 +1339,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
         let (files, sink, session) = configured(Some("auto"), &[("FAKE_CLAUDE_POLICY_SOURCE", source)]).await;
         check_modes(&sink, &*session, "default", "default");
         let frames = files.stdin();
-        let settings = frames.iter().find(|frame| frame["request"]["subtype"] == "get_settings").unwrap();
+        let settings = requests(&frames, "get_settings").next().unwrap();
         assert!(settings["request_id"].as_str().unwrap().starts_with("omgui_mcp_"));
         sink.inner.with_dom(|dom| assert!(find(dom, ElementKind::Ext).iter().any(|node| node.text.contains(scope))));
         session.shutdown().await.unwrap();
@@ -1365,7 +1355,7 @@ async fn permission_modes_follow_claude_startup_and_runtime_policy() {
     session.set_mode(SessionMode::Normal).await.unwrap();
     check_modes(&sink, &*session, "default", "default");
     let stdin = files.stdin();
-    let modes = stdin.iter().filter(|frame| frame["request"]["subtype"] == "set_permission_mode")
+    let modes = requests(&stdin, "set_permission_mode")
         .filter_map(|frame| frame["request"]["mode"].as_str()).collect::<Vec<_>>();
     assert_eq!(modes, ["bypassPermissions", "default"]);
     sink.inner.with_dom(|dom| assert!(find(dom, ElementKind::Ext).iter().any(|node| node.text.contains("Managed Claude settings"))));
@@ -1485,21 +1475,14 @@ async fn effective_permission_ignores_unrelated_events_and_preserves_native_chan
 
 #[tokio::test]
 async fn removal_warning_waits_for_an_answer_in_effective_default_mode() {
-    for managed_fallback in [false, true] {
-        let (_files, sink, session) = if managed_fallback {
-            configured(Some("bypassPermissions"), &[("FAKE_CLAUDE_POLICY_SOURCE", "policySettings")]).await
-        } else {
-            configured(Some("default"), &[]).await
-        };
+    let managed = [("FAKE_CLAUDE_POLICY_SOURCE", "policySettings")];
+    for (mode, env) in [("default", &[][..]), ("bypassPermissions", &managed[..])] {
+        let (_files, sink, session) = configured(Some(mode), env).await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some("default"));
-        session.send(prompt("request unsafe removal")).await.unwrap();
-        let decision = sink.wait_map("native removal approval", |dom| {
-            let decision = approval(dom)?;
-            assert_eq!(decision.str_attr("x-claude-decision-reason"), Some("Dangerous rm operation on system root"));
-            Some(decision.id)
-        }).await;
-        session.answer(decision, vote("alice", answer::DENY)).await.unwrap();
-        session.wait_idle().await.unwrap();
+        let decision = request_approval(&sink, &*session, "request unsafe removal", None).await;
+        let dom = sink.inner.dom();
+        assert_eq!(dom.get(decision).unwrap().str_attr("x-claude-decision-reason"), Some("Dangerous rm operation on system root"));
+        answer_and_wait(&*session, decision, vote("alice", answer::DENY)).await;
         session.shutdown().await.unwrap();
     }
 }
@@ -1507,11 +1490,11 @@ async fn removal_warning_waits_for_an_answer_in_effective_default_mode() {
 #[tokio::test]
 async fn permission_denials_protect_bypass_and_restore_plan_mode() {
     let (files, sink, session) = configured(Some("bypassPermissions"), &[]).await;
-    assert!(files.args().windows(2).any(|pair| pair[0] == "--disallowedTools" && pair[1] == "WebFetch"));
+    assert_eq!(option(&files.args(), "--disallowedTools"), Some("WebFetch"));
     send_and_wait(&*session, "request unsafe removal").await;
     assert!(sink.inner.with_dom(|dom| find(dom, ElementKind::Decision).is_empty()));
     let stdin = files.stdin();
-    let reply = &stdin.iter().find(|frame| frame["response"]["request_id"] == "rm-1").unwrap()["response"]["response"];
+    let reply = reply(&stdin, "rm-1");
     assert_eq!(reply["behavior"], "deny");
     assert!(reply["message"].as_str().unwrap().starts_with("The desktop declined"));
 
@@ -1536,12 +1519,10 @@ async fn allowing_exit_plan_tracks_the_effective_and_saved_permission() {
         assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
         assert_eq!(claude().saved_approval_mode(&sink.inner.dom(), Some("plan"), None), Some("plan"));
         let reason = (value == answer::EDIT).then(|| "revised plan".into());
-        session.answer(decision, Answer { values: vec![value.into()], reason, by: "alice".into() }).await.unwrap();
-        session.wait_idle().await.unwrap();
+        answer_and_wait(&*session, decision, Answer { reason, ..vote("alice", value) }).await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some(expected));
-        assert_eq!(session.delegation_approval_mode().as_deref(), Some("default"));
+        check_modes(&sink, &*session, expected, "default");
         assert_eq!(root_attr(&sink, attr::MODE).as_deref(), Some("normal"));
-        assert_eq!(root_attr(&sink, NATIVE_MODE).as_deref(), Some(expected));
         assert_eq!(claude().saved_approval_mode(&sink.inner.dom(), Some("plan"), None), Some(expected));
         session.shutdown().await.unwrap();
     }
@@ -1555,8 +1536,7 @@ async fn only_a_foreground_plan_approval_can_restore_the_previous_caller_ceiling
         let native = (text != "nested plan approval").then_some("acceptEdits");
         let decision = request_approval(&sink, &*session, text, native).await;
         assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
-        session.answer(decision, vote("alice", answer::APPROVE)).await.unwrap();
-        session.wait_idle().await.unwrap();
+        answer_and_wait(&*session, decision, vote("alice", answer::APPROVE)).await;
         assert_eq!(session.delegation_approval_mode().as_deref(), Some(expected));
         session.shutdown().await.unwrap();
     }
@@ -1570,7 +1550,7 @@ async fn offline_title_requires_the_expected_native_id_and_yields_to_newer_nativ
     assert!(session.restore_offline_title("another-session", "Offline title").await.is_err());
     session.restore_offline_title("cc-fake", "Offline title").await.unwrap();
     assert_eq!(root_attr(&sink, attr::TITLE).as_deref(), Some("Claude title"));
-    assert!(!files.stdin().iter().any(|frame| frame["request"]["subtype"] == "rename_session"));
+    assert!(requests(&files.stdin(), "rename_session").next().is_none());
     session.shutdown().await.unwrap();
 }
 
@@ -1602,12 +1582,11 @@ async fn mcp_apps_capture_trusted_resources_and_run_only_permitted_direct_calls(
             assert_eq!(result.unwrap_err().code, Errc::Rejected);
         }
         assert_eq!(find(&sink.inner.dom(), ElementKind::Turn).len(), 1);
-        session.shutdown().await.unwrap();
-        let frames = files.stdin();
-        let read = frames.iter().find(|frame| frame["request"]["subtype"] == "mcp_read_resource").unwrap();
+        let frames = files.finish(&*session).await;
+        let read = requests(&frames, "mcp_read_resource").next().unwrap();
         assert_eq!(read["request"]["serverName"], "example");
         assert_eq!(read["request"]["uri"], "ui://example/weather");
-        let calls: Vec<_> = frames.iter().filter(|frame| frame["request"]["subtype"] == "mcp_call").collect();
+        let calls: Vec<_> = requests(&frames, "mcp_call").collect();
         assert_eq!(calls.len(), usize::from(permitted));
         if let Some(call) = calls.first() {
             assert_eq!(call["request"]["tool"], "mcp__example__refresh_weather");
@@ -1642,13 +1621,11 @@ async fn mcp_apps_native_permission_stays_out_of_the_model_turn() {
         assert_eq!(find(&dom, ElementKind::Turn).len(), 1);
         assert!(find(&dom, ElementKind::Decision).is_empty());
         assert!(find(&dom, ElementKind::Ext).is_empty());
-        session.shutdown().await.unwrap();
-        let frames = files.stdin();
-        assert!(frames.iter().any(|frame| frame["request"]["subtype"] == "mcp_call" && frame["request"]["check_permissions"] == true));
-        assert!(!frames.iter().any(|frame| frame["request"]["subtype"] == "list_permission_rules"));
+        let frames = files.finish(&*session).await;
+        assert!(requests(&frames, "mcp_call").any(|frame| frame["request"]["check_permissions"] == true));
+        assert!(requests(&frames, "list_permission_rules").next().is_none());
         if answer == Some(true) {
-            let response = frames.iter().find(|frame| frame["response"]["request_id"] == "app-permission").unwrap();
-            assert_eq!(response["response"]["response"]["updatedInput"], json!({"region": "TX", "unit": "F"}));
+            assert_eq!(reply(&frames, "app-permission")["updatedInput"], json!({"region": "TX", "unit": "F"}));
         }
     }
 }
@@ -1661,7 +1638,7 @@ async fn detached_mcp_call_keeps_the_session_busy_until_claude_replies() {
         config.env.insert("APP_RELEASE_FILE".into(), release.display().to_string());
         config.env.insert("APP_TEST".into(), "yes".into());
         config.env.insert("APP_NATIVE".into(), "ask".into());
-        let session = claude().start(config, Arc::<WatchSink>::default()).await.unwrap();
+        let (_, session) = start(config).await;
         let mut permission = session.mcp_app_permission().unwrap();
         let result = capture_app(&*session).await.result;
         let mut call = session.call_mcp_app_tool(1, result, "refresh.weather", json!({}));
@@ -1695,9 +1672,8 @@ async fn detached_mcp_call_keeps_the_session_busy_until_claude_replies() {
             }
             session.wait_idle().await.unwrap();
         }).await.unwrap();
-        session.shutdown().await.unwrap();
-        let frames = files.stdin();
-        assert_eq!(frames.iter().filter(|f| f["request"]["subtype"] == "mcp_call").count(), 1);
+        let frames = files.finish(&*session).await;
+        assert_eq!(requests(&frames, "mcp_call").count(), 1);
         assert!(frames.iter().any(|f| f["response"]["request_id"] == "app-permission" && f["response"]["response"]["behavior"] == "deny"));
         assert!(!frames.iter().any(|f| f["response"]["request_id"] == "foreign-permission"));
     }
@@ -1731,16 +1707,14 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
         }
         tokio::time::resume();
         session.shutdown().await.unwrap();
-        let original = sink.inner.dom();
-        let resumed = claude().resume(files.config(None), &original, sink_from(&original)).await.unwrap();
-        assert!(files.args().iter().any(|arg| arg == "--resume=cc-fake"));
+        let (_, resumed) = resume(files.config(None), &sink.inner.dom()).await;
+        files.native_launch("cc-fake", false);
         assert!(resumed.mcp_apps().unwrap().borrow().is_empty());
         resumed.send(prompt("next after stop")).await.unwrap();
         tokio::time::timeout(APP_TIMEOUT, resumed.wait_idle()).await.unwrap().unwrap();
-        resumed.shutdown().await.unwrap();
-        let frames = files.stdin();
+        let frames = files.finish(&*resumed).await;
         assert!(!frames.iter().any(|f| f["message"]["content"] == "too soon"));
-        assert_eq!(frames.iter().filter(|f| f["request"]["subtype"] == "mcp_call").count(), 1);
+        assert_eq!(requests(&frames, "mcp_call").count(), 1);
     }
 }
 
@@ -1748,7 +1722,7 @@ async fn a_silent_dispatched_app_call_closes_the_cli_and_resumes_without_replay(
 async fn claude_refuses_a_sandbox_only_worker_launch() {
     let files = Files::new();
     let config = SessionConfig { sandbox_only: true, ..files.config(None) };
-    let error = claude().start(config, Arc::new(WatchSink::default())).await.err().unwrap();
+    let error = start_error(&claude(), config).await;
     assert_eq!((error.code, error.message.as_str()), (Errc::Unsupported, "claude-code doesn't support sandbox-only launches"));
     assert!(!files.dir.path().join("args").exists(), "Claude must not start for a worker");
 }
@@ -1767,9 +1741,7 @@ async fn unqualified_claude_delegations_never_start_a_process() {
     assert!(adapter.availability().await.is_ready());
     assert!(adapter.delegation_access().is_empty());
     for level in AccessLevel::ALL {
-        let config = files.delegated(level);
-        let error = adapter.start(config, Arc::<WatchSink>::default()).await.err().unwrap();
-        assert_eq!(error.code, Errc::Unsupported);
+        assert_eq!(start_error(&adapter, files.delegated(level)).await.code, Errc::Unsupported);
     }
     assert!(fake.args().is_empty(), "an unqualified Claude Code was started");
 }
@@ -1790,13 +1762,12 @@ async fn claude_unverified_levels_require_opt_in_and_malformed_versions_are_unsu
     let mut config = files.delegated(AccessLevel::Edits);
     config.mcp_servers.clear();
     config.host_tools.clear();
-    let error = adapter.start(config.clone(), Arc::<WatchSink>::default()).await.err().unwrap();
-    assert_eq!(error.code, Errc::Unsupported);
+    assert_eq!(start_error(&adapter, config.clone()).await.code, Errc::Unsupported);
     let admitted = SessionConfig {
         allow_unverified: true, delegated_caveat: Some(support.admit(AccessLevel::Edits, true).unwrap().unwrap()),
         ..config
     };
-    let error = adapter.start(admitted, Arc::<WatchSink>::default()).await.err().unwrap();
+    let error = start_error(&adapter, admitted).await;
     assert_ne!(error.code, Errc::Unsupported, "the launcher must reach the native process: {error}");
     assert!(!fake.args().is_empty(), "an opted-in unverified Claude launch should spawn");
     std::fs::write(files.dir.path().join("version"), "not a version\n").unwrap();
@@ -1833,19 +1804,17 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
         let (sink, session) = WatchSink::start(&adapter, config.clone()).await;
-        let assert_policy = || {
-            let args = files.args();
-            assert!(args.windows(2).any(|args| args[0] == "--permission-mode" && args[1] == flag));
-            assert!(args.windows(2).any(|args| args[0] == "--setting-sources" && args[1].is_empty()));
+        let assert_policy = |args: Vec<String>| {
+            assert_eq!(option(&args, "--permission-mode"), Some(flag));
+            assert_eq!(option(&args, "--setting-sources"), Some(""));
             assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
             assert!(!args.iter().any(|arg| arg == "--allowedTools" || arg == "--allow-dangerously-skip-permissions"));
             assert_eq!(args.iter().any(|arg| arg == "--restricted"), level != AccessLevel::Full);
-            args
         };
-        assert_policy();
+        assert_policy(files.args());
         let env = std::fs::read_to_string(files.dir.path().join("env")).unwrap();
         assert_eq!(env, format!("{}\nunset\n", config.private_dir.as_ref().unwrap().display()));
-        let registered = files.stdin().iter().any(|frame| frame["request"]["subtype"] == "mcp_set_servers");
+        let registered = requests(&files.stdin(), "mcp_set_servers").next().is_some();
         assert_eq!(registered, level == AccessLevel::Full);
         let root = sink.inner.dom().root().unwrap().id;
         let writer = DomWriter::new(&sink.inner);
@@ -1857,12 +1826,10 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
         let native = dom.root().unwrap().str_attr(attr::NATIVE_ID).unwrap();
         config.delegated_access = None;
         let resumed = adapter.resume(config.clone(), &dom, sink_from(&dom)).await.unwrap();
-        assert!(assert_policy().contains(&format!("--resume={native}")));
+        assert_policy(files.native_launch(native, false));
         resumed.shutdown().await.unwrap();
         let forked = adapter.fork(config, &dom, sink_from(&dom)).await.unwrap();
-        let args = assert_policy();
-        assert!(args.iter().any(|arg| arg == "--fork-session"));
-        assert!(args.contains(&format!("--resume={native}")));
+        assert_policy(files.native_launch(native, true));
         forked.shutdown().await.unwrap();
     }
 }
@@ -1876,8 +1843,7 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
     let decision = request_approval(&sink, &*session, "approval probe", None).await;
     assert_eq!(session.answer(decision, vote("alice", answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::Protocol);
     assert!(files.stdin().iter().all(|frame| frame["response"]["request_id"] != "bash-permission"));
-    session.answer(decision, allow_once("alice")).await.unwrap();
-    session.wait_idle().await.unwrap();
+    answer_and_wait(&*session, decision, allow_once("alice")).await;
     assert!(files.stdin().iter().any(|frame| {
         let response = &frame["response"];
         response["request_id"] == "bash-permission" && response["response"]["behavior"] == "allow"
@@ -1892,7 +1858,7 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
     send_and_wait(&*session, "self-escalation probe").await;
     assert!(sink.inner.with_dom(|dom| find(dom, ElementKind::Decision).is_empty()));
     let frames = files.stdin();
-    assert!(frames.iter().all(|frame| frame["request"]["subtype"] != "set_permission_mode"));
+    assert!(requests(&frames, "set_permission_mode").next().is_none());
     assert!(frames.iter().any(|frame| frame["response"]["request_id"] == "native-raise" && frame["response"]["subtype"] == "error"));
     for request in ["exit-plan", "bash-permission"] {
         assert!(frames.iter().any(|frame| frame["response"]["request_id"] == request && frame["response"]["response"]["behavior"] == "deny"));
