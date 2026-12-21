@@ -1,33 +1,11 @@
 use omgui_session_view::session_activity::*;
-use omgui_core::DomEdit;
-use omgui_core_api::{Dom, JobKind};
+use super::{NO_ATTRS, insert};
+use omgui_core_api::{Dom, ElementKind, JobKind, NodeId, Value, attr, schema::native_attr};
 use omgui_journal::agent_run::{Activity, RunDetails, RunResult, RunRetry, RunTool};
-use omgui_core_api::{Draft, ElementKind, Value, attr, schema::native_attr};
-use omgui_core_api::NodeId;
 
 fn session_dom() -> (Dom, NodeId, NodeId) {
-    let mut dom = Dom::new();
-    let root = dom
-        .commit(
-            Draft::insert(
-                omgui_core_api::DOCUMENT,
-                ElementKind::Session,
-                [
-                    (attr::ID, Value::from("parent")),
-                    (attr::HARNESS, "omp".into()),
-                    (attr::NODE, "node".into()),
-                    (attr::CREATED, 0_i64.into()),
-                ],
-                "",
-            ),
-            0,
-        )
-        .unwrap()
-        .node;
-    let turn = dom
-        .commit(Draft::insert(root, ElementKind::Turn, [] as [(&str, Value); 0], ""), 0)
-        .unwrap()
-        .node;
+    let (mut dom, root) = super::session_root("parent", "omp", "node", 0, 0);
+    let turn = insert(&mut dom, root, ElementKind::Turn, NO_ATTRS, "");
     (dom, root, turn)
 }
 
@@ -43,7 +21,7 @@ fn recent_jobs_orders_newest_started_first_with_unstarted_first_and_reverse_doc_
     ] {
         let mut attrs: Vec<(&str, Value)> = vec![(attr::KIND, "shell".into()), (attr::TITLE, title.into())];
         attrs.extend(started.map(|s| (attr::STARTED, Value::Int(s))));
-        dom.commit(Draft::insert(root, ElementKind::Job, attrs, ""), 0).unwrap();
+        insert(&mut dom, root, ElementKind::Job, attrs, "");
     }
     let order: Vec<_> = recent_jobs(&dom, JobKind::Shell)
         .into_iter()
@@ -55,55 +33,19 @@ fn recent_jobs_orders_newest_started_first_with_unstarted_first_and_reverse_doc_
 #[test]
 fn latest_subagent_jobs_deduplicates_resumed_runs_and_preserves_newest_first() {
     let (mut dom, _, turn) = session_dom();
-    let call = dom
-        .commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, "task")], ""), 0)
-        .unwrap()
-        .node;
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [
-                (attr::KIND, Value::from("subagent")),
-                (attr::ID, "oak".into()),
-                (attr::TITLE, "Oak first".into()),
-                (attr::STARTED, 100_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [
-                (attr::KIND, Value::from("subagent")),
-                (attr::ID, "elm".into()),
-                (attr::TITLE, "Elm".into()),
-                (attr::STARTED, 200_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [
-                (attr::KIND, Value::from("subagent")),
-                (attr::ID, "oak".into()),
-                (attr::TITLE, "Oak resumed".into()),
-                (attr::STARTED, 300_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
+    let call = insert(&mut dom, turn, ElementKind::Call, [(attr::TOOL, "task")], "");
+    for (id, title, started) in [
+        ("oak", "Oak first", 100),
+        ("elm", "Elm", 200),
+        ("oak", "Oak resumed", 300),
+    ] {
+        insert(&mut dom, call, ElementKind::Job, [
+            (attr::KIND, Value::from("subagent")),
+            (attr::ID, id.into()),
+            (attr::TITLE, title.into()),
+            (attr::STARTED, Value::Int(started)),
+        ], "");
+    }
 
     let titles: Vec<_> = latest_subagent_jobs(&dom)
         .into_iter()
@@ -115,88 +57,44 @@ fn latest_subagent_jobs_deduplicates_resumed_runs_and_preserves_newest_first() {
 #[test]
 fn presence_and_waiting_order_keep_running_before_waiting_for_input() {
     let (mut dom, _, turn) = session_dom();
-    let call = dom
-        .commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, "wait"), (attr::STATUS, "running")], ""), 0)
-        .unwrap()
-        .node;
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [
-                (attr::KIND, Value::from("subagent")),
-                (attr::ID, "blocked".into()),
-                (attr::TITLE, "Blocked".into()),
-                (attr::DELEGATED_ACCESS, "ask".into()),
-                (attr::SESSION, "child-blocked".into()),
-                (attr::STATUS, "running".into()),
-                (attr::WAITING_FOR_INPUT, true.into()),
-                (attr::STARTED, 300_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [
-                (attr::KIND, Value::from("subagent")),
-                (attr::ID, "running".into()),
-                (attr::TITLE, "Running".into()),
-                (attr::DELEGATED_ACCESS, "read-only".into()),
-                (attr::SESSION, "child-running".into()),
-                (attr::STATUS, "running".into()),
-                (attr::STARTED, 100_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [
-                (attr::KIND, Value::from("subagent")),
-                (attr::ID, "idle".into()),
-                (attr::TITLE, "Idle".into()),
-                (attr::DELEGATED_ACCESS, "read-only".into()),
-                (attr::SESSION, "child-idle".into()),
-                (attr::STATUS, "done".into()),
-                (attr::STARTED, 50_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
+    let call = insert(&mut dom, turn, ElementKind::Call, [(attr::TOOL, "wait"), (attr::STATUS, "running")], "");
+    for (id, title, access, status, waiting, started) in [
+        ("blocked", "Blocked", "ask", "running", true, 300),
+        ("running", "Running", "read-only", "running", false, 100),
+        ("idle", "Idle", "read-only", "done", false, 50),
+    ] {
+        let mut attrs = vec![
+            (attr::KIND, Value::from("subagent")),
+            (attr::ID, id.into()),
+            (attr::TITLE, title.into()),
+            (attr::DELEGATED_ACCESS, access.into()),
+            (attr::SESSION, format!("child-{id}").into()),
+            (attr::STATUS, status.into()),
+        ];
+        if waiting {
+            attrs.push((attr::WAITING_FOR_INPUT, true.into()));
+        }
+        attrs.push((attr::STARTED, Value::Int(started)));
+        insert(&mut dom, call, ElementKind::Job, attrs, "");
+    }
 
-    let snapshot = project_session_activity("parent", &dom, true, 1_000, |child| match child {
-        "child-blocked" | "child-running" => (ChildSessionState::Busy, true),
-        "child-idle" => (ChildSessionState::Idle, true),
-        _ => (ChildSessionState::Asleep, false),
-    });
+    for blocked_local in [true, false] {
+        let snapshot = project_session_activity("parent", &dom, true, 1_000, |child| match child {
+            "child-blocked" => (ChildSessionState::Busy, blocked_local),
+            "child-running" => (ChildSessionState::Busy, true),
+            "child-idle" => (ChildSessionState::Idle, true),
+            _ => (ChildSessionState::Asleep, false),
+        });
 
-    assert!(snapshot.wait_blocked);
-    let live: Vec<_> = snapshot
-        .agents
-        .iter()
-        .filter(|a| a.presence == AgentPresence::Live)
-        .map(|a| a.title.as_str())
-        .collect();
-    assert_eq!(live, ["Running", "Blocked"]);
-    assert!(snapshot.agents.iter().all(|a| a.presence != AgentPresence::Live || a.waiting_on));
-    let idle: Vec<_> = snapshot
-        .agents
-        .iter()
-        .filter(|a| a.presence == AgentPresence::Idle)
-        .map(|a| a.title.as_str())
-        .collect();
-    assert_eq!(idle, ["Idle"]);
+        assert!(snapshot.wait_blocked);
+        let rows = |presence| snapshot.agents.iter()
+            .filter(|a| a.presence == presence)
+            .map(|a| (a.title.as_str(), a.can_detach))
+            .collect::<Vec<_>>();
+        assert_eq!(rows(AgentPresence::Live), [("Running", true), ("Blocked", blocked_local)]);
+        assert!(snapshot.agents.iter().all(|a| a.presence != AgentPresence::Live || a.waiting_on));
+        assert_eq!(rows(AgentPresence::Idle), [("Idle", true)]);
+    }
 }
 
 #[test]
@@ -212,54 +110,27 @@ fn finished_agent_details_keep_reported_zeros_omit_live_activity_and_hide_native
         result: Some(RunResult { abort_reason: Some("Interrupted by user".into()), ..Default::default() }),
         ..Default::default()
     };
-    let call = dom
-        .commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, "task")], ""), 0)
-        .unwrap()
-        .node;
-    dom.commit(
-        Draft::insert(
-            call,
-            ElementKind::Job,
-            [(attr::KIND, "subagent"), (attr::ID, "Oak"), (attr::TITLE, "Review"), (attr::STATUS, "done")],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
-    let child_node = dom
-        .commit(
-            Draft::insert(
-                call,
-                ElementKind::Job,
-                [
-                    (attr::KIND, Value::from("subagent")),
-                    (attr::ID, "Oak.Elm".into()),
-                    (attr::STATUS, "cancelled".into()),
-                    (attr::CALL, call.into()),
-                    (native_attr::OMP_SESSION_FILE, path.into()),
-                    (attr::RUN_DETAILS, snapshot.encode().into()),
-                ],
-                "",
-            ),
-            0,
-        )
-        .unwrap()
-        .node;
-    dom.commit(
-        Draft::insert(
-            child_node,
-            ElementKind::Usage,
-            [
-                (attr::INPUT_TOKENS, Value::Int(0)),
-                (attr::TOTAL_TOKENS, 0_i64.into()),
-                (attr::COST, 0.0.into()),
-                (attr::DURATION_MS, 8_000_i64.into()),
-            ],
-            "",
-        ),
-        0,
-    )
-    .unwrap();
+    let call = insert(&mut dom, turn, ElementKind::Call, [(attr::TOOL, "task")], "");
+    insert(&mut dom, call, ElementKind::Job, [
+        (attr::KIND, "subagent"),
+        (attr::ID, "Oak"),
+        (attr::TITLE, "Review"),
+        (attr::STATUS, "done"),
+    ], "");
+    let child_node = insert(&mut dom, call, ElementKind::Job, [
+        (attr::KIND, Value::from("subagent")),
+        (attr::ID, "Oak.Elm".into()),
+        (attr::STATUS, "cancelled".into()),
+        (attr::CALL, call.into()),
+        (native_attr::OMP_SESSION_FILE, path.into()),
+        (attr::RUN_DETAILS, snapshot.encode().into()),
+    ], "");
+    insert(&mut dom, child_node, ElementKind::Usage, [
+        (attr::INPUT_TOKENS, Value::Int(0)),
+        (attr::TOTAL_TOKENS, 0_i64.into()),
+        (attr::COST, 0.0.into()),
+        (attr::DURATION_MS, 8_000_i64.into()),
+    ], "");
 
     let projected = project_session_activity("parent", &dom, false, 10_000, |_| (ChildSessionState::Asleep, false));
     let item = projected.agents.iter().find(|a| a.id.as_deref() == Some("Oak.Elm")).unwrap();

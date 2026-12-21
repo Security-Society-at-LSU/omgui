@@ -1,22 +1,12 @@
+use super::{NO_ATTRS, insert};
 use omgui_session_view::activity_timeline::*;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_core::DomEdit;
 use omgui_core_api::{Dom, ElementKind as E, NodeId, attr};
-use omgui_core_api::{Draft, IntoAttrs, Value};
-
-const NO_ATTRS: [(&str, Value); 0] = [];
-
-fn insert(dom: &mut Dom, parent: NodeId, kind: E, attrs: impl IntoAttrs, text: &str) -> NodeId {
-    dom.commit(Draft::insert(parent, kind, attrs, text), 0).unwrap().node
-}
+use omgui_core_api::{Draft, Value};
 
 fn session(harness: &str) -> (Dom, NodeId) {
-    let mut dom = Dom::new();
-    let root = insert(&mut dom, omgui_core_api::DOCUMENT, E::Session, [
-        (attr::ID, Value::from("local")), (attr::HARNESS, harness.into()), (attr::NODE, "fixture".into()),
-        (attr::CREATED, 1_i64.into()),
-    ], "");
-    (dom, root)
+    super::session_root("local", harness, "fixture", 1, 0)
 }
 
 fn row(update: &TimelineUpdate, id: NodeId) -> &ActivityRow {
