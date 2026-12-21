@@ -54,28 +54,22 @@ pub struct ContractFailure {
     pub diff: String,
 }
 
-type Gate = for<'a> fn(&'a Adapters, &'a Path, &'a Path) -> BoxFuture<'a, CheckResult>;
-
-const OMP_GATES: [Gate; 5] = [
-    |a, old, new| {
-        Box::pin(async move {
-            let (o, n) = futures::join!((a.tools)(old.to_owned()), (a.tools)(new.to_owned()));
-            pair(GateCheck::ToolSchemas, o, n, |o, n| check_tool_schemas(&o, &n, USED_TOOLS))
-        })
-    },
-    |a, old, new| {
-        Box::pin(async move {
-            let (o, n) = futures::join!((a.session_version)(old.to_owned()), (a.session_version)(new.to_owned()));
-            pair(GateCheck::SessionFormat, o, n, |o, n| check_session_format(o, n, MIGRATIONS))
-        })
-    },
-    |a, _, new| Box::pin(async move { pair(GateCheck::ConfigSchema, Ok(()), (a.config_keys)(new.to_owned()).await, |(), s| check_config_schema(WRITTEN_KEYS, &s)) }),
-    |a, _, new| Box::pin(async move { pair(GateCheck::RpcProtocol, Ok(()), (a.protocol_versions)(new.to_owned()).await, |(), o| check_rpc_protocol(&o, RPC_SUPPORTED)) }),
-    |a, _, new| Box::pin(async move { pair(GateCheck::ContractTests, Ok(()), (a.contract)(new.to_owned()).await, |(), f| check_contract(&f)) }),
-];
-
 pub(crate) async fn run(omp: Option<(&Adapters, &Path)>, new: &Path, review: Option<(Summarize, &str)>) -> Vec<CheckResult> {
-    let probes = futures::future::join_all(omp.into_iter().flat_map(|(a, old)| OMP_GATES.iter().map(move |gate| gate(a, old, new))));
+    let probes = async {
+        let Some((a, old)) = omp else { return Vec::new() };
+        let (old_tools, tools, old_format, format, config, protocols, failures) = futures::join!(
+            (a.tools)(old.to_owned()), (a.tools)(new.to_owned()),
+            (a.session_version)(old.to_owned()), (a.session_version)(new.to_owned()),
+            (a.config_keys)(new.to_owned()), (a.protocol_versions)(new.to_owned()), (a.contract)(new.to_owned()),
+        );
+        vec![
+            pair(GateCheck::ToolSchemas, old_tools, tools, |o, n| check_tool_schemas(&o, &n, USED_TOOLS)),
+            pair(GateCheck::SessionFormat, old_format, format, |o, n| check_session_format(o, n, MIGRATIONS)),
+            pair(GateCheck::ConfigSchema, Ok(()), config, |(), s| check_config_schema(WRITTEN_KEYS, &s)),
+            pair(GateCheck::RpcProtocol, Ok(()), protocols, |(), o| check_rpc_protocol(&o, RPC_SUPPORTED)),
+            pair(GateCheck::ContractTests, Ok(()), failures, |(), f| check_contract(&f)),
+        ]
+    };
     let changelog = async {
         let (summarize, notes) = review?;
         Some(review_changelog(&summarize, notes).await.map_or_else(|e| CheckResult::failed_to_run(GateCheck::Changelog, e), |r| check_changelog(&r)))
@@ -101,14 +95,14 @@ async fn review_changelog(summarize: &Summarize, notes: &str) -> Result<Changelo
 }
 
 fn changelog_chunks(notes: &str, limit: usize) -> Vec<&str> {
-    let mut starts: Vec<usize> = notes.match_indices("\n## ").map(|(at, _)| at + 1).collect();
-    starts.push(notes.len());
-    let (mut chunks, mut from) = (Vec::new(), 0);
-    for (&end, &next) in starts.iter().zip(starts.iter().skip(1)) {
+    let mut chunks = Vec::new();
+    let (mut from, mut end) = (0, 0);
+    for next in notes.match_indices("\n## ").map(|(at, _)| at + 1).chain([notes.len()]) {
         if next - from > limit && end > from {
             chunks.push(&notes[from..end]);
             from = end;
         }
+        end = next;
     }
     if from < notes.len() {
         chunks.push(&notes[from..]);

@@ -11,7 +11,7 @@ use omgui_settings::app::{ConfigStore, UpdateChannel, UpdaterSettings};
 use omgui_updater::model::{InstalledStatus, ProductKind, ProductStatus, SignatureStatus, Verdict};
 use omgui_updater::{APP, ELECTRON_RELEASE_SUPPORTED, Installed, TurnGate, Updater, UpdaterConfig, default_products};
 use semver::Version;
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 use tokio::sync::Mutex;
 
 use crate::runtime::{Lease, exclusive};
@@ -130,69 +130,63 @@ fn controls(product: &ProductStatus) -> (Option<Action>, Option<&'static str>) {
     (action, blocked)
 }
 
+struct Product<'a>(&'a ProductStatus);
+
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Product {
-    id: String,
-    label: String,
-    source: String,
-    current: Option<Version>,
-    installed: String,
-    offered: Option<Version>,
-    newest: Option<Version>,
-    changelog: String,
-    last_check_unix: Option<u64>,
-    staged: Vec<Version>,
-    held: Option<Version>,
-    action: Option<Action>,
-    blocked: Option<&'static str>,
-    gate_report: Option<Report>,
-    error: Option<String>,
+struct Report<'a> {
+    from: &'a Version,
+    to: &'a Version,
+    checks: Vec<Check<'a>>,
 }
 
 #[derive(Serialize)]
-struct Report {
-    from: Version,
-    to: Version,
-    checks: Vec<Check>,
-}
-
-#[derive(Serialize)]
-struct Check {
+struct Check<'a> {
     label: &'static str,
     verdict: Verdict,
-    details: Vec<String>,
+    details: &'a [String],
 }
 
-impl From<ProductStatus> for Product {
-    fn from(p: ProductStatus) -> Self {
-        let (action, blocked) = controls(&p);
-        let installed = match p.installed {
-            InstalledStatus::Unknown => "Version not detected yet".to_owned(),
-            InstalledStatus::Running => "This desktop build".to_owned(),
-            InstalledStatus::Managed(path) => format!("{} (managed)", path.display()),
-            InstalledStatus::System(path) => path.display().to_string(),
-            InstalledStatus::Missing(reason) => reason,
+impl Serialize for Product<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let p = self.0;
+        let (action, blocked) = controls(p);
+        let installed = match &p.installed {
+            InstalledStatus::Unknown => "Version not detected yet".into(),
+            InstalledStatus::Running => "This desktop build".into(),
+            InstalledStatus::Managed(path) => format!("{} (managed)", path.display()).into(),
+            InstalledStatus::System(path) => path.to_string_lossy(),
+            InstalledStatus::Missing(reason) => reason.as_str().into(),
         };
-        Self {
-            id: p.id, label: p.label, source: p.source, installed, current: p.current,
-            offered: p.offer.map(|r| r.version), newest: p.newest, changelog: p.changelog,
-            last_check_unix: p.last_check_unix, staged: p.staged, held: p.held.map(|h| h.version),
-            action, blocked, error: p.error,
-            gate_report: p.report.map(|report| Report {
-                from: report.from, to: report.to,
-                checks: report.checks.into_iter().map(|check| Check {
-                    label: check.check.label(), verdict: check.verdict, details: check.details,
-                }).collect(),
-            }),
-        }
+        let report = p.report.as_ref().map(|report| Report {
+            from: &report.from, to: &report.to,
+            checks: report.checks.iter().map(|check| Check {
+                label: check.check.label(), verdict: check.verdict, details: &check.details,
+            }).collect(),
+        });
+        let mut out = serializer.serialize_struct("Product", 15)?;
+        out.serialize_field("id", &p.id)?;
+        out.serialize_field("label", &p.label)?;
+        out.serialize_field("source", &p.source)?;
+        out.serialize_field("current", &p.current)?;
+        out.serialize_field("installed", &installed)?;
+        out.serialize_field("offered", &p.offer.as_ref().map(|r| &r.version))?;
+        out.serialize_field("newest", &p.newest)?;
+        out.serialize_field("changelog", &p.changelog)?;
+        out.serialize_field("lastCheckUnix", &p.last_check_unix)?;
+        out.serialize_field("staged", &p.staged)?;
+        out.serialize_field("held", &p.held.as_ref().map(|h| &h.version))?;
+        out.serialize_field("action", &action)?;
+        out.serialize_field("blocked", &blocked)?;
+        out.serialize_field("gateReport", &report)?;
+        out.serialize_field("error", &p.error)?;
+        out.end()
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot {
-    products: Vec<Product>,
+struct Snapshot<'a> {
+    products: Vec<Product<'a>>,
     previous_app_version: Option<Version>,
     restored_app_version: Option<Version>,
     channel: UpdateChannel,
@@ -216,7 +210,7 @@ async fn snapshot(current: Arc<Cached>) -> Result<String> {
         serde_json::to_string(&Snapshot {
             previous_app_version,
             restored_app_version,
-            products: overview.products.into_iter().map(Product::from).collect(),
+            products: overview.products.iter().map(Product).collect(),
             channel: current.settings.channel,
             check_interval_secs: current.settings.check_interval_secs.min(2_147_483),
             github_requests_left: overview.github_rate_limit.map(|limit| limit.remaining), warnings,
@@ -263,7 +257,7 @@ pub(crate) async fn updates_set_channel(data_dir: String, channel: String) -> Re
 
 impl Cached {
     fn require_action(&self, id: &str, expected: &str, next: Action) -> Result<&Updater> {
-        let product = self.updater.overview().products.into_iter().find(|p| p.id == id)
+        let product = self.updater.product_status(id)
             .ok_or_else(|| invalid("Unknown update product"))?;
         let (action, blocked) = controls(&product);
         if action != Some(next) || product.offer.as_ref().is_none_or(|r| r.version.to_string() != expected) {

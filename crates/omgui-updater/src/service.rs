@@ -637,6 +637,10 @@ impl Updater {
         Overview { products, github_rate_limit: *self.0.rate_limit.locked() }
     }
 
+    pub fn product_status(&self, id: &str) -> Option<ProductStatus> {
+        self.product(id).ok().map(|p| self.status(p))
+    }
+
     fn status(&self, p: &Product) -> ProductStatus {
         let id = p.id.clone();
         let mut error = self.0.errors.locked().get(&id).cloned();
@@ -664,7 +668,6 @@ impl Updater {
         });
         let changelog = offer.as_ref().map(|o| self.changelog(p, &version, &o.version)).unwrap_or_default();
         let signature = offer.as_ref().and_then(|o| self.0.signatures.locked().get(&(id.clone(), o.version.clone())).cloned());
-        let restart_required = matches!(&p.installed, Installed::Running(running) if active.as_ref().is_some_and(|a| a.current > *running));
         let source = match &p.feed {
             Feed::GitHub { owner, repo } => format!("GitHub {owner}/{repo}"),
             Feed::Npm { package } => format!("npm {package}"),
@@ -682,14 +685,10 @@ impl Updater {
             changelog,
             last_check_unix: state.last_check_unix.get(&id).copied(),
             staged: staged_versions(&self.0.config.root, &id),
-            active,
             report: state.reports.get(&id).cloned(),
             held: state.held.get(&id).cloned(),
             pending_swap: state.pending_swap.get(&id).cloned(),
-            pin: state.pins.get(&id).cloned(),
-            waiting_past: state.waits.get(&id).cloned(),
             signature,
-            restart_required,
             error,
             id,
         }
