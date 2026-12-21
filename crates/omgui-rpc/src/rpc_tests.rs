@@ -31,17 +31,30 @@ fn assert_exit(expected: &Exit, error: RpcError) {
     assert_eq!(cause, expected.cause);
 }
 
+struct WakeFlag(AtomicBool, std::sync::Weak<Core>);
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        assert!(self.1.upgrade().unwrap().state.try_lock().is_ok(), "RPC must release state before waking a caller");
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn replies_wake_callers_outside_the_state_lock() {
+    let (core, _frames) = Core::channel(FRAMING);
+    let mut pending = std::pin::pin!(core.begin_request_as(json!("current"), "test", Json::Null).unwrap());
+    let wake = Arc::new(WakeFlag(AtomicBool::new(false), Arc::downgrade(&core)));
+    let waker = Waker::from(wake.clone());
+    assert!(pending.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+    let inbound = Arc::new(wire::WireCall::default());
+    core.dispatch(br#"{"id":"current","result":"ready"}"#, &inbound).await;
+    assert!(wake.0.load(Ordering::Relaxed));
+    assert_eq!(pending.await.unwrap(), "ready");
+}
+
 #[test]
 fn failed_writes_release_output_before_reporting_exit() {
-    struct WakeFlag(AtomicBool, std::sync::Weak<Core>);
-
-    impl Wake for WakeFlag {
-        fn wake(self: Arc<Self>) {
-            assert!(self.1.upgrade().unwrap().state.try_lock().is_ok(), "exit must release state before waking a caller");
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     let exit = Arc::new(failed_process(1, "test process failed"));
     for sender_present in [false, true] {
         let (core, frames) = Core::channel(FRAMING);

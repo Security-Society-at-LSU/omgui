@@ -288,7 +288,8 @@ impl Core {
         match incoming {
             Incoming::Response { id, result } => {
                 inbound.on_response(&id, &result).await;
-                match self.state.locked().pending.get_mut(&id).and_then(Option::take) {
+                let sender = self.state.locked().pending.get_mut(&id).and_then(Option::take);
+                match sender {
                     Some(tx) => drop(tx.send(Ok(result))),
                     None => tracing::debug!(id, "a response nobody waits for"),
                 }
