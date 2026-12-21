@@ -10,7 +10,7 @@ fn old_edit() -> Value {
 
 #[test]
 fn changelog_chunks_split_between_releases() {
-    let v = |s: &str| Version::parse(s).unwrap();
+    use crate::tests::support::v;
     let text = changelog_text(vec![(&v("1.2.0"), &"c".repeat(40)), (&v("1.0.0"), " aaaa "), (&v("1.1.0"), "bbbb")]);
     assert_eq!(text, format!("## 1.0.0\n\naaaa\n\n## 1.1.0\n\nbbbb\n\n## 1.2.0\n\n{}\n", "c".repeat(40)));
     let chunks = changelog_chunks(&text, 35);

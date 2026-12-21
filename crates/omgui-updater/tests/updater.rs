@@ -1,3 +1,5 @@
+mod support;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -16,11 +18,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const EXT: &str = if cfg!(windows) { ".cmd" } else { "" };
+use support::v;
 
-fn v(s: &str) -> Version {
-    Version::parse(s).unwrap()
-}
+const EXT: &str = if cfg!(windows) { ".cmd" } else { "" };
 
 fn tool(version: &str) -> Vec<u8> {
     if cfg!(windows) { format!("@echo off\r\necho tool {version}\r\n") } else { format!("#!/bin/sh\necho \"tool {version}\"\n") }.into_bytes()
@@ -69,32 +69,30 @@ impl Site {
         (Updater::open(self.config("updates", products)).unwrap(), installed)
     }
 
-    fn release(&self, repo: &str, version: &str, notes: &str, bytes: Vec<u8>, key: &SigningKey) {
-        self.release_named(repo, version, notes, bytes, key, &format!("{repo}-{version}{EXT}"));
+    fn release(&self, repo: &str, version: &str, notes: &str, key: &SigningKey, bundle: Option<&[u8]>) {
+        self.publish(repo, version, notes, key, (EXT, tool(version)), bundle);
     }
 
-    fn release_named(&self, repo: &str, version: &str, notes: &str, bytes: Vec<u8>, key: &SigningKey, name: &str) {
+    fn publish(&self, repo: &str, version: &str, notes: &str, key: &SigningKey, (ext, bytes): (&str, Vec<u8>), bundle: Option<&[u8]>) {
+        let name = format!("{repo}-{version}{ext}");
         let digest = Sha256::digest(&bytes);
-        let url = |file: &str| format!("{}/files/{file}", self.base);
-        let asset = json!({"name": name, "browser_download_url": url(name), "size": bytes.len(), "digest": format!("sha256:{}", hex::encode(digest))});
-        let sig = json!({"name": format!("{name}.sig"), "browser_download_url": url(&format!("{name}.sig"))});
         let mut files = self.files.lock().unwrap();
-        files.insert(format!("/files/{name}.sig"), format!("{}\n", hex::encode(key.sign(&digest).to_bytes())).into_bytes());
-        files.insert(format!("/files/{name}"), bytes);
+        let mut asset = |name: &str, bytes| {
+            files.insert(format!("/files/{name}"), bytes);
+            json!({"name": name, "browser_download_url": format!("{}/files/{name}", self.base)})
+        };
+        let size = bytes.len();
+        let mut artifact = asset(&name, bytes);
+        artifact["size"] = size.into();
+        artifact["digest"] = format!("sha256:{}", hex::encode(digest)).into();
+        let sig = format!("{}\n", hex::encode(key.sign(&digest).to_bytes()));
+        let mut assets = vec![artifact, asset(&format!("{name}.sig"), sig.into_bytes())];
+        if let Some(bundle) = bundle {
+            assets.push(asset(&format!("{name}.sigstore.json"), bundle.to_vec()));
+        }
         let list = files.entry(format!("/repos/acme/{repo}/releases")).or_insert_with(|| b"[]".to_vec());
         let mut releases: Vec<Value> = serde_json::from_slice(list).unwrap();
-        releases.push(json!({"tag_name": format!("v{version}"), "body": notes, "assets": [asset, sig]}));
-        *list = serde_json::to_vec(&releases).unwrap();
-    }
-
-    fn attest(&self, repo: &str, version: &str, bundle: &[u8]) {
-        let name = format!("{repo}-{version}{EXT}.sigstore.json");
-        let mut files = self.files.lock().unwrap();
-        files.insert(format!("/files/{name}"), bundle.to_vec());
-        let list = files.get_mut(&format!("/repos/acme/{repo}/releases")).unwrap();
-        let mut releases: Vec<Value> = serde_json::from_slice(list).unwrap();
-        let assets = releases.last_mut().unwrap()["assets"].as_array_mut().unwrap();
-        assets.push(json!({"name": name, "browser_download_url": format!("{}/files/{name}", self.base)}));
+        releases.push(json!({"tag_name": format!("v{version}"), "body": notes, "assets": assets}));
         *list = serde_json::to_vec(&releases).unwrap();
     }
 }
@@ -123,35 +121,28 @@ fn adapters(reply: Arc<Mutex<String>>) -> Adapters {
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 fn electron_archive(version: &str) -> Vec<u8> {
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-    let mut add = |name: &str, data: &[u8], mode| {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(mode);
-        header.set_size(data.len() as u64);
-        header.set_cksum();
-        tar.append_data(&mut header, name, data).unwrap();
-    };
-    for name in ["omgui", "omgui-bridge", "omgui-netd", "omgui-sandbox-stub"] {
-        add(&format!("{name}{}", std::env::consts::EXE_SUFFIX), b"fixture", 0o755);
-    }
-    #[cfg(target_os = "linux")]
-    for name in ["chrome-sandbox", "chrome_crashpad_handler"] {
-        add(name, b"fixture", 0o755);
-    }
-    #[cfg(windows)]
-    add("chrome_elf.dll", b"fixture", 0o644);
-    for name in [
-        "icudtl.dat", "resources.pak", "locales/en-US.pak",
-        "resources/app/dist/main.cjs", "resources/app/dist/preload.cjs", "resources/app/dist/renderer/index.html",
-        "resources/app/dist/renderer/index.js", "resources/app/native/omgui_app.node",
-        "resources/app/dist/web/index.html", "resources/app/dist/web/index.js", "resources/app/dist/web/index.css",
-        "resources/app/dist/web/manifest.webmanifest", "resources/app/dist/web/icon-192.png", "resources/app/dist/web/icon-512.png",
-    ] {
-        add(name, b"fixture", 0o644);
-    }
-    let manifest = json!({"version": version, "main": "dist/main.cjs"}).to_string();
-    add("resources/app/package.json", manifest.as_bytes(), 0o644);
-    tar.into_inner().unwrap().finish().unwrap()
+    support::archive(|add| {
+        for name in ["omgui", "omgui-bridge", "omgui-netd", "omgui-sandbox-stub"] {
+            add(&format!("{name}{}", std::env::consts::EXE_SUFFIX), b"fixture", 0o755);
+        }
+        #[cfg(target_os = "linux")]
+        for name in ["chrome-sandbox", "chrome_crashpad_handler"] {
+            add(name, b"fixture", 0o755);
+        }
+        #[cfg(windows)]
+        add("chrome_elf.dll", b"fixture", 0o644);
+        for name in [
+            "icudtl.dat", "resources.pak", "locales/en-US.pak",
+            "resources/app/dist/main.cjs", "resources/app/dist/preload.cjs", "resources/app/dist/renderer/index.html",
+            "resources/app/dist/renderer/index.js", "resources/app/native/omgui_app.node",
+            "resources/app/dist/web/index.html", "resources/app/dist/web/index.js", "resources/app/dist/web/index.css",
+            "resources/app/dist/web/manifest.webmanifest", "resources/app/dist/web/icon-192.png", "resources/app/dist/web/icon-512.png",
+        ] {
+            add(name, b"fixture", 0o644);
+        }
+        let manifest = json!({"version": version, "main": "dist/main.cjs"}).to_string();
+        add("resources/app/package.json", manifest.as_bytes(), 0o644);
+    })
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
@@ -161,7 +152,7 @@ async fn electron_update_authenticates_stages_and_hands_off_without_replacing_th
     let config = updater.config();
     let stranger = SigningKey::from_bytes(&[9; 32]);
     for (version, key, expected) in [("2.0.0", &stranger, Errc::PermissionDenied), ("3.0.0", &site.key, Errc::Corrupt)] {
-        site.release_named("app", version, "", electron_archive("2.0.0"), key, &format!("app-{version}.tar.gz"));
+        site.publish("app", version, "", key, (".tar.gz", electron_archive("2.0.0")), None);
         updater.check("app").await.unwrap();
         assert_eq!(updater.stage_electron_app(&v(version)).await.unwrap_err().code, expected);
     }
@@ -199,7 +190,7 @@ async fn electron_fixture(store: &str) -> (Site, Updater) {
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 async fn stage_electron(site: &Site, updater: &Updater, version: &str) -> Version {
-    site.release_named("app", version, "", electron_archive(version), &site.key, &format!("app-{version}.tar.gz"));
+    site.publish("app", version, "", &site.key, (".tar.gz", electron_archive(version)), None);
     updater.check("app").await.unwrap();
     updater.stage_electron_app(&v(version)).await.unwrap()
 }
@@ -237,15 +228,18 @@ async fn check_damaged_install(config: &UpdaterConfig, refused: impl AsyncFn(Err
     let staged = config.root.join("versions/app/2.0.0");
     let payload = staged.join("payload");
     let exe = payload.join(format!("omgui{}", std::env::consts::EXE_SUFFIX));
-    let rewritten = vec![b'f'; std::fs::metadata(&exe).unwrap().len() as usize];
-    for (path, replacement, what) in [
+    let archive = staged.join("artifact/app-2.0.0.tar.gz");
+    type Rewrite = fn(&[u8]) -> Vec<u8>;
+    let cases: [(PathBuf, Option<Rewrite>, &str); 4] = [
         (payload.join("resources/app/package.json"), None, "a missing manifest file"),
-        (payload.join("resources/app/native/omgui_app.node"), Some(b"tampered addon".as_slice()), "a rewritten addon"),
-        (exe, Some(rewritten.as_slice()), "a rewritten executable"),
-    ] {
+        (payload.join("resources/app/native/omgui_app.node"), Some(|_| b"tampered addon".to_vec()), "a rewritten addon"),
+        (exe, Some(|data| vec![b'f'; data.len()]), "a rewritten executable"),
+        (archive, Some(|data| [data, &[0]].concat()), "a changed archive"),
+    ];
+    for (path, rewrite, what) in cases {
         let saved = std::fs::read(&path).unwrap();
-        match replacement {
-            Some(data) => std::fs::write(&path, data).unwrap(),
+        match rewrite {
+            Some(rewrite) => std::fs::write(&path, rewrite(&saved)).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
         }
         refused(Errc::Corrupt, what).await;
@@ -258,14 +252,6 @@ async fn check_damaged_install(config: &UpdaterConfig, refused: impl AsyncFn(Err
     std::fs::remove_file(&extra).unwrap();
 
     check_damaged_proof(&staged.join("artifact/app-2.0.0.tar.gz.sig"), &refused).await;
-
-    let archive = staged.join("artifact").join("app-2.0.0.tar.gz");
-    let saved = std::fs::read(&archive).unwrap();
-    let mut altered = saved.clone();
-    altered.push(0);
-    std::fs::write(&archive, &altered).unwrap();
-    refused(Errc::Corrupt, "a changed archive").await;
-    std::fs::write(&archive, &saved).unwrap();
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
@@ -431,7 +417,7 @@ async fn check_stage_gate_swap_rollback() {
     let status = |i: usize| updater.overview().products.swap_remove(i);
     let turns = TurnGate::default();
 
-    site.release("tool", "1.1.0", "- `--fast` removed", tool("1.1.0"), &site.key);
+    site.release("tool", "1.1.0", "- `--fast` removed", &site.key, None);
     updater.detect().await;
     assert_eq!(updater.check("tool").await.unwrap().map(|r| r.version), Some(v("1.1.0")));
     assert!(updater.check("tool").await.unwrap().is_some(), "a 304 keeps the cached offer");
@@ -453,20 +439,20 @@ async fn check_stage_gate_swap_rollback() {
     assert_eq!((status(0).current, status(0).installed), (Some(v("1.1.0")), InstalledStatus::Managed(managed)));
 
     *reply.lock().unwrap() = r#"{"breaking": [], "removed": []}"#.to_owned();
-    site.release("tool", "1.2.0", "- faster", tool("1.2.0"), &site.key);
+    site.release("tool", "1.2.0", "- faster", &site.key, None);
     stage(&updater, "tool").await;
     assert_eq!(updater.gate("tool").await.unwrap().checks.iter().map(|c| c.verdict).collect::<Vec<_>>(), [Verdict::Pass]);
     assert_eq!(updater.swap("tool", &turns).await.unwrap(), SwapOutcome::Swapped { from: Some(v("1.1.0")), to: v("1.2.0") });
     assert_eq!(updater.rollback("tool", &turns).await.unwrap(), SwapOutcome::Swapped { from: Some(v("1.2.0")), to: v("1.1.0") });
 
-    site.release("app", "0.2.0", "- faster", tool("0.2.0"), &stranger);
+    site.release("app", "0.2.0", "- faster", &stranger, None);
     stage(&updater, "app").await;
     assert!(matches!(status(1).signature, Some(SignatureStatus::Rejected(_))));
     assert!(updater.gate("app").await.unwrap().checks.is_empty(), "app updates rely on signatures");
     assert_eq!(updater.swap("app", &turns).await.unwrap_err().code, Errc::PermissionDenied);
 
-    site.release("app", "0.3.0", "- attested elsewhere", tool("0.3.0"), &stranger);
-    site.attest("app", "0.3.0", include_bytes!("fixtures/uv-provenance.sigstore.json"));
+    let proof = include_bytes!("fixtures/uv-provenance.sigstore.json");
+    site.release("app", "0.3.0", "- attested elsewhere", &stranger, Some(proof));
     let mut attested = config.clone();
     attested.products[1].attesters = vec![Attester::github_workflow("astral-sh/uv", "release.yml", "refs/heads/main")];
     let updater = Updater::open(attested).unwrap();
@@ -476,8 +462,7 @@ async fn check_stage_gate_swap_rollback() {
     updater.gate("app").await.unwrap();
     assert_eq!(updater.swap("app", &turns).await.unwrap_err().code, Errc::PermissionDenied, "an attestation for another artifact");
 
-    site.release("app", "0.4.0", "- signed too", tool("0.4.0"), &site.key);
-    site.attest("app", "0.4.0", include_bytes!("fixtures/uv-provenance.sigstore.json"));
+    site.release("app", "0.4.0", "- signed too", &site.key, Some(proof));
     stage(&updater, "app").await;
     assert_eq!(updater.overview().products.swap_remove(1).signature, Some(SignatureStatus::Signed), "a trusted key still vouches");
 
@@ -489,15 +474,13 @@ async fn check_stage_gate_swap_rollback() {
 #[test]
 fn catalog_maps_installations_to_harness_ids() {
     let products = omgui_updater::default_products(v("1.0.0"));
-    let id = |product| products.iter().find(|p| p.id == product).unwrap().harness_id();
-    assert_eq!(id("claude"), Some("claude-code"));
-    assert_eq!(id("omp"), Some("omp"));
-    assert_eq!(id("app"), None);
-    assert_eq!(id("agy"), Some("antigravity"));
-    let attesters = |product| &products.iter().find(|p| p.id == product).unwrap().attesters;
-    let nightly = omgui_updater::attest::Attester::github_repository(omgui_updater::attest::OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main");
-    assert_eq!(attesters("app").as_slice(), [nightly]);
-    assert!(attesters("omp").is_empty() && attesters("claude").is_empty());
+    let product = |id: &str| products.iter().find(|p| p.id == id).unwrap();
+    for (id, harness) in [("claude", Some("claude-code")), ("omp", Some("omp")), ("app", None), ("agy", Some("antigravity"))] {
+        assert_eq!(product(id).harness_id(), harness, "{id}");
+    }
+    let nightly = Attester::github_repository(omgui_updater::attest::OMGUI_REPOSITORY_ID, "nightly.yml", "refs/heads/main");
+    assert_eq!(product("app").attesters, [nightly]);
+    assert!(product("omp").attesters.is_empty() && product("claude").attesters.is_empty());
 }
 
 #[tokio::test]
@@ -506,12 +489,7 @@ async fn manifest_updates_stage_and_activate_the_platform_executable() {
     let manifest_url = format!("{}/manifest.json", site.base);
     let version = v("1.5.25");
     let bytes = b"Antigravity fixture";
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-    let mut header = tar::Header::new_gnu();
-    header.set_mode(0o755);
-    header.set_size(bytes.len() as u64);
-    tar.append_data(&mut header, "antigravity", bytes.as_slice()).unwrap();
-    let archive = tar.into_inner().unwrap().finish().unwrap();
+    let archive = support::archive(|add| add("antigravity", bytes, 0o755));
 
     for (name, executable, payload) in [("cli_linux_x64.tar.gz", Some("antigravity"), archive.as_slice()), ("cli_windows_x64.exe", None, bytes.as_slice())] {
         let mut agy = omgui_updater::default_products(v("1.0.0")).into_iter().find(|p| p.id == "agy").unwrap();
@@ -547,7 +525,7 @@ async fn manifest_updates_stage_and_activate_the_platform_executable() {
 async fn launches_wait_only_for_their_own_product_and_resolve_the_activated_executable() {
     let site = Site::serve().await;
     let (updater, _) = site.managed("managed", &["other"]);
-    site.release("managed", "1.1.0", "", tool("1.1.0"), &site.key);
+    site.release("managed", "1.1.0", "", &site.key, None);
     updater.detect().await;
     stage(&updater, "managed").await;
     updater.gate("managed").await.unwrap();
@@ -596,7 +574,7 @@ while IFS= read -r line; do
 done
 "#;
     for version in ["1.1.0", "1.2.0"] {
-        site.release("claude", version, "", script.replace("TEST_VERSION", version).into_bytes(), &site.key);
+        site.publish("claude", version, "", &site.key, (EXT, script.replace("TEST_VERSION", version).into_bytes()), None);
         stage(&updater, "claude").await;
         updater.gate("claude").await.unwrap();
         if version == "1.1.0" {

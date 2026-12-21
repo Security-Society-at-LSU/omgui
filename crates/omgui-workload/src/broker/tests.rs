@@ -98,10 +98,10 @@ async fn unhealthy_idle_is_replaced_but_active_users_drain_first() {
     drop(first);
     let active = pool.acquire(1, start, healthy).await.unwrap();
     assert!(old.upgrade().is_none());
-    active.store(false, Ordering::Relaxed);
-    assert_eq!(pool.acquire(1, start, healthy).await.err().unwrap().code, Errc::Busy);
-    active.store(true, Ordering::Relaxed);
-    assert_eq!(pool.acquire(1, start, healthy).await.err().unwrap().code, Errc::Busy);
+    for health in [false, true] {
+        active.store(health, Ordering::Relaxed);
+        assert_eq!(pool.acquire(1, start, healthy).await.err().unwrap().code, Errc::Busy);
+    }
     drop(active);
     assert_eq!(pool.status()["allocated"], 0);
     let broken = pool.acquire(1, || async { Ok(Arc::new(AtomicBool::new(false))) }, healthy).await;

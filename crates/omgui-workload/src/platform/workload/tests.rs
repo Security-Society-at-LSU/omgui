@@ -15,16 +15,6 @@ impl Manager {
     }
 }
 
-#[track_caller]
-fn eventually(mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        if check() { return; }
-        assert!(Instant::now() < deadline, "workload state did not settle");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn confirmed_terminal_does_not_count_as_a_pending_task() {
     let temp = tempfile::tempdir().unwrap();
@@ -119,11 +109,17 @@ fn enrollment_can_reuse_a_command_without_advancing_the_file_offset() {
     assert!(command.spawn().is_err());
 }
 
-#[test]
-fn keeper_timeout_kills_and_reaps_an_incomplete_handshake() {
-    let child = Command::new("/bin/sh").args(["-c", "printf incomplete; exec sleep 20"])
+fn keeper(script: &str, work: Option<&Path>) -> (PathBuf, Child) {
+    let child = Command::new("/bin/sh")
+        .args(["-c", script, "keeper"]).args(work)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let process = PathBuf::from(format!("/proc/{}", child.id()));
+    (process, child)
+}
+
+#[test]
+fn keeper_timeout_kills_and_reaps_an_incomplete_handshake() {
+    let (process, child) = keeper("printf incomplete; exec sleep 20", None);
     let started = Instant::now();
     let error = start_keeper(child, "omgui-work-test.scope".into(), Duration::from_millis(50)).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -133,9 +129,7 @@ fn keeper_timeout_kills_and_reaps_an_incomplete_handshake() {
 
 #[test]
 fn keeper_rejects_and_reaps_an_invalid_handshake() {
-    let child = Command::new("/bin/sh").args(["-c", "printf '/invalid\\n'; exec sleep 20"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let process = PathBuf::from(format!("/proc/{}", child.id()));
+    let (process, child) = keeper("printf '/invalid\\n'; exec sleep 20", None);
     assert!(start_keeper(child, "omgui-work-test.scope".into(), Duration::from_secs(2)).is_err());
     assert!(!process.exists());
 }
@@ -144,12 +138,13 @@ fn keeper_rejects_and_reaps_an_invalid_handshake() {
 fn keeper_reaps_after_its_input_closes() {
     let scope = "omgui-work-123-0123456789abcdef.scope";
     let expected = Path::new(CGROUP).join(scope).join("work");
-    let child = Command::new("/bin/sh")
-        .args(["-c", "printf '%s\\n' \"$1\"; read -r shutdown || :", "keeper"])
-        .arg(&expected).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let process = PathBuf::from(format!("/proc/{}", child.id()));
+    let (process, child) = keeper("printf '%s\\n' \"$1\"; read -r shutdown || :", Some(&expected));
     let (root, stdin) = start_keeper(child, scope.into(), Duration::from_secs(2)).unwrap();
     assert_eq!(root, expected);
     drop(stdin);
-    eventually(|| !process.exists());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while process.exists() {
+        assert!(Instant::now() < deadline, "keeper was not reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

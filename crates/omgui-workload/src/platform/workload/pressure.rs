@@ -441,6 +441,10 @@ pub(super) mod sampler {
             }
         }
 
+        fn omgui(host: PressureReadings, cgroup: PressureReadings) -> PressureSignals {
+            PressureSignals { host, cgroup, cgroup_scope: Some(PressureScope::Omgui) }
+        }
+
         fn at(machine: &mut Machine, second: u64, signals: PressureSignals) -> PressureState {
             machine.update(Duration::from_secs(second), 1_000 * second, signals, false);
             machine.status.state
@@ -456,10 +460,7 @@ pub(super) mod sampler {
         #[test]
         fn insufficient_launch_room_holds_before_stalls_and_waits_for_stable_recovery() {
             let mut machine = Machine::new(true);
-            let signals = PressureSignals {
-                cgroup: readings(0.0, 0.0, 20.0), cgroup_scope: Some(PressureScope::Omgui),
-                ..PressureSignals::default()
-            };
+            let signals = omgui(Default::default(), readings(0.0, 0.0, 20.0));
             machine.update(Duration::ZERO, 0, signals, true);
             assert_eq!(machine.status.state, Hold);
             assert_eq!(machine.status.last_transition.unwrap().reason, PressureReason::LowMemoryHeadroom);
@@ -487,11 +488,7 @@ pub(super) mod sampler {
         #[test]
         fn cannot_combine_host_headroom_with_cgroup_stalls() {
             let mut machine = Machine::new(true);
-            let signals = PressureSignals {
-                host: readings(0.0, 0.0, 3.0),
-                cgroup: readings(5.0, 2.0, 30.0),
-                cgroup_scope: Some(PressureScope::Omgui),
-            };
+            let signals = omgui(readings(0.0, 0.0, 3.0), readings(5.0, 2.0, 30.0));
             during(&mut machine, 0..10, signals, Normal);
             during(&mut machine, 10..=40, signals, Watch);
         }
@@ -532,7 +529,7 @@ pub(super) mod sampler {
             let mut machine = Machine::new(true);
             let bad = readings(2.0, 2.0, 3.0);
             let good = readings(0.0, 0.0, 30.0);
-            let mut signals = PressureSignals { host: bad, cgroup: bad, cgroup_scope: Some(PressureScope::Omgui) };
+            let mut signals = omgui(bad, bad);
             during(&mut machine, 0..10, signals, Normal);
             assert_eq!(at(&mut machine, 10, signals), Hold);
             signals.host = good;
@@ -547,16 +544,12 @@ pub(super) mod sampler {
         fn sustained_workload_reclaim_holds_without_kernel_oom_or_hard_limit_shortage() {
             for (memory, swap) in [(1_384, 0), (1_200, 215)] {
                 let mut machine = Machine::new(true);
-                let mut signals = PressureSignals {
-                    cgroup: PressureReadings {
-                        memory_current_bytes: Some(memory), memory_high_bytes: Some(1_384),
-                        swap_current_bytes: Some(swap), swap_max_bytes: Some(216),
-                        memory_high_events: Some(30_000), oom_kill_count: Some(0),
-                        ..readings(55.0, 12.0, 20.0)
-                    },
-                    cgroup_scope: Some(PressureScope::Omgui),
-                    host: readings(0.0, 0.0, 40.0),
-                };
+                let mut signals = omgui(readings(0.0, 0.0, 40.0), PressureReadings {
+                    memory_current_bytes: Some(memory), memory_high_bytes: Some(1_384),
+                    swap_current_bytes: Some(swap), swap_max_bytes: Some(216),
+                    memory_high_events: Some(30_000), oom_kill_count: Some(0),
+                    ..readings(55.0, 12.0, 20.0)
+                });
                 for t in 0..=12 {
                     assert_ne!(at(&mut machine, t, signals), Hold);
                 }
@@ -580,15 +573,11 @@ pub(super) mod sampler {
         #[test]
         fn reclaim_cannot_bridge_counter_resets_missing_samples_or_other_cgroups() {
             let mut machine = Machine::new(true);
-            let mut signals = PressureSignals {
-                cgroup: PressureReadings {
-                    memory_current_bytes: Some(950), memory_high_bytes: Some(1_000),
-                    swap_current_bytes: Some(0), swap_max_bytes: Some(0), oom_kill_count: Some(0),
-                    ..readings(6.0, 2.0, 20.0)
-                },
-                cgroup_scope: Some(PressureScope::Omgui),
-                ..PressureSignals::default()
-            };
+            let mut signals = omgui(Default::default(), PressureReadings {
+                memory_current_bytes: Some(950), memory_high_bytes: Some(1_000),
+                swap_current_bytes: Some(0), swap_max_bytes: Some(0), oom_kill_count: Some(0),
+                ..readings(6.0, 2.0, 20.0)
+            });
             for (first, last, counter) in [(0, 9, 1_000), (10, 19, 0), (21, 30, 5_000), (35, 44, 6_000)] {
                 for t in first..=last {
                     signals.cgroup.memory_high_events = Some(counter + t - first);
@@ -629,19 +618,14 @@ pub(super) mod sampler {
             assert_eq!(change.observed.cgroup.oom_kill_delta, Some(1));
             during(&mut machine, 6..=40, managed(None), Hold);
             during(&mut machine, 41..=70, managed(Some(2)), Hold);
-            assert_eq!(at(&mut machine, 71, managed(Some(3))), Hold);
-            during(&mut machine, 72..=101, managed(Some(3)), Hold);
+            during(&mut machine, 71..=101, managed(Some(3)), Hold);
             assert_eq!(at(&mut machine, 102, managed(Some(3))), Watch);
         }
 
         #[test]
         fn managed_oom_takes_precedence_over_simultaneous_host_pressure() {
             let mut machine = Machine::new(true);
-            let mut signals = PressureSignals {
-                host: readings(6.0, 2.0, 3.0),
-                cgroup: PressureReadings { oom_kill_count: Some(1), ..Default::default() },
-                cgroup_scope: Some(PressureScope::Omgui),
-            };
+            let mut signals = omgui(readings(6.0, 2.0, 3.0), PressureReadings { oom_kill_count: Some(1), ..Default::default() });
             during(&mut machine, 0..10, signals, Normal);
             signals.cgroup.oom_kill_count = Some(2);
             assert_eq!(at(&mut machine, 10, signals), Hold);
@@ -659,8 +643,7 @@ pub(super) mod sampler {
             assert_eq!(unavailable["sample_seq"], 1);
             let hot = PressureSignals { host: readings(5.0, 2.0, 4.0), ..PressureSignals::default() };
             assert_eq!(at(&mut machine, 1, hot), Normal);
-            assert_eq!(at(&mut machine, 20, hot), Normal);
-            during(&mut machine, 21..=29, hot, Normal);
+            during(&mut machine, 20..=29, hot, Normal);
             assert_eq!(at(&mut machine, 30, hot), Hold);
         }
 

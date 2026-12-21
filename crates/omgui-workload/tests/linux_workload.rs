@@ -23,9 +23,9 @@ fn worker(script: &str) -> (Child, String) {
     let ready = BufReader::new(child.stdout.take().unwrap()).lines().next().unwrap().unwrap();
     (child, ready.trim().to_owned())
 }
-fn release(child: &mut Child) {
+fn release(child: &mut Child) -> std::process::ExitStatus {
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    assert!(child.wait().unwrap().success());
+    child.wait().unwrap()
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn pid_storm_is_contained_while_sibling_can_start() {
     );
     assert_eq!(hit.usage.tasks, 32);
     assert_ne!(omgui_workload::pressure_status().state, PressureState::Hold);
-    release(&mut burst);
+    assert!(release(&mut burst).success());
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn healthy_high_task_workloads_admitted() {
     );
     assert_eq!((snap.groups.len(), snap.total.tasks, holds), (10, 790, 0));
     for mut child in workers {
-        release(&mut child);
+        assert!(release(&mut child).success());
     }
 }
 
@@ -90,19 +90,13 @@ fn wait_for(state: PressureState, timeout: Duration) {
     let start = Instant::now();
     loop {
         let reading = omgui_workload::pressure_status();
-        if reading.state == state {
-            println!(
-                "after {:.1}s {}",
-                start.elapsed().as_secs_f64(),
-                serde_json::to_string(&reading).unwrap()
-            );
+        let elapsed = start.elapsed();
+        if reading.state == state || elapsed >= timeout {
+            let report = serde_json::to_string(&reading).unwrap();
+            assert_eq!(reading.state, state, "timed out waiting for {state:?}: {report}");
+            println!("after {:.1}s {report}", elapsed.as_secs_f64());
             return;
         }
-        assert!(
-            start.elapsed() < timeout,
-            "timed out waiting for {state:?}: {}",
-            serde_json::to_string(&reading).unwrap()
-        );
         thread::sleep(Duration::from_millis(200));
     }
 }
@@ -143,7 +137,7 @@ fn hold_refuses_new_work_and_preserves_running_process_and_sample() {
     assert_eq!(fs::read(omgui_workload::launch_marker().unwrap()).unwrap(), b"H");
     assert_eq!(omgui_workload::snapshot().total.oom_kills, 0);
     for exited in [false, true] {
-        if exited { release(&mut active); }
+        if exited { assert!(release(&mut active).success()); }
         let start = Instant::now();
         loop {
             if let Some(sample) = omgui_workload::recent_memory().iter().find(|row| row.group_id == id && row.exited == exited) {
@@ -168,8 +162,7 @@ fn bounded_memory_contention_and_recovery() {
     );
     assert_eq!(phase, "ready");
     wait_for(PressureState::Hold, Duration::from_secs(5));
-    fill.stdin.take().unwrap().write_all(b"go\n").unwrap();
-    assert!(!fill.wait().unwrap().success());
+    assert!(!release(&mut fill).success());
     assert!(omgui_workload::snapshot().total.oom_kills > 0);
     wait_for(PressureState::Hold, Duration::from_secs(6));
     fs::write(root.join("memory.max"), limits.memory_max.to_string()).unwrap();
