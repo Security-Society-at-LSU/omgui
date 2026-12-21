@@ -1,4 +1,5 @@
-import {createSubscriptions} from '../../../ui/subscriptions';
+import {TOOLS_REFRESH_MS} from '../shared/tools';
+import {createSubscriptions, pollVisible} from '../../../ui/subscriptions';
 import {TileTabs} from '../../../ui/TileTabs';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
@@ -18,12 +19,11 @@ import {
   type SandboxSnapshot, type ServerAction, type ServerForm, type ServerRow, type ToolId, type ToolRow,
   type ToolsSnapshot,
 } from '../shared/api';
-import {TOOLS_REFRESH_MS} from '../shared/tools';
 import {
   CATALOG_PAGE, COLLAPSE_AT, COMPONENT_KINDS, NO_FILTERS, NO_OMP_MARKETPLACES, PREVIEW, addAllowedPath, actionFor,
   availabilityLabel, availabilityTone, choosesScope, detailKey, hit, hostSummary, hostTarget,
   installedLabel, narrowing, peerMatrix, pluginFacts, shownPlugins, sandboxEmptyText, sandboxRunSummary, serverStatus, serverToolState,
-  shownGroups, shownServers, toolGroups, toolHarness, utc, type PluginFilters, type Tone, type ToolHarness, type ToolsSection,
+  createToolsFeed, shownGroups, shownServers, toolGroups, toolHarness, utc, type PluginFilters, type Tone, type ToolHarness, type ToolsSection,
 } from './toolsModel';
 import './tools.css';
 
@@ -119,32 +119,7 @@ function ProviderDetails({details}: {details: ProviderStatus[]}) {
   </li>)}</ul>;
 }
 
-type RefreshBatch = Map<string, Promise<[ToolsSnapshot, HostPrompt[]]>>;
-const toolsViews = new Set<(batch: RefreshBatch) => Promise<void>>();
-
-function watchTools(load: (quiet: boolean) => Promise<void>, initial = true) {
-  let timer: number | undefined;
-  let generation = 0;
-  async function refresh(quiet: boolean) {
-    const current = ++generation;
-    window.clearTimeout(timer);
-    if (document.hidden) return;
-    await load(quiet);
-    if (current === generation && !document.hidden) schedule();
-  }
-  const schedule = () => { timer = window.setTimeout(() => void refresh(true), TOOLS_REFRESH_MS); };
-  const reload = () => void refresh(false);
-  window.addEventListener('focus', reload);
-  document.addEventListener('visibilitychange', reload);
-  if (initial) reload();
-  else schedule();
-  return () => {
-    generation++;
-    window.clearTimeout(timer);
-    window.removeEventListener('focus', reload);
-    document.removeEventListener('visibilitychange', reload);
-  };
-}
+const toolsFeed = createToolsFeed(client);
 
 function useToolChange() {
   const [error, setError] = useState<string>();
@@ -157,9 +132,7 @@ function useToolChange() {
 
   function change(commit: () => Promise<void | 'unchanged'>) {
     return run(async () => {
-      if (await commit() === 'unchanged' || !toolsViews.size) return;
-      const batch: RefreshBatch = new Map();
-      await Promise.all(Array.from(toolsViews, refresh => refresh(batch)));
+      if (await commit() !== 'unchanged') await toolsFeed.refresh(true);
     });
   }
   return {busy, error, notice, setError, setNotice, run, report, change};
@@ -188,7 +161,7 @@ function ToolRows({tools, server, onToggle, busy}: ToolControls & {tools: ToolRo
 
 let sandboxState: Load<SandboxSnapshot> = {};
 let sandboxPending: Promise<void> | undefined;
-const sandbox = createSubscriptions(() => watchTools(() => fetchSandbox('poll').catch(() => {}), false));
+const sandbox = createSubscriptions(() => pollVisible(document, TOOLS_REFRESH_MS, () => fetchSandbox('poll').catch(() => {}), false));
 
 function publishSandbox(next: Load<SandboxSnapshot>) {
   sandboxState = next;
@@ -1098,43 +1071,16 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
   const [snapshot, setSnapshot] = useState<Load<ToolsSnapshot> & {harness?: string | null}>({});
   const [prompts, setPrompts] = useState<HostPrompt[]>([]);
   const {busy, error, change} = useToolChange();
-  const request = useRef(0);
-
-  const load = useCallback(async (quiet: boolean, batch?: RefreshBatch) => {
-    const current = ++request.current;
-    try {
-      const key = `${harness}:${project}`;
-      let read = batch?.get(key);
-      if (!read) {
-        read = Promise.all([client().toolsSnapshot(project, harness), client().toolsHostPrompts()]);
-        batch?.set(key, read);
-      }
-      const [next, waiting] = await read;
-      if (current === request.current) {
-        setSnapshot({value: next, harness});
-        setPrompts(waiting);
-      }
-    } catch (cause) {
-      if (current !== request.current) return;
-      setSnapshot(previous => quiet && previous.value?.project === project && previous.harness === harness
-        ? previous : {...previous, error: String(cause)});
-    }
-  }, [project, harness]);
-
   useEffect(() => {
     setSnapshot({});
   }, [project]);
 
-  useEffect(() => {
-    const refresh = (batch: RefreshBatch) => load(true, batch);
-    toolsViews.add(refresh);
-    const stop = watchTools(load);
-    return () => {
-      stop();
-      toolsViews.delete(refresh);
-      request.current++;
-    };
-  }, [detached, load]);
+  useEffect(() => toolsFeed.subscribe(project, harness, (value, waiting) => {
+    setSnapshot({value, harness});
+    setPrompts(waiting);
+  }, error => {
+    setSnapshot(previous => ({...previous, error}));
+  }), [detached, project, harness]);
 
   function toggle(tools: ToolId[], enabled: boolean) {
     void change(() => client().toolsSetEnabled(project, tools, enabled));
@@ -1145,7 +1091,7 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
     <Heading level={2}>Tools &amp; MCP</Heading>
     <Supporting>Built in tools, MCP servers and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Supporting>
     {snapshot.error ? <Alert>{snapshot.error}</Alert> : <p role="status">Loading…</p>}
-    {snapshot.error && <ToolButton variant="secondary" label="Retry" onClick={() => void load(false)} />}
+    {snapshot.error && <ToolButton variant="secondary" label="Retry" onClick={() => void toolsFeed.refresh()} />}
     {hostPrompts}
   </>;
 
@@ -1154,7 +1100,7 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
   return <Grid className="tools-panel" data-tool-harness={target?.id ?? ''}>
     <HStack as="header" className="tools-card-head" gap={2} align="center" justify="between" wrap="wrap">
       <Heading level={2}>Tools &amp; MCP</Heading>
-      {section !== 'plugins' && <ToolButton label="Refresh" isDisabled={busy} onClick={() => void load(false)} />}
+      {section !== 'plugins' && <ToolButton label="Refresh" isDisabled={busy} onClick={() => void toolsFeed.refresh()} />}
     </HStack>
     <TileTabs label="Tools sections" value={section} onChange={setSection}
       options={SECTIONS.map(([value, label]) => ({value, label}))} />

@@ -1,3 +1,4 @@
+import {pollVisible} from '../../../ui/subscriptions';
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -221,30 +222,10 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
     }
   }, [backend]);
 
+  const root = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (!isVisible) return;
-    let disposed = false;
-    let timer: number | undefined;
-
-    async function poll(force = false) {
-      if (disposed || document.hidden) return;
-      window.clearTimeout(timer);
-      await refresh(force);
-      if (disposed || document.hidden) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(poll, PROCESS_MANAGER_REFRESH_MS);
-    }
-
-    const refetchNow = () => void poll(true);
-    refetchNow();
-    window.addEventListener('focus', refetchNow);
-    document.addEventListener('visibilitychange', refetchNow);
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      window.removeEventListener('focus', refetchNow);
-      document.removeEventListener('visibilitychange', refetchNow);
-    };
+    if (!isVisible || !root.current) return;
+    return pollVisible(root.current.ownerDocument, PROCESS_MANAGER_REFRESH_MS, quiet => refresh(!quiet));
   }, [isVisible, isDetached, refresh]);
 
   async function runControl(control: Control) {
@@ -306,7 +287,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
   }
 
   return (
-    <VStack
+    <VStack ref={root}
       as="section"
       className="process-manager-tile"
       aria-label="Process Manager"

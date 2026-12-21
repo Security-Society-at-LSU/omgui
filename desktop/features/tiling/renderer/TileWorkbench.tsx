@@ -176,6 +176,25 @@ type Arrangement = SplitZone | 'add' | 'move' | 'replace' | 'swap' | 'restore';
 type MenuMode = Arrangement | 'quickAdd' | null;
 type MenuRenderer = (mode: MenuMode, navigate: (mode: Arrangement | null) => void, dismiss: () => void) => ReactNode;
 
+function PaneTabs({pane, label, children}: {pane: Pane; label: string; children: ReactNode}) {
+  const ref = useCallback((list: HTMLElement | null) => {
+    if (!list) return;
+    return observeResize(list, () => {
+      if (list.scrollWidth <= list.clientWidth) return;
+      const group = list.querySelector<HTMLElement>('[data-tab="' + CSS.escape(pane.active) + '"]');
+      if (!group) return;
+      const {left, right} = group.getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      if (left < bounds.left || right > bounds.right) list.scrollLeft += left - bounds.left - Math.max(0, (bounds.width - group.offsetWidth) / 2);
+    });
+  }, [pane]);
+  return <section ref={ref} className="tile-tabs" role="tablist" aria-label={label} onWheel={event => {
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.currentTarget.scrollWidth > event.currentTarget.clientWidth) {
+      event.currentTarget.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
+    }
+  }}>{children}</section>;
+}
+
 function PaneMenu({id, filter, quickAdd, split, children}: {
   id: string; filter: ReactNode; quickAdd?: boolean; split?: RefObject<((side: SplitZone) => void) | null>; children: MenuRenderer;
 }) {
@@ -491,9 +510,9 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     catch {}
   }} />;
   const pickerDialog = useRef<HTMLDialogElement>(null);
-  const restoreDetached = useCallback((tile: Tile) => {
+  const restoreDetached = useCallback((tile: Tile, reopen: boolean) => {
     setPicker(current => current?.source === tile ? undefined : current);
-    dispatch({type: 'open', tile});
+    if (reopen) dispatch({type: 'open', tile});
   }, [dispatch]);
   const {windows, open, redock, focusDetached, closeAll} = useDetachedTiles(restoreDetached);
   const drag = useRef<Dragged | null>(null);
@@ -544,19 +563,6 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     const kind = builtinKind(tile);
     return {key: tile, label: titleFor(tile), icon: kind ? tileMetadata(kind).icon : 'script', value: tile};
   }
-
-  useLayoutEffect(() => {
-    const lists = workbench.current?.querySelectorAll<HTMLElement>('.tile-tabs');
-    if (!lists) return;
-    const cleanups = Array.from(lists, list => observeResize(list, () => {
-      const group = list.querySelector<HTMLElement>('.tile-tab[aria-selected="true"]')?.parentElement;
-      if (!group || list.scrollWidth <= list.clientWidth) return;
-      const {left, right} = group.getBoundingClientRect();
-      const bounds = list.getBoundingClientRect();
-      if (left < bounds.left || right > bounds.right) list.scrollLeft += left - bounds.left - Math.max(0, (bounds.width - group.offsetWidth) / 2);
-    }));
-    return () => cleanups.forEach(stop => stop());
-  }, [allPanes, compact, maximized]);
 
   const focus = layout?.focus;
   const focusedPane = allPanes.find(pane => pane.id === focus);
@@ -763,7 +769,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
 
   function closeFromCommand(tile?: Tile) {
     if (!tile || locked || !canClose) return;
-    closeDetached(tile);
+    redock(tile, false);
     apply({type: 'close', tile});
   }
 
@@ -831,11 +837,8 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     setLayout();
     requestAnimationFrame(() => document.getElementById(tabId('chat'))?.focus());
   }
-  function closeDetached(tile: Tile) {
-    if (attachments.get(tile) === 'window') redock(tile);
-  }
   function closeTile(tile: Tile) {
-    closeDetached(tile);
+    redock(tile, false);
     dispatch({type: 'close', tile});
     if ((tile === 'files' || tile === 'terminal') && placed.has('chat')
       && !docked.some(other => other !== tile && builtinKind(other) === tile)
@@ -896,7 +899,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     return <UnavailableTile id={id} missing={unavailableById.get(id)} status={author.status} last={last} retry={author.retry}
       manage={() => author.open(undefined, mounts.get(tile))} remove={locked ? undefined : () => {
         if (last) {
-          closeDetached(tile);
+          redock(tile, false);
           apply({type: 'replace', pane: allPanes[0].id, tile: 'chat'});
         } else closeTile(tile);
       }} />;
@@ -1024,7 +1027,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
           return <MenuItem key={choice.key} label={label} icon={choice.icon} tile={choice.value} switchTo={choice.switchTo} onClick={choose(() => {
             const tile = makeTile(choice);
             if (mode === 'replace') {
-              closeDetached(active);
+              redock(active, false);
               apply({type: 'replace', pane: id, tile});
             } else if (mode === 'add' || mode === 'quickAdd') apply({type: 'open', pane: id, tile});
             else apply({type: 'move', tile, pane: id, zone: mode === 'move' ? 'center' : mode});
@@ -1041,11 +1044,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
         <section className="tile-bar">
           <IconButton label="Arrange layout" icon={locked ? 'lock' : 'drag'} popover={arrangeId}
             draggable={!locked && !maximized && hasOthers} onDragStart={event => startDrag(event, id, null)} onDragEnd={finishDrag} />
-          <section className="tile-tabs" role="tablist" aria-label={`${titleFor(active)} pane tiles`} onWheel={event => {
-            if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.currentTarget.scrollWidth > event.currentTarget.clientWidth) {
-              event.currentTarget.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
-            }
-          }}>
+          <PaneTabs pane={pane} label={`${titleFor(active)} pane tiles`}>
             {tabs.map((tile, index) => {
               const {label, icon} = choiceFor(tile);
               return <section className="tile-tab-group" key={tile} role="presentation" data-tab={tile}
@@ -1060,7 +1059,7 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
                 {!locked && <IconButton label={`Close ${label}`} icon="close" disabled={!canClose} onClick={() => closeTile(tile)} />}
               </section>;
             })}
-          </section>
+          </PaneTabs>
           {!locked && <section className="tile-actions" aria-label="Pane controls">
             <IconButton label="Add tile" icon="plus" popover={addId} />
             {active !== 'blank' && <IconButton label={windowLabel} icon="externalLink" onClick={toggleWindow} />}

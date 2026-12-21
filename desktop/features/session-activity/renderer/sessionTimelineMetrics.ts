@@ -34,7 +34,7 @@ export type ActivityMetrics = Record<(typeof activityMetrics)[number]['key'], Ac
 export interface ActivitySummary {
   harness: string;
   session: ActivityMetrics;
-  turns: ReadonlyMap<string, ActivityMetrics>;
+  turns: Pick<ReadonlyMap<string, ActivityMetrics>, 'get'>;
 }
 
 const unreported: ActivityMetric = {coverage: 'unreported'};
@@ -84,7 +84,7 @@ function addReading(total: UsageTotals, usage: Usage | undefined) {
   }
 }
 
-function tokenMetrics(total: UsageTotals | undefined, session?: UsageTotals): TokenMetrics {
+function tokenMetrics(total: UsageTotals | undefined): TokenMetrics {
   if (!total) return emptyTokens;
   const result = {...emptyTokens};
   for (const {field, key} of tokenFields) {
@@ -92,7 +92,6 @@ function tokenMetrics(total: UsageTotals | undefined, session?: UsageTotals): To
     if (!count) continue;
     const complete = count.complete === total.units;
     result[key] = complete ? recorded(count.value) : {coverage: 'partial', value: count.value};
-    if (session) addCounter(session, field, count.value, complete);
   }
   return result;
 }
@@ -140,12 +139,17 @@ function recordModel(scope: Scope, row: ActivityRow) {
   groups.set(row.usageGroup, row);
 }
 
-function tokensForScope(scope: Scope, session: UsageTotals): TokenMetrics {
+function accumulateUsage(scope: Scope, session: UsageTotals) {
   for (const row of scope.groups?.values() ?? []) addReading(scope.usage ??= usageTotals(), row.usage);
   if (scope.turn?.usage) addReading(scope.usage ??= usageTotals(), scope.turn.usage);
   if (scope.usage && scope.turn && openTurn(scope.turn)) scope.usage.units++;
   if (scope.turn || scope.usage) session.units++;
-  return tokenMetrics(scope.usage, session);
+  scope.groups = undefined;
+  if (!scope.usage) return;
+  for (const {field} of tokenFields) {
+    const count = scope.usage.counts[field];
+    if (count) addCounter(session, field, count.value, count.complete === scope.usage.units);
+  }
 }
 
 const harnessAccounting: Partial<Record<string, {comparableTokens?: true}>> = {
@@ -186,28 +190,32 @@ export function summarizeActivity(rows: readonly ActivityRow[], harness: string)
     }
   }
 
-  const turns = new Map<string, ActivityMetrics>();
   const sessionUsage = usageTotals();
-  tokensForScope(unattached, sessionUsage);
+  accumulateUsage(unattached, sessionUsage);
   let first = Infinity;
   let last = -Infinity;
   let timedTurns = 0;
-  for (const [id, group] of scopes) {
+  for (const group of scopes.values()) {
     const row = group.turn!;
-    const active = openTurn(row);
-    let wallMs: ActivityMetric = active || row.durationMs === undefined ? unreported : {coverage: 'partial', value: row.durationMs};
-    if (!active && interval(row)) {
+    if (!openTurn(row) && interval(row)) {
       first = Math.min(first, row.started);
       last = Math.max(last, row.ended);
       timedTurns++;
-      wallMs = recorded(row.ended - row.started);
     }
-    turns.set(id, scopeMetrics(group, harness, 1, wallMs, tokensForScope(group, sessionUsage)));
+    accumulateUsage(group, sessionUsage);
     for (const counter of scopeCounters) unattached[counter] += group[counter];
   }
+  function get(id: string) {
+    const group = scopes.get(id);
+    if (!group) return;
+    const row = group.turn!;
+    const wallMs: ActivityMetric = openTurn(row) ? unreported : interval(row) ? recorded(row.ended - row.started)
+      : row.durationMs === undefined ? unreported : {coverage: 'partial', value: row.durationMs};
+    return scopeMetrics(group, harness, 1, wallMs, tokenMetrics(group.usage));
+  }
   return {
-    harness, turns,
-    session: scopeMetrics(unattached, harness, turns.size, covered(last - first, timedTurns, turns.size), tokenMetrics(sessionUsage)),
+    harness, turns: {get},
+    session: scopeMetrics(unattached, harness, scopes.size, covered(last - first, timedTurns, scopes.size), tokenMetrics(sessionUsage)),
   };
 }
 

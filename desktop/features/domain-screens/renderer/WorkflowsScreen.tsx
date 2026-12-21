@@ -1,6 +1,6 @@
 import {useFormAction} from '../../../ui/useFormAction';
 import {client} from './client';
-import {POLL_MS, useDomainResource} from '../../../ui/useDomainResource';
+import {useDomainResource} from '../../../ui/useDomainResource';
 import {useEffect, useMemo, useRef, useState} from 'react';
 import {Button, Heading, Text, VStack} from '@astryxdesign/core';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
@@ -14,25 +14,19 @@ type WorkflowDraft = Omit<Workflow, 'models'> & {models: string};
 const emptyWorkflow: WorkflowDraft = {role: '', models: '', rules: emptyRules};
 
 function routingReader(session: string | null, pending: Set<string | null>) {
-  let recent: {stamp: string; enabled: Map<string, boolean>; until: number} | undefined;
-  let expiry: number | undefined;
-  async function read(isCurrent: () => boolean) {
-    const now = performance.now();
-    const previous = recent && now < recent.until ? recent : undefined;
-    const listing = await client().workflowAgents(session, previous?.stamp ?? null);
-    if (!isCurrent()) return;
-    if (!listing) return previous?.enabled;
+  let recheck = 0;
+  async function read(revision: string | null) {
+    const listing = await client().workflowAgents(session, performance.now() < recheck ? revision : null);
+    if (!listing) return null;
+    recheck = performance.now() + 30_000;
     const enabled = new Map<string, boolean>();
     for (const agent of listing.agents) enabled.set(agent.name, !!enabled.get(agent.name) || agent.enabled);
-    recent = listing.stamp ? {stamp: listing.stamp, enabled, until: now + POLL_MS} : undefined;
-    window.clearTimeout(expiry);
-    if (recent) expiry = window.setTimeout(() => { recent = undefined; }, POLL_MS);
-    return enabled;
+    return {revision: listing.stamp, enabled};
   }
-  return (isCurrent: () => boolean) => {
+  return (_isCurrent: () => boolean, revision: string | null) => {
     if (pending.has(session)) return;
     pending.add(session);
-    return read(isCurrent).finally(() => pending.delete(session));
+    return read(revision).finally(() => pending.delete(session));
   };
 }
 
@@ -47,7 +41,7 @@ function ManagedFields({rules, loadAgents, update}: {
   const agents = useDomainResource(loadAgents, routing);
   const rows = useMemo(() => {
     const access = new Map<string, Access>();
-    if (agents.value) for (const name of agents.value.keys()) access.set(name, '');
+    if (agents.value) for (const name of agents.value.enabled.keys()) access.set(name, '');
     for (const name of rules.allowed) access.set(name, 'allow');
     for (const name of rules.disallowed) if (access.get(name) !== 'allow') access.set(name, 'disallow');
     const notes = new Map<string, string>();
@@ -76,7 +70,7 @@ function ManagedFields({rules, loadAgents, update}: {
       {!rows.length && <Text type="supporting">No agent definitions to route to.</Text>}
       <VStack gap={2}>{rows.map(({agent, access, note}) =>
         <VStack gap={1} key={agent}>
-          <label>{agent}{!agents.value?.get(agent) && ' (disabled or unavailable)'}
+          <label>{agent}{!agents.value?.enabled.get(agent) && ' (disabled or unavailable)'}
             <select value={access} onChange={event => setAccess(agent, event.currentTarget.value)}>
               <option value="">Not set</option><option value="allow">Allow</option><option value="disallow">Disallow</option>
             </select></label>

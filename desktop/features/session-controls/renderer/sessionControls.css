@@ -72,10 +72,6 @@
   max-inline-size: 70%;
 }
 
-.composer-area {
-  container: composer-footer / inline-size;
-}
-
 .composer-context {
   min-inline-size: 0;
 }

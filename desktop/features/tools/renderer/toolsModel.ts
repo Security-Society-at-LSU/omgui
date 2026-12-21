@@ -1,6 +1,7 @@
-import {hostPathError} from '../shared/tools';
+import {pollVisible} from '../../../ui/subscriptions';
+import {hostPathError, TOOLS_REFRESH_MS} from '../shared/tools';
 import type {
-  Availability, Capability, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow,
+  Availability, Capability, HostPrompt, ToolsApi, ToolsSnapshot, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow,
   ProviderStatus, RemoteHostRow, SandboxRun, ServerRow, ToolGroup, ToolRow,
 } from '../shared/api';
 
@@ -212,4 +213,61 @@ export function sandboxRunSummary(run: SandboxRun): string {
 
 export function parseSshHosts(text: string): string[] {
   return text.split(/[,\s]+/u).filter(Boolean);
+}
+
+export function createToolsFeed(client: () => Pick<ToolsApi, 'toolsSnapshot' | 'toolsHostPrompts'>) {
+  type View = {
+    accept(value: ToolsSnapshot, waiting: HostPrompt[]): void;
+    report(error: string): void;
+  };
+  const groups = new Map<string, ReturnType<typeof group>>();
+  let prompts: Promise<HostPrompt[]> | undefined;
+  function readPrompts() {
+    if (prompts) return prompts;
+    const request = client().toolsHostPrompts();
+    queueMicrotask(() => { if (prompts === request) prompts = undefined; });
+    return prompts = request;
+  }
+
+  function group(project: string, harness: string | null) {
+    const views = new Set<View>();
+    let generation = 0;
+    let latest: ((view: View) => void) | undefined;
+    async function load(quiet: boolean) {
+      const current = ++generation;
+      try {
+        const [value, waiting] = await Promise.all([client().toolsSnapshot(project, harness), readPrompts()]);
+        if (current !== generation) return;
+        latest = view => view.accept(value, waiting);
+      } catch (cause) {
+        if (current !== generation || (quiet && latest)) return;
+        const error = String(cause);
+        latest = view => view.report(error);
+      }
+      for (const view of views) latest(view);
+    }
+    const stop = pollVisible(document, TOOLS_REFRESH_MS, load);
+    return {views, load, stop, join(view: View) {
+      views.add(view);
+      latest?.(view);
+    }};
+  }
+
+  function subscribe(project: string, harness: string | null, accept: View['accept'], report: View['report']) {
+    const key = JSON.stringify([project, harness]);
+    const entry = groups.get(key) ?? group(project, harness);
+    groups.set(key, entry);
+    const view = {accept, report};
+    entry.join(view);
+    return () => {
+      if (!entry.views.delete(view) || entry.views.size) return;
+      entry.stop();
+      groups.delete(key);
+    };
+  }
+  async function refresh(quiet = false) {
+    prompts = undefined;
+    await Promise.all(Array.from(groups.values(), entry => entry.load(quiet)));
+  }
+  return {subscribe, refresh};
 }

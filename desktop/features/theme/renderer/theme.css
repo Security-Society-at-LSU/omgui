@@ -213,18 +213,9 @@
     border-radius: var(--radius-full) !important;
     box-shadow: none;
   }
-  .composer-keyword-field[data-highlights] .composer-input { color: transparent; }
-  .composer-keyword-field :is(.composer-input, .composer-keyword-mirror) {
-    line-height: var(--text-body-leading);
-  }
   .astryx-slider-thumb { background-color: var(--omgui-color-effort-handle, var(--color-accent)); }
   .tile-icon:disabled { opacity: var(--omgui-alpha-disabled, .4); }
   :is(.astryx-icon[data-color='secondary'], .local-dot) { opacity: var(--omgui-alpha-muted, 1); }
-  [data-image-color='1'] { --prompt-image-color: var(--omgui-color-chip-1, var(--color-text-orange)); }
-  [data-image-color='2'] { --prompt-image-color: var(--omgui-color-chip-2, var(--color-text-blue)); }
-  [data-image-color='3'] { --prompt-image-color: var(--omgui-color-chip-3, var(--color-text-purple)); }
-  [data-image-color='4'] { --prompt-image-color: var(--omgui-color-chip-4, var(--color-text-green)); }
-  [data-image-color='5'] { --prompt-image-color: var(--omgui-color-chip-5, var(--color-text-pink)); }
 
   .astryx-dialog .session-sidebar { inline-size: min(100%, var(--omgui-layout-nav-width, 100%)); }
   .chat-header-row { min-block-size: var(--omgui-layout-bar-height, 4rem); }

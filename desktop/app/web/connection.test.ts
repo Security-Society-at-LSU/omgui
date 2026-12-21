@@ -290,6 +290,19 @@ test('wake deduplicates completed failures for one second without delaying a lat
   assert.deepEqual(page.calls, ['/status', '/status', '/status', '/events']);
 });
 
+test('a failed hidden status check retries on an immediate return without a scheduled timer', async () => {
+  const page = setup({statuses: ['fail', 'approved']});
+  page.state.visibilityState = 'hidden';
+  await page.web.revalidate();
+  await page.advance(500);
+  assert.equal(page.pendingTimers(), 0);
+  page.state.visibilityState = 'visible';
+  page.web.wake();
+  page.web.wake();
+  await page.settle();
+  assert.deepEqual(page.calls, ['/status', '/status', '/events']);
+});
+
 test('the backoff waits while hidden and resumes immediately on wake, once for duplicate signals', async () => {
   const page = setup({statuses: ['fail', 'fail', 'approved']});
   await page.web.revalidate();

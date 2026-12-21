@@ -43,7 +43,7 @@ import {sessionTitle} from '../../features/sessions/shared/api';
 import {
   SessionActionDialog, SessionTitleMenu, createSessionCatalog, groupSessions, sessionSections, showSession, createSessionChangeFeed, sessionDestination, SessionsScreen,
 } from '../../features/sessions/renderer/wiring';
-import {formatShortcut, KEYMAP, matchCustomShortcut, matchShortcut, type KeyChord, type WorkspaceShortcutId} from '../../ui/keymap';
+import {formatShortcut, KEYMAP, matchCustomShortcut, type KeyChord, type WorkspaceShortcutId} from '../../ui/keymap';
 import {
   SheetTitle, MobileHost, MobileNav, MobileChanges, Sidebar, MobileInbox, provideNavigation,
 } from '../../features/navigation/renderer/wiring';
@@ -72,7 +72,7 @@ import {
 } from '../../features/tiling/renderer/wiring';
 import type {ProfileButtonContext, ProfileLayout} from '../../features/profiles/shared/api';
 import {
-  ProfilesPanel, placedButtons, activateProfile, editProfile, refreshProfiles, useProfiles, useProfileEditor,
+  ProfilesPanel, placedButtons, activateProfile, editProfile, refreshProfiles, useActiveProfile, useProfileEditor,
 } from '../../features/profiles/renderer/wiring';
 import {
   ButtonsPanel, ProfileButtonBar, useButtonRunner, buttonShortcuts, type RendererActionHost, createActionSession, provideButtons,
@@ -488,7 +488,7 @@ function WorkspaceContent() {
   const selectFromSidebar = useCallback((session: SessionKey) =>
     session === null ? selectChat(null) : select(session), [select, selectChat]);
   const newInProject = useCallback((project?: string) => selectChat(null, project), [selectChat]);
-  const activeProfile = useProfiles().snapshot?.active ?? null;
+  const activeProfile = useActiveProfile();
   useEffect(() => {
     void refreshProfiles();
     function refresh(event: Event) {
@@ -566,9 +566,9 @@ function WorkspaceContent() {
   }, [activeProfile]);
 
   useEffect(() => {
+    if (!buttonBindings.length) return;
     function onKeyDown(event: KeyboardEvent) {
       const options = {platform: navigator.platform, dialogOpen};
-      if (matchShortcut(event, options)) return;
       const button = matchCustomShortcut(event, buttonBindings, options);
       if (!button) return;
       event.preventDefault();

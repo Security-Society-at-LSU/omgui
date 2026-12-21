@@ -264,7 +264,8 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const acknowledgement = sending ? 'Sending message…' : !feedback?.failed ? feedback?.message : undefined;
   const shortcuts = useId();
   const promptHarness = harness && (id ? harness : harnessNames[harness] ?? harness);
-  const hasSubmittableDraft = hasDraftContent(draft) && !sending && (id !== null || !newSession.starting);
+  const hasContent = hasDraftContent(draft);
+  const hasSubmittableDraft = hasContent && !sending && (id !== null || !newSession.starting);
   const canSubmit = hasSubmittableDraft && (id !== null || readiness.ready ||
     (ompSession && !!applicableControls && draftModelCommand(draft.text) !== undefined));
   const images = useMemo(() => activeImages(draft), [draft]);
@@ -287,7 +288,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
     if (sendBlock || working || !applicableControls || applicableControls.disabled) {
       return sendBlocked(sendBlock ?? 'Wait for the session to be ready.');
     }
-    if (!snapshot.text.trim() || snapshot.images.length || snapshot.files.length) {
+    if (!snapshot.text.trim() || activeImages(snapshot).length || snapshot.files.length) {
       return sendBlocked('Enter a text goal without attachments.');
     }
     setStartingGoal(true);
@@ -515,7 +516,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
         sendButton={<HStack gap={3} vAlign="center" wrap="wrap" className="composer-send-actions">
           {voiceTrigger}
           {!voiceLabel && stop}
-          {draft.text.trim() !== '' &&
+          {hasContent &&
             <Button label={sendLabel} tooltip={working ? busyHelp : 'Send'} variant="primary"
               data-omgui-recipe="button.accent" size="sm" isIconOnly={!working}
               isDisabled={!canSubmit} icon={<Icon icon="arrowUp" size="sm" />} onClick={() => sendDraft()} />}

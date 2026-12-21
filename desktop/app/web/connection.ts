@@ -261,7 +261,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
     },
     wake() {
       const now = env.now();
-      if (env.visible() && (source || now - lastAttempt >= WAKE_DEDUPE_MS)) recover(now);
+      if (env.visible() && (source || !cancelTimer || now - lastAttempt >= WAKE_DEDUPE_MS)) recover(now);
     },
     network() {
       if (source || env.online()) recover(env.now());

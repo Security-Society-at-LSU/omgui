@@ -10,9 +10,12 @@ export function SelectedTranscript({store, id, children}: {store: TranscriptStor
   return createElement(Selection, {value: store}, children);
 }
 
-export function useLiveTranscript() {
+const inactive = () => () => {};
+const noTranscript = () => null;
+
+export function useLiveTranscript(visible: boolean) {
   const store = useContext(Selection)!;
-  return useSyncExternalStore(store.subscribe, store.getSnapshot);
+  return useSyncExternalStore<TranscriptRead | null>(visible ? store.subscribe : inactive, visible ? store.getSnapshot : noTranscript);
 }
 
 export function useDelegatedTranscript(id: string) {

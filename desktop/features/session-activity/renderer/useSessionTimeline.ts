@@ -169,6 +169,7 @@ export function useTimeline(watch: ReturnType<typeof createTimelineSessions>, id
   const refresh = useCallback(() => request.current?.(), []);
 
   useEffect(() => {
+    setState(undefined);
     if (!source.shown || !source.id) return;
     const reader = source.watch(source.id, view => setState({source, view}));
     request.current = reader.refresh;

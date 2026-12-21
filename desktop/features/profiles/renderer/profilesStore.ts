@@ -58,8 +58,8 @@ const store = createProfilesStore(() => client().profilesSnapshot());
 export const refreshProfiles = store.refresh;
 export const editProfile: <T>(work: () => Promise<T>) => Promise<T> = store.edit;
 
-export function useProfiles(): ProfilesState {
-  return useSyncExternalStore(store.subscribe, store.getState);
+export function useActiveProfile() {
+  return useSyncExternalStore(store.subscribe, () => store.getState().snapshot?.active ?? null);
 }
 
 export async function activateProfile(slug: string, currentLayout: () => ProfileLayout | undefined) {
@@ -72,7 +72,7 @@ export async function activateProfile(slug: string, currentLayout: () => Profile
 }
 
 export function useProfileEditor() {
-  const state = useProfiles();
+  const state = useSyncExternalStore(store.subscribe, store.getState);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
 

@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useReducer, useRef, useState, type RefObject} from 'react';
 
-export const POLL_MS = 1_500;
+const POLL_MS = 1_500;
 export type PollTarget = RefObject<HTMLElement | null>;
 type DomainLoader<T> = (isCurrent: () => boolean, revision: string | null) => Promise<T | null> | undefined;
 
@@ -41,7 +41,7 @@ export function useDomainResource<T>(load: DomainLoader<T> | null,
       } catch (cause) {
         if (!isCurrent()) return;
         generation.current++;
-        if (!stamp) revision.current = null;
+        revision.current = null;
         setState(current => ({load, value: current?.load === load ? current.value : undefined, error: String(cause)}));
       } finally { reading = false; }
     };

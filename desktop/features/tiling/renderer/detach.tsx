@@ -78,7 +78,7 @@ function prepareDocument(child: Document, title: string, attachTheme: ReturnType
   return {root, loaded, dispose() { observer.disconnect(); devStyles?.disconnect(); detachTheme(); }};
 }
 
-export function useDetachedTiles(onRestore: (tile: Tile) => void) {
+export function useDetachedTiles(onRestore: (tile: Tile, reopen: boolean) => void) {
   const {attachTheme} = useSlots();
   const registry = useRef<Map<Tile, OpenWindow>>(null);
   const entries = registry.current ??= new Map<Tile, OpenWindow>();
@@ -86,7 +86,7 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
   const restore = useRef(onRestore);
   useLayoutEffect(() => { restore.current = onRestore; }, [onRestore]);
 
-  const redock = useCallback((tile: Tile) => {
+  const redock = useCallback((tile: Tile, reopen = true) => {
     const record = entries.get(tile);
     if (!record) return;
     entries.delete(tile);
@@ -97,7 +97,7 @@ export function useDetachedTiles(onRestore: (tile: Tile) => void) {
       next.delete(tile);
       return next;
     });
-    restore.current(tile);
+    restore.current(tile, reopen);
   }, [entries]);
 
   const open = useCallback((tile: Tile, title: string): boolean => {

@@ -1,4 +1,5 @@
 import {client} from './client';
+import {createSubscriptions} from '../../../ui/subscriptions';
 import {useSlots} from './slots';
 import {type ReactNode, useCallback, useEffect, useMemo, useState} from 'react';
 import {Badge, Button, Card, HStack, Heading, Icon, Spinner, StackItem, Text, VStack} from '@astryxdesign/core';
@@ -71,7 +72,7 @@ function useActivityPanel({sessionId, shown}: PanelProps, view: 'agents' | 'jobs
   }
 
   return {
-    view, snapshot, refresh, expanded, showAll, busy, run,
+    view, shown, snapshot, refresh, expanded, showAll, busy, run,
     loading: !snapshot && !error,
     error: actionError ?? error,
   };
@@ -107,18 +108,17 @@ function ActivityList({panel, empty, children}: {
   );
 }
 
-function Elapsed({elapsedMs, sampledAt, running}: {
-  elapsedMs: number;
-  sampledAt: number;
-  running: boolean;
-}) {
+const seconds = createSubscriptions(tick => {
+  const timer = window.setInterval(tick, 1_000);
+  return () => window.clearInterval(timer);
+});
+
+function Elapsed({elapsedMs, sampledAt, running}: {elapsedMs: number; sampledAt: number; running: boolean}) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!running) return;
-    const tick = () => setNow(Date.now());
-    tick();
-    const timer = window.setInterval(tick, 1_000);
-    return () => window.clearInterval(timer);
+    setNow(Date.now());
+    return seconds.subscribe(() => setNow(Date.now()));
   }, [running]);
   return (
     <Text type="supporting" hasTabularNumbers>
@@ -172,7 +172,7 @@ function ItemHeader({item, panel}: ItemProps) {
         {item.detached && <Text type="supporting">Detached</Text>}
         {item.exitCode !== undefined && <Text type="supporting">exit {item.exitCode}</Text>}
         {item.elapsedMs !== undefined && panel.snapshot && (
-          <Elapsed elapsedMs={item.elapsedMs} sampledAt={panel.snapshot.nowMs} running={item.running} />
+          <Elapsed elapsedMs={item.elapsedMs} sampledAt={panel.snapshot.nowMs} running={panel.shown && item.running} />
         )}
         {!agent && <StopButton item={item} panel={panel} />}
       </HStack>

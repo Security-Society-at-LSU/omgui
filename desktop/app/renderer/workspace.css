@@ -641,6 +641,7 @@ body,
 }
 
 .composer-area {
+  container: composer-footer / inline-size;
   padding-block-end: var(--spacing-2);
   background: var(--color-background-surface);
 }
