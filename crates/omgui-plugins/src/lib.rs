@@ -28,7 +28,7 @@ pub struct Listing {
     pub notices: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Plugin {
     pub id: String,
     pub name: String,
@@ -37,13 +37,18 @@ pub struct Plugin {
     pub scope: Option<String>,
     pub description: Option<String>,
     pub publisher: Option<String>,
+    #[serde(skip)]
     pub category: Option<String>,
     pub homepage: Option<String>,
     pub source: Option<Source>,
     pub installed: Installed,
+    #[serde(skip)]
     pub local: Option<PathBuf>,
+    #[serde(skip)]
     pub install_policy: Option<String>,
+    #[serde(skip)]
     pub auth_policy: Option<String>,
+    #[serde(skip)]
     pub native_details: Option<Details>,
 }
 
@@ -55,12 +60,30 @@ pub enum Installed {
     Yes { enabled: Option<bool> },
 }
 
+impl Serialize for Installed {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::No => "no",
+            Self::Configured => "configured",
+            Self::Yes { enabled: Some(true) } => "enabled",
+            Self::Yes { enabled: Some(false) } => "disabled",
+            Self::Yes { enabled: None } => "installed",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Path(PathBuf),
     Git { url: String, reference: Option<String>, subdir: Option<String> },
     Npm(String),
     Other(String),
+}
+
+impl Serialize for Source {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 impl std::fmt::Display for Source {
@@ -191,12 +214,18 @@ fn shell_safe(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&byte))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+fn serialize_harness<S: serde::Serializer>(action: &Action, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&action.harness)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Outcome {
+    #[serde(rename = "harness", serialize_with = "serialize_harness")]
     pub action: Action,
     pub ok: bool,
     pub summary: String,
     pub code: Option<i32>,
+    #[serde(skip)]
     pub stdout: String,
     pub stderr: String,
     pub reload: Option<String>,
@@ -261,15 +290,7 @@ fn resolve_local(root: Option<&Path>, source: &Path) -> Option<PathBuf> {
     omgui_exec::paths::confine(root, source).ok().filter(|path| path.is_dir())
 }
 
-pub async fn installed(id: &str, program: &Path, cwd: &Path) -> Listing {
-    inventory(id, program, cwd, false).await
-}
-
-pub async fn available(id: &str, program: &Path, cwd: &Path) -> Listing {
-    inventory(id, program, cwd, true).await
-}
-
-async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Listing {
+pub async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Listing {
     let read: fn(&Path, &Path) -> Inventory = match id {
         "opencode" if available => return Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
         "opencode" => return opencode::installed(program, cwd).await,
@@ -293,14 +314,10 @@ async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Lis
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::error::Result<Option<T>> {
     use omgui_util_api::error::{Context, fail};
     use omgui_util_api::error::Errc;
-    use std::io::{ErrorKind, Read};
+    use std::io::Read;
 
     const LIMIT: u64 = 8 * 1024 * 1024;
-    let meta = match path.metadata() {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).context(path.display()),
-    };
+    let Some(meta) = omgui_fs::optional(path.metadata()).context(path.display())? else { return Ok(None) };
     if !meta.is_file() { return fail(Errc::Parse, format!("{} is not a regular metadata file", path.display())) }
     let options = crate::platform::metadata_options(true);
     let file = options.open(path).context(path.display())?;

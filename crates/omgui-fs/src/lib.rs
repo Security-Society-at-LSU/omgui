@@ -71,7 +71,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T
 
 pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> { optional(fs::read(path)) }
 
-fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+pub fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     result.map(Some).or_else(|err| if err.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(err) })
 }
 

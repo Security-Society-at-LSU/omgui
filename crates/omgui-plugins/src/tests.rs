@@ -20,11 +20,11 @@ case "$*" in
   *) exit 2 ;;
 esac
 "#);
-    let installed_rows = installed("codex", &program, &cwd).await;
+    let installed_rows = inventory("codex", &program, &cwd, false).await;
     assert_eq!(installed_rows.rows.len(), 1);
     assert_eq!((installed_rows.rows[0].id.as_str(), installed_rows.rows[0].version.as_deref()), ("review@team", Some("1.0")));
     assert!(installed_rows.notices.is_empty());
-    let available_rows = available("codex", &program, &cwd).await;
+    let available_rows = inventory("codex", &program, &cwd, true).await;
     assert_eq!(available_rows.rows[0].id, "review@other");
     assert_eq!(available_rows.notices, ["Codex could not read its remote catalog; local results are shown."]);
 }
@@ -39,10 +39,10 @@ case "$*" in
   *) echo 'error: marketplace download failed' >&2; exit 3 ;;
 esac
 "#);
-    let installed_rows = installed("codex", &program, dir.path()).await;
+    let installed_rows = inventory("codex", &program, dir.path(), false).await;
     assert_eq!(installed_rows.rows[0].id, "review@team");
     assert!(installed_rows.notices.is_empty());
-    let available_rows = available("codex", &program, dir.path()).await;
+    let available_rows = inventory("codex", &program, dir.path(), true).await;
     assert!(available_rows.rows.is_empty());
     assert_eq!(available_rows.notices.len(), 1);
     assert!(available_rows.notices[0].starts_with("Codex plugin discovery failed ("));
@@ -52,9 +52,9 @@ esac
 async fn codex_plugins_reports_an_old_binary_instead_of_an_empty_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let program = omgui_backend::account_support::fake_program(dir.path(), "old-codex", "echo 'error: unrecognized subcommand plugin' >&2\nexit 2");
-    let installed_rows = installed("codex", &program, dir.path()).await;
+    let installed_rows = inventory("codex", &program, dir.path(), false).await;
     assert_eq!(installed_rows.notices, ["This Codex version does not support JSON plugin discovery."]);
-    assert_eq!(available("codex", &program, dir.path()).await.notices, ["This Codex version cannot list catalog plugins."]);
+    assert_eq!(inventory("codex", &program, dir.path(), true).await.notices, ["This Codex version cannot list catalog plugins."]);
 }
 
 #[test]
@@ -73,6 +73,8 @@ fn codex_rows_keep_their_policies_and_user_scope() {
     let row = &listing.rows[0];
     assert_eq!((row.install_policy.as_deref(), row.auth_policy.as_deref()), (Some("AVAILABLE"), Some("ON_INSTALL")));
     assert_eq!(row.scope.as_deref(), Some("user"));
+    assert_eq!(serde_json::to_string(row).unwrap(),
+        r#"{"id":"review@team","name":"review","catalog":"team","version":"1.0","scope":"user","description":null,"publisher":null,"homepage":null,"source":"marketplace team","installed":"enabled"}"#);
     let bare = parse_codex(br#"{"installed":[{"pluginId":"review@team","name":"review","marketplaceName":"team"}],"available":[]}"#, false).unwrap();
     assert_eq!((bare.rows[0].install_policy.as_deref(), bare.rows[0].auth_policy.as_deref()), (None, None));
 }

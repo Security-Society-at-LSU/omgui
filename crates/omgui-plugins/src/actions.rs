@@ -309,39 +309,28 @@ fn repo_reference(source: &str) -> bool {
     source.split_once('/').is_some_and(|(owner, repo)| super::valid_repo_part(owner) && super::valid_repo_part(repo))
 }
 
-pub async fn run(preview: Preview) -> Outcome {
-    let mut outcome = outcome_of(&preview);
-    let result = match preview.action().harness.as_str() {
+pub async fn run(mut preview: Preview) -> Outcome {
+    let mut executed = Executed::default();
+    let result = match preview.action.harness.as_str() {
         "opencode" => {
+            let action = preview.action.clone();
+            let reload = preview.reload;
             let result = super::opencode::apply(preview).await;
-            if result.is_err() { outcome.reload = None; }
-            result
+            return executed.finish(action, reload.filter(|_| result.is_ok()), result);
         }
-        agy::ID => agy::verify(&preview, &mut outcome).await,
-        "omp" if preview.action().kind == ActionKind::AddMarketplace => verify_marketplace(&preview, None, &mut outcome).await,
-        "omp" | "codex" => verify_plugin(&preview, None, &mut outcome).await,
+        agy::ID => agy::verify(&preview, &mut executed).await,
+        "omp" if preview.action.kind == ActionKind::AddMarketplace => verify_marketplace(&preview, None, &mut executed).await,
+        "omp" | "codex" => verify_plugin(&preview, None, &mut executed).await,
         "claude" => {
             let config = omgui_exec::paths::home().map(|home| omgui_exec::paths::tool_home("CLAUDE_CONFIG_DIR", &home, ".claude"));
-            verify_plugin(&preview, config.as_deref(), &mut outcome).await
+            verify_plugin(&preview, config.as_deref(), &mut executed).await
         }
         _ => {
-            outcome.reload = None;
+            preview.reload = None;
             Err("Native plugin actions are unavailable in this build.".into())
         }
     };
-    outcome.finish(result)
-}
-
-fn outcome_of(preview: &Preview) -> Outcome {
-    Outcome {
-        action: preview.action().clone(),
-        ok: false,
-        summary: String::new(),
-        code: None,
-        stdout: String::new(),
-        stderr: String::new(),
-        reload: preview.reload().map(str::to_owned),
-    }
+    executed.finish(preview.action, preview.reload, result)
 }
 
 impl Preview {
@@ -391,33 +380,36 @@ impl Preview {
 
 fn not_run(message: String) -> String { format!("Not run: {message}") }
 
-impl Outcome {
-    fn finish(mut self, result: Result<String, String>) -> Self {
-        self.ok = result.is_ok();
-        self.summary = match result { Ok(summary) | Err(summary) => summary };
-        self
+impl Executed {
+    fn finish(self, action: Action, reload: Option<&str>, result: Result<String, String>) -> Outcome {
+        Outcome {
+            action,
+            ok: result.is_ok(),
+            summary: match result { Ok(summary) | Err(summary) => summary },
+            code: self.code,
+            stdout: self.stdout.text,
+            stderr: self.stderr.text,
+            reload: reload.map(str::to_owned),
+        }
     }
 
     async fn execute_action(&mut self, preview: &Preview) -> Result<(String, Option<Value>), String> {
-        let executed = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, false).await;
-        let truncated = executed.stdout.truncated || executed.stderr.truncated;
-        self.code = executed.code;
-        self.stdout = executed.stdout.text;
-        self.stderr = executed.stderr.text;
+        *self = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, false).await;
+        let truncated = self.stdout.truncated || self.stderr.truncated;
         let name = preview.manager();
-        if let Some(error) = executed.error {
+        if let Some(error) = &self.error {
             return Err(format!("Could not run {name}: {error}"));
         }
-        if executed.timed_out {
+        if self.timed_out {
             return Err(format!("{name} did not finish within 120 s; its process tree was stopped."));
         }
-        if executed.stdout.truncated && self.action.harness != "omp" {
+        if self.stdout.truncated && preview.action.harness != "omp" {
             return Err(format!("{name}'s output exceeded 1 MiB and was truncated; its result cannot be trusted."));
         }
-        let id = &self.action.target;
-        let kind = self.action.kind;
-        let result = if self.action.harness == "claude" {
-            let result = last_result(&self.stdout)?;
+        let id = &preview.action.target;
+        let kind = preview.action.kind;
+        let result = if preview.action.harness == "claude" {
+            let result = last_result(&self.stdout.text)?;
             if let Some(row) = &result && row["outcome"] != "ok" {
                 let message = row.get("message").and_then(Value::as_str).unwrap_or("no message");
                 let code = row.get("failureCode").and_then(Value::as_str).map_or_else(String::new, |code| format!(" ({code})"));
@@ -434,9 +426,9 @@ impl Outcome {
                 ActionKind::AddMarketplace => "add the marketplace".to_owned(),
                 _ => format!("{} {id}", preview.args()[1]),
             };
-            return Err(format!("{name} could not {operation} (exit {code}).{}", first_output(&[&self.stderr])));
+            return Err(format!("{name} could not {operation} (exit {code}).{}", first_output(&[&self.stderr.text])));
         }
-        if self.action.harness == "claude" && result.is_none() {
+        if preview.action.harness == "claude" && result.is_none() {
             return Err("Claude Code reported no result.".into());
         }
         let note = if truncated { format!(" {name}'s output exceeded 1 MiB and was truncated.") } else { String::new() };
@@ -462,12 +454,12 @@ fn verified(
 }
 
 async fn verify_marketplace(
-    preview: &Preview, paths: Option<super::omp::MarketplacePaths>, outcome: &mut Outcome,
+    preview: &Preview, paths: Option<super::omp::MarketplacePaths>, executed: &mut Executed,
 ) -> Result<String, String> {
     let paths = paths.or_else(|| omgui_exec::paths::home().and_then(|home| super::omp::marketplace_paths(&home).ok()))
         .ok_or("Cannot locate omp's configuration directory.")?;
     let before = super::omp::marketplace_names(&paths).map_err(not_run)?;
-    let (note, _) = outcome.execute_action(preview).await?;
+    let (note, _) = executed.execute_action(preview).await?;
     let after = super::omp::marketplace_names(&paths)
         .map_err(|message| format!("omp reported success but its marketplace registry could not be read: {message}"))?;
     match after.difference(&before).map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -477,7 +469,7 @@ async fn verify_marketplace(
     }
 }
 
-async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut Outcome) -> Result<String, String> {
+async fn verify_plugin(preview: &Preview, config: Option<&Path>, executed: &mut Executed) -> Result<String, String> {
     let action = preview.action();
     let (id, kind, harness) = (action.target.as_str(), action.kind, action.harness.as_str());
     let scope = plugin_scope(action)?;
@@ -506,7 +498,7 @@ async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut O
         Some(settings())
     } else { None };
 
-    let (note, result) = outcome.execute_action(preview).await?;
+    let (note, result) = executed.execute_action(preview).await?;
     let after = preview.plugin_list().await.map_err(|e| preview.unverified(e))?;
     if let Some(previous) = previous_settings
         && (claude_other_scopes(&before, id, scope, cwd) != claude_other_scopes(&after, id, scope, cwd) || previous != settings())
@@ -541,7 +533,7 @@ async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut O
             ActionKind::Disable => "enabled",
             _ => "not installed",
         };
-        let detail = if harness == "omp" { first_output(&[&outcome.stdout, &outcome.stderr]) } else { String::new() };
+        let detail = if harness == "omp" { first_output(&[&executed.stdout.text, &executed.stderr.text]) } else { String::new() };
         return Err(format!("{} reported success but {id} is still {state} at {scope} scope.{detail}{note}", preview.manager()));
     }
 

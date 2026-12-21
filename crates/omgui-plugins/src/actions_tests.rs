@@ -240,9 +240,9 @@ mod omp_run {
         let action = Action { harness: "omp".into(), kind: ActionKind::AddMarketplace, target: "owner/repo".into(), scope: None };
         let plan = preview(action, &program, cwd).unwrap();
         let paths = MarketplacePaths { base: cwd.to_owned(), root: cwd.to_owned() };
-        let mut outcome = outcome_of(&plan);
-        let result = verify_marketplace(&plan, Some(paths), &mut outcome).await;
-        outcome.finish(result)
+        let mut executed = Executed::default();
+        let result = verify_marketplace(&plan, Some(paths), &mut executed).await;
+        executed.finish(plan.action, plan.reload, result)
     }
 
     #[tokio::test]
@@ -370,9 +370,9 @@ impl Manager {
         let plan = preview(action, &program, dir).unwrap();
         if self.harness != "claude" { return run(plan).await }
         let config = (self.scope == "user").then(|| dir.join("config"));
-        let mut outcome = outcome_of(&plan);
-        let result = verify_plugin(&plan, config.as_deref(), &mut outcome).await;
-        outcome.finish(result)
+        let mut executed = Executed::default();
+        let result = verify_plugin(&plan, config.as_deref(), &mut executed).await;
+        executed.finish(plan.action, plan.reload, result)
     }
 }
 
@@ -604,6 +604,9 @@ async fn failed_readback_keeps_the_successful_commands_evidence() {
     let outcome = cli.snapshots(dir.path(), ActionKind::Install, r#"{"installed":[]}"#, r#"{"installed":[{}]}"#, "printf 'added\\n'").await;
     assert_eq!(outcome.code, Some(0));
     assert_eq!(outcome.stdout.trim(), "added");
+    let wire = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(wire["harness"], "codex");
+    assert!(wire.get("stdout").is_none() && wire.get("action").is_none());
     assert_eq!(outcome.reload.as_deref(), Some(RELOAD_CODEX));
     outcome.check(Err("Codex reported success but Unrecognized Codex plugin list output."));
 }

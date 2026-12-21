@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 const UNKNOWN: &str = "Unknown until installed: the bundle is not on this computer.";
 const LIMIT: usize = 1000;
 
-pub async fn details(_harness: &str, plugin: &Plugin) -> Details {
-    if let Some(details) = &plugin.native_details { return details.clone() }
-    let local = plugin.local.clone();
-    tokio::task::spawn_blocking(move || inspect(local.as_deref())).await.unwrap_or_default()
+pub async fn details(plugin: Plugin) -> Details {
+    if let Some(details) = plugin.native_details { return details }
+    tokio::task::spawn_blocking(move || inspect(plugin.local.as_deref())).await.unwrap_or_default()
 }
 
 fn collect<T: Default>(item: Result<T, String>, problems: &mut Vec<String>) -> T {
@@ -85,12 +84,9 @@ fn is_file(path: &Path) -> bool {
 
 fn local_entry(root: &Path, relative: &str) -> Result<Option<(PathBuf, std::fs::FileType)>, String> {
     let path = omgui_exec::paths::confine(root, Path::new(relative)).map_err(|err| format!("{relative}: {err}"))?;
-    match std::fs::symlink_metadata(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("{relative}: {err}")),
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!("{relative} is a symlink")),
-        Ok(meta) => Ok(Some((path, meta.file_type()))),
-    }
+    let Some(meta) = omgui_fs::optional(path.symlink_metadata()).map_err(|err| format!("{relative}: {err}"))? else { return Ok(None) };
+    if meta.file_type().is_symlink() { return Err(format!("{relative} is a symlink")) }
+    Ok(Some((path, meta.file_type())))
 }
 
 fn object(root: &Path, relative: &str) -> Result<Option<Value>, String> {

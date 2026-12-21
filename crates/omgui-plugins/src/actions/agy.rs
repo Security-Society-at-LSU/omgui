@@ -1,4 +1,4 @@
-use super::{Action, ActionKind, Capability, Installed, Outcome, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, not_run};
+use super::{Action, ActionKind, Capability, Installed, Executed, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, not_run};
 use crate::{Component, ComponentKind, Details, Listing, Source};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::{Path, PathBuf}};
@@ -118,7 +118,7 @@ fn same_plugin(a: &Plugin, b: &Plugin) -> bool {
         && a.native_details == b.native_details
 }
 
-pub(super) async fn verify(preview: &Preview, outcome: &mut Outcome) -> Result<String, String> {
+pub(super) async fn verify(preview: &Preview, executed: &mut Executed) -> Result<String, String> {
     let action = preview.action();
     let kind = action.kind;
     let requested = catalog_id(&action.target);
@@ -136,8 +136,8 @@ pub(super) async fn verify(preview: &Preview, outcome: &mut Outcome) -> Result<S
         return Err("Not run: the plugin name is already installed or the selected installation changed. Refresh and try again.".into());
     }
     let result = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, true).await;
-    outcome.code = result.code;
-    if result.error.is_some() || result.timed_out || outcome.code != Some(0) {
+    executed.code = result.code;
+    if result.error.is_some() || result.timed_out || executed.code != Some(0) {
         return Err(format!("agy did not complete the plugin action. {HANDOFF}"));
     }
     let after = selected(list(preview.program(), preview.cwd()).await.map_err(|message| format!("Action not verified: {message}"))?);

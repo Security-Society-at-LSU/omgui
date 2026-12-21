@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -218,11 +218,7 @@ fn pair(files: &mut Vec<Candidate>, directory: &Path, editable: bool) {
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(at(path, err)),
-    }
+    omgui_fs::optional(fs::symlink_metadata(path)).map_err(|err| at(path, err))
 }
 
 fn safe_parent(path: &Path) -> Result<(), String> {

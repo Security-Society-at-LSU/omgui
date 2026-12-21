@@ -11,7 +11,7 @@ use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_tools_api::{CallCtx, ToolSpec};
-use omgui_plugins::{self as harness, Action as PluginAction, ActionKind, Capability, ComponentKind, Details, Installed, Listing, Plugin, Preview};
+use omgui_plugins::{self as harness, Action as PluginAction, ActionKind, Capability, ComponentKind, Details, Listing, Plugin, Preview};
 use omgui_mcp::import::{self, Found, Outcome as ImportOutcome};
 use omgui_mcp::{HttpHost, Manager, Options, Registry, ServerSpec, Status, ToolServer};
 use super::sandbox::ProviderRow;
@@ -68,7 +68,7 @@ struct SessionEndpoint {
 
 pub struct SessionToolsLaunch {
     runtime: Arc<Runtime>,
-    session: String,
+    session: Arc<str>,
     id: u64,
     committed: bool,
 }
@@ -89,7 +89,7 @@ impl Drop for SessionToolsLaunch {
 pub struct Runtime {
     registry: OnceCell<std::result::Result<Arc<Registry>, String>>,
     remote: std::sync::OnceLock<std::result::Result<Arc<omgui_remote::RemoteService>, String>>,
-    session_tools: Mutex<HashMap<String, SessionEndpoint>>,
+    session_tools: Mutex<HashMap<Arc<str>, SessionEndpoint>>,
     host_publication: Mutex<HostPublication>,
     omp_tools: Mutex<OmpTools>,
     sandbox: Mutex<Option<(omgui_settings_api::SandboxSettings, Arc<[ProviderRow]>)>>,
@@ -207,31 +207,29 @@ impl Runtime {
             return Err("The session is not available for tools".to_owned());
         }
         let id = self.next();
-        let weak = Arc::downgrade(self);
-        let matches_endpoint = {
-            let expected = session.to_owned();
-            let weak = weak.clone();
-            move |ctx: &CallCtx| {
-                ctx.session_id == expected && weak.upgrade().is_some_and(|runtime| {
-                    runtime.session_tools.locked().get(&expected).is_some_and(|endpoint| endpoint.id == id)
-                })
-            }
-        };
+        let session: Arc<str> = session.into();
+        let expected = session.clone();
+        let owner = Arc::downgrade(self);
         let server = ToolServer::new(tools, "workspace")
             .with_instructions("Tools this session may use. Calls follow the project's tool settings and the host's limits.")
-            .with_tool_filter(move |_, ctx| ctx.is_some_and(&matches_endpoint));
+            .with_tool_filter(move |_, ctx| {
+                ctx.is_some_and(|ctx| ctx.session_id == expected.as_ref()) && owner.upgrade().is_some_and(|runtime| {
+                    runtime.session_tools.locked().get(&expected).is_some_and(|endpoint| endpoint.id == id)
+                })
+            });
         let host = HttpHost::start(vec![("mcp".to_owned(), server)]).await.map_err(|error| format!("Can't serve session tools: {error}"))?;
-        let token = host.token(CallCtx { session_id: session.to_owned(), ..CallCtx::default() });
+        let token = host.token(CallCtx { session_id: session.to_string(), ..CallCtx::default() });
         let spec = host.spec("workspace", "mcp", &token);
         let mut endpoints = self.session_tools.locked();
-        if endpoints.contains_key(session) {
+        if endpoints.contains_key(&session) {
             return Err("This session already has a workspace tool endpoint".to_owned());
         }
-        let cleanup_session = session.to_owned();
+        let weak = Arc::downgrade(self);
+        let cleanup_session = session.clone();
         let cleanup = tokio::spawn(async move {
             loop {
                 match events.recv().await {
-                    Ok(AppEvent::Closed { session }) if session == cleanup_session => break,
+                    Ok(AppEvent::Closed { session }) if session == cleanup_session.as_ref() => break,
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => return,
                 }
@@ -240,8 +238,8 @@ impl Runtime {
                 runtime.remove_endpoint(&cleanup_session, id);
             }
         });
-        endpoints.insert(session.to_owned(), SessionEndpoint { id, _host: host, _cleanup: omgui_task::OwnedTask::new(cleanup) });
-        Ok((spec, SessionToolsLaunch { runtime: Arc::clone(self), session: session.to_owned(), id, committed: false }))
+        endpoints.insert(session.clone(), SessionEndpoint { id, _host: host, _cleanup: omgui_task::OwnedTask::new(cleanup) });
+        Ok((spec, SessionToolsLaunch { runtime: Arc::clone(self), session, id, committed: false }))
     }
 
     fn remove_endpoint(&self, session: &str, id: u64) {
@@ -936,37 +934,11 @@ fn details_view(details: &Details) -> DetailsView<'_> {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct PluginView<'a> {
-    id: &'a str,
-    name: &'a str,
-    catalog: Option<&'a str>,
-    version: Option<&'a str>,
-    scope: Option<&'a str>,
-    description: Option<&'a str>,
-    publisher: Option<&'a str>,
-    homepage: Option<&'a str>,
-    source: Option<String>,
-    installed: &'static str,
+    #[serde(flatten)]
+    plugin: &'a Plugin,
     details: Option<DetailsView<'a>>,
     capabilities: Vec<CapabilityView>,
-}
-
-fn plugin_view<'a>(id: &str, plugin: &'a Plugin) -> PluginView<'a> {
-    PluginView {
-        id: &plugin.id, name: &plugin.name, catalog: plugin.catalog.as_deref(), version: plugin.version.as_deref(), scope: plugin.scope.as_deref(),
-        description: plugin.description.as_deref(), publisher: plugin.publisher.as_deref(), homepage: plugin.homepage.as_deref(),
-        source: plugin.source.as_ref().map(ToString::to_string),
-        installed: match plugin.installed {
-            Installed::No => "no",
-            Installed::Configured => "configured",
-            Installed::Yes { enabled: Some(true) } => "enabled",
-            Installed::Yes { enabled: Some(false) } => "disabled",
-            Installed::Yes { enabled: None } => "installed",
-        },
-        details: plugin.native_details.as_ref().map(details_view),
-        capabilities: capabilities(id, Some(plugin)),
-    }
 }
 
 #[derive(Serialize)]
@@ -982,10 +954,13 @@ pub(crate) async fn tools_plugins(data_dir: String, harness: String, project: St
         let cwd = plugin_cwd(&lease, &project)?;
         Ok((cwd, program(&load_config(lease.data_dir())?, id)))
     }).await?;
-    let listing = if available { harness::available(id, &program, &cwd).await } else { harness::installed(id, &program, &cwd).await };
+    let listing = harness::inventory(id, &program, &cwd, available).await;
     let view = encode(ListingView {
         harness: id, label: harness_label(id), cwd: cwd.display().to_string(),
-        rows: listing.rows.iter().map(|plugin| plugin_view(id, plugin)).collect(), notices: &listing.notices,
+        rows: listing.rows.iter().map(|plugin| PluginView {
+            plugin, details: plugin.native_details.as_ref().map(details_view), capabilities: capabilities(id, Some(plugin)),
+        }).collect(),
+        notices: &listing.notices,
         capabilities: capabilities(id, None),
     });
     let mut listings = runtime.listings.locked();
@@ -1014,7 +989,7 @@ pub(crate) async fn tools_plugin_details(data_dir: String, harness: String, proj
     let runtime = lease.tools();
     let cwd = blocking(move || plugin_cwd(&lease, &project)).await?;
     let row = find_plugin(&runtime.listings.locked(), id, &cwd, &plugin, scope.as_deref()).ok_or_else(|| Error::from_reason("Refresh the plugins and try again"))?;
-    encode(details_view(&harness::details(id, &row).await))
+    encode(details_view(&harness::details(row).await))
 }
 
 #[derive(Deserialize)]
@@ -1091,10 +1066,6 @@ pub(crate) async fn tools_plugin_cancel(data_dir: String, id: u32) -> Result<()>
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OutcomeView { harness: String, ok: bool, summary: String, code: Option<i32>, stderr: String, reload: Option<String> }
-
 struct Running<'a>(&'a AtomicBool);
 impl Drop for Running<'_> { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
 
@@ -1121,7 +1092,7 @@ pub(crate) async fn tools_plugin_run(data_dir: String, id: u32) -> Result<String
     let outcome = harness::run(preview).await;
     let project_only = matches!(outcome.action.scope.as_deref(), Some("project" | "local"));
     runtime.listings.locked().retain(|((harness, _, folder), _)| *harness != outcome.action.harness || project_only && folder != &cwd);
-    encode(OutcomeView { harness: outcome.action.harness, ok: outcome.ok, summary: outcome.summary, code: outcome.code, stderr: outcome.stderr, reload: outcome.reload })
+    encode(outcome)
 }
 
 #[cfg(test)]
