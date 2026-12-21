@@ -70,10 +70,13 @@ pub struct Instance<'a> {
     uuid: &'a str,
 }
 
+#[derive(Serialize)]
 pub struct LoadedTile {
+    #[serde(skip)]
     profile: ActiveProfile,
-    grant_revision: String,
+    #[serde(flatten)]
     pub definition: UserTileDef,
+    grant_revision: String,
 }
 
 struct ActiveProfile {
@@ -176,17 +179,32 @@ fn checked_entry(path: &Path, directory: bool) -> io::Result<Option<Metadata>> {
 }
 
 fn checked_dir(path: &Path, create: bool) -> io::Result<bool> {
-    if checked_entry(path, true)?.is_some() {
-        return Ok(true);
-    }
-    if !create {
-        return Ok(false);
+    let exists = checked_entry(path, true)?.is_some();
+    if exists || !create {
+        return Ok(exists);
     }
     match fs::create_dir(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(checked_entry(path, true)?.is_some()),
         Err(err) => Err(err),
     }
+}
+
+fn checked_path(
+    mut path: PathBuf,
+    parts: impl IntoIterator<Item = impl AsRef<Path>>,
+    create: bool,
+    mut watch: impl FnMut(&Path),
+) -> io::Result<Option<PathBuf>> {
+    for part in parts {
+        watch(&path);
+        if !checked_dir(&path, create)? {
+            return Ok(None);
+        }
+        path.push(part);
+    }
+    watch(&path);
+    Ok(Some(path))
 }
 
 fn read_bytes(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
@@ -220,11 +238,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<ActiveProfile>> {
     watch(data_dir);
-    let data_exists = checked_entry(data_dir, true)?.is_some();
-    if !data_exists && !create_default {
-        return Ok(None);
-    }
-    if !data_exists {
+    if checked_entry(data_dir, true)?.is_none() {
+        if !create_default {
+            return Ok(None);
+        }
         fs::create_dir_all(data_dir)?;
     }
     let data_dir = fs::canonicalize(data_dir)?;
@@ -285,57 +302,29 @@ impl ActiveProfile {
         Ok(Some(Manifest { doc, imported }))
     }
 
-    fn private_dir(&self, section: &str, create: bool, mut watch: impl FnMut(&Path)) -> io::Result<Option<PathBuf>> {
+    fn private_path(&self, parts: &[&str], create: bool, watch: impl FnMut(&Path)) -> io::Result<Option<PathBuf>> {
         if !checked_dir(&self.dir, false)? {
             return Ok(None);
         }
-        let private = self.dir.join(PRIVATE_DIR);
-        watch(&private);
-        if !checked_dir(&private, create)? {
-            return Ok(None);
-        }
-        let section = private.join(section);
-        watch(&section);
-        Ok(checked_dir(&section, create)?.then_some(section))
+        checked_path(self.dir.join(PRIVATE_DIR), parts, create, watch)
     }
 
-    fn grant_path(&self, id: &str, create: bool) -> io::Result<Option<PathBuf>> {
-        Ok(self.private_dir("grants", create, |_| {})?.map(|dir| dir.join(id)))
-    }
-
-    fn grant_record(&self, id: &str, mut watch: impl FnMut(&Path)) -> io::Result<Option<Vec<u8>>> {
-        let mut read = || {
-            let Some(dir) = self.private_dir("grants", false, &mut watch)? else { return Ok(None) };
-            let path = dir.join(id);
-            watch(&path);
-            read_bytes(&path, FINGERPRINT_LEN)
-        };
-        match read() {
+    fn grant_record(&self, id: &str, watch: impl FnMut(&Path)) -> io::Result<Option<Vec<u8>>> {
+        let grant = self.private_path(&["grants", id], false, watch)
+            .and_then(|path| path.map_or(Ok(None), |path| read_bytes(&path, FINGERPRINT_LEN)));
+        match grant {
             Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied) => Ok(None),
             result => result,
         }
     }
 
     fn revoke(&self, id: &str) -> io::Result<()> {
-        let Some(path) = self.grant_path(id, false)? else { return Ok(()) };
+        let Some(path) = self.private_path(&["grants", id], false, |_| {})? else { return Ok(()) };
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
-    }
-
-    fn script_path_observed(&self, relative: &Path, mut watch: impl FnMut(&Path)) -> io::Result<Option<PathBuf>> {
-        let mut path = self.dir.join("scripts");
-        for component in relative.components() {
-            watch(&path);
-            if !checked_dir(&path, false)? {
-                return Ok(None);
-            }
-            path.push(component.as_os_str());
-        }
-        watch(&path);
-        Ok(Some(path))
     }
 
     fn new_script(&self, id: &str, source: &str, fresh: bool) -> io::Result<(String, NamedTempFile)> {
@@ -492,10 +481,8 @@ enum Definition {
 fn read_definition(profile: &ActiveProfile, imported: bool, entry: &Item, mut watch: impl FnMut(&Path)) -> io::Result<Definition> {
     let def = decode(entry)?;
     validate_title(&def.title)?;
-    let Some(script) = profile.script_path_observed(&def.file, &mut watch)? else {
-        return Ok(Definition::MissingScript(def));
-    };
-    let Some((bytes, meta)) = read_file(&script, MAX_SOURCE)? else {
+    let script = checked_path(profile.dir.join("scripts"), def.file.iter(), false, &mut watch)?;
+    let Some((bytes, meta)) = script.map_or(Ok(None), |path| read_file(&path, MAX_SOURCE))? else {
         return Ok(Definition::MissingScript(def));
     };
     let source = String::from_utf8(bytes).map_err(malformed)?;
@@ -655,7 +642,7 @@ pub fn save(data_dir: &Path, input_json: &str) -> io::Result<()> {
     if let Some((existing, entry)) = find(&manifest.doc, &input.id)? {
         let definition = decode(entry)?;
         index = Some(existing);
-        if definition.api == 2 && let Some(path) = profile.script_path_observed(&definition.file, |_| {})? {
+        if definition.api == 2 && let Some(path) = checked_path(profile.dir.join("scripts"), definition.file.iter(), false, |_| {})? {
             let old = read_bytes(&path, MAX_SOURCE)?;
             let metadata_unchanged = input.permissions.is_none() && input.title == definition.title
                 && input.session_read == definition.capabilities.iter().any(|name| name == SESSION_READ);
@@ -684,22 +671,19 @@ pub fn save(data_dir: &Path, input_json: &str) -> io::Result<()> {
     }
     profile.revoke(&input.id)?;
     let path = profile.dir.join(PROFILE_FILE);
-    if let Some((file, staged)) = staged {
-        let source = if fresh {
-            let path = profile.dir.join("scripts").join(file);
-            staged.persist_noclobber(&path).map_err(|error| error.error)?;
-            path
-        } else {
-            staged.keep().map_err(|error| error.error)?.1
-        };
-        if let Err(error) = write_atomic(&path, encoded.as_bytes()) {
-            let _ = fs::remove_file(source);
-            return Err(error);
-        }
+    let Some((file, staged)) = staged else {
+        return write_atomic(&path, encoded.as_bytes());
+    };
+    let source = if fresh {
+        let destination = profile.dir.join("scripts").join(file);
+        staged.persist_noclobber(&destination).map_err(|error| error.error)?;
+        destination
     } else {
-        write_atomic(&path, encoded.as_bytes())?;
-    }
-    Ok(())
+        staged.keep().map_err(|error| error.error)?.1
+    };
+    write_atomic(&path, encoded.as_bytes()).inspect_err(|_| {
+        let _ = fs::remove_file(source);
+    })
 }
 
 pub fn grant_review(data_dir: &Path, id: &str) -> io::Result<String> {
@@ -707,17 +691,7 @@ pub fn grant_review(data_dir: &Path, id: &str) -> io::Result<String> {
     if !loaded.definition.session_read {
         return Err(invalid("This tile does not request session read access"));
     }
-    review_json(&loaded)
-}
-
-fn review_json(loaded: &LoadedTile) -> io::Result<String> {
-    #[derive(Serialize)]
-    struct Review<'a> {
-        #[serde(flatten)]
-        definition: &'a UserTileDef,
-        grant_revision: &'a str,
-    }
-    serde_json::to_string(&Review { definition: &loaded.definition, grant_revision: &loaded.grant_revision }).map_err(malformed)
+    serde_json::to_string(&loaded).map_err(malformed)
 }
 
 pub fn set_grant(data_dir: &Path, id: &str, allow: bool, reviewed_json: Option<&str>) -> io::Result<()> {
@@ -728,10 +702,10 @@ pub fn set_grant(data_dir: &Path, id: &str, allow: bool, reviewed_json: Option<&
     let reviewed = reviewed_json.filter(|json| json.len() <= MAX_INPUT)
         .ok_or_else(|| invalid("A host confirmation is required to grant session read access"))?;
     let loaded = load(data_dir, id)?;
-    if !loaded.definition.session_read || review_json(&loaded)? != reviewed {
+    if !loaded.definition.session_read || serde_json::to_string(&loaded).map_err(malformed)? != reviewed {
         return Err(invalid("The tile or active profile changed after review"));
     }
-    let path = loaded.profile.grant_path(id, true)?.ok_or_else(|| missing("No active tile profile"))?;
+    let path = loaded.profile.private_path(&["grants", id], true, |_| {})?.ok_or_else(|| missing("No active tile profile"))?;
     write_atomic(&path, loaded.grant_revision.as_bytes())
 }
 
@@ -742,10 +716,8 @@ impl LoadedTile {
         if instance.id != self.definition.id {
             return Err(invalid("Tile instance and definition do not match"));
         }
-        let Some(dir) = self.profile.private_dir("state", create, |_| {})? else { return Ok(None) };
-        let dir = dir.join(instance.id);
-        if !checked_dir(&dir, create)? { return Ok(None) }
-        Ok(Some(dir.join(format!("{}.json", instance.uuid))))
+        let name = format!("{}.json", instance.uuid);
+        self.profile.private_path(&["state", instance.id, &name], create, |_| {})
     }
 
     pub fn read_state(&self, instance: &Instance<'_>) -> io::Result<Value> {
@@ -1092,6 +1064,10 @@ tiles = [
         let original = profiles.load("default").unwrap();
         let second = profiles.create_from("Other", &original, "default").unwrap();
         let reviewed = grant_review(data, "counter").unwrap();
+        let review: Value = serde_json::from_str(&reviewed).unwrap();
+        assert_eq!(review["id"], "counter");
+        assert_eq!(review["grant_revision"].as_str().unwrap().len(), FINGERPRINT_LEN);
+        assert!(review.get("profile").is_none());
         assert!(set_grant(data, "counter", true, None).is_err());
         select(data, &second);
         assert!(set_grant(data, "counter", true, Some(&reviewed)).is_err());
@@ -1133,7 +1109,7 @@ tiles = [
         save_tile(data, "counter", "Counter", SOURCE, true).unwrap();
         grant(data, "counter");
         let loaded = load(data, "counter").unwrap();
-        let path = loaded.profile.grant_path("counter", false).unwrap().unwrap();
+        let path = loaded.profile.private_path(&["grants", "counter"], false, |_| {}).unwrap().unwrap();
         let unrelated = data.join("other-record");
         fs::rename(&path, &unrelated).unwrap();
         symlink(&unrelated, &path).unwrap();
