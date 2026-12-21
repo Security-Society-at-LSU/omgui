@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct Instance {
+    handler: OwnedTask,
     browser: tokio::sync::Mutex<Browser>,
-    handler: JoinHandle<()>,
     display: Mutex<Option<VirtualDisplay>>,
     _profile: TempDir,
 }
@@ -41,7 +41,7 @@ impl Instance {
     pub(super) async fn launch(config: &BrowserConfig, display: Option<VirtualDisplay>, app: bool) -> Result<Arc<Self>> {
         let profile = create_profile(config.profile_root.as_deref())?;
         let (browser, handler) = platform::launch(config, &profile, display.as_ref(), app).await?;
-        Ok(Arc::new(Self { browser: tokio::sync::Mutex::new(browser), handler, display: Mutex::new(display), _profile: profile }))
+        Ok(Arc::new(Self { handler: OwnedTask::new(handler), browser: tokio::sync::Mutex::new(browser), display: Mutex::new(display), _profile: profile }))
     }
 
     pub(super) async fn new_page(&self) -> Result<Page> {
@@ -65,12 +65,6 @@ impl Instance {
             display.stop().await?;
         }
         Ok(())
-    }
-}
-
-impl Drop for Instance {
-    fn drop(&mut self) {
-        self.handler.abort();
     }
 }
 

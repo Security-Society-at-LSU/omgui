@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 const SUBSCRIBER_QUEUE: usize = 4096;
 
@@ -35,13 +35,6 @@ pub struct RemoteSession {
 }
 
 fn key(peer: NodeId) -> NodeKey { peer.into() }
-
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) { self.0.abort(); }
-}
-
 
 #[cfg(test)]
 async fn send(tx: &mut SendHalf, body: Body) -> Result<()> { wire::send(tx, &Frame::from(body)).await }
@@ -136,7 +129,7 @@ async fn subscription(node: &Node, peer: NodeId, subscribe: Subscribe, mut strea
     let (mut projection, seed) = Projection::seeded(dom, &allows, subscribe.supports_continuations, &actions)?;
     send_idle(tx, Body::Seed(seed), io_limit).await?;
     let (requests_tx, mut requests) = tokio::sync::mpsc::channel(16);
-    let _reader = AbortOnDrop(tokio::spawn(async move {
+    let _reader = OwnedTask::new(tokio::spawn(async move {
         while let Ok(Some(Frame { body: Some(body) })) = wire::recv_framed_idle(&mut rx, io_limit).await {
             if requests_tx.send(body).await.is_err() {
                 break;

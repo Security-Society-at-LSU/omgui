@@ -17,7 +17,7 @@ use omgui_workload::{PressureState, broker::{Lease, Pool}, pressure_status};
 use omgui_exec::paths::canonicalize;
 use omgui_util_api::LockExt;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 use super::{Child, Runtime, caller_access};
 use crate::{Application, Inner};
@@ -66,12 +66,8 @@ struct Client {
 }
 
 pub(crate) struct Route {
+    listener: OwnedTask,
     client: Arc<Client>,
-    listener: JoinHandle<()>,
-}
-
-impl Drop for Route {
-    fn drop(&mut self) { self.listener.abort(); }
 }
 
 impl Resources {
@@ -153,7 +149,7 @@ impl Resources {
         let socket = tokio::net::TcpListener::from_std(socket)?;
         let route = LspBroker { command: self.bridge.clone(), endpoint: socket.local_addr()?, token: omgui_id::random_hex(32) };
         let listener = executor.spawn(transport::listen(socket, route.token.clone(), client.clone(), self.service.clone()));
-        Ok((route, Arc::new(Route { client, listener })))
+        Ok((route, Arc::new(Route { listener: OwnedTask::new(listener), client })))
     }
 
     pub(super) fn forget(&mut self, id: &str) {

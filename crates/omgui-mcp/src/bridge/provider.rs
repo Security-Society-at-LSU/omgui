@@ -10,7 +10,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 const CALL_PREFIX: &str = "omgui-omp-bridge-call ";
 const DONE_TEXT: &str = "Done.";
@@ -28,8 +28,8 @@ pub fn call_prompt(id: &str, tool: &str, arguments: Map<String, Value>) -> Strin
 }
 
 pub struct ScriptedProvider {
+    _task: OwnedTask,
     addr: SocketAddr,
-    task: JoinHandle<()>,
 }
 
 impl ScriptedProvider {
@@ -48,17 +48,11 @@ impl ScriptedProvider {
                 });
             }
         });
-        Ok(Self { addr, task })
+        Ok(Self { _task: OwnedTask::new(task), addr })
     }
 
     pub fn base_url(&self) -> String {
         format!("http://{}/v1", self.addr)
-    }
-}
-
-impl Drop for ScriptedProvider {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 

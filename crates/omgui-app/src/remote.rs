@@ -10,7 +10,7 @@ use omgui_trust::{Action, GrantStore, KeySource, NodeIdentity};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
 use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 use crate::{AppEvent, Application, Inner};
 
@@ -51,19 +51,13 @@ impl RemoteSessions {
 struct Bindings {
     generation: u64,
     open: HashMap<SessionId, OpenRemote>,
-    events: Option<Listener>,
+    events: Option<OwnedTask>,
 }
 
 impl Bindings {
     fn active(&self, id: &SessionId) -> Option<RemoteBinding> {
         self.open.get(id).filter(|open| open.view.ended().is_none()).map(|open| open.binding.clone())
     }
-}
-
-pub(super) struct Listener(pub(super) JoinHandle<()>);
-
-impl Drop for Listener {
-    fn drop(&mut self) { self.0.abort(); }
 }
 
 struct OpenRemote {
@@ -142,7 +136,7 @@ impl Application {
                 return Err(omgui_util_api::error::err(Errc::AlreadyExists, "a peer node is already attached"));
             }
             let events = node.events();
-            bindings.events = Some(Listener(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
+            bindings.events = Some(OwnedTask::new(tokio::spawn(accept_peer_requests(Arc::downgrade(&self.0), events))));
             self.peer_slot().set(Some(node.clone()));
             bindings.generation += 1;
             bindings.generation

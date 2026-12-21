@@ -12,7 +12,7 @@ use omgui_remote::{Approval, Audit, Prompt, PromptQueue, PromptView, RemoteServi
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
 use tokio::sync::watch;
-use crate::remote::Listener;
+use omgui_task::OwnedTask;
 
 use crate::{Application, TIMEOUT_BY};
 
@@ -25,7 +25,7 @@ pub(crate) struct HostPrompts {
     queue: Arc<PromptQueue>,
     service: OnceLock<Arc<RemoteService>>,
     cards: Mutex<HashMap<u64, Card>>,
-    task: OnceLock<Listener>,
+    task: OnceLock<OwnedTask>,
 }
 
 type Target = (String, Arc<dyn HarnessSession>, Arc<SessionWriter>, NodeId);
@@ -82,7 +82,7 @@ impl Application {
         self.0.host_prompts.task.get_or_init(|| {
             let weak = Arc::downgrade(&self.0);
             let mut changes = self.subscribe_host_prompts();
-            Listener(tokio::spawn(async move {
+            OwnedTask::new(tokio::spawn(async move {
                 loop {
                     let Some(inner) = weak.upgrade() else { return };
                     Application(inner).sync_host_prompts();

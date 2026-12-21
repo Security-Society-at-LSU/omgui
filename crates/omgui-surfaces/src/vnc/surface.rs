@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_INITIAL: Duration = Duration::from_millis(250);
@@ -55,14 +55,8 @@ struct Shared {
 }
 
 pub struct RfbSurface {
+    _task: OwnedTask,
     shared: Arc<Shared>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for RfbSurface {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 impl RfbSurface {
@@ -77,7 +71,7 @@ impl RfbSurface {
         });
         let reader = shared.establish().await?;
         let task = tokio::spawn(Arc::clone(&shared).supervise(reader));
-        Ok(Self { shared, task })
+        Ok(Self { _task: OwnedTask::new(task), shared })
     }
 }
 

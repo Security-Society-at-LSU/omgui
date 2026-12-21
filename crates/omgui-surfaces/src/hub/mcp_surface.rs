@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 
 const POLL: Duration = Duration::from_millis(500);
 
@@ -99,16 +99,8 @@ impl Shared {
 }
 
 pub(crate) struct McpSurface {
+    _poll: Option<OwnedTask>,
     shared: Arc<Shared>,
-    poll: Option<JoinHandle<()>>,
-}
-
-impl Drop for McpSurface {
-    fn drop(&mut self) {
-        if let Some(poll) = &self.poll {
-            poll.abort();
-        }
-    }
 }
 
 impl McpSurface {
@@ -124,7 +116,7 @@ impl McpSurface {
             press: Mutex::new(None),
         });
         let poll = pixel.then(|| tokio::spawn(poll(Arc::downgrade(&shared))));
-        Self { shared, poll }
+        Self { _poll: poll.map(OwnedTask::new), shared }
     }
 
     fn in_mode(&self, mode: SurfaceMode) -> Result<SurfaceInfo> {

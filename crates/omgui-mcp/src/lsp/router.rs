@@ -8,7 +8,7 @@ use omgui_util_api::error::{Errc, Error, Result, fail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use omgui_task::OwnedTask;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{read_frame, write_frame};
@@ -27,8 +27,8 @@ const DEADLINE: Duration = Duration::from_secs(30);
 type Id = u64;
 
 pub(super) struct Router {
+    task: OwnedTask,
     join: mpsc::Sender<Join>,
-    task: JoinHandle<()>,
 }
 
 struct Join {
@@ -54,10 +54,6 @@ impl Peer {
     }
 }
 
-impl Drop for Router {
-    fn drop(&mut self) { self.task.abort(); }
-}
-
 impl Router {
     pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value) -> Result<Self>
     where
@@ -73,7 +69,7 @@ impl Router {
                 tracing::debug!(%error, "OMP LSP tunnel closed");
             }
         });
-        Ok(Self { join, task })
+        Ok(Self { task: OwnedTask::new(task), join })
     }
 
     pub(super) fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
