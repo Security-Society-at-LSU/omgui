@@ -619,7 +619,8 @@ pub(crate) fn host_tool_result(id: &Value, output: ToolOutput) -> Value {
         OutputBlock::Text(text) => json!({"type": "text", "text": text}),
         OutputBlock::Image { mime, data } => json!({"type": "image", "data": STANDARD.encode(data), "mimeType": mime}),
     }).collect();
-    let mut frame = json!({"type": "host_tool_result", "id": id, "result": {"content": content}});
+    let mut frame = json!({"type": "host_tool_result", "id": id, "result": {}});
+    frame["result"]["content"] = Value::Array(content);
     if output.is_error {
         frame["isError"] = Value::Bool(true);
     }
@@ -736,20 +737,19 @@ impl RpcClient {
         format!("{PROMPT_ID_PREFIX}{}", self.rpc.next_id())
     }
 
-    fn begin_work(&self) {
-        if let Some(hold) = &self.resume_hold { hold.store(false, Ordering::Release); }
-    }
-
-    fn allow_turn(&self, command: &Command) {
-        if matches!(command, Command::Prompt { .. } | Command::Steer { .. } | Command::LiveStart { .. }
-            | Command::LiveConnect { .. } | Command::Goal { op: GoalOp::Create { .. } | GoalOp::Resume }) {
-            self.begin_work();
+    fn frame(&self, command: Command) -> Result<Value> {
+        let frame = serde_json::to_value(&command)?;
+        if let Some(hold) = &self.resume_hold
+            && matches!(command, Command::Prompt { .. } | Command::Steer { .. } | Command::LiveStart { .. }
+                | Command::LiveConnect { .. } | Command::Goal { op: GoalOp::Create { .. } | GoalOp::Resume })
+        {
+            hold.store(false, Ordering::Release);
         }
+        Ok(frame)
     }
 
     pub(super) fn send_prompt_as(&self, id: &str, message: String, images: Vec<ImageContent>, streaming_behavior: Option<&'static str>) -> Result<()> {
-        let frame = serde_json::to_value(Command::Prompt { message, images, streaming_behavior })?;
-        self.begin_work();
+        let frame = self.frame(Command::Prompt { message, images, streaming_behavior })?;
         self.rpc.send(&rpc::v1_command(&json!(id), "prompt", frame))
     }
 
@@ -758,9 +758,8 @@ impl RpcClient {
     }
 
     pub(super) fn begin_request_as(&self, id: String, command: Command) -> Result<impl Future<Output = Result<Value>> + use<>> {
-        let frame = serde_json::to_value(&command)?;
+        let frame = self.frame(command)?;
         let method = frame["type"].as_str().unwrap_or_default().to_owned();
-        self.allow_turn(&command);
         self.rpc.begin_request_as(Value::String(id), &method, frame)
     }
 
@@ -769,9 +768,7 @@ impl RpcClient {
     }
 
     pub fn send(&self, command: Command) -> Result<()> {
-        let frame = serde_json::to_value(&command)?;
-        self.allow_turn(&command);
-        self.rpc.send(&frame)
+        self.rpc.send(&self.frame(command)?)
     }
 
     pub fn respond_ui(&self, response: &UiResponse) -> Result<()> {
@@ -822,7 +819,7 @@ impl Default for OmpFrames {
 }
 
 impl Chunks {
-    fn push(&mut self, msg: &Value) -> Result<Option<Vec<u8>>, String> {
+    fn push(&mut self, msg: Value) -> Result<Option<Value>, String> {
         let open = self.open.take();
         let mut chunk = Chunk::deserialize(msg).map_err(|e| e.to_string())?;
         let fits = match &open {
@@ -842,7 +839,7 @@ impl Chunks {
             return Err(format!("chunk sequence `{}` decoded to {got} bytes, declared {}", chunk.chunk_id, chunk.byte_length));
         }
         if last {
-            return Ok(Some(bytes));
+            return serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string());
         }
         self.open = Some((chunk, bytes));
         Ok(None)
@@ -861,42 +858,31 @@ impl Framing for OmpFrames {
         })
     }
 
-    fn classify(&self, msg: Value, is_pending: &dyn Fn(&str) -> bool) -> Option<rpc::Incoming> {
-        let kind = msg["type"].as_str().unwrap_or_default().to_owned();
-        if kind == "rpc_chunk" {
-            let pushed = self.0.locked().push(&msg).and_then(|bytes| bytes.map(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())).transpose());
-            return match pushed {
-                Ok(Some(frame)) if frame["type"] != "rpc_chunk" => self.classify(frame, is_pending),
-                Ok(Some(_)) => {
-                    tracing::warn!("a reassembled frame was itself a chunk");
-                    None
-                }
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::warn!(%err, "dropped an invalid chunk sequence");
-                    None
-                }
-            };
-        }
-        if let Some((chunk, _)) = self.0.locked().open.take() {
+    fn classify(&self, mut msg: Value, is_pending: &dyn Fn(&str) -> bool) -> Option<rpc::Incoming> {
+        let mut chunks = self.0.locked();
+        if msg["type"] == "rpc_chunk" {
+            msg = chunks.push(msg).inspect_err(|err| tracing::warn!(%err, "dropped an invalid chunk sequence")).ok()??;
+            if msg["type"] == "rpc_chunk" {
+                tracing::warn!("a reassembled frame was itself a chunk");
+                return None;
+            }
+        } else if let Some((chunk, _)) = chunks.open.take() {
             tracing::warn!(chunk_id = %chunk.chunk_id, "dropped a chunk sequence another frame interrupted");
         }
-        Some(match kind.as_str() {
-            "ready" => {
-                if let Some(limit) = msg["maxReassembledFrameBytes"].as_u64() {
-                    self.0.locked().max_bytes = limit;
-                }
-                rpc::Incoming::Notification { method: kind, params: msg }
-            }
-            "response" => match msg["id"].as_str() {
-                Some(id) if !id.starts_with(PROMPT_ID_PREFIX) || is_pending(id) => {
-                    rpc::Incoming::Response { id: id.to_owned(), result: rpc::v1_result(&msg) }
-                }
-                _ => rpc::Incoming::Notification { method: kind, params: msg },
-            },
-            "host_tool_call" | "host_uri_request" => rpc::Incoming::Request { id: msg["id"].clone(), method: kind, params: msg },
+        let kind = msg["type"].as_str().unwrap_or_default();
+        if kind == "ready" && let Some(limit) = msg["maxReassembledFrameBytes"].as_u64() {
+            chunks.max_bytes = limit;
+        }
+        drop(chunks);
+        if kind == "response" && let Some(id) = msg["id"].as_str()
+            && (!id.starts_with(PROMPT_ID_PREFIX) || is_pending(id))
+        {
+            return Some(rpc::Incoming::Response { id: id.to_owned(), result: rpc::v1_result(&msg) });
+        }
+        Some(match kind {
+            "host_tool_call" | "host_uri_request" => rpc::Incoming::Request { id: msg["id"].clone(), method: kind.to_owned(), params: msg },
             "host_tool_cancel" | "host_uri_cancel" => rpc::Incoming::Cancel { id: msg["targetId"].clone() },
-            _ => rpc::Incoming::Notification { method: kind, params: msg },
+            _ => rpc::Incoming::Notification { method: kind.to_owned(), params: msg },
         })
     }
 }

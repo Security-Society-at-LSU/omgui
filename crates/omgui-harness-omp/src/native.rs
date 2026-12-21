@@ -62,6 +62,7 @@ struct Line<'a> {
     raw: Cow<'a, str>,
     json: Map<String, Json>,
     changed: bool,
+    active: bool,
     ts: i64,
 }
 
@@ -75,7 +76,7 @@ fn parse(text: &str) -> Result<(Option<Line<'_>>, Line<'_>, Vec<Line<'_>>)> {
     let mut lines = text.lines().filter(|raw| !raw.trim().is_empty()).filter_map(|raw| match serde_json::from_str::<Json>(raw) {
         Ok(Json::Object(json)) => Some((raw, json)),
         _ => None,
-    }).enumerate().map(|(index, (raw, json))| Line { line: index as i64, raw: Cow::Borrowed(raw), json, changed: false, ts: 0 }).peekable();
+    }).enumerate().map(|(index, (raw, json))| Line { line: index as i64, raw: Cow::Borrowed(raw), json, changed: false, active: false, ts: 0 }).peekable();
     let title = lines.next_if(|line| line.str("type") == Some("title"));
     let mut header = lines.next().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "the file has no session header"))?;
     if header.str("type") != Some("session") || header.str("id").is_none() {
@@ -88,33 +89,32 @@ fn parse(text: &str) -> Result<(Option<Line<'_>>, Line<'_>, Vec<Line<'_>>)> {
 
 pub(super) fn todo_snapshot(text: &str) -> Option<Vec<OmpRewindTodo>> {
     let (_, _, entries) = parse(text).ok()?;
-    Some(latest_todos(&entries, &active_path(&entries)))
+    Some(latest_todos(&entries, active_leaf_to_root(&entries)))
 }
 
-fn latest_todos(entries: &[Line], path: &[usize]) -> Vec<OmpRewindTodo> {
-    path.iter().rev().find_map(|&index| todo::entry_snapshot(&entries[index].json)).unwrap_or_default()
+fn latest_todos(entries: &[Line], mut path: impl Iterator<Item = usize>) -> Vec<OmpRewindTodo> {
+    path.find_map(|index| todo::entry_snapshot(&entries[index].json)).unwrap_or_default()
 }
 
 pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result<()> {
     let (title_slot, mut header, mut entries) = parse(text)?;
-    for line in std::iter::once(&mut header).chain(entries.iter_mut()).filter(|line| line.changed) {
-        line.raw = Cow::Owned(serde_json::to_string(&line.json)?);
-    }
-    header.ts = header.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(0);
-    let mut previous = header.ts;
-    for entry in &mut entries {
-        entry.ts = entry.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(previous);
-        previous = entry.ts;
+    let mut previous = 0;
+    for line in std::iter::once(&mut header).chain(&mut entries) {
+        if line.changed {
+            line.raw = Cow::Owned(serde_json::to_string(&line.json)?);
+        }
+        line.ts = line.str("timestamp").and_then(omgui_time::parse_iso_ms).unwrap_or(previous);
+        previous = line.ts;
     }
 
-    let path = active_path(&entries);
+    let path: Vec<_> = active_leaf_to_root(&entries).collect();
     let title = title_slot.as_ref().and_then(|slot| slot.str("title")).or_else(|| header.str("title"));
     let id = header.str("id").unwrap_or_default();
     let mut attrs: Vec<(&str, Value)> = vec![(attr::ID, id.into()), (attr::HARNESS, HARNESS.into()), (attr::NODE, node.into()), (attr::CREATED, header.ts.into())];
     attrs.extend([(attr::SCHEMA, Value::Int(i64::from(SCHEMA_VERSION))), (attr::NATIVE_ID, id.into())]);
     attrs.extend(header.str("cwd").map(|cwd| (attr::CWD, cwd.into())));
     attrs.extend(title.map(|title| (attr::TITLE, title.into())));
-    let changes = path.iter().rev().filter_map(|&index| {
+    let changes = path.iter().filter_map(|&index| {
         let entry = &entries[index];
         model_change(entry.str("type"), entry.str("role"), entry.str("model"))
     });
@@ -126,14 +126,14 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
     if let Some(slot) = &title_slot {
         importer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_ref(), header.ts)?;
     }
-    for &index in &path {
+    for &index in path.iter().rev() {
+        entries[index].active = true;
         importer.entry(&entries[index])?;
     }
     importer.close_turn()?;
-    let ts = path.last().map_or(header.ts, |&i| entries[i].ts);
-    CurrentTodos::default().replace(&DomWriter::new(sink).at(ts), session, latest_todos(&entries, &path))?;
-    let on_path: HashSet<usize> = path.into_iter().collect();
-    for (_, entry) in entries.iter().enumerate().filter(|(index, _)| !on_path.contains(index)) {
+    let ts = path.first().map_or(header.ts, |&i| entries[i].ts);
+    CurrentTodos::default().replace(&DomWriter::new(sink).at(ts), session, latest_todos(&entries, path.into_iter()))?;
+    for entry in entries.iter().filter(|entry| !entry.active) {
         importer.insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_ref(), entry.ts)?;
     }
     Ok(())
@@ -144,23 +144,24 @@ fn migrate(header: &mut Line, entries: &mut [Line]) {
     if version.is_some_and(|v| v >= VERSION as f64) {
         return;
     }
-    if version.is_none_or(|v| v < 2.0) {
-        let ids: Vec<String> = (1..=entries.len()).map(|i| format!("{i:08x}")).collect();
-        let mut parent = Json::Null;
-        for (entry, id) in entries.iter_mut().zip(&ids) {
-            entry.json.insert("id".to_owned(), Json::String(id.clone()));
-            entry.json.insert("parentId".to_owned(), std::mem::replace(&mut parent, Json::String(id.clone())));
+    let needs_ids = version.is_none_or(|v| v < 2.0);
+    let count = entries.len() as u64;
+    let mut parent = Json::Null;
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if needs_ids {
+            let id = Json::String(format!("{:08x}", index + 1));
+            entry.json.insert("id".to_owned(), id.clone());
+            entry.json.insert("parentId".to_owned(), std::mem::replace(&mut parent, id));
             if entry.str("type") == Some("compaction")
                 && let Some(index) = entry.json.remove("firstKeptEntryIndex")
-                && let Some(kept) = index.as_u64().and_then(|i| usize::try_from(i).ok()?.checked_sub(1)).and_then(|i| ids.get(i))
+                && let Some(kept) = index.as_u64().filter(|i| (1..=count).contains(i))
             {
-                entry.json.insert("firstKeptEntryId".to_owned(), Json::String(kept.clone()));
+                entry.json.insert("firstKeptEntryId".to_owned(), Json::String(format!("{kept:08x}")));
             }
             entry.changed = true;
         }
-    }
-    for entry in entries.iter_mut().filter(|entry| entry.str("type") == Some("message")) {
-        if let Some(Json::Object(message)) = entry.json.get_mut("message")
+        if entry.str("type") == Some("message")
+            && let Some(Json::Object(message)) = entry.json.get_mut("message")
             && message.get("role").and_then(Json::as_str) == Some("hookMessage")
         {
             message.insert("role".to_owned(), Json::String("custom".to_owned()));
@@ -171,25 +172,30 @@ fn migrate(header: &mut Line, entries: &mut [Line]) {
     header.changed = true;
 }
 
-fn active_path(entries: &[Line]) -> Vec<usize> {
-    let mut path: Vec<_> = leaf_to_root(entries, |entry| (entry.str("id"), entry.str("parentId"))).collect();
-    path.reverse();
-    path
+fn active_leaf_to_root(entries: &[Line]) -> impl Iterator<Item = usize> {
+    leaf_to_root(entries, |entry| (entry.str("id"), entry.str("parentId")))
 }
 
 fn leaf_to_root<T>(entries: &[T], links: impl Fn(&T) -> (Option<&str>, Option<&str>)) -> impl Iterator<Item = usize> {
-    let by_id: HashMap<_, _> = entries.iter().enumerate().filter_map(|(i, entry)| Some((links(entry).0?, i))).collect();
-    let mut seen = HashSet::new();
-    let mut current = entries.len().checked_sub(1);
-    std::iter::from_fn(move || {
-        let index = current.take()?;
+    let mut by_id: HashMap<_, _> = entries.iter().enumerate().filter_map(|(i, entry)| Some((links(entry).0?, i))).collect();
+    std::iter::successors(entries.len().checked_sub(1), move |&index| {
         let (id, parent) = links(&entries[index]);
-        if id.is_some_and(|id| !seen.insert(id)) {
-            return None;
+        if let Some(id) = id {
+            by_id.remove(id);
         }
-        current = parent.and_then(|parent| by_id.get(parent).copied());
-        Some(index)
+        by_id.get(parent?).copied()
     })
+}
+
+#[test]
+fn migration_preserves_forward_compaction_links_and_walk_stops_at_cycles() {
+    let (_, _, mut entries) = parse(r#"{"type":"session","id":"s"}
+{"type":"compaction","firstKeptEntryIndex":2}
+{"type":"compaction","firstKeptEntryIndex":3}"#).unwrap();
+    assert_eq!(entries[0].str("firstKeptEntryId"), Some("00000002"));
+    assert!(!entries[1].json.contains_key("firstKeptEntryId"));
+    entries[0].json.insert("parentId".into(), Json::from("00000002"));
+    assert_eq!(active_leaf_to_root(&entries).take(3).collect::<Vec<_>>(), [1, 0]);
 }
 
 fn qualified_selector(model: &str) -> bool {
@@ -454,7 +460,7 @@ pub(crate) fn export_string(dom: &Dom) -> Result<String> {
     raws.sort_by_key(|(line, _)| *line);
 
     let mut out = String::new();
-    let mut writer = Writer { parent: Json::Null, used: HashSet::new(), first_kept: Vec::new(), entries: Vec::new() };
+    let mut writer = Writer::default();
     let header_line = session.int_attr(X_LINE);
     let mut archive = Vec::new();
     for (line, raw) in &raws {
@@ -503,7 +509,6 @@ pub(crate) fn export_string(dom: &Dom) -> Result<String> {
                     writer.emit(child.id, child.int_attr(attr::CREATED).unwrap_or(0), json!({"type": "reset_boundary"}));
                 } else {
                     writer.emit(child.id, child.int_attr(attr::CREATED).unwrap_or(0), json!({"type": "compaction", "summary": child.text, "tokensBefore": child.int_attr(attr::TOKENS_BEFORE).unwrap_or(0)}));
-                    writer.first_kept.push(writer.entries.len() - 1);
                 }
             }
             _ => {}
@@ -516,10 +521,10 @@ pub(crate) fn export_string(dom: &Dom) -> Result<String> {
     Ok(out)
 }
 
+#[derive(Default)]
 struct Writer {
     parent: Json,
     used: HashSet<String>,
-    first_kept: Vec<usize>,
     entries: Vec<Map<String, Json>>,
 }
 
@@ -533,8 +538,8 @@ impl Writer {
             }
             id = format!("{base}-{suffix}");
         }
-        for index in self.first_kept.drain(..) {
-            self.entries[index].insert("firstKeptEntryId".to_owned(), Json::String(id.clone()));
+        if let Some(previous) = self.entries.last_mut().filter(|entry| entry["type"] == "compaction") {
+            previous.insert("firstKeptEntryId".to_owned(), Json::String(id.clone()));
         }
         let Json::Object(fields) = fields else { return };
         let mut entry = Map::new();

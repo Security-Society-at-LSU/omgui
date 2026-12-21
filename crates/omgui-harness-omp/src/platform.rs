@@ -175,7 +175,7 @@ impl Launcher {
     pub(crate) async fn start(&self, _config: NativeWorkerConfig, _tools: Vec<ToolSpec>) -> Result<NativeWorkerStatus> {
         match self {
             #[cfg(unix)]
-            Self::Connected(launcher) if launcher.is_open() => launcher.start(_config, _tools).await,
+            Self::Connected(launcher) if launcher.is_open() => launcher.request(jam::Operation::Start(_config, _tools)).await,
             _ => Err(unsupported(crate::HARNESS, "native jam workers")),
         }
     }
@@ -183,7 +183,7 @@ impl Launcher {
     pub(crate) async fn status(&self, _attempt_id: &str) -> Result<NativeWorkerStatus> {
         match self {
             #[cfg(unix)]
-            Self::Connected(launcher) if launcher.is_open() => launcher.status(_attempt_id).await,
+            Self::Connected(launcher) if launcher.is_open() => launcher.request(jam::Operation::Status(_attempt_id.into())).await,
             _ => Err(unsupported(crate::HARNESS, "native jam workers")),
         }
     }
@@ -191,7 +191,7 @@ impl Launcher {
     pub(crate) async fn cancel(&self, _attempt_id: &str) -> Result<NativeWorkerStatus> {
         match self {
             #[cfg(unix)]
-            Self::Connected(launcher) if launcher.is_open() => launcher.cancel(_attempt_id).await,
+            Self::Connected(launcher) if launcher.is_open() => launcher.request(jam::Operation::Cancel(_attempt_id.into())).await,
             _ => Err(unsupported(crate::HARNESS, "native jam workers")),
         }
     }

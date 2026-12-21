@@ -242,44 +242,39 @@ impl OmpOAuthLogin {
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
         let mut login = std::pin::pin!(client.login(&self.provider.id, ui_tx));
         let mut pending: Option<String> = None;
-        let mut controls_open = true;
-        loop {
+        let update = loop {
             tokio::select! {
                 biased;
                 Some(request) = ui_rx.recv() => {
                     if !self.handle_ui(request, &updates, &mut pending).await { return; }
                 }
-                control = controls.recv(), if controls_open => match control {
-                    Some(LoginControl::SubmitInput(value)) => {
+                Some(control) = controls.recv() => match control {
+                    LoginControl::SubmitInput(value) => {
                         if let Some(id) = pending.take()
                             && let Err(err) = client.rpc.respond_ui(&wire::UiResponse::Value { id, value }).map_err(rpc_error)
                         {
-                            let _ = updates.send(LoginUpdate::Failed(err.to_string())).await;
-                            return;
+                            break LoginUpdate::Failed(err.to_string());
                         }
                     }
-                    Some(LoginControl::Cancel) => {
+                    LoginControl::Cancel => {
                         if let Some(id) = pending.take() {
                             let _ = client.rpc.respond_ui(&wire::UiResponse::Cancelled { id });
                         }
-                        let _ = updates.send(LoginUpdate::Cancelled).await;
-                        return;
+                        break LoginUpdate::Cancelled;
                     }
-                    None => controls_open = false,
                 },
                 result = &mut login => {
                     while let Ok(request) = ui_rx.try_recv() {
                         if !self.handle_ui(request, &updates, &mut pending).await { return; }
                     }
-                    let update = match result {
+                    break match result {
                         Ok(()) => LoginUpdate::Succeeded { account: None },
                         Err(err) => LoginUpdate::Failed(err.to_string()),
                     };
-                    let _ = updates.send(update).await;
-                    return;
                 }
             }
-        }
+        };
+        let _ = updates.send(update).await;
     }
 
     async fn handle_ui(&self, request: wire::UiRequest, updates: &mpsc::Sender<LoginUpdate>, pending: &mut Option<String>) -> bool {

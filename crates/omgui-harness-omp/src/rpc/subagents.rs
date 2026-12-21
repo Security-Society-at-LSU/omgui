@@ -36,7 +36,7 @@ impl SubagentLifecycle {
                 source: agent_source(self.agent_source.as_deref()),
                 index: self.index,
                 background: self.detached,
-                transcript_available: transcript_available(self.session_file.as_deref()),
+                transcript_available: availability(self.session_file.as_deref()),
                 ..RunDetails::default()
             },
             status: Some(status),
@@ -73,7 +73,7 @@ impl SubagentProgress {
         details.assignment = self.assignment.as_deref().and_then(|text| safe_run_text(text, ASSIGNMENT)).or(details.assignment.take());
         details.task = self.task.as_deref().and_then(|text| safe_run_text(text, ASSIGNMENT)).or(details.task.take());
         details.background = self.detached;
-        details.transcript_available = transcript_available(self.session_file.as_deref());
+        details.transcript_available = availability(self.session_file.as_deref());
         details.completion_percent = p["completionPercent"].as_i64().filter(|percent| (0..=100).contains(percent));
         details.stage = text(p, "stage", LABEL);
         details.tool_count = p["toolCount"].as_i64();
@@ -160,7 +160,7 @@ pub(crate) fn task_run_results(result: &Json) -> impl Iterator<Item = (&str, Age
             aborted,
             truncated: r["truncated"].as_bool(),
             isolated: r["isolated"].as_bool(),
-            branch_available: availability(r, "branchName"),
+            branch_available: availability(r["branchName"].as_str()),
             patch_available: patch_available(r),
         };
         if result != RunResult::default() {
@@ -226,23 +226,16 @@ fn retry(value: &Json) -> Option<RunRetry> {
     (retry != RunRetry::default()).then_some(retry)
 }
 
-fn availability(value: &Json, key: &str) -> Option<bool> {
-    value[key].as_str().map(|s| !s.trim().is_empty())
-}
-
-fn transcript_available(session_file: Option<&str>) -> Option<bool> {
-    session_file.map(|path| !path.trim().is_empty())
+fn availability(value: Option<&str>) -> Option<bool> {
+    value.map(|s| !s.trim().is_empty())
 }
 
 fn patch_available(result: &Json) -> Option<bool> {
-    let root = availability(result, "patchPath")
+    let root = availability(result["patchPath"].as_str())
         .map(|has_path| has_path && result["hasRootChanges"].as_bool() != Some(false));
     let nested = result["nestedPatchPaths"].as_array()
         .map(|paths| paths.iter().any(|path| path.as_str().is_some_and(|path| !path.trim().is_empty())));
-    match (root, nested) {
-        (Some(root), Some(nested)) => Some(root || nested),
-        _ => root.or(nested),
-    }
+    root.into_iter().chain(nested).reduce(|a, b| a || b)
 }
 
 fn agent_source(source: Option<&str>) -> Option<String> {
@@ -263,7 +256,7 @@ fn text(value: &Json, key: &str, limit: usize) -> Option<String> {
 fn tool_preview(value: &Json, key: &str, key_name: &str) -> Option<String> {
     match value[key_name].as_str() {
         Some("path" | "file_path" | "url") => {
-            return availability(value, key).filter(|present| *present).map(|_| "[redacted]".into());
+            return availability(value[key].as_str()).filter(|present| *present).map(|_| "[redacted]".into());
         }
         None | Some("command" | "pattern" | "query" | "task" | "prompt") => {}
         Some(_) => return None,

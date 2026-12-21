@@ -10,7 +10,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Command;
@@ -84,7 +84,7 @@ struct Tool<'a> {
     load_mode: &'static str,
 }
 
-enum Operation {
+pub(super) enum Operation {
     Start(NativeWorkerConfig, Vec<ToolSpec>),
     Status(String),
     Cancel(String),
@@ -125,19 +125,7 @@ impl Launcher {
     pub(super) fn is_open(&self) -> bool { !self.requests.is_closed() }
     pub(super) fn close(&self) { self.task.abort(); }
 
-    pub(super) async fn start(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> Result<NativeWorkerStatus> {
-        self.request(Operation::Start(config, tools)).await
-    }
-
-    pub(super) async fn status(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
-        self.request(Operation::Status(attempt_id.into())).await
-    }
-
-    pub(super) async fn cancel(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
-        self.request(Operation::Cancel(attempt_id.into())).await
-    }
-
-    async fn request(&self, op: Operation) -> Result<NativeWorkerStatus> {
+    pub(super) async fn request(&self, op: Operation) -> Result<NativeWorkerStatus> {
         let (reply, response) = oneshot::channel();
         let closed = || omgui_util_api::error::err(Errc::Closed, "OMP jam launcher connection closed");
         tokio::time::timeout(REQUEST_TIMEOUT, async {
@@ -317,20 +305,16 @@ impl io::Write for Frame {
 }
 
 async fn read_frame(read: &mut BufReader<OwnedReadHalf>, line: &mut Vec<u8>) -> io::Result<Value> {
-    loop {
-        let available = read.fill_buf().await?;
-        if available.is_empty() { return Err(io::ErrorKind::UnexpectedEof.into()); }
-        let newline = available.iter().position(|&b| b == b'\n');
-        let len = newline.unwrap_or(available.len());
-        if len > MAX_FRAME - line.len() { return invalid("jam launcher frame exceeds the size limit"); }
-        line.extend_from_slice(&available[..len]);
-        read.consume(len + usize::from(newline.is_some()));
-        if newline.is_some() {
-            let frame = serde_json::from_slice(line).map_err(io::Error::other)?;
-            line.clear();
-            return Ok(frame);
-        }
+    let mut bounded = read.take((MAX_FRAME + 1 - line.len()) as u64);
+    bounded.read_until(b'\n', line).await?;
+    if line.last() != Some(&b'\n') {
+        if line.len() > MAX_FRAME { return invalid("jam launcher frame exceeds the size limit"); }
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
+    line.pop();
+    let frame = serde_json::from_slice(line).map_err(io::Error::other)?;
+    line.clear();
+    Ok(frame)
 }
 
 fn invalid<T>(message: &'static str) -> io::Result<T> { Err(io::Error::new(io::ErrorKind::InvalidData, message)) }
