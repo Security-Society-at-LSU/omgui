@@ -7,7 +7,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures::FutureExt;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_tools_api::{CallCtx, OutputBlock, ToolOutput, ToolRun, ToolSpec};
 use omgui_tools_api::mcp::{McpHost, McpServer, Route, SurfaceResources};
@@ -167,18 +166,21 @@ impl ServerHandler for ToolServer {
     }
 }
 
-fn host_tool_name(server: &str, tool: &str) -> String {
-    format!("{server}__{tool}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
+    routed_tools(manager, filter, true)
 }
 
-pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
+pub(crate) fn routed_tools(manager: &Manager, filter: Arc<Filter>, namespace: bool) -> Vec<ToolSpec> {
     let mut specs = Vec::new();
     let mut names = HashSet::new();
     for (server, status, tools) in manager.catalog(|spec, status, tools| (spec.name.clone(), status, tools)) {
+        let prefix = if namespace { format!("{server}__") } else { String::new() };
         for tool in tools.iter().filter(|tool| filter(&server, &tool.name) && status == Status::Running) {
-            let name = host_tool_name(&server, &tool.name);
+            let name: String = prefix.chars().chain(tool.name.chars())
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
             if !names.insert(name.clone()) {
-                tracing::warn!(tool = name, "two MCP tools map to the same host tool name; keeping the first");
+                let tool = if namespace { name } else { format!("{server}__{name}") };
+                tracing::warn!(tool, "two MCP tools map to the same host tool name; keeping the first");
                 continue;
             }
             let description = match tool.description.as_deref() {
@@ -195,7 +197,7 @@ pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
                 destructive: hint(|a| a.destructive_hint),
                 run: Arc::new(move |_: CallCtx, args: Value| {
                     let route = route.clone();
-                    async move {
+                    Box::pin(async move {
                         let arguments = match args {
                             Value::Object(map) => Some(map),
                             Value::Null => None,
@@ -203,8 +205,7 @@ pub fn host_tools(manager: &Manager, filter: Arc<Filter>) -> Vec<ToolSpec> {
                         };
                         let (manager, filter, target, called) = &*route;
                         manager.call_tool(target, called, arguments, filter.as_ref()).await.map(to_output)
-                    }
-                    .boxed()
+                    })
                 }),
             });
         }

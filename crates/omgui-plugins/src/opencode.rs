@@ -16,6 +16,7 @@ use url::Url;
 const SCHEMA: &str = "https://opencode.ai/config.json";
 const RELOAD: &str = "Restart OpenCode for this change to take effect. OMGUI does not verify whether the runtime loaded the plugin.";
 const CONFIG_ONLY: &str = "Configured in OpenCode; runtime loading has not been verified.";
+pub(super) const INVALID_SCOPE: &str = "Choose OpenCode project or user scope.";
 const TOGGLE: &str = "OpenCode 1.x has no per-entry enable or disable setting. Add or remove the native configuration reference instead.";
 const MANUAL: &str = "Manage this configuration in OpenCode, then refresh.";
 const V2: &str = "This editor supports OpenCode 1.x `plugin` configuration, not OpenCode 2 `plugins` configuration. Manage it in OpenCode, then refresh.";
@@ -75,7 +76,7 @@ pub(super) fn preview(action: Action, program: &Path, cwd: &Path, row: Option<Pl
         cwd: cwd.to_owned(),
         effects: vec![effect, "Changes only this configuration reference. OpenCode handles loading; no package, cache or source files are changed by OMGUI.".into()],
         warnings,
-        reload: Some(RELOAD.into()),
+        reload: Some(RELOAD),
         expected: row.map(Box::new),
         opencode_edit: Some(edit),
     })
@@ -110,23 +111,6 @@ fn override_notice() -> Option<String> {
         .map(|key| format!("OpenCode uses custom configuration ({key}). {MANUAL}"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scope { Project, User }
-
-impl Scope {
-    fn from_action(action: &Action) -> Result<Self, String> {
-        match action.scope.as_deref() {
-            Some("project") => Ok(Self::Project),
-            Some("user") => Ok(Self::User),
-            _ => Err("Choose OpenCode project or user scope.".into()),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self { Self::Project => "project", Self::User => "user" }
-    }
-}
-
 struct Paths {
     project: Result<PathBuf, String>,
     user: Option<PathBuf>,
@@ -153,10 +137,10 @@ impl Paths {
         }
     }
 
-    fn candidates(&self, scope: Scope) -> Result<(&Path, Vec<Candidate>), String> {
+    fn candidates(&self, scope: &str) -> Result<(&Path, Vec<Candidate>), String> {
         let mut files = Vec::new();
         let parent = match scope {
-            Scope::User => {
+            "user" => {
                 let user = self.user.as_ref().ok_or("Cannot locate the OpenCode user configuration directory.")?;
                 if let Some(home) = &self.legacy_home && home != user {
                     pair(&mut files, home, false);
@@ -168,7 +152,7 @@ impl Paths {
                 }
                 user
             }
-            Scope::Project => {
+            "project" => {
                 if self.project_disabled { return Err("Project configuration is disabled by OPENCODE_DISABLE_PROJECT_CONFIG.".into()) }
                 let cwd = self.project.as_ref().map_err(Clone::clone)?;
                 let mut dirs = Vec::new();
@@ -182,6 +166,7 @@ impl Paths {
                 files.retain(|file| !self.is_user_config(&file.path));
                 cwd
             }
+            _ => return Err(INVALID_SCOPE.into()),
         };
         Ok((parent, files))
     }
@@ -192,7 +177,7 @@ impl Paths {
 
     fn listing(&self) -> Listing {
         let mut listing = Listing::default();
-        for scope in [Scope::Project, Scope::User] {
+        for scope in ["project", "user"] {
             match self.candidates(scope) {
                 Ok((_, files)) => for file in files {
                     let contents = match read(&file.path) {
@@ -357,7 +342,7 @@ impl<'a> Entry<'a> {
             .then_some(Self { spec: string.value, spec_range: string.range.start..string.range.end, range })
     }
 
-    fn row(&self, path: &Path, scope: Scope, editable: bool) -> Plugin {
+    fn row(&self, path: &Path, scope: &str, editable: bool) -> Plugin {
         let spec = self.spec.as_ref();
         let (name, source, version) = if let Some(path) = configured_local(spec, path) {
             (path.file_name().and_then(|name| name.to_str()).unwrap_or(spec).to_owned(), Source::Path(path), None)
@@ -372,7 +357,7 @@ impl<'a> Entry<'a> {
         let editable = editable && public_id.is_some();
         let id = public_id.unwrap_or_else(|| format!("opencode:readonly:{:016x}", fingerprint((path, spec))));
         Plugin {
-            id, name, scope: Some(scope.as_str().into()), source: Some(source),
+            id, name, scope: Some(scope.into()), source: Some(source),
             version, installed: Installed::Configured,
             native_details: Some(Details {
                 components: Err("Plugin components are not known from configuration alone.".into()),
@@ -478,14 +463,14 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
     }
     if let Some(message) = &paths.custom { return Err(message.clone()) }
     if paths.pure && kind != ActionKind::Remove { return Err("OpenCode pure mode skips external plugins.".into()) }
-    let scope = Scope::from_action(action)?;
+    let scope = super::actions::plugin_scope(action)?;
     let target = match kind {
         ActionKind::Remove => None,
         _ => Some(selection(&action.target, kind == ActionKind::Update)?),
     };
     let requested = match kind {
         ActionKind::Update => {
-            let row = previous.filter(|row| row.scope.as_deref() == Some(scope.as_str()) && row.installed == Installed::Configured)
+            let row = previous.filter(|row| row.scope.as_deref() == Some(scope) && row.installed == Installed::Configured)
                 .ok_or("Refresh and select the exact configured OpenCode plugin to update.")?;
             Some(row.id.as_str())
         }
@@ -532,23 +517,23 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
                 _ => return Err("Choose a different source for the local plugin, or a different exact version of the same npm package.".into()),
             }
             if entry.spec == replacement.as_str() { return Err("Choose a different exact plugin version.".into()) }
-            let effect = format!("Replace {} with {replacement} in OpenCode {} configuration.", entry.spec, scope.as_str());
+            let effect = format!("Replace {} with {replacement} in OpenCode {scope} configuration.", entry.spec);
             (vec![(entry.spec_range.clone(), quoted(replacement))], effect)
         } else {
-            let effect = format!("Remove {} from OpenCode {} configuration.", entry.spec, scope.as_str());
+            let effect = format!("Remove {} from OpenCode {scope} configuration.", entry.spec);
             (removal(text, config, position), effect)
         };
         if previous.is_some_and(|row| row.id != id) { return Err(STALE.into()) }
         (file.path.clone(), changes, effect)
     } else {
         let existing = files.iter().filter(|(file, _, _)| file.editable)
-            .min_by_key(|(_, _, config)| scope == Scope::User && !config.plugin);
+            .min_by_key(|(_, _, config)| scope == "user" && !config.plugin);
         let spec = target.as_deref().expect("install has target");
         let (path, changes) = match existing {
             Some((file, text, config)) => (file.path.clone(), insertion(text, config, spec)),
             None => (parent.join("opencode.jsonc"), insertion("", &Config::default(), spec)),
         };
-        (path, changes, format!("Add {spec} to OpenCode {} configuration.", scope.as_str()))
+        (path, changes, format!("Add {spec} to OpenCode {scope} configuration."))
     };
     safe_parent(&path)?;
     if target.as_ref().is_some_and(|spec| row_id(&path, spec, "edit").len() > MAX_ROW_ID) {

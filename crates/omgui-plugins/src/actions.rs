@@ -25,7 +25,7 @@ pub fn capabilities(harness: &str, plugin: Option<&Plugin>) -> Vec<Capability> {
     let Some(plugin) = plugin else {
         return match harness {
             "omp" => vec![Capability::Native(ActionKind::AddMarketplace)],
-            "claude" => vec![Capability::Handoff(ActionKind::AddMarketplace, "Run `claude plugin marketplace add <source>` in a terminal, then Refresh.".into())],
+            "claude" => vec![handoff(ActionKind::AddMarketplace, "claude plugin marketplace add <source>")],
             "codex" => vec![Capability::Unavailable(ActionKind::AddMarketplace, "Codex marketplace plugins are configured with the Codex CLI, not OMGUI.".into())],
             _ => Vec::new(),
         };
@@ -66,7 +66,7 @@ pub fn capabilities(harness: &str, plugin: Option<&Plugin>) -> Vec<Capability> {
     }
 }
 
-fn handoff(kind: ActionKind, command: String) -> Capability {
+fn handoff(kind: ActionKind, command: impl std::fmt::Display) -> Capability {
     Capability::Handoff(kind, format!("Run `{command}` in a terminal, then Refresh."))
 }
 
@@ -74,10 +74,10 @@ fn toggle(enabled: Option<bool>) -> ActionKind {
     if enabled == Some(false) { ActionKind::Enable } else { ActionKind::Disable }
 }
 
-fn plugin_id(raw: &str) -> Result<String, String> {
+fn plugin_id(raw: &str) -> Result<&str, String> {
     let valid = |part: &str| !part.starts_with('-') && super::valid_part(part);
     match raw.split_once('@') {
-        Some((name, marketplace)) if valid(name) && valid(marketplace) => Ok(raw.to_owned()),
+        Some((name, marketplace)) if valid(name) && valid(marketplace) => Ok(raw),
         _ => Err(format!("`{raw}` is not a plugin id. Use name@marketplace.")),
     }
 }
@@ -104,12 +104,13 @@ fn observed(entry: Option<&Value>) -> &'static str {
     }
 }
 
-fn plugin_scope(action: &Action) -> Result<&str, String> {
+pub(super) fn plugin_scope(action: &Action) -> Result<&str, String> {
     match (action.harness.as_str(), action.scope.as_deref()) {
         ("codex", Some("user")) => Ok("user"),
         ("codex", _) => Err(CODEX_SCOPE.into()),
         (_, Some(scope @ ("user" | "project"))) | ("claude", Some(scope @ "local")) => Ok(scope),
         ("claude", _) => Err("Choose user, project or local scope.".into()),
+        ("opencode", _) => Err(super::opencode::INVALID_SCOPE.into()),
         _ => Err("Choose user or project scope.".into()),
     }
 }
@@ -134,7 +135,7 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
         (agy::ID, _) => return agy::preview(action, program, cwd),
         ("omp", ActionKind::AddMarketplace) => {
             let source = marketplace_source(&action.target, cwd)?;
-            effects.push(format!("Registers marketplace {source} for omp (user profile {}).", profile()));
+            effects.push(format!("Registers marketplace {source} for omp (user profile {}).", super::omp::profile()));
             effects.push("Fetches its catalog. Installs nothing.".into());
             effects.push("Claude Code and other harnesses are not changed.".into());
             warnings.push("Catalogs you add can point at third-party code; install only from publishers you trust.".into());
@@ -180,7 +181,7 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
                 }
             }
             let flag = if claude { "-s" } else { "--scope" };
-            let mut args = vec!["plugin".into(), verb(harness, kind).into(), id, flag.into(), scope.into()];
+            let mut args = vec!["plugin".into(), verb(harness, kind).into(), id.into(), flag.into(), scope.into()];
             let reload = if claude {
                 if kind == ActionKind::Remove { args.push("-y".into()); }
                 args.push("--json".into());
@@ -204,7 +205,7 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
             } else {
                 effects.push(format!("Uninstalls {id} from Codex and removes its local cache."));
             }
-            (vec!["plugin".into(), verb(harness, kind).into(), id, "--json".into()], Some(RELOAD_CODEX))
+            (vec!["plugin".into(), verb(harness, kind).into(), id.into(), "--json".into()], Some(RELOAD_CODEX))
         }
         _ => return Err(format!(
             "{} is not available natively for {harness} in OMGUI. Run the {harness} command in a terminal instead.",
@@ -218,7 +219,7 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
         cwd: cwd.to_owned(),
         effects,
         warnings,
-        reload: reload.map(str::to_owned),
+        reload,
         expected: None,
         opencode_edit: None,
     })
@@ -227,7 +228,7 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
 pub fn preview_with_row(action: Action, program: &Path, cwd: &Path, row: Option<Plugin>) -> Result<Preview, String> {
     if action.harness == "opencode" { return super::opencode::preview(action, program, cwd, row, TRUSTED) }
     let mut plan = preview(action, program, cwd)?;
-    if plan.action.harness == "antigravity" && plan.action.kind != ActionKind::Install {
+    if plan.action.harness == agy::ID && plan.action.kind != ActionKind::Install {
         let row = row.filter(|row| row.id == plan.action.target && row.local.is_some() && matches!(row.installed, Installed::Yes { .. }))
             .ok_or("Refresh the Antigravity inventory and select an installed plugin first.")?;
         if plan.action.kind == ActionKind::Enable && let Some(details) = &row.native_details {
@@ -236,12 +237,6 @@ pub fn preview_with_row(action: Action, program: &Path, cwd: &Path, row: Option<
         plan.expected = Some(Box::new(row));
     }
     Ok(plan)
-}
-
-fn profile() -> String {
-    let profile = std::env::var("OMP_PROFILE").or_else(|_| std::env::var("PI_PROFILE")).unwrap_or_default();
-    let profile = profile.trim();
-    if profile.is_empty() || profile == "default" { "default".into() } else { profile.into() }
 }
 
 fn marketplace_source(raw: &str, cwd: &Path) -> Result<String, String> {
@@ -360,8 +355,7 @@ impl Preview {
     }
 
     async fn plugin_list(&self) -> Result<Value, String> {
-        let args = ["plugin".to_owned(), "list".to_owned(), "--json".to_owned()];
-        let executed = execute_native(self.program(), &args, self.cwd(), LIST_TIMEOUT, false).await;
+        let executed = list_native(self.program(), self.cwd(), false).await;
         let harness = &self.action().harness;
         if let Some(error) = executed.error {
             return Err(format!("could not run {}: {error}", self.manager()));
@@ -374,7 +368,7 @@ impl Preview {
         }
         if executed.code != Some(0) {
             let code = executed.code.map_or_else(|| "unknown".into(), |code| code.to_string());
-            return Err(format!("`{harness} plugin list --json` exited {code}.{}", first_line(&executed.stderr.text)));
+            return Err(format!("`{harness} plugin list --json` exited {code}.{}", first_output(&[&executed.stderr.text])));
         }
         let unreadable = |err: String| format!("`{harness} plugin list --json` printed unreadable JSON: {err}");
         if harness == "codex" {
@@ -440,7 +434,7 @@ impl Outcome {
                 ActionKind::AddMarketplace => "add the marketplace".to_owned(),
                 _ => format!("{} {id}", preview.args()[1]),
             };
-            return Err(format!("{name} could not {operation} (exit {code}).{}", first_line(&self.stderr)));
+            return Err(format!("{name} could not {operation} (exit {code}).{}", first_output(&[&self.stderr])));
         }
         if self.action.harness == "claude" && result.is_none() {
             return Err("Claude Code reported no result.".into());
@@ -547,7 +541,7 @@ async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut O
             ActionKind::Disable => "enabled",
             _ => "not installed",
         };
-        let detail = if harness == "omp" { first_output(&outcome.stdout, &outcome.stderr) } else { String::new() };
+        let detail = if harness == "omp" { first_output(&[&outcome.stdout, &outcome.stderr]) } else { String::new() };
         return Err(format!("{} reported success but {id} is still {state} at {scope} scope.{detail}{note}", preview.manager()));
     }
 
@@ -653,13 +647,9 @@ fn claude_other_scopes(list: &Value, id: &str, scope: &str, cwd: &Path) -> Vec<S
     rows
 }
 
-fn first_line(stderr: &str) -> String {
-    stderr.lines().map(str::trim).find(|line| !line.is_empty()).map_or_else(String::new, |line| format!(" {line}"))
-}
-
-fn first_output(stdout: &str, stderr: &str) -> String {
-    let line = first_line(stdout);
-    if line.is_empty() { first_line(stderr) } else { line }
+fn first_output(streams: &[&str]) -> String {
+    streams.iter().flat_map(|stream| stream.lines()).map(str::trim).find(|line| !line.is_empty())
+        .map_or_else(String::new, |line| format!(" {line}"))
 }
 
 #[derive(Default)]
@@ -669,6 +659,10 @@ struct Executed {
     stderr: Captured,
     timed_out: bool,
     error: Option<String>,
+}
+
+async fn list_native(program: &Path, cwd: &Path, agy: bool) -> Executed {
+    execute_native(program, &["plugin".into(), "list".into(), "--json".into()], cwd, LIST_TIMEOUT, agy).await
 }
 
 async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Duration, agy: bool) -> Executed {

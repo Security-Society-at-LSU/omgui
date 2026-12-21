@@ -1,4 +1,4 @@
-use super::{Component, ComponentKind, Details, Plugin, read_json, string as text};
+use super::{Component, ComponentKind, Details, Plugin, read_json, string as text, string_or_field};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ fn inspect(local: Option<&Path>) -> Details {
 
     for relative in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
         let Some(manifest) = collect(object(root, relative), &mut problems) else { continue };
-        for (label, value) in [("License", text(&manifest, "license")), ("Repository", repository(&manifest)), ("Keywords", keywords(&manifest))] {
+        for (label, value) in [("License", text(&manifest, "license")), ("Repository", string_or_field(&manifest["repository"], "url")), ("Keywords", keywords(&manifest))] {
             if let Some(value) = value && !details.facts.iter().any(|(known, _)| *known == label) { details.facts.push((label, value)) }
         }
         components.extend(named(&manifest, "lspServers").into_iter().map(|name| Component { kind: ComponentKind::Lsp, name }));
@@ -108,25 +108,20 @@ fn entries<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = (&'a String,
     value[key].as_object().or_else(|| value.as_object()).into_iter().flatten().filter(|(name, _)| !name.is_empty())
 }
 
-fn repository(manifest: &Value) -> Option<String> {
-    let repository = manifest.get("repository")?;
-    repository.as_str().map(str::to_owned).or_else(|| text(repository, "url"))
-}
-
 fn keywords(manifest: &Value) -> Option<String> {
     let keywords: Vec<_> = manifest.get("keywords")?.as_array()?.iter().filter_map(Value::as_str).map(str::trim).filter(|word| !word.is_empty()).collect();
     (!keywords.is_empty()).then(|| keywords.join(", "))
 }
 
 fn extension_name(extension: &Value) -> Option<String> {
-    extension.as_str().map(str::to_owned).or_else(|| text(extension, "name")).or_else(|| text(extension, "id"))
+    string_or_field(extension, "name").or_else(|| text(extension, "id"))
 }
 
 fn named(value: &Value, key: &str) -> Vec<String> {
     let Some(servers) = value.get(key) else { return Vec::new() };
     match servers {
         Value::Object(fields) => fields.keys().filter(|name| !name.is_empty()).cloned().collect(),
-        Value::Array(items) => items.iter().filter_map(|item| item.as_str().map(str::to_owned).or_else(|| text(item, "name"))).collect(),
+        Value::Array(items) => items.iter().filter_map(|item| string_or_field(item, "name")).collect(),
         _ => Vec::new(),
     }
 }

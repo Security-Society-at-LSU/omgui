@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use omgui_account_api::McpTransport;
 use omgui_util_api::error::{Errc, Result, fail};
 
-use crate::{Manager, ServerSpec, Status, ToolServer, allow_all, host_tools};
+use crate::{Manager, ServerSpec, Status, ToolServer, allow_all, serve::routed_tools};
 
 pub async fn run_loa_bridge() -> Result<()> {
     let read = |name| std::env::var(name).map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, format!("missing {name}")));
@@ -23,10 +23,7 @@ pub async fn run_loa_bridge() -> Result<()> {
     let ready = status.wait_for(|s| matches!(s, Status::Running | Status::Error(_))).await
         .map_err(|_| omgui_util_api::error::err(Errc::Io, "loa connection closed"))?.clone();
     if let Status::Error(error) = ready { return fail(Errc::Protocol, error) }
-    let mut tools = host_tools(&manager, std::sync::Arc::new(allow_all));
-    for tool in &mut tools {
-        if let Some(name) = tool.name.strip_prefix("loa__") { tool.name = name.to_owned(); }
-    }
+    let tools = routed_tools(&manager, std::sync::Arc::new(allow_all), false);
     let result = ToolServer::new(tools, "loa").serve_stdio().await;
     manager.shutdown().await;
     result

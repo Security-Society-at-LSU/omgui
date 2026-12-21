@@ -18,14 +18,14 @@ const CALL_PREFIX: &str = "omgui-omp-bridge-call ";
 const DONE_TEXT: &str = "Done.";
 
 #[derive(Serialize, Deserialize)]
-struct CallMarker {
-    id: String,
-    tool: String,
+struct CallMarker<T = String> {
+    id: T,
+    tool: T,
     arguments: Map<String, Value>,
 }
 
 pub fn call_prompt(id: &str, tool: &str, arguments: Map<String, Value>) -> String {
-    let marker = CallMarker { id: id.into(), tool: tool.into(), arguments };
+    let marker = CallMarker { id, tool, arguments };
     format!("{CALL_PREFIX}{}", serde_json::to_string(&marker).unwrap_or_default())
 }
 

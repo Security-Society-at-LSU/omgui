@@ -160,7 +160,7 @@ pub struct Preview {
     cwd: PathBuf,
     effects: Vec<String>,
     warnings: Vec<String>,
-    reload: Option<String>,
+    reload: Option<&'static str>,
     expected: Option<Box<Plugin>>,
     opencode_edit: Option<opencode::Edit>,
 }
@@ -170,7 +170,7 @@ impl Preview {
     pub fn cwd(&self) -> &Path { &self.cwd }
     pub fn effects(&self) -> &[String] { &self.effects }
     pub fn warnings(&self) -> &[String] { &self.warnings }
-    pub fn reload(&self) -> Option<&str> { self.reload.as_deref() }
+    pub fn reload(&self) -> Option<&str> { self.reload }
 
     pub fn command(&self) -> String {
         if self.opencode_edit.is_some() {
@@ -272,8 +272,8 @@ async fn inventory(id: &str, program: &Path, cwd: &Path, available: bool) -> Lis
     let read: fn(&Path, &Path) -> Inventory = match id {
         "opencode" if available => return Listing::noticed("No OpenCode gallery is available here. Enter an exact npm name, name@1.2.3, or an absolute local plugin path. OpenCode resolves it after restart.".into()),
         "opencode" => return opencode::installed(program, cwd).await,
-        "antigravity" if available => return Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
-        "antigravity" => return actions::agy::installed(program, cwd).await,
+        actions::agy::ID if available => return Listing::noticed(format!("Browse Antigravity's native catalog at {AGY_MARKETPLACE}.")),
+        actions::agy::ID => return actions::agy::installed(program, cwd).await,
         "codex" => return codex(program, cwd, available).await.unwrap_or_else(Listing::noticed),
         "claude" => claude::list,
         "omp" => omp::list,
@@ -330,11 +330,10 @@ fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [
         .filter_map(|row| row.id.strip_suffix(&suffix).map(|name| Cow::Owned(name.to_owned()))).collect();
     let mut invalid = 0;
     for entry in entries {
-        if !entry.is_object() || entry.get("version").is_some_and(|version| !version.is_string() && !version.is_null()) {
+        let Some(name) = field(entry, "name").filter(|_| entry["version"].is_null() || entry["version"].is_string()) else {
             invalid += 1;
             continue;
-        }
-        let Some(name) = field(entry, "name") else { invalid += 1; continue };
+        };
         let source = entry.get("source").and_then(parse_source);
         let local = match &source {
             Some(Source::Path(path)) => resolve_local(root, path),
@@ -343,10 +342,7 @@ fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [
         let enrich = |row: &mut Plugin| {
             if row.version.is_none() { row.version = string(entry, "version"); }
             if row.description.is_none() { row.description = string(entry, "description"); }
-            if row.publisher.is_none() {
-                let author = &entry["author"];
-                row.publisher = author.as_str().map(str::to_owned).or_else(|| string(author, "name"));
-            }
+            if row.publisher.is_none() { row.publisher = string_or_field(&entry["author"], "name"); }
             if row.category.is_none() { row.category = string(entry, "category"); }
             if row.homepage.is_none() { row.homepage = string(entry, "homepage"); }
         };
@@ -374,6 +370,10 @@ fn field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
 
 fn string(value: &serde_json::Value, key: &str) -> Option<String> {
     field(value, key).map(str::to_owned)
+}
+
+fn string_or_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.as_str().map(str::to_owned).or_else(|| string(value, key))
 }
 
 fn parse_source(value: &serde_json::Value) -> Option<Source> {
@@ -487,10 +487,10 @@ fn parse_codex(stdout: &[u8], available: bool) -> Result<Listing, String> {
     let rows = rows.ok_or_else(|| format!("Invalid Codex plugin inventory: missing `{field}`."))?;
     Ok(Listing {
         rows: rows.into_iter().map(|row| {
-            let local_source = row.source.as_ref().filter(|source| source.source.as_deref() == Some("local"));
-            let (source, local) = match local_source.and_then(|source| source.path.as_deref()) {
-                Some(path) => (Source::Path(path.to_owned()), proven_dir(path)),
-                None => (Source::Other(format!("marketplace {}", row.marketplace_name)), None),
+            let local_source = row.source.filter(|source| source.source.as_deref() == Some("local"));
+            let (local, source) = match local_source.and_then(|source| source.path) {
+                Some(path) => (proven_dir(&path), Source::Path(path)),
+                None => (None, Source::Other(format!("marketplace {}", row.marketplace_name))),
             };
             let installed = if row.installed.unwrap_or(!available) { Installed::Yes { enabled: row.enabled } } else { Installed::No };
             Plugin {

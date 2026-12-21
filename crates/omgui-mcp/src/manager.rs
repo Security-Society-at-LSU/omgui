@@ -311,8 +311,12 @@ impl Manager {
     }
 
     pub async fn surfaces(&self, server: &str) -> Result<Vec<(SurfaceUri, Resource)>> {
+        self.map_surfaces(server, |uri, resource| (uri, resource)).await
+    }
+
+    pub(crate) async fn map_surfaces<T>(&self, server: &str, map: impl Fn(SurfaceUri, Resource) -> T) -> Result<Vec<T>> {
         let resources = self.list_resources(server).await?;
-        Ok(resources.into_iter().filter_map(|resource| Some((surface_uri(&resource)?, resource))).collect())
+        Ok(resources.into_iter().filter_map(|resource| Some(map(surface_uri(&resource)?, resource))).collect())
     }
 
     pub async fn probe(&self, spec: &ServerSpec) -> Result<Vec<Tool>> {

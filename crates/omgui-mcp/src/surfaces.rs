@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 const META_KEY: &str = "omp/surface";
 
 #[derive(Deserialize)]
-struct SurfaceMeta {
+struct SurfaceMeta<'a> {
     width: u32,
     height: u32,
-    mode: String,
+    mode: &'a str,
 }
 
 pub(crate) fn resource(info: SurfaceInfo) -> Resource {
@@ -44,9 +44,7 @@ impl McpClient for Manager {
     }
 
     fn declared<'a>(&'a self, server: &'a str) -> Reply<'a, Result<Vec<SurfaceInfo>>> {
-        Box::pin(async move {
-            Ok(self.surfaces(server).await?.into_iter().map(|(uri, resource)| declared_info(uri, resource)).collect())
-        })
+        Box::pin(self.map_surfaces(server, declared_info))
     }
 
     fn document<'a>(&'a self, server: &'a str, uri: &'a SurfaceUri) -> Reply<'a, Result<(Option<String>, Bytes)>> {

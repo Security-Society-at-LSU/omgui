@@ -158,6 +158,8 @@ fn unsupported_and_malformed_configs_are_not_treated_as_empty() {
     let (f, paths) = project();
     let config = f.project.join("opencode.jsonc");
     let install = action(ActionKind::Install, "project", "benign@1.2.3");
+    let local = action(ActionKind::Install, "local", "benign@1.2.3");
+    assert_eq!(draft(&paths, &local, None).err().unwrap(), "Choose OpenCode project or user scope.");
     for (text, notice) in [
         (r#"{"plugins": [{"package":"other"}]}"#, "OpenCode 2"),
         (r#"{"plugin":["a"] "model":"b"}"#, "Invalid OpenCode"),

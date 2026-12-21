@@ -1,9 +1,9 @@
-use super::{Action, ActionKind, Capability, Installed, LIST_TIMEOUT, Outcome, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, not_run};
+use super::{Action, ActionKind, Capability, Installed, Outcome, Plugin, Preview, TIMEOUT, TRUSTED, execute_native, not_run};
 use crate::{Component, ComponentKind, Details, Listing, Source};
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::{Path, PathBuf}};
 
-pub(super) const ID: &str = "antigravity";
+pub(crate) const ID: &str = "antigravity";
 const GOOGLE: &str = "antigravity-plugins-official";
 const PARTNERS: &str = "antigravity-plugins-partners";
 const HANDOFF: &str = "Open Antigravity's /plugin manager for setup or sign-in, then Refresh.";
@@ -62,8 +62,7 @@ fn parse(stdout: &str) -> Result<Vec<Plugin>, String> {
 }
 
 async fn list(program: &Path, cwd: &Path) -> Result<Vec<Plugin>, String> {
-    let args = ["plugin".into(), "list".into(), "--json".into()];
-    let result = execute_native(program, &args, cwd, LIST_TIMEOUT, true).await;
+    let result = super::list_native(program, cwd, true).await;
     match (result.error, result.timed_out, result.stdout.truncated, result.code) {
         (Some(error), _, _, _) => Err(format!("Could not run agy: {error}")),
         (_, true, _, _) => Err("Antigravity plugin inventory timed out.".into()),
@@ -110,7 +109,7 @@ pub(super) fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Prev
     };
     let warnings = if matches!(action.kind, ActionKind::Install | ActionKind::Enable) { vec![TRUSTED.into(), HANDOFF.into()] } else { Vec::new() };
     Ok(Preview { args: vec!["plugin".into(), super::verb(ID, action.kind).into(), id.clone()], action, program: executable(program)?,
-        cwd: cwd.to_owned(), effects: vec![effect], warnings, reload: Some(ACP.into()), expected: None,
+        cwd: cwd.to_owned(), effects: vec![effect], warnings, reload: Some(ACP), expected: None,
         opencode_edit: None })
 }
 

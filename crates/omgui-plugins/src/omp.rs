@@ -65,8 +65,16 @@ pub(super) struct MarketplacePaths {
     pub root: PathBuf,
 }
 
+pub(super) fn profile() -> String {
+    let name = std::env::var("OMP_PROFILE").or_else(|_| std::env::var("PI_PROFILE")).unwrap_or_default();
+    match name.trim() {
+        "" => "default".into(),
+        trimmed => trimmed.into(),
+    }
+}
+
 pub(super) fn marketplace_paths(home: &Path) -> Result<MarketplacePaths, String> {
-    let profile = std::env::var("OMP_PROFILE").or_else(|_| std::env::var("PI_PROFILE")).unwrap_or_default();
+    let profile = profile();
     let profile = profile_name(&profile).map_err(|()| "Invalid omp profile name.".to_owned())?;
     let base = profiled(home.join(config_dir()), profile);
     let root = xdg_root(&base, profile).unwrap_or_else(|| base.clone());
@@ -161,22 +169,15 @@ fn registry(base: &Path, path: &Path) -> omgui_util_api::error::Result<Option<Ma
 
 fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: &Path) {
     let path = root.join("marketplaces.json");
-    let registry = match registry(base, &path) {
-        Ok(Some(registry)) => registry,
-        Ok(None) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
-        Err(err) => {
-            inventory.available.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message));
-            return;
+    let marketplaces = match registry(base, &path) {
+        Ok(Some(registry)) if registry.version.as_u64() != Some(1) => {
+            return inventory.available.notices.push(format!("Ignoring omp marketplace registry `{}` with an unsupported version.", path.display()));
         }
+        Ok(Some(registry)) if !registry.marketplaces.is_empty() => registry.marketplaces,
+        Ok(_) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
+        Err(err) => return inventory.available.notices.push(format!("Could not read omp marketplace registry: {err}", err = err.message)),
     };
-    if registry.version.as_u64() != Some(1) {
-        inventory.available.notices.push(format!("Ignoring omp marketplace registry `{}` with an unsupported version.", path.display()));
-        return;
-    }
-    if registry.marketplaces.is_empty() {
-        inventory.available.notices.push("No omp plugin marketplaces are configured.".into());
-    }
-    for marketplace in registry.marketplaces {
+    for marketplace in marketplaces {
         if marketplace.name.is_empty() {
             inventory.available.notices.push(format!("Ignoring an unnamed entry in omp marketplace registry `{}`.", path.display()));
             continue;
