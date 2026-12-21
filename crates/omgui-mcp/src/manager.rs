@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use omgui_base_api::surface::SurfaceUri;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Error, OrCode, Result, fail};
-use omgui_exec::exec::StderrTail;
-use omgui_workload::{Owner, track_tokio};
+use omgui_exec::exec::{self, StderrTail};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation, JsonObject, ReadResourceRequestParams, Resource,
     ResourceContents, Tool,
@@ -391,22 +390,19 @@ type Connection<H> = (RunningService<RoleClient, H>, Option<StderrTail>);
 async fn last_line(stderr: Option<StderrTail>) -> Option<String> {
     let stderr = stderr?;
     let _ = tokio::time::timeout(STDERR_DRAIN, stderr.closed()).await;
-    stderr.joined().lines().rev().find(|line| !line.trim().is_empty()).map(str::to_owned)
+    stderr.last_nonempty()
 }
 
 async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest::Client, timeout: Duration) -> Result<Connection<H>> {
     let failed = |message: String| omgui_util_api::error::err(Errc::Io, format!("couldn't connect to `{}`: {message}", spec.name));
     let (serving, stderr) = match &spec.transport {
         McpTransport::Stdio { command: program, args, env } => {
-            let mut command = omgui_exec::exec::command_with_env(std::path::Path::new(program), env.iter());
+            let mut command = exec::command_with_env(std::path::Path::new(program), env.iter());
             command.args(args);
-            let command = track_tokio(command, Owner::Job(format!("MCP: {}", spec.name))).map_err(|e| failed(format!("can't run `{program}`: {e}")))?;
-            let mut command = command.wrapped();
+            let spawn_error = |e| failed(format!("can't run `{program}`: {e}"));
+            let mut command = exec::track_job(command, format!("MCP: {}", spec.name)).map_err(spawn_error)?.wrapped();
             crate::platform::tree(&mut command);
-            let (transport, stderr) = TokioChildProcess::builder(command)
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| failed(format!("can't run `{program}`: {e}")))?;
+            let (transport, stderr) = TokioChildProcess::builder(command).stderr(Stdio::piped()).spawn().map_err(spawn_error)?;
             let stderr = stderr.map(|s| {
                 let server = spec.name.clone();
                 StderrTail::spawn_filtered(s, 20, move |line| {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::park;
 use std::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
@@ -92,13 +93,6 @@ async fn counted<T>(calls: &AtomicUsize, gate: Option<&Notify>, result: T) -> T 
     calls.fetch_add(1, Ordering::SeqCst);
     if let Some(gate) = gate { gate.notified().await; }
     result
-}
-
-fn park<F: Future>(future: F) -> std::pin::Pin<Box<F>> {
-    use futures::FutureExt;
-    let mut future = Box::pin(future);
-    assert!(future.as_mut().now_or_never().is_none());
-    future
 }
 
 async fn check_shared_probe(outcome: Result<u32, &'static str>) {

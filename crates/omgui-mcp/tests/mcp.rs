@@ -58,8 +58,10 @@ fn trial<F: Future<Output = ()> + 'static>(name: &str, test: fn() -> F) -> Trial
     })
 }
 
-fn manager() -> Manager {
-    Manager::new(Options { backoff: Backoff { initial: Duration::from_millis(10), max: Duration::from_millis(200) }, connect_timeout: LIMIT }).unwrap()
+fn manager(servers: impl IntoIterator<Item = ServerSpec>) -> Manager {
+    let manager = Manager::new(Options { backoff: Backoff { initial: Duration::from_millis(10), max: Duration::from_millis(200) }, connect_timeout: LIMIT }).unwrap();
+    for spec in servers { manager.add(spec).unwrap(); }
+    manager
 }
 
 fn fake_stdio() -> (String, BTreeMap<String, String>) {
@@ -77,15 +79,14 @@ async fn wait_status(manager: &Manager, name: &str, wanted: impl Fn(&Status) -> 
 }
 
 async fn next_event(events: &mut tokio::sync::broadcast::Receiver<Event>, wanted: impl Fn(&Event) -> bool) -> Event {
-    let next = async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let event = events.recv().await.unwrap();
             if wanted(&event) {
                 return event;
             }
         }
-    };
-    tokio::time::timeout(LIMIT, next).await.expect("event didn't arrive in time")
+    }).await.expect("event didn't arrive in time")
 }
 
 fn running(status: &Status) -> bool {
@@ -108,8 +109,7 @@ async fn stdio_shutdown_kills_the_server_descendant() {
     let pid_file = dir.path().join("descendant.pid");
     let (command, mut env) = fake_stdio();
     env.insert(DESCENDANT_ENV.into(), pid_file.to_str().unwrap().into());
-    let manager = manager();
-    manager.add(ServerSpec::new("tree", McpTransport::Stdio { command, args: Vec::new(), env }).unwrap()).unwrap();
+    let manager = manager([ServerSpec::new("tree", McpTransport::Stdio { command, args: Vec::new(), env }).unwrap()]);
     wait_status(&manager, "tree", running).await;
     let pid = std::fs::read_to_string(pid_file).unwrap().parse::<u32>().unwrap();
     let process = unsafe { OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SYNCHRONIZE, 0, pid)) };
@@ -119,9 +119,8 @@ async fn stdio_shutdown_kills_the_server_descendant() {
 }
 
 async fn stdio_server_lists_calls_reads_and_filters() {
-    let manager = manager();
-    manager.add(fake_spec("fake")).unwrap();
-    manager.add(ServerSpec::new("ghost", omgui_mcp::parse_command("/nonexistent/omgui-mcp-ghost --x").unwrap()).unwrap()).unwrap();
+    let ghost = ServerSpec::new("ghost", omgui_mcp::parse_command("/nonexistent/omgui-mcp-ghost --x").unwrap()).unwrap();
+    let manager = manager([fake_spec("fake"), ghost]);
     wait_status(&manager, "fake", running).await;
     let ghost = wait_status(&manager, "ghost", |status| matches!(status, Status::Error(_))).await;
     assert!(matches!(&ghost, Status::Error(message) if message.contains("/nonexistent/omgui-mcp-ghost")), "{ghost:?}");
@@ -160,8 +159,7 @@ async fn stdio_server_lists_calls_reads_and_filters() {
 }
 
 async fn crashed_server_restarts_with_its_error_shown() {
-    let manager = manager();
-    manager.add(fake_spec("fake")).unwrap();
+    let manager = manager([fake_spec("fake")]);
     wait_status(&manager, "fake", running).await;
     let first = call_text(&manager, "fake", "pid", json!({})).await;
     manager.start("fake").unwrap();
@@ -179,7 +177,7 @@ async fn registry_saves_probes_edits_and_imports() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigStore::in_dir(dir.path());
     let saved = || store.load().unwrap().mcp_servers.into_keys().collect::<Vec<_>>();
-    let registry = Registry::open(store.clone(), manager()).await.unwrap();
+    let registry = Registry::open(store.clone(), manager([])).await.unwrap();
     let manager = registry.manager();
 
     let url = fake::serve_http("secret").await;
@@ -207,7 +205,7 @@ async fn registry_saves_probes_edits_and_imports() {
     assert_eq!(registry.set_enabled("two", true).await.unwrap_err().code, Errc::NotFound);
 
     manager.shutdown().await;
-    let registry = Registry::open(store.clone(), self::manager()).await.unwrap();
+    let registry = Registry::open(store.clone(), self::manager([])).await.unwrap();
     assert_eq!(registry.specs().await.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ["web"]);
     let (command, env) = fake_stdio();
     let path = dir.path().join(".mcp.json");
@@ -258,9 +256,7 @@ async fn import_fixture_table() {
 }
 
 async fn host_tools_route_calls_through_the_filter() {
-    let manager = manager();
-    manager.add(fake_spec("fake")).unwrap();
-    manager.add(ServerSpec { enabled: false, ..fake_spec("off") }).unwrap();
+    let manager = manager([fake_spec("fake"), ServerSpec { enabled: false, ..fake_spec("off") }]);
     wait_status(&manager, "fake", running).await;
     let tools = omgui_mcp::host_tools(&manager, Arc::new(|server: &str, tool: &str| server == "fake" && tool != "crash"));
     let names: Vec<_> = tools.iter().map(|spec| spec.name.as_str()).collect();
@@ -287,8 +283,7 @@ async fn http_tool_server_filter_applies_to_discovery_and_invocation() {
     let host = omgui_mcp::HttpHost::start(vec![("loa".into(), server)]).await.unwrap();
     let token = host.token(CallCtx { session_id: "allowed".into(), ..Default::default() });
     let spec = host.spec("loa", "loa", &token);
-    let manager = manager();
-    manager.add(ServerSpec::new("loa", spec.transport).unwrap()).unwrap();
+    let manager = manager([ServerSpec::new("loa", spec.transport).unwrap()]);
     wait_status(&manager, "loa", running).await;
     let names: Vec<_> = manager.tools("loa", &allow_all).unwrap().into_iter().map(|tool| tool.name).collect();
     assert_eq!(names, ["allowed"]);

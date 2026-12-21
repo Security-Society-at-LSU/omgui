@@ -126,6 +126,10 @@ impl StderrTail {
 
     pub fn joined(&self) -> String { self.0.borrow().iter().map(String::as_str).collect::<Vec<_>>().join("\n") }
 
+    pub fn last_nonempty(&self) -> Option<String> {
+        self.0.borrow().iter().rev().find(|line| !line.is_empty()).cloned()
+    }
+
     pub async fn closed(&self) {
         let mut tail = self.0.clone();
         while tail.changed().await.is_ok() {}

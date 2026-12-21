@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use tokio::process::Command;
 use super::*;
+use crate::park;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 #[cfg(unix)]
@@ -77,15 +78,10 @@ async fn timed_out_and_aborted_requests_release_their_slots() {
     let (core, mut frames) = Core::channel(FRAMING);
     let rpc = Arc::new(StdioRpc { core, next: AtomicU64::new(0), kill: watch::channel(()).0 });
     let inbound = Arc::new(wire::WireCall::default());
-    let request = {
-        let rpc = rpc.clone();
-        tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(1), rpc.request_as(json!("old"), "test", Json::Null)).await
-        })
-    };
+    let timed = park(tokio::time::timeout(Duration::from_secs(1), rpc.request_as(json!("old"), "test", Json::Null)));
     assert!(frames.recv().await.is_some());
     assert!(rpc.core.state.locked().pending.contains_key("old"));
-    assert!(request.await.unwrap().is_err());
+    assert!(timed.await.is_err());
     assert!(rpc.core.state.locked().pending.is_empty());
 
     let start = |id: &'static str| {
@@ -325,9 +321,8 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
         drain_started.await.unwrap();
         assert_eq!(peer.read(&mut first).await.unwrap(), 0, "stdin must already be closed during stderr drain");
 
-        let mut overlap = std::pin::pin!(core.begin_request_as(json!(1), "test", Json::Null)
+        let overlap = park(core.begin_request_as(json!(1), "test", Json::Null)
             .expect("a request during stderr drain should wait for the diagnostic"));
-        assert!(overlap.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         release.send(()).unwrap();
         assert_exit(&exit, overlap.await.unwrap_err());
         transport.await.unwrap();
