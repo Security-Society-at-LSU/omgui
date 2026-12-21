@@ -2,7 +2,7 @@ use super::*;
 use crate::USER;
 use omgui_ext_api::Delivery;
 
-const LEAD: &str = "lead";
+use super::ROOT as LEAD;
 
 fn board_call(app: &Fixture, session: &str, name: &str, args: Value, unread: usize) -> String {
     let text = app.tool(session, name, args).unwrap();
@@ -103,19 +103,12 @@ fn omp_board_tools_respect_private_channels_and_persist_threads_and_unread() {
     app.update(LEAD, actions::JamAction::Read { ids: vec![private.into(), reply.into()] }).unwrap();
     drop(app);
     let reopened = Fixture::new(dir.path());
-    let board = reopened.boards().load(LEAD).unwrap();
+    let board = reopened.board();
     let thread = board.post(private).unwrap();
     assert_eq!(thread.content, "Revised announcement marker");
     assert_eq!(thread.replies[0].content, "Confidential reply marker");
     assert_eq!(board.unread(child).iter().map(|item| item.post.as_str()).collect::<Vec<_>>(), [posted(&unseen)]);
     assert_eq!(board.unread(USER).iter().map(|item| item.post.as_str()).collect::<Vec<_>>(), [posted(&public), posted(&unseen)]);
-}
-
-fn permissions(mode: &str) -> ExtensionCall {
-    ExtensionCall::Action {
-        tile: "jam".into(), action: "jamLibrary".into(), gesture: true,
-        payload: json!({"session":LEAD, "request":{"kind":"permissions", "mode":mode}}),
-    }
 }
 
 #[test]
@@ -124,7 +117,7 @@ fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
     app.event(LEAD, EventKind::DecisionWaiting { decision: 42 });
     assert!(app.host.borrow().answers.is_empty());
     assert_eq!(app.boards().presence(LEAD)[LEAD].as_str(), "waiting on input");
-    app.request(permissions("tools")).unwrap();
+    app.permissions("tools");
     let host = app.host.borrow();
     let answers: Vec<_> = host.answers.iter().filter(|(id, ..)| id == LEAD).collect();
     assert_eq!(answers, [&(LEAD.to_owned(), 0, json!("allow_once"))]);
@@ -134,7 +127,7 @@ fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
 fn agent_modes_auto_answer_new_app_tool_approvals() {
     for mode in ["tools", "full"] {
         let (_dir, app) = Fixture::opened();
-        app.request(permissions(mode)).unwrap();
+        app.permissions(mode);
         app.host.borrow_mut().answers.clear();
         app.event(LEAD, EventKind::DecisionWaiting { decision: 42 });
         assert_eq!(app.host.borrow().answers, [(LEAD.to_owned(), 42, json!("allow_once"))]);
@@ -145,7 +138,7 @@ fn agent_modes_auto_answer_new_app_tool_approvals() {
 fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
     let (dir, app) = Fixture::opened();
     app.action("second", "open", json!({}), false).unwrap();
-    app.request(permissions("tools")).unwrap();
+    app.permissions("tools");
     let saved = serde_json::from_str(&app.host.borrow().settings[0]).unwrap();
     drop(app);
     let reopened = Fixture::new(dir.path());
@@ -159,17 +152,15 @@ fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
 
 fn scoped_graph_member(app: &Fixture) -> String {
     let dir = app.host.borrow().data.join("jams");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("checks.toml"), [
+    file(dir.join("checks.toml"), &[
         "[interface]\noutcomes = ['ready']\n".into(),
         source::agent("worker", "Review the interface.", &["ready"]) + "channel = '#notes'\n",
-    ].concat()).unwrap();
-    std::fs::write(dir.join("scoped.toml"), instance("review", "checks") + "channel = '#contract'\n").unwrap();
+    ].concat());
+    file(dir.join("scoped.toml"), &(instance("review", "checks") + "channel = '#contract'\n"));
     app.command("jammin");
     app.command("jammin scoped");
     app.admit(true);
-    let board = app.boards().load(LEAD).unwrap();
-    let child = board.by_label("review/worker").unwrap().id.clone();
+    let child = app.board().by_label("review/worker").unwrap().id.clone();
     app.event(&child, EventKind::TurnStarted);
     app.event(&child, EventKind::DecisionWaiting { decision: 1 });
     child

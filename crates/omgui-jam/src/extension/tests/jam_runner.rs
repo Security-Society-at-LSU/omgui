@@ -73,8 +73,7 @@ fn restart_relaunches_only_the_unfinished_node() {
     app.done("worker-1","ok");
     app.admit(true);
     let first = app.latest().nodes[0].clone();
-    app.request(ExtensionCall::Deactivate {}).unwrap();
-    app.request(ExtensionCall::Activate {}).unwrap();
+    app.reopen();
     app.admit(true);
     let run = app.latest();
     assert_eq!(run.nodes[0],first);

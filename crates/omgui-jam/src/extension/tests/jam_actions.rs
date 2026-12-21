@@ -5,9 +5,8 @@ use std::fs;
 
 #[test]
 fn human_board_actions_follow_archived_lineage_and_check_visibility() {
-    let (_dir, app) = Fixture::temporary();
+    let (_dir, app) = Fixture::with_board("ask");
     let boards = app.boards();
-    boards.create("lead", "lead", "ask").unwrap();
     boards.create("other", "lead", "ask").unwrap();
     boards.join("lead", "worker", "test-worker").unwrap();
     boards.channel("lead", "worker", "#hidden", &[]).unwrap();
@@ -120,9 +119,8 @@ fn human_run_actions_restore_and_scope_controls_and_rerun_through_current_safety
 
 #[test]
 fn dragging_nodes_persists_only_the_target_runs_layout() {
-    let (dir, app) = Fixture::temporary();
+    let (dir, app) = Fixture::with_board("ask");
     let boards = app.boards();
-    boards.create("lead", "lead", "ask").unwrap();
     let graph = crate::graph::load_source(
         "[[node]]\nid='prep'\nprompt='Prepare'\noutcomes=['ok']\n[[node]]\nid='check'\nafter=['prep']\nprompt='Verify'\noutcomes=['ok']",
         &Roots::default(), BTreeMap::new(),

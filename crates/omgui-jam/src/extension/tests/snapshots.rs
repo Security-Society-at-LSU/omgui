@@ -1,5 +1,9 @@
 use super::*;
 
+fn by_id<'a>(rows: &'a Value, id: &str) -> &'a Value {
+    rows.as_array().unwrap().iter().find(|row| row["id"] == id).unwrap()
+}
+
 #[test]
 fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     use crate::{USER, board::AutoState, graph::{Roots, load_source}, run::{Action, Run}};
@@ -62,8 +66,7 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     finished.set_clock(2000);
     finished.start();
     finished.set_clock(3000);
-    finished.done("ship", "released", "Draft shipped", vec!["first recipient".into(), "second recipient".into()]).unwrap();
-    let mut actions = finished.ended("ship");
+    let mut actions = finished.finish_with("ship", "released", "Draft shipped", &["first recipient", "second recipient"]);
     let mut dispatched = Vec::new();
     for (outcome, summary) in [("sent", "Delivered"), ("sent", "Delivered"), ("released", "Verified")] {
         let command = actions.into_iter().find_map(exec).unwrap();
@@ -94,7 +97,7 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
         { "name": "#main", "private": false },
         { "name": "#private", "private": true, "memberIds": ["lead", "member"] },
     ]));
-    let worker = expected["members"].as_array().unwrap().iter().find(|m| m["id"] == "member").unwrap();
+    let worker = by_id(&expected["members"], "member");
     assert_eq!(worker["label"], "worker");
     assert_eq!(worker["status"], "Reviewing the draft");
     assert_eq!(worker["state"], "working");
@@ -137,8 +140,7 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     assert_eq!(finished["detailed"], true);
     assert_eq!(&requested["runs"][1], run);
     assert_eq!(finished["positions"], json!({}));
-    let finished_nodes = finished["nodes"].as_array().unwrap();
-    let finished_node = |id: &str| finished_nodes.iter().find(|node| node["id"] == id).unwrap();
+    let finished_node = |id: &str| by_id(&finished["nodes"], id);
     assert_eq!(finished_node("ship"), &json!({
         "id": "ship", "label": "ship", "state": "done", "detail": "released — Draft shipped",
         "definition": { "kind": "agent", "agent": null, "harness": null, "prompt": "Ship the draft", "description": null },
@@ -172,31 +174,25 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     assert!(run["outcome"].is_null());
     assert_eq!(run["activity"][0], json!({"at": 1234, "text": "Run started"}));
     assert_eq!(run["positions"], json!({"review": [17.5, -25.0], "checks/report": [100.0, 200.0]}));
-    let nodes = run["nodes"].as_array().unwrap();
-    let node = |id: &str| nodes.iter().find(|node| node["id"] == id).unwrap();
-    assert_eq!(node("review")["state"], "running");
-    assert_eq!(node("review")["detail"], "Reviewing the draft");
-    assert_eq!(node("review")["definition"], json!({
-        "kind": "agent", "agent": "reviewer", "harness": null, "prompt": "Review the draft",
-        "description": "Check the draft before publishing",
-    }));
+    let node = |id: &str| by_id(&run["nodes"], id);
+    for (id, agent, harness, prompt, description, state, detail) in [
+        ("review", Some("reviewer"), None, "Review the draft", Some("Check the draft before publishing"), "running", "Reviewing the draft"),
+        ("publish", None, Some("omp"), "Publish the draft", None, "waiting", ""),
+        ("checks/report", None, None, "Report your findings", Some("Record the inspection result"), "waiting", ""),
+    ] {
+        let row = node(id);
+        assert_eq!(row["state"], state, "{id}");
+        assert_eq!(row["detail"], detail, "{id}");
+        assert_eq!(row["definition"], json!({
+            "kind":"agent", "agent":agent, "harness":harness, "prompt":prompt, "description":description,
+        }), "{id}");
+    }
     assert_eq!(node("review")["runtime"], json!({
         "kind": "agent", "agent": "reviewer", "harness": "omp", "prompt": "Review the draft",
-    }));
-    assert_eq!(node("publish")["state"], "waiting");
-    assert_eq!(node("publish")["detail"], "");
-    assert_eq!(node("publish")["definition"], json!({
-        "kind": "agent", "agent": null, "harness": "omp", "prompt": "Publish the draft", "description": null,
     }));
     assert!(node("publish")["runtime"].is_null());
     assert_eq!(node("checks")["definition"], json!({
         "kind": "graph", "graph": "checks", "description": "Run an inspection on request",
-    }));
-    assert_eq!(node("checks/report")["state"], "waiting");
-    assert_eq!(node("checks/report")["detail"], "");
-    assert_eq!(node("checks/report")["definition"], json!({
-        "kind": "agent", "agent": null, "harness": null, "prompt": "Report your findings",
-        "description": "Record the inspection result",
     }));
     assert_eq!(node("baseline/inspect")["runtime"], json!({
         "kind": "agent", "agent": null, "harness": "omp", "prompt": "Inspect the draft",
@@ -229,13 +225,13 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     assert_ne!(updated["revision"], read_revision);
     assert_eq!(updated["revision"].as_str().unwrap().rsplit_once(':').unwrap().1, read_revision.rsplit_once(':').unwrap().1);
     assert_eq!(updated["runs"], expected["runs"]);
-    let worker = updated["members"].as_array().unwrap().iter().find(|m| m["id"] == "member").unwrap();
+    let worker = by_id(&updated["members"], "member");
     assert_eq!(worker["state"], AutoState::Waiting.as_str());
     assert!(app.snapshot("lead", updated["revision"].as_str(), None).is_none());
 
     boards.status(&root, "member", "Rechecking the draft").unwrap();
     updated = app.snapshot("lead", updated["revision"].as_str(), None).unwrap();
-    let review = updated["runs"][1]["nodes"].as_array().unwrap().iter().find(|node| node["id"] == "review").unwrap();
+    let review = by_id(&updated["runs"][1]["nodes"], "review");
     assert_eq!(review["detail"], "Rechecking the draft");
     runs.save_layout(&root, "release-run", r#"{"review":[4,5]}"#).unwrap();
     updated = app.snapshot("lead", updated["revision"].as_str(), None).unwrap();
@@ -244,7 +240,8 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     drop(boards);
     drop(app);
 
-    let history = Fixture::mounted(directory.path());
+    let history = Fixture::initialized(directory.path());
+    history.mount();
     let worker = updated["members"].as_array_mut().unwrap().iter_mut().find(|m| m["id"] == "member").unwrap();
     worker["state"] = json!("idle");
     let reopened = snapshot(&history, "member");
@@ -295,8 +292,7 @@ fn jam_snapshot_updates_after_run_only_save_and_defaults_to_the_newest_without_a
     assert!(snapshot(updated["revision"].as_str(), None).is_none());
 
     older.started("work", "worker", None, None);
-    older.done("work", "ok", "Work completed", Vec::new()).unwrap();
-    older.ended("work");
+    older.finish_with("work", "ok", "Work completed", &[]);
     runs.save(&root, &older).unwrap();
     boards.index_run(&root, &older.id, "Work", older.status.as_str()).unwrap();
     let default = snapshot(updated["revision"].as_str(), None).unwrap();

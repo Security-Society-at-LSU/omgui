@@ -11,7 +11,7 @@ fn access_cwd_and_isolation_reach_host_before_enrollment() {
         let run = app.latest();
         if denied {
             assert!(run.nodes[0].session.is_none());
-            assert!(app.boards().load("lead").unwrap().member("worker-1").is_none());
+            assert!(app.board().member("worker-1").is_none());
             assert!(run.incidents[0].detail.contains("access_escalation_denied"));
         } else {
             let host = app.host.borrow();
@@ -58,6 +58,6 @@ fn task_budget_defers_auto_fallback_but_not_a_native_worker_and_cancel_revokes_i
         app.update("lead",actions::JamAction::Cancel { run: run.id }).unwrap();
         assert!(post("stale").is_err());
         assert_eq!(app.host.borrow().closed[0], launch["attempt"].as_str().unwrap());
-        assert!(!app.boards().load("lead").unwrap().posts.iter().any(|p| p.title == "stale"));
+        assert!(!app.board().posts.iter().any(|p| p.title == "stale"));
     }
 }

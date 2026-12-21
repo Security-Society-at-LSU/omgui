@@ -1,13 +1,6 @@
 use super::*;
 
-pub(super) fn zip(path: &Path, entries: &[(&str, &str, u32)]) {
-    let mut writer = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-    for &(name, text, mode) in entries {
-        writer.start_file(name, zip::write::SimpleFileOptions::default().unix_permissions(mode)).unwrap();
-        writer.write_all(text.as_bytes()).unwrap();
-    }
-    writer.finish().unwrap();
-}
+pub(super) use crate::tests::zip;
 
 pub(super) const JAM: &str = "[[node]]\nid = 'a'\nrun = ['check.sh']\noutcomes = ['ok']\n";
 

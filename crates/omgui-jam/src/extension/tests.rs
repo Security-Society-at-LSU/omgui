@@ -14,9 +14,7 @@ use omgui_ext_api::{SessionEvent, ToolContext};
 use std::{cell::RefCell, collections::VecDeque, path::{Path, PathBuf}};
 use crate::{tests as source, board::Boards, run::{Run, RunStore}};
 
-fn instance(id: &str, graph: &str) -> String {
-    format!("[[node]]\nid = '{id}'\ngraph = '{graph}'\n")
-}
+use source::instance;
 
 mod jam_access;
 mod jam_actions;
@@ -194,6 +192,22 @@ impl Fixture {
         (dir, app)
     }
 
+    fn with_board(mode: &str) -> (tempfile::TempDir, Self) {
+        let (dir, app) = Self::temporary();
+        app.boards().create(ROOT, "lead", mode).unwrap();
+        (dir, app)
+    }
+
+    fn permissions(&self, mode: &str) {
+        self.library(ROOT, json!({"kind":"permissions", "mode":mode})).unwrap();
+    }
+
+    fn with_permissions(mode: &str) -> (tempfile::TempDir, Self) {
+        let (dir, app) = Self::opened();
+        app.boards().set_permissions(ROOT, mode).unwrap();
+        (dir, app)
+    }
+
     fn runtime<T>(&self, f: impl FnOnce(&mut Runtime) -> T) -> T {
         let mut jam = self.jam.borrow_mut();
         let (services, state) = jam.active.as_mut().unwrap();
@@ -213,11 +227,9 @@ impl Fixture {
         app
     }
 
-    fn mounted(dir: &Path) -> Self {
-        let app = Self::initialized(dir);
-        let services = runtime::Services::open(&mut *app.host.borrow_mut(), Default::default()).unwrap();
-        app.jam.borrow_mut().active = Some((services, State::default()));
-        app
+    fn mount(&self) {
+        let services = runtime::Services::open(&mut *self.host.borrow_mut(), Default::default()).unwrap();
+        self.jam.borrow_mut().active = Some((services, State::default()));
     }
 
     pub(super) fn new(dir: &Path) -> Self {
@@ -240,20 +252,26 @@ impl Fixture {
         assert!(result.get("prompt").is_none());
         result["context"].take()
     }
+    pub(super) fn library(&self, session: &str, request: Value) -> RpcResult {
+        self.action(session, "jamLibrary", json!({"request":request}), true)
+    }
     fn reviews(&self) -> Value {
         let read = self.action(ROOT, "reviews", json!({}), false).unwrap();
         let text = read.as_str().unwrap();
         assert!(!text.contains("jam-exec-v2"));
         serde_json::from_str(text).unwrap()
     }
-    fn review(&self, snapshot: &Value, allow: bool, gesture: bool) -> RpcResult {
+    fn review_payload(run: &Value, path: &str, token: &Value, allow: bool) -> Value {
         let action = actions::JamAction::Review {
-            run: snapshot["run"].as_str().unwrap().into(), path: "gate".into(), allow,
-            token: snapshot["programs"][0]["token"].as_str().unwrap().into(),
+            run: run.as_str().unwrap().into(), path: path.into(), allow, token: token.as_str().unwrap().into(),
         };
-        let wire = json!({"kind":"review", "run":snapshot["run"], "path":"gate", "allow":allow, "token":snapshot["programs"][0]["token"]});
+        let wire = json!({"kind":"review", "run":run, "path":path, "allow":allow, "token":token});
         assert_eq!(json!(action), wire);
-        self.action(ROOT, "jamReview", json!({"action":wire}), gesture)
+        json!({"action":wire})
+    }
+    fn review(&self, snapshot: &Value, allow: bool, gesture: bool) -> RpcResult {
+        let payload = Self::review_payload(&snapshot["run"], "gate", &snapshot["programs"][0]["token"], allow);
+        self.action(ROOT, "jamReview", payload, gesture)
     }
     fn tool(&self, session: &str, name: &str, args: Value) -> Result<String,String> {
         let ctx = ToolContext { session: session.into(), caller: None, parent: None };
@@ -273,9 +291,13 @@ impl Fixture {
     }
     pub(super) fn boards(&self) -> Boards { self.jam.borrow().active.as_ref().unwrap().0.boards.clone() }
     pub(super) fn runs(&self) -> RunStore { self.jam.borrow().active.as_ref().unwrap().0.run_store.clone() }
+    fn board(&self) -> std::sync::Arc<Board> { self.boards().load(ROOT).unwrap() }
     fn latest(&self) -> Run {
-        let board = self.boards().load("lead").unwrap();
-        self.runs().load("lead", &board.runs.last().unwrap().id).unwrap()
+        self.runs().load(ROOT, &self.board().runs.last().unwrap().id).unwrap()
+    }
+    fn reopen(&self) {
+        self.request(ExtensionCall::Deactivate {}).unwrap();
+        self.request(ExtensionCall::Activate {}).unwrap();
     }
     fn graph(&self, source: &str) { self.tool("lead", "jam_graph_write", json!({"toml":source})).unwrap(); }
     fn snapshot(&self, id: &str, known: Option<&str>, detail: Option<&str>) -> Option<Value> {
@@ -285,8 +307,11 @@ impl Fixture {
     fn update(&self, id: &str, action: actions::JamAction) -> RpcResult {
         self.action(id, "action", json!({"action":action}), false)
     }
+    fn report(&self, id: &str, details: Value) {
+        self.tool(id, "jam_done", details).unwrap();
+        self.event(id, EventKind::TurnEnded { turn: 1, status: "done".into() });
+    }
     fn done(&self, id: &str, outcome: &str) {
-        self.tool(id,"jam_done",json!({"outcome":outcome,"summary":"finished"})).unwrap();
-        self.event(id,EventKind::TurnEnded { turn: 1, status: "done".into() });
+        self.report(id, json!({"outcome":outcome,"summary":"finished"}));
     }
 }

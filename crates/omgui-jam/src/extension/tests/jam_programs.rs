@@ -44,8 +44,7 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
 
 #[test]
 fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
-    let (_dir, app) = Fixture::opened();
-    app.boards().set_permissions("lead","full").unwrap();
+    let (_dir, app) = Fixture::with_permissions("full");
     app.graph(&single("['./missing-jam-program']"));
     app.boards().set_permissions("lead","ask").unwrap();
     assert_eq!(app.admit(false),"retry");
@@ -63,8 +62,7 @@ fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
 #[test]
 fn deferred_program_that_cannot_start_holds_its_run() {
     for missing_directory in [false, true] {
-        let (_dir, app) = Fixture::opened();
-        app.boards().set_permissions("lead", "full").unwrap();
+        let (_dir, app) = Fixture::with_permissions("full");
         app.graph(&single("['./missing-jam-program']"));
         assert_eq!(app.admit(false), "retry");
         let queued = app.latest();
@@ -86,8 +84,7 @@ fn deferred_program_that_cannot_start_holds_its_run() {
 #[cfg(unix)]
 #[test]
 fn cancel_revokes_a_live_program_and_ignores_late_completion() {
-    let (_dir, app) = Fixture::opened();
-    app.boards().set_permissions("lead","full").unwrap();
+    let (_dir, app) = Fixture::with_permissions("full");
     app.graph(&single("['/bin/sh','-c','sleep 100']"));
     app.admit(true);
     let run = app.latest().id;

@@ -5,103 +5,90 @@ use crate::{graph, run::{NodeState, ResolvedInvocation, RunStatus}};
 use omgui_ext_api::{Invocation, ProcessResult};
 use std::{os::unix::fs::PermissionsExt as _, process::{Command, Stdio}};
 
-struct Programs {
-    app: Fixture,
-    directory: tempfile::TempDir,
-}
-
-impl Programs {
-    fn new(mode: &str) -> Self {
-        let (directory, app) = Fixture::opened();
-        app.boards().set_permissions(ROOT, mode).unwrap();
-        Self { app, directory }
+impl Fixture {
+    fn reopen_programs(&self) {
+        self.request(ExtensionCall::Deactivate {}).unwrap();
+        self.host.borrow_mut().queue.clear();
+        self.request(ExtensionCall::Activate {}).unwrap();
     }
 
-    fn reopen(&self) {
-        self.app.request(ExtensionCall::Deactivate {}).unwrap();
-        self.app.host.borrow_mut().queue.clear();
-        self.app.request(ExtensionCall::Activate {}).unwrap();
-    }
-
-    fn cwd(&self) -> &Path { self.directory.path() }
-    fn board(&self) -> std::sync::Arc<Board> { self.app.boards().load(ROOT).unwrap() }
-    fn record(&self) -> Run { self.app.latest() }
-    fn library(&self, request: Value) -> RpcResult {
-        self.app.action(ROOT, "jamLibrary", json!({"request": request}), true)
-    }
-    fn permissions(&self, mode: &str) {
-        self.library(json!({"kind":"permissions", "mode":mode})).unwrap();
+    fn pending_gate(&self) -> crate::run::PendingExec {
+        let gate = self.latest().nodes.into_iter().next().unwrap();
+        assert_eq!(gate.state, NodeState::Held);
+        gate.pending.unwrap()
     }
 
     fn apply_graph(&self, id: Option<&str>, source: &str, keys: Option<&[String]>) {
-        self.app.runtime(|app| {
+        self.runtime(|app| {
             runner::apply_graph(app, ROOT, id, source, false, keys).unwrap();
             app.close_sessions();
         });
     }
     fn apply(&self, source: &str) { self.apply_graph(None, source, None); }
     fn start(&self, name: &str, replace: bool) -> Result<(), String> {
-        self.app.runtime(|app| {
+        self.runtime(|app| {
             runner::start_config(app, ROOT, name, Default::default(), replace)?;
             app.close_sessions();
             Ok(())
         })
     }
     fn start_bundle(&self, name: &str) { self.start(name, false).unwrap(); }
-    fn review(&self, path: &str, allow: bool) -> Value {
-        let snapshot = self.app.reviews();
+    fn program_review(&self, path: &str, allow: bool) -> Value {
+        let snapshot = self.reviews();
         let node = snapshot["programs"].as_array().unwrap().iter().find(|p| p["path"] == path).unwrap();
-        json!({"action":{"kind":"review", "run":snapshot["run"], "path":path, "allow":allow, "token":node["token"]}})
+        Self::review_payload(&snapshot["run"], path, &node["token"], allow)
     }
-    fn approve(&self, path: &str, allow: bool) {
-        self.app.action(ROOT, "jamReview", self.review(path, allow), true).unwrap();
-        self.settle_programs();
+    fn approve(&self, path: &str, allow: bool) -> Run {
+        self.action(ROOT, "jamReview", self.program_review(path, allow), true).unwrap();
+        self.settle_programs()
     }
 
-    fn launch(&self) -> (String, Invocation) {
-        let before = self.app.host.borrow().invocations.len();
-        assert_eq!(self.app.admit(true), "launched");
-        let host = self.app.host.borrow();
+    pub(super) fn launch(&self) -> (String, Invocation) {
+        let before = self.host.borrow().invocations.len();
+        assert_eq!(self.admit(true), "launched");
+        let host = self.host.borrow();
         assert_eq!(host.invocations.len(), before + 1);
         let invocation = Invocation::deserialize(&host.invocations[before]).unwrap();
         (format!("approval-{}", host.approvals.len()), invocation)
     }
-    fn command(invocation: &Invocation) -> Command {
+    pub(super) fn process_command(invocation: &Invocation) -> Command {
         let mut command = Command::new(&invocation.executable);
         command.args(&invocation.args).current_dir(&invocation.cwd)
             .envs(invocation.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         command
     }
-    fn completed(&self, request: &str, output: std::process::Output) {
+    pub(super) fn completed(&self, request: &str, output: std::process::Output) {
         let result = ProcessResult {
             code: output.status.code(), stdout: String::from_utf8(output.stdout).unwrap(),
             stderr: String::from_utf8(output.stderr).unwrap(), fault: false,
         };
-        self.app.hook("process", json!({"request":request, "result":result})).unwrap();
+        self.hook("process", json!({"request":request, "result":result})).unwrap();
     }
     fn execute(&self) {
         let (request, invocation) = self.launch();
-        self.completed(&request, Self::command(&invocation).output().unwrap());
+        self.completed(&request, Self::process_command(&invocation).output().unwrap());
     }
-    fn settle_programs(&self) {
-        while !self.app.host.borrow().queue.is_empty() { self.execute(); }
-        assert!(self.record().nodes.iter().all(|n| n.state != NodeState::Running));
+    fn settle_programs(&self) -> Run {
+        while !self.host.borrow().queue.is_empty() { self.execute(); }
+        let run = self.latest();
+        assert!(run.nodes.iter().all(|n| n.state != NodeState::Running));
+        run
     }
 }
 
 #[test]
 fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory() {
-    let jam = Programs::new("ask");
-    let [cwd, first, second] = linked_workdirs(&jam.app, jam.cwd());
+    let (dir, jam) = Fixture::with_permissions("ask");
+    let [cwd, first, second] = linked_workdirs(&jam, dir.path());
     let source = single("['/bin/sh', '-c', 'echo once >> receipt; echo proof']");
-    jam.app.graph(&source);
-    let snapshot = || jam.app.reviews();
-    let review = |read: &Value, allow| jam.app.review(read, allow, true);
+    jam.graph(&source);
+    let snapshot = || jam.reviews();
+    let review = |read: &Value, allow| jam.review(read, allow, true);
     let held = snapshot();
     assert_eq!(held["programs"][0]["cwd"], cwd.to_str().unwrap());
     assert_eq!(held["programs"][0]["command"], r#""/bin/sh" "-c" "echo once >> receipt; echo proof""#);
-    assert!(jam.app.action(ROOT, "reviews", json!({"known":held["revision"]}), false).unwrap().is_null());
+    assert!(jam.action(ROOT, "reviews", json!({"known":held["revision"]}), false).unwrap().is_null());
     std::fs::remove_file(&cwd).unwrap();
     std::os::unix::fs::symlink(&second, &cwd).unwrap();
     assert!(review(&held, true).is_err());
@@ -117,10 +104,10 @@ fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory()
     assert_eq!(done["programs"][0]["output"], "proof");
     assert_eq!(done["programs"][0]["outcome"], "pass");
     assert_eq!(std::fs::read_to_string(second.join("receipt")).unwrap(), "once\n");
-    jam.app.graph(&source);
+    jam.graph(&source);
     jam.settle_programs();
     assert_eq!(std::fs::read_to_string(second.join("receipt")).unwrap(), "once\nonce\n");
-    jam.app.graph(&source.replace("echo proof", "echo new"));
+    jam.graph(&source.replace("echo proof", "echo new"));
     let fresh = snapshot();
     assert_ne!(fresh["run"], changed["run"]);
     assert!(review(&changed, true).is_err());
@@ -131,18 +118,17 @@ fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory()
 
 #[test]
 fn approval_cannot_be_reused_with_different_argument_boundaries() {
-    let jam = Programs::new("ask");
+    let (dir, jam) = Fixture::with_permissions("ask");
     jam.apply(&single("['sh', '-c', 'true', '; touch escaped']"));
-    jam.settle_programs();
-    assert_eq!(jam.record().nodes[0].outcome.as_deref(), Some("pass"));
-    jam.app.graph(&single("['sh', '-c', 'true ; touch escaped']"));
-    assert_eq!(jam.record().nodes[0].state, NodeState::Held);
-    assert!(!jam.cwd().join("escaped").exists());
+    assert_eq!(jam.settle_programs().nodes[0].outcome.as_deref(), Some("pass"));
+    jam.graph(&single("['sh', '-c', 'true ; touch escaped']"));
+    assert_eq!(jam.latest().nodes[0].state, NodeState::Held);
+    assert!(!dir.path().join("escaped").exists());
 }
 
 #[test]
 fn exit_and_last_stdout_json_choose_the_branch() {
-    let jam = Programs::new("ask");
+    let (_dir, jam) = Fixture::with_permissions("ask");
     for (command, expected, summary) in [
         ("['true']", "pass", None),
         ("['sh', '-c', 'exit 1']", "fail", None),
@@ -156,11 +142,10 @@ fn exit_and_last_stdout_json_choose_the_branch() {
             source::edge("gate", "fail", "failure"),
         ].concat();
         jam.apply(&source);
-        jam.settle_programs();
-        let run = jam.record();
+        let run = jam.settle_programs();
         let (chosen, other, terminal) = if expected == "pass" { ("success", "failure", "good") } else { ("failure", "success", "bad") };
         assert_eq!(run.status, RunStatus::Finished { outcome: Some(terminal.into()) });
-        let gate = run.nodes.iter().find(|node| node.path == "gate").unwrap();
+        let gate = run.node_at("gate");
         assert_eq!(gate.outcome.as_deref(), Some(expected));
         assert!(run.nodes.iter().any(|node| node.path == chosen && node.state == NodeState::Done));
         assert!(!run.nodes.iter().any(|node| node.path == other && node.state == NodeState::Done));
@@ -179,17 +164,16 @@ fn exit_and_last_stdout_json_choose_the_branch() {
 
 #[test]
 fn agent_commands_are_held_until_approved_and_deny_never_runs() {
-    let jam = Programs::new("ask");
-    let cwd = jam.cwd();
+    let (dir, jam) = Fixture::with_permissions("ask");
+    let cwd = dir.path();
     let source = single(r#"'''printf '%s\n' "$JAM_RUN" "$JAM_NODE" > result'''"#);
     for yes in [false, true] {
-        jam.app.graph(&source);
-        let held = jam.record();
+        jam.graph(&source);
+        let held = jam.latest();
         assert_eq!(held.nodes[0].state, NodeState::Held);
         assert_eq!(held.nodes[0].pending.as_ref().unwrap().cwd, cwd.to_str().unwrap());
         assert!(!cwd.join("result").exists());
-        jam.approve("gate", yes);
-        let ended = jam.record();
+        let ended = jam.approve("gate", yes);
         if yes {
             assert_eq!(ended.nodes[0].outcome.as_deref(), Some("pass"));
             assert_eq!(std::fs::read_to_string(cwd.join("result")).unwrap(), format!("{}\ngate\n", held.id));
@@ -199,10 +183,9 @@ fn agent_commands_are_held_until_approved_and_deny_never_runs() {
             assert!(!cwd.join("result").exists());
         }
     }
-    let approved = jam.record().id;
-    jam.app.graph(&source);
-    jam.settle_programs();
-    let repeated = jam.record();
+    let approved = jam.latest().id;
+    jam.graph(&source);
+    let repeated = jam.settle_programs();
     assert_ne!(repeated.id, approved);
     assert_eq!(repeated.status, RunStatus::Finished { outcome: Some("pass".into()) });
     assert_eq!(std::fs::read_to_string(cwd.join("result")).unwrap(), format!("{}\ngate\n", repeated.id));
@@ -210,73 +193,68 @@ fn agent_commands_are_held_until_approved_and_deny_never_runs() {
 
 #[test]
 fn tools_mode_holds_programs_and_full_access_releases_them_without_trusting_the_command() {
-    let jam = Programs::new("ask");
+    let (_dir, jam) = Fixture::with_permissions("ask");
     jam.permissions("tools");
-    jam.app.graph(&single("'echo held'"));
-    assert_eq!(jam.record().nodes[0].state, NodeState::Held);
+    jam.graph(&single("'echo held'"));
+    assert_eq!(jam.latest().nodes[0].state, NodeState::Held);
     jam.permissions("full");
-    jam.settle_programs();
-    let resumed = jam.record();
+    let resumed = jam.settle_programs();
     assert_eq!(resumed.nodes[0].summary.as_deref(), Some("held"));
     assert_eq!(resumed.nodes[0].approval.as_deref(), Some("Approved by jam mode"));
-    jam.app.graph(&single("'echo immediate'"));
-    jam.settle_programs();
-    let immediate = jam.record();
+    jam.graph(&single("'echo immediate'"));
+    let immediate = jam.settle_programs();
     assert_eq!(immediate.nodes[0].summary.as_deref(), Some("immediate"));
     assert_eq!(immediate.nodes[0].approval.as_deref(), Some("Approved by jam mode"));
     assert!(jam.board().approved.is_empty());
     jam.permissions("ask");
-    jam.app.graph(&single("'echo held'"));
-    assert_eq!(jam.record().nodes[0].state, NodeState::Held);
+    jam.graph(&single("'echo held'"));
+    assert_eq!(jam.latest().nodes[0].state, NodeState::Held);
 }
 
 #[test]
 fn deny_fires_its_edge_without_running_the_rejected_command() {
-    let jam = Programs::new("ask");
+    let (dir, jam) = Fixture::with_permissions("ask");
     let source = [
         single("['touch', 'rejected']"),
         source::program("fallback", "['true']", &["recovered"]),
         source::edge("gate", "denied", "fallback"),
     ].concat();
-    jam.app.graph(&source);
-    jam.approve("gate", false);
-    let branched = jam.record();
+    jam.graph(&source);
+    let branched = jam.approve("gate", false);
     assert_eq!(branched.nodes[0].outcome.as_deref(), Some("denied"));
     assert!(branched.nodes.iter().any(|node| node.path == "fallback" && node.state == NodeState::Held));
-    jam.approve("fallback", true);
-    assert_eq!(jam.record().status, RunStatus::Finished { outcome: Some("recovered".into()) });
-    assert!(!jam.cwd().join("rejected").exists());
+    assert_eq!(jam.approve("fallback", true).status, RunStatus::Finished { outcome: Some("recovered".into()) });
+    assert!(!dir.path().join("rejected").exists());
 }
 
 #[test]
 fn applying_unrelated_graph_edits_does_not_approve_a_held_program() {
-    let jam = Programs::new("ask");
+    let (dir, jam) = Fixture::with_permissions("ask");
     let original = single("['touch', 'needs-review']");
-    jam.app.graph(&original);
-    let held = jam.record();
+    jam.graph(&original);
+    let held = jam.latest();
     let pending = held.nodes[0].pending.as_ref().unwrap();
     let held_key = pending.reviewed_key().unwrap();
     let draft = original + "\n[[node]]\nid = 'other'\nrun = ['true']\noutcomes = ['checked']\n";
     jam.apply_graph(Some(&held.id), &draft, None);
-    jam.settle_programs();
-    let applied = jam.record();
+    let applied = jam.settle_programs();
     assert_eq!(applied.nodes[0].state, NodeState::Held);
-    assert_eq!(applied.nodes.iter().find(|node| node.path == "other").unwrap().outcome.as_deref(), Some("checked"));
+    assert_eq!(applied.node_at("other").outcome.as_deref(), Some("checked"));
     assert!(!jam.board().approved.iter().any(|key| key == held_key));
-    assert!(!jam.cwd().join("needs-review").exists());
+    assert!(!dir.path().join("needs-review").exists());
 }
 
 #[test]
 fn lead_cannot_start_another_live_run_but_user_can_replace_it() {
-    let jam = Programs::new("ask");
+    let (_dir, jam) = Fixture::with_permissions("ask");
     let source = format!("name = 'Original check'\n{}", single("['true']"));
-    jam.app.graph(&source);
-    let live = jam.record();
+    jam.graph(&source);
+    let live = jam.latest();
     let next = single("['false']");
-    let refused = jam.app.tool(ROOT, "jam_graph_write", json!({"toml":next})).unwrap_err();
+    let refused = jam.tool(ROOT, "jam_graph_write", json!({"toml":next})).unwrap_err();
     assert!(refused.contains("Original check"), "{refused}");
     let next = graph::parse(Path::new("next.toml"), &next).unwrap();
-    jam.app.runtime(|app| runner::save_config(app, ROOT, "next", &next, false)).unwrap();
+    jam.runtime(|app| runner::save_config(app, ROOT, "next", &next, false)).unwrap();
     let refused = jam.start("next", false).unwrap_err();
     assert!(refused.contains("Original check"), "{refused}");
     assert!(jam.start("missing", true).is_err());
@@ -284,41 +262,38 @@ fn lead_cannot_start_another_live_run_but_user_can_replace_it() {
     assert_eq!(board.runs.len(), 1);
     assert_eq!(board.live_run().unwrap().id, live.id);
     let amended = source + "\n[[node]]\nid = 'another'\nrun = ['false']\noutcomes = ['checked']\n";
-    jam.app.tool(ROOT, "jam_graph_write", json!({"toml":amended,"run":live.id})).unwrap();
-    let revised = jam.record();
+    jam.tool(ROOT, "jam_graph_write", json!({"toml":amended,"run":live.id})).unwrap();
+    let revised = jam.latest();
     assert_eq!(revised.id, live.id);
-    assert_eq!(revised.nodes.iter().find(|node| node.path == "another").unwrap().added_by.as_deref(), Some("lead"));
+    assert_eq!(revised.node_at("another").added_by.as_deref(), Some("lead"));
 
     jam.start("next", true).unwrap();
     let board = jam.board();
     assert_eq!(board.runs.len(), 2);
-    let replaced = jam.app.runs().load(ROOT, &live.id).unwrap();
+    let replaced = jam.runs().load(ROOT, &live.id).unwrap();
     assert_eq!(replaced.status, RunStatus::Cancelled);
     assert_eq!(replaced.cancelled_by.as_deref(), Some(crate::USER));
     assert_ne!(board.live_run().unwrap().id, live.id);
-    assert_eq!(jam.record().config.as_deref(), Some("next"));
+    assert_eq!(jam.latest().config.as_deref(), Some("next"));
 }
 
 #[test]
 fn timeout_fails_even_when_the_program_printed_success_json() {
-    let jam = Programs::new("ask");
-    jam.app.request(ExtensionCall::Settings { settings: json!({"program_timeout_secs":1}) }).unwrap();
+    let (_dir, jam) = Fixture::with_permissions("ask");
+    jam.request(ExtensionCall::Settings { settings: json!({"program_timeout_secs":1}) }).unwrap();
     for (override_key, timeout_ms) in [("", 1000), ("timeout_ms = 100\n", 100)] {
         let source = single(r#"'''echo '{"outcome":"pass"}'; exec sleep 30'''"#) + override_key;
         jam.apply(&source);
         let (request, invocation) = jam.launch();
         assert_eq!(invocation.timeout_ms, timeout_ms);
-        let mut child = Programs::command(&invocation).spawn().unwrap();
+        let mut child = Fixture::process_command(&invocation).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(invocation.timeout_ms));
         child.kill().unwrap();
-        let output = child.wait_with_output().unwrap();
+        let mut output = child.wait_with_output().unwrap();
         assert_eq!(output.stdout, b"{\"outcome\":\"pass\"}\n");
-        let result = ProcessResult {
-            code: output.status.code(), stdout: String::from_utf8(output.stdout).unwrap(),
-            stderr: format!("Program timed out after {} ms", invocation.timeout_ms), fault: false,
-        };
-        jam.app.hook("process", json!({"request":request,"result":result})).unwrap();
-        let run = jam.record();
+        output.stderr = format!("Program timed out after {} ms", invocation.timeout_ms).into_bytes();
+        jam.completed(&request, output);
+        let run = jam.latest();
         assert_eq!(run.nodes[0].state, NodeState::Failed);
         assert_eq!(run.nodes[0].outcome.as_deref(), Some("failed"));
         assert!(run.nodes[0].summary.as_deref().unwrap().contains(&format!("timed out after {timeout_ms} ms")));
@@ -328,13 +303,12 @@ fn timeout_fails_even_when_the_program_printed_success_json() {
 
 #[test]
 fn running_program_is_relaunched_from_the_saved_record() {
-    let jam = Programs::new("ask");
+    let (_dir, jam) = Fixture::with_permissions("ask");
     jam.apply(&single("'echo restarted'"));
-    let saved = jam.record();
+    let saved = jam.latest();
     assert_eq!(saved.nodes[0].state, NodeState::Running);
-    jam.reopen();
-    jam.settle_programs();
-    let finished = jam.record();
+    jam.reopen_programs();
+    let finished = jam.settle_programs();
     assert_eq!(finished.id, saved.id);
     assert_eq!(finished.status, RunStatus::Finished { outcome: Some("pass".into()) });
     assert_eq!(finished.nodes[0].summary.as_deref(), Some("restarted"));
@@ -348,8 +322,8 @@ fn install_bundle(cwd: &Path, name: &str, source: &str) -> PathBuf {
 
 #[test]
 fn program_approval_distinguishes_bundles_and_rechecks_a_changed_held_invocation() {
-    let jam = Programs::new("ask");
-    let cwd = jam.cwd();
+    let (dir, jam) = Fixture::with_permissions("ask");
+    let cwd = dir.path();
     let source = single("['./check.sh', 'two words']");
     let project = cwd.join("./check.sh");
     std::fs::write(&project, "#!/bin/sh\nprintf 'project:%s\\n' \"$1\"\n").unwrap();
@@ -360,62 +334,50 @@ fn program_approval_distinguishes_bundles_and_rechecks_a_changed_held_invocation
     std::fs::write(&b, "printf 'bundle B:%s\\n' \"$1\"\n").unwrap();
 
     let obsolete = json!(["jam-exec-v1", ["./check.sh", "two words"], null, cwd, []]).to_string();
-    jam.app.boards().approve_command(ROOT, &obsolete).unwrap();
-    jam.app.graph(&source);
-    let held = jam.record();
-    assert_eq!(held.nodes[0].state, NodeState::Held, "legacy keys must not approve even the project invocation");
-    let pending = held.nodes[0].pending.as_ref().unwrap();
+    jam.boards().approve_command(ROOT, &obsolete).unwrap();
+    jam.graph(&source);
+    let pending = jam.pending_gate();
     assert_eq!(pending.command, format!("{:?} \"two words\"", project.as_os_str()));
     let project_key = pending.reviewed_key().unwrap();
-    jam.approve("gate", true);
-    assert_eq!(jam.record().nodes[0].summary.as_deref(), Some("project:two words"));
+    assert_eq!(jam.approve("gate", true).nodes[0].summary.as_deref(), Some("project:two words"));
 
     jam.start_bundle("bundle-a");
-    let held = jam.record();
-    assert_eq!(held.nodes[0].state, NodeState::Held, "project approval must not carry across to a bundle");
-    let pending = held.nodes[0].pending.as_ref().unwrap();
+    let pending = jam.pending_gate();
     assert!(pending.command.ends_with(&format!(" {:?} \"two words\"", a.as_os_str())), "{}", pending.command);
     let a_key = pending.reviewed_key().unwrap();
     assert_ne!(a_key, project_key);
-    jam.approve("gate", true);
-    assert_eq!(jam.record().nodes[0].summary.as_deref(), Some("bundle A:two words"));
+    assert_eq!(jam.approve("gate", true).nodes[0].summary.as_deref(), Some("bundle A:two words"));
     jam.start_bundle("bundle-a");
-    let starting = jam.record();
+    let starting = jam.latest();
     assert_eq!(starting.nodes[0].state, NodeState::Running);
-    jam.reopen();
-    jam.settle_programs();
-    assert_eq!(jam.record().id, starting.id);
-    assert_eq!(jam.record().nodes[0].summary.as_deref(), Some("bundle A:two words"));
+    jam.reopen_programs();
+    assert_eq!(jam.settle_programs().id, starting.id);
+    assert_eq!(jam.latest().nodes[0].summary.as_deref(), Some("bundle A:two words"));
 
     jam.start_bundle("bundle-b");
-    let held = jam.record();
-    assert_eq!(held.nodes[0].state, NodeState::Held, "bundle A approval must not carry across to bundle B");
-    let pending = held.nodes[0].pending.as_ref().unwrap();
+    let pending = jam.pending_gate();
     assert!(pending.command.ends_with(&format!(" {:?} \"two words\"", b.as_os_str())), "{}", pending.command);
     let stale = pending.reviewed_key().unwrap();
     assert_ne!(stale, a_key);
-    let stale_review = jam.review("gate", true);
+    let stale_review = jam.program_review("gate", true);
     std::fs::remove_file(&b).unwrap();
-    assert!(jam.app.action(ROOT, "jamReview", stale_review.clone(), true).is_err());
-    let refreshed = jam.record();
-    assert_eq!(refreshed.nodes[0].state, NodeState::Held);
-    let pending = refreshed.nodes[0].pending.as_ref().unwrap();
+    assert!(jam.action(ROOT, "jamReview", stale_review.clone(), true).is_err());
+    let pending = jam.pending_gate();
     assert_eq!(pending.command, format!("{:?} \"two words\"", project.as_os_str()));
     assert_ne!(pending.reviewed_key().unwrap(), stale);
     assert_ne!(pending.reviewed_key().unwrap(), project_key);
-    assert!(jam.app.action(ROOT, "jamReview", stale_review, true).is_err());
-    assert_eq!(jam.record().nodes[0].state, NodeState::Held, "a queued stale click must not approve the replacement");
+    assert!(jam.action(ROOT, "jamReview", stale_review, true).is_err());
+    assert_eq!(jam.latest().nodes[0].state, NodeState::Held, "a queued stale click must not approve the replacement");
     assert!(!jam.board().approved.iter().any(|key| key == stale || Some(key.as_str()) == pending.reviewed_key()));
-    jam.approve("gate", true);
-    let dispatched = jam.record();
+    let dispatched = jam.approve("gate", true);
     assert_eq!(dispatched.nodes[0].summary.as_deref(), Some("project:two words"));
     assert_eq!(dispatched.nodes[0].invocation.as_ref().unwrap().command, pending.command);
 }
 
 #[test]
 fn graph_apply_does_not_approve_a_bundle_invocation_that_changed_after_review() {
-    let jam = Programs::new("ask");
-    let cwd = jam.cwd();
+    let (dir, jam) = Fixture::with_permissions("ask");
+    let cwd = dir.path();
     let folder = install_bundle(cwd, "bundle", "description = 'Bundle under edit'\n");
     let script = folder.join("check.sh");
     std::fs::write(&script, "echo bundled\n").unwrap();
@@ -423,11 +385,11 @@ fn graph_apply_does_not_approve_a_bundle_invocation_that_changed_after_review() 
     std::fs::write(&project, "#!/bin/sh\necho project\n").unwrap();
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
     jam.start_bundle("bundle");
-    let id = jam.record().id;
+    let id = jam.latest().id;
     let reviewed = ResolvedInvocation::resolve(Some(&["./check.sh".into()]), None, cwd, &[], Some(&folder));
     std::fs::remove_file(&script).unwrap();
     jam.apply_graph(Some(&id), &single("['./check.sh']"), Some(&[reviewed.approval_key().to_owned()]));
-    let run = jam.record();
+    let run = jam.latest();
     let [node] = run.nodes.as_slice() else { panic!("expected one program visit") };
     assert_eq!(node.state, NodeState::Held);
     assert_eq!(node.pending.as_ref().unwrap().command, format!("{:?}", cwd.join("./check.sh").as_os_str()));
@@ -436,8 +398,8 @@ fn graph_apply_does_not_approve_a_bundle_invocation_that_changed_after_review() 
 
 #[test]
 fn folder_jam_programs_run_their_scripts_and_sibling_graphs() {
-    let jam = Programs::new("full");
-    let cwd = jam.cwd();
+    let (dir, jam) = Fixture::with_permissions("full");
+    let cwd = dir.path();
     let source = source::program("check", "['check.sh', 'first arg']", &["pass", "fail"])
         + &instance("step", "step") + &source::edge("check", "pass", "step");
     let folder = install_bundle(cwd, "ci", &source);
@@ -446,9 +408,8 @@ fn folder_jam_programs_run_their_scripts_and_sibling_graphs() {
     std::fs::write(folder.join("inner.sh"), "#!/bin/sh\necho '{\"outcome\":\"done\",\"summary\":\"inner ran\"}'\n").unwrap();
     std::fs::set_permissions(folder.join("inner.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
     jam.start_bundle("ci");
-    jam.settle_programs();
-    let run = jam.record();
-    let summary = |path: &str| run.nodes.iter().find(|node| node.path == path).and_then(|node| node.summary.as_deref());
+    let run = jam.settle_programs();
+    let summary = |path: &str| run.node_at(path).summary.as_deref();
     let cwd = omgui_exec::paths::canonicalize(cwd).unwrap();
     assert_eq!(summary("check").unwrap(), format!("{}|first arg|{}", folder.display(), cwd.display()));
     assert_eq!(summary("step/inner"), Some("inner ran"));
@@ -457,54 +418,48 @@ fn folder_jam_programs_run_their_scripts_and_sibling_graphs() {
 
 #[test]
 fn imported_zip_jams_are_listed_and_start() {
-    use std::io::Write as _;
-
-    let jam = Programs::new("full");
-    let zip_path = jam.cwd().join("shared.zip");
-    let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
-    let options = zip::write::SimpleFileOptions::default();
-    zip.start_file("shared/shared.jam", options).unwrap();
-    zip.write_all(b"description = 'From a friend'\n[[node]]\nid = 'hello'\nrun = ['hello.sh']\noutcomes = ['ok']\n").unwrap();
-    zip.start_file("shared/hello.sh", options).unwrap();
-    zip.write_all(b"echo hello from the folder\n").unwrap();
-    zip.finish().unwrap();
-    assert_eq!(jam.library(json!({"kind":"import", "zip":zip_path})).unwrap(), "shared");
-    let catalog = jam.library(json!({"kind":"catalog"})).unwrap();
+    let (dir, jam) = Fixture::with_permissions("full");
+    let zip_path = dir.path().join("shared.zip");
+    source::zip(&zip_path, &[
+        ("shared/shared.jam", "description = 'From a friend'\n[[node]]\nid = 'hello'\nrun = ['hello.sh']\noutcomes = ['ok']\n", 0o644),
+        ("shared/hello.sh", "echo hello from the folder\n", 0o644),
+    ]);
+    assert_eq!(jam.library(ROOT, json!({"kind":"import", "zip":zip_path})).unwrap(), "shared");
+    let catalog = jam.library(ROOT, json!({"kind":"catalog"})).unwrap();
     let configs = catalog["configs"].as_array().unwrap();
     let shared = configs.iter().find(|config| config["name"] == "shared").unwrap();
     assert_eq!(shared["description"], "From a friend");
-    assert!(jam.library(json!({"kind":"import", "zip":zip_path})).unwrap_err().contains("already exists"));
+    assert!(jam.library(ROOT, json!({"kind":"import", "zip":zip_path})).unwrap_err().contains("already exists"));
     jam.start_bundle("shared");
-    jam.settle_programs();
-    assert_eq!(jam.record().nodes[0].summary.as_deref(), Some("hello from the folder"));
+    assert_eq!(jam.settle_programs().nodes[0].summary.as_deref(), Some("hello from the folder"));
 }
 
 #[test]
 fn status_lines_reach_the_running_node_and_clear_when_it_exits() {
     use std::io::{BufRead as _, BufReader};
 
-    let jam = Programs::new("ask");
+    let (dir, jam) = Fixture::with_permissions("ask");
     let script = r#"'''printf '%s\n' '{"status":"build","step":1,"steps":3}' '{"status":"tests","step":2,"steps":3}'; while [ ! -f go ]; do sleep 0.02; done; echo '{"outcome":"pass"}' '''"#;
     jam.apply(&single(script));
-    let run = jam.record().id;
+    let run = jam.latest().id;
     let (request, invocation) = jam.launch();
-    let mut child = Programs::command(&invocation).spawn().unwrap();
+    let mut child = Fixture::process_command(&invocation).spawn().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
     for _ in 0..2 {
         line.clear();
         assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
-        jam.app.hook("process", json!({"request":request, "line":line})).unwrap();
+        jam.hook("process", json!({"request":request, "line":line})).unwrap();
     }
-    let status = || jam.app.action(ROOT, "status", json!({}), false).unwrap();
+    let status = || jam.action(ROOT, "status", json!({}), false).unwrap();
     let running = status();
-    std::fs::write(jam.cwd().join("go"), "").unwrap();
+    std::fs::write(dir.path().join("go"), "").unwrap();
     assert_eq!(running, json!([{"run":run, "path":"gate", "text":"tests", "progress":[2,3]}]));
     let mut output = child.wait_with_output().unwrap();
     std::io::Read::read_to_end(&mut stdout, &mut output.stdout).unwrap();
     jam.completed(&request, output);
     assert_eq!(status(), json!([]));
-    assert_eq!(jam.record().nodes[0].outcome.as_deref(), Some("pass"));
+    assert_eq!(jam.latest().nodes[0].outcome.as_deref(), Some("pass"));
 }
 
 fn queued_programs(app: &Fixture) -> usize {
@@ -513,61 +468,59 @@ fn queued_programs(app: &Fixture) -> usize {
 
 #[test]
 fn pressure_jam_programs_revalidate_permissions_and_share_the_recovery_budget() {
-    let jam = Programs::new("full");
-    let app = &jam.app;
+    let (dir, app) = Fixture::with_permissions("full");
     let first = "concurrency = 2\n[[node]]\nid = 'first'\nprompt = 'Look around.'\noutcomes = ['ok']\n";
     app.graph(first);
-    let run = jam.record().id;
+    let run = app.latest().id;
     let source = format!("{first}{}", single("'touch ran'"));
-    jam.apply_graph(Some(&run), &source, Some(&[]));
-    let output = jam.cwd().join("ran");
-    assert_eq!(queued_programs(app), 1);
+    app.apply_graph(Some(&run), &source, Some(&[]));
+    let output = dir.path().join("ran");
+    assert_eq!(queued_programs(&app), 1);
     assert!(!output.exists());
-    jam.permissions("ask");
+    app.permissions("ask");
     assert_eq!(app.admit(true), "launched");
     assert_eq!(app.host.borrow().launches.len(), 1);
-    assert_eq!(queued_programs(app), 1);
+    assert_eq!(queued_programs(&app), 1);
     assert!(!output.exists());
     assert_eq!(app.admit(true), "done");
-    let held = jam.record();
-    assert_eq!(held.nodes.iter().find(|node| node.path == "gate").unwrap().state, NodeState::Held);
+    let held = app.latest();
+    assert_eq!(held.node_at("gate").state, NodeState::Held);
     assert!(!output.exists());
 
-    app.action(ROOT, "jamReview", jam.review("gate", true), true).unwrap();
-    assert_eq!(queued_programs(app), 1);
+    app.action(ROOT, "jamReview", app.program_review("gate", true), true).unwrap();
+    assert_eq!(queued_programs(&app), 1);
     app.update(ROOT, actions::JamAction::Pause { run:run.clone() }).unwrap();
     assert_eq!(app.admit(true), "retry");
     assert!(!output.exists());
     app.update(ROOT, actions::JamAction::Cancel { run }).unwrap();
-    assert_eq!(queued_programs(app), 0);
+    assert_eq!(queued_programs(&app), 0);
     assert!(app.host.borrow().invocations.is_empty());
     assert!(!output.exists());
 }
 
 #[test]
 fn task_budget_defers_programs_until_their_smaller_reservation_fits() {
-    let jam = Programs::new("full");
-    let app = &jam.app;
+    let (dir, app) = Fixture::with_permissions("full");
     let command = r#"echo "$JAM_NODE:$JAM_OUT_SEED_SUMMARY" >> ran"#;
     let source = source::program("seed", "'cat input'", &["pass"])
         + &single(&format!("'{command}'")) + "after = ['seed']\n";
     let summary = "a".repeat(2048);
-    std::fs::write(jam.cwd().join("input"), &summary).unwrap();
-    jam.apply_graph(None, &source, Some(&[]));
-    jam.execute();
-    let output = jam.cwd().join("ran");
+    std::fs::write(dir.path().join("input"), &summary).unwrap();
+    app.apply_graph(None, &source, Some(&[]));
+    app.execute();
+    let output = dir.path().join("ran");
     assert_eq!(app.admit(false), "retry");
-    assert_eq!(queued_programs(app), 1);
-    let deferred = jam.record();
+    assert_eq!(queued_programs(&app), 1);
+    let deferred = app.latest();
     assert_eq!(deferred.nodes[1].waiting.as_deref(), Some("host capacity"));
     assert!(!output.exists());
     let edited = source.replace(command, "touch replacement");
-    jam.apply_graph(Some(&deferred.id), &edited, Some(&[]));
-    assert_eq!(queued_programs(app), 1);
-    jam.execute();
-    let run = jam.record();
+    app.apply_graph(Some(&deferred.id), &edited, Some(&[]));
+    assert_eq!(queued_programs(&app), 1);
+    app.execute();
+    let run = app.latest();
     assert_eq!(run.nodes[1].state, NodeState::Done);
     assert_eq!(std::fs::read_to_string(output).unwrap(), format!("gate:{summary}\n"));
-    assert!(!jam.cwd().join("replacement").exists());
+    assert!(!dir.path().join("replacement").exists());
     assert!(run.nodes[1].waiting.is_none());
 }

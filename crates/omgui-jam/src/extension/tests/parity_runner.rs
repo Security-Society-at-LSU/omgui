@@ -35,7 +35,7 @@ fn admit_all(app: &Fixture) {
 }
 
 fn member(app: &Fixture, label: &str) -> Option<String> {
-    app.boards().load(ROOT).unwrap().by_label(label).map(|m| m.id.clone())
+    app.board().by_label(label).map(|m| m.id.clone())
 }
 
 fn worker(app: &Fixture, label: &str) -> String {
@@ -44,12 +44,11 @@ fn worker(app: &Fixture, label: &str) -> String {
 }
 
 fn finish(app: &Fixture, child: &str, outcome: &str, summary: &str, items: &[&str]) {
-    app.tool(child, "jam_done", json!({"outcome":outcome, "summary":summary, "items":items})).unwrap();
-    app.event(child, EventKind::TurnEnded { turn: 1, status: "done".into() });
+    app.report(child, json!({"outcome":outcome, "summary":summary, "items":items}));
 }
 
 fn summary(app: &Fixture, expected: &str) -> String {
-    app.boards().load(ROOT).unwrap().posts.iter().find(|p| p.content.starts_with(expected))
+    app.board().posts.iter().find(|p| p.content.starts_with(expected))
         .unwrap_or_else(|| panic!("missing {expected}")).content.clone()
 }
 
@@ -159,7 +158,7 @@ fn invalid_graphs_report_the_source_line_without_starting_a_child() {
         let notice = notices.iter().find(|text| text.contains(error)).unwrap_or_else(|| panic!("{notices:?}"));
         let (source, _) = notice.split_once(&format!(":{line}:")).expect(notice);
         assert_eq!(fs::canonicalize(source).unwrap(), path.canonicalize().unwrap());
-        assert!(app.boards().load(ROOT).unwrap().runs.is_empty());
+        assert!(app.board().runs.is_empty());
         assert!(app.host.borrow().queue.is_empty());
         assert!(app.host.borrow().launches.is_empty());
     }
@@ -255,7 +254,7 @@ fn graph_instances_scope_channels_and_export_outcomes_and_outputs() {
             assert!(prompt.lines().any(|line| line.starts_with("Visible channels:") && line.contains(&scoped)), "{prompt}");
             assert!(prompt.contains(&format!("For this node, #main is #{label}-contract.")));
         }
-        let board = app.boards().load(ROOT).unwrap();
+        let board = app.board();
         let member = board.member(own).unwrap();
         assert_eq!(member.node.as_deref(), Some(format!("{label}/impl").as_str()));
         assert_eq!(member.run.as_deref(), Some(board.live_run().unwrap().id.as_str()));
@@ -320,17 +319,13 @@ fn legacy_board_runs_migrate_on_boot() {
     let mut legacy = Run::new("legacy-run", loaded, 1);
     legacy.start();
     legacy.started("first", "legacy-first", None, None);
-    legacy.done("first", "ok", "Finished before migration", Vec::new()).unwrap();
-    legacy.ended("first");
+    legacy.finish_with("first", "ok", "Finished before migration", &[]);
     legacy.started("next", "legacy-worker", None, None);
-    let mut record = serde_json::to_value(&legacy).unwrap();
-    record["loaded"] = serde_json::to_value(&legacy.loaded).unwrap();
-    record.as_object_mut().unwrap().remove("graph_revision");
+    let record = legacy.legacy_record();
     let layout = r#"{"next":[12,34]}"#;
     let store = Store::new(data.join("boards"), JournalOptions::default()).unwrap();
     Boards::open(data.join("boards")).unwrap().seed_legacy(ROOT, &legacy.id, &legacy.loaded.top().name, &record.to_string(), layout, Some(1));
-    let services = runtime::Services::open(&mut *app.host.borrow_mut(), Default::default()).unwrap();
-    app.jam.borrow_mut().active = Some((services, State::default()));
+    app.mount();
     let runs = app.runs();
     let history = app.snapshot(ROOT, None, None).unwrap();
     assert_eq!(history["root"], ROOT);
@@ -378,7 +373,7 @@ fn sessions_in_the_same_project_choose_independent_jam_defaults_and_keep_live_ru
         project_dir: Some("alpha-jams".into()), model: Some("test/alpha".into()), effort: Some("high".into()),
         max_live: Some(1), ..Default::default()
     }).unwrap();
-    let catalog = |root| app.action(root, "jamLibrary", json!({"request":{"kind":"catalog"}}), true).unwrap();
+    let catalog = |root| app.library(root, json!({"kind":"catalog"})).unwrap();
     for (root, directory, label) in [(alpha, "alpha-jams", "alpha"), (beta, "project-jams", "project")] {
         let graph = graph::parse(Path::new("build.toml"), &source(label)).unwrap();
         app.runtime(|runtime| runner::save_config(runtime, root, "build", &graph, false)).unwrap();
@@ -437,8 +432,7 @@ fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
 #[cfg(unix)]
 #[test]
 fn run_again_keeps_saved_folder_graph_args_and_bundled_outputs() {
-    let (dir, app) = Fixture::temporary();
-    app.boards().create(ROOT, "lead", "full").unwrap();
+    let (dir, app) = Fixture::with_board("full");
     let folder = dir.path().join(".omp/jams/repeat");
     let target = "args = { target = 'required' }\n";
     let source = file(folder.join("repeat.jam"), &[
@@ -454,18 +448,12 @@ fn run_again_keeps_saved_folder_graph_args_and_bundled_outputs() {
     file(folder.join("agents/reporter.md"), "---\nname: reporter\n---\nBundled reporter instructions.\n");
     file(folder.join("check.sh"), "printf '{\"outcome\":\"pass\",\"summary\":\"bundled check: %s\"}\\n' \"$1\"\n");
     let run_check = || {
-        assert_eq!(app.admit(true), "launched");
-        let host = app.host.borrow();
-        let invocation: omgui_ext_api::Invocation = serde_json::from_value(host.invocations.last().unwrap().clone()).unwrap();
-        let request = format!("approval-{}", host.approvals.len());
-        drop(host);
-        let output = std::process::Command::new(invocation.executable).args(invocation.args).current_dir(invocation.cwd)
-            .envs(invocation.env).output().unwrap();
+        let (request, invocation) = app.launch();
+        let output = Fixture::process_command(&invocation).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        app.hook("process", json!({"request":request,"result":{"code":output.status.code(),"fault":false,
-            "stdout":String::from_utf8(output.stdout).unwrap(),"stderr":String::from_utf8(output.stderr).unwrap()}})).unwrap();
+        app.completed(&request, output);
         admit_all(&app);
-        app.latest().nodes.iter().find(|node| node.path == "step/report").unwrap().session.clone().unwrap()
+        app.latest().node_at("step/report").session.clone().unwrap()
     };
     command(&app, ROOT, "repeat target=\"saved target\"");
     let original = app.latest();
@@ -480,8 +468,7 @@ fn run_again_keeps_saved_folder_graph_args_and_bundled_outputs() {
     assert_eq!(repeated.loaded.args, BTreeMap::from([("target".into(), "saved target".into())]));
     let new_child = run_check();
     let repeated = app.latest();
-    let check = repeated.nodes.iter().find(|node| node.path == "check").unwrap();
-    assert_eq!(check.summary.as_deref(), Some("bundled check: saved target"));
+    assert_eq!(repeated.node_at("check").summary.as_deref(), Some("bundled check: saved target"));
     assert_ne!(new_child, child);
     assert_eq!(app.host.borrow().launches.iter().filter(|launch| {
         let prompt = launch["task"].as_str().unwrap();

@@ -48,9 +48,13 @@ fn round_trip(graph: &Graph) {
 fn loaded_agent(jams: &Jams, fields: &str) -> AgentNode {
     jams.put("agent", &format!("{NODE}{fields}"));
     let loaded = jams.load("agent").unwrap();
-    round_trip(loaded.top());
-    let NodeKind::Agent(agent) = &loaded.top().nodes[0].kind else { panic!("expected agent") };
-    agent.clone()
+    round_trip_agent(loaded.top()).clone()
+}
+
+fn round_trip_agent(graph: &Graph) -> &AgentNode {
+    round_trip(graph);
+    let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+    agent
 }
 
 fn parse_error(text: &str, line: usize, message: &str) {
@@ -68,9 +72,8 @@ fn agent_execution_modes_round_trip_and_reject_non_agent_uses() {
         ("execution = 'session'\nindependent = true", Execution::Session, true),
     ] {
         let graph = parse(path, &format!("{NODE}{suffix}")).unwrap();
-        let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
+        let agent = round_trip_agent(&graph);
         assert_eq!((agent.execution, agent.independent), (expected, independent));
-        round_trip(&graph);
     }
     parse_error(&format!("{NODE}execution = 'unknown'\n"), 5, "execution: expected");
     parse_error(&format!("{NODE}independent = 'true'\n"), 5, "independent: expected a boolean");
@@ -168,9 +171,7 @@ fn unsupported_isolation() {
 fn agent_cwd_round_trips_and_checks_its_template() {
     let file = Path::new("example.toml");
     let graph = parse(file, &format!("args = {{ issue = 'required' }}\n{NODE}cwd = '.claude/worktrees/{{{{args.issue}}}}'\n")).unwrap();
-    let NodeKind::Agent(agent) = &graph.nodes[0].kind else { panic!("expected agent") };
-    assert_eq!(agent.cwd.as_deref(), Some(".claude/worktrees/{{args.issue}}"));
-    round_trip(&graph);
+    assert_eq!(round_trip_agent(&graph).cwd.as_deref(), Some(".claude/worktrees/{{args.issue}}"));
     parse_error(&format!("{NODE}cwd = 'wt/{{{{args.ghost}}}}'\n"), 5, "unknown argument \"ghost\"");
 }
 
@@ -342,7 +343,7 @@ items = "list of files changed"
         source::edge("plan", "ready", "impl"),
         source::edge("review", "changes", "impl") + "max_visits = 3\n",
     ].concat()).unwrap();
-    let slice = |id: &str| format!("[[node]]\nid = '{id}'\ngraph = 'rtl-slice'\n");
+    let slice = |id: &str| source::instance(id, "rtl-slice");
     let soc = jams.put("soc", &[
         source::agent("plan", "Write the spec.", &["ready"]),
         slice("uart") + "args = { slice = 'uart', spec = '{{plan.summary}}' }\noutcomes = ['approve', 'blocked']\n",
