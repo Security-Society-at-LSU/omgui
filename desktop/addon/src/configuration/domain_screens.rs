@@ -9,7 +9,7 @@ use omgui_mcp::bridge::{self, OmpBridgeConfig};
 use omgui_models::service::{SettingsDocuments, SettingsLoad};
 use omgui_settings_api::selector::{Selector, THINKING_LEVELS};
 use omgui_model_config::{
-    agents::{self, AgentDefinition, AgentFile, AgentSource, ModelSpec, Overwrite},
+    agents::{self, AgentDefinition, AgentFile, AgentSource, Overwrite},
     models_yml::{APIS, ApiKeySetting, AuthMode},
     settings::{CustomProvider, FieldValue, ModelOverride, ModelSettings, OverrideField, OVERRIDE_FIELDS, Section},
     workflows::{self, Rules, Workflow},
@@ -234,9 +234,8 @@ enum AgentChange {
 
 fn agent_revision(def: &AgentDefinition) -> String { digest(def.to_text()) }
 fn agent_draft(def: &AgentDefinition) -> AgentDraft<&str> {
-    let model = match def.model() { Some(ModelSpec::One(id)) => vec![id], Some(ModelSpec::Chain(ids)) => ids, None => Vec::new() };
     AgentDraft {
-        name: def.name(), description: def.description(), model, thinking: def.thinking_level().unwrap_or_default(),
+        name: def.name(), description: def.description(), model: def.model().unwrap_or_default(), thinking: def.thinking_level().unwrap_or_default(),
         tools: def.tools().unwrap_or_default(), spawns: def.spawns().unwrap_or_default(), body: def.body(),
     }
 }
@@ -372,11 +371,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             let thinking = (!draft.thinking.is_empty()).then_some(draft.thinking.as_str());
             if name != def.name() { def.set_name(name).map_err(err)?; }
             if description != def.description() { def.set_description(description).map_err(err)?; }
-            let old_model = def.model();
-            if old_model.as_ref().map_or(&[][..], ModelSpec::entries) != draft.model.as_slice() {
-                let model = match draft.model.len() { 0 => None, 1 => draft.model.into_iter().next().map(ModelSpec::One), _ => Some(ModelSpec::Chain(draft.model)) };
-                def.set_model(model).map_err(err)?;
-            }
+            def.set_model(draft.model).map_err(err)?;
             if thinking != def.thinking_level() { def.set_thinking_level(thinking).map_err(err)?; }
             if draft.tools != def.tools().unwrap_or_default() { def.set_tools((!draft.tools.is_empty()).then_some(draft.tools)).map_err(err)?; }
             if draft.spawns != def.spawns().unwrap_or_default() { def.set_spawns((!draft.spawns.is_empty()).then_some(draft.spawns)).map_err(err)?; }
@@ -469,9 +464,9 @@ fn workflow_input(input: WorkflowInput, previous: Option<&str>) -> Result<Workfl
 pub(crate) async fn workflow_definitions(data_dir: String, known: Option<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
-    let files = backend.files().await.operation("Read workflows")?;
+    let (files, _) = backend.workflows().await.operation("Read workflows")?;
     let mut probed_revision = String::new();
-    let listing = workflows::WorkflowFiles::new(&files).load_if(|snapshot| {
+    let listing = files.load_if(|snapshot| {
         probed_revision = file_revision(snapshot.files());
         known.as_ref() != Some(&probed_revision)
     }).operation("Read workflows")?;
@@ -487,19 +482,19 @@ pub(crate) async fn workflow_edit(data_dir: String, revision: String, input: Str
     let backend = models_backend(&lease).await?;
     let change = decode(&input)?;
     let _edit = SETTINGS_EDIT.lock().await;
-    let files = workflows::WorkflowFiles::new(&backend.files().await.operation("Locate workflows")?);
+    let (files, validator) = backend.workflows().await.operation("Locate workflows")?;
     require_entry(&files.config, false)?;
     require_entry(&files.rules, false)?;
-    let (_, snapshot) = backend.load_workflows().await.operation("Read workflows")?;
+    let (_, snapshot) = files.load().operation("Read workflows")?;
     if revision != file_revision(snapshot.files()) { return Err(stale()); }
     match change {
         WorkflowChange::Save { previous_role, workflow } => {
             let workflow = workflow_input(*workflow, previous_role.as_deref())?;
-            backend.save_workflow(&workflow, previous_role.as_deref(), &snapshot).await
+            files.save(&workflow, previous_role.as_deref(), &snapshot, validator).await
         }
-        WorkflowChange::Delete { role } => backend.delete_workflow(&role, &snapshot).await,
+        WorkflowChange::Delete { role } => files.delete(&role, &snapshot, validator).await,
     }.operation("Save workflows")?;
-    let (items, snapshot) = backend.load_workflows().await.operation("Read saved workflows")?;
+    let (items, snapshot) = files.load().operation("Read saved workflows")?;
     workflow_json(items, file_revision(snapshot.files()))
 }
 

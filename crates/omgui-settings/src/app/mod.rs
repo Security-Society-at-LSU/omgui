@@ -43,6 +43,16 @@ pub(crate) struct UnknownKey {
     value: Value,
 }
 
+pub fn valid_path_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.ends_with(['.', ' '])
+        || name.chars().any(|c| c.is_control() || "/\\:<>\"|?*".contains(c)) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+    !omgui_settings_api::theme::reserved_device_name(&stem)
+        && !matches!(stem.as_str(), "conin$" | "conout$" | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³")
+}
+
 pub fn checked_entry(path: &Path, directory: bool, context: &str) -> std::io::Result<Option<std::fs::Metadata>> {
     use std::io::{Error, ErrorKind};
     let meta = match path.symlink_metadata() {

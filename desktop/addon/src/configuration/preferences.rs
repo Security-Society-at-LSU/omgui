@@ -116,21 +116,10 @@ struct Key { kind: Kind, scope: Scope, name: String }
 
 const PROJECT_INSTRUCTIONS: &[&str] = &["RULES.md", "AGENTS.md", "CLAUDE.md"];
 
-fn safe_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 || name.starts_with('.') || name.ends_with(['.', ' '])
-        || name.chars().any(|c| c.is_control() || "/\\:<>\"|?*".contains(c)) {
-        return false;
-    }
-    let base = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-    !matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        && !base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"))
-            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
-}
-
 impl Key {
     fn validate(&self) -> Io<()> {
         let name = &self.name;
-        let valid = safe_name(name) && match self.kind {
+        let valid = !name.starts_with('.') && omgui_settings::app::valid_path_component(name) && match self.kind {
             Kind::Instructions => match self.scope {
                 Scope::Global => name == "RULES.md",
                 Scope::Project => PROJECT_INSTRUCTIONS.contains(&name.as_str()),
@@ -382,12 +371,11 @@ fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = omgui_app::HARNESSES.entries.iter().map(|h| {
         let mut row = support_for(Some(lease), h).into_owned();
         let interop = &config.interop;
-        let saved = interop.harness.get(h.id);
         row.app_rules = row.app_rules.map(|_| interop.hook(h.id, SessionHook::Rules));
         row.interop_caller_mode = row.interop_caller_mode.map(|_| interop.follows_caller_mode(h.id));
         for (field, injection) in [(&mut row.interop_inject, true), (&mut row.interop_target, false)] {
-            let opted_in = saved.and_then(|policy| if injection { policy.inject } else { policy.target }) == Some(true);
-            *field = (field.is_some() || opted_in).then(|| interop.allows(h.id, injection));
+            *field = field.map(|_| interop.allows(h.id, injection))
+                .or_else(|| interop.access_override(h.id, injection).filter(|&allowed| allowed));
         }
         let unverified = interop.allow_unverified_levels(h.id);
         row.interop_allow_unverified = (row.interop_allow_unverified.is_some() || unverified).then_some(unverified);
@@ -548,8 +536,7 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
             }
             if config.interop.allows(&harness, injection) != enabled {
                 config.interop.allow(&harness, injection, enabled);
-                let policy = config.interop.harness.get(&harness);
-                let flag = policy.and_then(|policy| if injection { policy.inject } else { policy.target });
+                let flag = config.interop.access_override(&harness, injection);
                 save_policy(snapshot, &harness, field, flag.map(value))?;
             }
         }

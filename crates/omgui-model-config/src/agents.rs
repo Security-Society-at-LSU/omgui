@@ -10,21 +10,6 @@ use super::yaml::{Yaml, YamlDocument, ystr, ystrs};
 
 const MAX_NAME_LEN: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelSpec {
-    One(String),
-    Chain(Vec<String>),
-}
-
-impl ModelSpec {
-    pub fn entries(&self) -> &[String] {
-        match self {
-            Self::One(m) => std::slice::from_ref(m),
-            Self::Chain(c) => c,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct AgentDefinition {
     open: String,
@@ -56,19 +41,18 @@ impl AgentDefinition {
     pub fn set_spawns(&mut self, spawns: Option<Vec<String>>) -> Result<()> { self.front.put(&["spawns"], spawns.map(ystrs)) }
     pub fn set_body(&mut self, body: impl Into<String>) { self.body = body.into() }
 
-    pub fn model(&self) -> Option<ModelSpec> {
-        match self.front.get(&["model"])? {
-            Yaml::String(s) => Some(ModelSpec::One(s.clone())),
-            Yaml::Array(items) => Some(ModelSpec::Chain(items.iter().filter_map(|i| i.as_str().map(str::to_owned)).collect())),
-            _ => None,
-        }
-    }
+    pub fn model(&self) -> Option<Vec<String>> { self.list_key("model") }
 
-    pub fn set_model(&mut self, model: Option<ModelSpec>) -> Result<()> {
-        self.front.put(&["model"], model.map(|m| match m {
-            ModelSpec::One(m) => ystr(m),
-            ModelSpec::Chain(c) => ystrs(c),
-        }))
+    pub fn set_model(&mut self, mut models: Vec<String>) -> Result<()> {
+        if self.front.strings(&["model"]).into_iter().flatten().eq(models.iter().map(String::as_str)) {
+            return Ok(());
+        }
+        let value = match models.len() {
+            0 => None,
+            1 => models.pop().map(ystr),
+            _ => Some(ystrs(models)),
+        };
+        self.front.put(&["model"], value)
     }
 
     pub fn to_text(&self) -> String {

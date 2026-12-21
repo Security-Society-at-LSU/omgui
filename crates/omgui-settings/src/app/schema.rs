@@ -237,9 +237,13 @@ impl InteropSettings {
         self.update(harness, |policy| policy.allow_unverified_levels = enabled);
     }
 
+    pub fn access_override(&self, harness: &str, injection: bool) -> Option<bool> {
+        let policy = self.harness.get(harness)?;
+        if injection { policy.inject } else { policy.target }
+    }
+
     pub fn allows(&self, harness: &str, injection: bool) -> bool {
-        let set = self.harness.get(harness).and_then(|policy| if injection { policy.inject } else { policy.target });
-        set.unwrap_or_else(|| interop_enabled_by_default(harness, injection))
+        self.access_override(harness, injection).unwrap_or_else(|| interop_enabled_by_default(harness, injection))
     }
 
     pub fn allow(&mut self, harness: &str, injection: bool, enabled: bool) {

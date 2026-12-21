@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use omgui_ext_api::{self as ext, Capability};
 use omgui_settings::app::{PROFILE_VERSION, ConfigStore, Instances, Profile, TileDef};
-use omgui_settings_api::theme::{reserved_device_name, valid_slug};
+use omgui_settings_api::theme::valid_slug;
 use serde::{Deserialize, Serialize, de::IntoDeserializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -250,7 +250,7 @@ fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&
     if checked_entry(config_store.path(), false)?.is_some_and(|meta| meta.len() > MAX_MANIFEST as u64) {
         return Err(malformed("Tile profile config is too large"));
     }
-    let config = config_store.load().map_err(|error| malformed(error.message))?;
+    let config = config_store.load_shared().map_err(|error| malformed(error.message))?;
     if config.profile.len() > 255 || !valid_slug(&config.profile) {
         return Err(invalid("Invalid active profile slug"));
     }
@@ -261,7 +261,7 @@ fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&
     if !checked_dir(&profiles, create)? {
         return Ok(None);
     }
-    let dir = profiles.join(config.profile);
+    let dir = profiles.join(&config.profile);
     watch(&dir);
     if !checked_dir(&dir, create)? {
         return Ok(None);
@@ -269,7 +269,7 @@ fn active_profile(data_dir: &Path, create_default: bool, mut watch: impl FnMut(&
     let profile = ActiveProfile { dir };
     let path = profile.dir.join(PROFILE_FILE);
     if create && checked_entry(&path, false)?.is_none() {
-        let default = Profile::new(config.legacy_theme.unwrap_or_default(), fresh);
+        let default = Profile::new(config.legacy_theme.clone().unwrap_or_default(), fresh);
         let encoded = toml_edit::ser::to_string(&default).map_err(malformed)?;
         let temporary = stage(NamedTempFile::new_in(&profile.dir)?, encoded.as_bytes())?;
         match temporary.persist_noclobber(&path) {
@@ -351,12 +351,7 @@ fn validate_script_path(relative: &Path) -> io::Result<()> {
     for part in relative.components() {
         let Component::Normal(name) = part else { return Err(invalid("Invalid tile script path")) };
         let name = name.to_str().ok_or_else(|| invalid("Invalid tile script path encoding"))?;
-        let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
-        if name.len() > 255 || name.contains(['<', '>', ':', '\\', '|', '?', '*', '"'])
-            || name.ends_with(['.', ' ']) || name.chars().any(char::is_control)
-            || reserved_device_name(&stem)
-            || matches!(stem.as_str(), "conin$" | "conout$" | "com¹" | "com²" | "com³" | "lpt¹" | "lpt²" | "lpt³")
-        {
+        if !omgui_settings::app::valid_path_component(name) {
             return Err(invalid("Invalid tile script path component"));
         }
     }

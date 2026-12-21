@@ -8,7 +8,7 @@ use omgui_account_api::rpc::{self, LoginProvider, OmpRpc};
 use omgui_exec::exec;
 use omgui_model_config::{config::OmpConfig, keys, models_yml::ModelsYml};
 use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, ValidationError};
-use omgui_model_config::workflows::{Workflow, WorkflowFiles, WorkflowSnapshot};
+use omgui_model_config::workflows::WorkflowFiles;
 use omgui_settings_api::{OmpFiles, validation::{OmpFilesResolver, SettingsValidator}};
 use omgui_settings_api::selector::{Catalog, ModelInfo, RoleAssignment, Selector};
 use omgui_util_api::{LockExt, ensure, error::{Errc, Error, Result, err, fail}};
@@ -121,16 +121,8 @@ impl Backend {
         }
     }
 
-    pub async fn load_workflows(&self) -> Result<(Vec<Workflow>, WorkflowSnapshot)> {
-        WorkflowFiles::new(&self.files().await?).load()
-    }
-
-    pub async fn save_workflow(&self, workflow: &Workflow, previous_role: Option<&str>, snapshot: &WorkflowSnapshot) -> Result<()> {
-        WorkflowFiles::new(&self.files().await?).save(workflow, previous_role, snapshot, self.0.parts.validator.as_ref()).await
-    }
-
-    pub async fn delete_workflow(&self, role: &str, snapshot: &WorkflowSnapshot) -> Result<()> {
-        WorkflowFiles::new(&self.files().await?).delete(role, snapshot, self.0.parts.validator.as_ref()).await
+    pub async fn workflows(&self) -> Result<(WorkflowFiles, &dyn SettingsValidator<serde_json::Value>)> {
+        Ok((WorkflowFiles::new(&self.files().await?), self.0.parts.validator.as_ref()))
     }
 
     fn harness(&self, id: &str) -> Result<&Account> {
