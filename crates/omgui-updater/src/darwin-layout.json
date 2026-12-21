@@ -1,0 +1,62 @@
+{
+  "bundle": "Oh My GUI.app",
+  "executables": [
+    "Contents/MacOS/omgui",
+    "Contents/MacOS/omgui-bridge",
+    "Contents/MacOS/omgui-netd",
+    "Contents/MacOS/omgui-sandbox-stub",
+    "Contents/MacOS/omgui-files",
+    "Contents/Frameworks/Electron Helper.app/Contents/MacOS/Electron Helper",
+    "Contents/Frameworks/Electron Helper (GPU).app/Contents/MacOS/Electron Helper (GPU)",
+    "Contents/Frameworks/Electron Helper (Plugin).app/Contents/MacOS/Electron Helper (Plugin)",
+    "Contents/Frameworks/Electron Helper (Renderer).app/Contents/MacOS/Electron Helper (Renderer)",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/app_shim_loader",
+    "Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt"
+  ],
+  "libraries": [
+    "Contents/Resources/app/native/omgui_app.node",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libffmpeg.dylib",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Libraries/libvk_swiftshader.dylib",
+    "Contents/Frameworks/Mantle.framework/Versions/A/Mantle",
+    "Contents/Frameworks/ReactiveObjC.framework/Versions/A/ReactiveObjC",
+    "Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel"
+  ],
+  "files": [
+    "Contents/Info.plist",
+    "Contents/Resources/omgui.icns",
+    "Contents/Resources/app/package.json",
+    "Contents/Resources/app/dist/main.cjs",
+    "Contents/Resources/app/dist/preload.cjs",
+    "Contents/Resources/app/dist/assets/omp.ico",
+    "Contents/Resources/app/dist/renderer/index.html",
+    "Contents/Resources/app/dist/renderer/index.js",
+    "Contents/Resources/app/dist/web/index.html",
+    "Contents/Resources/app/dist/web/index.js",
+    "Contents/Resources/app/dist/web/index.css",
+    "Contents/Resources/app/dist/web/manifest.webmanifest",
+    "Contents/Resources/app/dist/web/icon-192.png",
+    "Contents/Resources/app/dist/web/icon-512.png",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/icudtl.dat",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/resources.pak",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj/locale.pak",
+    "Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/v8_context_snapshot.arm64.bin"
+  ],
+  "links": {
+    "Contents/Frameworks/Electron Framework.framework/Versions/Current": "A",
+    "Contents/Frameworks/Electron Framework.framework/Electron Framework": "Versions/Current/Electron Framework",
+    "Contents/Frameworks/Electron Framework.framework/Resources": "Versions/Current/Resources",
+    "Contents/Frameworks/Electron Framework.framework/Libraries": "Versions/Current/Libraries",
+    "Contents/Frameworks/Electron Framework.framework/Helpers": "Versions/Current/Helpers",
+    "Contents/Frameworks/Mantle.framework/Versions/Current": "A",
+    "Contents/Frameworks/Mantle.framework/Mantle": "Versions/Current/Mantle",
+    "Contents/Frameworks/Mantle.framework/Resources": "Versions/Current/Resources",
+    "Contents/Frameworks/ReactiveObjC.framework/Versions/Current": "A",
+    "Contents/Frameworks/ReactiveObjC.framework/ReactiveObjC": "Versions/Current/ReactiveObjC",
+    "Contents/Frameworks/ReactiveObjC.framework/Resources": "Versions/Current/Resources",
+    "Contents/Frameworks/Squirrel.framework/Versions/Current": "A",
+    "Contents/Frameworks/Squirrel.framework/Squirrel": "Versions/Current/Squirrel",
+    "Contents/Frameworks/Squirrel.framework/Resources": "Versions/Current/Resources"
+  }
+}

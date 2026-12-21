@@ -31,6 +31,9 @@ pub type BoxWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 pub type Handler = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<Value>> + Send + Sync>;
 
 pub fn find_netd() -> Option<PathBuf> {
+    if let Some(path) = omgui_exec::program::packaged_companion(platform::NETD) {
+        return path.is_file().then_some(path);
+    }
     if let Ok(path) = std::env::var("OMGUI_NETD") {
         let path = PathBuf::from(path);
         if path.is_file() { return Some(path); }

@@ -194,6 +194,7 @@ omgui-plugins -> omgui-exec
 omgui-plugins -> omgui-fs
 omgui-plugins -> omgui-rpc
 omgui-plugins -> omgui-workload
+omgui-project-files -> omgui-exec
 omgui-projects -> omgui-exec
 omgui-projects -> omgui-fs
 omgui-projects -> omgui-journal

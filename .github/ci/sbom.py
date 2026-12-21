@@ -51,9 +51,25 @@ PLATFORMS = {
             "windows": True,
         },
     },
+    "darwin-arm64": {
+        "suffix": "",
+        "goos": "darwin",
+        "goarch": "arm64",
+        "cfg": {
+            "target_os": "macos",
+            "target_arch": "aarch64",
+            "target_family": "unix",
+            "target_env": "",
+            "target_vendor": "apple",
+            "target_pointer_width": "64",
+            "target_endian": "little",
+            "unix": True,
+            "windows": False,
+        },
+    },
 }
-RUST_ROOTS = ("omgui-app-node", "omgui-app", "omgui-sandbox-stub")
-REQUIRED_PAYLOAD = (
+DARWIN_LAYOUT = ROOT / "crates" / "omgui-updater" / "src" / "darwin-layout.json"
+FLAT_PAYLOAD = (
     "icudtl.dat",
     "locales/en-US.pak",
     "resources.pak",
@@ -66,6 +82,55 @@ REQUIRED_PAYLOAD = (
     "resources/app/native/omgui_app.node",
     "resources/app/package.json",
 )
+
+
+def flat_layout(suffix):
+    launcher = f"omgui{suffix}"
+    bridge = f"omgui-bridge{suffix}"
+    netd = f"omgui-netd{suffix}"
+    stub = f"omgui-sandbox-stub{suffix}"
+    return {
+        "launcher": launcher,
+        "netd": netd,
+        "manifest": "resources/app/package.json",
+        "legacy_app": "resources/default_app.asar",
+        "rust": {
+            "omgui-app-node": "resources/app/native/omgui_app.node",
+            "omgui-app": bridge,
+            "omgui-sandbox-stub": stub,
+        },
+        "files": FLAT_PAYLOAD + (launcher, bridge, netd, stub),
+        "links": {},
+    }
+
+
+def darwin_layout():
+    contract = json.loads(DARWIN_LAYOUT.read_text(encoding="utf-8"))
+    bundle = contract["bundle"]
+
+    def inside(path):
+        return f"{bundle}/{path}"
+
+    return {
+        "launcher": inside("Contents/MacOS/omgui"),
+        "netd": inside("Contents/MacOS/omgui-netd"),
+        "manifest": inside("Contents/Resources/app/package.json"),
+        "legacy_app": inside("Contents/Resources/default_app.asar"),
+        "rust": {
+            "omgui-app-node": inside("Contents/Resources/app/native/omgui_app.node"),
+            "omgui-app": inside("Contents/MacOS/omgui-bridge"),
+            "omgui-sandbox-stub": inside("Contents/MacOS/omgui-sandbox-stub"),
+            "omgui-project-files": inside("Contents/MacOS/omgui-files"),
+        },
+        "files": tuple(inside(path) for key in ("files", "libraries", "executables") for path in contract[key]),
+        "links": {inside(path): target for path, target in contract["links"].items()},
+    }
+
+
+def release_layout(platform):
+    if platform == "darwin-arm64":
+        return darwin_layout()
+    return flat_layout(PLATFORMS[platform]["suffix"])
 
 
 def digest_file(path):
@@ -289,12 +354,11 @@ def parse_go_build_info(text):
     return {"go_version": go_version, "main_path": main_path, "deps": deps, "settings": settings}
 
 
-def go_version_m(archive, platform):
-    suffix = PLATFORMS[platform]["suffix"]
+def go_version_m(archive, member):
     descriptor, path = tempfile.mkstemp(prefix="omgui-netd-")
     os.close(descriptor)
     try:
-        extract_archive_member(archive, f"omgui-netd{suffix}", path)
+        extract_archive_member(archive, member, path)
         result = subprocess.run(
             ["go", "version", "-m", path],
             capture_output=True,
@@ -367,7 +431,7 @@ def property_map(properties, context):
     return result
 
 
-def npm_components(lock, artifact_hashes, suffix, refs):
+def npm_components(lock, artifact_hashes, executable, refs):
     packages = lock.get("packages")
     if not isinstance(packages, dict):
         raise ValueError("package-lock.json is missing packages")
@@ -375,7 +439,6 @@ def npm_components(lock, artifact_hashes, suffix, refs):
     if not isinstance(electron, dict) or not electron.get("version"):
         raise ValueError("package-lock.json is missing the Electron runtime")
     electron_version = electron["version"]
-    executable = f"omgui{suffix}"
     if executable not in artifact_hashes:
         raise ValueError(f"Packaged Electron runtime is missing: {executable}")
     components = []
@@ -438,13 +501,13 @@ def npm_components(lock, artifact_hashes, suffix, refs):
     return components, sorted(set(excluded))
 
 
-def rust_components(metadata, checksums, platform, artifact_hashes, suffix, refs, app_version):
+def rust_components(metadata, checksums, platform, artifact_hashes, artifacts, refs, app_version):
     cfg = PLATFORMS[platform]["cfg"]
     packages = {package["id"]: package for package in metadata.get("packages", [])}
     if not packages:
         raise ValueError("cargo metadata contains no packages")
     roots = []
-    for name in RUST_ROOTS:
+    for name in artifacts:
         matches = [package for package in packages.values() if package.get("name") == name]
         if len(matches) != 1:
             raise ValueError(f"cargo metadata must contain exactly one {name} package")
@@ -506,11 +569,6 @@ def rust_components(metadata, checksums, platform, artifact_hashes, suffix, refs
     build_only = reachable(build_seeds, normal)
     dev_only = reachable(dev_seeds, normal | build_only)
 
-    artifacts = {
-        "omgui-app-node": "resources/app/native/omgui_app.node",
-        "omgui-app": f"omgui-bridge{suffix}",
-        "omgui-sandbox-stub": f"omgui-sandbox-stub{suffix}",
-    }
     components = []
     for package_id in sorted(normal, key=lambda item: (packages[item].get("name", ""), packages[item].get("version", ""), item)):
         package = packages[package_id]
@@ -633,28 +691,27 @@ def generate_sbom(repo, platform, archive, expected_version=None, go_build_info=
     archive = Path(archive)
     if not archive.is_file():
         raise ValueError(f"Archive does not exist: {archive}")
-    config = PLATFORMS[platform]
-    suffix = config["suffix"]
+    layout = release_layout(platform)
     files = inspect_archive(archive)
-    required = list(REQUIRED_PAYLOAD) + [
-        f"omgui{suffix}",
-        f"omgui-bridge{suffix}",
-        f"omgui-netd{suffix}",
-        f"omgui-sandbox-stub{suffix}",
-    ]
-    missing = sorted(name for name in required if name not in files or files[name]["kind"] != "file")
+    missing = sorted(
+        [name for name in layout["files"] if name not in files or files[name]["kind"] != "file"]
+        + [
+            name for name, target in layout["links"].items()
+            if name not in files or files[name]["kind"] != "link" or files[name]["link"] != target
+        ]
+    )
     if missing:
         raise ValueError(f"Archive is missing required release files: {', '.join(missing)}")
-    if "resources/default_app.asar" in files:
-        raise ValueError("Archive still contains resources/default_app.asar")
-    package = json.loads(read_archive_bytes(archive, "resources/app/package.json").decode("utf-8"))
+    if layout["legacy_app"] in files:
+        raise ValueError(f"Archive still contains {layout['legacy_app']}")
+    package = json.loads(read_archive_bytes(archive, layout["manifest"]).decode("utf-8"))
     version = package.get("version")
     if package.get("name") != "omgui" or not isinstance(version, str) or not version:
-        raise ValueError("Archive resources/app/package.json is not a valid OMGUI manifest")
+        raise ValueError(f"Archive {layout['manifest']} is not a valid OMGUI manifest")
     if expected_version and expected_version != version:
         raise ValueError(f"Archive version {version} does not match expected {expected_version}")
     if go_build_info is None:
-        go_build_info = go_version_m(archive, platform)
+        go_build_info = go_version_m(archive, layout["netd"])
     build_info = parse_go_build_info(go_build_info)
     if not build_info["deps"]:
         raise ValueError("Go build info contains no shipped dependencies")
@@ -676,9 +733,9 @@ def generate_sbom(repo, platform, archive, expected_version=None, go_build_info=
         if info["kind"] == "file"
     }
     refs = set()
-    electron_and_npm, npm_excluded = npm_components(package_lock, artifact_hashes, suffix, refs)
+    electron_and_npm, npm_excluded = npm_components(package_lock, artifact_hashes, layout["launcher"], refs)
     rust, rust_build_only, rust_dev_only = rust_components(
-        cargo_metadata, checksums, platform, artifact_hashes, suffix, refs, version
+        cargo_metadata, checksums, platform, artifact_hashes, layout["rust"], refs, version
     )
     go = go_components(build_info, platform, refs)
     packaged = file_components(files, refs)

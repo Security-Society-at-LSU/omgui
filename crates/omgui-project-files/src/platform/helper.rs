@@ -50,6 +50,9 @@ fn run(request: &Request) -> String {
 }
 
 fn helper_path() -> io::Result<PathBuf> {
+    if let Some(path) = omgui_exec::program::packaged_companion(HELPER) {
+        return Ok(path);
+    }
     match env::var_os(HELPER_ENV).map(PathBuf::from) {
         Some(path) if path.is_absolute() => Ok(path),
         Some(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{HELPER_ENV} must be absolute"))),

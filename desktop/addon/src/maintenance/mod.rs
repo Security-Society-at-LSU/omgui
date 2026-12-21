@@ -5,6 +5,14 @@ use napi_derive::napi;
 use omgui_napi::{blocking, operation_error};
 
 #[napi]
+fn use_packaged_companions() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|error| operation_error("Find the packaged app", error))?;
+    let dir = exe.parent().ok_or_else(|| Error::new(Status::GenericFailure, "The packaged app has no folder"))?;
+    omgui_exec::program::use_packaged_companions(dir.to_path_buf());
+    Ok(())
+}
+
+#[napi]
 async fn migrate_legacy_data(data_dir: String) -> Result<()> {
     blocking(move || {
         let data = std::path::Path::new(&data_dir);

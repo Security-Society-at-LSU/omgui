@@ -3997,6 +3997,7 @@ dependencies = [
 name = "omgui-project-files"
 version = "0.1.0"
 dependencies = [
+ "omgui-exec",
  "rustix",
  "serde",
  "serde_json",

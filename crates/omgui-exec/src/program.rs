@@ -1,8 +1,19 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::platform::program::{first_executable, git_sh};
 pub use crate::platform::program::{is_executable, is_path_var};
+
+static PACKAGED_COMPANIONS: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn use_packaged_companions(dir: PathBuf) {
+    let _ = PACKAGED_COMPANIONS.set(dir);
+}
+
+pub fn packaged_companion(name: &str) -> Option<PathBuf> {
+    PACKAGED_COMPANIONS.get().map(|dir| dir.join(name))
+}
 
 pub fn which(program: impl AsRef<Path>) -> Option<PathBuf> {
     which_in(program.as_ref(), std::env::var_os("PATH").as_deref(), std::env::var_os("PATHEXT").as_deref())

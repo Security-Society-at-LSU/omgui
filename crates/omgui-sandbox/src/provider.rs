@@ -273,6 +273,9 @@ fn stub(machine: &Machine) -> Result<PathBuf> {
 
 pub(crate) fn find_stub() -> Option<PathBuf> {
     const STUB: &str = "omgui-sandbox-stub";
+    if let Some(path) = omgui_exec::program::packaged_companion(&format!("{STUB}{}", std::env::consts::EXE_SUFFIX)) {
+        return path.is_file().then_some(path);
+    }
     let explicit = std::env::var_os("OMGUI_SANDBOX_STUB").map(PathBuf::from);
     let exe = std::env::current_exe().ok();
     let near = exe.iter().flat_map(|exe| exe.ancestors().skip(1).take(5).map(|dir| dir.join(STUB)));

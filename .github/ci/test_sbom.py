@@ -10,9 +10,19 @@ import unittest
 import sbom
 
 VERSION = "1.2.3"
+DARWIN_CONTRACT = json.loads(sbom.DARWIN_LAYOUT.read_text(encoding="utf-8"))
+BUNDLE = DARWIN_CONTRACT["bundle"]
 
 
 def payload_files(platform, version):
+    if platform == "darwin-arm64":
+        files = {
+            f"{BUNDLE}/{path}": path.encode()
+            for key in ("files", "libraries", "executables")
+            for path in DARWIN_CONTRACT[key]
+        }
+        files[f"{BUNDLE}/Contents/Resources/app/package.json"] = json.dumps({"name": "omgui", "version": version}).encode()
+        return files
     suffix = ".exe" if platform.startswith("windows") else ""
     return {
         "icudtl.dat": b"icudtl",
@@ -34,11 +44,19 @@ def payload_files(platform, version):
     }
 
 
+def payload_links(platform):
+    if platform == "darwin-arm64":
+        return {f"{BUNDLE}/{path}": target for path, target in DARWIN_CONTRACT["links"].items()}
+    return {}
+
+
 def make_archive(directory, platform, version=VERSION, extra=None, omit=None):
     files = payload_files(platform, version)
+    links = payload_links(platform)
     files.update(extra or {})
     for name in omit or ():
         files.pop(name, None)
+        links.pop(name, None)
     archive = Path(directory) / f"omgui-{platform}.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         for name in sorted(files):
@@ -47,6 +65,12 @@ def make_archive(directory, platform, version=VERSION, extra=None, omit=None):
             info.size = len(data)
             info.mode = 0o644
             tar.addfile(info, io.BytesIO(data))
+        for name in sorted(links):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = links[name]
+            info.mode = 0o755
+            tar.addfile(info)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     Path(f"{archive}.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
     return archive
@@ -92,6 +116,8 @@ def cargo_metadata(version):
         {"id": "omgui-app-node", "name": "omgui-app-node", "version": version, "source": None},
         {"id": "omgui-app", "name": "omgui-app", "version": version, "source": None},
         {"id": "omgui-sandbox-stub", "name": "omgui-sandbox-stub", "version": version, "source": None},
+        {"id": "omgui-project-files", "name": "omgui-project-files", "version": version, "source": None},
+        {"id": "macos-crate", "name": "macos-crate", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index"},
         {"id": "serde", "name": "serde", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index"},
         {"id": "shared", "name": "shared", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index"},
         {"id": "build-helper", "name": "build-helper", "version": "1.0.0", "source": "registry+https://github.com/rust-lang/crates.io-index"},
@@ -114,6 +140,14 @@ def cargo_metadata(version):
         },
         {"id": "omgui-app", "deps": [{"pkg": "shared", "dep_kinds": [{"kind": None, "target": None}]}]},
         {"id": "omgui-sandbox-stub", "deps": []},
+        {
+            "id": "omgui-project-files",
+            "deps": [
+                {"pkg": "serde", "dep_kinds": [{"kind": None, "target": None}]},
+                {"pkg": "macos-crate", "dep_kinds": [{"kind": None, "target": 'cfg(target_os = "macos")'}]},
+            ],
+        },
+        {"id": "macos-crate", "deps": []},
         {"id": "serde", "deps": []},
         {"id": "shared", "deps": []},
         {"id": "build-helper", "deps": [{"pkg": "nested-build", "dep_kinds": [{"kind": None, "target": None}]}]},
@@ -136,20 +170,21 @@ def cargo_lock():
         ("nested-dev", "1.0.0"),
         ("windows-crate", "1.0.0"),
         ("unix-crate", "1.0.0"),
+        ("macos-crate", "1.0.0"),
     ]
     return {"package": [{"name": name, "version": version, "checksum": "a" * 64} for name, version in entries]}
 
 
 def go_build_info(platform):
-    goos = "windows" if platform.startswith("windows") else "linux"
+    config = sbom.PLATFORMS[platform]
     return (
         "binary: go1.27.5\n"
         "\tpath\tgithub.com/MrGreenGaming14/omp-gui/netd\n"
         "\tmod\tgithub.com/MrGreenGaming14/omp-gui/netd\t(devel)\t\n"
         "\tdep\tgolang.org/x/crypto\tv0.61.0\th1:crypto\n"
         "\tdep\tgithub.com/Microsoft/go-winio\tv0.6.2\th1:winio\n"
-        f"\tbuild\tGOOS={goos}\n"
-        "\tbuild\tGOARCH=amd64\n"
+        f"\tbuild\tGOOS={config['goos']}\n"
+        f"\tbuild\tGOARCH={config['goarch']}\n"
     )
 
 
@@ -205,6 +240,8 @@ class SbomTests(unittest.TestCase):
                 self.assertNotIn("@types/react", components)
                 self.assertIn("serde", components)
                 self.assertIn("shared", components)
+                self.assertNotIn("omgui-project-files", components)
+                self.assertNotIn("macos-crate", components)
                 self.assertEqual(components["omgui-app-node"]["hashes"][0]["content"], files["resources/app/native/omgui_app.node"]["sha256"])
                 self.assertEqual(components["omgui-app"]["hashes"][0]["content"], files[f"omgui-bridge{suffix}"]["sha256"])
                 self.assertEqual(components["omgui-sandbox-stub"]["hashes"][0]["content"], files[f"omgui-sandbox-stub{suffix}"]["sha256"])
@@ -222,6 +259,66 @@ class SbomTests(unittest.TestCase):
                 self.assertEqual(json.loads(properties["omgui:excluded:rust-build"]), ["build-helper@1.0.0", "nested-build@1.0.0"])
                 self.assertEqual(json.loads(properties["omgui:excluded:rust-dev"]), ["dev-helper@1.0.0", "nested-dev@1.0.0"])
                 self.assertEqual(json.loads(properties["omgui:excluded:npm-dev"]), ["@types/react@19.3.3", "esbuild@0.28.2", "typescript@5.9.3"])
+
+    def test_darwin_bundle_inventory_attributes_bundle_binaries_and_verifies(self):
+        archive, document = self.build("darwin-arm64", env={"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "2"})
+        files = sbom.inspect_archive(archive)
+        properties = {item["name"]: item["value"] for item in document["metadata"]["properties"]}
+        components = {item["name"]: item for item in document["components"]}
+        macos = f"{BUNDLE}/Contents/MacOS"
+        self.assertEqual(properties["omgui:platform"], "darwin-arm64")
+        self.assertEqual(components["electron"]["hashes"][0]["content"], files[f"{macos}/omgui"]["sha256"])
+        self.assertEqual(
+            {item["name"]: item["value"] for item in components["electron"]["properties"]}["omgui:path"],
+            f"{macos}/omgui",
+        )
+        for package, artifact in (
+            ("omgui-app-node", f"{BUNDLE}/Contents/Resources/app/native/omgui_app.node"),
+            ("omgui-app", f"{macos}/omgui-bridge"),
+            ("omgui-sandbox-stub", f"{macos}/omgui-sandbox-stub"),
+            ("omgui-project-files", f"{macos}/omgui-files"),
+        ):
+            component_properties = {item["name"]: item["value"] for item in components[package]["properties"]}
+            self.assertEqual(components[package]["hashes"][0]["content"], files[artifact]["sha256"])
+            self.assertEqual(component_properties["omgui:artifact"], artifact)
+        self.assertIn("macos-crate", components)
+        self.assertIn("unix-crate", components)
+        self.assertNotIn("windows-crate", components)
+        link = f"{BUNDLE}/Contents/Frameworks/Electron Framework.framework/Versions/Current"
+        self.assertEqual(
+            {item["name"]: item["value"] for item in components[link]["properties"]}["omgui:link-target"],
+            "A",
+        )
+        path = self.write_sbom(archive, document)
+        result = sbom.verify_sbom(
+            archive, path, platform="darwin-arm64", expected_version=VERSION,
+            expected_run_id="7", expected_run_attempt="2",
+        )
+        self.assertEqual(result["platform"], "darwin-arm64")
+        with self.assertRaisesRegex(ValueError, "platform"):
+            sbom.verify_sbom(archive, path, platform="linux-x64", expected_run_id="7", expected_run_attempt="2")
+        retargeted = json.loads(json.dumps(document))
+        for item in retargeted["components"]:
+            if item["name"] == link:
+                for entry in item["properties"]:
+                    if entry["name"] == "omgui:link-target":
+                        entry["value"] = "B"
+        bad_link = self.write_sbom(archive, retargeted)
+        with self.assertRaisesRegex(ValueError, "link mismatch"):
+            sbom.verify_sbom(archive, bad_link, platform="darwin-arm64", expected_run_id="7", expected_run_attempt="2")
+
+    def test_generate_rejects_incomplete_darwin_bundle(self):
+        macos = f"{BUNDLE}/Contents/MacOS"
+        with self.assertRaisesRegex(ValueError, "missing required release files: .*omgui-files"):
+            self.build("darwin-arm64", omit=[f"{macos}/omgui-files"])
+        with self.assertRaisesRegex(ValueError, "missing required release files: .*Versions/Current"):
+            self.build("darwin-arm64", omit=[f"{BUNDLE}/Contents/Frameworks/Mantle.framework/Versions/Current"])
+        with self.assertRaisesRegex(ValueError, "missing required release files: .*Contents/MacOS/omgui-netd"):
+            self.build("darwin-arm64", omit=[f"{macos}/omgui-netd"], extra={"omgui-netd": b"netd"})
+        with self.assertRaisesRegex(ValueError, "Contents/Resources/default_app.asar"):
+            self.build("darwin-arm64", extra={f"{BUNDLE}/Contents/Resources/default_app.asar": b"legacy"})
+        with self.assertRaisesRegex(ValueError, "GOOS"):
+            self.build("darwin-arm64", go_build_info=go_build_info("linux-x64"))
 
     def test_verify_accepts_generated_sbom_and_rejects_tampered_bindings(self):
         archive, document = self.build(env={"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "2"})
@@ -335,6 +432,10 @@ class SbomTests(unittest.TestCase):
         self.assertFalse(sbom.cfg_matches('cfg(all(unix, target_arch = "x86_64"))', windows))
         self.assertTrue(sbom.cfg_matches('cfg(not(windows))', linux))
         self.assertTrue(sbom.cfg_matches('cfg(any(target_os = "windows", target_env = "msvc"))', windows))
+        darwin = sbom.PLATFORMS["darwin-arm64"]["cfg"]
+        self.assertTrue(sbom.cfg_matches('cfg(all(unix, target_vendor = "apple", target_arch = "aarch64"))', darwin))
+        self.assertTrue(sbom.cfg_matches('cfg(target_os = "macos")', darwin))
+        self.assertFalse(sbom.cfg_matches('cfg(any(target_os = "linux", target_env = "gnu"))', darwin))
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
@@ -366,3 +467,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             nightly.count("dist/omgui-windows-x64.tar.gz.sbom.json"),
             1,
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

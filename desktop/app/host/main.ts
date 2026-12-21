@@ -99,6 +99,7 @@ interface NativeBinding extends ExtensionSettingsNative, UserTilesNative, WebNat
   probeSessionImage(dataDir: string, id: string, path: string): Promise<LocalImageStatus>;
   readSessionImage(dataDir: string, id: string, path: string): Promise<InspectedImage | null | undefined>;
   updatesAppHandoff(dataDir: string): Promise<string | null | undefined>;
+  usePackagedCompanions(): void;
   migrateLegacyData(dataDir: string): Promise<void>;
   initWorkload(): string | null;
   shutdownWorkload(): void;
@@ -149,6 +150,7 @@ async function saveLayout(dataDir: string, path: string, layout: LayoutState): P
 }
 
 const STARTUP_DIAGNOSTIC_TIMEOUT_MS = 1500;
+const COMPANION_OVERRIDES = ['OMGUI_LSP_BRIDGE', 'OMGUI_FILES_HELPER', 'OMGUI_NETD', 'OMGUI_SANDBOX_STUB'] as const;
 let startupStage: StartupStage = 'app-ready';
 let startupDataDir: string | undefined;
 let startupFailureHandled = false;
@@ -250,11 +252,15 @@ async function start(): Promise<void> {
   let saved = Promise.resolve();
   startupStage = 'native-bindings';
   const requireNative = createRequire(__filename);
-  const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
-  if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
-  const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
-  if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
-    process.env.OMGUI_FILES_HELPER = filesHelperPath;
+  if (app.isPackaged) {
+    for (const name of COMPANION_OVERRIDES) delete process.env[name];
+  } else {
+    const bridgePath = join(__dirname, '..', 'native', bridgeExecutable);
+    if (!process.env.OMGUI_LSP_BRIDGE && existsSync(bridgePath)) process.env.OMGUI_LSP_BRIDGE = bridgePath;
+    const filesHelperPath = join(__dirname, '..', 'native', 'omgui-files');
+    if (usesFilesHelper && !process.env.OMGUI_FILES_HELPER && existsSync(filesHelperPath)) {
+      process.env.OMGUI_FILES_HELPER = filesHelperPath;
+    }
   }
   const native = requireNative(join(__dirname, "..", "native", "omgui_app.node")) as NativeBinding;
   for (const method of [
@@ -271,7 +277,7 @@ async function start(): Promise<void> {
     "profilesPrepareButton", "profilesRunButtonShell", "profilesFinishButton",
     "interrupt", "answer",
     "pendingDecisionNotices",
-    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "migrateLegacyData", "initWorkload", "shutdownWorkload",
+    "probeSessionImage", "readSessionImage", "updatesAppHandoff", "usePackagedCompanions", "migrateLegacyData", "initWorkload", "shutdownWorkload",
     "extensionList", "extensionSetEnabled", "extensionGrant", "extensionFrameAction", "extensionFrameSource",
     ...SURFACES_NATIVE_EXPORTS,
     ...PEERS_NATIVE_EXPORTS, ...REMOTE_SHELL_NATIVE_EXPORTS,
@@ -279,6 +285,7 @@ async function start(): Promise<void> {
   ] as const) {
     if (typeof native[method] !== "function") throw new Error(`Native binding does not export ${method}`);
   }
+  if (app.isPackaged) native.usePackagedCompanions();
   await native.migrateLegacyData(dataDir);
   function relaunch(executable: string) {
     app.relaunch({execPath: executable, args: handoffArguments(process.argv.slice(1), launcher)});
