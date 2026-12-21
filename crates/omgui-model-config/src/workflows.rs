@@ -142,12 +142,7 @@ fn structured_tail(lines: &[(usize, &str)]) -> Option<(String, ManagedFields)> {
 
 fn parse(text: &str) -> Result<Parsed> {
     let crlf = text.find('\n').is_some_and(|i| text[..i].ends_with('\r'));
-    let mut lines = Vec::new();
-    let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
-        lines.push((offset, raw.trim_end_matches(['\r', '\n'])));
-        offset += raw.len();
-    }
+    let lines: Vec<_> = super::lines_with_offsets(text).map(|(offset, line)| (offset, line.trim_end_matches('\r'))).collect();
     let mut blocks: Vec<Block> = Vec::new();
     let mut i = 0;
     while i < lines.len() {

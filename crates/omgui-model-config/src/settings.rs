@@ -107,13 +107,8 @@ pub fn settings(config: &OmpConfig, models: &ModelsYml, available: &[RpcModel], 
     }
 }
 
-fn everywhere(entries: &[ScopedEntry]) -> Vec<&str> {
-    entries.iter().filter_map(|e| if let ScopedEntry::Everywhere(value) = e { Some(value.as_str()) } else { None }).collect()
-}
-
 fn model_toggles(config: &OmpConfig, available: &[RpcModel]) -> Vec<ModelToggle> {
-    let entries = config.scoped_list(ScopedList::EnabledModels);
-    let patterns = everywhere(&entries);
+    let patterns = config.globals(ScopedList::EnabledModels);
     let mut toggles: Vec<_> = available.iter().map(|m| {
         let selector = m.selector();
         let enabled = patterns.is_empty() || patterns.iter().any(|p| pattern_matches(p, &selector, &m.id));
@@ -128,8 +123,7 @@ fn model_toggles(config: &OmpConfig, available: &[RpcModel]) -> Vec<ModelToggle>
 }
 
 fn provider_toggles(config: &OmpConfig, available: &[RpcModel], provider_names: &HashMap<String, String>) -> Vec<ProviderToggle> {
-    let disabled_entries = config.scoped_list(ScopedList::DisabledProviders);
-    let disabled = everywhere(&disabled_entries);
+    let disabled = config.globals(ScopedList::DisabledProviders);
     let mut ids = config.provider_order();
     for id in available.iter().map(|m| m.provider.as_str()).chain(disabled.iter().copied()) {
         if !ids.iter().any(|known| known == id) {
@@ -195,8 +189,10 @@ fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Resu
     let mut list = Vec::new();
     if toggles.iter().any(|t| !t.enabled) {
         let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(_, id)| pattern_matches(pattern, &t.selector, id));
-        let kept: Vec<&str> = everywhere(&entries)
-            .into_iter()
+        let kept: Vec<&str> = entries.iter().filter_map(|entry| match entry {
+            ScopedEntry::Everywhere(pattern) => Some(pattern.as_str()),
+            ScopedEntry::Paths { .. } => None,
+        })
             .filter(|p| !toggles.iter().any(|t| t.selector == *p) && toggles.iter().filter(|t| matched(p, t)).all(|t| t.enabled))
             .collect();
         let listed = toggles.iter().filter(|t| t.enabled && !kept.iter().any(|p| matched(p, t))).map(|t| t.selector.as_str());

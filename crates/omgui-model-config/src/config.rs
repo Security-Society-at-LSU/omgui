@@ -1,12 +1,12 @@
 use std::path::Path;
 
-use omgui_util_api::error::Result;
+use omgui_util_api::error::{Context, Result};
 use omgui_fs::Snapshot;
 
 use omgui_settings_api::validation::SettingsValidator;
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::{Selector, validate_role_name};
-use super::yaml::{Yaml, YamlDocument, items, load_doc, to_json, ymap, ystr, ystrs};
+use super::yaml::{Yaml, YamlDocument, items, to_json, ymap, ystr, ystrs};
 
 const KIND_ROLES: [&str; 5] = ["image", "web", "speech", "dictation", "judge"];
 const PATH_KEYS: [&str; 4] = ["path", "paths", "pathPrefix", "pathPrefixes"];
@@ -37,12 +37,11 @@ pub struct OmpConfig {
 
 impl OmpConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let (snapshot, doc) = load_doc(path)?;
-        Ok(Self { doc, snapshot, touched: Vec::new() })
+        Self::from_snapshot(Snapshot::load(path).with_context(|| path.display())?)
     }
 
     pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
-        let doc = YamlDocument::parse(snapshot.text()?, &snapshot.path().display().to_string())?;
+        let doc = YamlDocument::from_snapshot(&snapshot)?;
         Ok(Self { doc, snapshot, touched: Vec::new() })
     }
 
@@ -149,9 +148,16 @@ impl OmpConfig {
         self.put(&["retry", "fallbackChains", role], None)
     }
 
+    fn list(&self, key: &str) -> &[Yaml] {
+        self.doc.get(&[key]).and_then(Yaml::as_vec).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn globals(&self, list: ScopedList) -> Vec<&str> {
+        self.list(list.keys().0).iter().filter_map(Yaml::as_str).collect()
+    }
+
     pub fn scoped_list(&self, list: ScopedList) -> Vec<ScopedEntry> {
-        let items = self.doc.get(&[list.keys().0]).and_then(Yaml::as_vec);
-        items.map(|items| items.iter().filter_map(parse_scoped).collect()).unwrap_or_default()
+        self.list(list.keys().0).iter().filter_map(parse_scoped).collect()
     }
 
     pub fn set_scoped_list(&mut self, list: ScopedList, entries: &[ScopedEntry]) -> Result<()> {
@@ -175,8 +181,7 @@ impl OmpConfig {
     }
 
     pub fn provider_order(&self) -> Vec<String> {
-        let items = self.doc.get(&[PROVIDER_ORDER]).and_then(Yaml::as_vec);
-        items.map(|items| items.iter().filter_map(Yaml::as_str).map(str::to_owned).collect()).unwrap_or_default()
+        self.list(PROVIDER_ORDER).iter().filter_map(Yaml::as_str).map(str::to_owned).collect()
     }
 
     pub fn set_provider_order(&mut self, providers: &[String]) -> Result<()> {

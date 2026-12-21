@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use omgui_util_api::error::Result;
+use omgui_util_api::error::{Context, Result};
 use omgui_fs::Snapshot;
 
 use omgui_settings_api::validation::SettingsValidator;
-use super::yaml::{Yaml, YamlDocument, load_doc};
+use super::yaml::{Yaml, YamlDocument};
 
 pub const APIS: [&str; 15] = [
     "openai-completions", "openai-responses", "openai-codex-responses", "azure-openai-responses", "anthropic-messages",
@@ -39,7 +39,8 @@ pub struct ModelsYml {
 
 impl ModelsYml {
     pub fn load(path: &Path) -> Result<Self> {
-        let (snapshot, doc) = load_doc(path)?;
+        let snapshot = Snapshot::load(path).with_context(|| path.display())?;
+        let doc = YamlDocument::from_snapshot(&snapshot)?;
         Ok(Self { doc, snapshot })
     }
 

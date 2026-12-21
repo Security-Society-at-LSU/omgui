@@ -6,7 +6,7 @@ use omgui_account_api::{CommandSpec, LoginControl, LoginKind, LoginUpdate, SignI
 use omgui_account_api::ports::{HarnessAccount, LoginStrategy};
 use omgui_account_api::rpc::{self, LoginProvider, OmpRpc};
 use omgui_exec::exec;
-use omgui_model_config::{config::OmpConfig, keys::{self, KeySource}, models_yml::ModelsYml};
+use omgui_model_config::{config::OmpConfig, keys, models_yml::ModelsYml};
 use omgui_model_config::settings::{self, HarnessModel, ModelSettings, Section, ValidationError};
 use omgui_model_config::workflows::{Workflow, WorkflowFiles, WorkflowSnapshot};
 use omgui_settings_api::{OmpFiles, validation::{OmpFilesResolver, SettingsValidator}};
@@ -197,10 +197,8 @@ impl Backend {
         let oauth = self.0.login_providers.locked();
         for (provider, builtin) in keys::candidates(&models) {
             if oauth.iter().any(|p| p.id == provider) { continue; }
-            let names = keys::builtin_environment_names(provider);
-            let source = keys::credential_source(&models, provider, names, &keys::env_present);
-            if builtin && !matches!(source, KeySource::Environment(_)) { continue; }
-            let auth = Auth::ApiKey { configured_via: source.configured_via(), instructions: keys::key_instructions(provider, &source, names) };
+            let Some((configured_via, instructions)) = keys::credential_hint(&models, provider, builtin, keys::env_present) else { continue };
+            let auth = Auth::ApiKey { configured_via, instructions };
             entries.push(ProviderEntry { removal: Removal::Unsupported, key: ProviderKey::new(OMP, provider), name: provider.into(), harness_name: "omp API keys".into(), auth });
         }
     }

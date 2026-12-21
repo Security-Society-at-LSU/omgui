@@ -1,9 +1,7 @@
 use std::fmt::Display;
 use std::ops::Range;
-use std::path::Path;
 
-use omgui_util_api::error::{Context, Errc, Error, Result, fail};
-use omgui_fs::Snapshot;
+use omgui_util_api::error::{Errc, Error, Result, fail};
 use yaml_rust2::YamlLoader;
 use yaml_rust2::yaml::Hash;
 
@@ -11,12 +9,6 @@ pub use yaml_rust2::Yaml;
 
 fn unsupported(what: &str, reason: impl Display) -> Error {
     omgui_util_api::error::err(Errc::Unsupported, format!("cannot edit {what}: {reason}"))
-}
-
-pub(crate) fn load_doc(path: &Path) -> Result<(Snapshot, YamlDocument)> {
-    let snapshot = Snapshot::load(path).with_context(|| path.display())?;
-    let doc = YamlDocument::parse(snapshot.text()?, &path.display().to_string())?;
-    Ok((snapshot, doc))
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +19,10 @@ pub struct YamlDocument {
 }
 
 impl YamlDocument {
+    pub(super) fn from_snapshot(snapshot: &omgui_fs::Snapshot) -> Result<Self> {
+        Self::parse(snapshot.text()?, &snapshot.path().display().to_string())
+    }
+
     pub fn parse(text: &str, what: &str) -> Result<Self> {
         Ok(Self { root: load_root(text, what)?, text: text.to_owned(), what: what.to_owned() })
     }
@@ -75,7 +71,7 @@ fn load_root(text: &str, what: &str) -> Result<Yaml> {
         (None, _) | (Some(Yaml::Null), None) => Ok(Yaml::Hash(Hash::new())),
         (Some(_), Some(_)) => Err(unsupported(what, "it holds several YAML documents")),
         (Some(root @ Yaml::Hash(_)), None) => {
-            if text.lines().find(|l| is_content(l) && !is_doc_marker(l)).is_some_and(|l| l.trim_start().starts_with('{')) {
+            if text.lines().find(|l| mapping_line(l)).is_some_and(|l| l.trim_start().starts_with('{')) {
                 return Err(unsupported(what, "its root is a flow mapping"));
             }
             Ok(root)
@@ -93,14 +89,12 @@ fn model_set(mut node: &mut Yaml, path: &[&str], value: Yaml, what: &str) -> Res
         if node.is_null() { *node = Yaml::Hash(Hash::new()); }
         let map = node.as_mut_hash().ok_or_else(|| unsupported(what, format!("`{}` is not a mapping", path[..depth].join("."))))?;
         let k = ystr(*key);
-        if depth + 1 == path.len() {
-            map.replace(k, value);
+        if depth + 1 == path.len() || !map.contains_key(&k) {
+            let nested = path[depth + 1..].iter().rev().fold(value, |child, &name| ymap([(name, child)]));
+            map.replace(k, nested);
             return Ok(());
         }
-        if !map.contains_key(&k) {
-            map.replace(k.clone(), Yaml::Hash(Hash::new()));
-        }
-        node = map.get_mut(&k).expect("parent key was just ensured");
+        node = map.get_mut(&k).expect("existing parent");
     }
     Ok(())
 }
@@ -124,11 +118,6 @@ fn indent_of(line: &str) -> usize { line.len() - line.trim_start_matches(' ').le
 fn is_doc_marker(line: &str) -> bool { matches!(line.trim_end(), "---" | "...") || line.starts_with("--- #") || line.starts_with("... #") }
 fn is_seq_item(line: &str) -> bool { matches!(line.trim_start_matches(' ').trim_end(), "-") || line.trim_start_matches(' ').starts_with("- ") }
 
-struct Line<'a> {
-    start: usize,
-    text: &'a str,
-}
-
 struct Entry<'a> {
     lines: Range<usize>,
     indent: usize,
@@ -139,13 +128,13 @@ struct Entry<'a> {
 
 fn mapping_line(line: &str) -> bool { is_content(line) && !is_doc_marker(line) }
 
-fn locate<'a>(lines: &[Line<'a>], region: Range<usize>, key: &str, what: &str) -> Result<Entry<'a>> {
-    let indent = lines[region.clone()].iter().find(|l| mapping_line(l.text)).map_or(0, |l| indent_of(l.text));
+fn locate<'a>(lines: &[(usize, &'a str)], region: Range<usize>, key: &str, what: &str) -> Result<Entry<'a>> {
+    let indent = lines[region.clone()].iter().find(|(_, line)| mapping_line(line)).map_or(0, |(_, line)| indent_of(line));
     let mut found = None;
     let mut insert = region.end;
     let mut i = region.start;
     while i < region.end {
-        let line = lines[i].text;
+        let line = lines[i].1;
         if !mapping_line(line) {
             i += 1;
             continue;
@@ -158,8 +147,7 @@ fn locate<'a>(lines: &[Line<'a>], region: Range<usize>, key: &str, what: &str) -
         let (inline, comment) = split_comment(&line[head_len..]);
         let scalar = inline.starts_with(['|', '>']);
         insert = i + 1;
-        for (j, next) in lines.iter().enumerate().take(region.end).skip(insert) {
-            let text = next.text;
+        for (j, &(_, text)) in lines.iter().enumerate().take(region.end).skip(insert) {
             if text.trim().is_empty() { continue; }
             let ind = indent_of(text);
             if (ind > indent && (scalar || is_content(text))) || (!scalar && ind == indent && is_seq_item(text)) {
@@ -179,22 +167,16 @@ fn locate<'a>(lines: &[Line<'a>], region: Range<usize>, key: &str, what: &str) -
 impl YamlDocument {
     fn edit(&self, path: &[&str], expected: Option<&Yaml>) -> Result<String> {
         let text = &self.text;
-        let mut offset = 0;
-        let lines: Vec<_> = text.split_inclusive('\n').map(|raw| {
-            let start = offset;
-            offset += raw.len();
-            let text = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
-            Line { start, text }
-        }).collect();
-        let at = |index: usize| lines.get(index).map_or(text.len(), |l| l.start);
+        let lines: Vec<_> = super::lines_with_offsets(text).collect();
+        let at = |index: usize| lines.get(index).map_or(text.len(), |line| line.0);
         let mut region = 0..lines.len();
         for (depth, &key) in path.iter().enumerate() {
             let entry = locate(&lines, region, key, &self.what)?;
             let insert = entry.lines.is_empty();
             if depth + 1 < path.len() && !insert && entry.inline.is_empty() {
                 let children = entry.lines.start + 1..entry.lines.end;
-                if let Some(first) = lines[children.clone()].iter().find(|l| is_content(l.text))
-                    && !is_seq_item(first.text) && indent_of(first.text) > entry.indent
+                if let Some((_, first)) = lines[children.clone()].iter().find(|(_, line)| is_content(line))
+                    && !is_seq_item(first) && indent_of(first) > entry.indent
                 {
                     region = children;
                     continue;
@@ -215,7 +197,7 @@ impl YamlDocument {
             }
             let value = get_path(root, prefix).ok_or_else(|| unsupported(&self.what, "edited key missing from the result"))?;
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            let mut indents = lines.iter().filter(|l| mapping_line(l.text)).map(|l| indent_of(l.text));
+            let mut indents = lines.iter().filter(|(_, line)| mapping_line(line)).map(|(_, line)| indent_of(line));
             let mut prev = indents.next().unwrap_or(0);
             let unit = indents.find_map(|indent| {
                 let old = std::mem::replace(&mut prev, indent);
@@ -240,12 +222,12 @@ impl YamlDocument {
     }
 }
 
-fn parse_key(line: &str, indent: usize) -> Option<(String, usize)> {
+fn parse_key(line: &str, indent: usize) -> Option<(std::borrow::Cow<'_, str>, usize)> {
     let rest = &line[indent..];
     let (key, consumed) = match rest.as_bytes().first()? {
         b'"' => {
             let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-            (strings.next()?.ok()?, strings.byte_offset())
+            (strings.next()?.ok()?.into(), strings.byte_offset())
         }
         b'\'' => {
             let mut end = 1;
@@ -254,22 +236,21 @@ fn parse_key(line: &str, indent: usize) -> Option<(String, usize)> {
                 if !rest[end + 1..].starts_with('\'') { break; }
                 end += 2;
             }
-            (rest[1..end].replace("''", "'"), end + 1)
+            (rest[1..end].replace("''", "'").into(), end + 1)
         }
         b'?' | b'[' | b'{' | b'&' | b'*' | b'!' | b'|' | b'>' | b'%' | b'@' | b'`' => return None,
         b'-' if rest == "-" || rest.starts_with("- ") => return None,
-        _ => plain_key(rest)?,
+        _ => {
+            let (end, _) = rest.match_indices(':').find(|&(i, _)| matches!(rest.as_bytes().get(i + 1), None | Some(b' ' | b'\t')))?;
+            let key = rest[..end].trim_end();
+            if key.is_empty() || key.contains(" #") { return None; }
+            (key.into(), key.len())
+        }
     };
     let after = &rest[consumed..];
     let colon = after.find(|c: char| c != ' ')?;
     let tail = after[colon..].strip_prefix(':')?;
     (tail.is_empty() || tail.starts_with([' ', '\t'])).then_some((key, indent + consumed + colon + 1))
-}
-
-fn plain_key(rest: &str) -> Option<(String, usize)> {
-    let (end, _) = rest.match_indices(':').find(|&(i, _)| matches!(rest.as_bytes().get(i + 1), None | Some(b' ' | b'\t')))?;
-    let key = rest[..end].trim_end();
-    (!key.is_empty() && !key.contains(" #")).then(|| (key.to_owned(), key.len()))
 }
 
 fn split_comment(rest: &str) -> (&str, Option<&str>) {

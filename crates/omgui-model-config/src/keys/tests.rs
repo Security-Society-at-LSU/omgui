@@ -11,9 +11,13 @@ fn key_sources_never_carry_values() {
     assert!(rows.contains(&("anthropic", true)));
     assert!(!rows.iter().any(|&(id, _)| id == "mistral" || id == "google"));
     let env = |name: &str| name == "OPENAI_API_KEY";
-    let environment = |name: &str| KeySource::Environment(name.into());
-    for (provider, expected) in [("gw", KeySource::ConfigEntry), ("px", KeySource::SecretCommand), ("openai", environment("OPENAI_API_KEY")), ("groq", KeySource::NotConfigured)] {
-        assert_eq!(credential_source(&models, provider, builtin_environment_names(provider), &env), expected, "{provider}");
+    for (provider, via) in [
+        ("gw", "models.yml"), ("px", "a secret command (models.yml)"), ("ev", "GW_KEY (models.yml)"), ("openai", "OPENAI_API_KEY"),
+    ] {
+        let (source, hint) = credential_hint(&models, provider, provider == "openai", env).unwrap();
+        assert_eq!(source.as_deref(), Some(via), "{provider}");
+        assert!(!hint.contains("sk-supersecret") && !hint.contains("!op read x"));
     }
-    assert_eq!(credential_source(&models, "ev", &[], &env), KeySource::ConfigEnvironment("GW_KEY".into()));
+    assert!(credential_hint(&models, "groq", true, env).is_none());
+    assert_eq!(credential_hint(&models, "groq", false, env).unwrap().0, None);
 }

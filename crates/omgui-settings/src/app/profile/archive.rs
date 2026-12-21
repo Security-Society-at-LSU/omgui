@@ -17,7 +17,7 @@ const BUILTIN_THEMES: &[&str] = &[ThemeRef::SYSTEM, "dark", "light", ThemeRef::A
 
 fn zip_error(e: zip::result::ZipError) -> Error {
     match e {
-        zip::result::ZipError::Io(err) => omgui_util_api::error::err(Errc::Io, format!("zip: {err}")),
+        zip::result::ZipError::Io(err) => io_error(err),
         other => omgui_util_api::error::err(Errc::Corrupt, format!("zip: {other}")),
     }
 }
@@ -169,13 +169,7 @@ pub(super) fn export(store: &ProfileStore, slug: &str, profile: &Profile, dest: 
             bundle.notices.push(format!("Script `{}` referenced by tile `{}` is not bundled", tile.file.display(), tile.id));
         }
     }
-    if custom {
-        if super::valid_slug(theme_id) {
-            bundle.theme_chain(store, theme_id, fonts)?;
-        } else {
-            bundle.notices.push(format!("Theme `{theme_id}` is not portable and was skipped"));
-        }
-    }
+    if custom { bundle.theme_chain(store, theme_id, fonts)?; }
     let out = bundle.zip.finish().map_err(zip_error)?;
     out.as_file().sync_all().with_context(|| dest.display())?;
     out.persist(dest).map_err(|e| omgui_util_api::error::err(Errc::Io, format!("can't write {}: {}", dest.display(), e.error)))?;
@@ -260,6 +254,10 @@ impl Bundle {
         let mut chain = Vec::new();
         let mut id = root_id.to_owned();
         loop {
+            if !super::valid_slug(&id) {
+                self.notices.push(format!("Theme `{id}` is not portable and was skipped"));
+                break;
+            }
             if chain.contains(&id) {
                 self.notices.push(format!("Themes `{}` form a cycle in their `extends` chain; the chain was truncated", chain.join(" -> ")));
                 break;

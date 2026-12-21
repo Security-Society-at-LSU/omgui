@@ -673,6 +673,17 @@ fn theme_collision_retargets_only_the_parsed_parent() {
 }
 
 #[test]
+fn theme_export_checks_parent_ids_before_reading_them() {
+    let (source, exporter, slug) = themed_store("Portable");
+    let zip = source.path().join("theme.omgui-profile");
+    write_asset(themes_dir(&source).join("nord.toml"), "extends = '../other'");
+    write_asset(source.path().join("other.toml"), "base = 'dark'");
+    let notices = exporter.export(&slug, &zip).unwrap();
+    assert!(notices.iter().any(|notice| notice.contains("not portable")), "{notices:?}");
+    assert_eq!(archive_names(&zip), ["profile.toml", "themes/nord.toml"]);
+}
+
+#[test]
 fn folder_theme_chain_reuses_identical_parents() {
     let (tmp_a, store_a, slug) = themed_store("Reuse");
     install_parent(&tmp_a);
