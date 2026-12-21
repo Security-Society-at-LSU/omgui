@@ -35,72 +35,12 @@ pub struct SharedFolder {
 
 omgui_util_api::str_enum! { Op { List => "list", Read => "read", Write => "write" } }
 
-#[derive(Clone, Default)]
-pub(crate) struct CancelToken {
-    flag: Arc<AtomicBool>,
-    tx: Arc<watch::Sender<bool>>,
-    closed: Option<watch::Receiver<Option<String>>>,
-}
+type Closed = watch::Receiver<bool>;
 
-impl CancelToken {
-    pub fn new() -> Self {
-        let (tx, _) = watch::channel(false);
-        Self { flag: Arc::new(AtomicBool::new(false)), tx: Arc::new(tx), closed: None }
-    }
+struct CancelOnDrop<'a>(&'a AtomicBool);
 
-    pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
-        self.tx.send_replace(true);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire) || self.closed.as_ref().is_some_and(|rx| rx.borrow().is_some())
-    }
-
-    pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        let mut rx = self.tx.subscribe();
-        while !*rx.borrow_and_update() {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
-    }
-}
-
-struct GuardedCancel {
-    external: CancelToken,
-    dropped: CancelToken,
-}
-
-impl GuardedCancel {
-    fn is_cancelled(&self) -> bool { self.external.is_cancelled() || self.dropped.is_cancelled() }
-
-    async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        tokio::select! {
-            _ = self.external.cancelled() => {}
-            _ = self.dropped.cancelled() => {}
-        }
-    }
-}
-
-struct DropCancelGuard(Option<CancelToken>);
-
-impl DropCancelGuard {
-    fn disarm(&mut self) { self.0 = None; }
-}
-
-impl Drop for DropCancelGuard {
-    fn drop(&mut self) {
-        if let Some(token) = self.0.take() {
-            token.cancel();
-        }
-    }
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,7 +110,8 @@ struct ResolvedTarget {
 
 struct FolderOperation {
     peer: NodeId,
-    cancel: GuardedCancel,
+    closed: Closed,
+    dropped: AtomicBool,
     hooks: Hooks,
     access: Arc<GrantAccess>,
     grants: Vec<VerifiedGrant>,
@@ -180,6 +121,10 @@ struct FolderOperation {
 }
 
 impl FolderOperation {
+    fn is_cancelled(&self) -> bool {
+        self.dropped.load(Ordering::Acquire) || *self.closed.borrow()
+    }
+
     fn allows_path(&self, path: &str, now: i64) -> bool {
         let action = if self.op == Some(Op::Write) { Action::Write } else { Action::Read };
         self.access.allows_grants(&self.grants, &Request::folder(action, path), now)
@@ -208,43 +153,38 @@ fn done_reply(entries: Vec<WireEntry>, data: Vec<u8>) -> FolderReply {
     FolderReply { entries, data, done: true, ..FolderReply::default() }
 }
 
-async fn run_cancellable<T>(cancel: &GuardedCancel, fut: impl Future<Output = Result<T>>) -> Result<T> {
-    if cancel.is_cancelled() {
-        return Err(cancelled_err());
-    }
+async fn run_cancellable<T>(closed: &Closed, fut: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut closed = closed.clone();
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(cancelled_err()),
+        _ = closed.wait_for(|done| *done) => Err(cancelled_err()),
         res = fut => res,
     }
 }
 
 pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
-    let cancel = CancelToken { closed: Some(conn.closed_watch()), ..CancelToken::new() };
     let hooks = Hooks::with_budgets(
         node.0.config.limits.clone(),
         Arc::clone(&node.0.protocols.transfer_memory),
         Arc::clone(&node.0.protocols.blocking_jobs),
     );
-    serve_inner(&node.0.grants, conn.remote(), stream, cancel, hooks).await
+    serve_inner(&node.0.grants, conn.remote(), stream, conn.closed_watch(), hooks).await
 }
 
-async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, external_cancel: CancelToken, hooks: Hooks) -> Result<()> {
-    let dropped = CancelToken::new();
-    let mut drop_guard = DropCancelGuard(Some(dropped.clone()));
-    let cancel = GuardedCancel { external: external_cancel, dropped };
+async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, closed: Closed, hooks: Hooks) -> Result<()> {
     let handshake_limit = hooks.limits.handshake_idle_timeout;
-    let request = run_cancellable(&cancel, wire::recv_idle::<FolderRequest>(&mut stream.recv, handshake_limit))
+    let request = run_cancellable(&closed, wire::recv_idle::<FolderRequest>(&mut stream.recv, handshake_limit))
         .await?
         .ok_or_else(|| protocol("no request"))?;
-    let proven = run_cancellable(&cancel, async {
+    let proven = run_cancellable(&closed, async {
         tokio::time::timeout(handshake_limit, grants.challenge(peer, stream))
             .await
             .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "folder challenge timed out"))?
     }).await?;
     let operation = Arc::new(FolderOperation {
         peer,
-        cancel,
+        closed,
+        dropped: AtomicBool::new(false),
         hooks,
         access: grants.access.clone(),
         grants: proven,
@@ -252,14 +192,13 @@ async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, e
         folder: request.folder,
         path: request.path,
     });
-    operation.serve(stream, request.size).await?;
-    drop_guard.disarm();
-    Ok(())
+    let _cancel = CancelOnDrop(&operation.dropped);
+    operation.serve(stream, request.size).await
 }
 
 impl FolderOperation {
     async fn send(&self, tx: &mut SendHalf, msg: &FolderReply) -> Result<()> {
-        run_cancellable(&self.cancel, wire::send_idle(tx, msg, self.hooks.limits.io_idle_timeout)).await
+        run_cancellable(&self.closed, wire::send_idle(tx, msg, self.hooks.limits.io_idle_timeout)).await
     }
 
     async fn send_data(&self, tx: &mut SendHalf, msg: &FolderReply, root: &str) -> Result<bool> {
@@ -268,7 +207,7 @@ impl FolderOperation {
             return Ok(false);
         }
         let check = || self.check_effective(root).map_err(refused);
-        run_cancellable(&self.cancel, wire::send_checked_idle(tx, msg, check, self.hooks.limits.io_idle_timeout)).await?;
+        run_cancellable(&self.closed, wire::send_checked_idle(tx, msg, check, self.hooks.limits.io_idle_timeout)).await?;
         Ok(true)
     }
 
@@ -281,9 +220,9 @@ impl FolderOperation {
         impl Drop for AbortQueued {
             fn drop(&mut self) { self.0.abort(); }
         }
-        let result = run_cancellable(&self.cancel, async {
+        let result = run_cancellable(&self.closed, async {
             let permit = self.hooks.blocking_jobs.try_reserve(self.peer, 1)?;
-            if self.cancel.is_cancelled() {
+            if self.is_cancelled() {
                 return Err(cancelled_err());
             }
             let operation = self.clone();
@@ -313,7 +252,7 @@ impl FolderOperation {
             return self.send(tx, &reply(too_big("written"))).await;
         }
         let resolved = self.blocking(tx, move |this| {
-            if this.cancel.is_cancelled() {
+            if this.is_cancelled() {
                 return Err(cancelled_err());
             }
             let now = this.access.now_ms();
@@ -340,7 +279,7 @@ impl FolderOperation {
             File(Vec<u8>),
         }
         let loaded = self.blocking(tx, move |this| {
-            if this.cancel.is_cancelled() {
+            if this.is_cancelled() {
                 return Err(cancelled_err());
             }
             this.check_effective(&resolved.root).map_err(refused)?;
@@ -387,7 +326,7 @@ impl FolderOperation {
             if complete {
                 self.hooks.hit(Stage::WriteCommit).await;
             }
-            if self.cancel.is_cancelled() {
+            if self.is_cancelled() {
                 return Err(cancelled_err());
             }
             if let Err(error) = self.check_effective(&resolved.root) {
@@ -397,7 +336,7 @@ impl FolderOperation {
                 break;
             }
             let next = wire::recv_idle::<FolderRequest>(&mut stream.recv, self.hooks.limits.io_idle_timeout);
-            let chunk = run_cancellable(&self.cancel, next).await?.unwrap_or_default();
+            let chunk = run_cancellable(&self.closed, next).await?.unwrap_or_default();
             if chunk.data.is_empty() || bytes.len() + chunk.data.len() > size {
                 return self.send(&mut stream.send, &reply("the file's bytes don't match its size".into())).await;
             }
@@ -407,19 +346,19 @@ impl FolderOperation {
         let written = self.blocking(&mut stream.send, move |this| {
             let _reservation = reservation;
             this.hooks.hit_blocking(BlockingStage::Write);
-            if this.cancel.is_cancelled() {
+            if this.is_cancelled() {
                 return Err(cancelled_err());
             }
             this.check_effective(&resolved.root).map_err(refused)?;
             resolved.anchored.write_atomic_checked(&resolved.relative, &bytes, || {
                 use std::io::{Error, ErrorKind};
                 this.check_effective(&resolved.root).map_err(|error| Error::new(ErrorKind::PermissionDenied, error))?;
-                if this.cancel.is_cancelled() {
+                if this.is_cancelled() {
                     return Err(Error::new(ErrorKind::Interrupted, "folder request cancelled"));
                 }
                 Ok(())
             }).map_err(|error| {
-                if this.cancel.is_cancelled() { cancelled_err() } else { refused(error.format_op(&this.path)) }
+                if this.is_cancelled() { cancelled_err() } else { refused(error.format_op(&this.path)) }
             })
         }).await?;
         if written.is_some() {
@@ -467,7 +406,7 @@ impl FolderOperation {
         let mut scanned = 0usize;
         let denied = |message| fs::FsError::Io(std::io::Error::other(message));
         resolved.anchored.visit(&resolved.relative, |entry| {
-            if self.cancel.is_cancelled() { return Err(denied("folder request cancelled".to_owned())); }
+            if self.is_cancelled() { return Err(denied("folder request cancelled".to_owned())); }
             let Some(entry) = entry else {
                 scanned += 1;
                 if scanned > limits.max_folder_list_entries.saturating_mul(2).saturating_add(2) {
@@ -508,7 +447,7 @@ impl FolderOperation {
         let mut chunk = [0; 8192];
         let mut reserved = len;
         loop {
-            if self.cancel.is_cancelled() { return Err("folder request cancelled".into()); }
+            if self.is_cancelled() { return Err("folder request cancelled".into()); }
             let count = match file.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(count) => count,

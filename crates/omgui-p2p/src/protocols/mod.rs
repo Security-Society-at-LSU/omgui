@@ -239,7 +239,7 @@ impl Protocol {
                 let mut closed = conn.closed_watch();
                 let result = tokio::select! {
                     biased;
-                    _ = closed.wait_for(Option::is_some) => {
+                    _ = closed.wait_for(|done| *done) => {
                         let message = match protocol {
                             Self::Control => "control stream closed",
                             Self::Session => "session stream closed",

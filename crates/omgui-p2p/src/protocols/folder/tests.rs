@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 
 struct Transfer {
     client: Stream,
+    _close: watch::Sender<bool>,
     server: JoinHandle<Result<()>>,
 }
 
@@ -33,6 +34,11 @@ impl Transfer {
         drop(self.client);
         self.server.await.unwrap().unwrap();
         reply
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn disconnect(&self) {
+        self._close.send_replace(true);
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -154,11 +160,12 @@ impl FolderHarness {
         self.owner_store.revoke(&self.owner_identity.public_key(), id, self.clock.now()).unwrap();
     }
 
-    async fn open(&self, guest: &GrantService, request: FolderRequest, cancel: CancelToken, hooks: Hooks) -> Result<Transfer> {
+    async fn open(&self, guest: &GrantService, request: FolderRequest, hooks: Hooks) -> Result<Transfer> {
         let (mut client, mut server) = crate::transport::duplex_pair();
         let grants = self.owner_grants.clone();
         let peer = guest.key();
-        let task = tokio::spawn(async move { serve_inner(&grants, peer, &mut server, cancel, hooks).await });
+        let (close, closed) = watch::channel(false);
+        let task = tokio::spawn(async move { serve_inner(&grants, peer, &mut server, closed, hooks).await });
         wire::send(&mut client.send, &request).await.unwrap();
         guest.present(self.owner_identity.public_key(), &mut client).await.unwrap();
         match wire::expect::<FolderReply>(&mut client.recv).await {
@@ -169,7 +176,7 @@ impl FolderHarness {
                 return Err(err);
             }
         }
-        Ok(Transfer { client, server: task })
+        Ok(Transfer { client, _close: close, server: task })
     }
 
     fn request(&self, op: Op, path: &str, size: usize) -> FolderRequest {
@@ -178,7 +185,7 @@ impl FolderHarness {
 
     async fn exchange(&self, op: Op, path: &str, upload: &[u8], hooks: Hooks) -> Result<FolderReply> {
         let request = self.request(op, path, upload.len());
-        let mut transfer = self.open(&self.guest_grants, request, CancelToken::new(), hooks).await?;
+        let mut transfer = self.open(&self.guest_grants, request, hooks).await?;
         transfer.upload(upload).await;
         transfer.finish().await
     }
@@ -186,7 +193,7 @@ impl FolderHarness {
 
 #[cfg(any(target_os = "linux", windows))]
 impl FolderHarness {
-    async fn pause(&self, stage: Stage, path: &str, upload: &[u8], cancel: CancelToken, mut hooks: Hooks)
+    async fn pause(&self, stage: Stage, path: &str, upload: &[u8], mut hooks: Hooks)
         -> (Transfer, tokio::sync::oneshot::Sender<()>)
     {
         let barrier = stage_barrier(stage);
@@ -197,7 +204,7 @@ impl FolderHarness {
             Stage::WriteCommit => Op::Write,
         };
         let request = self.request(op, path, upload.len());
-        let mut transfer = self.open(&self.guest_grants, request, cancel, hooks).await.unwrap();
+        let mut transfer = self.open(&self.guest_grants, request, hooks).await.unwrap();
         transfer.upload(upload).await;
         if let Stage::ReadRelease(n) = stage {
             for _ in 0..n {
@@ -211,7 +218,7 @@ impl FolderHarness {
     }
 
     async fn interrupt(&self, stage: Stage, path: &str, upload: &[u8], change: impl FnOnce()) -> Result<FolderReply> {
-        let (transfer, release) = self.pause(stage, path, upload, CancelToken::new(), Hooks::default()).await;
+        let (transfer, release) = self.pause(stage, path, upload, Hooks::default()).await;
         change();
         release.send(()).unwrap();
         transfer.finish().await
@@ -250,7 +257,7 @@ async fn authorized_list_read_and_write_succeed_before_expiry() {
     assert!(empty.data.is_empty());
 
     let request = h.request(Op::Read, "docs/big.bin", 0);
-    let mut transfer = h.open(&h.guest_grants, request, CancelToken::new(), Hooks::default()).await.unwrap();
+    let mut transfer = h.open(&h.guest_grants, request, Hooks::default()).await.unwrap();
     for chunk in big.chunks(CHUNK).take(2) {
         let reply = wire::expect::<FolderReply>(&mut transfer.client.recv).await.unwrap();
         assert!(!reply.done);
@@ -360,9 +367,8 @@ async fn cancellation_aborts_list_and_read_before_data_release() {
     h.issue(Action::Read, 10_000);
 
     for (stage, path) in [(Stage::ListRelease, ""), (Stage::ReadRelease(1), "docs/big.bin")] {
-        let cancel = CancelToken::new();
-        let (transfer, release) = h.pause(stage, path, &[], cancel.clone(), Hooks::default()).await;
-        cancel.cancel();
+        let (transfer, release) = h.pause(stage, path, &[], Hooks::default()).await;
+        transfer.disconnect();
         release.send(()).unwrap();
         transfer.cancelled().await;
     }
@@ -374,30 +380,40 @@ async fn cancellation_and_abort_prevent_write_commit_without_partial_mutation() 
     let h = FolderHarness::new(1_000);
     h.issue(Action::Write, 10_000);
 
-    let cancel = CancelToken::new();
     let request = h.request(Op::Write, "notes.txt", 1024);
-    let mut partial = h.open(&h.guest_grants, request, cancel.clone(), Hooks::default()).await.unwrap();
+    let mut partial = h.open(&h.guest_grants, request, Hooks::default()).await.unwrap();
     partial.upload(&[b'x'; 256]).await;
-    cancel.cancel();
+    partial.disconnect();
     assert_eq!(partial.server.await.unwrap().unwrap_err().code, Errc::Cancelled);
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
-    let (close_tx, closed) = watch::channel(None);
-    let cancel = CancelToken { closed: Some(closed), ..CancelToken::new() };
-    let (transfer, release) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", cancel, Hooks::default()).await;
-    close_tx.send_replace(Some("disconnected".into()));
+    let (transfer, release) = h.pause(Stage::WriteCommit, "new_sub/out.txt", b"hello", Hooks::default()).await;
+    transfer.disconnect();
     release.send(()).unwrap();
     transfer.cancelled().await;
     assert!(!h.share_dir.join("new_sub").exists());
 
-    let (mut transfer, _release) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", CancelToken::new(), Hooks::default()).await;
+    let (mut transfer, _release) = h.pause(Stage::WriteCommit, "notes.txt", b"changed", Hooks::default()).await;
     transfer.server.abort();
     assert!(transfer.server.await.unwrap_err().is_cancelled());
     assert!(wire::expect::<FolderReply>(&mut transfer.client.recv).await.is_err());
     assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
 
+    let (entered, release, done, on_blocking) = blocking_barrier(BlockingStage::Write);
+    let hooks = Hooks { on_blocking: Some(on_blocking), ..Hooks::default() };
+    let budget = hooks.blocking_jobs.clone();
+    let mut blocked = h.open(&h.guest_grants, h.request(Op::Write, "notes.txt", 1), hooks).await.unwrap();
+    blocked.upload(b"x").await;
+    entered.await.unwrap();
+    blocked.server.abort();
+    assert!(blocked.server.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    done.await.unwrap();
+    wait_for_reclaim(&budget).await;
+    assert_eq!(std::fs::read(h.share_dir.join("notes.txt")).unwrap(), b"original");
+
     let request = h.request(Op::Write, "notes.txt", 100);
-    let mut partial = h.open(&h.guest_grants, request, CancelToken::new(), Hooks::default()).await.unwrap();
+    let mut partial = h.open(&h.guest_grants, request, Hooks::default()).await.unwrap();
     partial.upload(b"part").await;
     drop(partial.client.send);
     let reply = wire::expect::<FolderReply>(&mut partial.client.recv).await;
@@ -446,7 +462,7 @@ async fn invalid_openings_are_rejected_before_accepting_an_upload() {
     unknown.op = "invalid".into();
     let oversized = h.request(Op::Write, "notes.txt", MAX_FILE as usize + 1);
     for (request, message) in [(unknown, "unknown folder request"), (oversized, "files over 16 MiB can't be written over the peer link")] {
-        let Err(err) = h.open(&h.guest_grants, request, CancelToken::new(), Hooks::default()).await else {
+        let Err(err) = h.open(&h.guest_grants, request, Hooks::default()).await else {
             panic!("accepted an invalid upload");
         };
         assert_eq!(err.code, Errc::Rejected);
@@ -556,18 +572,17 @@ impl FolderHarness {
     }
 
     async fn assert_reader(&self, guest: &GrantService, hooks: Hooks, path: &str, bytes: &[u8]) {
-        let transfer = self.open(guest, self.request(Op::Read, path, 0), CancelToken::new(), hooks).await.unwrap();
+        let transfer = self.open(guest, self.request(Op::Read, path, 0), hooks).await.unwrap();
         assert_eq!(transfer.finish().await.unwrap().data, bytes);
     }
 
     async fn detach_read(&self, path: &str, mut hooks: Hooks) -> (std::sync::mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>) {
         let (entered, release, done, blocking_hook) = blocking_barrier(BlockingStage::Read);
         hooks.on_blocking = Some(blocking_hook);
-        let cancel = CancelToken::new();
         let request = self.request(Op::Read, path, 0);
-        let transfer = self.open(&self.guest_grants, request, cancel.clone(), hooks).await.unwrap();
+        let transfer = self.open(&self.guest_grants, request, hooks).await.unwrap();
         entered.await.unwrap();
-        cancel.cancel();
+        transfer.disconnect();
         transfer.cancelled().await;
         (release, done)
     }
@@ -604,7 +619,7 @@ async fn per_peer_memory_limit_isolates_unrelated_peers_and_reclaims_on_completi
     let budget = PeerQuota::new(limits.max_transfer_bytes_per_peer, limits.max_transfer_bytes_global, "transfer memory");
 
     let hooks = || Hooks::with_budget(limits.clone(), budget.clone());
-    let (transfer, release) = h.pause(Stage::ReadRelease(0), "a.bin", &[], CancelToken::new(), hooks()).await;
+    let (transfer, release) = h.pause(Stage::ReadRelease(0), "a.bin", &[], hooks()).await;
     assert_eq!(budget.peer_used(&h.guest_grants.key()), 1024);
 
     let err = h.exchange(Op::Write, "blocked.bin", &[b'x'; 512], hooks()).await.unwrap_err();
@@ -660,7 +675,7 @@ async fn idle_deadlines_timeout_stalls_but_allow_active_slow_progress() {
 
     let hooks = Hooks::with_budget(limits.clone(), budget.clone());
     let request = h.request(Op::Write, "stalled.bin", 1024);
-    let mut stalled = h.open(&h.guest_grants, request, CancelToken::new(), hooks).await.unwrap();
+    let mut stalled = h.open(&h.guest_grants, request, hooks).await.unwrap();
     stalled.upload(&[b's'; 256]).await;
     assert_eq!(stalled.server.await.unwrap().unwrap_err().code, Errc::Timeout);
     drop(stalled.client);
@@ -670,7 +685,7 @@ async fn idle_deadlines_timeout_stalls_but_allow_active_slow_progress() {
     limits.io_idle_timeout = Duration::from_millis(120);
     let hooks = Hooks::with_budget(limits, budget.clone());
     let request = h.request(Op::Write, "paced.bin", 400);
-    let mut paced = h.open(&h.guest_grants, request, CancelToken::new(), hooks).await.unwrap();
+    let mut paced = h.open(&h.guest_grants, request, hooks).await.unwrap();
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_millis(45)).await;
         paced.upload(&[b'p'; 100]).await;
