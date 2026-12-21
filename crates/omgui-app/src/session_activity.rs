@@ -30,37 +30,40 @@ pub(crate) fn spawn_btw_observer(
     mut rx: UnboundedReceiver<SessionEvent>,
 ) -> AbortHandle {
     tokio::spawn(async move {
+        let receive = |event| match event {
+            SessionEvent::BtwRecord(record) => {
+                store_btw(&mut btw.locked(), record, BtwSource::Stream);
+            }
+            SessionEvent::BtwDelta { record_id, delta } => btw_delta(&mut btw.locked(), &record_id, &delta),
+            _ => {}
+        };
         let mut history = std::pin::pin!(tokio::time::timeout(BTW_HISTORY_DEADLINE, running.btw_history()));
-        let mut loading = true;
-        let mut listening = true;
-        while loading || listening {
+        let (result, closed) = loop {
             tokio::select! {
-                result = &mut history, if loading => {
-                    loading = false;
-                    if let Ok(Ok(records)) = result {
-                        let mut guard = btw.locked();
-                        for record in records.into_iter().rev() {
-                            store_btw(&mut guard, record, BtwSource::Snapshot);
-                        }
-                        if !listening {
-                            interrupt_btw(&mut guard);
-                        }
-                    }
-                }
-                event = rx.recv(), if listening => match event {
-                    Some(SessionEvent::BtwRecord(record)) => {
-                        store_btw(&mut btw.locked(), record, BtwSource::Stream);
-                    }
-                    Some(SessionEvent::BtwDelta { record_id, delta }) => {
-                        btw_delta(&mut btw.locked(), &record_id, &delta);
-                    }
-                    Some(_) => {}
+                result = &mut history => break (result, false),
+                event = rx.recv() => match event {
+                    Some(event) => receive(event),
                     None => {
-                        listening = false;
                         interrupt_btw(&mut btw.locked());
+                        break (history.await, true);
                     }
                 }
             }
+        };
+        if let Ok(Ok(records)) = result {
+            let mut guard = btw.locked();
+            for record in records.into_iter().rev() {
+                store_btw(&mut guard, record, BtwSource::Snapshot);
+            }
+            if closed {
+                interrupt_btw(&mut guard);
+            }
+        }
+        if !closed {
+            while let Some(event) = rx.recv().await {
+                receive(event);
+            }
+            interrupt_btw(&mut btw.locked());
         }
     }).abort_handle()
 }
