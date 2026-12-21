@@ -57,6 +57,10 @@ fn mcp_loa(headers: std::collections::BTreeMap<String, String>) -> Vec<omgui_acc
     }]
 }
 
+fn vote(value: &str) -> Answer {
+    Answer { values: vec![value.into()], by: "me".into(), ..Answer::default() }
+}
+
 async fn next_decision(sink: &MemorySink, previous: Option<NodeId>) -> (NodeId, Vec<String>) {
     loop {
         let decision = sink.with_dom(|dom| {
@@ -122,12 +126,12 @@ async fn a_session_prompts_answers_and_aborts_against_a_fake_server() {
     }
     let (decision, options) = next_decision(&sink, None).await;
     assert_eq!(options, [answer::ALLOW_ONCE, answer::DENY]);
-    session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "me".into(), ..Answer::default() }).await.unwrap();
+    session.answer(decision, vote(answer::ALLOW_ONCE)).await.unwrap();
     assert_eq!(requests.recv().await.unwrap(), ("permission/perm_1/reply".into(), json!({"reply":"once"})));
     events_tx.send(json!({"type":"permission.asked","properties":{"id":"perm_2","sessionID":"ses_1","permission":"bash","patterns":["*"],"always":["*"]}}).to_string()).await.unwrap();
     let (decision2, options) = next_decision(&sink, Some(decision)).await;
     assert_eq!(options, [answer::ALLOW_ONCE, answer::ALLOW_SESSION, answer::DENY]);
-    session.answer(decision2, Answer { values: vec![answer::ALLOW_SESSION.into()], by: "me".into(), ..Answer::default() }).await.unwrap();
+    session.answer(decision2, vote(answer::ALLOW_SESSION)).await.unwrap();
     assert_eq!(requests.recv().await.unwrap(), ("permission/perm_2/reply".into(), json!({"reply":"always"})));
     events_tx.send(json!({"type":"session.idle","properties":{"sessionID":"ses_1"}}).to_string()).await.unwrap();
     session.wait_idle().await.unwrap();
@@ -179,14 +183,16 @@ mod owned_server {
     use super::*;
     use omgui_base_api::delegation::AccessLevel;
     use omgui_harness_runtime::qualification::{self, Os, Profile, Versions};
+    use omgui_harness_runtime::LevelStatus;
+    use omgui_util_api::error::Errc;
     use serde_json::Value;
     use std::path::{Path, PathBuf};
 
+    const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
     const VERSION: &str = "1.19.6";
     const ACCESS: &[AccessLevel] = &AccessLevel::ALL;
 
-    fn fake_python() -> &'static str {
-        r#"
+    const FAKE_SERVER: &str = r#"
 import base64, hashlib, http.server, json, os, sys, threading, queue, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "requests.jsonl")
@@ -222,8 +228,10 @@ except Exception:
     sessions = set()
 lock = threading.Lock()
 queues = []
-def save_sessions():
-    with open(SESSIONS, "w") as f: json.dump(sorted(sessions), f)
+def remember(sid):
+    with lock:
+        sessions.add(sid)
+        with open(SESSIONS, "w") as f: json.dump(sorted(sessions), f)
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *args): pass
@@ -234,7 +242,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-    def handle_any(self, method):
+    def handle_any(self):
+        method = self.command
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         try: body = json.loads(raw) if raw else None
@@ -273,9 +282,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == "POST" and path == "/session":
             if mode("hang_session"):
                 time.sleep(30)
-            with lock:
-                sessions.add("ses_1")
-                save_sessions()
+            remember("ses_1")
             return self.reply(200, {"id": "ses_1", "time": {"created": 100}, "directory": os.getcwd()})
         if path.startswith("/session/"):
             rest = path[len("/session/"):]
@@ -286,9 +293,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if method == "GET" and rest == sid:
                 return self.reply(200, {"id": sid, "time": {"created": 100}})
             if method == "POST" and rest == sid + "/fork":
-                with lock:
-                    sessions.add("ses_fork")
-                    save_sessions()
+                remember("ses_fork")
                 return self.reply(200, {"id": "ses_fork", "time": {"created": 100}})
             if method == "POST" and rest == sid + "/prompt_async":
                 with lock:
@@ -296,36 +301,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         q.put({"type": "permission.asked", "properties": {"id": "perm_1", "sessionID": sid, "permission": "bash", "patterns": ["*"], "always": ["*"]}})
                 return self.reply(200, {})
             return self.reply(200, {"id": sid})
-        if method == "POST" and path == "/mcp":
-            return self.reply(200, {})
-        if method == "DELETE" and path.startswith("/mcp/"):
-            if mode("hang_revoke"):
-                time.sleep(30)
-            return self.reply(200, {})
-        if method == "POST" and path.startswith("/permission/"):
-            return self.reply(200, {})
+        if method == "DELETE" and path.startswith("/mcp/") and mode("hang_revoke"):
+            time.sleep(30)
         return self.reply(200, {})
-    def do_GET(self): self.handle_any("GET")
-    def do_POST(self): self.handle_any("POST")
-    def do_DELETE(self): self.handle_any("DELETE")
+    do_GET = do_POST = do_DELETE = handle_any
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 port = server.server_address[1]
 sys.stdout.write("opencode server listening on http://127.0.0.1:%d\n" % port)
 sys.stdout.flush()
 log({"event": "listening", "port": port, "pid": os.getpid()})
 server.serve_forever()
-"#
-    }
+"#;
 
-    fn cli(version: &str) -> (tempfile::TempDir, OpenCodeAdapter) {
+    fn cli(version: &str) -> (tempfile::TempDir, OpenCodeAdapter, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_cli_reporting(dir.path(), version);
-        (dir, OpenCodeAdapter::with_executable(exe))
+        (dir, OpenCodeAdapter::with_executable(&exe), exe)
     }
 
     fn fake_cli_reporting(dir: &Path, version: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("fake.py"), fake_python().replacen(VERSION, version, 1)).unwrap();
+        std::fs::write(dir.join("fake.py"), FAKE_SERVER.replacen(VERSION, version, 1)).unwrap();
         #[cfg(windows)]
         let (name, script) = ("opencode.cmd", format!("@echo off\r\npython \"{}\" %*\r\n", dir.join("fake.py").display()));
         #[cfg(not(windows))]
@@ -353,19 +349,23 @@ server.serve_forever()
         false
     }
 
-    fn server_log(dir: &Path, count: usize) -> Vec<Value> {
-        let log = entries(dir);
-        assert_eq!(log.iter().filter(|e| e["event"] == "listening").count(), count);
-        assert_eq!(log.iter().filter(|e| e["event"] == "start").count(), count);
-        log
+    fn launches<const N: usize>(log: &[Value]) -> ([&Value; N], [u64; N]) {
+        let starts: Vec<_> = log.iter().filter(|e| e["event"] == "start").collect();
+        let ports: Vec<_> = log.iter().filter(|e| e["event"] == "listening").map(|e| e["port"].as_u64().unwrap()).collect();
+        (starts.try_into().unwrap(), ports.try_into().unwrap())
+    }
+
+    fn health_before_mcp(log: &[Value], require_auth: bool) -> Vec<&Value> {
+        let requests: Vec<_> = log.iter().filter(|e| e["event"] == "request").collect();
+        let health = requests.iter().position(|e| e["path"] == "/global/health" && (!require_auth || e["auth_ok"] == true)).expect("health probe");
+        let mcp = requests.iter().position(|e| e["method"] == "POST" && e["path"] == "/mcp").expect("mcp registration");
+        assert!(health < mcp, "health must precede MCP registration");
+        requests
     }
 
     static CANDIDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    struct CandidateGuard {
-        _profile: qualification::CandidateGuard,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
-    }
+    type CandidateGuard = (qualification::CandidateGuard, tokio::sync::MutexGuard<'static, ()>);
 
     async fn candidate_for(caller: bool) -> CandidateGuard {
         let lock = CANDIDATE_LOCK.lock().await;
@@ -373,12 +373,12 @@ server.serve_forever()
             harness: "opencode", agent: None, os: Os::current(), versions: Versions::Exact(VERSION.into()),
             target: ACCESS, caller, auto_approval: false, usage: false, evidence: "#1295 (test)",
         });
-        CandidateGuard { _profile: profile, _lock: lock }
+        (profile, lock)
     }
 
     async fn owned_adapter() -> (CandidateGuard, tempfile::TempDir, OpenCodeAdapter) {
         let guard = candidate_for(true).await;
-        let (dir, adapter) = cli(VERSION);
+        let (dir, adapter, _) = cli(VERSION);
         (guard, dir, adapter)
     }
 
@@ -403,10 +403,9 @@ server.serve_forever()
 
         let mut config = loa_config(dir.path(), "child", Some(AccessLevel::ReadOnly));
         config.env.insert("OPENCODE_TEST_SECRET".into(), "must-not-pass".into());
-        let sink = Arc::new(MemorySink::new());
-        let session = adapter.start(config, sink).await.unwrap();
-        let log = server_log(dir.path(), 1);
-        let start = log.iter().find(|e| e["event"] == "start").unwrap();
+        let session = adapter.start(config, Arc::new(MemorySink::new())).await.unwrap();
+        let log = entries(dir.path());
+        let ([start], _) = launches::<1>(&log);
         let env = &start["env"];
         assert_eq!(start["argv"], json!(["serve", "--port", "0", "--hostname", "127.0.0.1"]));
         assert_eq!(env["OPENCODE_SERVER_USERNAME"], "opencode");
@@ -429,13 +428,10 @@ server.serve_forever()
         assert!(env.get("OPENCODE_TEST_SECRET").is_none(), "session env is not passed through");
         assert!(env.get("XDG_CONFIG_HOME").is_some());
 
-        let requests: Vec<_> = log.iter().filter(|e| e["event"] == "request").collect();
+        let requests = health_before_mcp(&log, true);
         let unauthenticated: Vec<_> = requests.iter().filter(|e| e["auth_ok"] != true).collect();
         assert_eq!(unauthenticated.len(), 1, "only the pre-session auth probe is unauthenticated: {requests:?}");
         assert_eq!((unauthenticated[0]["method"].as_str(), unauthenticated[0]["path"].as_str()), (Some("GET"), Some("/global/health")));
-        let health = requests.iter().position(|e| e["path"] == "/global/health" && e["auth_ok"] == true).expect("health probe");
-        let mcp = requests.iter().position(|e| e["method"] == "POST" && e["path"] == "/mcp").expect("mcp registration");
-        assert!(health < mcp, "health must precede MCP registration");
         futures::future::try_join(session.shutdown(), session.shutdown()).await.unwrap();
         let deletes: Vec<_> = entries(dir.path()).into_iter().filter(|e| e["method"] == "DELETE" && e["path"] == "/mcp/loa").collect();
         assert_eq!(deletes.len(), 1, "registered MCP server is revoked on close");
@@ -446,12 +442,10 @@ server.serve_forever()
         let (_guard, dir, adapter) = owned_adapter().await;
         let a = adapter.start(private_config(dir.path(), "a", AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap();
         let b = adapter.start(private_config(dir.path(), "b", AccessLevel::Full), Arc::new(MemorySink::new())).await.unwrap();
-        let log = server_log(dir.path(), 2);
-        let starts: Vec<_> = log.iter().filter(|e| e["event"] == "start").collect();
-        let passwords: Vec<_> = starts.iter().map(|e| e["env"]["OPENCODE_SERVER_PASSWORD_SHA256"].as_str().unwrap()).collect();
+        let log = entries(dir.path());
+        let (starts, ports) = launches::<2>(&log);
+        let passwords = starts.map(|e| e["env"]["OPENCODE_SERVER_PASSWORD_SHA256"].as_str().unwrap());
         assert_ne!(passwords[0], passwords[1]);
-        let ports: Vec<_> = log.iter().filter(|e| e["event"] == "listening").map(|e| e["port"].as_u64().unwrap()).collect();
-        assert_eq!(ports.len(), 2);
         assert_ne!(ports[0], ports[1]);
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
@@ -460,11 +454,10 @@ server.serve_forever()
     #[tokio::test]
     async fn closing_an_owned_session_kills_its_server_and_removes_private_state() {
         let (_guard, dir, adapter) = owned_adapter().await;
-        let sink = Arc::new(MemorySink::new());
         let config = private_config(dir.path(), "close", AccessLevel::Ask);
         let private = config.private_dir.clone().unwrap();
-        let session = adapter.start(config, sink).await.unwrap();
-        let port = server_log(dir.path(), 1).iter().find(|e| e["event"] == "listening").unwrap()["port"].as_u64().unwrap();
+        let session = adapter.start(config, Arc::new(MemorySink::new())).await.unwrap();
+        let (_, [port]) = launches::<1>(&entries(dir.path()));
         assert!(std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_ok());
         assert!(private.join("opencode").exists());
         session.shutdown().await.unwrap();
@@ -486,21 +479,19 @@ server.serve_forever()
         let dir = &config.cwd;
         let sink = Arc::new(MemorySink::new());
         let session = adapter.start(config.clone(), sink.clone()).await.unwrap();
-        let first = server_log(dir, 1).into_iter().find(|e| e["event"] == "start").unwrap();
+        let before = entries(dir);
+        let ([first], _) = launches::<1>(&before);
         let dom = sink.dom();
         session.shutdown().await.unwrap();
         assert!(config.private_dir.as_ref().unwrap().join("opencode/data").exists(), "history is kept across restarts");
         let resumed = adapter.resume(config.clone(), &dom, sink.clone()).await.unwrap();
-        let log = server_log(dir, 2);
-        let starts: Vec<_> = log.iter().filter(|e| e["event"] == "start").collect();
+        let log = entries(dir);
+        let (starts, _) = launches::<2>(&log);
         assert_ne!(starts[0]["env"]["OPENCODE_SERVER_PASSWORD_SHA256"], starts[1]["env"]["OPENCODE_SERVER_PASSWORD_SHA256"]);
         assert_ne!(starts[0]["pid"], starts[1]["pid"]);
         assert_ne!(first["env"]["OPENCODE_SERVER_PASSWORD_SHA256"], starts[1]["env"]["OPENCODE_SERVER_PASSWORD_SHA256"]);
         let second_start = log.iter().rposition(|e| e["event"] == "listening").unwrap();
-        let after: Vec<_> = log[second_start..].iter().filter(|e| e["event"] == "request").collect();
-        let health = after.iter().position(|e| e["path"] == "/global/health").expect("health probe");
-        let mcp = after.iter().position(|e| e["method"] == "POST" && e["path"] == "/mcp").expect("LOA re-registered on resume");
-        assert!(health < mcp, "health must precede MCP registration");
+        let after = health_before_mcp(&log[second_start..], false);
         assert!(after.iter().any(|e| e["path"] == "/session/ses_1" && e["auth_ok"] == true), "resumed session found in kept data");
         resumed.shutdown().await.unwrap();
         (dom, sink)
@@ -515,9 +506,9 @@ server.serve_forever()
         session.send(Prompt { text: "run".into(), ..Prompt::default() }).await.unwrap();
         let (decision, options) = next_decision(&sink, None).await;
         assert_eq!(options, [answer::ALLOW_ONCE, answer::DENY], "always is not offered to delegated sessions below Full");
-        let err = session.answer(decision, Answer { values: vec![answer::ALLOW_SESSION.into()], by: "me".into(), ..Answer::default() }).await.unwrap_err();
-        assert_eq!(err.code, omgui_util_api::error::Errc::InvalidArgument);
-        session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "me".into(), ..Answer::default() }).await.unwrap();
+        let err = session.answer(decision, vote(answer::ALLOW_SESSION)).await.unwrap_err();
+        assert_eq!(err.code, Errc::InvalidArgument);
+        session.answer(decision, vote(answer::ALLOW_ONCE)).await.unwrap();
         assert!(wait_for(|| entries(dir.path()).iter().any(|e| e["method"] == "POST" && e["path"] == "/permission/perm_1/reply" && e["body"]["reply"] == "once")));
         session.shutdown().await.unwrap();
     }
@@ -548,7 +539,6 @@ server.serve_forever()
 
     #[tokio::test]
     async fn external_url_sessions_remain_restricted_and_default_adapters_fail_closed() {
-        use omgui_harness_runtime::LevelStatus;
         let dir = tempfile::tempdir().unwrap();
         let external = OpenCodeAdapter::new("http://127.0.0.1:4096");
         assert_eq!(external.interop_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
@@ -574,8 +564,6 @@ server.serve_forever()
 
     #[tokio::test]
     async fn delegation_support_reflects_profile_opt_in_and_unlisted_versions() {
-        use omgui_harness_runtime::LevelStatus;
-        const CAVEAT: &str = "OpenCode's native permission config is not guaranteed to enforce the requested access.";
         let dir = tempfile::tempdir().unwrap();
         {
             let _guard = candidate_for(true).await;
@@ -602,17 +590,23 @@ server.serve_forever()
         assert!(adapter.delegation_access().is_empty(), "default-off projection keeps unverified levels out");
     }
 
+    async fn unsupported(adapter: &OpenCodeAdapter, config: SessionConfig, expected: &str) -> String {
+        let dir = config.cwd.clone();
+        let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
+        assert_eq!(err.code, Errc::Unsupported);
+        assert!(err.message.contains(expected), "{}", err.message);
+        assert!(!entries(&dir).iter().any(|e| e["event"] == "start"), "rejected launch spawned a server");
+        err.message
+    }
+
     #[tokio::test]
     async fn unverified_owned_delegation_requires_opt_in_and_matching_caveat() {
         let _lock = CANDIDATE_LOCK.lock().await;
-        let (dir, adapter) = cli(VERSION);
+        let (dir, adapter, _) = cli(VERSION);
         let mut config = private_config(dir.path(), "unverified", AccessLevel::ReadOnly);
-        let err = adapter.start(config.clone(), Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
-        assert!(err.message.contains("target_access_unsupported"), "{}", err.message);
-        assert!(!entries(dir.path()).iter().any(|e| e["event"] == "start"), "unadmitted launch spawns nothing");
+        unsupported(&adapter, config.clone(), "target_access_unsupported").await;
         config.allow_unverified = true;
-        config.delegated_caveat = Some("OpenCode's native permission config is not guaranteed to enforce the requested access.".into());
+        config.delegated_caveat = Some(CAVEAT.into());
         let session = adapter.start(config, Arc::new(MemorySink::new())).await.unwrap();
         session.shutdown().await.unwrap();
     }
@@ -620,10 +614,9 @@ server.serve_forever()
     #[tokio::test]
     async fn cold_owned_target_is_discoverable_without_external_server() {
         let _guard = candidate_for(true).await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli_reporting(dir.path(), VERSION);
+        let (_dir, adapter, exe) = cli(VERSION);
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let adapter = OpenCodeAdapter::with_executable(&exe).with_base(format!("http://{closed}"));
+        let adapter = adapter.with_base(format!("http://{closed}"));
         assert!(adapter.can_be_delegation_target(), "owned adapter is probeable before qualification");
         assert_eq!(adapter.interop_restriction(), None);
         assert!(adapter.delegation_support().allowed(true).is_empty(), "nothing advertised before the probe");
@@ -640,25 +633,20 @@ server.serve_forever()
     #[tokio::test]
     async fn target_only_candidate_allows_targets_but_restricts_caller() {
         let _guard = candidate_for(false).await;
-        let (dir, adapter) = cli(VERSION);
+        let (dir, adapter, _) = cli(VERSION);
         adapter.ensure_capabilities().await;
         assert_eq!(adapter.delegation_access(), ACCESS);
         assert!(adapter.can_be_delegation_target());
         assert_eq!(adapter.interop_restriction(), None);
         assert_eq!(adapter.caller_restriction(), Some("OpenCode shares MCP registrations by directory, not by session."));
         let config = loa_config(dir.path(), "caller", None);
-        let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
-        assert!(err.message.contains("shares MCP registrations"), "{}", err.message);
-        assert!(!entries(dir.path()).iter().any(|e| e["event"] == "start"), "target-only adapter never launches an owned caller");
+        unsupported(&adapter, config, "shares MCP registrations").await;
     }
 
     #[tokio::test]
     async fn failed_probe_clears_cached_qualification_and_launch_uses_launch_time_probe() {
         let _guard = candidate_for(true).await;
-        let dir = tempfile::tempdir().unwrap();
-        let exe = fake_cli_reporting(dir.path(), VERSION);
-        let adapter = OpenCodeAdapter::with_executable(&exe);
+        let (dir, adapter, exe) = cli(VERSION);
         adapter.ensure_capabilities().await;
         assert_eq!(adapter.delegation_access(), ACCESS);
         std::fs::remove_file(&exe).unwrap();
@@ -669,29 +657,33 @@ server.serve_forever()
         assert!(err.message.contains("not available"), "{}", err.message);
     }
 
+    async fn startup_error(dir: &Path, adapter: &OpenCodeAdapter, mode: &str, id: &str, code: Errc, expected: &str) -> (PathBuf, String) {
+        std::fs::write(dir.join(mode), "").unwrap();
+        let config = private_config(dir, id, AccessLevel::ReadOnly);
+        let store = config.private_dir.as_ref().unwrap().join("opencode");
+        let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
+        assert_eq!(err.code, code, "{mode}");
+        assert_eq!(err.message, expected, "{mode}");
+        (store, err.message)
+    }
+
     #[tokio::test]
     async fn owned_launch_rejects_a_server_that_accepts_unauthenticated_requests() {
         let (_guard, dir, adapter) = owned_adapter().await;
-        std::fs::write(dir.path().join("no_auth"), "").unwrap();
-        let config = private_config(dir.path(), "noauth", AccessLevel::ReadOnly);
-        let private = config.private_dir.clone().unwrap();
-        let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(err.code, omgui_util_api::error::Errc::Protocol);
-        assert_eq!(err.message, "the owned OpenCode server did not require authentication");
-        let log = server_log(dir.path(), 1);
-        let port = log.iter().find(|e| e["event"] == "listening").expect("server started")["port"].as_u64().unwrap();
+        let (store, _) = startup_error(dir.path(), &adapter, "no_auth", "noauth", Errc::Protocol, "the owned OpenCode server did not require authentication").await;
+        let log = entries(dir.path());
+        let (_, [port]) = launches::<1>(&log);
         assert!(!log.iter().any(|e| e["method"] == "POST" && e["path"] == "/session"), "no session data is sent");
         assert!(!log.iter().any(|e| e["method"] == "POST" && e["path"] == "/mcp"), "no MCP registration is sent");
         assert!(!log.iter().any(|e| e["path"] == "/event"), "no event stream is opened");
-        assert!(wait_for(|| !private.join("opencode").exists()), "failed startup removes the private store");
+        assert!(wait_for(|| !store.exists()), "failed startup removes the private store");
         assert!(wait_for(|| std::net::TcpStream::connect(("127.0.0.1", port as u16)).is_err()), "the unauthenticated server is stopped");
     }
 
     #[tokio::test]
     async fn versions_without_startup_isolation_are_unsupported_targets() {
-        use omgui_harness_runtime::LevelStatus;
         let _guard = candidate_for(true).await;
-        let (dir, adapter) = cli("1.19.5");
+        let (dir, adapter, _) = cli("1.19.5");
         adapter.ensure_capabilities().await;
         let support = adapter.delegation_support();
         for level in AccessLevel::ALL {
@@ -704,17 +696,15 @@ server.serve_forever()
         assert!(adapter.caller_restriction().is_some());
         let mut config = private_config(dir.path(), "old", AccessLevel::ReadOnly);
         config.allow_unverified = true;
-        config.delegated_caveat = Some("OpenCode's native permission config is not guaranteed to enforce the requested access.".into());
-        let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
-        assert!(err.message.contains("target_access_unsupported") && err.message.contains("1.19.6"), "{}", err.message);
-        assert!(!entries(dir.path()).iter().any(|e| e["event"] == "start"), "unsupported version spawns nothing");
+        config.delegated_caveat = Some(CAVEAT.into());
+        let message = unsupported(&adapter, config, "target_access_unsupported").await;
+        assert!(message.contains("1.19.6"), "{message}");
     }
 
     #[tokio::test]
     async fn external_sessions_on_an_executable_adapter_still_fork_natively() {
         use omgui_harness_api::Feature;
-        let (dir, adapter) = cli(VERSION);
+        let (dir, adapter, _) = cli(VERSION);
         let (base, server, events_tx, mut requests) = serve().await;
         let adapter = adapter.with_base(base);
         assert!(adapter.capabilities().has(Feature::Fork), "the adapter still serves forkable external sessions");
@@ -737,8 +727,7 @@ server.serve_forever()
     async fn owned_launch_refuses_workspace_startup_files() {
         let (_guard, dir, adapter) = owned_adapter().await;
         adapter.ensure_capabilities().await;
-        let files = adapter.launch_review(dir.path()).unwrap();
-        assert!(files.is_empty());
+        assert!(adapter.launch_review(dir.path()).unwrap().is_empty());
         std::fs::write(dir.path().join("opencode.json"), "{}").unwrap();
         assert_eq!(adapter.launch_review(dir.path()).unwrap().len(), 1);
         let err = adapter.start(private_config(dir.path(), "review", AccessLevel::ReadOnly), Arc::new(MemorySink::new())).await.err().unwrap();
@@ -753,7 +742,7 @@ server.serve_forever()
         let config = loa_config(dir.path(), "cancel", Some(AccessLevel::Ask));
         let private = config.private_dir.clone().unwrap();
         let session = adapter.start(config.clone(), Arc::new(MemorySink::new())).await.unwrap();
-        let port = server_log(dir.path(), 1).iter().find(|e| e["event"] == "listening").unwrap()["port"].as_u64().unwrap();
+        let (_, [port]) = launches::<1>(&entries(dir.path()));
         std::fs::write(dir.path().join("hang_revoke"), "").unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_millis(100), session.shutdown()).await;
         drop(session);
@@ -776,7 +765,7 @@ server.serve_forever()
         let (dom, sink) = resume_owned(&adapter, &config).await;
         assert!(dom.root().is_some_and(|root| root.attr("x-omgui-host-opencode-owned").is_some()), "owned root is marked for fork refusal");
         for err in [adapter.prepare_fork(&dom).err().unwrap(), adapter.fork(config, &dom, sink).await.err().unwrap()] {
-            assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
+            assert_eq!(err.code, Errc::Unsupported);
             assert!(err.message.contains("forking an owned OpenCode session is not supported"), "{}", err.message);
         }
     }
@@ -788,28 +777,19 @@ server.serve_forever()
             ("bad_url", "OpenCode printed an unexpected server address"),
             ("exit_early", "OpenCode exited before it was listening"),
         ] {
-            let (dir, adapter) = cli(VERSION);
-            std::fs::write(dir.path().join(mode), "").unwrap();
-            let config = private_config(dir.path(), mode, AccessLevel::ReadOnly);
-            let private = config.private_dir.clone().unwrap();
-            let err = adapter.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
-            assert_eq!(err.code, omgui_util_api::error::Errc::Io);
-            assert_eq!(err.message, expected);
+            let (dir, adapter, _) = cli(VERSION);
+            let (store, message) = startup_error(dir.path(), &adapter, mode, mode, Errc::Io, expected).await;
             for leaked in ["SECRET-STDOUT", "SECRET-STDERR", "not-a-port", "127.0.0.1"] {
-                assert!(!err.message.contains(leaked), "{mode}: {leaked} leaked in {}", err.message);
+                assert!(!message.contains(leaked), "{mode}: {leaked} leaked in {message}");
             }
-            assert!(wait_for(|| !private.join("opencode").exists()), "{mode}: failed startup removes the private store");
+            assert!(wait_for(|| !store.exists()), "{mode}: failed startup removes the private store");
         }
     }
 
     #[tokio::test]
     async fn owned_response_errors_do_not_echo_server_text() {
         let (_guard, dir, adapter) = owned_adapter().await;
-        std::fs::write(dir.path().join("error_body"), "").unwrap();
-        let err = adapter.start(private_config(dir.path(), "errbody", AccessLevel::ReadOnly), Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(err.code, omgui_util_api::error::Errc::Protocol);
-        assert_eq!(err.message, "GET /global/health: HTTP 500 Internal Server Error", "owned errors omit the response body");
-        let root = dir.path().join("private-errbody").join("opencode");
+        let (root, _) = startup_error(dir.path(), &adapter, "error_body", "errbody", Errc::Protocol, "GET /global/health: HTTP 500 Internal Server Error").await;
         assert!(root.join("data").exists(), "authenticated store survives a health error");
         assert!(!root.join("tmp").exists(), "failed attachment removes transient state");
     }
@@ -820,6 +800,6 @@ server.serve_forever()
         let external = OpenCodeAdapter::new("http://127.0.0.1:9");
         let config = loa_config(dir.path(), "ext", Some(AccessLevel::ReadOnly));
         let err = external.start(config, Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(err.code, omgui_util_api::error::Errc::Unsupported);
+        assert_eq!(err.code, Errc::Unsupported);
     }
 }
