@@ -46,21 +46,18 @@ impl SubagentProgress {
         self.progress["id"].as_str().filter(|id| !id.is_empty())
     }
 
-    fn status(&self) -> Option<JobStatus> {
+    pub(crate) fn status(&self) -> (Option<JobStatus>, bool) {
         match self.progress["status"].as_str() {
-            Some("pending" | "running") => Some(JobStatus::Running),
-            Some("completed") => Some(JobStatus::Done),
-            Some("failed") => Some(JobStatus::Error),
-            Some("aborted") => Some(JobStatus::Cancelled),
-            _ => None,
+            Some("pending" | "running") => (Some(JobStatus::Running), true),
+            Some("completed") => (Some(JobStatus::Done), false),
+            Some("failed") => (Some(JobStatus::Error), false),
+            Some("aborted") => (Some(JobStatus::Cancelled), false),
+            Some(_) => (None, false),
+            None => (None, true),
         }
     }
 
-    pub(crate) fn is_live(&self) -> bool {
-        self.progress["status"].as_str().is_none() || self.status() == Some(JobStatus::Running)
-    }
-
-    pub(crate) fn snapshot(&self) -> AgentRunUpdate {
+    pub(crate) fn snapshot(&self, status: Option<JobStatus>) -> AgentRunUpdate {
         let p = &self.progress;
         let mut update = common(p, Some(self), None);
         let details = &mut update.details;
@@ -69,7 +66,7 @@ impl SubagentProgress {
         details.completion_percent = p["completionPercent"].as_i64().filter(|percent| (0..=100).contains(percent));
         details.stage = text(p, "stage", LABEL);
         details.tool_count = p["toolCount"].as_i64();
-        update.status = self.status();
+        update.status = status;
         details.pending = update.status.map(|_| p["status"] == "pending");
         if update.status.is_none_or(|status| status == JobStatus::Running) {
             live_activity(p, details);

@@ -1,6 +1,6 @@
 use omgui_journal::editor_files::JournalPrompt;
 use super::HARNESS;
-use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentLifecycle, SubagentProgress, UiRequest, UiResponse, task_run_results};
+use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentStatus, UiRequest, UiResponse, task_run_results};
 use super::todo::{self, CurrentTodos};
 use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr};
 use omgui_journal::agent_run::RunDetails;
@@ -171,7 +171,8 @@ enum ToolInput {
 
 #[derive(Clone, Copy)]
 enum RunReport {
-    Lifecycle,
+    Start,
+    Finish,
     Progress { live: bool },
     Task { live: bool },
 }
@@ -299,7 +300,7 @@ impl Mapper {
 
     fn cancel_subagents(&mut self, w: &DomWriter) -> Result<()> {
         for job in self.subagents.values_mut().flat_map(|v| v.iter_mut()).filter(|job| job.status == JobStatus::Running) {
-            job.apply(w, RunReport::Lifecycle, AgentRunUpdate {
+            job.apply(w, RunReport::Finish, AgentRunUpdate {
                 status: Some(JobStatus::Cancelled),
                 ..AgentRunUpdate::default()
             })?;
@@ -413,8 +414,17 @@ impl Mapper {
             Event::ToolExecutionUpdate { tool_call_id, args, partial_result } => self.tool_update(w, tool_call_id, args.as_ref(), partial_result.as_ref()),
             Event::ToolStreamUpdate { tool_call_id, update } => self.tool_stream_update(w, tool_call_id, update.as_ref()),
             Event::ToolExecutionEnd { tool_call_id, result, is_error } => self.tool_end(w, tool_call_id, result.as_ref(), *is_error),
-            Event::SubagentLifecycle(l) => self.subagent(w, l),
-            Event::SubagentProgress(progress) => self.subagent_progress(w, progress),
+            Event::SubagentLifecycle(l) => {
+                let report = if l.status == SubagentStatus::Started { RunReport::Start } else { RunReport::Finish };
+                let context = (l.parent_tool_call_id.as_deref(), l.index, l.session_file.as_deref());
+                self.subagent(w, &l.id, Some(&l.agent), context, report, || l.snapshot())
+            }
+            Event::SubagentProgress(p) => {
+                let Some(id) = p.id() else { return Ok(()) };
+                let (status, live) = p.status();
+                let context = (p.parent_tool_call_id.as_deref(), p.index, p.session_file.as_deref());
+                self.subagent(w, id, p.agent.as_deref(), context, RunReport::Progress { live }, || p.snapshot(status))
+            }
             Event::AutoCompactionStart { reason, .. } => self.compaction_start(w, Some(reason.as_str())),
             Event::ManualCompactionStart { mode } => self.compaction_start(w, mode.as_deref()),
             Event::CompactionEnd { result, aborted, skipped, error_message } => self.compaction_end(w, result.as_ref(), *aborted, *skipped, error_message.as_deref()),
@@ -779,87 +789,69 @@ impl Mapper {
         Ok(())
     }
 
-    fn subagent(&mut self, w: &DomWriter, l: &SubagentLifecycle) -> Result<()> {
-        let update = l.snapshot();
-        let status = update.status.expect("lifecycle status");
-        let call_id = l.parent_tool_call_id.as_deref();
-        let session = l.session_file.as_deref();
-        if status == JobStatus::Running {
-            let owner = call_id.unwrap_or(&l.id);
-            if self.subagents.get(&l.id).is_some_and(|jobs| jobs.iter().any(|job| job.status == JobStatus::Running && job.owner == owner)) {
-                return Ok(());
-            }
-            self.ensure_turn(w)?;
-        } else if self.subagents.contains_key(&l.id) {
-            if let Some(job) = self.select_job(w, &l.id, call_id, l.index, session, RunReport::Lifecycle)? {
-                job.apply(w, RunReport::Lifecycle, update)?;
-            }
-            return Ok(());
-        }
-        self.create_subagent_job(w, &l.id, &l.agent, status, (call_id, session), update.details).map(drop)
-    }
-
-    fn subagent_progress(&mut self, w: &DomWriter, progress: &SubagentProgress) -> Result<()> {
-        let Some(id) = progress.id() else { return Ok(()) };
-        let call_id = progress.parent_tool_call_id.as_deref();
-        let session = progress.session_file.as_deref();
-        if !self.subagents.contains_key(id) {
-            let Some(agent) = progress.agent.as_deref() else { return Ok(()) };
-            let mut update = progress.snapshot();
-            let status = update.status.unwrap_or(JobStatus::Running);
-            let pending = update.details.pending.take();
-            let job = self.create_subagent_job(w, id, agent, status, (call_id, session), take(&mut update.details))?;
-            job.details.pending = pending;
-            return job.publish(w, update, pending.is_some(), status != JobStatus::Running);
-        }
-        let report = RunReport::Progress { live: progress.is_live() };
-        if let Some(job) = self.select_job(w, id, call_id, progress.index, session, report)? {
-            job.apply(w, report, progress.snapshot())?;
-        }
-        Ok(())
-    }
-
     fn task_results(&mut self, w: &DomWriter, call_id: &str, result: &Json, partial: bool) -> Result<()> {
         for (id, update) in task_run_results(result) {
             let live = update.status.is_none_or(|s| s == JobStatus::Running);
             if partial && live && update.details.result.is_none() { continue; }
-            let report = RunReport::Task { live };
-            if let Some(job) = self.select_job(w, id, Some(call_id), update.details.index, None, report)? {
-                job.apply(w, report, update)?;
-            }
+            self.subagent(w, id, None, (Some(call_id), update.details.index, None), RunReport::Task { live }, || update)?;
         }
         Ok(())
     }
 
-    fn create_subagent_job(&mut self, w: &DomWriter, id: &str, agent: &str, status: JobStatus, (call_id, session_file): (Option<&str>, Option<&str>), details: RunDetails) -> Result<&mut SubagentJob> {
-        let mut attrs = vec![(attr::KIND, Value::from("subagent")), (attr::STATUS, status.into()), (attr::ID, id.into()), (attr::AGENT, agent.into()), (attr::STARTED, w.now().into())];
-        attrs.extend((status != JobStatus::Running).then(|| (attr::ENDED, w.now().into())));
-        attrs.extend(details.description.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (attr::TITLE, t.into())));
-        let session = session_file.filter(|s| !s.trim().is_empty()).map(str::to_owned);
-        attrs.extend(session.as_deref().map(|s| (native_attr::OMP_SESSION_FILE, s.into())));
-        let call = call_id.and_then(|c| self.open.calls.get(c).copied());
-        attrs.extend(call.map(|c| (attr::CALL, c.into())));
-        let parent = self.turn().unwrap_or_else(|| self.session());
-        let node = self.insert(w, parent, K::Job, attrs, details.description.as_deref().unwrap_or(""))?;
-        let encoded = details.encode();
-        w.set(node, attr::RUN_DETAILS, encoded.as_str())?;
-        let turn = self.turn();
-        let owner = call_id.unwrap_or(id).to_owned();
-        let jobs = self.subagents.entry(id.to_owned()).or_default();
-        Ok(jobs.push_mut(SubagentJob { node, status, owner, turn, call, session, details, last_encoded: encoded, shown: Vec::new(), usage: None, usage_shown: Vec::new(), delegates: HashMap::new() }))
-    }
-
-    fn select_job(&mut self, w: &DomWriter, id: &str, call_id: Option<&str>, index: Option<i64>,
-        session_file: Option<&str>, report: RunReport) -> Result<Option<&mut SubagentJob>> {
+    fn subagent(&mut self, w: &DomWriter, id: &str, agent: Option<&str>,
+        (call_id, index, session_file): (Option<&str>, Option<i64>, Option<&str>),
+        report: RunReport, snapshot: impl FnOnce() -> AgentRunUpdate) -> Result<()> {
+        let owner = call_id.unwrap_or(id);
+        let starting = matches!(report, RunReport::Start);
+        if starting {
+            if self.subagents.get(id).is_some_and(|jobs| jobs.iter().any(|job| job.status == JobStatus::Running && job.owner == owner)) {
+                return Ok(());
+            }
+            self.ensure_turn(w)?;
+        }
         let turn = self.turn();
         let call = call_id.and_then(|c| self.open.calls.get(c).copied());
         let session = session_file.filter(|s| !s.trim().is_empty());
-        let Some(jobs) = self.subagents.get_mut(id) else { return Ok(None) };
+        if !starting && let Some(jobs) = self.subagents.get_mut(id) {
+            if let Some(job) = Self::select_job(w, jobs, turn, (call_id, call), index, session, report)? {
+                job.apply(w, report, snapshot())?;
+            }
+            return Ok(());
+        }
+        let Some(agent) = agent else { return Ok(()) };
+        let mut update = snapshot();
+        let status = update.status.unwrap_or(JobStatus::Running);
+        let mut details = take(&mut update.details);
+        let pending = details.pending.take();
+        let mut attrs = vec![(attr::KIND, Value::from("subagent")), (attr::STATUS, status.into()), (attr::ID, id.into()), (attr::AGENT, agent.into()), (attr::STARTED, w.now().into())];
+        attrs.extend((status != JobStatus::Running).then(|| (attr::ENDED, w.now().into())));
+        attrs.extend(details.description.as_deref().filter(|t| !t.trim().is_empty()).map(|t| (attr::TITLE, t.into())));
+        attrs.extend(session.map(|s| (native_attr::OMP_SESSION_FILE, s.into())));
+        attrs.extend(call.map(|c| (attr::CALL, c.into())));
+        let parent = turn.unwrap_or_else(|| self.session());
+        let node = self.insert(w, parent, K::Job, attrs, details.description.as_deref().unwrap_or(""))?;
+        let encoded = details.encode();
+        w.set(node, attr::RUN_DETAILS, encoded.as_str())?;
+        let jobs = self.subagents.entry(id.to_owned()).or_default();
+        let job = jobs.push_mut(SubagentJob {
+            node, status, owner: owner.to_owned(), turn, call, session: session.map(str::to_owned),
+            details, last_encoded: encoded, shown: Vec::new(), usage: None, usage_shown: Vec::new(), delegates: HashMap::new(),
+        });
+        if matches!(report, RunReport::Progress { .. }) {
+            job.details.pending = pending;
+            job.publish(w, update, pending.is_some(), status != JobStatus::Running)?;
+        }
+        Ok(())
+    }
+
+    fn select_job<'a>(w: &DomWriter, jobs: &'a mut [SubagentJob], turn: Option<NodeId>,
+        (call_id, call): (Option<&str>, Option<NodeId>), index: Option<i64>, session: Option<&str>,
+        report: RunReport) -> Result<Option<&'a mut SubagentJob>> {
         if call.is_none() && call_id.is_some_and(|c| !jobs.iter().any(|job| job.owner == c)) {
             return Ok(None);
         }
         let evidence = call_id.is_some() || session.is_some() || index.is_some();
-        let closing = matches!(report, RunReport::Lifecycle);
+        let closing = matches!(report, RunReport::Finish);
         let live = matches!(report, RunReport::Progress { live: true } | RunReport::Task { live: true });
         let mut call_seen = call.is_none();
         let mut session_seen = session.is_none();
@@ -1328,7 +1320,7 @@ impl SubagentJob {
         }
         let settled = self.status != JobStatus::Running;
         let task = matches!(report, RunReport::Task { .. });
-        let before = (!matches!(report, RunReport::Lifecycle)).then(|| self.details.clone());
+        let before = (!matches!(report, RunReport::Finish)).then(|| self.details.clone());
         if settled || !task {
             self.details.activity = None;
             self.details.current_tool = None;
