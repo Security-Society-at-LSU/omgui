@@ -3934,6 +3934,7 @@ dependencies = [
  "prost",
  "rusqlite",
  "rustix",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",

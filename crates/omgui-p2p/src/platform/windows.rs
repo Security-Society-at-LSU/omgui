@@ -58,32 +58,9 @@ struct RenameInfoPrefix {
     file_name: [u16; 1],
 }
 
+#[derive(Default)]
 struct DirGuards {
     dirs: Vec<File>,
-}
-
-impl DirGuards {
-    fn new() -> Self {
-        Self { dirs: Vec::new() }
-    }
-
-    fn push(&mut self, dir: File) {
-        self.dirs.push(dir);
-    }
-
-    fn push_indexed(&mut self, dir: File) -> usize {
-        let index = self.dirs.len();
-        self.dirs.push(dir);
-        index
-    }
-
-    fn last(&self) -> Option<&File> {
-        self.dirs.last()
-    }
-
-    fn get(&self, index: usize) -> &File {
-        &self.dirs[index]
-    }
 }
 
 impl Drop for DirGuards {
@@ -97,44 +74,7 @@ impl Drop for DirGuards {
 struct CreatedDir {
     parent: File,
     name: OsString,
-    dir: Option<File>,
-}
-
-struct DirCleanupGuard {
-    created: Vec<CreatedDir>,
-}
-
-impl DirCleanupGuard {
-    fn new() -> Self {
-        Self { created: Vec::new() }
-    }
-
-    fn push(&mut self, parent: File, name: OsString, dir: File) -> usize {
-        let index = self.created.len();
-        self.created.push(CreatedDir { parent, name, dir: Some(dir) });
-        index
-    }
-
-    fn get(&self, index: usize) -> &File {
-        self.created[index].dir.as_ref().expect("created dir active")
-    }
-
-    fn disarm(&mut self) {
-        self.created.clear();
-    }
-}
-
-impl Drop for DirCleanupGuard {
-    fn drop(&mut self) {
-        for mut entry in self.created.drain(..).rev() {
-            let Some(dir) = entry.dir.take() else { continue };
-            let identity = file_identity(&dir);
-            drop(dir);
-            if let Ok(identity) = identity {
-                let _ = remove_created_dir(&entry.parent, &entry.name, identity);
-            }
-        }
-    }
+    dir: File,
 }
 
 #[derive(Clone, Copy)]
@@ -147,46 +87,13 @@ enum ParentRef {
 fn resolve_parent<'a>(
     which: ParentRef,
     staging: &'a File,
-    created: &'a DirCleanupGuard,
+    created: &'a [CreatedDir],
     existing: &'a DirGuards,
 ) -> &'a File {
     match which {
         ParentRef::Staging => staging,
-        ParentRef::Created(index) => created.get(index),
-        ParentRef::Existing(index) => existing.get(index),
-    }
-}
-
-struct TempFileGuard {
-    file: Option<File>,
-}
-
-impl TempFileGuard {
-    fn new(file: File) -> Self {
-        Self { file: Some(file) }
-    }
-
-    fn file_mut(&mut self) -> &mut File {
-        self.file.as_mut().expect("temp file active")
-    }
-
-    fn file(&self) -> &File {
-        self.file.as_ref().expect("temp file active")
-    }
-
-    fn disarm(&mut self) {
-        if let Some(file) = self.file.take() {
-            drop(file);
-        }
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(file) = self.file.take() {
-            let _ = mark_delete_on_close(&file);
-            drop(file);
-        }
+        ParentRef::Created(index) => &created[index].dir,
+        ParentRef::Existing(index) => &existing.dirs[index],
     }
 }
 
@@ -529,16 +436,16 @@ impl Root {
     }
 
     fn open_dir_chain(&self, segments: &[String], list_leaf: bool) -> Result<DirGuards, FsError> {
-        let mut guards = DirGuards::new();
+        let mut guards = DirGuards::default();
         if segments.is_empty() {
-            guards.push(reopen_dir(&self.0, list_leaf, SHARE)?);
+            guards.dirs.push(reopen_dir(&self.0, list_leaf, SHARE)?);
             return Ok(guards);
         }
         for (index, seg) in segments.iter().enumerate() {
-            let parent = guards.last().unwrap_or(&self.0);
+            let parent = guards.dirs.last().unwrap_or(&self.0);
             let is_last = index + 1 == segments.len();
             let next = open_dir_child(parent, OsStr::new(seg), is_last && list_leaf, SHARE_NO_DELETE)?;
-            guards.push(next);
+            guards.dirs.push(next);
         }
         Ok(guards)
     }
@@ -549,28 +456,28 @@ impl Root {
 
     pub(in crate::protocols::folder::fs) fn check_read(&self, segments: &[String]) -> Result<(), FsError> {
         let (last, ancestors) = segments.split_last().ok_or(FsError::NotFile)?;
-        let dirs = self.open_dir_chain(ancestors, false)?;
-        let parent = dirs.last().expect("dir chain non-empty");
+        let guards = self.open_dir_chain(ancestors, false)?;
+        let parent = guards.dirs.last().expect("dir chain non-empty");
         open_file_for_read(parent, OsStr::new(last)).map(drop)
     }
 
     pub(in crate::protocols::folder::fs) fn check_write(&self, segments: &[String]) -> Result<(), FsError> {
         let (file_name, parent_segments) = segments.split_last().ok_or(FsError::NameRequired)?;
-        let mut guards = DirGuards::new();
+        let mut guards = DirGuards::default();
         for seg in parent_segments {
-            let parent = guards.last().unwrap_or(&self.0);
+            let parent = guards.dirs.last().unwrap_or(&self.0);
             match open_dir_child(parent, OsStr::new(seg), false, SHARE_NO_DELETE) {
-                Ok(next) => guards.push(next),
+                Ok(next) => guards.dirs.push(next),
                 Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(err) => return Err(err),
             }
         }
-        probe_target(guards.last().unwrap_or(&self.0), OsStr::new(file_name)).map(drop)
+        probe_target(guards.dirs.last().unwrap_or(&self.0), OsStr::new(file_name)).map(drop)
     }
 
     pub(in crate::protocols::folder::fs) fn visit(&self, segments: &[String], mut visit: impl FnMut(Option<WireEntry>) -> Result<(), FsError>) -> Result<(), FsError> {
-        let dirs = self.open_dir_chain(segments, true)?;
-        let dir = dirs.last().expect("dir chain non-empty");
+        let guards = self.open_dir_chain(segments, true)?;
+        let dir = guards.dirs.last().expect("dir chain non-empty");
         enumerate(dir, |name, directory, redirect, end_of_file| {
             visit(None)?;
             let Some(name) = name.filter(|_| !redirect) else {
@@ -587,8 +494,8 @@ impl Root {
 
     pub(in crate::protocols::folder::fs) fn open_read(&self, segments: &[String]) -> Result<File, FsError> {
         let (last, ancestors) = segments.split_last().ok_or(FsError::NotFile)?;
-        let dirs = self.open_dir_chain(ancestors, false)?;
-        let parent = dirs.last().expect("dir chain non-empty");
+        let guards = self.open_dir_chain(ancestors, false)?;
+        let parent = guards.dirs.last().expect("dir chain non-empty");
         open_file_for_read(parent, OsStr::new(last))
     }
 
@@ -599,12 +506,12 @@ impl Root {
         before_commit: impl Fn() -> io::Result<()>,
     ) -> Result<(), FsError> {
         let (file_name, parent_segments) = segments.split_last().ok_or(FsError::NameRequired)?;
-        let mut ancestor_guards = DirGuards::new();
+        let mut ancestor_guards = DirGuards::default();
         let mut missing_dirs: &[String] = &[];
         for (index, seg) in parent_segments.iter().enumerate() {
-            let parent = ancestor_guards.last().unwrap_or(&self.0);
+            let parent = ancestor_guards.dirs.last().unwrap_or(&self.0);
             match open_dir_child(parent, OsStr::new(seg), false, SHARE_NO_DELETE) {
-                Ok(next) => ancestor_guards.push(next),
+                Ok(next) => ancestor_guards.dirs.push(next),
                 Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
                     missing_dirs = &parent_segments[index..];
                     break;
@@ -612,15 +519,23 @@ impl Root {
                 Err(err) => return Err(err),
             }
         }
-        let staging_dir = ancestor_guards.last().unwrap_or(&self.0);
+        let staging_dir = ancestor_guards.dirs.last().unwrap_or(&self.0);
         let target_existed = if missing_dirs.is_empty() {
             matches!(probe_target(staging_dir, OsStr::new(file_name))?, TargetKind::Regular)
         } else {
             false
         };
 
-        let mut dir_guard = DirCleanupGuard::new();
-        let mut existing_missing_guards = DirGuards::new();
+        let mut dir_guard = scopeguard::guard(Vec::<CreatedDir>::new(), |created| {
+            for CreatedDir { parent, name, dir } in created.into_iter().rev() {
+                let identity = file_identity(&dir);
+                drop(dir);
+                if let Ok(identity) = identity {
+                    let _ = remove_created_dir(&parent, &name, identity);
+                }
+            }
+        });
+        let mut existing_missing_guards = DirGuards::default();
         let tmp_file = loop {
             let candidate = next_temp_name();
             match create_temp_file_in(staging_dir, OsStr::new(&candidate)) {
@@ -629,9 +544,11 @@ impl Root {
                 Err(err) => return Err(err),
             }
         };
-        let mut tmp_guard = TempFileGuard::new(tmp_file);
-        tmp_guard.file_mut().write_all(bytes)?;
-        tmp_guard.file().sync_all()?;
+        let mut tmp_guard = scopeguard::guard(tmp_file, |file| {
+            let _ = mark_delete_on_close(&file);
+        });
+        tmp_guard.write_all(bytes)?;
+        tmp_guard.sync_all()?;
 
         before_commit().map_err(FsError::Io)?;
 
@@ -645,14 +562,16 @@ impl Root {
                 let parent_handle = parent.try_clone()?;
                 match create_dir_in(parent, OsStr::new(seg)) {
                     Ok(dir) => {
-                        let idx = dir_guard.push(parent_handle, OsString::from(seg), dir);
+                        let idx = dir_guard.len();
+                        dir_guard.push(CreatedDir { parent: parent_handle, name: OsString::from(seg), dir });
                         parent_ref = ParentRef::Created(idx);
                     }
                     Err(FsError::Io(err)) if err.kind() == io::ErrorKind::AlreadyExists => {
                         drop(parent_handle);
                         let parent = resolve_parent(parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
                         let next = open_dir_child(parent, OsStr::new(seg), false, SHARE_NO_DELETE)?;
-                        let idx = existing_missing_guards.push_indexed(next);
+                        let idx = existing_missing_guards.dirs.len();
+                        existing_missing_guards.dirs.push(next);
                         parent_ref = ParentRef::Existing(idx);
                     }
                     Err(err) => return Err(err),
@@ -666,15 +585,15 @@ impl Root {
         let target_parent_dir = resolve_parent(target_parent_ref, staging_dir, &dir_guard, &existing_missing_guards);
         before_commit().map_err(FsError::Io)?;
 
-        if let Err(err) = rename_into(tmp_guard.file(), target_parent_dir, OsStr::new(file_name), target_existed) {
+        if let Err(err) = rename_into(&tmp_guard, target_parent_dir, OsStr::new(file_name), target_existed) {
             if !target_existed && err.kind() == io::ErrorKind::AlreadyExists {
                 let _ = probe_target(target_parent_dir, OsStr::new(file_name))?;
             }
             return Err(err.into());
         }
 
-        tmp_guard.disarm();
-        dir_guard.disarm();
+        drop(scopeguard::ScopeGuard::into_inner(tmp_guard));
+        dir_guard.clear();
         Ok(())
     }
 }
