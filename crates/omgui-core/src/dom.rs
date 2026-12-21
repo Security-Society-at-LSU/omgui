@@ -70,51 +70,7 @@ impl DomEdit for Dom {
     }
 
     fn apply(&mut self, patch: &Patch) -> Result<()> {
-        self.check(patch)?;
-        let id = patch.node;
-        match &patch.op {
-            Op::Insert { parent, index, kind, attrs, text } => {
-                match self.nodes.get_mut(parent) {
-                    Some(node) => node.children.insert(index.map_or(node.children.len(), |i| i as usize), id),
-                    None => self.root = Some(id),
-                }
-                let node = Node {
-                    id, kind: *kind, parent: *parent, children: Vec::new(),
-                    attrs: attrs.clone(), text: text.clone(), created: patch.ts,
-                };
-                self.nodes.insert(id, node);
-                update_activity(self, id, Change::Add);
-                self.last_id = id.0;
-            }
-            Op::Set { name, value } => {
-                let reindex = (name == attr::STATUS || (name == attr::KIND && self.nodes[&id].kind == ElementKind::Job))
-                    && self.nodes[&id].attr(name) != value.as_ref();
-                if reindex { update_activity(self, id, Change::Remove); }
-                let node = self.nodes.get_mut(&id).expect("checked");
-                match (name.as_str(), value) {
-                    (TEXT, Some(Value::Str(text))) => node.text.clone_from(text),
-                    (TEXT, _) => node.text.clear(),
-                    (_, Some(value)) => drop(node.attrs.insert(name.clone(), value.clone())),
-                    (_, None) => drop(node.attrs.remove(name)),
-                }
-                if reindex { update_activity(self, id, Change::Add); }
-            }
-            Op::Append { text } => self.nodes.get_mut(&id).expect("checked").text.push_str(text),
-            Op::Remove => {
-                let parent = self.nodes[&id].parent;
-                let mut stack = vec![id];
-                while let Some(gone) = stack.pop() {
-                    update_activity(self, gone, Change::Remove);
-                    stack.extend(self.nodes.remove(&gone).expect("descendant").children);
-                }
-                match self.nodes.get_mut(&parent) {
-                    Some(node) => node.children.retain(|c| *c != id),
-                    None => self.root = None,
-                }
-            }
-        }
-        self.seq = patch.seq;
-        Ok(())
+        apply_after(self, patch, || Ok(()))
     }
 
     fn check(&self, patch: &Patch) -> Result<()> {
@@ -140,6 +96,55 @@ impl DomEdit for Dom {
             Op::Append { .. } | Op::Remove => require_node(self, id).map(drop),
         }
     }
+}
+
+pub fn apply_after(dom: &mut Dom, patch: &Patch, persist: impl FnOnce() -> Result<()>) -> Result<()> {
+    dom.check(patch)?;
+    persist()?;
+    let id = patch.node;
+    match &patch.op {
+        Op::Insert { parent, index, kind, attrs, text } => {
+            match dom.nodes.get_mut(parent) {
+                Some(node) => node.children.insert(index.map_or(node.children.len(), |i| i as usize), id),
+                None => dom.root = Some(id),
+            }
+            let node = Node {
+                id, kind: *kind, parent: *parent, children: Vec::new(),
+                attrs: attrs.clone(), text: text.clone(), created: patch.ts,
+            };
+            dom.nodes.insert(id, node);
+            update_activity(dom, id, Change::Add);
+            dom.last_id = id.0;
+        }
+        Op::Set { name, value } => {
+            let reindex = (name == attr::STATUS || (name == attr::KIND && dom.nodes[&id].kind == ElementKind::Job))
+                && dom.nodes[&id].attr(name) != value.as_ref();
+            if reindex { update_activity(dom, id, Change::Remove); }
+            let node = dom.nodes.get_mut(&id).expect("checked");
+            match (name.as_str(), value) {
+                (TEXT, Some(Value::Str(text))) => node.text.clone_from(text),
+                (TEXT, _) => node.text.clear(),
+                (_, Some(value)) => drop(node.attrs.insert(name.clone(), value.clone())),
+                (_, None) => drop(node.attrs.remove(name)),
+            }
+            if reindex { update_activity(dom, id, Change::Add); }
+        }
+        Op::Append { text } => dom.nodes.get_mut(&id).expect("checked").text.push_str(text),
+        Op::Remove => {
+            let parent = dom.nodes[&id].parent;
+            let mut stack = vec![id];
+            while let Some(gone) = stack.pop() {
+                update_activity(dom, gone, Change::Remove);
+                stack.extend(dom.nodes.remove(&gone).expect("descendant").children);
+            }
+            match dom.nodes.get_mut(&parent) {
+                Some(node) => node.children.retain(|c| *c != id),
+                None => dom.root = None,
+            }
+        }
+    }
+    dom.seq = patch.seq;
+    Ok(())
 }
 
 enum Change { Restore, Add, Remove }

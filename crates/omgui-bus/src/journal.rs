@@ -10,7 +10,7 @@ use omgui_fs::sync_dir;
 use prost::Message as _;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -122,8 +122,6 @@ fn corrupt(path: &Path, offset: u64, reason: impl std::fmt::Display) -> Error {
     omgui_util_api::error::err(Errc::Corrupt, format!("{}: corrupt record at byte {offset}: {reason}", path.display()))
 }
 
-fn put(buf: &mut Vec<u8>, msg: &impl prost::Message) -> Result<()> { put_frame(buf, msg, 0) }
-
 fn put_frame(buf: &mut Vec<u8>, msg: &impl prost::Message, flags: u32) -> Result<()> {
     let len = msg.encoded_len();
     let Some(len32) = u32::try_from(len).ok().filter(|l| *l <= MAX_PAYLOAD) else {
@@ -202,52 +200,56 @@ impl Patches {
     }
 
     fn corrupt(&self, reason: impl std::fmt::Display) -> Error { corrupt(&self.path, self.offset, reason) }
-    fn read(&mut self) -> Result<Frame> {
-        read_frame(&mut self.reader, self.end - self.offset, &mut self.buf).with_context(|| self.path.display())
+
+    fn frame(&mut self, expected: Option<u64>, recover_tail: bool) -> Result<Option<Patch>> {
+        if self.offset >= self.end { return Ok(None); }
+        let frame = read_frame(&mut self.reader, self.end - self.offset, &mut self.buf).with_context(|| self.path.display())?;
+        let (tail, reason) = match frame {
+            Frame::Whole { batch } => return self.accept(batch, expected).map(Some),
+            Frame::Short if recover_tail => return Ok(None),
+            Frame::Short => return Err(self.corrupt("record runs past the end")),
+            Frame::BadLen(len) => (self.offset, format!("bad record length {len}")),
+            Frame::BadCrc => (self.offset + RECORD_HEADER + self.buf.len() as u64, "checksum mismatch".into()),
+        };
+        if !recover_tail { return Err(self.corrupt(reason)); }
+        self.reader.seek(SeekFrom::Start(tail)).with_context(|| self.path.display())?;
+        let mut rest = self.reader.by_ref().take(self.end - tail);
+        loop {
+            let bytes = rest.fill_buf().with_context(|| self.path.display())?;
+            if bytes.is_empty() { return Ok(None); }
+            if bytes.iter().any(|b| *b != 0) { return Err(self.corrupt(reason)); }
+            let n = bytes.len();
+            rest.consume(n);
+        }
     }
 
     fn accept(&mut self, batch: bool, expected: Option<u64>) -> Result<Patch> {
-        let patch = if batch {
+        let (patch, queued) = if batch {
             let batch = Batch::decode(self.buf.as_slice()).map_err(|e| self.corrupt(e))?;
             let mut patches = batch.patches.into_iter().map(|patch| Patch::try_from(patch).map_err(|e| self.corrupt(e)));
             let first = patches.next().ok_or_else(|| self.corrupt("empty patch batch"))??;
-            self.queued = patches.enumerate().map(|(i, patch)| {
+            let queued = patches.enumerate().map(|(i, patch)| {
                 let patch = patch?;
                 if Some(patch.seq) != first.seq.checked_add(i as u64 + 1) {
                     return Err(self.corrupt("nonconsecutive patch batch"));
                 }
                 Ok(patch)
             }).collect::<Result<_>>()?;
-            first
+            (first, queued)
         } else {
-            proto::decode::<proto::Patch, _>(&self.buf).map_err(|e| self.corrupt(e))?
+            (proto::decode::<proto::Patch, _>(&self.buf).map_err(|e| self.corrupt(e))?, VecDeque::new())
         };
         if let Some(expected) = expected.filter(|seq| *seq != patch.seq) {
-            self.queued.clear();
             return Err(self.corrupt(format!("expected seq {expected}, found {}", patch.seq)));
         }
-        if patch.seq == 0 || patch.seq.checked_add(self.queued.len() as u64 + 1).is_none() {
-            self.queued.clear();
+        if patch.seq == 0 || patch.seq.checked_add(queued.len() as u64 + 1).is_none() {
             return Err(self.corrupt("invalid patch sequence"));
         }
+        self.queued = queued;
         self.record = (self.offset, patch.seq);
         self.offset += RECORD_HEADER + self.buf.len() as u64;
         self.next_seq = patch.seq + 1;
         Ok(patch)
-    }
-
-    fn next_patch(&mut self) -> Result<Option<Patch>> {
-        if let Some(patch) = self.queued.pop_front() {
-            self.next_seq += 1;
-            return Ok(Some(patch));
-        }
-        if self.offset >= self.end { return Ok(None); }
-        match self.read()? {
-            Frame::Whole { batch } => self.accept(batch, Some(self.next_seq)).map(Some),
-            Frame::Short => Err(self.corrupt("record runs past the end")),
-            Frame::BadLen(len) => Err(self.corrupt(format!("bad record length {len}"))),
-            Frame::BadCrc => Err(self.corrupt("checksum mismatch")),
-        }
     }
 
     fn finish_frame(&mut self) -> u64 {
@@ -257,34 +259,7 @@ impl Patches {
     }
 
     fn expect(&mut self, target: u64) -> Result<Patch> {
-        self.next_patch()?.ok_or_else(|| self.corrupt(format!("journal ends before seq {target}")))
-    }
-
-    fn scan(mut self, inner: &mut Inner) -> Result<()> {
-        while self.offset < self.end {
-            let off = self.offset;
-            let (tail_from, reason) = match self.read()? {
-                Frame::Whole { batch } => {
-                    self.accept(batch, Some(self.next_seq))?;
-                    inner.record_frame(self.record, self.offset, self.finish_frame());
-                    continue;
-                }
-                Frame::Short => return Ok(()),
-                Frame::BadLen(len) => (off, format!("bad record length {len}")),
-                Frame::BadCrc => (off + RECORD_HEADER + self.buf.len() as u64, "checksum mismatch".into()),
-            };
-            self.reader.seek(SeekFrom::Start(tail_from)).with_context(|| self.path.display())?;
-            let mut rest = self.reader.by_ref().take(self.end - tail_from);
-            let mut chunk = [0u8; 8192];
-            loop {
-                match rest.read(&mut chunk).with_context(|| self.path.display())? {
-                    0 => return Ok(()),
-                    n if chunk[..n].iter().any(|b| *b != 0) => return Err(self.corrupt(reason)),
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
+        self.next().transpose()?.ok_or_else(|| self.corrupt(format!("journal ends before seq {target}")))
     }
 }
 
@@ -292,7 +267,11 @@ impl Iterator for Patches {
     type Item = Result<Patch>;
 
     fn next(&mut self) -> Option<Result<Patch>> {
-        let next = self.next_patch().transpose();
+        if let Some(patch) = self.queued.pop_front() {
+            self.next_seq += 1;
+            return Some(Ok(patch));
+        }
+        let next = self.frame(Some(self.next_seq), false).transpose();
         if matches!(next, Some(Err(_))) { self.end = self.offset; }
         next
     }
@@ -446,7 +425,7 @@ impl Journal {
         drop(namespace);
         let path = dir.join(JOURNAL_FILE);
         let mut bytes = preamble(MAGIC, VERSION);
-        put(&mut bytes, &header)?;
+        put_frame(&mut bytes, &header, 0)?;
         let mut file = OpenOptions::new().read(true).append(true).create_new(true).open(&path).with_context(|| path.display())?;
         file.write_all(&bytes).with_context(|| path.display())?;
         file.sync_all().with_context(|| path.display())?;
@@ -554,17 +533,18 @@ impl Journal {
         let src = self.live()?;
         let mut dom = src.load_at(at_seq)?;
         let (at_record, cut, copied_seq, partial_frame) = if at_seq == 0 {
-            (None, src.data_start, 0, Vec::new())
+            (None, src.data_start, 0, VecDeque::new())
         } else {
             let mut at = src.reader_before(at_seq)?;
             loop {
                 let first = at.expect(at_seq)?;
                 let last = first.seq + at.queued.len() as u64;
-                if last == at_seq { break (Some(at.record), at.offset, at_seq, Vec::new()); }
+                if last == at_seq { break (Some(at.record), at.offset, at_seq, VecDeque::new()); }
                 if last > at_seq {
                     let before = first.seq - 1;
-                    let prefix = std::iter::once(first).chain(at.queued).take((at_seq - before) as usize).collect();
-                    break (None, at.record.0, before, prefix);
+                    at.queued.truncate((at_seq - first.seq) as usize);
+                    at.queued.push_front(first);
+                    break (None, at.record.0, before, at.queued);
                 }
                 at.finish_frame();
             }
@@ -616,7 +596,21 @@ impl Persist for Arc<Journal> {
     fn append(&mut self, patch: &Patch) -> Result<()> { Journal::append(self, patch) }
     fn append_batch(&mut self, patches: &[Patch]) -> Result<()> { Journal::append_batch(self, patches) }
     fn applied(&mut self, dom: &Dom) {
-        self.inner.locked().automatic_snapshot(&self.session_id, dom);
+        let mut inner = self.inner.locked();
+        let backoff = inner.last_seq < inner.snapshot_retry_at;
+        let Err(error) = inner.snapshot_if_due(dom) else {
+            inner.snapshot_sync_warned = false;
+            return;
+        };
+        let message = if backoff {
+            if std::mem::replace(&mut inner.snapshot_sync_warned, true) { return; }
+            "Session journal sync failed during checkpoint backoff"
+        } else if inner.snapshot_due() {
+            "Session journal checkpoint failed"
+        } else {
+            "Could not prune an old session journal checkpoint"
+        };
+        report_checkpoint_error(&self.session_id, inner.last_seq, message, &error);
     }
 }
 
@@ -664,7 +658,7 @@ impl Inner {
             return fail(Errc::Conflict, format!("patch seq {} doesn't follow seq {}", patch.seq, self.last_seq));
         }
         self.buf.clear();
-        let written = put(&mut self.buf, &proto::Patch::from(patch))
+        let written = put_frame(&mut self.buf, &proto::Patch::from(patch), 0)
             .and_then(|()| Ok(self.file()?.write_all(&self.buf)?));
         if let Err(e) = written {
             self.damaged = truncate_file(&self.path, self.end).is_err();
@@ -736,33 +730,14 @@ impl Inner {
 
     fn snapshot_if_due(&mut self, dom: &Dom) -> Result<()> {
         if !self.snapshot_due() { return Ok(()); }
-        let seq = self.last_seq;
-        if seq < self.snapshot_retry_at {
+        if self.last_seq < self.snapshot_retry_at {
             return self.sync().context("sync the session journal during checkpoint backoff");
         }
         let result = self.write_snapshot(dom);
         if result.is_err() && self.snapshot_due() {
-            self.snapshot_retry_at = seq.saturating_add(SNAPSHOT_RETRY_PATCHES);
+            self.snapshot_retry_at = self.last_seq.saturating_add(SNAPSHOT_RETRY_PATCHES);
         }
         result
-    }
-
-    fn automatic_snapshot(&mut self, session: &str, dom: &Dom) {
-        let seq = self.last_seq;
-        let in_backoff = seq < self.snapshot_retry_at;
-        match self.snapshot_if_due(dom) {
-            Ok(()) => self.snapshot_sync_warned = false,
-            Err(error) if !in_backoff => {
-                let message = if self.snapshot_due() { "Session journal checkpoint failed" }
-                    else { "Could not prune an old session journal checkpoint" };
-                report_checkpoint_error(session, seq, message, &error);
-            }
-            Err(error) if !self.snapshot_sync_warned => {
-                report_checkpoint_error(session, seq, "Session journal sync failed during checkpoint backoff", &error);
-                self.snapshot_sync_warned = true;
-            }
-            Err(_) => {}
-        }
     }
 
     fn write_snapshot(&mut self, dom: &Dom) -> Result<()> {
@@ -857,16 +832,14 @@ fn parent_of(header: &Header, path: &Path) -> Result<Option<Parent>> {
 }
 
 fn recover_at(dir: &Path, options: JournalOptions, sample: (Header, u32, u64, u64)) -> Result<(Header, u64, Inner)> {
-    let path = dir.join(JOURNAL_FILE);
     let (header, version, data_start, file_len) = sample;
     let mut inner = Inner::new(dir, options, data_start);
     inner.version = version;
     let mut latest = None;
     for s in Snapshot::list(dir)? {
-        let mut probe = Patches::new(&path, s.prev_offset, file_len, s.seq)?;
+        let mut probe = Patches::new(&inner.path, s.prev_offset, file_len, s.seq)?;
         if (data_start..file_len).contains(&s.prev_offset)
-            && let Ok(Frame::Whole { batch }) = probe.read()
-            && probe.accept(batch, None).is_ok()
+            && let Ok(Some(_)) = probe.frame(None, false)
             && probe.offset == s.offset && probe.finish_frame() == s.seq
         {
             latest = Some((probe.record, s.offset, s.seq));
@@ -874,7 +847,10 @@ fn recover_at(dir: &Path, options: JournalOptions, sample: (Header, u32, u64, u6
         }
     }
     if let Some((record, end, seq)) = latest { inner.record_frame(record, end, seq); }
-    Patches::new(&path, inner.end, file_len, inner.last_seq + 1)?.scan(&mut inner)?;
+    let mut reader = Patches::new(&inner.path, inner.end, file_len, inner.last_seq + 1)?;
+    while reader.frame(Some(reader.next_seq), true)?.is_some() {
+        inner.record_frame(reader.record, reader.offset, reader.finish_frame());
+    }
     Ok((header, file_len, inner))
 }
 

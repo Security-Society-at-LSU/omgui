@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MSG: NodeId = NodeId(3);
+const OWNER: NodeKey = NodeKey([1; 32]);
 
 fn draft(i: u64) -> Draft {
     match i {
@@ -56,14 +57,17 @@ fn snapshot_path(root: &Path, seq: u64) -> PathBuf {
     root.join("s").join(format!("snap-{seq:020}.loas"))
 }
 
+fn writer_for(journal: Arc<omgui_bus::Journal>, local: NodeKey) -> SessionWriter {
+    SessionWriter::new(WriterConfig {
+        session: journal.session_id().into(), owner: OWNER, local, dom: Dom::new(),
+        persist: Box::new(journal), authorize: Arc::new(TextOnly),
+    })
+}
+
 fn journal_writer(every: u64, initial: u64) -> (tempfile::TempDir, Store, Arc<omgui_bus::Journal>, SessionWriter) {
     let (dir, store, _) = store(every, &[]);
     let journal = Arc::new(store.open("s").unwrap());
-    let owner = NodeKey([1; 32]);
-    let writer = SessionWriter::new(WriterConfig {
-        session: "s".into(), owner, local: owner, dom: Dom::new(),
-        persist: Box::new(journal.clone()), authorize: Arc::new(TextOnly),
-    });
+    let writer = writer_for(journal.clone(), OWNER);
     for i in 0..initial { writer.commit(draft(i)).unwrap(); }
     (dir, store, journal, writer)
 }
@@ -201,10 +205,8 @@ impl Authorize for TextOnly {
 
 #[test]
 fn writers_order_persist_and_publish_patches() {
-    let (tmp, store, _) = store(5, &[]);
-    let (owner, peer, journal) = (NodeKey([1; 32]), NodeKey([2; 32]), Arc::new(store.open("s").unwrap()));
-    let open = |id: &str, local, persist: Box<dyn Persist>| Arc::new(SessionWriter::new(WriterConfig { session: id.into(), owner, local, dom: Dom::new(), persist, authorize: Arc::new(TextOnly) }));
-    let writer = open("s", owner, Box::new(Arc::clone(&journal)));
+    let (tmp, store, journal, writer) = journal_writer(5, 0);
+    let peer = NodeKey([2; 32]);
     let ((_, mut view), (_, mut lagging)) = (writer.subscribe(Policy::coalescing(8)), writer.subscribe(Policy::every_patch(4)));
     let mut committed: Vec<_> = (0..3).map(|i| writer.commit_at(draft(i), 0).unwrap()).collect();
     committed.extend(["a", "b", "c"].map(|text| writer.request(&peer, None, Draft::append(MSG, text), 0).unwrap()));
@@ -219,7 +221,7 @@ fn writers_order_persist_and_publish_patches() {
     };
     assert_eq!(seqs(&mut view), [(1, 1), (2, 2), (3, 3), (4, 6)]);
     assert_eq!(seqs(&mut lagging), [(1, 1), (2, 2), (3, 3), (4, 4), (5, 0)]);
-    let mirror = open("m", peer, Box::new(Arc::new(store.create("m").unwrap())));
+    let mirror = writer_for(Arc::new(store.create("m").unwrap()), peer);
     committed.iter().for_each(|p| mirror.replicate(p.clone()).unwrap());
     assert_eq!(mirror.commit(Draft::append(MSG, "x")).map_err(|e| e.code), Err(Errc::PermissionDenied));
     assert_eq!(mirror.with_dom(Dom::clone), writer.with_dom(Dom::clone));
@@ -302,6 +304,8 @@ async fn failed_batches_leave_pending_projections_and_peer_history_untouched() {
     assert_eq!(changes.recv().await.unwrap(), ["kept", "kept!"]);
     journal.close().unwrap();
     assert_eq!(writer.commit_batch_if_revision(5, [draft(5), draft(6)]).unwrap_err().code, Errc::Closed);
+    assert_eq!(writer.commit(draft(5)).unwrap_err().code, Errc::Closed);
+    assert_eq!(writer.commit(Draft::remove(NodeId(99))).unwrap_err().code, Errc::NotFound);
     assert_eq!(writer.with_dom_and_projection_revision(|dom, seq| (dom.seq(), seq)), (5, 5));
     assert_eq!(store.read("s").unwrap(), writer.with_dom(Dom::clone));
     for seq in [4, 5] {
@@ -354,23 +358,21 @@ fn writing_a_checkpoint_explicitly_bypasses_the_automatic_backoff() {
     let snapshot = |seq| snapshot_path(tmp.path(), seq);
     fs::create_dir(snapshot(4)).unwrap();
     let journal = store.open("s").unwrap();
-    let patches = history(9);
     let mut dom = Dom::new();
-    for patch in &patches[..3] {
-        dom.apply(patch).unwrap();
-        journal.append_applied(patch, &dom).unwrap();
-    }
-    dom.apply(&patches[3]).unwrap();
-    assert!(journal.append_applied(&patches[3], &dom).unwrap_err().message.contains("snap-"));
-    assert_eq!(journal.load().unwrap(), dom, "the returned error did not roll back the append");
-    dom.apply(&patches[4]).unwrap();
-    journal.append_applied(&patches[4], &dom).unwrap();
-    assert!(!snapshot(5).exists());
-    journal.write_snapshot(&dom).unwrap();
-    assert!(snapshot(5).is_file());
-    for patch in &patches[5..] {
-        dom.apply(patch).unwrap();
-        journal.append_applied(patch, &dom).unwrap();
+    for patch in history(9) {
+        dom.apply(&patch).unwrap();
+        let result = journal.append_applied(&patch, &dom);
+        if patch.seq == 4 {
+            assert!(result.unwrap_err().message.contains("snap-"));
+            assert_eq!(journal.load().unwrap(), dom, "the returned error did not roll back the append");
+            continue;
+        }
+        result.unwrap();
+        if patch.seq == 5 {
+            assert!(!snapshot(5).exists());
+            journal.write_snapshot(&dom).unwrap();
+            assert!(snapshot(5).is_file());
+        }
     }
     assert!(snapshot(9).is_file(), "success restores the ordinary checkpoint schedule");
 }

@@ -1,10 +1,11 @@
-use omgui_core::DomEdit;
+use omgui_core::{DomEdit, apply_after};
 use crate::SessionId;
 use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft, Op, Patch, PatchSink, TextUpdate};
 use omgui_core_api::NodeId;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_util_api::time::now_ms;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::watch;
@@ -74,6 +75,11 @@ impl<T: Default> Changes<T> {
     }
 }
 
+enum Publication {
+    Local(Patch),
+    Shared(Arc<Patch>),
+}
+
 struct Inner {
     subs: Vec<(Policy, Publisher<VecDeque<Event>>)>,
     observers: Vec<Observer>,
@@ -99,7 +105,7 @@ impl SessionWriter {
 
     pub fn session(&self) -> &SessionId { &self.session }
     pub fn is_writer(&self) -> bool { self.is_writer }
-    pub fn seq(&self) -> u64 { self.inner.locked().dom.seq() }
+    pub fn seq(&self) -> u64 { self.with_dom(Dom::seq) }
     pub fn with_dom<R>(&self, read: impl FnOnce(&Dom) -> R) -> R { read(&self.inner.locked().dom) }
 
     pub fn with_dom_and_projection_revision<R>(&self, read: impl FnOnce(&Dom, u64) -> R) -> R {
@@ -150,29 +156,28 @@ impl SessionWriter {
     }
 
     pub fn commit_if_revision(&self, revision: u64, draft: Draft) -> Result<Patch> {
-        self.writable(Some(revision))?.commit(draft, omgui_util_api::time::now_ms())
+        self.writable(Some(revision))?.commit(draft, now_ms())
     }
 
     pub fn commit_batch_if_revision(&self, revision: u64, drafts: impl IntoIterator<Item = Draft>) -> Result<()> {
         let mut inner = self.writable(Some(revision))?;
-        let mut dom = inner.dom.clone();
+        let Inner { observers, dom, persist, .. } = &mut *inner;
+        let mut staged = None;
         let result = drafts.into_iter().map(|draft| {
-            let patch = dom.commit(draft, omgui_util_api::time::now_ms())?;
-            inner.observers.retain_mut(|observe| observe(Observation::Stage(&dom, &patch)));
+            let next = staged.get_or_insert_with(|| dom.clone());
+            let patch = next.commit(draft, now_ms())?;
+            observers.retain_mut(|observe| observe(Observation::Stage(next, &patch)));
             Ok(patch)
         }).collect::<Result<Vec<_>>>().and_then(|patches| {
-            if !patches.is_empty() {
-                inner.persist.append_batch(&patches).context("journal batch write")?;
-                inner.persist.applied(&dom);
-                inner.dom = dom;
+            if let Some(next) = staged {
+                persist.append_batch(&patches).context("journal batch write")?;
+                persist.applied(&next);
+                *dom = next;
             }
             Ok(patches)
         });
-        let committed = result.as_deref().unwrap_or_default();
-        let Inner { observers, dom, .. } = &mut *inner;
-        observers.retain_mut(|observe| observe(Observation::Finish(dom, committed)));
-        let patches = result?;
-        for patch in patches { inner.publish(patch); }
+        observers.retain_mut(|observe| observe(Observation::Finish(dom, result.as_deref().unwrap_or_default())));
+        for patch in result? { inner.publish(patch); }
         Ok(())
     }
 
@@ -209,17 +214,15 @@ impl Inner {
         if self.closed { return; }
         self.observers.retain_mut(|observe| observe(Observation::Prune));
         let mut staged = Vec::new();
+        let event = move |dom: &Dom, patch: &Patch| project(dom, patch).map(|e| (patch.seq, e));
         self.observers.push(Box::new(move |observation| {
             if !active() { return false; }
             match observation {
                 Observation::Prune => {}
                 Observation::Single(dom, patch) => {
-                    let mut event = project(dom, patch).map(|event| (patch.seq, event));
-                    apply(dom, std::slice::from_ref(patch), event.as_mut_slice());
+                    apply(dom, std::slice::from_ref(patch), event(dom, patch).as_mut_slice());
                 }
-                Observation::Stage(dom, patch) => {
-                    if let Some(event) = project(dom, patch) { staged.push((patch.seq, event)); }
-                }
+                Observation::Stage(dom, patch) => staged.extend(event(dom, patch)),
                 Observation::Finish(_, []) => staged = Vec::new(),
                 Observation::Finish(dom, patches) => apply(dom, patches, &mut std::mem::take(&mut staged)),
             }
@@ -228,26 +231,27 @@ impl Inner {
     }
 
     fn commit(&mut self, draft: Draft, ts: i64) -> Result<Patch> {
-        self.write(self.dom.prepare(draft, ts))
+        Ok(match self.write(self.dom.prepare(draft, ts))? {
+            Publication::Local(patch) => patch,
+            Publication::Shared(patch) => Arc::unwrap_or_clone(patch),
+        })
     }
 
-    fn write(&mut self, patch: Patch) -> Result<Patch> {
-        self.dom.check(&patch)?;
-        self.persist.append(&patch).context("journal write")?;
-        self.dom.apply(&patch)?;
+    fn write(&mut self, patch: Patch) -> Result<Publication> {
+        apply_after(&mut self.dom, &patch, || self.persist.append(&patch).context("journal write"))?;
         self.persist.applied(&self.dom);
         self.observers.retain_mut(|observe| observe(Observation::Single(&self.dom, &patch)));
         Ok(self.publish(patch))
     }
 
-    fn publish(&mut self, patch: Patch) -> Patch {
+    fn publish(&mut self, patch: Patch) -> Publication {
         if !self.projection_neutral.is_some_and(|is_neutral| is_neutral(&patch)) {
             self.projection_revision = patch.seq;
         }
-        if self.subs.is_empty() { return patch; }
-        let shared = Arc::new(patch);
-        self.subs.retain(|(policy, tx)| enqueue(tx, *policy, &shared));
-        Arc::unwrap_or_clone(shared)
+        if self.subs.is_empty() { return Publication::Local(patch); }
+        let patch = Arc::new(patch);
+        self.subs.retain(|(policy, tx)| enqueue(tx, *policy, &patch));
+        Publication::Shared(patch)
     }
 }
 
@@ -259,7 +263,9 @@ impl PatchSink for SessionWriter {
     fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
         let mut inner = self.writable(None)?;
         let Some(draft) = omgui_core::sink::text_draft(update, &inner.dom, node)? else { return Ok(None) };
-        Ok(Some(inner.commit(draft, ts)?.seq))
+        let patch = inner.dom.prepare(draft, ts);
+        inner.write(patch)?;
+        Ok(Some(inner.dom.seq()))
     }
 }
 
@@ -294,14 +300,8 @@ fn enqueue(tx: &Publisher<VecDeque<Event>>, policy: Policy, patch: &Arc<Patch>) 
     let mut active = false;
     tx.send_if_modified(|state| {
         let Some(items) = pending(state) else { return false };
-        if policy.coalesce_appends
-            && let Op::Append { text } = &patch.op
-            && let Some(last) = items.back_mut()
-            && coalesce(last, patch, text)
-        {
-            active = true;
-            return false;
-        }
+        active = policy.coalesce_appends && items.back_mut().is_some_and(|last| coalesce(last, patch));
+        if active { return false; }
         active = items.len() < policy.capacity;
         items.push_back(if active { Event::Patch(Arc::clone(patch)) } else { Event::Lagged { resync_from: patch.seq } });
         items.len() == 1
@@ -309,7 +309,8 @@ fn enqueue(tx: &Publisher<VecDeque<Event>>, policy: Policy, patch: &Arc<Patch>) 
     active
 }
 
-fn coalesce(last: &mut Event, patch: &Patch, text: &str) -> bool {
+fn coalesce(last: &mut Event, patch: &Patch) -> bool {
+    let Op::Append { text } = &patch.op else { return false };
     let (node, seq, ts) = (patch.node, patch.seq, patch.ts);
     match last {
         Event::Patch(prev) if prev.node == node && prev.seq + 1 == seq => {
