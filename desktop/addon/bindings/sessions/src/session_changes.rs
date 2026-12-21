@@ -114,6 +114,7 @@ enum Change {
     Resync,
 }
 
+#[derive(Default)]
 struct Replay {
     seq: u64,
     changes: VecDeque<Change>,
@@ -122,31 +123,29 @@ struct Replay {
 }
 
 impl Replay {
-    fn publish(&mut self, changes: impl IntoIterator<Item = Change>, wake: &watch::Sender<()>) {
+    fn publish(&mut self, changes: impl IntoIterator<Item = Change>) -> bool {
         let previous = self.seq;
         for change in changes {
             if self.changes.len() == REPLAY_LIMIT { self.changes.pop_front(); }
             self.changes.push_back(change);
             self.seq += 1;
         }
-        if self.seq != previous { wake.send_replace(()); }
+        self.seq != previous
     }
 }
 
 struct Feed {
     epoch: String,
-    replay: Mutex<Replay>,
+    replay: watch::Sender<Replay>,
     streams: Mutex<VecDeque<Stream>>,
-    wake: watch::Sender<()>,
 }
 
 impl Feed {
     fn new() -> Self {
         Self {
             epoch: omgui_id::random_hex(12),
-            replay: Mutex::new(Replay { seq: 0, changes: VecDeque::new(), error: None, closed: false }),
+            replay: watch::channel(Replay::default()).0,
             streams: Mutex::new(VecDeque::new()),
-            wake: watch::channel(()).0,
         }
     }
 
@@ -180,34 +179,38 @@ impl Feed {
     }
 
     fn publish(&self, changes: impl IntoIterator<Item = Change>) {
-        self.replay.locked().publish(changes, &self.wake);
+        self.replay.send_if_modified(|replay| replay.publish(changes));
     }
 
     fn fail(&self, error: String) {
-        self.replay.locked().error = Some(error);
-        self.wake.send_replace(());
+        self.replay.send_modify(|replay| replay.error = Some(error));
     }
 
     fn close(&self) {
-        self.replay.locked().closed = true;
-        self.wake.send_replace(());
+        self.replay.send_modify(|replay| replay.closed = true);
     }
 
     fn reconcile(&self, changes: impl IntoIterator<Item = Change>) {
-        let mut replay = self.replay.locked();
-        if replay.closed { return; }
-        if replay.error.take().is_some() {
-            replay.publish([Change::Resync], &self.wake);
-        } else {
-            replay.publish(changes, &self.wake);
-        }
+        self.replay.send_if_modified(|replay| {
+            if replay.closed { return false; }
+            if replay.error.take().is_some() { replay.publish([Change::Resync]) } else { replay.publish(changes) }
+        });
     }
 
-    fn reply(&self, after: Option<u64>, timed_out: bool) -> Result<Option<String>> {
-        let replay = self.replay.locked();
+    async fn watch(&self, cursor: Option<&str>, wait: Duration) -> Result<String> {
+        let after = cursor.and_then(|cursor| {
+            let (epoch, seq) = cursor.split_once(':')?;
+            if epoch != self.epoch { return None; }
+            seq.parse().ok()
+        });
+        let mut reader = self.replay.subscribe();
+        let ready = reader.wait_for(|r| r.closed || r.error.is_some() || after != Some(r.seq));
+        let replay = match timeout(wait, ready).await {
+            Ok(Ok(replay)) => replay,
+            _ => self.replay.borrow(),
+        };
         if replay.closed { return Err(Error::from_reason("The desktop workspace has shut down")); }
         if let Some(error) = &replay.error { return Err(Error::from_reason(error.clone())); }
-        if after == Some(replay.seq) && !timed_out { return Ok(None); }
         let oldest = replay.seq - replay.changes.len() as u64;
         let mut batch = Batch {
             cursor: format!("{}:{}", self.epoch, replay.seq),
@@ -241,33 +244,7 @@ impl Feed {
                 }
             }
         }
-        serde_json::to_string(&batch).map(Some).operation("Serialize session changes")
-    }
-
-    async fn watch(&self, cursor: Option<&str>, wait: Duration) -> Result<String> {
-        let after = cursor.and_then(|cursor| {
-            let (epoch, seq) = cursor.split_once(':')?;
-            if epoch != self.epoch { return None; }
-            seq.parse().ok()
-        });
-        let mut wake = self.wake.subscribe();
-        let receive = async {
-            loop {
-                if let Some(batch) = self.reply(after, false)? { return Ok(batch); }
-                wake.changed().await.expect("feed owns the sender");
-            }
-        };
-        match timeout(wait, receive).await {
-            Ok(reply) => reply,
-            Err(_) => Ok(self.reply(after, true)?.expect("timeout always returns a batch")),
-        }
-    }
-}
-
-async fn next_event(app: &mut Option<broadcast::Receiver<AppEvent>>) -> std::result::Result<AppEvent, broadcast::error::RecvError> {
-    match app {
-        Some(receiver) => receiver.recv().await,
-        None => pending().await,
+        serde_json::to_string(&batch).operation("Serialize session changes")
     }
 }
 
@@ -278,66 +255,60 @@ fn diff<'a, F: PartialEq>(before: &'a HashMap<String, F>, after: &'a HashMap<Str
     touched.chain(removed)
 }
 
-async fn observe(root: PathBuf, feed: Arc<Feed>, mut attach: oneshot::Receiver<broadcast::Receiver<AppEvent>>) {
-    let root: Arc<Path> = root.into();
-    let scan = || {
-        let root = Arc::clone(&root);
-        tokio::task::spawn_blocking(move || Store::fingerprints(&root))
-    };
-    let mut timer = interval_at(Instant::now() + SCAN_INTERVAL, SCAN_INTERVAL);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut scan_task = scan();
-    let mut scanning = true;
-    let mut fingerprints = None;
-    let mut app = None;
-    let mut observed = HashMap::new();
-    let mut attaching = true;
-    loop {
-        tokio::select! {
-            receiver = &mut attach, if attaching => {
-                attaching = false;
-                app = receiver.ok();
-            }
-            event = next_event(&mut app) => match event {
-                Ok(AppEvent::Journal { session, seq }) => {
-                    feed.journal(&session, observed.get(&session).copied(), seq);
-                    observed.insert(session, seq);
-                }
-                Ok(AppEvent::Bound { session } | AppEvent::Unbound { session } | AppEvent::Closed { session }) => {
-                    observed.remove(&session);
-                    feed.binding_changed(session);
-                }
-                Ok(AppEvent::Problem { .. }) => {}
-                Err(error) => {
-                    if error == broadcast::error::RecvError::Closed { app = None; }
-                    observed.clear();
-                    feed.streams.locked().clear();
-                    feed.publish([Change::Resync]);
-                }
-            },
-            _ = timer.tick(), if !scanning => {
-                scan_task = scan();
-                scanning = true;
-            }
-            result = &mut scan_task, if scanning => {
-                scanning = false;
-                match result {
-                    Ok(Ok(current)) => {
-                        if let Some(before) = &fingerprints {
-                            let selected = feed.streams.locked();
-                            feed.reconcile(diff(before, &current).filter(|change| {
-                                !matches!(change, Change::Touched(id) if selected.iter().any(|s| s.session == *id))
-                            }));
-                        } else {
-                            feed.reconcile([Change::Resync]);
-                        }
-                        fingerprints = Some(current);
+async fn observe(root: PathBuf, feed: Arc<Feed>, attach: oneshot::Receiver<broadcast::Receiver<AppEvent>>) {
+    let events = async {
+        if let Ok(mut app) = attach.await {
+            let mut observed = HashMap::new();
+            loop {
+                match app.recv().await {
+                    Ok(AppEvent::Journal { session, seq }) => {
+                        feed.journal(&session, observed.get(&session).copied(), seq);
+                        observed.insert(session, seq);
                     }
-                    Ok(Err(error)) => feed.fail(format!("Scan session changes: {error}")),
-                    Err(error) => feed.fail(format!("Run session change scan: {error}")),
+                    Ok(AppEvent::Bound { session } | AppEvent::Unbound { session } | AppEvent::Closed { session }) => {
+                        observed.remove(&session);
+                        feed.binding_changed(session);
+                    }
+                    Ok(AppEvent::Problem { .. }) => {}
+                    Err(error) => {
+                        observed.clear();
+                        feed.streams.locked().clear();
+                        feed.publish([Change::Resync]);
+                        if error == broadcast::error::RecvError::Closed { break; }
+                    }
                 }
             }
         }
+        pending::<()>().await
+    };
+    let scans = async {
+        let root: Arc<Path> = root.into();
+        let mut timer = interval_at(Instant::now() + SCAN_INTERVAL, SCAN_INTERVAL);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut fingerprints = None;
+        loop {
+            let dir = Arc::clone(&root);
+            match tokio::task::spawn_blocking(move || Store::fingerprints(&dir)).await {
+                Ok(Ok(current)) => {
+                    if let Some(before) = &fingerprints {
+                        let selected = feed.streams.locked();
+                        feed.reconcile(diff(before, &current).filter(|change| {
+                            !matches!(change, Change::Touched(id) if selected.iter().any(|s| s.session == *id))
+                        }));
+                    } else {
+                        feed.reconcile([Change::Resync]);
+                    }
+                    fingerprints = Some(current);
+                }
+                Ok(Err(error)) => feed.fail(format!("Scan session changes: {error}")),
+                Err(error) => feed.fail(format!("Run session change scan: {error}")),
+            }
+            timer.tick().await;
+        }
+    };
+    tokio::select! {
+        _ = events => {}
+        _ = scans => {}
     }
 }
 

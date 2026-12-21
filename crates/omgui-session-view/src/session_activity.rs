@@ -4,7 +4,7 @@ use omgui_core_api::NodeId;
 use omgui_core_api::schema::native_attr::OMP_FULL_OUTPUT;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const TITLE_CHARS: usize = 240;
 const PREVIEW_CHARS: usize = 200;
@@ -339,6 +339,19 @@ pub fn agent_activity_text(job: &Node, details: Option<&RunDetails>) -> Option<S
 pub fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
     let id = NodeId(node.int_attr(attr::CALL)?.try_into().ok()?);
     dom.get(id).filter(|call| call.kind == ElementKind::Call)
+}
+
+#[derive(Default)]
+pub struct LegacyShells<'a>(HashMap<NodeId, HashSet<&'a str>>);
+
+impl<'a> LegacyShells<'a> {
+    pub fn mirrors_call(&mut self, dom: &'a Dom, job: &Node) -> bool {
+        let Some(id) = job.str_attr(attr::ID) else { return false };
+        if dom.root().and_then(|root| root.str_attr(attr::HARNESS)) != Some("omp") { return false; }
+        self.0.entry(job.parent).or_insert_with(|| {
+            dom.children_of_kind(job.parent, ElementKind::Call).filter_map(|call| call.str_attr(attr::CALL_ID)).collect()
+        }).contains(id)
+    }
 }
 
 #[derive(Default)]

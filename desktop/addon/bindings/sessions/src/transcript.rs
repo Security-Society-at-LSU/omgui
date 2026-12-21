@@ -15,38 +15,70 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value};
 
 use crate::{sent_files, sent_images};
-use omgui_session_view::session_activity::{clip_text, linked_call as explicit_call};
+use omgui_session_view::session_activity::{LegacyShells, clip_text, linked_call as explicit_call};
 
 pub fn project(dom: &Dom) -> Value {
-    project_transcript(dom, false)
+    project_transcript(dom, View::Transcript)
 }
 
 pub(crate) fn project_local_chat(dom: &Dom) -> Value {
-    project_transcript(dom, true)
+    project_transcript(dom, View::LocalChat)
 }
 
-fn project_transcript(dom: &Dom, include_compactions: bool) -> Value {
+pub fn preview(dom: &Dom) -> Value {
+    project_transcript(dom, View::Preview)
+}
+
+#[derive(PartialEq, Eq)]
+enum View { Transcript, LocalChat, Preview }
+
+fn project_transcript(dom: &Dom, view: View) -> Value {
     let root = dom.root();
+    let latest_turn = crate::latest_turn(dom);
     let approvals = collect_approvals(dom);
-    let mut latest_turn = None;
+    let mut shells = LegacyShells::default();
+    let mut decisions = Vec::new();
+    let mut messages = Vec::new();
+    let (mut turn, mut trailing) = (Vec::new(), Vec::new());
+    let mut last = 0;
     let mut working = false;
     let mut current_activity = None;
-    for node in root.into_iter().flat_map(|root| dom.children(root.id)) {
-        if node.kind == ElementKind::Turn {
-            latest_turn = Some(node);
-        }
-        if node.is_open_turn() {
-            working = true;
-            for child in dom.children(node.id) {
-                consider_activity(dom, &approvals, &mut current_activity, child);
+    for child in root.into_iter().flat_map(|root| dom.children(root.id)) {
+        let is_turn = child.kind == ElementKind::Turn;
+        if is_turn { merge_turn(&mut messages, &mut turn, &mut trailing); }
+        let active = view != View::Preview && match child.kind {
+            ElementKind::Turn => child.is_open_turn(),
+            ElementKind::Job => is_shell(child) && child.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str()),
+            ElementKind::Message => is_omp_retry(child),
+            _ => false,
+        };
+        working |= active;
+        let activity_parent = if is_turn { child.id } else { child.parent };
+        for node in dom.descendants(child.id) {
+            if active && node.parent == activity_parent {
+                consider_activity(dom, &approvals, &mut current_activity, node);
             }
-        } else if node.kind == ElementKind::Job && is_shell(node) && node.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str())
-            || node.kind == ElementKind::Message && is_omp_retry(node)
-        {
-            working = true;
-            consider_activity(dom, &approvals, &mut current_activity, node);
+            let row = match node.kind {
+                ElementKind::Decision if view != View::Preview => {
+                    decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id)));
+                    continue;
+                }
+                ElementKind::Message => project_message(node),
+                ElementKind::Call => Some(project_call(dom, &approvals, node)),
+                ElementKind::Compaction if view == View::LocalChat && !node.text.trim().is_empty() =>
+                    Some(row(node, "system", format!("Context compacted\n\n{}", node.text))),
+                ElementKind::Job if !mirrors_shell_call(dom, node, &mut shells) => Some(project_job(node)),
+                ElementKind::Ext => project_notice(node),
+                _ => None,
+            };
+            let Some(row) = row else { continue };
+            last = last.max(node.created);
+            let at = if node.created > 0 { node.created } else { last };
+            if is_turn { turn.push((at, row)); } else if turn.is_empty() { messages.push(row); } else { trailing.push((at, row)); }
         }
     }
+    merge_turn(&mut messages, &mut turn, &mut trailing);
+    if view == View::Preview { return tail_lines(messages, PREVIEW_LINES); }
     let status = match latest_turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse) {
         Some(TurnStatus::Running) => "Running",
         Some(TurnStatus::Waiting) => "Waiting",
@@ -55,14 +87,6 @@ fn project_transcript(dom: &Dom, include_compactions: bool) -> Value {
         Some(TurnStatus::Error) => "Error",
         _ => root.and_then(|root| root.str_attr(attr::STATUS)).unwrap_or_default().trim(),
     };
-    let mut decisions = Vec::new();
-    let messages = project_rows(dom, |node| {
-        if node.kind == ElementKind::Decision {
-            decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id)));
-            return None;
-        }
-        project_node(dom, &approvals, node, include_compactions)
-    });
     let mut view = Map::from_iter([
         ("messages".into(), Value::Array(messages)),
         ("status".into(), Value::String(status.to_owned())),
@@ -92,11 +116,6 @@ fn project_transcript(dom: &Dom, include_compactions: bool) -> Value {
 }
 
 const PREVIEW_LINES: usize = 5;
-
-pub fn preview(dom: &Dom) -> Value {
-    let approvals = collect_approvals(dom);
-    tail_lines(project_rows(dom, |node| project_node(dom, &approvals, node, false)), PREVIEW_LINES)
-}
 
 fn tail_lines(messages: Vec<Value>, mut remaining: usize) -> Value {
     let mut rows = Vec::new();
@@ -295,25 +314,6 @@ fn consider_activity<'a>(dom: &Dom, approvals: &ApprovalLookup<'_>, current: &mu
     }
 }
 
-fn project_rows(dom: &Dom, mut project: impl FnMut(&Node) -> Option<Value>) -> Vec<Value> {
-    let Some(root) = dom.root() else { return Vec::new() };
-    let mut messages = Vec::new();
-    let (mut turn, mut trailing) = (Vec::new(), Vec::new());
-    let mut last = 0;
-    for child in dom.children(root.id) {
-        let is_turn = child.kind == ElementKind::Turn;
-        if is_turn { merge_turn(&mut messages, &mut turn, &mut trailing); }
-        for node in dom.descendants(child.id) {
-            let Some(row) = project(node) else { continue };
-            last = last.max(node.created);
-            let at = if node.created > 0 { node.created } else { last };
-            if is_turn { turn.push((at, row)); } else if turn.is_empty() { messages.push(row); } else { trailing.push((at, row)); }
-        }
-    }
-    merge_turn(&mut messages, &mut turn, &mut trailing);
-    messages
-}
-
 fn merge_turn(messages: &mut Vec<Value>, turn: &mut Vec<(i64, Value)>, trailing: &mut Vec<(i64, Value)>) {
     let mut trailing = trailing.drain(..).peekable();
     for (at, row) in turn.drain(..) {
@@ -321,18 +321,6 @@ fn merge_turn(messages: &mut Vec<Value>, turn: &mut Vec<(i64, Value)>, trailing:
         messages.push(row);
     }
     messages.extend(trailing.map(|(_, row)| row));
-}
-
-fn project_node(dom: &Dom, approvals: &ApprovalLookup<'_>, node: &Node, include_compactions: bool) -> Option<Value> {
-    match node.kind {
-        ElementKind::Message => project_message(node),
-        ElementKind::Call => Some(project_call(dom, approvals, node)),
-        ElementKind::Compaction if include_compactions && !node.text.trim().is_empty() =>
-            Some(row(node, "system", format!("Context compacted\n\n{}", node.text))),
-        ElementKind::Job if !mirrors_shell_call(dom, node) => Some(project_job(node)),
-        ElementKind::Ext => project_notice(node),
-        _ => None,
-    }
 }
 
 fn project_message(node: &Node) -> Option<Value> {
@@ -671,12 +659,10 @@ fn project_call(dom: &Dom, approvals: &ApprovalLookup<'_>, call: &Node) -> Value
 
 fn is_shell(node: &Node) -> bool { node.str_attr(attr::KIND).and_then(JobKind::parse) == Some(JobKind::Shell) }
 
-fn mirrors_shell_call(dom: &Dom, job: &Node) -> bool {
+fn mirrors_shell_call<'a>(dom: &'a Dom, job: &Node, shells: &mut LegacyShells<'a>) -> bool {
     if !is_shell(job) { return false }
     if job.int_attr(attr::CALL).is_some() { return explicit_call(dom, job).is_some(); }
-    if dom.get(job.parent).is_some_and(|parent| parent.kind == ElementKind::Call) { return true }
-    if dom.root().and_then(|root| root.str_attr(attr::HARNESS)) != Some("omp") { return false }
-    job.str_attr(attr::ID).is_some_and(|id| dom.children_of_kind(job.parent, ElementKind::Call).any(|call| call.str_attr(attr::CALL_ID) == Some(id)))
+    dom.get(job.parent).is_some_and(|parent| parent.kind == ElementKind::Call) || shells.mirrors_call(dom, job)
 }
 
 fn project_job(job: &Node) -> Value {
@@ -742,6 +728,12 @@ mod tests {
         (sink, root)
     }
 
+    fn turn_fixture(harness: &str, status: TurnStatus) -> (MemorySink, NodeId, NodeId) {
+        let (sink, root) = session_fixture(harness);
+        let turn = DomWriter::new(&sink).at(1).insert(root, ElementKind::Turn, [(attr::STATUS, status)], "").unwrap();
+        (sink, root, turn)
+    }
+
     #[test]
     fn distinguishes_irc_by_source_not_by_message_text() {
         let (sink, root) = session_fixture("omp");
@@ -776,10 +768,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_shell_links_match_only_sibling_omp_calls() {
+        for harness in ["omp", "omp2"] {
+            let (sink, root, turn) = turn_fixture(harness, TurnStatus::Done);
+            let w = DomWriter::new(&sink).at(1);
+            w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::CALL_ID, "cmd")], "").unwrap();
+            let job = |parent| w.insert(parent, ElementKind::Job, [(attr::KIND, "shell"), (attr::ID, "cmd")], "out").unwrap();
+            let first = job(turn);
+            let next = job(w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "").unwrap());
+            let view = sink.with_dom(project);
+            let rows = view["messages"].as_array().unwrap();
+            assert_eq!(rows.iter().any(|row| row["id"] == first.to_string()), harness != "omp");
+            assert_eq!(rows.last().unwrap()["id"], next.to_string());
+            assert_eq!(rows[0]["activity"]["preview"]["output"].as_str(), (harness == "omp").then_some("out"));
+        }
+    }
+
+    #[test]
     fn exposes_reported_harness_failures_but_not_unrelated_extensions() {
-        let (sink, root) = session_fixture("codex");
+        let (sink, _, turn) = turn_fixture("codex", TurnStatus::Error);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Error)], "").unwrap();
         let failure = w.ext(turn, "codex", "error", "Quota exceeded; try again tomorrow").unwrap();
         w.ext(turn, "codex", "debug", "private frame").unwrap();
         w.ext(turn, "codex", "error", "  ").unwrap();
@@ -810,9 +818,8 @@ mod tests {
 
     #[test]
     fn projects_journal_order_and_in_place_stream_updates() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, root, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "Check the result").unwrap();
         let thought = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant"), (attr::KIND, "thinking")], "I should inspect it.").unwrap();
         let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "error")], "").unwrap();
@@ -855,9 +862,8 @@ mod tests {
 
     #[test]
     fn activity_summary_uses_journal_status_and_timing_not_payload_text() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         let read = w.insert(turn, ElementKind::Call, [(attr::TOOL, "read")], "").unwrap();
         w.set(read, attr::STARTED, 20i64).unwrap();
         w.set(read, attr::STATUS, CallStatus::Running).unwrap();
@@ -880,9 +886,8 @@ mod tests {
 
     #[test]
     fn omp_task_batch_labels_the_call_and_keeps_same_type_jobs_separate() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, _, turn) = turn_fixture("omp", TurnStatus::Done);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "").unwrap();
         let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, Attr::from("task")), (attr::STATUS, CallStatus::Done.into())], "").unwrap();
         let input = r#"{"agent":"builder","tasks":[{"id":"build-a","task":"Build A"},{"id":"build-b","task":"Build B"}]}"#;
         w.insert(call, ElementKind::Input, [(attr::FORMAT, "json")], input).unwrap();
@@ -1112,9 +1117,8 @@ mod tests {
 
     #[test]
     fn latest_linked_approval_and_not_tool_text_determines_which_call_was_denied() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         let make_call = || {
             let call = w.insert(turn, ElementKind::Call, [
                 (attr::TOOL, Attr::from("bash")), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, 20i64.into()),
@@ -1184,9 +1188,8 @@ mod tests {
 
     #[test]
     fn omp2_cancelled_command_without_start_time_keeps_recorded_output() {
-        let (sink, session) = session_fixture("omp2");
+        let (sink, _, turn) = turn_fixture("omp2", TurnStatus::Cancelled);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(session, ElementKind::Turn, [(attr::STATUS, TurnStatus::Cancelled)], "").unwrap();
         let call = w.insert(turn, ElementKind::Call, [
             (attr::TOOL, Attr::from("bash")), (attr::STATUS, CallStatus::Cancelled.into()),
         ], "").unwrap();
@@ -1299,9 +1302,8 @@ mod tests {
 
     #[test]
     fn projects_current_todos_in_dom_order() {
-        let (sink, root) = session_fixture("claude-code");
+        let (sink, root, turn) = turn_fixture("claude-code", TurnStatus::Done);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "").unwrap();
         w.insert(turn, ElementKind::Todo, [(attr::STATE, TodoState::Done)], "Historical todo").unwrap();
         w.insert(root, ElementKind::Todo, [(attr::ORIGIN, "app")], "Application plan").unwrap();
         assert!(sink.with_dom(project).get("todos").is_none());
@@ -1335,9 +1337,8 @@ mod tests {
 
     #[test]
     fn composer_activity_tracks_active_turn_signals_without_reusing_history() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, root, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "Retrying in 5s").unwrap();
         let thought = w.insert(turn, ElementKind::Message, [
             (attr::ROLE, Attr::from(Role::Assistant)), (attr::KIND, "thinking".into()), (attr::STATUS, MessageStatus::Streaming.into()),
@@ -1388,9 +1389,8 @@ mod tests {
 
     #[test]
     fn historical_images_keep_their_labels_without_exposing_paths() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, _, turn) = turn_fixture("omp", TurnStatus::Done);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Done)], "").unwrap();
         let legacy = omgui_harness_api::Prompt {
             editor_files: DraftAttachments { images: [(7, "/private/image.png".into())].into(), ..Default::default() },
             ..Default::default()
@@ -1475,9 +1475,8 @@ mod tests {
 
     #[test]
     fn preview_carries_only_the_tail_of_a_journal() {
-        let (sink, root) = session_fixture("omp");
+        let (sink, _, turn) = turn_fixture("omp", TurnStatus::Running);
         let w = DomWriter::new(&sink).at(1);
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
         let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, Role::User)], "earlier line\n".repeat(200)).unwrap();
         let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "bash"), (attr::STATUS, "error")], "").unwrap();
         w.insert(call, ElementKind::Input, [(attr::FORMAT, "text")], "inspect").unwrap();

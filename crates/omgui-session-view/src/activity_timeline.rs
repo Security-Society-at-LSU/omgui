@@ -1,4 +1,4 @@
-use crate::session_activity::{attr_of, linked_call};
+use crate::session_activity::{LegacyShells, attr_of, linked_call};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -260,13 +260,13 @@ struct Projection<'a> {
     dom: &'a Dom,
     harness: &'a str,
     groups: HashMap<NodeId, HashMap<&'a str, NodeId>>,
-    legacy_shells: HashMap<NodeId, HashSet<&'a str>>,
+    legacy_shells: LegacyShells<'a>,
 }
 
 impl<'a> Projection<'a> {
     fn new(dom: &'a Dom) -> Self {
         let harness = dom.root().filter(|node| node.kind == E::Session).and_then(|node| node.str_attr(attr::HARNESS)).unwrap_or_default();
-        Self { dom, harness, groups: HashMap::new(), legacy_shells: HashMap::new() }
+        Self { dom, harness, groups: HashMap::new(), legacy_shells: LegacyShells::default() }
     }
 
     fn usage_group(&mut self, node: &Node) -> Option<String> {
@@ -286,10 +286,7 @@ impl<'a> Projection<'a> {
     fn mirrors_shell(&mut self, node: &Node) -> bool {
         if node.str_attr(attr::KIND) != Some(JobKind::Shell.as_str()) { return false; }
         if node.attr(attr::CALL).is_some() { return linked_call(self.dom, node).is_some_and(|call| call.id.0 != 0); }
-        let Some(native) = node.str_attr(attr::ID).filter(|_| self.harness == "omp") else { return false; };
-        self.legacy_shells.entry(node.parent).or_insert_with(|| {
-            self.dom.children_of_kind(node.parent, E::Call).filter_map(|call| call.str_attr(attr::CALL_ID)).collect()
-        }).contains(native)
+        self.harness == "omp" && self.legacy_shells.mirrors_call(self.dom, node)
     }
 
     fn row(&mut self, node: &'a Node) -> Option<ActivityRow> {
