@@ -88,31 +88,30 @@ async fn probe_flights_share_failed_probes_and_retry_after_completion() {
     check_shared_probe(Err("bad flag")).await;
 }
 
+async fn counted<T>(calls: &AtomicUsize, gate: Option<&Notify>, result: T) -> T {
+    calls.fetch_add(1, Ordering::SeqCst);
+    if let Some(gate) = gate { gate.notified().await; }
+    result
+}
+
+fn park<F: Future>(future: F) -> std::pin::Pin<Box<F>> {
+    use futures::FutureExt;
+    let mut future = Box::pin(future);
+    assert!(future.as_mut().now_or_never().is_none());
+    future
+}
+
 async fn check_shared_probe(outcome: Result<u32, &'static str>) {
     let flights = ProbeFlights::default();
     let calls = AtomicUsize::new(0);
     let gate = Notify::new();
-    let leader = flights.run("same", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        gate.notified().await;
-        outcome
-    });
-    tokio::pin!(leader);
-    assert!(futures::poll!(leader.as_mut()).is_pending());
-    let follower = flights.run("same", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        Ok(99)
-    });
-    tokio::pin!(follower);
-    assert!(futures::poll!(follower.as_mut()).is_pending());
+    let leader = park(flights.run("same", counted(&calls, Some(&gate), outcome)));
+    let follower = park(flights.run("same", counted(&calls, None, Ok(99))));
     assert_eq!(calls.load(Ordering::SeqCst), 1, "only the leader polls its probe future");
     gate.notify_one();
-    assert_eq!(tokio::join!(leader.as_mut(), follower.as_mut()), (outcome, outcome));
+    assert_eq!(tokio::join!(leader, follower), (outcome, outcome));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let refreshed = flights.run("same", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        Ok(11)
-    }).await;
+    let refreshed = flights.run("same", counted(&calls, None, Ok(11))).await;
     assert_eq!(refreshed, Ok(11));
     assert_eq!(calls.load(Ordering::SeqCst), 2, "completed results are not cached");
 }
@@ -122,50 +121,27 @@ async fn probe_flights_keep_different_keys_independent() {
     let flights = ProbeFlights::<&str, u32>::default();
     let calls = AtomicUsize::new(0);
     let (first_gate, second_gate) = (Notify::new(), Notify::new());
-    let first = flights.run("first", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        first_gate.notified().await;
-        1
-    });
-    let second = flights.run("second", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        second_gate.notified().await;
-        2
-    });
-    tokio::pin!(first, second);
-    assert!(futures::poll!(first.as_mut()).is_pending());
-    assert!(futures::poll!(second.as_mut()).is_pending());
+    let first = park(flights.run("first", counted(&calls, Some(&first_gate), 1)));
+    let second = park(flights.run("second", counted(&calls, Some(&second_gate), 2)));
     assert_eq!(calls.load(Ordering::SeqCst), 2, "different keys elect separate leaders");
     first_gate.notify_one();
     second_gate.notify_one();
-    let (first, second) = tokio::join!(first.as_mut(), second.as_mut());
-    assert_eq!((first, second), (1, 2));
+    assert_eq!(tokio::join!(first, second), (1, 2));
 }
 
 #[tokio::test]
 async fn probe_flights_cancellation_releases_key_and_follower_retries() {
     let flights = ProbeFlights::<&str, u32>::default();
     let calls = AtomicUsize::new(0);
-    let mut leader = Box::pin(flights.run("key", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        std::future::pending::<u32>().await
-    }));
-    assert!(futures::poll!(leader.as_mut()).is_pending());
-    let follower = flights.run("key", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        42
-    });
-    tokio::pin!(follower);
-    assert!(futures::poll!(follower.as_mut()).is_pending());
+    let blocked = Notify::new();
+    let leader = park(flights.run("key", counted(&calls, Some(&blocked), 0)));
+    let follower = park(flights.run("key", counted(&calls, None, 42)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(leader);
-    let result = tokio::time::timeout(Duration::from_secs(5), follower.as_mut()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), follower).await.unwrap();
     assert_eq!(result, 42, "the follower retries with its own unpolled future");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let next = flights.run("key", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        43
-    }).await;
+    let next = flights.run("key", counted(&calls, None, 43)).await;
     assert_eq!(next, 43, "cancellation released the key");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
@@ -173,10 +149,8 @@ async fn probe_flights_cancellation_releases_key_and_follower_retries() {
 #[tokio::test]
 async fn a_parked_follower_does_not_block_a_new_probe_after_cancellation() {
     let flights = ProbeFlights::<&str, u32>::default();
-    let mut first = Box::pin(flights.run("key", std::future::pending()));
-    let mut parked = Box::pin(flights.run("key", async { 2 }));
-    assert!(futures::poll!(first.as_mut()).is_pending());
-    assert!(futures::poll!(parked.as_mut()).is_pending());
+    let first = park(flights.run("key", std::future::pending()));
+    let parked = park(flights.run("key", async { 2 }));
     drop(first);
     assert_eq!(tokio::time::timeout(Duration::from_secs(2), flights.run("key", async { 3 })).await.unwrap(), 3);
     assert_eq!(parked.await, 2);

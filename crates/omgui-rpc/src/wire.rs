@@ -28,7 +28,7 @@ impl Inbound for WireCall {
 }
 
 pub struct Wire {
-    core: Arc<Core>,
+    pub(super) core: Arc<Core>,
     pub peer: mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
