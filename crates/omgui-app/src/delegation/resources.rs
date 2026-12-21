@@ -210,9 +210,7 @@ impl Delegation {
         if self.graph {
             let Some((owner, _)) = &child.extension else { return false; };
             if interop.extensions.access(owner, &self.parent) != Ok(AccessLevel::Full) { return false; }
-            let mode = super::run_native_mode(runtime, &self.parent, &config.interop);
-            child.writer.with_dom(|dom| dom.root().is_some_and(|root|
-                super::run_source_access(runtime, &self.parent, dom, root, mode.as_deref()) == AccessLevel::Full))
+            child.graph_source_access(runtime, &config.interop) == Ok(AccessLevel::Full)
         } else {
             caller_access(runtime, &self.parent, Some(config)) == Ok(AccessLevel::Full)
         }
@@ -230,7 +228,7 @@ impl Client {
             let resources = runtime.state.interop.resources.as_ref().ok_or_else(denied)?;
             let route = resources.clients.get(&self.id).and_then(Weak::upgrade).ok_or_else(denied)?;
             if !std::ptr::eq(route.client.as_ref(), self) { return Err(denied()); }
-            let config = runtime.handle.config().load().map_err(|_| denied())?;
+            let config = runtime.handle.config().load_shared().map_err(|_| denied())?;
             if caller_access(runtime, &self.id, Some(&config)) != Ok(AccessLevel::Full) { return Err(denied()); }
             let session = app.library().live(&self.id).ok_or_else(denied)?;
             if let Some(delegation) = &self.delegated

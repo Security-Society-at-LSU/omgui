@@ -6,7 +6,7 @@ use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
 
-use super::{HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, caller_access, check_capacity, finish, launch_wait_reason, run_native_mode, run_source_access, sessions, show_queued, working};
+use super::{HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, caller_access, check_capacity, finish, launch_wait_reason, sessions, show_queued, working};
 use super::admission::{self, Attempt, Entry, SESSION_TASKS};
 
 pub(super) const REQUEST: &str = "loa-launch-review";
@@ -15,9 +15,9 @@ const TITLE: &str = "Repository startup files";
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 
 pub(super) fn timeout(app: &Runtime) -> std::time::Duration {
-    std::time::Duration::from_millis(app.handle.config().load().ok()
-        .and_then(|config| config.unattended.approval)
-        .map_or(DEFAULT_TIMEOUT_MS, |default| default.timeout_secs.saturating_mul(1000)))
+    std::time::Duration::from_millis(app.handle.config().load_shared().ok()
+        .and_then(|config| config.unattended.approval.as_ref().map(|default| default.timeout_secs))
+        .map_or(DEFAULT_TIMEOUT_MS, |seconds| seconds.saturating_mul(1000)))
 }
 
 pub(super) struct Pending {
@@ -105,7 +105,7 @@ pub(super) fn resume(app: &mut Runtime, id: &str) -> Attempt {
 fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static str> {
     let id = &pending.config.session_id;
     let child = app.state.interop.live.get(id).filter(|child| child.parent == pending.parent).ok_or("parent_not_active")?;
-    let config = app.handle.config().load().map_err(|_| "interop_disabled")?;
+    let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
     let policy = &config.interop;
     if !policy.target(&pending.harness) || graph && !policy.inject("omp") { return Err("target_disabled"); }
     if let Some((owner, _)) = &child.extension
@@ -118,10 +118,7 @@ fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static 
     let access = if graph {
         let (owner, _) = child.extension.as_ref().ok_or("extension_disabled")?;
         let cap = app.state.interop.extensions.access(owner, &pending.parent)?;
-        let mode = run_native_mode(app, &pending.parent, policy);
-        let source = child.writer.read(|dom| dom.root().map(|root| run_source_access(app, &pending.parent, dom, root, mode.as_deref())))
-            .map_err(|_| "parent_not_active")?.ok_or("parent_not_active")?;
-        cap.min(source)
+        cap.min(child.graph_source_access(app, policy)?)
     } else {
         caller_access(app, &pending.parent, Some(&config))?
     };

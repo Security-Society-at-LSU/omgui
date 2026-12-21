@@ -1,5 +1,5 @@
 use super::sessions;
-use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, caller_access, grant, request_tool, working};
+use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, current_access, grant, request_tool, working};
 use omgui_bus::SessionWriter;
 use omgui_harness_api::Answer;
 use omgui_tools_api::ToolSpec;
@@ -59,9 +59,7 @@ pub(crate) fn raise(app: &mut Runtime, session: &str, args: QuestionArgs, reply:
     { return Err("invalid_question"); }
     let turn = writer.with_dom(|dom| sessions::turns(dom).next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id))
         .ok_or("task_not_active")?;
-    if let Some((node, _)) = child.question.take() {
-        let _ = writer.commit(Draft::set(node, attr::STATUS, DecisionStatus::Cancelled));
-    }
+    if let Some(old) = child.question.take() { cancel_question_in(Some(&writer), old); }
     let attrs = [
         (attr::KIND, Value::from(DecisionKind::Question)),
         (attr::STATUS, DecisionStatus::Waiting.into()),
@@ -87,8 +85,7 @@ pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, d
     let (_, reply) = child.question.as_ref().filter(|(node, _)| *node == decision)
         .ok_or("The question is no longer waiting")?;
     if reply.is_closed() {
-        child.question.take();
-        let _ = writer.commit(Draft::set(decision, attr::STATUS, DecisionStatus::Cancelled));
+        cancel_question_in(Some(writer), child.question.take().expect("waiting question"));
         return Err("The question was cancelled");
     }
     DomWriter::new(writer).answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())
@@ -155,8 +152,7 @@ pub(super) fn changed(app: &mut Runtime, id: &str) {
     let Some(child) = app.state.interop.live.get(id) else { return };
     let parent = child.parent.clone();
     let access = if child.answer_by == AnswerBy::Parent {
-        let config = app.handle.config().load().ok();
-        caller_access(app, parent.as_str(), config.as_ref()).ok()
+        current_access(app, &parent).ok()
     } else { None };
     let status = status(app, id, access);
     let waiting = status["status"] == "waiting_for_input";
@@ -177,8 +173,7 @@ pub(crate) fn release(app: &mut Runtime, parent: &str) -> Option<()> {
     children.peek()?;
     let open = app.session(parent)?;
     if open.live_harness().is_none() || open.busy() { return None; }
-    let config = app.handle.config().load().ok();
-    let access = caller_access(app, parent, config.as_ref()).ok()?;
+    let access = current_access(app, parent).ok()?;
     let (id, decision) = children
         .filter_map(|(id, child)| {
             let session = app.session(id)?;

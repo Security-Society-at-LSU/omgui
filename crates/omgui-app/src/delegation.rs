@@ -185,6 +185,11 @@ pub struct Child {
 impl Child {
     fn observe(&self) -> Observation { (self.status.subscribe(), self.delivery.clone()) }
 
+    fn graph_source_access(&self, app: &Runtime, policy: &InteropSettings) -> Result<AccessLevel, &'static str> {
+        let source = graph_access(app, &self.parent, policy);
+        self.writer.with_dom(|dom| dom.root().map(|root| source(dom, root))).ok_or("parent_not_active")
+    }
+
     fn clear_waiting(&mut self, app: &Runtime, id: &str) {
         if let Some(question) = self.question.take() {
             child_decisions::cancel_question_in(app.writer(id).as_deref(), question);
@@ -510,6 +515,10 @@ pub(crate) fn caller_access(app: &Runtime, id: &str, config: Option<&omgui_setti
     Ok(session.with_journal(|dom| source_access(mode.as_deref(), harness, dom)))
 }
 
+fn current_access(app: &Runtime, id: &str) -> Result<AccessLevel, &'static str> {
+    caller_access(app, id, app.handle.config().load_shared().ok().as_deref())
+}
+
 fn live_caller_mode(live: &dyn omgui_harness_runtime::HarnessSession, caller: &CallCtx, policy: &InteropSettings) -> Option<String> {
     let harness = caller.harness.as_deref()?;
     match harness {
@@ -540,17 +549,17 @@ pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: boo
         }
         _ => {}
     }
-    let config = app.handle.config().load().ok();
+    let config = app.handle.config().load_shared().ok();
     if matches!(request.operation, Operation::Delegate(_) | Operation::Subagent(_))
         && request.reply.as_ref().is_none_or(oneshot::Sender::is_closed) { return; }
-    let probe = config.as_ref().filter(|_| probe_targets).and_then(|config| match &request.operation {
+    let probe = config.as_deref().filter(|_| probe_targets).and_then(|config| match &request.operation {
         Operation::Delegate(args) if config.interop.target(&args.harness) && app.needs_target_probe(&args.harness) => Some(Some(args.harness.clone())),
         Operation::Subagent(_) => subagent_harness(app, &request.session).ok()
             .filter(|harness| config.interop.target(harness) && app.needs_target_probe(harness)).map(Some),
         Operation::Capabilities if app.has_unprobed_targets(&config.interop) => Some(None),
         _ => None,
     });
-    let access = caller_access(app, &request.session, config.as_ref());
+    let access = caller_access(app, &request.session, config.as_deref());
     if let Some(target) = probe && access.is_ok() {
         return app.defer(move |app| async move {
             app.probe_delegation_targets(target.as_deref()).await;
@@ -558,7 +567,7 @@ pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: boo
         });
     }
     let session = &request.session;
-    let caller = access.and_then(|access| config.as_ref().map(|config| (access, &config.interop)).ok_or("interop_disabled"));
+    let caller = access.and_then(|access| config.as_deref().map(|config| (access, &config.interop)).ok_or("interop_disabled"));
     let result = match request.operation {
         Operation::Answer(args) => match access.and_then(|level| child_decisions::answer(app, session, args, level, &mut request.reply)) {
             Ok(()) => return,
@@ -716,7 +725,7 @@ pub(crate) fn targets(app: &Runtime, policy: &InteropSettings, access: AccessLev
 pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_api::Spawn) -> Result<String, String> {
     if spawn.by != owner { return Err("invalid extension origin".into()); }
     let args: Delegate = serde_json::from_value(spawn.args).map_err(|error| error.to_string())?;
-    let config = app.handle.config().load().map_err(|error| error.to_string())?;
+    let config = app.handle.config().load_shared().map_err(|error| error.to_string())?;
     let graph = spawn.board_join.is_some() && app.state.interop.extensions.lookup(owner)?.manifest.trust == omgui_ext_api::Trust::Bundled;
     let access = if graph {
         if args.harness != "omp" { return Err("target_access_unsupported".into()); }
@@ -756,9 +765,10 @@ pub(super) fn native_run_owner(
     let Some(session) = app.session(root) else { return Ok(None) };
     let Some(owner) = session.live_harness().filter(|live| live.harness() == "omp") else { return Ok(None) };
     if let Some(reason) = session.binding_send_block() { return Err(reason); }
+    let harness = owner.harness();
     session.with_journal(|dom| {
         let node = dom.root().ok_or("parent_not_active")?;
-        if access > run_source_access(app, root, dom, node, None) { return Err("access_escalation_denied"); }
+        if access > run_source_access(app, root, dom, node, Some(harness), None) { return Err("access_escalation_denied"); }
         let project = config.project_tools(node.str_attr(attr::PROJECT).unwrap_or_default());
         if !project.disabled_tools.is_empty() || project.disabled_mcp_tools.get("loa").is_some_and(|tools| !tools.is_empty()) {
             return Ok(None);
@@ -767,22 +777,21 @@ pub(super) fn native_run_owner(
     })
 }
 
-fn run_native_mode(app: &Runtime, parent: &str, policy: &InteropSettings) -> Option<String> {
-    let caller = app.state.interop.caller(parent)?;
-    if caller.harness.as_deref() == Some("omp") { return None; }
-    let live = app.session(parent)?.live_harness()?;
-    live_caller_mode(live.as_ref(), caller, policy)
+fn graph_access(app: &Runtime, parent: &str, policy: &InteropSettings) -> impl FnOnce(&Dom, &Node) -> AccessLevel {
+    let live = app.session(parent).and_then(|session| session.live_harness());
+    let harness = live.as_ref().map(|live| live.harness());
+    let mode = app.state.interop.caller(parent).filter(|caller| caller.harness.as_deref() != Some("omp"))
+        .and_then(|caller| live_caller_mode(live.as_deref()?, caller, policy));
+    move |dom, root| run_source_access(app, parent, dom, root, harness, mode.as_deref())
 }
 
-fn run_source_access(app: &Runtime, id: &str, dom: &Dom, root: &Node, native_mode: Option<&str>) -> AccessLevel {
+fn run_source_access(app: &Runtime, id: &str, dom: &Dom, root: &Node, live: Option<&str>, native_mode: Option<&str>) -> AccessLevel {
     let harness = root.str_attr(attr::HARNESS).unwrap_or_default();
     if harness != "omp" { return source_access(native_mode, harness, dom); }
     let configured = app.configured_access(harness);
     let configured = source_access(configured.as_deref(), harness, dom);
-    let Some(live) = app.session(id).and_then(|session| session.live_harness()) else {
-        return configured;
-    };
-    if live.harness() != harness { return AccessLevel::ReadOnly; }
+    let Some(live) = live else { return configured };
+    if live != harness { return AccessLevel::ReadOnly; }
     let Some(caller) = app.state.interop.caller(id).filter(|caller| caller.harness.as_deref() == Some(harness)) else {
         return AccessLevel::ReadOnly;
     };
@@ -842,14 +851,14 @@ fn start_job(
     let support = adapter.delegation_support();
     let setting = policy.allow_unverified_levels(&args.harness);
 
-    let native_mode = graph.then(|| run_native_mode(app, parent_id, policy)).flatten();
+    let source = graph.then(|| graph_access(app, parent_id, policy));
     let (access, caveat, call, container, cwd, project, usage_parent, add_caveat) = writer.read(|dom| -> Result<_, &'static str> {
         let saved = resume.and_then(|id| task_job(dom, id));
         let requested = if resume.is_some() {
             Some(saved.and_then(grant).ok_or("task_not_found")?)
         } else { requested };
         let root = dom.root().ok_or("parent_not_active")?;
-        let limit = if graph { access_cap.min(run_source_access(app, parent_id, dom, root, native_mode.as_deref())) } else { access_cap };
+        let limit = source.map_or(access_cap, |read| access_cap.min(read(dom, root)));
         let (access, caveat) = select_level(&support, &args.harness, setting, requested, limit)?;
         let saved_caveat = saved.and_then(|job| job.str_attr(attr::DELEGATED_ACCESS_CAVEAT));
         if saved.is_some() && saved_caveat != caveat.as_deref()
@@ -983,7 +992,7 @@ fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args
         .filter(|writer| matches!(&child.writer, ParentJournal::Open(original) if Arc::ptr_eq(writer, original)));
     let result = (|| {
         let writer = active.ok_or("parent_not_active")?;
-        let config = app.handle.config().load().map_err(|_| "interop_disabled")?;
+        let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
         let access = caller_access(app, parent, Some(&config))?;
         if config.interop.max_live == 0 || config.interop.max_children == 0 { return Err("too_many_children_disabled"); }
         if !app.state.admission.has_task_room(admission::SESSION_TASKS) { return Err(HOST_CAPACITY); }
@@ -1068,7 +1077,7 @@ pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static s
     if app.state.interop.live.contains_key(id) { return Ok(()) }
     if !session.with_journal(|dom| dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some())) { return Ok(()) }
     if !app.state.interop.idle.contains_key(id) && (session.sent || session.with_journal(sessions::dom_busy)) { return Ok(()) }
-    let config = app.handle.config().load().map_err(|_| "interop_disabled")?;
+    let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
     let Some(child) = app.state.interop.idle.get(id) else {
         let parent = session.with_journal(|dom| dom.root()?.str_attr(attr::PARENT_SESSION).map(str::to_owned));
         if let Some(parent) = parent.filter(|parent| is_active_child(app, parent, id)) {

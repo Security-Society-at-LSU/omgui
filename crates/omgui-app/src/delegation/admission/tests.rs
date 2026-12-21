@@ -103,7 +103,7 @@ async fn session_wait_ignores_sibling_text_but_observes_a_turn_waiting_under_a_r
     let (b, second, turn_b) = launch("second").await;
     let msg = first.commit(Draft::insert(turn_a, ElementKind::Message, [(attr::ROLE, Role::Assistant)], "")).unwrap().node;
     let wait = async || {
-        let op = Operation::Session(session_tools::Operation::Wait(vec![b.clone()]));
+        let op = Operation::Session(session_tools::Operation::Wait(Arc::from([b.clone()])));
         let Some(Reply::Session(Ok(session_tools::Answer::Wait(states, Some(events))))) = app.interop("parent", op).await else { panic!() };
         (states[0]["status"].clone(), events)
     };

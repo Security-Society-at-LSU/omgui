@@ -124,7 +124,7 @@ impl Runtime<'_> {
     }
     pub(super) fn target_executable(&self, id: &str) -> Option<PathBuf> {
         self.target(id).and_then(|(target, _)| target.executable.clone())
-            .or_else(|| self.handle.config().load().ok()?.harness.executables.remove(id))
+            .or_else(|| self.handle.config().load_shared().ok()?.harness.executables.get(id).cloned())
     }
     pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
         self.state.targets.iter().filter(|(_, target)| target.available).filter_map(|(id, target)| {
@@ -134,7 +134,7 @@ impl Runtime<'_> {
         })
     }
     pub(super) fn unavailable_targets(&self) -> Vec<(&'static str, String)> {
-        let policy = self.handle.config().load().ok();
+        let policy = self.handle.config().load_shared().ok();
         let adapters = self.handle.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut unavailable: Vec<_> = adapters.iter()
             .filter(|&(id, _)| policy.as_ref().is_none_or(|config| config.interop.target(id)))
@@ -155,7 +155,7 @@ impl Runtime<'_> {
             .any(|(&id, row)| policy.target(id) && self.state.needs_probe(id, &row.adapter))
     }
     pub(super) fn configured_access(&self, id: &str) -> Option<String> {
-        self.handle.config().load().ok()?.harness.approval_modes.get(id).map(|preference| preference.mode.clone())
+        self.handle.config().load_shared().ok()?.harness.approval_modes.get(id).map(|preference| preference.mode.clone())
     }
     pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(&self, run: impl FnOnce(Application) -> F) {
         if let Some(executor) = self.executor() { executor.spawn(run(self.handle.clone()).boxed()); }
@@ -195,6 +195,12 @@ fn interop_tool_disabled(project: &ProjectTools, disabled: &[String], tool: &str
     disabled.iter().chain(loa).any(|name| canonical_tool(name) == bare)
 }
 
+fn current_tool_enabled(app: &Application, project: Option<&str>, name: &str) -> omgui_util_api::error::Result<bool> {
+    let config = app.config().load_shared().map_err(|_| omgui_util_api::error::err(Errc::PermissionDenied, "tool settings are unavailable"))?;
+    Ok(config.projects.get(project.unwrap_or_default()).is_none_or(|settings|
+        !interop_tool_disabled(settings, &omgui_mcp::session_disabled_tools(settings), name)))
+}
+
 fn scope_interop_tool(tool: &mut ToolSpec, app: &Application, session: &str, project: Option<String>) {
     let run = Arc::clone(&tool.run);
     let weak = Arc::downgrade(&app.0);
@@ -208,10 +214,7 @@ fn scope_interop_tool(tool: &mut ToolSpec, app: &Application, session: &str, pro
             if ctx.session_id != session {
                 return Err(omgui_util_api::error::err(Errc::PermissionDenied, format!("tool `{name}` belongs to a different session")));
             }
-            let config = app.config().load().map_err(|_| omgui_util_api::error::err(Errc::PermissionDenied, "tool settings are unavailable"))?;
-            let settings = config.project_tools(project.as_deref().unwrap_or_default());
-            let disabled = omgui_mcp::session_disabled_tools(&settings);
-            if interop_tool_disabled(&settings, &disabled, &name) {
+            if !current_tool_enabled(&app, project.as_deref(), &name)? {
                 return Err(omgui_util_api::error::err(Errc::PermissionDenied, format!("tool `{name}` is disabled in this project")));
             }
             run(ctx, args).await
@@ -320,11 +323,7 @@ impl Application {
                 }
                 caller.project.clone()
             };
-            let app = Application(app);
-            let Ok(config) = app.config().load() else { return false };
-            let settings = config.project_tools(project.as_deref().unwrap_or_default());
-            let disabled = omgui_mcp::session_disabled_tools(&settings);
-            !interop_tool_disabled(&settings, &disabled, name)
+            current_tool_enabled(&Application(app), project.as_deref(), name).unwrap_or(false)
         })
     }
     pub fn set_interop_host(&self, host: Arc<HttpHost>) { self.0.orchestration.state.locked().interop.host = Some(host); }
@@ -345,7 +344,7 @@ impl Application {
 
     pub fn interop_injects(&self, harness: &str) -> bool {
         self.adapter(harness).is_some_and(|adapter| adapter.caller_restriction().is_none())
-            && self.config().load().is_ok_and(|config| config.interop.inject(harness))
+            && self.config().load_shared().is_ok_and(|config| config.interop.inject(harness))
     }
 
     pub(super) fn with_rust_resources<T>(&self, run: impl FnOnce(&mut Option<super::resources::Resources>) -> T) -> T {
@@ -371,7 +370,7 @@ impl Application {
     }
 
     pub fn prepare_interop_config(&self, harness: &str, caps: &Capabilities, config: &mut SessionConfig, parent: Option<String>) {
-        let Ok(settings) = self.config().load() else { return; };
+        let Ok(settings) = self.config().load_shared() else { return; };
         let project = settings.project_tools(config.project.as_deref().unwrap_or_default());
         let delegated = config.delegated_access.is_some();
         if let Some(access) = config.delegated_access {
@@ -633,7 +632,7 @@ impl Application {
 
     pub(crate) async fn probe_delegation_targets(&self, target: Option<&str>) -> bool {
         let _probe = self.0.orchestration.target_probe.lock().await;
-        let Ok(config) = self.config().load() else { return false };
+        let Ok(config) = self.config().load_shared() else { return false };
         let candidates = {
             let state = self.0.orchestration.state.locked();
             let adapters = self.0.adapters.read().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -651,7 +650,7 @@ impl Application {
         for (id, adapter, availability) in availability {
             if self.adapter(id).is_none_or(|current| !Arc::ptr_eq(&current, &adapter)) { continue; }
             if state.targets.get(id).is_some_and(|target| target.is_current(&adapter)) { continue; }
-            let configured = self.config().load().ok().and_then(|mut config| config.harness.executables.remove(id));
+            let configured = self.config().load_shared().ok().and_then(|config| config.harness.executables.get(id).cloned());
             let cli_probed = adapter.harness() == "opencode" && adapter.delegation_reason().is_none()
                 && adapter.interop_restriction().is_none() && (adapter.can_be_delegation_target() || adapter.delegation_support().supports_any(true));
             if availability.status == AvailabilityStatus::Unknown && !cli_probed {

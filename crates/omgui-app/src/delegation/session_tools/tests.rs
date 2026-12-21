@@ -8,8 +8,8 @@ async fn wait_rechecks_state_when_notified_and_times_out_with_the_current_states
         let waiting = tokio::spawn(wait(send, "parent".into(), WaitArgs { ids: vec!["child".into()], timeout_ms }));
         let mut state = State::default();
         let request = requests.recv().await.unwrap();
-        assert!(matches!(&request.operation, super::super::Operation::Session(Operation::Wait(ids)) if ids == &["child"]));
-        let events = state.subscribe(&["child".into()]);
+        assert!(matches!(&request.operation, super::super::Operation::Session(Operation::Wait(ids)) if ids.as_ref() == ["child"]));
+        let events = state.subscribe(Arc::from(["child".into()]));
         request.reply(Reply::Session(Ok(Answer::Wait(vec![working("child")], Some(events)))));
         if completes {
             state.notify();
@@ -27,11 +27,11 @@ async fn wait_rechecks_state_when_notified_and_times_out_with_the_current_states
 #[test]
 fn cancelling_a_wait_does_not_unregister_other_listeners_or_replay_an_old_wake() {
     let mut state = State::default();
-    let pair = ["a".into(), "b".into()];
-    let first = state.subscribe(&pair);
-    let other = state.subscribe(&pair[..1]);
+    let pair: Arc<[String]> = Arc::from(["a".into(), "b".into()]);
+    let first = state.subscribe(pair.clone());
+    let other = state.subscribe(Arc::from(&pair[..1]));
     state.wake(Some("b"));
-    let later = state.subscribe(&pair);
+    let later = state.subscribe(pair);
     assert!(first.receiver.has_changed().unwrap());
     drop(first);
     assert!(!later.receiver.has_changed().unwrap());
