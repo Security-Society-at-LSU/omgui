@@ -7,7 +7,7 @@ import {SurfacePreviewCard} from './SurfacePreviewCard';
 
 export const ChatSurfaces = createContext<{
   session: string | null;
-  active: string | null;
+  active: ReadonlySet<string>;
   reveal: (session: string, uri: string) => void;
 } | null>(null);
 
@@ -117,7 +117,7 @@ export function SurfaceReference({session, target, description, fallback, classN
   return <Text type="inherit" ref={element}
     className={className ? `surface-preview-reference ${className}` : 'surface-preview-reference'} data-transcript-text="">
     <SurfacePreviewCard name={name} description={description} kind={type} preview={preview}
-      active={!!uri && navigation.active === uri} busy={busy} onOpen={() => void open()} />
+      active={!!uri && navigation.active.has(uri)} busy={busy} onOpen={() => void open()} />
     {error && <Text type="supporting" role="alert">{error}</Text>}
   </Text>;
 }

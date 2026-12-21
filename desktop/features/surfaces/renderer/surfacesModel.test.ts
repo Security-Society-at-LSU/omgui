@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {SurfaceEntry, SurfaceInput, SurfacesSnapshot} from '../shared/api';
 import {
-  activeSurface, browserNote, captureNote, followSurfaces, InputQueue, LAUNCHER, linkAt, nextZoom, placement, tabLabel,
+  activeSurface, browserNote, captureNote, followSurfaces, InputQueue, LAUNCHER, linkAt, nextZoom, placement, SurfaceSelections, tabLabel,
   toSurface, wheelDelta,
 } from './surfacesModel';
 
@@ -20,6 +20,46 @@ test('the tile keeps the chosen surface while it is open, else shows the first, 
   assert.equal(activeSurface(open, null)?.uri, 'surface://browser/1');
   assert.equal(activeSurface(open, LAUNCHER), null);
   assert.equal(activeSurface([], 'surface://docs/2'), null, 'with nothing open the launcher shows');
+});
+
+test('a preview selects only the visible copy showing its URI and leaves other highlights intact', () => {
+  const selections = new SurfaceSelections();
+  const visible = new Set(['chat#2', 'surfaces', 'surfaces#2']);
+  const revealed: string[][] = [];
+  const bench = {
+    visible,
+    instanceFor: (kind: 'surfaces' | 'chat') => kind === 'chat' ? 'chat#2' : 'surfaces',
+    revealTile(tile: string, beside: string) { revealed.push([tile, beside]); return true; },
+  };
+  selections.update('surfaces', 'first');
+  assert.deepEqual(selections.update('surfaces#2', 'second'), new Set(['first', 'second']));
+  const request = selections.reveal(bench, 'chat-id', 'second');
+  assert.deepEqual(revealed, [['surfaces#2', 'chat#2']]);
+  assert.equal(request.overlay, false);
+  assert.equal(request.forTile('surfaces', true), undefined);
+  assert.equal(request.forTile('surfaces#2', false), undefined);
+  assert.deepEqual(request.forTile('surfaces#2', true), {uri: 'second'});
+  assert.equal(request.forTile('surfaces#2', true), request.forTile('surfaces#2', true));
+  selections.update('surfaces#2', 'first');
+  assert.deepEqual(selections.update('surfaces', null), new Set(['first']));
+  assert.deepEqual(selections.update('surfaces#2', null), new Set());
+});
+
+test('a hidden second copy receives the request on reveal, or only the overlay opens if reveal fails', () => {
+  const selections = new SurfaceSelections();
+  const bench = {
+    visible: new Set(['chat']),
+    instanceFor: (kind: 'surfaces' | 'chat') => kind === 'chat' ? 'chat' : 'surfaces#2',
+    revealTile: (tile: string) => tile === 'surfaces#2',
+  };
+  const request = selections.reveal(bench, 'chat-id', 'new');
+  assert.equal(request.forTile('surfaces', true), undefined);
+  assert.equal(request.forTile('surfaces#2', false), undefined);
+  assert.deepEqual(request.forTile('surfaces#2', true), {uri: 'new'});
+  const overlay = selections.reveal({...bench, revealTile: () => false}, 'chat-id', 'new');
+  assert.equal(overlay.overlay, true);
+  assert.equal(overlay.forTile('surfaces#2', true), undefined);
+  assert.equal(selections.reveal(null, 'chat-id', 'new').overlay, true);
 });
 
 test('long surface names are shortened in tabs', () => {

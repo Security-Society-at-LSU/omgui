@@ -83,10 +83,13 @@ async function exerciseSteer(window) {
   await screenshot(contents, 'steer');
   await release(steeringTurn.releaseTurn);
 
-  await expectPage(contents, 'the queued follow-up answered after the original turn ends',
-    ({hasMessage, main, transcript}, reply) => hasMessage(reply) &&
-      !transcript.querySelector('.queued-bubble') && !main.querySelector('.composer-status[data-phase="working"]'),
-    station.reply);
+  await expectPage(contents, 'one steer and one answered follow-up after the original turn ends',
+    ({hasMessage, main, transcript}, reply, instruction, followUp) => {
+      const sent = [...transcript.querySelectorAll('.user-bubble')];
+      return hasMessage(reply) && !transcript.querySelector('.queued-bubble') &&
+        !main.querySelector('.composer-status[data-phase="working"]') &&
+        [instruction, followUp].every(text => sent.filter(bubble => bubble.innerText.includes(text)).length === 1);
+    }, station.reply, instruction, station.prompt);
   await selectSession(contents, station, orchard, {
     until: ({composer, transcript}, draft) => composer.value === draft && !transcript.querySelector('.queued-bubble'),
     untilArgs: [stationDraft],

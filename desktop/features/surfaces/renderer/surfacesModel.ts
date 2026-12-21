@@ -5,6 +5,33 @@ const TAB_LABEL_CHARS = 18;
 const LINE_PX = 40;
 export const ZOOM = {min: 0.25, max: 4, step: 1.25} as const;
 
+export interface SurfaceWorkbench<T extends string> {
+  readonly visible: ReadonlySet<T>;
+  instanceFor(kind: 'surfaces' | 'chat'): T;
+  revealTile(tile: T, beside: T): boolean;
+}
+
+export class SurfaceSelections {
+  private visible = new Map<string, string>();
+
+  update(instance: string, uri: string | null) {
+    if (uri) this.visible.set(instance, uri);
+    else this.visible.delete(instance);
+    return new Set(this.visible.values());
+  }
+
+  reveal<T extends string>(bench: SurfaceWorkbench<T> | null, session: string, uri: string) {
+    const target = bench && ([...bench.visible].find(instance => this.visible.get(instance) === uri)
+      ?? bench.instanceFor('surfaces'));
+    const overlay = !bench || !target || !bench.revealTile(target, bench.instanceFor('chat'));
+    const request = {uri};
+    return {
+      session, uri, overlay,
+      forTile: (instance: string, shown: boolean) => !overlay && shown && instance === target ? request : undefined,
+    };
+  }
+}
+
 export function activeSurface(open: readonly SurfaceEntry[], choice: string | null): SurfaceEntry | null {
   if (choice === LAUNCHER) return null;
   return open.find(entry => entry.uri === choice) ?? open[0] ?? null;

@@ -21,12 +21,36 @@ export async function verify({open, fixture, env}) {
   assert.doesNotMatch(saved, /contextWindow|maxTokens|Renamed/);
 }
 
+async function exerciseRoleDraft(contents, scope) {
+  const selector = `${scope} textarea[placeholder^="e.g. provider/model"]`;
+  await clickAndType(contents, selector, 'fixture/orchard');
+  await expectPage(contents, 'role selectors stay pinned until discarded', ({button, ready}, selector) => {
+    const field = document.querySelector(selector);
+    const form = field.form;
+    return field.value === 'fixture/orchard' && form.querySelector('select').disabled &&
+      !!button('New role', form) && !ready(button('New role', form)) && !button('Refresh', form) &&
+      ready(button('Discard role edits', form));
+  }, selector);
+  await clickButton(contents, 'Discard role edits', undefined, {until: ({button, ready}, selector) => {
+    const field = document.querySelector(selector);
+    return field?.value === '' && ready(field.form.querySelector('select')) && ready(button('New role', field.form));
+  }, untilArgs: [selector]});
+}
+
 export async function run({window}) {
   const contents = await ready(window);
-  await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Configuration', 'menu');
-  await clickButton(contents, 'OMP editor', 'menu');
-  await clickButton(contents, 'Model settings', {pane: 'screen.models'});
+  await expectPage(contents, 'OMP selected', ({harness, ready}) => ready(harness) && /omp/i.test(harness.innerText));
+  await clickButton(contents, 'Configs', 'nav');
+  const configs = 'dialog[open][aria-label="Configs"]';
+  await exerciseRoleDraft(contents, configs);
+  await clickButton(contents, 'New role');
+  await clickAndType(contents, `${configs} input[placeholder="e.g. reviewer"]`, 'reviewer');
+  await expectPage(contents, 'a new role requires explicit cancellation', ({button}, scope) =>
+    !!button('Cancel new role') && !button('Refresh', document.querySelector(scope)), configs);
+  await clickButton(contents, 'Cancel new role', undefined, {until: ({button}, scope) =>
+    !!button('Refresh', document.querySelector(scope)), untilArgs: [configs]});
+  await clickButton(contents, 'Open OMP editor');
+  await exerciseRoleDraft(contents, '[aria-label="OMP editor"]');
   await click(contents, 'Model overrides', () =>
     [...document.querySelectorAll('summary')].find(element => element.innerText.startsWith('Model overrides')));
   await clickButton(contents, 'Add override');

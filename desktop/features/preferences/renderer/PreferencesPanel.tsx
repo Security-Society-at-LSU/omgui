@@ -285,7 +285,8 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
   }, [settingsStamp, value]);
   const [{role, creating}, setSelection] = useState({role: 'default', creating: false});
   const [draft, setDraft] = useState<ReturnType<typeof newRoleDraft>>();
-  useDraftGuard(draft !== undefined);
+  const editing = draft !== undefined;
+  useDraftGuard(editing);
   const selected = value?.roles.find(item => item.role === role);
   const moved = draft && draft.target !== value?.target;
   const before = selected && 'error' in selected ? undefined
@@ -308,7 +309,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
     return 'Model role saved.';
   }) : undefined;
   const newRole = <Button size={inEditor ? 'sm' : 'md'} label={creating ? 'Cancel new role' : 'New role'}
-    isDisabled={busy || !!(inEditor && !creating && draft)} onClick={() => select(creating ? 'default' : '', !creating)} />;
+    isDisabled={busy || (editing && !creating)} onClick={() => select(creating ? 'default' : '', !creating)} />;
   if (inEditor && !settingsStamp && (!value || error)) return null;
   return <>
     {!inEditor && <HStack gap={2} vAlign="center" wrap="wrap" hAlign="between" width="100%">
@@ -318,7 +319,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
     {!value || error ? <LoadState error={error} reload={rolesFeed.refresh} /> :
     <PreferenceForm label="Save model role" save={save} actions={<>
       {!inEditor && newRole}
-      {(!inEditor || draft && !creating) && <Button variant="ghost" label={inEditor ? 'Discard role edits' : 'Refresh'}
+      {!creating && (editing || !inEditor) && <Button variant="ghost" label={editing ? 'Discard role edits' : 'Refresh'}
         isDisabled={busy} onClick={() => {setDraft(undefined); clear(); void rolesFeed.refresh();}} />}
     </>}>
       {inEditor && <HStack hAlign="between" width="100%" gap={2} vAlign="center">
@@ -326,11 +327,9 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
         {newRole}
       </HStack>}
       <label>{inEditor ? creating ? 'New role name' : 'Global OMP role' : 'Role'}
-        {creating ? <input value={role} placeholder="e.g. reviewer" maxLength={64} autoFocus autoComplete="off" disabled={busy} onChange={e => {
-          setSelection({role: e.currentTarget.value, creating: true});
-          if (!draft) setDraft(newRoleDraft(value.target));
-        }} />
-          : <Choice includeMissing value={role} disabled={busy || !!(inEditor && draft)} onChange={select}
+        {creating ? <input value={role} placeholder="e.g. reviewer" maxLength={64} autoFocus autoComplete="off" disabled={busy}
+          onChange={e => setSelection({role: e.currentTarget.value, creating: true})} />
+          : <Choice includeMissing value={role} disabled={busy || editing} onChange={select}
               options={value.roles.map(item => [item.role, 'error' in item ? `${item.role} (invalid)` : item.role])} />}
       </label>
       {selected && 'error' in selected && <Notice error={selected.error} />}

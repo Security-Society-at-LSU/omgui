@@ -31,14 +31,15 @@ interface SurfacesTileProps {
   isDetached: boolean;
   api?: SurfacesApi;
   request?: {uri: string};
-  onActive?: (uri: string | null) => void;
+  instance?: string;
+  onActive?: (instance: string, uri: string | null) => void;
 }
 
 export function SurfacesTile(props: SurfacesTileProps) {
   return <SurfacesPane key={props.sessionId ?? ''} {...props} />;
 }
 
-function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}: SurfacesTileProps) {
+function SurfacesPane({sessionId, isVisible, isDetached, api, request, instance, onActive}: SurfacesTileProps) {
   const backend = api ?? client();
   const compactOverlay = useCompact() && !isDetached;
   const root = useRef<HTMLElement>(null);
@@ -86,10 +87,10 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}
     }
   }, [documentMode, isVisible]);
   useEffect(() => {
-    if (!isVisible || !onActive) return;
-    onActive(active?.uri ?? null);
-    return () => onActive(null);
-  }, [active?.uri, isVisible, onActive]);
+    if (!isVisible || !instance || !onActive) return;
+    onActive(instance, active?.uri ?? null);
+    return () => onActive(instance, null);
+  }, [active?.uri, instance, isVisible, onActive]);
 
   const run = useCallback(async (label: string, action: () => Promise<SurfaceEntry | null | void>) => {
     setPending(label);
