@@ -11,8 +11,8 @@ use omgui_settings_api::selector::{Selector, THINKING_LEVELS};
 use omgui_model_config::{
     agents::{self, AgentDefinition, AgentFile, AgentSource, ModelSpec, Overwrite},
     models_yml::{APIS, ApiKeySetting, AuthMode},
-    settings::{CustomProvider, FieldKind, FieldValue, ModelOverride, ModelSettings, OverrideField, OVERRIDE_FIELDS, Section},
-    workflows::{self, ManagedFields, RuleBlock, RoutingNote, Rules, Workflow},
+    settings::{CustomProvider, FieldValue, ModelOverride, ModelSettings, OverrideField, OVERRIDE_FIELDS, Section},
+    workflows::{self, Rules, Workflow},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ use crate::configuration::sidebar_projects::resolve_project_session_folder;
 use omgui_node_accounts::accounts::models_backend;
 use crate::runtime::Lease;
 use omgui_napi::{blocking, operation_error};
-use crate::configuration::preferences::omp_executable;
+use super::preferences::{digest, hex_digest, omp_executable, path_id};
 
 static SETTINGS_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static AGENT_EDIT: Mutex<()> = Mutex::new(());
@@ -34,15 +34,6 @@ fn decode<T: DeserializeOwned>(input: &str) -> Result<T> {
 fn encode(value: impl Serialize) -> Result<String> {
     serde_json::to_string(&value).map_err(|err| operation_error("Encode configuration", err))
 }
-fn hex_digest(bytes: impl IntoIterator<Item = u8>) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(64);
-    for byte in bytes {
-        write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    hex
-}
-fn digest(value: impl AsRef<[u8]>) -> String { hex_digest(Sha256::digest(value)) }
 fn stale() -> Error { Error::from_reason("Changed on disk. Reload the saved configuration before editing again.") }
 fn require_entry(path: &Path, directory: bool) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -66,13 +57,6 @@ pub(crate) async fn models_refresh(data_dir: String) -> Result<()> {
     models_backend(&lease).await?.prepare_catalog(true).await.map_err(|err| operation_error("Refresh model catalog", err.message))
 }
 
-fn model_fields(field: &FieldValue) -> Value {
-    match field {
-        FieldValue::Text(value) => json!(value), FieldValue::Int(value) => json!(value),
-        FieldValue::Float(value) => json!(value), FieldValue::Bool(value) => json!(value),
-    }
-}
-
 async fn settings_stamp(backend: &Backend) -> Result<String> {
     let stamp = backend.settings_stamp().await.ok_or_else(|| Error::from_reason("Cannot locate omp model settings"))?;
     Ok(digest(format!("{stamp:?}")))
@@ -82,10 +66,8 @@ fn settings_json(load: SettingsLoad) -> Result<String> {
     let revision = file_revision(load.documents.files());
     let stamp = digest(format!("{:?}", load.documents.stamp));
     let settings = load.settings;
-    let models = settings.models.iter().map(|model| json!({"selector": model.selector, "enabled": model.enabled})).collect::<Vec<_>>();
-    let providers = settings.providers.iter().map(|provider| json!({"id": provider.id, "name": provider.name, "enabled": provider.enabled})).collect::<Vec<_>>();
     let overrides = settings.overrides.iter().map(|item| json!({"selector": item.selector,
-        "fields": item.fields.iter().map(|field| (field.key.as_str(), model_fields(&field.value))).collect::<BTreeMap<_, _>>() })).collect::<Vec<_>>();
+        "fields": item.fields.iter().map(|field| (field.key.as_str(), &field.value)).collect::<BTreeMap<_, _>>() })).collect::<Vec<_>>();
     let custom = settings.custom_providers.iter().map(|item| {
         let key = match &item.api_key {
             Some(ApiKeySetting::EnvVar(name)) => Some(name.as_str()),
@@ -95,13 +77,10 @@ fn settings_json(load: SettingsLoad) -> Result<String> {
         json!({"id": item.id, "baseUrl": item.base_url, "api": item.api, "models": item.models,
             "auth": item.auth, "apiKeyEnv": key})
     }).collect::<Vec<_>>();
-    let harnesses = settings.harnesses.iter().map(|item| json!({"harness": item.harness, "name": item.name,
-        "configPath": item.config_path, "model": item.model, "effort": item.effort, "efforts": item.efforts})).collect::<Vec<_>>();
-    let fields = OVERRIDE_FIELDS.iter().map(|(key, kind)| json!({"key": key, "kind": match kind {
-        FieldKind::Text => "text", FieldKind::Count => "count", FieldKind::Flag => "flag",
-    }})).collect::<Vec<_>>();
-    encode(json!({"revision": revision, "stamp": stamp, "catalogError": load.catalog_error, "models": models, "providers": providers, "overrides": overrides,
-        "customProviders": custom, "harnesses": harnesses, "apis": APIS, "overrideFields": fields}))
+    let fields = OVERRIDE_FIELDS.iter().map(|(key, kind)| json!({"key": key, "kind": kind})).collect::<Vec<_>>();
+    encode(json!({"revision": revision, "stamp": stamp, "catalogError": load.catalog_error,
+        "models": settings.models, "providers": settings.providers, "overrides": overrides,
+        "customProviders": custom, "harnesses": settings.harnesses, "apis": APIS, "overrideFields": fields}))
 }
 
 #[derive(Deserialize)]
@@ -134,7 +113,7 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
             if value.fields.keys().any(|key| !OVERRIDE_FIELDS.iter().any(|(field, _)| field == key)) {
                 return Err(Error::from_reason("Unknown model override field"));
             }
-            let mut fields = Vec::new();
+            let mut fields = Vec::with_capacity(value.fields.len());
             for (key, value) in value.fields {
                 let value = match value {
                     Value::String(value) => FieldValue::Text(value), Value::Bool(value) => FieldValue::Bool(value),
@@ -153,15 +132,13 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
             if value.auth != "apiKey" && !value.api_key_env.is_empty() {
                 return Err(Error::from_reason("API key variable requires API key authentication"));
             }
-            let mut item = CustomProvider { id: value.id, base_url: value.base_url, api: value.api, models: value.models, ..Default::default() };
             if value.auth == "keep" {
                 let current = current.ok_or_else(stale)?;
-                (current.base_url, current.api, current.models) = (item.base_url, item.api, item.models);
+                (current.base_url, current.api, current.models) = (value.base_url, value.api, value.models);
             } else {
-                item.auth = AuthMode::parse(&value.auth).ok_or_else(|| Error::from_reason("Choose None, API key or OAuth for authentication"))?;
-                if item.auth == AuthMode::ApiKey {
-                    item.api_key = Some(ApiKeySetting::EnvVar(value.api_key_env));
-                }
+                let auth = AuthMode::parse(&value.auth).ok_or_else(|| Error::from_reason("Choose None, API key or OAuth for authentication"))?;
+                let api_key = (auth == AuthMode::ApiKey).then_some(ApiKeySetting::EnvVar(value.api_key_env));
+                let item = CustomProvider { id: value.id, base_url: value.base_url, api: value.api, models: value.models, auth, api_key };
                 if let Some(current) = current { *current = item; } else { settings.custom_providers.push(item); }
             }
         }
@@ -234,6 +211,10 @@ pub(crate) async fn models_edit(data_dir: String, revision: String, input: Strin
     settings_json(saved)
 }
 
+async fn agent_dir(lease: &Lease) -> Result<std::path::PathBuf> {
+    Ok(models_backend(lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir)
+}
+
 fn agent_dir_check(agent_dir: &Path, project: Option<&Path>) -> Result<()> {
     require_entry(&agent_dir.join("agents"), true)?;
     if let Some(project) = project {
@@ -258,7 +239,6 @@ enum AgentChange {
     Delete { base: AgentRef },
 }
 
-fn agent_id(path: &Path) -> String { digest(path.as_os_str().as_encoded_bytes()) }
 fn agent_revision(def: &AgentDefinition) -> String { digest(def.to_text()) }
 fn agent_draft(def: &AgentDefinition) -> Value {
     json!({"name": def.name(), "description": def.description(), "model": def.model().as_ref().map_or(&[][..], ModelSpec::entries),
@@ -272,7 +252,7 @@ fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> R
     let mut draft = None;
     let listed = files.iter().map(|file| {
         if Some(file.path.as_path()) == selected { draft = Some(agent_draft(&file.definition)); }
-        json!({ "id": agent_id(&file.path), "revision": agent_revision(&file.definition), "name": file.definition.name(),
+        json!({ "id": path_id(&file.path), "revision": agent_revision(&file.definition), "name": file.definition.name(),
             "scope": if file.source == AgentSource::User { "user" } else { "project" }, "enabled": file.enabled })
     }).collect::<Vec<_>>();
     let problems = broken.iter().map(|(path, error)| format!("{}: {error}", path.display(), error = error.message)).collect::<Vec<_>>();
@@ -299,7 +279,7 @@ async fn agent_tools(lease: &Lease, project: Option<&Path>) -> Result<(Vec<Strin
 #[napi]
 pub(crate) async fn agent_definitions(data_dir: String, project: Option<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
+    let dir = agent_dir(&lease).await?;
     blocking(move || encode(agents_json(&dir, project.as_deref().map(Path::new), None)?.0)).await
 }
 
@@ -308,11 +288,11 @@ pub(crate) async fn agent_definitions(data_dir: String, project: Option<String>)
 pub(crate) async fn agent_definition_draft(data_dir: String, project: Option<String>, input: String) -> Result<String> {
     let reference: AgentRef = decode(&input)?;
     let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
+    let dir = agent_dir(&lease).await?;
     blocking(move || {
         let project = project.as_deref().map(Path::new);
         agent_dir_check(&dir, project)?;
-        let (path, complete) = agents::find_path(&dir, project, |path| agent_id(path) == reference.id).ok_or_else(stale)?;
+        let (path, complete) = agents::find_path(&dir, project, |path| path_id(path) == reference.id).ok_or_else(stale)?;
         require_entry(&path, false)?;
         let definition = fs::read_to_string(&path)
             .map_err(|err| operation_error("Read agent definition", err))
@@ -341,7 +321,7 @@ fn routing_stamp(discovery: &agents::Discovery) -> Option<String> {
 #[napi]
 pub(crate) async fn workflow_agents(data_dir: String, project: Option<String>, previous: Option<String>) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
+    let dir = agent_dir(&lease).await?;
     blocking(move || {
         let project = project.as_deref().map(Path::new);
         agent_dir_check(&dir, project)?;
@@ -370,7 +350,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
     agent_dir_check(dir, project)?;
     let (files, _) = agents::list(dir, project);
     let find = |reference: &AgentRef| -> Result<&AgentFile> {
-        let file = files.iter().find(|file| agent_id(&file.path) == reference.id).ok_or_else(stale)?;
+        let file = files.iter().find(|file| path_id(&file.path) == reference.id).ok_or_else(stale)?;
         require_entry(&file.path, false)?;
         if agent_revision(&file.definition) != reference.revision { return Err(stale()); }
         Ok(file)
@@ -434,13 +414,13 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
         }
     };
     let (listing, draft) = agents_json(dir, project, selected.as_deref())?;
-    encode(json!({"listing": listing, "selected": selected.as_deref().map(agent_id), "draft": draft}))
+    encode(json!({"listing": listing, "selected": selected.as_deref().map(path_id), "draft": draft}))
 }
 
 #[napi]
 pub(crate) async fn agent_definition_edit(data_dir: String, project: Option<String>, input: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let dir = models_backend(&lease).await?.files().await.map_err(|err| operation_error("Locate omp agents", err.message))?.agent_dir;
+    let dir = agent_dir(&lease).await?;
     let change = decode(&input)?;
     let tools = if matches!(change, AgentChange::Save { .. }) {
         agent_tools(&lease, project.as_deref().map(Path::new)).await?.0
@@ -450,22 +430,7 @@ pub(crate) async fn agent_definition_edit(data_dir: String, project: Option<Stri
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Route { agent: String, note: String }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Block { heading: String, text: String }
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum WorkflowRules {
-    Managed { name: String, description: String, allowed: Vec<String>, disallowed: Vec<String>, notes: String,
-        routing: Vec<Route>, steps: Vec<String>, blocks: Vec<Block> },
-    External { text: String },
-    HandWritten { text: String },
-    None,
-}
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WorkflowInput { role: String, models: Vec<String>, rules: WorkflowRules }
+struct WorkflowInput { role: String, models: Vec<String>, rules: Rules }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum WorkflowChange { Save { previous_role: Option<String>, workflow: Box<WorkflowInput> }, Delete { role: String } }
@@ -489,16 +454,7 @@ fn workflow_json(items: Vec<Workflow>, revision: String) -> Result<String> {
     let workflows = items.into_iter().map(|workflow| WorkflowInput {
         role: workflow.role,
         models: workflow.models.iter().map(ToString::to_string).collect(),
-        rules: match workflow.rules {
-            Rules::Managed { name, allowed, disallowed, notes, fields } => WorkflowRules::Managed {
-                name, allowed, disallowed, notes, description: fields.description, steps: fields.steps,
-                routing: fields.routing.into_iter().map(|note| Route { agent: note.agent, note: note.note }).collect(),
-                blocks: fields.blocks.into_iter().map(|block| Block { heading: block.heading, text: block.text }).collect(),
-            },
-            Rules::External { text } => WorkflowRules::External { text },
-            Rules::HandWritten { text } => WorkflowRules::HandWritten { text },
-            Rules::None => WorkflowRules::None,
-        },
+        rules: workflow.rules,
     }).collect::<Vec<_>>();
     encode(json!({"workflows": workflows, "revision": revision}))
 }
@@ -506,19 +462,10 @@ fn workflow_json(items: Vec<Workflow>, revision: String) -> Result<String> {
 fn workflow_input(input: WorkflowInput, previous: Option<&str>) -> Result<Workflow> {
     let mut role = input.role.trim().to_owned();
     let models = input.models.iter().map(|model| Selector::parse(model).map_err(|err| operation_error("Validate workflow model", err.message))).collect::<Result<_>>()?;
-    let rules = match input.rules {
-        WorkflowRules::Managed { name, description, allowed, disallowed, notes, routing, steps, blocks } => {
-            if previous.is_none() && role.is_empty() { role = workflows::role_for(&name).map_err(|err| operation_error("Name workflow role", err.message))?; }
-            Rules::Managed { name, allowed, disallowed, notes, fields: ManagedFields { description, steps,
-                routing: routing.into_iter().map(|note| RoutingNote { agent: note.agent, note: note.note }).collect(),
-                blocks: blocks.into_iter().map(|block| RuleBlock { heading: block.heading, text: block.text }).collect(),
-            } }
-        }
-        WorkflowRules::External { text } => Rules::External { text },
-        WorkflowRules::HandWritten { text } => Rules::HandWritten { text },
-        WorkflowRules::None => Rules::None,
-    };
-    Ok(Workflow { role, models, rules })
+    if previous.is_none() && role.is_empty() && let Rules::Managed { name, .. } = &input.rules {
+        role = workflows::role_for(name).map_err(|err| operation_error("Name workflow role", err.message))?;
+    }
+    Ok(Workflow { role, models, rules: input.rules })
 }
 
 #[napi]
@@ -526,14 +473,13 @@ pub(crate) async fn workflow_definitions(data_dir: String, known: Option<String>
     let lease = Lease::acquire(data_dir).await?;
     let backend = models_backend(&lease).await?;
     let files = backend.files().await.map_err(|err| operation_error("Read workflows", err.message))?;
-    let mut probed_revision = None;
+    let mut probed_revision = String::new();
     let listing = workflows::WorkflowFiles::new(&files).load_if(|snapshot| {
-        if known.is_none() { return true; }
-        probed_revision = Some(file_revision(snapshot.files()));
-        probed_revision != known
+        probed_revision = file_revision(snapshot.files());
+        known.as_ref() != Some(&probed_revision)
     }).map_err(|err| operation_error("Read workflows", err.message))?;
     match listing {
-        Some((items, snapshot)) => workflow_json(items, probed_revision.unwrap_or_else(|| file_revision(snapshot.files()))),
+        Some((items, _)) => workflow_json(items, probed_revision),
         None => encode(Value::Null),
     }
 }
@@ -615,6 +561,20 @@ mod tests {
             let error = agent_definition_choices(dir.into(), Some(dir.into())).await.unwrap_err();
             assert!(error.reason.starts_with("Read app config:"));
         }).await;
+    }
+
+    #[test]
+    fn managed_workflows_keep_flat_wire_fields_and_reject_unknown_route_keys() {
+        let mut input = json!({"role": "", "models": [], "rules": {
+            "kind": "managed", "name": "Draft", "description": "Write", "notes": "",
+            "allowed": ["reviewer"], "disallowed": [], "steps": [], "blocks": [],
+            "routing": [{"agent": "reviewer", "note": "Check drafts"}]
+        }});
+        let workflow = workflow_input(decode(&input.to_string()).unwrap(), None).unwrap();
+        assert_eq!(workflow.role, "DRAFT");
+        assert_eq!(response(workflow_json(vec![workflow], String::new()))["workflows"][0]["rules"], input["rules"]);
+        input["rules"]["routing"][0]["unexpected"] = json!(true);
+        assert!(decode::<WorkflowInput>(&input.to_string()).is_err());
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fmt::Write;
 use std::path::Path;
 
 use napi::{Error, Result, Status};
@@ -43,11 +42,7 @@ fn revision(project: &str, shared: bool, file: &Snapshot) -> String {
     hash.update(project.as_bytes());
     hash.update([u8::from(shared), u8::from(file.contents().is_some())]);
     if let Some(bytes) = file.contents() { hash.update(bytes); }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finalize() {
-        write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
-    }
-    hex
+    super::preferences::hex_digest(hash.finalize())
 }
 
 #[derive(Serialize)]
@@ -87,28 +82,28 @@ async fn register_note_folder(data_dir: String, cwd: String) -> Result<String> {
     }).await
 }
 
-#[napi]
-async fn load_project_note(data_dir: String, project: String) -> Result<String> {
-    Lease::acquire(data_dir).await?.projects(move |lease| {
-        let store = FileSettingsStore::in_data_dir(lease.data_dir());
-        require_project(lease, &store, &project)?;
-        let (shared, file) = store.load_note_snapshot(&project).map_err(|e| operation_error("Load project note", e))?;
-        serialize(&project, shared, &file)
-    }).await
-}
-
-#[napi]
-async fn save_project_note(data_dir: String, project: String, base_revision: String, text: String, shared: bool) -> Result<String> {
+async fn project_note(data_dir: String, project: String, edit: Option<(String, String, bool)>) -> Result<String> {
     Lease::acquire(data_dir).await?.projects(move |lease| {
         let store = FileSettingsStore::in_data_dir(lease.data_dir());
         require_project(lease, &store, &project)?;
         let base = store.load_note_snapshot(&project).map_err(|e| operation_error("Load project note", e))?;
+        let Some((base_revision, text, shared)) = edit else { return serialize(&project, base.0, &base.1) };
         if base_revision != revision(&project, base.0, &base.1) { return Err(stale()); }
         let file = store.save_note_checked(&project, base, &text, shared).map_err(|e| {
             if e.code == Errc::Conflict { stale() } else { operation_error("Save project note", e) }
         })?;
         serialize(&project, shared, &file)
     }).await
+}
+
+#[napi]
+async fn load_project_note(data_dir: String, project: String) -> Result<String> {
+    project_note(data_dir, project, None).await
+}
+
+#[napi]
+async fn save_project_note(data_dir: String, project: String, base_revision: String, text: String, shared: bool) -> Result<String> {
+    project_note(data_dir, project, Some((base_revision, text, shared))).await
 }
 
 #[cfg(test)]
