@@ -111,6 +111,8 @@ impl TestServer {
     }
 }
 
+pub type ToolRequest = (&'static str, serde_json::Value);
+
 pub struct Rig {
     pub dir: tempfile::TempDir,
     pub server: TestServer,
@@ -167,12 +169,7 @@ impl Rig {
         Self { dir, server, known_hosts, asked, tools, service }
     }
 
-    pub async fn call(
-        &self,
-        session: &str,
-        tool: &str,
-        args: serde_json::Value,
-    ) -> Result<String, String> {
+    pub async fn call(&self, session: &str, (tool, args): ToolRequest) -> Result<String, String> {
         let ctx = CallCtx { session_id: session.into(), ..Default::default() };
         let out = call(&self.tools, ctx, tool, args).await.map_err(|e| e.message)?;
         if out.is_error { Err(out.joined_text()) } else { Ok(out.joined_text()) }

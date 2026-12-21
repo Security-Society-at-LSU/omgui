@@ -77,31 +77,31 @@ fn copy_back_refuses_a_replaced_workspace_directory() {
     assert!(!elsewhere.join("guest.txt").exists(), "copy-back must not follow the replacement link");
 }
 
-fn conflict(root: &Path, initial: &[(&str, &str)], (path, edit): (&str, &str), returned: &[(&str, &str)]) -> (PathBuf, Error) {
-    let workspace = tree(root, "ws", initial);
+#[track_caller]
+fn conflict(initial: &[(&str, &str)], (path, edit): (&str, &str), returned: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Error) {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = tree(root.path(), "ws", initial);
     let base = manifest(&workspace, LIMITS).unwrap();
     let host_file = workspace.join(path);
     std::fs::write(&host_file, edit).unwrap();
-    let staging = tree(root, "staging", returned);
+    let staging = tree(root.path(), "staging", returned);
     let error = apply(&workspace, &staging, &base).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);
     assert_eq!(std::fs::read_to_string(host_file).unwrap(), edit);
-    (workspace, error)
+    (root, workspace, error)
 }
 
 #[test]
 fn apply_keeps_host_edits_and_reports_them() {
-    let root = tempfile::tempdir().unwrap();
-    let (_, error) = conflict(root.path(), &[("changed.txt", "a")], ("changed.txt", "host!"), &[("changed.txt", "sb")]);
+    let (_root, _, error) = conflict(&[("changed.txt", "a")], ("changed.txt", "host!"), &[("changed.txt", "sb")]);
     assert!(error.message.contains("changed.txt changed on this machine during the run"), "{error}", error = error.message);
 }
 
 #[test]
 fn apply_refuses_every_change_when_any_file_conflicts() {
-    let root = tempfile::tempdir().unwrap();
     let initial = [("changed.txt", "a"), ("other.txt", "a"), ("gone.txt", "a")];
     let returned = [("changed.txt", "sb"), ("other.txt", "sb"), ("new.txt", "new")];
-    let (workspace, error) = conflict(root.path(), &initial, ("changed.txt", "host!"), &returned);
+    let (_root, workspace, error) = conflict(&initial, ("changed.txt", "host!"), &returned);
     assert!(error.to_string().contains("changed.txt changed on this machine during the run"), "{error}");
     assert!(error.to_string().contains("no sandbox changes were applied"), "the error must not imply the rest landed: {error}");
     assert_eq!(std::fs::read_to_string(workspace.join("other.txt")).unwrap(), "a");
@@ -125,8 +125,7 @@ fn apply_handles_file_and_directory_replacements() {
 
 #[test]
 fn directory_replacement_refuses_new_host_files_before_removing_anything() {
-    let root = tempfile::tempdir().unwrap();
-    let (workspace, _) = conflict(root.path(), &[("dir/sub/old", "old")], ("dir/sub/new", "host"), &[("dir", "guest")]);
+    let (_root, workspace, _) = conflict(&[("dir/sub/old", "old")], ("dir/sub/new", "host"), &[("dir", "guest")]);
     assert_eq!(std::fs::read_to_string(workspace.join("dir/sub/old")).unwrap(), "old");
 }
 

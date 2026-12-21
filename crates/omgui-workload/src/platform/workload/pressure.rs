@@ -457,6 +457,13 @@ pub(super) mod sampler {
             }
         }
 
+        #[track_caller]
+        fn expect_transition(machine: &mut Machine, seconds: std::ops::RangeInclusive<u64>, signals: PressureSignals, from: PressureState, to: PressureState) {
+            let second = *seconds.end();
+            during(machine, *seconds.start()..second, signals, from);
+            assert_eq!(at(machine, second, signals), to, "at second {second}");
+        }
+
         #[test]
         fn insufficient_launch_room_holds_before_stalls_and_waits_for_stable_recovery() {
             let mut machine = Machine::new(true);
@@ -464,8 +471,7 @@ pub(super) mod sampler {
             machine.update(Duration::ZERO, 0, signals, true);
             assert_eq!(machine.status.state, Hold);
             assert_eq!(machine.status.last_transition.unwrap().reason, PressureReason::LowMemoryHeadroom);
-            during(&mut machine, 1..=30, signals, Hold);
-            assert_eq!(at(&mut machine, 31, signals), Watch);
+            expect_transition(&mut machine, 1..=31, signals, Hold, Watch);
         }
 
         #[test]
@@ -475,8 +481,7 @@ pub(super) mod sampler {
             during(&mut machine, 0..=9, stall, Normal);
             assert_eq!(at(&mut machine, 10, PressureSignals::default()), Normal);
             let low = PressureSignals { host: readings(0.0, 0.0, 9.0), ..PressureSignals::default() };
-            during(&mut machine, 11..=20, low, Normal);
-            assert_eq!(at(&mut machine, 21, low), Watch);
+            expect_transition(&mut machine, 11..=21, low, Normal, Watch);
             let change = machine.status.last_transition.unwrap();
             assert_eq!(change.scope, Some(PressureScope::Host));
             assert_eq!(change.reason, PressureReason::LowMemoryHeadroom);
@@ -501,8 +506,7 @@ pub(super) mod sampler {
                 cgroup_scope: Some(PressureScope::CurrentCgroup),
                 host: readings(0.0, 0.0, 50.0),
             };
-            during(&mut machine, 0..10, severe, Normal);
-            assert_eq!(at(&mut machine, 10, severe), Hold);
+            expect_transition(&mut machine, 0..=10, severe, Normal, Hold);
             let status = serde_json::to_value(machine.status).unwrap();
             assert_eq!(status["state"], "hold");
             assert_eq!(status["last_transition"]["reason"], "sustained_memory_pressure");
@@ -515,13 +519,11 @@ pub(super) mod sampler {
             during(&mut machine, 11..=40, healthy, Hold);
             let boundary = PressureSignals { cgroup: readings(0.0, 0.0, 8.0), ..severe };
             assert_eq!(at(&mut machine, 41, boundary), Hold);
-            during(&mut machine, 42..=71, healthy, Hold);
-            assert_eq!(at(&mut machine, 72, healthy), Watch);
+            expect_transition(&mut machine, 42..=72, healthy, Hold, Watch);
             let change = machine.status.last_transition.unwrap();
             assert_eq!(change.scope, Some(PressureScope::CurrentCgroup));
             assert_eq!(change.condition_duration_s, 30);
-            during(&mut machine, 73..=102, healthy, Watch);
-            assert_eq!(at(&mut machine, 103, healthy), Normal);
+            expect_transition(&mut machine, 73..=103, healthy, Watch, Normal);
         }
 
         #[test]
@@ -530,13 +532,11 @@ pub(super) mod sampler {
             let bad = readings(2.0, 2.0, 3.0);
             let good = readings(0.0, 0.0, 30.0);
             let mut signals = omgui(bad, bad);
-            during(&mut machine, 0..10, signals, Normal);
-            assert_eq!(at(&mut machine, 10, signals), Hold);
+            expect_transition(&mut machine, 0..=10, signals, Normal, Hold);
             signals.host = good;
             during(&mut machine, 11..=45, signals, Hold);
             signals.cgroup = good;
-            during(&mut machine, 46..=75, signals, Hold);
-            assert_eq!(at(&mut machine, 76, signals), Watch);
+            expect_transition(&mut machine, 46..=76, signals, Hold, Watch);
             assert_eq!(machine.status.last_transition.unwrap().scope, Some(PressureScope::Omgui));
         }
 
@@ -565,8 +565,7 @@ pub(super) mod sampler {
 
                 signals.cgroup.memory_full_avg10_pct = Some(0.0);
                 signals.cgroup.memory_some_avg10_pct = Some(0.0);
-                during(&mut machine, 24..54, signals, Hold);
-                assert_eq!(at(&mut machine, 54, signals), Watch);
+                expect_transition(&mut machine, 24..=54, signals, Hold, Watch);
             }
         }
 
@@ -618,8 +617,7 @@ pub(super) mod sampler {
             assert_eq!(change.observed.cgroup.oom_kill_delta, Some(1));
             during(&mut machine, 6..=40, managed(None), Hold);
             during(&mut machine, 41..=70, managed(Some(2)), Hold);
-            during(&mut machine, 71..=101, managed(Some(3)), Hold);
-            assert_eq!(at(&mut machine, 102, managed(Some(3))), Watch);
+            expect_transition(&mut machine, 71..=102, managed(Some(3)), Hold, Watch);
         }
 
         #[test]
@@ -643,8 +641,7 @@ pub(super) mod sampler {
             assert_eq!(unavailable["sample_seq"], 1);
             let hot = PressureSignals { host: readings(5.0, 2.0, 4.0), ..PressureSignals::default() };
             assert_eq!(at(&mut machine, 1, hot), Normal);
-            during(&mut machine, 20..=29, hot, Normal);
-            assert_eq!(at(&mut machine, 30, hot), Hold);
+            expect_transition(&mut machine, 20..=30, hot, Normal, Hold);
         }
 
         #[test]
