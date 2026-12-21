@@ -29,6 +29,11 @@ mod parity_programs;
 mod parity_runner;
 mod snapshots;
 
+struct RunnerTrace {
+    limit: usize,
+    messages: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct TestHost {
     data: PathBuf,
@@ -36,7 +41,10 @@ pub(super) struct TestHost {
     sequence: usize,
     queue: VecDeque<Value>,
     launches: Vec<Value>,
-    prompts: Vec<String>,
+    settings: Vec<String>,
+    answers: Vec<(String, u64, Value)>,
+    runner: Option<RunnerTrace>,
+    busy_worker: Option<String>,
     closed: Vec<String>,
     cards: Vec<Value>,
     approvals: Vec<Value>,
@@ -61,7 +69,10 @@ impl Host for TestHost {
     fn call(&mut self, call: HostCall) -> RpcResult {
         match call {
             HostCall::Mount {} => return Ok(json!({"root":self.data.join("extensions/jam"),"home":self.data,"global":self.data.join("jams")})),
-            HostCall::Subscribe { .. } | HostCall::Changed { .. } | HostCall::Recover { .. } | HostCall::Policy { .. } | HostCall::Awaiting { .. } | HostCall::Notify { .. } => (),
+            HostCall::Subscribe { .. } | HostCall::Changed { .. } | HostCall::Recover { .. } | HostCall::Policy { .. } | HostCall::Awaiting { .. } => (),
+            HostCall::Notify { message } => {
+                if let Some(runner) = &mut self.runner { runner.messages.push(message); }
+            }
             HostCall::Unique {} => { self.sequence += 1; return Ok(json!(format!("run-{}", self.sequence))); }
             HostCall::Ancestors { session } => return match session.as_str() {
                 "unknown" => Err("parent_not_active".into()),
@@ -82,13 +93,21 @@ impl Host for TestHost {
                 return Ok(json!({"defaults":defaults,"roles":self.roles.as_deref().unwrap_or_default(),"complete":self.roles.is_some()}));
             }
             HostCall::Agents { source: Some(source), .. } => return test_agent(&source),
-            HostCall::Context { .. } => return Ok(json!({"enabled":true,"limit":8,"cwd":self.cwd,"overrides":self.overrides})),
+            HostCall::Context { .. } => {
+                let limit = self.runner.as_ref().map_or(8, |runner| runner.limit);
+                return Ok(json!({"enabled":true,"limit":limit,"cwd":self.cwd,"overrides":self.overrides}));
+            }
             HostCall::Admit { request, program, .. } => {
                 self.queue.retain(|q| q["request"] != request);
                 self.queue.push_back(json!({"request":request,"program":program}));
             }
             HostCall::Withdraw { request } => self.queue.retain(|q| q["request"] != request),
             HostCall::Spawn(spawn) => {
+                let join = spawn.board_join.as_ref().unwrap();
+                assert_eq!(join.root, spawn.session);
+                assert_eq!(spawn.args["title"], join.label);
+                assert_eq!(spawn.by, "jam");
+                assert!(!spawn.native);
                 if self.denied { return Err("access_escalation_denied".into()); }
                 self.launches.push(spawn.args);
                 return Ok(json!({"session":format!("worker-{}",self.launches.len())}));
@@ -109,14 +128,21 @@ impl Host for TestHost {
                 return Ok(json!({"request":review}));
             }
             HostCall::Cancel { request } => self.closed.push(request),
-            HostCall::Card { card, .. } => { self.cards.push(card); return Ok(json!(self.cards.len())); }
+            HostCall::Card { session, request, card } => {
+                if let Some(runner) = &mut self.runner && card.get("options").is_some() {
+                    assert_eq!(session, ROOT);
+                    runner.messages.push(request);
+                }
+                self.cards.push(card);
+                return Ok(json!(self.cards.len()));
+            }
             HostCall::Notice(message) => {
-                if self.blocked { return Ok(json!("blocked")); }
+                if self.blocked || self.busy_worker.as_ref() == Some(&message.session) { return Ok(json!("blocked")); }
                 self.notices.push(message);
                 return Ok(json!("queued"));
             }
-            HostCall::SaveSettings { settings } => self.prompts.push(settings.to_string()),
-            HostCall::Answer { session, .. } => self.prompts.push(session),
+            HostCall::SaveSettings { settings } => self.settings.push(settings.to_string()),
+            HostCall::Answer { session, decision, answer } => self.answers.push((session, decision, answer)),
             call => panic!("unexpected host call: {call:?}"),
         }
         Ok(Value::Null)
@@ -190,6 +216,21 @@ impl Fixture {
         self.request(ExtensionCall::Action { tile: "jam".into(), action: action.into(), gesture, payload })
     }
     fn open(&self) -> String { self.action("lead", "open", json!({}), false).unwrap().as_str().unwrap().into() }
+    fn command(&self, text: &str) -> Value {
+        let args = text.trim_start_matches('/').strip_prefix("jammin").unwrap().trim();
+        let mut result = self.request(ExtensionCall::Command {
+            name: "jammin".into(), args: args.into(), text: text.into(), session: ROOT.into(), origin: crate::USER.into(),
+        }).unwrap();
+        assert_eq!(result["handled"], true);
+        assert!(result.get("prompt").is_none());
+        result["context"].take()
+    }
+    fn reviews(&self) -> Value {
+        let read = self.action(ROOT, "reviews", json!({}), false).unwrap();
+        let text = read.as_str().unwrap();
+        assert!(!text.contains("jam-exec-v2"));
+        serde_json::from_str(text).unwrap()
+    }
     fn tool(&self, session: &str, name: &str, args: Value) -> Result<String,String> {
         let ctx = ToolContext { session: session.into(), caller: None, parent: None };
         let reply = self.request(ExtensionCall::Tool(ToolCall { name: name.into(), args, ctx }))?;

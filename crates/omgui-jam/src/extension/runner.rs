@@ -6,8 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use omgui_bus::SessionId;
-use omgui_harness_api::Prompt;
 use omgui_ext_api::{BoardJoin, HostCall, Spawn};
 use serde_json::{Value, json};
 use crate::{MAIN, USER};
@@ -60,10 +58,10 @@ pub struct Runs {
     notices: BTreeMap<String, VecDeque<Notice>>,
 }
 
-pub fn main_of(app: &Runtime, session: &str) -> Option<String> {
+pub fn main_of<'a>(app: &'a Runtime<'_>, session: &str) -> Option<&'a str> {
     let runs = &app.state.runs;
-    runs.sessions.get(session).map(|binding| binding.main.clone())
-        .or_else(|| runs.native.get(session).map(|binding| binding.main.clone()))
+    runs.sessions.get(session).map(|binding| binding.main.as_str())
+        .or_else(|| runs.native.get(session).map(|binding| binding.main.as_str()))
 }
 
 pub(super) fn suppress_ping(app: &Runtime, session: &str, channel_add: Option<&str>) -> bool {
@@ -510,8 +508,8 @@ pub(super) fn ended(app: &mut Runtime, id: &str, closed: bool) {
     drive(app);
 }
 
-pub(super) fn launch_settled(app: &mut Runtime, id: &SessionId, started: bool) {
-    if started { drive(app) } else { send_failed(app, id.as_str()) }
+pub(super) fn launch_settled(app: &mut Runtime, id: &str, started: bool) {
+    if started { drive(app) } else { send_failed(app, id) }
 }
 
 pub fn send_failed(app: &mut Runtime, id: &str) {
@@ -698,7 +696,7 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
                 if let Some(outcomes) = run.outcomes(&path) {
                     let text = format!("This node ended its turn without reporting an outcome. Call jam_done with outcome one of [{}] and a summary, then end this turn.", outcomes.join(", "));
                     enqueue_notice(app, &session, Notice { ask: true, text });
-                    release(app, &SessionId::from(session.as_str()));
+                    release(app, &session);
                 }
             }
             Action::Stop { session, .. } => {
@@ -725,7 +723,7 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
                 let result = app.services.boards.post(&key.0, &key.0, Some(MAIN), "Jam run result", &summary);
                 app.report("Can't post jam run result", result);
                 enqueue_notice(app, &key.0, Notice { ask: false, text });
-                release(app, &SessionId::from(key.0.as_str()));
+                release(app, &key.0);
             }
         }
     }
@@ -740,22 +738,22 @@ pub(super) fn has_queued_ask(app: &Runtime, id: &str) -> bool {
     app.state.runs.notices.get(id).is_some_and(|queue| queue.iter().any(|notice| notice.ask))
 }
 
-pub fn release(app: &mut Runtime, id: &SessionId) -> bool {
-    let Some(notice) = app.state.runs.notices.get(id.as_str()).and_then(VecDeque::front) else { return false };
-    let mut prompt = Prompt { text: notice.text.clone(), by: "jam".into(), ..Default::default() };
-    pings::attach_context(app, id.as_str(), &mut prompt);
-    if !app.notice(id.as_str(), prompt, None, false) { return false; }
-    app.report("Release capacity", app.call(HostCall::Awaiting { session: id.to_string(), waiting: false }));
+pub fn release(app: &mut Runtime, id: &str) -> bool {
+    let Some(notice) = app.state.runs.notices.get(id).and_then(VecDeque::front) else { return false };
+    let text = notice.text.clone();
+    let context = pings::context(app, id);
+    if !app.notice(id, text, context, None, false) { return false; }
+    app.report("Release capacity", app.call(HostCall::Awaiting { session: id.into(), waiting: false }));
     let queues = &mut app.state.runs.notices;
-    let queue = queues.get_mut(id.as_str()).unwrap();
+    let queue = queues.get_mut(id).unwrap();
     queue.pop_front();
-    if queue.is_empty() { queues.remove(id.as_str()); }
+    if queue.is_empty() { queues.remove(id); }
     true
 }
 
 pub(super) fn drive(app: &mut Runtime) {
     let waiting: Vec<_> = app.state.runs.notices.iter().filter(|(_, queue)| queue.front().is_some_and(|notice| notice.ask))
-        .map(|(session, _)| SessionId::from(session.as_str())).collect();
+        .map(|(session, _)| session.clone()).collect();
     for id in waiting { release(app, &id); }
 }
 

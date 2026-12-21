@@ -3647,7 +3647,6 @@ dependencies = [
  "omgui-exec",
  "omgui-ext-api",
  "omgui-fs",
- "omgui-harness-api",
  "omgui-settings-api",
  "omgui-util-api",
  "schemars",

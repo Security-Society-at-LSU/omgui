@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 use crate::USER;
 use crate::board::{AutoState, Board, BoardSnapshot, Boards, Post};
 use crate::graph::Edge;
 use crate::run::{qualify, FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore};
-use omgui_util_api::LockExt;
 use serde::{Deserialize, Serialize};
 
 use super::Runtime;
@@ -76,7 +75,7 @@ struct RunSnapshot<'a> {
     open_incidents: usize,
     detailed: bool,
     #[serde(flatten)]
-    detail: Option<Arc<RunDetail>>,
+    detail: Option<&'a RunDetail>,
 }
 
 #[derive(Serialize)]
@@ -90,15 +89,15 @@ struct RunDetail {
 
 #[derive(Default)]
 pub(super) struct RunSnapshots {
-    primary: Mutex<Option<CachedDetail>>,
-    history: Mutex<Option<CachedDetail>>,
+    primary: Option<CachedDetail>,
+    history: Option<CachedDetail>,
 }
 
 struct CachedDetail {
     root: String,
     id: String,
     revisions: (u64, u64),
-    detail: Arc<RunDetail>,
+    detail: RunDetail,
 }
 
 #[derive(Serialize)]
@@ -360,7 +359,6 @@ fn program_reviews(root: &str, revision: &str, run: &Run) -> String {
 struct History<'a> {
     boards: &'a Boards,
     run_store: &'a RunStore,
-    snapshots: &'a RunSnapshots,
 }
 
 impl super::Jam {
@@ -370,8 +368,8 @@ impl super::Jam {
         let Some((root, boards, run_store)) = source else {
             return if reviews_only { Ok(empty_reviews(known)) } else { encode(empty_snapshot(known)) };
         };
-        let history = History { boards: &boards, run_store: &run_store, snapshots: &RunSnapshots::default() };
-        if reviews_only { history.reviews(root, known, None) } else { history.snapshot(root, known, detail, encode) }
+        let history = History { boards: &boards, run_store: &run_store };
+        if reviews_only { history.reviews(root, known, None) } else { history.snapshot(root, known, detail, &mut RunSnapshots::default(), encode) }
     }
 }
 
@@ -387,19 +385,21 @@ fn empty_snapshot(known: Option<&str>) -> Option<JamSnapshot<'static>> {
     (known != Some("")).then(JamSnapshot::default)
 }
 
-impl Runtime<'_> {
+impl super::runtime::Services {
     fn history(&self) -> History<'_> {
-        History { boards: &self.services.boards, run_store: &self.services.run_store, snapshots: &self.state.snapshots }
+        History { boards: &self.boards, run_store: &self.run_store }
     }
+}
 
+impl Runtime<'_> {
     pub fn session_jam_reviews_since(&self, session: &str, known: Option<&str>) -> Result<Option<String>, String> {
         let Some(root) = session_board_root(self, session)? else { return Ok(empty_reviews(known)) };
-        self.history().reviews(root, known, Some(self))
+        self.services.history().reviews(root, known, Some(self))
     }
 
-    pub fn session_jam_snapshot_since(&self, session: &str, known: Option<&str>, detail: Option<&str>) -> omgui_ext_api::RpcResult {
+    pub fn session_jam_snapshot_since(&mut self, session: &str, known: Option<&str>, detail: Option<&str>) -> omgui_ext_api::RpcResult {
         let Some(root) = session_board_root(self, session)? else { return Ok(serde_json::json!(empty_snapshot(known))) };
-        self.history().snapshot(root, known, detail, |snapshot| Ok(serde_json::json!(snapshot)))
+        self.services.history().snapshot(root, known, detail, &mut self.state.snapshots, |snapshot| Ok(serde_json::json!(snapshot)))
     }
 }
 
@@ -423,9 +423,9 @@ impl History<'_> {
 
     fn snapshot<T>(
         &self, root: String, known: Option<&str>, detail: Option<&str>,
-        render: impl for<'a> FnOnce(Option<JamSnapshot<'a>>) -> Result<T, String>,
+        snapshots: &mut RunSnapshots, render: impl for<'a> FnOnce(Option<JamSnapshot<'a>>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let Self { boards, run_store, snapshots } = *self;
+        let Self { boards, run_store } = *self;
         let run_revision = run_store.revision(&root);
         let presence = boards.presence(&root);
         let presence_offset = presence.iter().filter(|(_, state)| **state != AutoState::Idle)
@@ -502,7 +502,7 @@ fn post_snapshot<'a>(board: &'a Board, post: &'a Post, label: &str) -> PostSnaps
 }
 
 fn run_snapshots<'a>(
-    run_store: &RunStore, board: &'a Board, requested: Option<&str>, snapshots: &RunSnapshots, revisions: (u64, u64),
+    run_store: &RunStore, board: &'a Board, requested: Option<&str>, snapshots: &'a mut RunSnapshots, revisions: (u64, u64),
 ) -> Result<Vec<RunSnapshot<'a>>, String> {
     let mut runs = Vec::with_capacity(board.runs.len());
     let (mut live, mut history) = (None, None);
@@ -520,19 +520,14 @@ fn run_snapshots<'a>(
     }
     let primary = live.unwrap_or(0);
     let history = history.filter(|&index| index != primary);
-    for (index, slot) in [(Some(primary), &snapshots.primary), (history, &snapshots.history)] {
+    for (index, slot) in [(Some(primary), &mut snapshots.primary), (history, &mut snapshots.history)] {
         let Some(run) = index.and_then(|index| runs.get_mut(index)) else { continue };
-        run.detail = slot.locked().as_ref()
-            .filter(|cached| cached.revisions == revisions && cached.root == board.root && cached.id == run.id)
-            .map(|cached| Arc::clone(&cached.detail));
-        if run.detail.is_none() && let Some(detail) = run_detail(run_store, board, run.id)? {
-            let detail = Arc::new(detail);
-            *slot.locked() = Some(CachedDetail {
-                root: board.root.clone(), id: run.id.to_owned(), revisions, detail: Arc::clone(&detail),
-            });
-            run.detail = Some(detail);
+        if !slot.as_ref().is_some_and(|cached| cached.revisions == revisions && cached.root == board.root && cached.id == run.id) {
+            let Some(detail) = run_detail(run_store, board, run.id)? else { continue };
+            *slot = Some(CachedDetail { root: board.root.clone(), id: run.id.to_owned(), revisions, detail });
         }
-        run.detailed = run.detail.is_some();
+        run.detail = slot.as_ref().map(|cached| &cached.detail);
+        run.detailed = true;
     }
     Ok(runs)
 }

@@ -16,8 +16,6 @@ use crate::settings::JamSettings;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
-use omgui_bus::SessionId;
-use omgui_harness_api::Prompt;
 use omgui_ext_api::{Manifest, Tool, ToolCall};
 use crate::board::{AutoState, Board};
 use crate::run::Resolve;
@@ -35,7 +33,7 @@ struct State {
     incidents: incidents::Wakes,
     exec: exec::Programs,
     runs: runner::Runs,
-    snapshots: std::sync::Arc<snapshot::RunSnapshots>,
+    snapshots: snapshot::RunSnapshots,
     members: HashMap<String, String>,
     digests: HashMap<String, Instant>,
 }
@@ -226,16 +224,14 @@ fn open(app: &mut Runtime, session: &str) -> Result<String, String> {
     Ok(root)
 }
 
-fn prepare_send(app: &mut Runtime, session: &SessionId, prompt: &mut Prompt, matched: bool) {
-    if prompt.by == "jam" { return; }
+fn prepare_send(app: &mut Runtime, id: &str, command: Option<&str>) -> Option<String> {
     let mut design_graph = false;
-    let id = session.as_str();
-    let (root, first) = if matched {
+    let (root, first) = if let Some(text) = command {
         let (root, created) = match create(app, id) {
             Ok(opened) => opened,
-            Err(error) => { app.notify(format!("Can't attach the jam board: {error}")); return; }
+            Err(error) => { app.notify(format!("Can't attach the jam board: {error}")); return None; }
         };
-        if let Some((graph, args)) = invocation(&prompt.text) {
+        if let Some((graph, args)) = invocation(text) {
             match runner::start_config(app, &root, &graph, args, false) {
                 Ok(()) => app.close_sessions(),
                 Err(error) => app.notify(error),
@@ -245,41 +241,36 @@ fn prepare_send(app: &mut Runtime, session: &SessionId, prompt: &mut Prompt, mat
         }
         (root, created)
     } else {
-        let Some(root) = root_of(app, id) else { return };
-        (root, false)
+        (root_of(app, id)?, false)
     };
-    if root != id { return; }
-    if let Ok(board) = app.services.boards.load(&root) {
-        let effective = match runner::effective_settings(app, &root, &board) {
-            Ok(effective) => effective,
-            Err(error) => { app.notify(format!("Can't read jam settings: {error}")); return; }
-        };
-        let now = Instant::now();
-        let interval = Duration::from_secs(effective.jam.digest_interval_secs);
-        let digest = first || app.state.digests.get(id).is_none_or(|last| now.duration_since(*last) >= interval);
-        let unread = digest.then(|| board.unread(id));
-        let count = unread.as_ref().map_or_else(|| unread_count(&board, id), Vec::len);
-        if !first && !design_graph && count == 0 { return; }
-        let context = prompt.context.get_or_insert_with(String::new);
-        if first {
-            if !context.is_empty() { context.push_str("\n\n"); }
-            write_introduction(context, &board, id, effective.jam.first_prompt_titles, None);
-        }
-        if design_graph {
-            if !context.is_empty() { context.push_str("\n\n"); }
-            context.push_str(LEAD_GRAPH_INSTRUCTIONS);
-            let _ = write!(context, "\nThe default program timeout for new runs is {} seconds.", effective.jam.program_timeout_secs);
-        }
-        if count != 0 {
-            if !context.is_empty() { context.push_str("\n\n"); }
-            if let Some(unread) = unread {
-                pings::digest(context, &unread, effective.jam.digest_items);
-                app.state.digests.insert(root, now);
-            } else {
-                let _ = write!(context, "Board: {count} unread (board_titles to skim)");
-            }
+    if root != id { return None; }
+    let board = app.services.boards.load(&root).ok()?;
+    let effective = match runner::effective_settings(app, &root, &board) {
+        Ok(effective) => effective,
+        Err(error) => { app.notify(format!("Can't read jam settings: {error}")); return None; }
+    };
+    let now = Instant::now();
+    let interval = Duration::from_secs(effective.jam.digest_interval_secs);
+    let digest = first || app.state.digests.get(id).is_none_or(|last| now.duration_since(*last) >= interval);
+    let unread = digest.then(|| board.unread(id));
+    let count = unread.as_ref().map_or_else(|| unread_count(&board, id), Vec::len);
+    let mut context = String::new();
+    if first { write_introduction(&mut context, &board, id, effective.jam.first_prompt_titles, None); }
+    if design_graph {
+        if !context.is_empty() { context.push_str("\n\n"); }
+        context.push_str(LEAD_GRAPH_INSTRUCTIONS);
+        let _ = write!(context, "\nThe default program timeout for new runs is {} seconds.", effective.jam.program_timeout_secs);
+    }
+    if count != 0 {
+        if !context.is_empty() { context.push_str("\n\n"); }
+        if let Some(unread) = unread {
+            pings::digest(&mut context, &unread, effective.jam.digest_items);
+            app.state.digests.insert(root, now);
+        } else {
+            let _ = write!(context, "Board: {count} unread (board_titles to skim)");
         }
     }
+    (!context.is_empty()).then_some(context)
 }
 
 fn set_permissions(app: &mut Runtime, root: &str, mode: &str) {
@@ -302,8 +293,7 @@ fn permissions_changed(app: &mut Runtime, root: &str, mode: &str) {
     if mode == "full" { runner::release_held(app, root); }
 }
 
-fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) {
-    let caller = id.as_str();
+fn changed(app: &mut Runtime, caller: &str, change: EventKind) {
     let state = match change {
         EventKind::TurnStarted => AutoState::Working,
         EventKind::TurnEnded { ref status, .. } if status == "error" => AutoState::Error,
@@ -312,7 +302,7 @@ fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) {
         EventKind::Closed => AutoState::Done,
         EventKind::Loaded => {
             if let Some(root) = root_of(app, caller) {
-                if root == caller { incidents::raise_cards(app, caller); }
+                if root == caller { incidents::restore(app, caller, false); }
                 if app.services.boards.load(&root).is_ok_and(|board| board.member(caller).is_some()) {
                     remember(app, &root, caller);
                 }
@@ -320,11 +310,11 @@ fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) {
             app.report("Recover graph sessions", app.call(HostCall::Recover { session: caller.into() }));
             return;
         }
-        EventKind::DecisionAnswered | EventKind::Ready => return ready(app, id),
-        EventKind::LaunchSettled { started, .. } => return runner::launch_settled(app, id, started),
+        EventKind::DecisionAnswered | EventKind::Ready => return ready(app, caller),
+        EventKind::LaunchSettled { started, .. } => return runner::launch_settled(app, caller, started),
         EventKind::Delivered { request, outcome } => {
             let rejected = matches!(outcome, omgui_ext_api::Delivery::Rejected);
-            return if request == "incident" { incidents::delivered(app, id, rejected) } else { pings::delivered(app, id, rejected) };
+            return if request == "incident" { incidents::delivered(app, caller, rejected) } else { pings::delivered(app, caller, rejected) };
         }
         EventKind::NativeWorker { attempt, status } => return runner::worker_end(app, &attempt, status["error"].as_str()),
     };
@@ -346,14 +336,14 @@ fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) {
     match change {
         EventKind::Closed => {
             runner::ended(app, caller, true);
-            pings::release_blocked(app, id);
+            pings::release_blocked(app, caller);
         }
         EventKind::TurnEnded { .. } => runner::ended(app, caller, false),
         _ => {},
     }
 }
 
-fn ready(app: &mut Runtime, id: &SessionId) {
+fn ready(app: &mut Runtime, id: &str) {
     incidents::release(app, id);
     if !runner::release(app, id) { pings::release(app, id); }
     pings::release_blocked(app, id);
@@ -408,18 +398,16 @@ fn process(app: &mut Runtime, call: ExtensionCall) -> RpcResult {
             return Ok(json!({"content":[{"type":"text","text":result?}]}));
         }
         ExtensionCall::Command { session, text, origin, .. } => {
-            let mut prompt = Prompt { text, by: origin, ..Default::default() };
-            prepare_send(app, &SessionId::from(session.as_str()), &mut prompt, true);
-            return Ok(json!({"handled":true,"context":prompt.context}));
+            let context = if origin == "jam" { None } else { prepare_send(app, &session, Some(&text)) };
+            return Ok(json!({"handled":true,"context":context}));
         }
-        ExtensionCall::Session(event) => changed(app, &SessionId::from(event.session.as_str()), event.kind),
+        ExtensionCall::Session(event) => changed(app, &event.session, event.kind),
         ExtensionCall::Action { action, payload, gesture, .. } => return actions::handle(app, &action, payload, gesture),
         ExtensionCall::Hook { session, event, data } => match event.as_str() {
             "prompt" => {
-                let mut prompt = Prompt::default();
-                if root_of(app, &session).is_some_and(|root| root != session) { pings::attach_context(app, &session, &mut prompt); }
-                else { prepare_send(app, &SessionId::from(session.as_str()), &mut prompt, false); }
-                return Ok(json!(prompt.context));
+                let context = if root_of(app, &session).is_some_and(|root| root != session) { pings::context(app, &session) }
+                    else { prepare_send(app, &session, None) };
+                return Ok(json!(context));
             }
             "joined" => {
                 if let Some(root) = root_of(app,&session) && root != session {

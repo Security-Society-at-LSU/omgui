@@ -1,8 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use omgui_bus::SessionId;
 use omgui_ext_api::{HostCall, RpcResult};
-use omgui_harness_api::Prompt;
 use serde_json::{Value, json};
 use crate::{USER, run::{Control, FaultKind, Incident, Resolve, Run}};
 use super::{Runtime, runner::{self, Key, Edit}};
@@ -14,7 +12,7 @@ const FAIL: &str = "Fail node";
 const CANCEL: &str = "Cancel run";
 
 #[derive(Default)]
-pub(super) struct Wakes(HashMap<SessionId, Inbox>);
+pub(super) struct Wakes(HashMap<String, Inbox>);
 
 #[derive(Default)]
 struct Inbox {
@@ -25,14 +23,10 @@ struct Inbox {
 struct Wake { key: Key, id: u32, urgent: bool }
 
 impl Wake {
-    fn prompt(&self, app: &Runtime) -> Option<Prompt> {
+    fn prompt(&self, app: &Runtime) -> Option<String> {
         let incident = open(runner::run(app, &self.key)?, self.id)?;
-        Some(Prompt {
-            by: "jam".into(),
-            text: format!("Jam incident {}#{}: {} {}: {}. Its branch is on hold until resolved. Call jam_incident with action retry, skip (with an outcome) or fail, or ask the user.",
-                self.key.1, self.id, incident.path, kind(incident.kind), incident.detail),
-            ..Default::default()
-        })
+        Some(format!("Jam incident {}#{}: {} {}: {}. Its branch is on hold until resolved. Call jam_incident with action retry, skip (with an outcome) or fail, or ask the user.",
+            self.key.1, self.id, incident.path, kind(incident.kind), incident.detail))
     }
 }
 
@@ -80,13 +74,8 @@ pub(super) fn raise(app: &mut Runtime, key: &Key, id: u32) {
     let Some(incident) = runner::run(app, key).and_then(|run| open(run, id)) else { return };
     app.notify(format!("Jam incident {}#{id}: {} — {}: {}", key.1, incident.path, kind(incident.kind), incident.detail.lines().next().unwrap_or_default()));
     raise_card(app, key, id);
-    let root = SessionId::from(key.0.as_str());
-    app.state.incidents.0.entry(root.clone()).or_default().queue.push_back(Wake { key: key.clone(), id, urgent: true });
-    release(app, &root)
-}
-
-pub(super) fn raise_cards(app: &mut Runtime, root: &str) {
-    restore(app, root, false);
+    app.state.incidents.0.entry(key.0.clone()).or_default().queue.push_back(Wake { key: key.clone(), id, urgent: true });
+    release(app, &key.0)
 }
 
 pub(super) fn restore(app: &mut Runtime, root: &str, notify: bool) {
@@ -96,9 +85,8 @@ pub(super) fn restore(app: &mut Runtime, root: &str, notify: bool) {
     }).collect();
     for wake in &open { raise_card(app, &wake.key, wake.id); }
     if notify {
-        let root = SessionId::from(root);
-        app.state.incidents.0.entry(root.clone()).or_default().queue.extend(open);
-        release(app, &root);
+        if !open.is_empty() { app.state.incidents.0.entry(root.into()).or_default().queue.extend(open); }
+        release(app, root);
     }
 }
 
@@ -133,7 +121,7 @@ pub(super) fn answer_card(app: &mut Runtime, root: &str, data: Value) -> RpcResu
     card.map_err(|error| format!("Jam incident resolved, but the card answer could not be saved: {error}"))
 }
 
-pub(crate) fn release(app: &mut Runtime, root: &SessionId) {
+pub(crate) fn release(app: &mut Runtime, root: &str) {
     loop {
         let Some(inbox) = app.state.incidents.0.get(root) else { return };
         if inbox.steering { return; }
@@ -145,14 +133,14 @@ pub(crate) fn release(app: &mut Runtime, root: &SessionId) {
             app.state.incidents.0.get_mut(root).expect("incident inbox").queue.pop_front();
             continue;
         };
-        if app.notice(root.as_str(), prompt, Some("incident"), wake.urgent) {
+        if app.notice(root, prompt, None, Some("incident"), wake.urgent) {
             app.state.incidents.0.get_mut(root).unwrap().steering = true;
         }
         return;
     }
 }
 
-pub(super) fn delivered(app: &mut Runtime, root: &SessionId, rejected: bool) {
+pub(super) fn delivered(app: &mut Runtime, root: &str, rejected: bool) {
     if let Some(inbox) = app.state.incidents.0.get_mut(root) {
         inbox.steering = false;
         if rejected {

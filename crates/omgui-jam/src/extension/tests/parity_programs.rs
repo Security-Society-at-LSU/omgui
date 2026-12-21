@@ -49,8 +49,7 @@ impl Programs {
     }
     fn start_bundle(&self, name: &str) { self.start(name, false).unwrap(); }
     fn review(&self, path: &str, allow: bool) -> Value {
-        let read = self.app.action(ROOT, "reviews", json!({}), false).unwrap();
-        let snapshot: Value = serde_json::from_str(read.as_str().unwrap()).unwrap();
+        let snapshot = self.app.reviews();
         let node = snapshot["programs"].as_array().unwrap().iter().find(|p| p["path"] == path).unwrap();
         json!({"action":{"kind":"review", "run":snapshot["run"], "path":path, "allow":allow, "token":node["token"]}})
     }
@@ -102,11 +101,7 @@ fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory()
     jam.app.host.borrow_mut().cwd = cwd.clone();
     let source = single("['/bin/sh', '-c', 'echo once >> receipt; echo proof']");
     jam.app.graph(&source);
-    let snapshot = || {
-        let text = jam.app.action(ROOT, "reviews", json!({}), false).unwrap();
-        assert!(!text.as_str().unwrap().contains("jam-exec-v2"));
-        serde_json::from_str::<Value>(text.as_str().unwrap()).unwrap()
-    };
+    let snapshot = || jam.app.reviews();
     let review = |read: &serde_json::Value, allow| jam.app.action(ROOT, "jamReview", json!({"action":actions::JamAction::Review {
         run: read["run"].as_str().unwrap().into(), path: "gate".into(), allow,
         token: read["programs"][0]["token"].as_str().unwrap().into(),

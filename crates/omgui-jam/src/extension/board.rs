@@ -50,7 +50,7 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
         Op::Titles(args) => {
             let board = boards.load(root).map_err(err)?;
             let mapped = args.channel.as_deref().and_then(|channel| mapped_main(app, caller, channel));
-            titles(&board, &boards.presence(root), caller, mapped.as_deref().or(args.channel.as_deref()), args.since)
+            titles(&board, &boards.presence(root), caller, mapped.or(args.channel.as_deref()), args.since)
         }
         Op::Read(args) => {
             let board = boards.load(root).map_err(err)?;
@@ -72,7 +72,7 @@ pub(super) fn handle(app: &Runtime, root: &str, caller: &str, op: Op) -> Result<
         }
         Op::Post(args) => {
             let mapped = mapped_main(app, caller, args.channel.as_deref().unwrap_or(MAIN));
-            let channel = mapped.as_deref().or(args.channel.as_deref()).unwrap_or(MAIN);
+            let channel = mapped.or(args.channel.as_deref()).unwrap_or(MAIN);
             let id = boards.post(root, caller, Some(channel), &args.title, &args.content).map_err(err)?;
             format!("Posted {id} in {channel}.")
         }
@@ -156,7 +156,7 @@ fn graph_text(app: &Runtime, root: &str, board: &Board, id: Option<&str>) -> Res
     Ok(text)
 }
 
-fn mapped_main(app: &Runtime, caller: &str, channel: &str) -> Option<String> {
+fn mapped_main<'a>(app: &'a Runtime<'_>, caller: &str, channel: &str) -> Option<&'a str> {
     (channel == MAIN).then(|| runner::main_of(app, caller)).flatten()
 }
 

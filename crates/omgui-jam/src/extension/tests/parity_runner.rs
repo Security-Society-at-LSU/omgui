@@ -8,41 +8,10 @@ fn file(path: PathBuf, text: &str) -> PathBuf {
     path
 }
 
-struct RunnerHost<'a> {
-    host: &'a mut TestHost,
-    messages: Vec<String>,
-}
-
-impl Host for RunnerHost<'_> {
-    fn call(&mut self, call: HostCall) -> RpcResult {
-        match &call {
-            HostCall::Notify { message } => self.messages.push(message.clone()),
-            HostCall::Context { .. } => {
-                let mut context = self.host.call(call)?;
-                context["limit"] = json!(4);
-                return Ok(context);
-            }
-            HostCall::Spawn(spawn) => {
-                let join = spawn.board_join.as_ref().unwrap();
-                assert_eq!(join.root, spawn.session);
-                assert_eq!(spawn.args["title"], join.label);
-                assert_eq!(spawn.by, "jam");
-                assert!(!spawn.native);
-            }
-            HostCall::Card { session, request, card } if card.get("options").is_some() => {
-                assert_eq!(session, ROOT);
-                self.messages.push(request.clone());
-            }
-            _ => {}
-        }
-        self.host.call(call)
-    }
-}
-
 fn dispatch(app: &Fixture, call: ExtensionCall) -> Vec<String> {
-    let mut host = RunnerHost { host: &mut app.host.borrow_mut(), messages: Vec::new() };
-    app.jam.borrow_mut().dispatch(call, &mut host).unwrap();
-    host.messages
+    app.host.borrow_mut().runner = Some(RunnerTrace { limit: 4, messages: Vec::new() });
+    app.request(call).unwrap();
+    app.host.borrow_mut().runner.take().unwrap().messages
 }
 
 fn command(app: &Fixture, root: &str, args: &str) -> Vec<String> {
@@ -347,17 +316,8 @@ fn long_loop_keeps_the_board_journal_small() {
 
 #[test]
 fn legacy_board_runs_migrate_on_boot() {
-    use omgui_bus::{Authorize, JournalOptions, SessionWriter, Store, WriterConfig};
-    use omgui_bus_api::NodeKey;
-    use omgui_core_api::{Dom, Draft, ElementKind, attr};
-    use std::sync::Arc;
-
-    struct OwnerOnly;
-    impl Authorize for OwnerOnly {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> omgui_util_api::error::Result<()> {
-            panic!("legacy fixture is written locally")
-        }
-    }
+    use omgui_bus::{JournalOptions, Store};
+    use omgui_core_api::{ElementKind, attr};
 
     let (dir, app) = Fixture::opened();
     let data = dir.path().join("extensions/jam");
@@ -374,19 +334,7 @@ fn legacy_board_runs_migrate_on_boot() {
     record.as_object_mut().unwrap().remove("graph_revision");
     let layout = r#"{"next":[12,34]}"#;
     let store = Store::new(data.join("boards"), JournalOptions::default()).unwrap();
-    {
-        let journal = store.open(ROOT).unwrap();
-        let dom = journal.load().unwrap();
-        let draft = Draft::insert(dom.root().unwrap().id, ElementKind::Run, [
-            (attr::ID, omgui_core_api::Value::from(legacy.id.as_str())), (attr::NAME, legacy.loaded.top().name.as_str().into()),
-            (attr::RECORD, record.to_string().into()), (attr::LAYOUT, layout.into()), (attr::CREATED, 1_i64.into()),
-        ], "");
-        let seq = dom.seq();
-        let local = NodeKey([0; 32]);
-        let writer = SessionWriter::new(WriterConfig { session: ROOT.into(), owner: local, local, dom,
-            persist: Box::new(Arc::new(journal)), authorize: Arc::new(OwnerOnly) });
-        writer.commit_if_revision(seq, draft).unwrap();
-    }
+    Boards::open(data.join("boards")).unwrap().seed_legacy(ROOT, &legacy.id, &legacy.loaded.top().name, &record.to_string(), layout, Some(1));
     let services = runtime::Services::open(&mut *app.host.borrow_mut(), Default::default()).unwrap();
     app.jam.borrow_mut().active = Some((services, State::default()));
     let runs = app.runs();

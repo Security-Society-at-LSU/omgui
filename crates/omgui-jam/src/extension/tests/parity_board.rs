@@ -4,16 +4,6 @@ use omgui_ext_api::Delivery;
 
 const LEAD: &str = "lead";
 
-fn command(app: &Fixture, text: &str) -> Value {
-    let mut result = app.request(ExtensionCall::Command {
-        name: "jammin".into(), args: text.strip_prefix("jammin").unwrap().trim().into(),
-        text: text.into(), session: LEAD.into(), origin: USER.into(),
-    }).unwrap();
-    assert_eq!(result["handled"], true);
-    assert!(result.get("prompt").is_none());
-    result["context"].take()
-}
-
 fn board_call(app: &Fixture, session: &str, name: &str, args: Value, unread: usize) -> String {
     let text = app.tool(session, name, args).unwrap();
     assert!(text.ends_with(&format!("\n\n{unread} unread")), "{name}: {text}");
@@ -25,12 +15,12 @@ fn posted(text: &str) -> &str { text.strip_prefix("Posted ").unwrap().split_whit
 #[test]
 fn jammin_attaches_the_board_and_second_send_keeps_it() {
     let (_dir, app) = Fixture::temporary();
-    assert!(command(&app, "jammin").as_str().unwrap().contains("board_titles"));
+    assert!(app.command("jammin").as_str().unwrap().contains("board_titles"));
     assert_eq!(app.snapshot(LEAD, None, None).unwrap()["root"], LEAD);
     let boards = app.boards();
     assert_eq!(boards.roots().unwrap(), [LEAD]);
     let post = boards.post(LEAD, USER, None, "Review brief", "This stays on the board.").unwrap();
-    let second = command(&app, "jammin");
+    let second = app.command("jammin");
     let second = second.as_str().unwrap();
     assert!(second.contains("Board: 1 unread"));
     assert!(second.contains("Review brief"));
@@ -42,7 +32,7 @@ fn jammin_attaches_the_board_and_second_send_keeps_it() {
 #[test]
 fn authored_text_survives_jam_context() {
     let (_dir, app) = Fixture::temporary();
-    command(&app, "jammin");
+    app.command("jammin");
     let titles = ["Review brief", "Release checklist", "Test report"];
     let boards = app.boards();
     let ids: Vec<_> = titles.iter().map(|title| boards.post(LEAD, USER, None, title, "Detail").unwrap()).collect();
@@ -60,7 +50,7 @@ fn omp_board_tools_respect_private_channels_and_persist_threads_and_unread() {
     let (dir, app) = Fixture::temporary();
     let refused = app.tool("outsider", "board_titles", json!({})).unwrap_err();
     assert!(refused.contains("sending jammin"));
-    command(&app, "jammin");
+    app.command("jammin");
     let public = board_call(&app, LEAD, "board_post", json!({"title":"Release preview", "content":"Public body marker"}), 0);
     let unseen = board_call(&app, LEAD, "board_post", json!({"title":"Later discussion", "content":"Another public note"}), 0);
     let opening = app.hook("delegate", Value::Null).unwrap();
@@ -128,43 +118,16 @@ fn permissions(mode: &str) -> ExtensionCall {
     }
 }
 
-#[derive(Default)]
-struct Answers {
-    lead: Vec<(u64, Value)>,
-}
-
-impl Answers {
-    fn dispatch(&mut self, app: &Fixture, call: ExtensionCall) {
-        struct RecordingHost<'a>(&'a mut TestHost, &'a mut Answers);
-        impl Host for RecordingHost<'_> {
-            fn call(&mut self, call: HostCall) -> RpcResult {
-                if let HostCall::Answer { session, decision, answer } = call {
-                    if session == LEAD { self.1.lead.push((decision, answer)); }
-                    Ok(Value::Null)
-                } else {
-                    self.0.call(call)
-                }
-            }
-        }
-        app.jam.borrow_mut().dispatch(call, &mut RecordingHost(&mut app.host.borrow_mut(), self)).unwrap();
-    }
-
-    fn waiting(&mut self, app: &Fixture) {
-        self.dispatch(app, ExtensionCall::Session(SessionEvent {
-            session: LEAD.into(), kind: EventKind::DecisionWaiting { decision: 42 },
-        }));
-    }
-}
-
 #[test]
 fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
     let (_dir, app) = Fixture::opened();
-    let mut answers = Answers::default();
-    answers.waiting(&app);
-    assert!(answers.lead.is_empty());
+    app.event(LEAD, EventKind::DecisionWaiting { decision: 42 });
+    assert!(app.host.borrow().answers.is_empty());
     assert_eq!(app.boards().presence(LEAD)[LEAD].as_str(), "waiting on input");
-    answers.dispatch(&app, permissions("tools"));
-    assert_eq!(answers.lead, [(0, json!("allow_once"))]);
+    app.request(permissions("tools")).unwrap();
+    let host = app.host.borrow();
+    let answers: Vec<_> = host.answers.iter().filter(|(id, ..)| id == LEAD).collect();
+    assert_eq!(answers, [&(LEAD.to_owned(), 0, json!("allow_once"))]);
 }
 
 #[test]
@@ -172,9 +135,9 @@ fn agent_modes_auto_answer_new_app_tool_approvals() {
     for mode in ["tools", "full"] {
         let (_dir, app) = Fixture::opened();
         app.request(permissions(mode)).unwrap();
-        let mut answers = Answers::default();
-        answers.waiting(&app);
-        assert_eq!(answers.lead, [(42, json!("allow_once"))]);
+        app.host.borrow_mut().answers.clear();
+        app.event(LEAD, EventKind::DecisionWaiting { decision: 42 });
+        assert_eq!(app.host.borrow().answers, [(LEAD.to_owned(), 42, json!("allow_once"))]);
     }
 }
 
@@ -183,7 +146,7 @@ fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
     let (dir, app) = Fixture::opened();
     app.action("second", "open", json!({}), false).unwrap();
     app.request(permissions("tools")).unwrap();
-    let saved = serde_json::from_str(&app.host.borrow().prompts[0]).unwrap();
+    let saved = serde_json::from_str(&app.host.borrow().settings[0]).unwrap();
     drop(app);
     let reopened = Fixture::new(dir.path());
     reopened.request(ExtensionCall::Settings { settings: saved }).unwrap();
@@ -202,8 +165,8 @@ fn scoped_graph_member(app: &Fixture) -> String {
         source::agent("worker", "Review the interface.", &["ready"]) + "channel = '#notes'\n",
     ].concat()).unwrap();
     std::fs::write(dir.join("scoped.toml"), instance("review", "checks") + "channel = '#contract'\n").unwrap();
-    command(app, "jammin");
-    command(app, "jammin scoped");
+    app.command("jammin");
+    app.command("jammin scoped");
     app.admit(true);
     let board = app.boards().load(LEAD).unwrap();
     let child = board.by_label("review/worker").unwrap().id.clone();
@@ -230,20 +193,6 @@ fn unfiltered_titles_include_every_visible_channel_for_scoped_workers() {
     assert!(!main.contains("Whole-jam update") && !main.contains("Worker notes"), "{main}");
 }
 
-struct BusyWorker<'a> {
-    host: &'a mut TestHost,
-    worker: &'a str,
-}
-
-impl Host for BusyWorker<'_> {
-    fn call(&mut self, call: HostCall) -> RpcResult {
-        if let HostCall::Notice(message) = &call && message.session == self.worker {
-            return Ok(json!("blocked"));
-        }
-        self.host.call(call)
-    }
-}
-
 fn delivered(app: &Fixture) {
     app.event(LEAD, EventKind::Delivered { request: "ping".into(), outcome: Delivery::Sent });
 }
@@ -255,9 +204,9 @@ fn pings_do_not_restart_a_finished_scoped_graph_node() {
     let boards = app.boards();
     boards.post(LEAD, USER, None, "Queued during the node turn", "@review/worker @lead").unwrap();
     let while_waiting = |session: &str, kind| {
-        app.jam.borrow_mut().dispatch(ExtensionCall::Session(SessionEvent {
-            session: session.into(), kind,
-        }), &mut BusyWorker { host: &mut app.host.borrow_mut(), worker: &child }).unwrap();
+        app.host.borrow_mut().busy_worker = Some(child.clone());
+        app.event(session, kind);
+        app.host.borrow_mut().busy_worker = None;
     };
     while_waiting(LEAD, EventKind::Ready);
     let heard = |text: &str| app.host.borrow().notices.iter().any(|n| n.session == LEAD && n.text.contains(text));

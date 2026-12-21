@@ -1,12 +1,6 @@
 use super::*;
 use crate::run::{FaultKind, NodeState, RunStatus};
 
-fn reviews(app: &Fixture) -> Value {
-    let read = app.action("lead", "reviews", json!({}), false).unwrap();
-    let text = read.as_str().unwrap();
-    assert!(!text.contains("jam-exec-v2"));
-    serde_json::from_str(text).unwrap()
-}
 fn review(app: &Fixture, read: &Value, allow: bool, gesture: bool) -> RpcResult {
     let action = json!({"kind":"review", "run":read["run"], "path":"gate", "allow":allow, "token":read["programs"][0]["token"]});
     app.action("lead", "jamReview", json!({"action":action}), gesture)
@@ -17,7 +11,7 @@ fn deny_does_not_run_and_approval_is_bound_to_one_invocation() {
     let (_dir, app) = Fixture::opened();
     app.graph(&single("['missing-test-executable']"));
     assert_eq!(app.latest().nodes[0].state, NodeState::Held);
-    let read = reviews(&app);
+    let read = app.reviews();
     assert!(review(&app, &read, true, false).is_err());
     review(&app, &read, false, true).unwrap();
     assert_eq!(app.latest().nodes[0].outcome.as_deref(),Some("denied"));
@@ -38,11 +32,11 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
     app.host.borrow_mut().cwd = cwd.clone();
     app.open();
     app.graph(&single("['/bin/sh','-c','true','; touch escaped']"));
-    let old = reviews(&app);
+    let old = app.reviews();
     std::fs::remove_file(&cwd).unwrap();
     std::os::unix::fs::symlink(&second,&cwd).unwrap();
     assert!(review(&app,&old,true,true).is_err());
-    let current = reviews(&app);
+    let current = app.reviews();
     assert_ne!(old["programs"][0]["token"],current["programs"][0]["token"]);
     assert!(review(&app,&old,false,true).is_err());
     review(&app,&current,true,true).unwrap();
@@ -52,7 +46,7 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
     assert_eq!(app.admit(true),"launched");
     assert_eq!(app.host.borrow().invocations.len(),1);
     app.hook("process",json!({"request":"approval-1","result":{"code":0,"fault":false,"stdout":"proof","stderr":""}})).unwrap();
-    assert_eq!(reviews(&app)["programs"][0]["outcome"],"pass");
+    assert_eq!(app.reviews()["programs"][0]["outcome"],"pass");
     app.graph(&single("['/bin/sh','-c','true ; touch escaped']"));
     assert_eq!(app.latest().nodes[0].state,NodeState::Held);
     assert!(review(&app,&current,true,true).is_err());
@@ -68,7 +62,7 @@ fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
     assert_eq!(app.latest().nodes[0].waiting.as_deref(), Some("host capacity"));
     app.admit(true);
     assert_eq!(app.latest().nodes[0].state,NodeState::Held);
-    review(&app,&reviews(&app),true,true).unwrap();
+    review(&app,&app.reviews(),true,true).unwrap();
     app.admit(true);
     let run = app.latest();
     assert_eq!(run.incidents[0].kind,FaultKind::ProgramDidNotStart);

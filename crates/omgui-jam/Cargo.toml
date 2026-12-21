@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 omgui-ext-api.workspace = true
-omgui-harness-api.workspace = true
 schemars.workspace = true
 tracing.workspace = true
 omgui-exec = { workspace = true, features = ["paths"] }

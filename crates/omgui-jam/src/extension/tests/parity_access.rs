@@ -20,10 +20,7 @@ impl Access {
     }
 
     fn start(&self, name: &str) {
-        self.app.request(ExtensionCall::Command {
-            session: ROOT.into(), name: "jammin".into(), text: format!("jammin {name}"),
-            args: name.into(), origin: crate::USER.into(),
-        }).unwrap();
+        self.app.command(&format!("jammin {name}"));
     }
 
     fn library(&self, kind: &str, run: &str, source: &str) -> Value {

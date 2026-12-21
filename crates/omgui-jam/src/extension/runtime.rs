@@ -1,6 +1,5 @@
 use std::{cell::RefCell, collections::BTreeMap, path::PathBuf};
 use omgui_ext_api::{Delivery, Host, HostCall, Message, RpcResult};
-use omgui_harness_api::Prompt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -55,8 +54,8 @@ impl Runtime<'_> {
             self.report("Jam host request", self.call(HostCall::Interrupt { session, close: true }));
         }
     }
-    pub fn notice(&self, session: &str, prompt: Prompt, request: Option<&str>, steer: bool) -> bool {
-        let message = Message { session: session.into(), text: prompt.text, context: prompt.context, by: "jam".into(), request: request.map(str::to_owned), steer };
+    pub fn notice(&self, session: &str, text: String, context: Option<String>, request: Option<&str>, steer: bool) -> bool {
+        let message = Message { session: session.into(), text, context, by: "jam".into(), request: request.map(str::to_owned), steer };
         self.call(HostCall::Notice(message)).ok().and_then(|v| serde_json::from_value(v).ok())
             .is_some_and(|delivery| matches!(delivery, Delivery::Sent | Delivery::Queued | Delivery::Uncertain))
     }
