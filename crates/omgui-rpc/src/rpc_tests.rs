@@ -70,12 +70,13 @@ fn failed_writes_release_output_before_reporting_exit() {
             Err(core.gone())
         });
         assert_exit(&exit, failed_write.unwrap_err());
+        assert_exit(&exit, core.send(&Json::Null, true).unwrap_err());
         assert!(wake.0.load(Ordering::Relaxed), "exit did not wake the pending request");
+        drop(core);
         let Poll::Ready(result) = pending.as_mut().poll(&mut cx) else {
             panic!("request was still pending after exit");
         };
         assert_exit(&exit, result.unwrap_err());
-        assert_exit(&exit, core.send(&Json::Null, true).unwrap_err());
     }
 }
 

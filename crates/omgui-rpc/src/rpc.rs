@@ -185,9 +185,11 @@ impl Exit {
     }
 }
 
+type Reply = Result<Result<Json>, Arc<Exit>>;
+
 #[derive(Default)]
 struct State {
-    pending: HashMap<String, Option<oneshot::Sender<Result<Json>>>>,
+    pending: HashMap<String, Option<oneshot::Sender<Reply>>>,
     tasks: HashMap<Json, AbortHandle>,
     exit: Option<Arc<Exit>>,
     draining: bool,
@@ -239,10 +241,9 @@ impl Core {
         slot.insert(Some(tx));
         let draining = state.draining;
         drop(state);
-        let pending = scopeguard::guard(Arc::downgrade(self), move |core| {
-            if let Some(core) = core.upgrade() {
-                core.state.locked().pending.remove(&key);
-            }
+        let core = Arc::downgrade(self);
+        let mut pending = scopeguard::guard(rx, move |_| {
+            drop(core.upgrade().and_then(|core| core.state.locked().pending.remove(&key)));
         });
         if !draining {
             let line = self.encode(&self.framing.request(&id, method, params), true)?;
@@ -253,7 +254,8 @@ impl Core {
             })?;
         }
         Ok(async move {
-            rx.await.unwrap_or_else(|_| Err(pending.upgrade().map_or(RpcError::Closed, |core| core.gone())))
+            let reply = (&mut *pending).await.map_err(|_| RpcError::Closed)?;
+            reply.unwrap_or_else(|exit| Err(exit.error()))
         })
     }
 
@@ -278,7 +280,7 @@ impl Core {
             Incoming::Response { id, result } => {
                 inbound.on_response(&id, &result).await;
                 match self.state.locked().pending.get_mut(&id).and_then(Option::take) {
-                    Some(tx) => drop(tx.send(result)),
+                    Some(tx) => drop(tx.send(Ok(result))),
                     None => tracing::debug!(id, "a response nobody waits for"),
                 }
             }
@@ -327,7 +329,7 @@ impl Core {
             let mut state = self.state.locked();
             state.exit = Some(exit.clone());
             for tx in state.pending.drain().filter_map(|(_, tx)| tx) {
-                let _ = tx.send(Err(exit.error()));
+                let _ = tx.send(Err(exit.clone()));
             }
             state.tasks.drain().for_each(|(_, task)| task.abort());
         }

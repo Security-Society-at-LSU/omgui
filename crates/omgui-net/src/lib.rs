@@ -30,9 +30,10 @@ pub fn find_netd() -> Option<PathBuf> {
         .or_else(|| omgui_exec::program::which("omgui-netd"))
 }
 
-async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: &Value) -> Result<()> {
+async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: Value) -> Result<()> {
     let mut buf = vec![0; 4];
-    serde_json::to_writer(&mut buf, frame)?;
+    serde_json::to_writer(&mut buf, &frame)?;
+    drop(frame);
     let len = buf.len() - 4;
     ensure!(len <= MAX_FRAME, Errc::Protocol, "control frame too large: {len} bytes");
     buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
@@ -70,24 +71,23 @@ impl Drop for NetdClient {
 fn handle_frame(client: Arc<NetdClient>, mut frame: Value) {
     if let Some(Value::String(name)) = frame.get_mut("event").map(Value::take) {
         let _ = client.events.send(Event { name, data: frame["data"].take() });
-    } else if let Some(method) = frame.get_mut("method") {
-        let method = match method.take() {
-            Value::String(name) => name,
-            _ => String::new(),
-        };
-        let handler = client.handlers.read_ok().get(&method).cloned();
+    } else if let Some(method) = frame.get("method") {
+        let method = method.as_str().unwrap_or_default();
+        let handler = client.handlers.read_ok().get(method).cloned().ok_or_else(|| method.to_owned());
         let id = frame["id"].take();
         let params = frame["params"].take();
         tokio::spawn(async move {
             let result = match handler {
-                Some(h) => h(params).await,
-                None => fail(Errc::Unsupported, format!("method not found: {method}")),
+                Ok(h) => h(params).await,
+                Err(method) => fail(Errc::Unsupported, format!("method not found: {method}")),
             };
-            let reply = match result {
-                Ok(value) => json!({"id": id, "result": value}),
-                Err(e) => json!({"id": id, "error": {"code": e.code, "msg": e.message}}),
-            };
-            let _ = write_frame(client.write.lock().await, &reply).await;
+            let mut reply = json!({});
+            reply["id"] = id;
+            match result {
+                Ok(value) => reply["result"] = value,
+                Err(e) => reply["error"] = json!({"code": e.code, "msg": e.message}),
+            }
+            let _ = write_frame(client.write.lock().await, reply).await;
         });
     } else if let Some(tx) = frame["id"].as_u64().and_then(|id| client.pending.locked().as_mut()?.remove(&id)) {
         let _ = tx.send(match frame.get("error") {
@@ -198,7 +198,7 @@ impl NetdClient {
         let closed = || err(Errc::Closed, "control channel closed");
         self.pending.locked().as_mut().ok_or_else(closed)?.insert(id, tx);
         let pending = scopeguard::guard(id, |id| { self.pending.locked().as_mut().and_then(|p| p.remove(&id)); });
-        write_frame(self.write.lock().await, &json!({"id": id, "method": method, "params": params})).await
+        write_frame(self.write.lock().await, json!({"id": id, "method": method, "params": params})).await
             .with_context(|| format!("calling {method}"))?;
         let response = rx.await.map_err(|_| closed())?;
         scopeguard::ScopeGuard::into_inner(pending);
