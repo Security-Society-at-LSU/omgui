@@ -2,8 +2,7 @@ use omgui_util_api::RwLockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use omgui_settings_api::RemoteHost;
 
@@ -42,35 +41,26 @@ impl Host {
     }
 }
 
-#[derive(Debug)]
-struct Entry {
-    host: Host,
-    generation: u64,
-}
-
+// The allocation identifies a continuous publication of an unchanged host.
+// A pending approval holds that allocation alive even across removal and re-addition.
 #[derive(Debug, Default)]
-pub struct HostRegistry(RwLock<BTreeMap<String, Entry>>, AtomicU64);
+pub struct HostRegistry(RwLock<BTreeMap<String, Arc<Host>>>);
 
 impl HostRegistry {
     pub fn replace_all(&self, hosts: impl IntoIterator<Item = Host>) {
         let mut current = self.0.write_ok();
-        let mut updated = BTreeMap::new();
-        for host in hosts {
-            let generation = match current.get(&host.name) {
-                Some(entry) if entry.host == host => entry.generation,
-                _ => self.1.fetch_add(1, Ordering::Relaxed) + 1,
-            };
-            updated.insert(host.name.clone(), Entry { host, generation });
-        }
-        *current = updated;
+        *current = hosts.into_iter().map(|host| {
+            let existing = current.get(&host.name).filter(|old| old.as_ref() == &host);
+            (host.name.clone(), existing.cloned().unwrap_or_else(|| Arc::new(host)))
+        }).collect();
     }
 
     pub fn get(&self, name: &str) -> Option<Host> {
-        self.0.read_ok().get(name).map(|entry| entry.host.clone())
+        self.0.read_ok().get(name).map(|host| (**host).clone())
     }
 
-    pub(crate) fn snapshot(&self, name: &str) -> Option<(Host, u64)> {
-        self.0.read_ok().get(name).map(|entry| (entry.host.clone(), entry.generation))
+    pub(crate) fn snapshot(&self, name: &str) -> Option<Arc<Host>> {
+        self.0.read_ok().get(name).cloned()
     }
 }
 
@@ -121,7 +111,7 @@ pub(crate) fn normalize(path: &str) -> Result<String> {
             p => parts.push(p),
         }
     }
-    Ok(if parts.is_empty() { "/".to_owned() } else { parts.iter().map(|p| format!("/{p}")).collect() })
+    Ok(format!("/{}", parts.join("/")))
 }
 
 pub(crate) fn within(path: &str, prefix: &str) -> bool {
@@ -250,18 +240,18 @@ fn chain(ssh: &OpenSshCli, host: &str, user: Option<&str>, port: Option<u16>, ju
         return too_deep(&stack[0]);
     }
     let resolved = ssh.lookup(host, user, port)?;
-    let list = jump.map(str::to_owned).or_else(|| resolved.proxy_jump.clone()).filter(|l| !l.eq_ignore_ascii_case("none"));
+    let list = jump.or(resolved.proxy_jump.as_deref()).filter(|l| !l.eq_ignore_ascii_case("none"));
     let mut jumps = Vec::new();
-    for (i, spec) in list.iter().flat_map(|l| l.split(',')).enumerate() {
+    for (i, spec) in list.into_iter().flat_map(|l| l.split(',')).enumerate() {
         let (h, u, p) = parse_jump(spec.trim()).map_err(|message| omgui_util_api::error::err(Errc::InvalidArgument, format!("resolving {host}: {message}")))?;
         if i == 0 {
             stack.push(key.clone());
-            let (first, before) = chain(ssh, &h, u.as_deref(), p, None, stack)?;
+            let (first, before) = chain(ssh, h, u, p, None, stack)?;
             stack.pop();
             jumps.extend(before);
             jumps.push(first);
         } else {
-            jumps.push(endpoint(&h, ssh.lookup(&h, u.as_deref(), p)?));
+            jumps.push(endpoint(h, ssh.lookup(h, u, p)?));
         }
     }
     if jumps.len() > MAX_JUMPS {
@@ -282,10 +272,10 @@ fn endpoint(alias: &str, r: ResolvedHost) -> Endpoint {
     Endpoint { alias: alias.to_owned(), hostname: r.hostname, port: r.port, user: r.user, agent }
 }
 
-fn parse_jump(spec: &str) -> std::result::Result<(String, Option<String>, Option<u16>), String> {
+fn parse_jump(spec: &str) -> std::result::Result<(&str, Option<&str>, Option<u16>), String> {
     let bad = |what: &str| format!("ProxyJump `{spec}`: {what}");
     let s = spec.strip_prefix("ssh://").unwrap_or(spec);
-    let (user, hostport) = s.rsplit_once('@').map_or((None, s), |(u, h)| (Some(u.to_owned()), h));
+    let (user, hostport) = s.rsplit_once('@').map_or((None, s), |(u, h)| (Some(u), h));
     let (host, port) = match hostport.strip_prefix('[') {
         Some(rest) => match rest.split_once(']').ok_or_else(|| bad("missing `]`"))? {
             (host, "") => (host, None),
@@ -300,5 +290,5 @@ fn parse_jump(spec: &str) -> std::result::Result<(String, Option<String>, Option
         return Err(bad("empty host"));
     }
     let port = port.map(|p| p.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| bad("bad port"))).transpose()?;
-    Ok((host.to_owned(), user, port))
+    Ok((host, user, port))
 }

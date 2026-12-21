@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::hosts::{AgentSocket, Host};
-use crate::prompts::{HostKeyChange, HostKeyPrompt, PromptQueue};
+use crate::prompts::{HostKeyPrompt, PromptQueue};
 use crate::service::{MAX_FILE, RemoteServiceConfig};
 
 pub fn host_name(hostname: &str, port: u16) -> String {
@@ -39,12 +39,8 @@ pub struct KnownKey {
 #[derive(Deserialize)]
 struct Prompt {
     operation: String,
-    host: String,
-    hostname: String,
-    port: u16,
-    key_type: String,
-    fingerprint: String,
-    previous: Vec<KnownKey>,
+    #[serde(flatten)]
+    key: HostKeyPrompt,
 }
 
 type Connections = Mutex<HashMap<String, CancellationToken>>;
@@ -52,12 +48,10 @@ type Connections = Mutex<HashMap<String, CancellationToken>>;
 struct PendingConnection<'a> {
     connections: &'a Connections,
     operation: String,
-    cancel: CancellationToken,
 }
 
 impl Drop for PendingConnection<'_> {
     fn drop(&mut self) {
-        self.cancel.cancel();
         self.connections.locked().remove(&self.operation);
     }
 }
@@ -115,25 +109,10 @@ impl Connector {
                     else {
                         return Ok(Value::Bool(false));
                     };
-                    let change = if p.previous.is_empty() {
-                        HostKeyChange::New
-                    } else {
-                        HostKeyChange::Changed {
-                            previous: p.previous,
-                        }
-                    };
-                    let prompt = HostKeyPrompt {
-                        host: p.host,
-                        hostname: p.hostname,
-                        port: p.port,
-                        key_type: p.key_type,
-                        fingerprint: p.fingerprint,
-                        change,
-                    };
                     let accepted = tokio::select! {
                         biased;
                         () = cancel.cancelled() => false,
-                        accepted = prompts.decide(prompt) => accepted,
+                        accepted = prompts.decide(p.key) => accepted,
                     };
                     Ok(Value::Bool(accepted))
                 })
@@ -158,33 +137,16 @@ impl Connector {
             json!({"alias": hop.alias, "hostname": hop.hostname, "port": hop.port, "user": hop.user, "agent": agent})
         }).collect::<Vec<_>>();
         let netd = self.client().await?;
-        let pending = PendingConnection {
-            connections: &self.connections,
-            operation: omgui_id::random_hex(16),
-            cancel: CancellationToken::new(),
-        };
-        pending
-            .connections
-            .locked()
-            .insert(pending.operation.clone(), pending.cancel.clone());
-        let params = json!({"host": host.name, "hops": hops, "known_hosts": self.config.known_hosts, "known_hosts_write": self.config.known_hosts_write, "operation": pending.operation});
-        let (client, operation, cancel) = (
-            netd.clone(),
-            pending.operation.clone(),
-            pending.cancel.clone(),
-        );
-        let id = tokio::spawn(async move {
-            cancellable_call(
-                &client,
-                "ssh.connect",
-                "ssh.cancel_connect",
-                &params,
-                &operation,
-                &cancel,
-            )
-            .await
-        })
-        .await.map_err(omgui_task::join_error)??;
+        let operation = omgui_id::random_hex(16);
+        let _pending = PendingConnection { connections: &self.connections, operation: operation.clone() };
+        let params = json!({"host": host.name, "hops": hops, "known_hosts": self.config.known_hosts, "known_hosts_write": self.config.known_hosts_write, "operation": operation});
+        let client = netd.clone();
+        let id = omgui_task::detached(|cancel| {
+            self.connections.locked().insert(operation.clone(), cancel.clone());
+            async move {
+                cancellable_call(&client, "ssh.connect", "ssh.cancel_connect", &params, &operation, &cancel).await
+            }
+        }).await?;
         Ok(Session {
             id,
             netd,
@@ -200,13 +162,12 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    async fn path_call<T: DeserializeOwned>(&self, method: &str, path: &str) -> Result<T> {
+        self.netd.call(method, &json!({"session": self.id, "path": path})).await
+    }
+
     pub(crate) async fn realpath(&self, path: &str) -> Result<String> {
-        self.netd
-            .call(
-                "ssh.sftp_realpath",
-                &json!({"session": self.id, "path": path}),
-            )
-            .await
+        self.path_call("ssh.sftp_realpath", path).await
     }
 
     pub(crate) async fn stat(&self, path: &str, follow: bool) -> Result<Option<FileAttributes>> {
@@ -219,10 +180,7 @@ impl Session {
     }
 
     pub(crate) async fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let data: String = self
-            .netd
-            .call("ssh.sftp_read", &json!({"session": self.id, "path": path}))
-            .await?;
+        let data: String = self.path_call("ssh.sftp_read", path).await?;
         STANDARD.decode(data).map_err(|e| {
             omgui_util_api::error::err(
                 Errc::Protocol,
@@ -232,9 +190,7 @@ impl Session {
     }
 
     pub(crate) async fn list(&self, path: &str) -> Result<Vec<FileAttributes>> {
-        self.netd
-            .call("ssh.sftp_list", &json!({"session": self.id, "path": path}))
-            .await
+        self.path_call("ssh.sftp_list", path).await
     }
 
     pub(crate) async fn write(&self, path: &str, data: &[u8]) -> Result<WriteMode> {

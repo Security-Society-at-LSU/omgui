@@ -1,4 +1,5 @@
 use omgui_util_api::LockExt;
+use serde::Deserialize;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -8,19 +9,27 @@ use tokio::sync::{oneshot, watch};
 use crate::audit::Action;
 use crate::netd::KnownKey;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "Vec<KnownKey>")]
 pub enum HostKeyChange {
     New,
     Changed { previous: Vec<KnownKey> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl From<Vec<KnownKey>> for HostKeyChange {
+    fn from(previous: Vec<KnownKey>) -> Self {
+        if previous.is_empty() { Self::New } else { Self::Changed { previous } }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HostKeyPrompt {
     pub host: String,
     pub hostname: String,
     pub port: u16,
     pub key_type: String,
     pub fingerprint: String,
+    #[serde(rename = "previous")]
     pub change: HostKeyChange,
 }
 
