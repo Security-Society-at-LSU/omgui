@@ -1,8 +1,15 @@
 use omgui_journal::editor_files::JournalPrompt;
 use omgui_harness_api::{Prompt, SessionState};
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind as E, MessageKind, MessageStatus, NodeId, Role, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind as E, MessageKind, MessageStatus, Node, NodeId, Role, TodoState, TurnStatus, Value, attr};
 use omgui_util_api::error::Result;
+use std::borrow::Cow;
+
+pub fn approval_options(session: bool) -> Value {
+    use omgui_core_api::answer;
+    let options = [Some(answer::ALLOW_ONCE), session.then_some(answer::ALLOW_SESSION), Some(answer::DENY)];
+    Value::List(options.into_iter().flatten().map(Value::from).collect())
+}
 
 #[derive(Debug)]
 pub struct OpenTurn {
@@ -146,5 +153,73 @@ impl TurnLedger {
 
     pub fn close(&mut self) {
         self.closed = true;
+    }
+}
+
+struct Todo {
+    node: NodeId,
+    text: String,
+    status: Cow<'static, str>,
+    priority: Option<String>,
+    legacy: bool,
+    raw: bool,
+}
+
+pub struct TodoList {
+    rows: Vec<Todo>,
+    priority: &'static str,
+    default_priority: Option<&'static str>,
+    raw_status: Option<&'static str>,
+}
+
+impl TodoList {
+    pub fn new(priority: &'static str, default_priority: Option<&'static str>, raw_status: Option<&'static str>) -> Self {
+        Self { rows: Vec::new(), priority, default_priority, raw_status }
+    }
+
+    pub fn restore(&mut self, todo: &Node) {
+        let raw = self.raw_status.and_then(|key| todo.str_attr(key));
+        let status = match (raw, todo.str_attr(attr::STATE)) {
+            (Some(raw), _) => Cow::Owned(raw.to_owned()),
+            (_, Some("done")) => Cow::Borrowed("completed"),
+            (_, Some(name)) if self.raw_status.is_some() => Cow::Owned(name.to_owned()),
+            (_, name) => Cow::Borrowed(name.and_then(TodoState::parse).unwrap_or(TodoState::Pending).as_str()),
+        };
+        let priority = todo.str_attr(self.priority).or(self.default_priority).map(str::to_owned);
+        let legacy = todo.str_attr(attr::ORIGIN).is_none();
+        self.rows.push(Todo { node: todo.id, text: todo.text.clone(), status, priority, legacy, raw: raw.is_some() });
+    }
+
+    pub fn sync(&mut self, w: &DomWriter, session: NodeId, entries: impl ExactSizeIterator<Item = (String, Cow<'static, str>, Option<String>)>) -> Result<()> {
+        let kept = entries.len();
+        for (index, (text, status, priority)) in entries.enumerate() {
+            let state = if status == "completed" { Some(TodoState::Done) } else { TodoState::parse(&status) };
+            let raw = self.raw_status.filter(|_| state.is_none());
+            let state = state.unwrap_or(TodoState::Pending);
+            let Some(row) = self.rows.get_mut(index) else {
+                let mut attrs = vec![(attr::STATE, Value::from(state)), (attr::ORIGIN, "harness".into())];
+                attrs.extend(raw.map(|key| (key, status.as_ref().into())));
+                attrs.extend(priority.as_deref().filter(|p| Some(*p) != self.default_priority).map(|p| (self.priority, p.into())));
+                let node = w.insert(session, E::Todo, attrs, text.as_str())?;
+                self.rows.push(Todo { node, text, status, priority, legacy: false, raw: raw.is_some() });
+                continue;
+            };
+            if row.legacy {
+                w.set(row.node, attr::ORIGIN, "harness")?;
+                if self.raw_status.is_some() { row.legacy = false; }
+            }
+            update_attr(w, row.node, omgui_core_api::schema::TEXT, Some(row.text.as_str()), Some(text.as_str()))?;
+            if row.status != status || (row.raw && raw.is_none()) {
+                w.set(row.node, attr::STATE, state)?;
+                if let Some(key) = self.raw_status {
+                    let previous = row.raw.then_some(row.status.as_ref());
+                    update_attr(w, row.node, key, previous, raw.map(|_| status.as_ref()))?;
+                    row.raw = raw.is_some();
+                }
+            }
+            update_attr(w, row.node, self.priority, row.priority.as_deref(), priority.as_deref())?;
+            *row = Todo { text, status, priority, legacy: false, ..*row };
+        }
+        self.rows.drain(kept..).try_for_each(|row| w.remove(row.node))
     }
 }

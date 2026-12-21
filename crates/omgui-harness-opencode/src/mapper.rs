@@ -1,11 +1,11 @@
 use omgui_journal::editor_files::JournalPrompt;
-use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr, update_attr};
+use omgui_codec::ledger::{TodoList, TurnLedger, insert_result, sync_attr, update_attr};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::writer::DomWriter;
 use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as K, JobKind, JobStatus, MessageKind, MessageStatus, Node, Role, SCHEMA_VERSION, TextUpdate, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as K, JobKind, JobStatus, MessageKind, MessageStatus, Node, Role, SCHEMA_VERSION, TextUpdate, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Error, Result, fail};
@@ -249,17 +249,10 @@ pub struct Mapper {
     calls: HashMap<String, (NodeId, NodeId)>,
     requests: HashMap<Arc<str>, Request>,
     waiting: HashMap<NodeId, Arc<str>>,
-    todos: Vec<TrackedTodo>,
+    todos: TodoList,
     children: HashMap<String, Option<ActiveChild>>,
     model: Option<String>,
     delegated: Option<AccessLevel>,
-}
-
-struct TrackedTodo {
-    node: NodeId,
-    todo: Todo,
-    legacy: bool,
-    raw_status: bool,
 }
 
 fn model_at(v: &Json, provider: &str, model: &str) -> Option<String> {
@@ -280,10 +273,6 @@ fn sync_optional<T: PartialEq + Clone + Into<Value>>(w: &DomWriter, node: NodeId
         *current = Some(value.clone());
     }
     Ok(())
-}
-
-fn todo_state(status: &str) -> Option<TodoState> {
-    if status == "completed" { Some(TodoState::Done) } else { TodoState::parse(status) }
 }
 
 fn unknown_decision(decision: NodeId) -> Error {
@@ -336,7 +325,8 @@ impl ToolState {
 impl Mapper {
     fn new(root: NodeId, model: Option<String>, native_id: String, session_oc: String, title: Option<String>, revert: Option<String>) -> Self {
         let (turns, messages, parts, calls, children) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let (current, turn_seq, requests, waiting, todos, ledger) = (TurnState::default(), Vec::new(), HashMap::new(), HashMap::new(), Vec::new(), TurnLedger::new(root));
+        let todos = TodoList::new(X_PRIORITY, Some(""), Some(X_STATUS));
+        let (current, turn_seq, requests, waiting, ledger) = (TurnState::default(), Vec::new(), HashMap::new(), HashMap::new(), TurnLedger::new(root));
         Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, requests, waiting, todos, children, model, delegated: None }
     }
 
@@ -543,34 +533,30 @@ impl Mapper {
             self.model.clone_from(&model);
         }
         let text = residual_text(info);
-        let turn = match self.messages.get_mut(id) {
-            Some(msg) => {
-                if let Some(ext) = msg.ext.filter(|_| msg.oc != text) {
-                    w.set_text(ext, text.as_str())?;
-                    msg.oc = text;
-                }
-                if model.is_some() {
-                    msg.model = model;
-                }
-                msg.turn
+        let msg = if let Some(msg) = self.messages.get_mut(id) {
+            if let Some(ext) = msg.ext {
+                sync_attr(w, ext, omgui_core_api::schema::TEXT, &mut msg.oc, text)?;
             }
-            None => {
-                let parent = str_at(info, "/parentID").and_then(|p| self.turns.get(p)).copied();
-                let turn = match parent.or(self.ledger.active()) {
-                    Some(turn) => turn,
-                    None => self.insert_turn(w, None, w.now())?,
-                };
-                let attrs = [(attr::HARNESS, HARNESS), (attr::TYPE, EXT_MESSAGE), (X_MESSAGE, id)];
-                let ext = w.at(int_at(info, "/time/created").unwrap_or_else(|| w.now())).insert(turn, K::Ext, attrs, text.as_str())?;
-                self.messages.insert(id.to_owned(), Msg { turn, ext: Some(ext), oc: text, model, compacted: false });
-                turn
+            if model.is_some() {
+                msg.model = model;
             }
+            msg
+        } else {
+            let parent = str_at(info, "/parentID").and_then(|p| self.turns.get(p)).copied();
+            let turn = match parent.or(self.ledger.active()) {
+                Some(turn) => turn,
+                None => self.insert_turn(w, None, w.now())?,
+            };
+            let attrs = [(attr::HARNESS, HARNESS), (attr::TYPE, EXT_MESSAGE), (X_MESSAGE, id)];
+            let ext = w.at(int_at(info, "/time/created").unwrap_or_else(|| w.now())).insert(turn, K::Ext, attrs, text.as_str())?;
+            let msg = Msg { turn, ext: Some(ext), oc: text, model, compacted: false };
+            self.messages.entry(id.to_owned()).insert_entry(msg).into_mut()
         };
         let completed = int_at(info, "/time/completed");
-        if self.ledger.active() == Some(turn) {
+        if self.ledger.active() == Some(msg.turn) {
             let st = &mut self.current;
-            if let Some(model) = self.messages.get(id).and_then(|m| m.model.clone()) {
-                st.model = Some(model);
+            if msg.model.is_some() {
+                st.model.clone_from(&msg.model);
             }
             st.last_ts = st.last_ts.max(completed.unwrap_or(i64::MIN));
             match str_at(info, "/error/name") {
@@ -579,17 +565,10 @@ impl Mapper {
                 None => {}
             }
         }
-        if info.pointer("/summary").and_then(Json::as_bool) == Some(true) && completed.is_some() {
-            self.record_compaction(w, id, turn)?;
-        }
-        Ok(())
-    }
-
-    fn record_compaction(&mut self, w: &DomWriter, message_id: &str, turn: NodeId) -> Result<()> {
-        let Some(msg) = self.messages.get_mut(message_id).filter(|m| !m.compacted) else { return Ok(()) };
+        if msg.compacted || completed.is_none() || info["summary"] != true { return Ok(()) }
         msg.compacted = true;
-        let model = msg.model.clone();
-        let mut texts: Vec<(NodeId, &str)> = (self.parts.values().filter(|p| p.message == message_id))
+        let turn = msg.turn;
+        let mut texts: Vec<(NodeId, &str)> = (self.parts.values().filter(|p| p.message == id))
             .filter_map(|p| if let PartKind::Text { text, .. } = &p.kind { Some((p.node, text.as_str())) } else { None })
             .collect();
         texts.sort_by_key(|(node, _)| *node);
@@ -598,7 +577,7 @@ impl Mapper {
         let covers = self.turn_seq[self.covered.min(at)..at].iter().map(|t| Value::from(*t)).collect();
         self.covered = at;
         let mut attrs = vec![(attr::COVERS, Value::List(covers)), (attr::CREATED, w.now().into())];
-        attrs.extend(model.map(|model| (attr::MODEL, model.into())));
+        attrs.extend(msg.model.as_deref().map(|model| (attr::MODEL, model.into())));
         w.insert(self.ledger.session, K::Compaction, attrs, summary).map(drop)
     }
 
@@ -813,38 +792,8 @@ impl Mapper {
     }
 
     fn sync_todos(&mut self, w: &DomWriter, todos: Vec<Todo>) -> Result<()> {
-        let count = todos.len();
-        for (i, todo) in todos.into_iter().enumerate() {
-            let state = todo_state(&todo.status);
-            let Some(TrackedTodo { node, todo: current, legacy, raw_status }) = self.todos.get_mut(i) else {
-                let mut attrs: Attrs = vec![(attr::STATE, state.unwrap_or(TodoState::Pending).into()), (attr::ORIGIN, "harness".into())];
-                attrs.extend(state.is_none().then(|| (X_STATUS, todo.status.as_str().into())));
-                attrs.extend((!todo.priority.is_empty()).then(|| (X_PRIORITY, todo.priority.as_str().into())));
-                let node = w.insert(self.ledger.session, K::Todo, attrs, todo.content.as_str())?;
-                self.todos.push(TrackedTodo { node, todo, legacy: false, raw_status: state.is_none() });
-                continue;
-            };
-            if *legacy {
-                w.set(*node, attr::ORIGIN, "harness")?;
-                *legacy = false;
-            }
-            update_attr(w, *node, omgui_core_api::schema::TEXT, Some(current.content.as_str()), Some(todo.content.as_str()))?;
-            if current.status != todo.status || (state.is_some() && *raw_status) {
-                w.set(*node, attr::STATE, state.unwrap_or(TodoState::Pending))?;
-                match state {
-                    Some(_) if *raw_status => w.clear(*node, X_STATUS)?,
-                    Some(_) => {}
-                    None => w.set(*node, X_STATUS, todo.status.as_str())?,
-                }
-                *raw_status = state.is_none();
-            }
-            update_attr(w, *node, X_PRIORITY, Some(current.priority.as_str()), Some(todo.priority.as_str()))?;
-            *current = todo;
-        }
-        for TrackedTodo { node, .. } in self.todos.drain(count.min(self.todos.len())..) {
-            w.remove(node)?;
-        }
-        Ok(())
+        let rows = todos.into_iter().map(|todo| (todo.content, todo.status.into(), Some(todo.priority)));
+        self.todos.sync(w, self.ledger.session, rows)
     }
 
     fn track(&mut self, id: Arc<str>, slot: Slot, waiting: bool, count: usize) {
@@ -883,8 +832,7 @@ impl Mapper {
         let body = ["/command", "/diff", "/filepath"].iter().find_map(|p| str_at(&request.metadata, p)).map_or_else(|| request.patterns.join("\n"), str::to_owned);
         let oc = json!({ "permission": request.permission, "patterns": request.patterns, "always": request.always, "metadata": request.metadata });
         let allow_session = !request.always.is_empty() && self.delegated.is_none_or(|grant| grant == AccessLevel::Full);
-        let session = allow_session.then_some(answer::ALLOW_SESSION);
-        let options = Value::List([Some(answer::ALLOW_ONCE), session, Some(answer::DENY)].into_iter().flatten().map(Into::into).collect());
+        let options = omgui_codec::ledger::approval_options(allow_session);
         let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, options), (X_OC, oc.to_string().into())];
         self.decide(w, &request.id, request.tool.as_ref(), &request.session_id, DecisionKind::Approval, std::iter::once((attrs, body.as_str())))
     }
@@ -986,16 +934,7 @@ impl Mapper {
         for child in dom.children(root.id) {
             match child.kind {
                 K::Turn => m.index_turn(dom, child),
-                K::Todo if is_harness_root_todo(root, child) => {
-                    let raw_status = child.str_attr(X_STATUS);
-                    let status = raw_status.map(str::to_owned).unwrap_or_else(|| match child.str_attr(attr::STATE) {
-                        Some("done") => "completed".to_owned(),
-                        other => other.unwrap_or("pending").to_owned(),
-                    });
-                    let priority = child.str_attr(X_PRIORITY).unwrap_or_default().to_owned();
-                    let todo = Todo { content: child.text.clone(), status, priority };
-                    m.todos.push(TrackedTodo { node: child.id, todo, legacy: child.str_attr(attr::ORIGIN).is_none(), raw_status: raw_status.is_some() });
-                }
+                K::Todo if is_harness_root_todo(root, child) => m.todos.restore(child),
                 K::Compaction => {
                     let last = child.attr(attr::COVERS).and_then(Value::as_list).and_then(|l| l.iter().filter_map(Value::as_int).max());
                     if let Some(at) = last.and_then(|n| m.turn_seq.iter().position(|t| Value::from(*t) == Value::Int(n))) {

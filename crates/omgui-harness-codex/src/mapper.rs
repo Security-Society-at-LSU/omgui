@@ -1,6 +1,6 @@
 use super::{HARNESS, canonical, str_at};
 use omgui_rpc::rpc::id_key;
-use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result};
+use omgui_codec::ledger::{TurnLedger, approval_options, assistant_attrs, insert_result};
 use omgui_harness_runtime::insert_root;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -641,11 +641,6 @@ impl Mapper {
         Ok((parent, call))
     }
 
-    fn options(session: bool) -> Value {
-        let options = [Some(answer::ALLOW_ONCE), session.then_some(answer::ALLOW_SESSION), Some(answer::DENY)];
-        Value::List(options.into_iter().flatten().map(Value::from).collect())
-    }
-
     fn approval(&mut self, id: Json, params: &Json, (title, mut body): (String, String), pending: Pending, w: &DomWriter) -> Result<Option<Reply>> {
         let target = self.decision_target(params, w)?;
         let session = !self.once_approvals_only && !matches!(pending, Pending::Approval { session_option: false });
@@ -655,7 +650,7 @@ impl Mapper {
             }
             body.push_str(reason);
         }
-        let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, Self::options(session))];
+        let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, approval_options(session))];
         self.decide(target, &id, pending, attrs, body, w).map(|()| None)
     }
 
@@ -696,7 +691,7 @@ impl Mapper {
         let (server, message) = (str_at(params, "serverName").unwrap_or_default(), str_at(params, "message").unwrap_or_default());
         let (pending, detail, body) = match str_at(params, "mode") {
             Some("form" | "openai/form") => (Pending::Form, (attr::FIELDS, schema.map(canonical).unwrap_or_default().into()), message.to_owned()),
-            _ => (Pending::Url, (attr::OPTIONS, Self::options(false)), format!("{message}\n\n{}", str_at(params, "url").unwrap_or_default())),
+            _ => (Pending::Url, (attr::OPTIONS, approval_options(false)), format!("{message}\n\n{}", str_at(params, "url").unwrap_or_default())),
         };
         self.decide(target, &id, pending, vec![(attr::TITLE, server.into()), detail], body, w).map(|()| None)
     }
