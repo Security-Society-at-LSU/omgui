@@ -21,7 +21,7 @@ import {
 
 interface SessionActivityPanelProps extends Pick<SessionTreeProps, 'shown' | 'onForked' | 'onRewound'> {
   sessionId: string | null;
-  sessions: readonly ActivityComparisonSession[];
+  getSessions(): readonly ActivityComparisonSession[];
   onOpenTimeline: (id: string) => void;
   onJumpToChat: (sessionId: string, anchor: string) => void;
   onOpenDecisions: () => void;
@@ -93,14 +93,14 @@ export function SessionActivityPanel({shown, ...props}: SessionActivityPanelProp
   return shown ? <SessionActivityContent {...props} /> : null;
 }
 
-function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToChat, onOpenDecisions, onForked, onRewound, branchesOpen, onBranchesChange}:
+function SessionActivityContent({sessionId, getSessions, onOpenTimeline, onJumpToChat, onOpenDecisions, onForked, onRewound, branchesOpen, onBranchesChange}:
   Omit<SessionActivityPanelProps, 'shown'>) {
   const [comparisonSessionId, setComparisonSessionId] = useState<string>();
   const comparing = comparisonSessionId !== undefined;
   const comparisonLabel = comparing ? 'Back to timeline' : 'Compare sessions';
   const {projection, live, harness, error, refresh} = useSessionTimeline(sessionId, !comparing);
   const tree = projection?.tree;
-  const session = sessions.find(entry => entry.id === sessionId);
+  const session = getSessions().find(entry => entry.id === sessionId);
   const source = harness || session?.harness;
   const metrics = projection?.summary(source ?? '');
   const comparisonToggle = useRef<HTMLButtonElement>(null);
@@ -133,7 +133,7 @@ function SessionActivityContent({sessionId, sessions, onOpenTimeline, onJumpToCh
         onForked={onForked} onRewound={onRewound} />
     </section>}
     {comparing ? <VStack id={comparisonId} isScrollable className="activity-scroll" padding={4}>
-      <SessionActivityComparison sessionId={comparisonSessionId} sessions={sessions} onOpenTimeline={id => {
+      <SessionActivityComparison sessionId={comparisonSessionId} sessions={getSessions()} onOpenTimeline={id => {
         setComparisonSessionId(undefined);
         comparisonToggle.current?.focus();
         onOpenTimeline(id);

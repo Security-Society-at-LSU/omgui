@@ -63,9 +63,9 @@ export function Feedback({error, notice}: {error?: string; notice?: string}) {
 
 export function resourceStatus(...resources: {value: unknown; error?: string; reload: () => void}[]) {
   const error = resources.find(item => item.error != null)?.error;
-  if (error) return <><Feedback error={error} /><Button label="Retry" size="sm" onClick={() => {
+  if (error) return <><Feedback error={error} />{action('Retry', () => {
     for (const item of resources) if (item.error) item.reload();
-  }} /></>;
+  })}</>;
   return resources.some(item => !item.value) ? <Text as="p" role="status">Loading…</Text> : null;
 }
 

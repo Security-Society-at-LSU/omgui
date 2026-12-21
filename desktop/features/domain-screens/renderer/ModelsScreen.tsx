@@ -335,7 +335,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
         <summary>Per-harness defaults</summary>
         <VStack gap={4}>{settings.harnesses.map(item => <HarnessForm key={item.harness} revision={settings.revision} {...{item, busy, change}} />)}</VStack>
       </details>}
-      {!resource.error && <HStack><Button label="Reload model settings" variant="ghost" size="sm" isDisabled={busy} onClick={() => void reload()} /></HStack>}
+      {!resource.error && <HStack>{ghostAction('Reload model settings', () => void reload(), busy)}</HStack>}
       </>}
     </VStack>}
   </>;

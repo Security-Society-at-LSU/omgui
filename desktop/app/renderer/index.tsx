@@ -475,9 +475,11 @@ function WorkspaceContent() {
   const otherDialogOpen = Boolean(overlay || picker || inboxOpen) || [projectDraft, projects, tileAuthor, shortcuts, templates].some(view => view && !view.host);
   const dialogOpen = windowPageOpen || otherDialogOpen;
 
-  const activitySessions = useMemo(() => visibleRows.map(row => ({
-    id: row.id, title: sessionTitle(row), harness: row.harness ?? '',
-  })), [visibleRows]);
+  const getActivitySessions = useMemo(() => {
+    const project = (row: SessionRow) => ({id: row.id, title: sessionTitle(row), harness: row.harness ?? ''});
+    let sessions: ReturnType<typeof project>[];
+    return () => sessions ??= visibleRows.map(project);
+  }, [visibleRows]);
   const jumpToActivitySource = useCallback((sessionId: string, anchor: string) => {
     if (selection.current !== sessionId) return;
     workbench.current?.openTile('chat');
@@ -873,7 +875,7 @@ function WorkspaceContent() {
         <SessionTile tab={sessionTab} onSelect={selectTab}
           decisions={<ConversationTile instance={instance} tile="session" visible={visible} detached={detached} />}
           activity={<SessionActivityPanel branchesOpen={sessionTab === 'branches'}
-            onBranchesChange={open => selectTab(open ? 'branches' : 'activity')} sessionId={id} shown={shown} sessions={activitySessions}
+            onBranchesChange={open => selectTab(open ? 'branches' : 'activity')} sessionId={id} shown={shown} getSessions={getActivitySessions}
             onOpenTimeline={activateSession} onJumpToChat={jumpToActivitySource}
             onForked={sessionForked}
             onRewound={(session, {draft, status}) => {
