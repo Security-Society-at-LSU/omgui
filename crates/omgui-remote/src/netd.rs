@@ -245,12 +245,21 @@ async fn cancellable_call<T: DeserializeOwned>(
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct FileAttributes {
-    pub(crate) name: String,
-    pub(crate) kind: crate::service::EntryKind,
-    pub(crate) size: Option<u64>,
-    pub(crate) mtime: Option<u32>,
-    pub(crate) permissions: Option<u32>,
+    name: String,
+    kind: EntryKind,
+    size: Option<u64>,
+    mtime: Option<u32>,
+    permissions: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,19 +323,15 @@ impl ShellReader {
             return closed.clone();
         }
         let exit_status = match self.pipe.read_u8().await {
-            Ok(DATA) => {
-                if let Ok(len) = self.pipe.read_u32().await && len as usize <= MAX_DATA {
-                    let mut bytes = vec![0; len as usize];
-                    if self.pipe.read_exact(&mut bytes).await.is_ok() {
-                        return ShellRead::Data(bytes.into());
-                    }
+            Ok(DATA) if let Ok(len) = self.pipe.read_u32().await && len as usize <= MAX_DATA => {
+                let mut bytes = vec![0; len as usize];
+                if self.pipe.read_exact(&mut bytes).await.is_ok() {
+                    return ShellRead::Data(bytes.into());
                 }
                 None
             }
-            Ok(EXIT_STATUS) => match self.pipe.read_u8().await {
-                Ok(present) => self.pipe.read_u32().await.ok().filter(|_| present == 1),
-                Err(_) => None,
-            },
+            Ok(EXIT_STATUS) if let Ok(present) = self.pipe.read_u8().await =>
+                self.pipe.read_u32().await.ok().filter(|_| present == 1),
             _ => None,
         };
         let closed = ShellRead::Closed { exit_status };
@@ -339,9 +344,8 @@ type ShellFrame = (Vec<u8>, oneshot::Sender<std::io::Result<()>>);
 
 async fn write_shell_frames(mut pipe: BoxWriter, mut receiver: mpsc::Receiver<ShellFrame>) {
     while let Some((frame, sent)) = receiver.recv().await {
-        let closing = frame == [CLOSE];
         let result = pipe.write_all(&frame).await;
-        let done = closing || result.is_err();
+        let done = frame == [CLOSE] || result.is_err();
         let _ = sent.send(result);
         if done {
             return;
@@ -360,8 +364,7 @@ impl ShellWriter {
         let sender = self.frames.as_ref().ok_or_else(closed)?;
         let (sent, result) = oneshot::channel();
         sender.send((frame, sent)).await.map_err(|_| closed())?;
-        result.await.map_err(|_| closed())??;
-        Ok(())
+        result.await.map_err(|_| closed())?.map_err(Into::into)
     }
 
     pub async fn write(&mut self, bytes: Bytes) -> Result<()> {

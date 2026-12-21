@@ -61,6 +61,17 @@ impl TestServer {
         Self { started, root, _child: child }
     }
 
+    pub fn host(&self, name: &str, entry: RemoteHost) -> Host {
+        let target = Endpoint {
+            alias: "127.0.0.1".into(),
+            hostname: "127.0.0.1".into(),
+            port: self.started.port,
+            user: USER.into(),
+            agent: AgentSocket::Default,
+        };
+        Host { name: name.into(), target, jumps: Vec::new(), entry }
+    }
+
     pub async fn wait_for(&self, prefix: &str, value: &str) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !self.seen(prefix).iter().any(|item| item == value) {
@@ -74,9 +85,7 @@ impl TestServer {
     }
 
     fn link_file(&self, path: &str) -> PathBuf {
-        let mut name = self.local(path).into_os_string();
-        name.push(".omgui-link");
-        PathBuf::from(name)
+        self.local(path).with_added_extension("omgui-link")
     }
 
     pub fn put(&self, path: &str, node: Node) {
@@ -109,16 +118,6 @@ pub struct Rig {
     pub asked: Arc<Mutex<Vec<Prompt>>>,
     pub service: Arc<RemoteService>,
     pub tools: Vec<ToolSpec>,
-}
-
-pub fn endpoint(port: u16) -> Endpoint {
-    Endpoint {
-        alias: "127.0.0.1".into(),
-        hostname: "127.0.0.1".into(),
-        port,
-        user: USER.into(),
-        agent: AgentSocket::Default,
-    }
 }
 
 #[derive(Default)]
@@ -163,12 +162,7 @@ impl Rig {
         let service = Arc::new(RemoteService::new(Audit::memory(), queue, config, || {
             omgui_trust::NodeIdentity::generate().map(|id| Arc::new(id) as _)
         }));
-        service.hosts().replace_all([Host {
-            name: "box".into(),
-            target: endpoint(server.started.port),
-            jumps: Vec::new(),
-            entry,
-        }]);
+        service.hosts().replace_all([server.host("box", entry)]);
         let tools = tools(service.clone());
         Self { dir, server, known_hosts, asked, tools, service }
     }

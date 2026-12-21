@@ -15,7 +15,7 @@ fn bash(host: &str, command: &str) -> Value {
 
 fn file(host: &str, op: &str, path: &str, extra: Value) -> Value {
     let mut args = json!({"host": host, "op": op, "path": path});
-    args.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+    if let Value::Object(extra) = extra { args.as_object_mut().unwrap().extend(extra); }
     args
 }
 
@@ -38,7 +38,7 @@ async fn limits_refuse_before_connecting_and_every_refusal_is_audited() {
         ("srv", RemoteHost { allowed_paths: vec!["/srv".into(), "rel".into()], ..open() }),
         ("none", RemoteHost { allowed_paths: Vec::new(), auto_approve: false, ..open() }),
     ];
-    rig.service.hosts().replace_all(limits.map(|(name, entry)| Host { name: name.into(), target: endpoint(rig.server.started.port), jumps: Vec::new(), entry }));
+    rig.service.hosts().replace_all(limits.map(|(name, entry)| rig.server.host(name, entry)));
     let x = json!({"content": "x"});
     let cases = [
         (REMOTE_FILE, file("ro", "write", "/srv/x", x.clone()), Action::Write, Outcome::Refused),
@@ -207,6 +207,13 @@ async fn sftp_write_falls_back_and_reads_are_capped() {
         assert!(error.contains(expected), "{error}");
     }
     assert_eq!(std::fs::read_to_string(rig.server.local("/srv/file")).unwrap(), "updated");
+
+    for (bytes, encoding, content) in [(b"updated".as_slice(), "utf8", "updated"), (b"\xff".as_slice(), "base64", "/w==")] {
+        std::fs::write(rig.server.local("/srv/file"), bytes).unwrap();
+        let read = rig.call("s", REMOTE_FILE, file("box", "read", "/srv/file", Value::Null)).await.unwrap();
+        let read: Value = serde_json::from_str(&read).unwrap();
+        assert_eq!((read["encoding"].as_str(), read["content"].as_str()), (Some(encoding), Some(content)));
+    }
 
     let max = 8 * 1024 * 1024;
     let large = std::fs::File::create(rig.server.local("/srv/oversized")).unwrap();

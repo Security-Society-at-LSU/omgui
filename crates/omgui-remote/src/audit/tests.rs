@@ -10,7 +10,7 @@ fn rows_round_trip_filter_by_host_and_survive_reopen() {
     };
     let rows = [row(1, "db", Outcome::Ok), row(2, "web", Outcome::Refused), row(3, "db", Outcome::Denied)];
     for r in &rows {
-        Audit::open(&path).unwrap().record(r).unwrap();
+        Audit::open(&path).unwrap().record(r.at_ms, &r.host, &r.session_id, r.action, &r.target, (r.outcome, r.detail.clone())).unwrap();
     }
     let audit = Audit::open(&path).unwrap();
     assert_eq!(audit.query(Some("db"), 10).unwrap(), [rows[2].clone(), rows[0].clone()]);

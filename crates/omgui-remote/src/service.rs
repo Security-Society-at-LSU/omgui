@@ -15,7 +15,7 @@ use omgui_net::NetdSlot;
 use omgui_bus_api::trust::{Action as SshAction, TlsVerifySigner};
 use crate::netd::Signer;
 
-use crate::audit::{Action, Audit, AuditRecord, Outcome};
+use crate::audit::{Action, Audit, Outcome};
 use crate::hosts::{Host, HostRegistry, Limits, normalize, refused, split, within};
 use crate::netd::{Connector, ExecEnd, ExecOutput, FileAttributes, Session, Shell, WriteMode};
 use crate::prompts::{Approval, ApprovalRequest, PromptQueue};
@@ -49,7 +49,7 @@ enum FileOpName {
     Edit,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Encoding {
     #[default]
@@ -76,35 +76,28 @@ enum FileOp {
 }
 
 impl FileArgs {
-    fn op(&mut self) -> Result<FileOp> {
+    fn into_parts(self) -> Result<(String, String, FileOp)> {
         let missing = |field: &str, op: &str| err(Errc::InvalidArgument, format!("`{field}` is required for op `{op}`"));
-        Ok(match self.op {
+        let op = match self.op {
             FileOpName::Read => FileOp::Read,
             FileOpName::List => FileOp::List,
             FileOpName::Write => {
-                let content = self.content.take().ok_or_else(|| missing("content", "write"))?;
+                let content = self.content.ok_or_else(|| missing("content", "write"))?;
                 FileOp::Write(match self.encoding.unwrap_or_default() {
                     Encoding::Utf8 => content.into_bytes(),
                     Encoding::Base64 => STANDARD.decode(content).map_err(|e| err(Errc::InvalidArgument, format!("`content` is not valid base64: {e}")))?,
                 })
             }
-            FileOpName::Edit => FileOp::Edit { old: self.old.take().ok_or_else(|| missing("old", "edit"))?, new: self.new.take().ok_or_else(|| missing("new", "edit"))? },
-        })
+            FileOpName::Edit => FileOp::Edit { old: self.old.ok_or_else(|| missing("old", "edit"))?, new: self.new.ok_or_else(|| missing("new", "edit"))? },
+        };
+        Ok((self.host, self.path, op))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum EntryKind {
-    File,
-    Dir,
-    Symlink,
-    Other,
-}
 #[derive(Debug, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum FileOutput {
-    Read { path: String, encoding: &'static str, content: String, size: u64 },
+    Read { path: String, encoding: Encoding, content: String, size: u64 },
     List { path: String, entries: Vec<FileAttributes> },
     Write { path: String, bytes: u64, mode: WriteMode },
     Edit { path: String, bytes: u64, mode: WriteMode },
@@ -224,13 +217,12 @@ impl RemoteService {
         self.grants.locked().retain(|(session, _, _), _| session.as_str() != session_id);
     }
 
-    fn audited<T>(&self, session: &str, host: &str, action: Action, target: String, result: Result<T>, summary: impl FnOnce(&T) -> (Outcome, String)) -> Result<T> {
-        let (outcome, detail) = match &result {
+    fn audited<T>(&self, session: &str, host: &str, action: Action, target: &str, result: Result<T>, summary: impl FnOnce(&T) -> (Outcome, String)) -> Result<T> {
+        let report = match &result {
             Ok(value) => summary(value),
             Err(e) => (outcome_of(e), e.to_string()),
         };
-        let (host, session_id) = (host.to_owned(), session.to_owned());
-        self.audit.record(&AuditRecord { id: 0, at_ms: omgui_util_api::time::now_ms(), host, session_id, action, target, outcome, detail })?;
+        self.audit.record(omgui_util_api::time::now_ms(), host, session, action, target, report)?;
         result
     }
 
@@ -267,11 +259,9 @@ impl RemoteService {
     }
 
     async fn bash(&self, session_id: &str, args: &BashArgs, cancel: &CancellationToken) -> Result<ExecOutput> {
-        let command = match &args.cwd {
-            Some(cwd) => format!("cd {} && {}", shell_quote(cwd), args.command),
-            None => args.command.clone(),
-        };
-        let result = self.bash_inner(session_id, args, &command, cancel).await;
+        let scoped = args.cwd.as_ref().map(|cwd| format!("cd {} && {}", shell_quote(cwd), args.command));
+        let command = scoped.as_deref().unwrap_or(&args.command);
+        let result = self.bash_inner(session_id, args, command, cancel).await;
         self.audited(session_id, &args.host, Action::Command, command, result, |out| {
             let outcome = match out.end {
                 ExecEnd::Exited => Outcome::Ok,
@@ -325,22 +315,21 @@ impl RemoteService {
             host.entry.check_action(Action::Terminal)?;
             self.connector.session(&host).await?.open_shell(cols, rows).await
         };
-        self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell".into(), result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
+        self.audited(TERMINAL_SESSION, host, Action::Terminal, "login shell", result.await, |_| (Outcome::Ok, format!("{cols}x{rows}")))
     }
 
-    async fn file(&self, session_id: &str, host: &str, path: &str, op: FileOp, cancel: &CancellationToken) -> Result<FileOutput> {
+    async fn file(&self, session_id: &str, host: &str, mut target: String, op: FileOp, cancel: &CancellationToken) -> Result<FileOutput> {
         let action = match op {
             FileOp::Read => Action::Read,
             FileOp::List => Action::List,
             FileOp::Write(_) => Action::Write,
             FileOp::Edit { .. } => Action::Edit,
         };
-        let mut target = path.to_owned();
         let result = tokio::select! {
-            r = self.file_inner(session_id, host, path, &op, action, &mut target) => r,
+            r = self.file_inner(session_id, host, &op, action, &mut target) => r,
             () = cancel.cancelled() => Err(cancelled()),
         };
-        self.audited(session_id, host, action, target, result, |out| {
+        self.audited(session_id, host, action, &target, result, |out| {
             let detail = match out {
                 FileOutput::Read { size, .. } => format!("{size} bytes"),
                 FileOutput::List { entries, .. } => format!("{} entries", entries.len()),
@@ -350,10 +339,10 @@ impl RemoteService {
         })
     }
 
-    async fn file_inner(&self, session_id: &str, host: &str, path: &str, op: &FileOp, action: Action, target: &mut String) -> Result<FileOutput> {
+    async fn file_inner(&self, session_id: &str, host: &str, op: &FileOp, action: Action, target: &mut String) -> Result<FileOutput> {
         let host = self.host(host)?;
         host.entry.check_action(action)?;
-        let requested = normalize(path)?;
+        let requested = normalize(target)?;
         target.clone_from(&requested);
         host.entry.check_path(&requested)?;
         match op {
@@ -376,8 +365,8 @@ impl RemoteService {
                 let bytes = sftp.read(&path).await?;
                 let size = bytes.len() as u64;
                 let (encoding, content) = match String::from_utf8(bytes) {
-                    Ok(s) => ("utf8", s),
-                    Err(e) => ("base64", STANDARD.encode(e.as_bytes())),
+                    Ok(s) => (Encoding::Utf8, s),
+                    Err(e) => (Encoding::Base64, STANDARD.encode(e.as_bytes())),
                 };
                 FileOutput::Read { path, encoding, content, size }
             }
@@ -459,11 +448,11 @@ pub fn tools(service: Arc<RemoteService>) -> Vec<ToolSpec> {
             output(result, |out| out.exit_status != Some(0))
         }
     };
-    let file = move |ctx: CallCtx, mut args: FileArgs| {
+    let file = move |ctx: CallCtx, args: FileArgs| {
         let service = service.clone();
         async move {
-            let op = args.op()?;
-            let result = detached(|cancel| async move { service.file(&ctx.session_id, &args.host, &args.path, op, &cancel).await }).await;
+            let (host, path, op) = args.into_parts()?;
+            let result = detached(|cancel| async move { service.file(&ctx.session_id, &host, path, op, &cancel).await }).await;
             output(result, |_| false)
         }
     };
@@ -480,23 +469,16 @@ mod tests {
 
     use crate::{AgentSocket, Endpoint, Prompt};
 
-    fn entry() -> RemoteHost {
-        RemoteHost {
-            user: Some("tester".into()),
-            port: Some(1),
+    fn host() -> Host {
+        let target = Endpoint { alias: "build".into(), hostname: "127.0.0.1".into(), port: 1, user: "tester".into(), agent: AgentSocket::Default };
+        let entry = RemoteHost {
+            user: Some(target.user.clone()),
+            port: Some(target.port),
             read_only: false,
             commands: true,
-            ..crate::remote_host("127.0.0.1".into())
-        }
-    }
-
-    fn host(entry: RemoteHost) -> Host {
-        Host {
-            name: "build".into(),
-            target: Endpoint { alias: "build".into(), hostname: "127.0.0.1".into(), port: 1, user: "tester".into(), agent: AgentSocket::Default },
-            jumps: Vec::new(),
-            entry,
-        }
+            ..crate::remote_host(target.hostname.clone())
+        };
+        Host { name: target.alias.clone(), target, jumps: Vec::new(), entry }
     }
 
     fn service() -> RemoteService {
@@ -506,7 +488,7 @@ mod tests {
             RemoteServiceConfig { known_hosts: Vec::new(), known_hosts_write: std::path::PathBuf::from("known_hosts"), agent: None },
             || omgui_trust::NodeIdentity::generate().map(|id| Arc::new(id) as _),
         );
-        service.hosts().replace_all([host(entry())]);
+        service.hosts().replace_all([host()]);
         service
     }
 
@@ -607,7 +589,7 @@ mod tests {
     async fn removing_and_readding_an_identical_host_while_pending_refuses() {
         let error = change_during_command(&service(), |hosts| {
             hosts.replace_all([]);
-            hosts.replace_all([host(entry())]);
+            hosts.replace_all([host()]);
         }, Approval::AllowOnce).await;
         assert!(error.message.contains("changed while approval was pending"), "unexpected error: {}", error.message);
     }
@@ -615,7 +597,9 @@ mod tests {
     #[tokio::test]
     async fn tightening_a_host_while_approval_is_pending_refuses_before_connecting() {
         let error = change_during_command(&service(), |hosts| {
-            hosts.replace_all([host(RemoteHost { commands: false, ..entry() })]);
+            let mut tightened = host();
+            tightened.entry.commands = false;
+            hosts.replace_all([tightened]);
         }, Approval::AllowSession).await;
         assert!(error.message.contains("changed while approval was pending"), "unexpected error: {}", error.message);
     }
@@ -658,11 +642,11 @@ mod tests {
         let permitted = |session: &str, host: &str, action, path: Option<&str>| {
             remote.check_peer_access(session, host, action, path, None)
         };
-        let mut restricted = entry();
-        restricted.allowed_paths = vec!["/srv".into()];
-        restricted.read_only = true;
-        restricted.commands = false;
-        remote.hosts().replace_all([host(restricted.clone())]);
+        let mut restricted = host();
+        restricted.entry.allowed_paths = vec!["/srv".into()];
+        restricted.entry.read_only = true;
+        restricted.entry.commands = false;
+        remote.hosts().replace_all([restricted.clone()]);
         permitted("s", "build", Action::Read, Some("/srv/x")).unwrap();
         permitted("s", "build", Action::List, Some("/srv")).unwrap();
         assert!(permitted("s", "build", Action::Read, Some("/etc/x")).is_err());
@@ -672,23 +656,22 @@ mod tests {
         assert!(permitted("s", "other", Action::Read, None).is_err());
 
         let mut open = restricted;
-        open.read_only = false;
-        open.commands = true;
-        remote.hosts().replace_all([host(open)]);
+        open.entry.read_only = false;
+        open.entry.commands = true;
+        remote.hosts().replace_all([open]);
         assert!(permitted("s", "build", Action::Write, Some("/srv/x")).is_err(), "the grant must match the action");
-        let mut retargeted = entry();
-        retargeted.allowed_paths = vec!["/other".into()];
-        retargeted.commands = true;
-        remote.hosts().replace_all([host(retargeted)]);
+        let mut retargeted = host();
+        retargeted.entry.allowed_paths = vec!["/other".into()];
+        remote.hosts().replace_all([retargeted]);
         assert!(permitted("s", "build", Action::Read, Some("/srv/x")).is_err(), "current host paths apply");
 
         allowed.store(false, Ordering::SeqCst);
         assert!(permitted("s", "build", Action::Read, None).is_err(), "a revoked grant stops access");
 
         let local = service();
-        let mut open = entry();
-        open.allowed_paths = vec!["/srv".into()];
-        local.hosts().replace_all([host(open)]);
+        let mut open = host();
+        open.entry.allowed_paths = vec!["/srv".into()];
+        local.hosts().replace_all([open]);
         local.check_peer_access("local", "build", Action::Command, Some("/srv/x"), None).unwrap();
     }
 
@@ -696,11 +679,11 @@ mod tests {
     async fn peer_driven_file_operations_are_refused_before_connecting_without_a_grant() {
         let service = service();
         service.set_peer_authority(|_, _, _| false);
-        let mut open = entry();
-        open.allowed_paths = vec!["/srv".into()];
-        service.hosts().replace_all([host(open)]);
+        let mut open = host();
+        open.entry.allowed_paths = vec!["/srv".into()];
+        service.hosts().replace_all([open]);
         for (op, action) in [(FileOp::Read, Action::Read), (FileOp::Write(b"x".to_vec()), Action::Write)] {
-            let error = service.file_inner("s", "build", "/srv/x", &op, action, &mut String::new()).await.expect_err("file access needs a grant");
+            let error = service.file_inner("s", "build", &op, action, &mut "/srv/x".to_owned()).await.expect_err("file access needs a grant");
             assert_eq!(error.code, Errc::PermissionDenied);
             assert!(error.message.contains("live SSH grant"), "unexpected error: {}", error.message);
         }
