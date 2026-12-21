@@ -24,6 +24,18 @@ fn field(key: &str, value: FieldValue) -> OverrideField {
 }
 
 #[test]
+fn global_model_edits_keep_scoped_aliases_in_canonical_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.yml");
+    std::fs::write(&path, "enabledModels:\n  - pathPrefixes: [~/shared]\n    pathPrefix: ~/project\n    patterns: [b/*]\n    items: a/*\n").unwrap();
+    let mut config = OmpConfig::load(&path).unwrap();
+    apply_enabled_models(&mut config, &[ModelToggle { selector: "a/x".into(), enabled: true }]).unwrap();
+    let entry = &config.doc.get(&[ENABLED]).unwrap()[0];
+    assert_eq!(entry["paths"], crate::yaml::ystrs(["~/project", "~/shared"]));
+    assert_eq!(entry["models"], crate::yaml::ystrs(["a/*", "b/*"]));
+}
+
+#[test]
 fn reads_every_section() {
     let (_dir, config, _, s) = load();
     let roles = config.model_roles().unwrap();

@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 
 use omgui_util_api::error::{Errc, Result, fail};
 
-use super::config::{OmpConfig, ScopedEntry, ScopedList};
+use super::config::{DISABLED, ENABLED, OmpConfig, PROVIDER_ORDER, global};
 use super::models_yml::{APIS, ApiKeySetting, ModelsYml, api_key};
 pub use super::models_yml::{AuthMode, is_env_var_name, is_provider_id};
 type RpcModel = omgui_account_api::rpc::ModelInfo<serde_json::Map<String, serde_json::Value>>;
@@ -108,7 +108,7 @@ pub fn settings(config: &OmpConfig, models: &ModelsYml, available: &[RpcModel], 
 }
 
 fn model_toggles(config: &OmpConfig, available: &[RpcModel]) -> Vec<ModelToggle> {
-    let patterns = config.globals(ScopedList::EnabledModels);
+    let patterns = config.globals(ENABLED);
     let mut toggles: Vec<_> = available.iter().map(|m| {
         let selector = m.selector();
         let enabled = patterns.is_empty() || patterns.iter().any(|p| pattern_matches(p, &selector, &m.id));
@@ -123,15 +123,13 @@ fn model_toggles(config: &OmpConfig, available: &[RpcModel]) -> Vec<ModelToggle>
 }
 
 fn provider_toggles(config: &OmpConfig, available: &[RpcModel], provider_names: &HashMap<String, String>) -> Vec<ProviderToggle> {
-    let disabled = config.globals(ScopedList::DisabledProviders);
-    let mut ids = config.provider_order();
-    for id in available.iter().map(|m| m.provider.as_str()).chain(disabled.iter().copied()) {
-        if !ids.iter().any(|known| known == id) {
-            ids.push(id.to_owned());
-        }
-    }
-    let toggle = |id: String| ProviderToggle { name: provider_names.get(&id).cloned().unwrap_or_default(), enabled: !disabled.contains(&id.as_str()), id };
-    ids.into_iter().map(toggle).collect()
+    let disabled = config.globals(DISABLED);
+    let order = config.globals(PROVIDER_ORDER);
+    let mut seen: HashSet<_> = order.iter().copied().collect();
+    let extra = available.iter().map(|m| m.provider.as_str()).chain(disabled.iter().copied()).filter(|id| seen.insert(*id));
+    order.into_iter().chain(extra).map(|id| ProviderToggle {
+        id: id.to_owned(), name: provider_names.get(id).cloned().unwrap_or_default(), enabled: !disabled.contains(&id),
+    }).collect()
 }
 
 fn read_field(kind: FieldKind, value: &Yaml) -> Option<FieldValue> {
@@ -182,21 +180,18 @@ pub fn apply_settings(config: &mut OmpConfig, models: &mut ModelsYml, before: &M
 fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Result<bool> {
     Errc::InvalidArgument.reject_if(!toggles.iter().any(|t| t.enabled),
         "at least one model must stay enabled")?;
-    let entries = config.scoped_list(ScopedList::EnabledModels);
     let mut list = Vec::new();
     if toggles.iter().any(|t| !t.enabled) {
         let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(_, id)| pattern_matches(pattern, &t.selector, id));
-        let kept: Vec<&str> = entries.iter().filter_map(|entry| match entry {
-            ScopedEntry::Everywhere(pattern) => Some(pattern.as_str()),
-            ScopedEntry::Paths { .. } => None,
-        })
-            .filter(|p| !toggles.iter().any(|t| t.selector == *p) && toggles.iter().filter(|t| matched(p, t)).all(|t| t.enabled))
-            .collect();
+        let mut kept = config.globals(ENABLED);
+        kept.retain(|p| !toggles.iter().any(|t| t.selector == *p) && toggles.iter().filter(|t| matched(p, t)).all(|t| t.enabled));
         let listed = toggles.iter().filter(|t| t.enabled && !kept.iter().any(|p| matched(p, t))).map(|t| t.selector.as_str());
-        list.extend(kept.iter().copied().chain(listed).map(|s| ScopedEntry::Everywhere(s.to_owned())));
+        for pattern in kept.iter().copied().chain(listed) {
+            list.push(global(ENABLED, pattern)?);
+        }
     }
-    list.extend(entries.into_iter().filter(|e| matches!(e, ScopedEntry::Paths { .. })));
-    config.set_scoped_list(ScopedList::EnabledModels, &list)?;
+    config.retain_scoped(ENABLED, |_| false, &mut list)?;
+    config.set_list(ENABLED, list)?;
     Ok(true)
 }
 
@@ -212,10 +207,12 @@ fn apply_providers(config: &mut OmpConfig, before: &[ProviderToggle], after: &[P
     }
     let toggled = disabled(before) != disabled(after);
     if toggled {
-        let entries = config.scoped_list(ScopedList::DisabledProviders);
-        let kept = entries.into_iter().filter(|e| !matches!(e, ScopedEntry::Everywhere(id) if after.iter().any(|p| &p.id == id)));
-        let list: Vec<ScopedEntry> = kept.chain(after.iter().filter(|p| !p.enabled).map(|p| ScopedEntry::Everywhere(p.id.clone()))).collect();
-        config.set_scoped_list(ScopedList::DisabledProviders, &list)?;
+        let mut list = Vec::new();
+        config.retain_scoped(DISABLED, |id| !after.iter().any(|p| p.id == id), &mut list)?;
+        for provider in after.iter().filter(|p| !p.enabled) {
+            list.push(global(DISABLED, &provider.id)?);
+        }
+        config.set_list(DISABLED, list)?;
     }
     Ok(reordered || toggled)
 }

@@ -1,7 +1,8 @@
 use std::fmt::Display;
 use std::ops::Range;
 
-use omgui_util_api::error::{Errc, Error, Result, fail};
+use omgui_fs::Snapshot;
+use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use yaml_rust2::YamlLoader;
 use yaml_rust2::yaml::Hash;
 
@@ -18,11 +19,34 @@ pub struct YamlDocument {
     what: String,
 }
 
-impl YamlDocument {
-    pub(super) fn from_snapshot(snapshot: &omgui_fs::Snapshot) -> Result<Self> {
-        Self::parse(snapshot.text()?, &snapshot.path().display().to_string())
+#[derive(Debug, Clone)]
+pub struct YamlFile<Edits> {
+    pub(super) doc: YamlDocument,
+    pub(super) snapshot: Snapshot,
+    pub(super) touched: Edits,
+}
+
+impl<Edits: Default> YamlFile<Edits> {
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        Self::from_snapshot(Snapshot::load(path).with_context(|| path.display())?)
     }
 
+    pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
+        let doc = YamlDocument::parse(snapshot.text()?, &snapshot.path().display().to_string())?;
+        Ok(Self { doc, snapshot, touched: Edits::default() })
+    }
+
+    pub fn snapshot(&self) -> &Snapshot { &self.snapshot }
+    pub fn text(&self) -> &str { self.doc.text() }
+
+    pub fn save(&mut self) -> Result<()> {
+        self.snapshot.save_checked(self.doc.text().as_bytes())?;
+        self.touched = Edits::default();
+        Ok(())
+    }
+}
+
+impl YamlDocument {
     pub fn parse(text: &str, what: &str) -> Result<Self> {
         Ok(Self { root: load_root(text, what)?, text: text.to_owned(), what: what.to_owned() })
     }

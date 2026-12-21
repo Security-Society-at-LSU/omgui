@@ -1,63 +1,29 @@
-use std::path::Path;
-
-use omgui_util_api::error::{Context, Result};
+use omgui_util_api::error::Result;
 use omgui_fs::Snapshot;
 
 use omgui_settings_api::validation::SettingsValidator;
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::{Selector, validate_role_name};
-use super::yaml::{Yaml, YamlDocument, items, to_json, ymap, ystr, ystrs};
+use super::yaml::{Yaml, YamlFile, items, to_json, ymap, ystr, ystrs};
 
 const KIND_ROLES: [&str; 5] = ["image", "web", "speech", "dictation", "judge"];
 const PATH_KEYS: [&str; 4] = ["path", "paths", "pathPrefix", "pathPrefixes"];
 const VALUE_KEYS: [&str; 5] = ["models", "providers", "values", "items", "patterns"];
-const PROVIDER_ORDER: &str = "modelProviderOrder";
+pub(super) const PROVIDER_ORDER: &str = "modelProviderOrder";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleAssignment { pub role: String, pub candidates: Vec<Selector> }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScopedEntry { Everywhere(String), Paths { paths: Vec<String>, values: Vec<String> } }
+pub(super) const ENABLED: &str = "enabledModels";
+pub(super) const DISABLED: &str = "disabledProviders";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScopedList { EnabledModels, DisabledProviders }
-
-impl ScopedList {
-    fn keys(self) -> (&'static str, &'static str) {
-        match self { Self::EnabledModels => ("enabledModels", "models"), Self::DisabledProviders => ("disabledProviders", "providers") }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct OmpConfig {
-    doc: YamlDocument,
-    snapshot: Snapshot,
-    touched: Vec<String>,
-}
+pub type OmpConfig = YamlFile<Vec<String>>;
 
 impl OmpConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        Self::from_snapshot(Snapshot::load(path).with_context(|| path.display())?)
-    }
-
-    pub fn from_snapshot(snapshot: Snapshot) -> Result<Self> {
-        let doc = YamlDocument::from_snapshot(&snapshot)?;
-        Ok(Self { doc, snapshot, touched: Vec::new() })
-    }
-
     pub(super) fn roles_from_snapshot(snapshot: Snapshot) -> Result<(Vec<RoleAssignment>, Snapshot)> {
         let config = Self::from_snapshot(snapshot)?;
         config.snapshot.ensure_current()?;
         Ok((config.model_roles()?, config.snapshot))
-    }
-
-    pub fn snapshot(&self) -> &Snapshot { &self.snapshot }
-    pub fn text(&self) -> &str { self.doc.text() }
-
-    pub fn save(&mut self) -> Result<()> {
-        self.snapshot.save_checked(self.doc.text().as_bytes())?;
-        self.touched.clear();
-        Ok(())
     }
 
     pub async fn validate(&self, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> {
@@ -150,42 +116,41 @@ impl OmpConfig {
         self.doc.get(&[key]).and_then(Yaml::as_vec).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn globals(&self, list: ScopedList) -> Vec<&str> {
-        self.list(list.keys().0).iter().filter_map(Yaml::as_str).collect()
+    pub(super) fn globals(&self, key: &str) -> Vec<&str> {
+        self.list(key).iter().filter_map(Yaml::as_str).collect()
     }
 
-    pub fn scoped_list(&self, list: ScopedList) -> Vec<ScopedEntry> {
-        self.list(list.keys().0).iter().filter_map(parse_scoped).collect()
-    }
-
-    pub fn set_scoped_list(&mut self, list: ScopedList, entries: &[ScopedEntry]) -> Result<()> {
-        let (key, value_key) = list.keys();
-        let items = entries.iter().map(|entry| match entry {
-            ScopedEntry::Everywhere(value) => check_value(key, value).map(|()| ystr(value)),
-            ScopedEntry::Paths { paths, values } => {
-                if paths.is_empty() || values.is_empty() {
-                    return Err(invalid(key, "a path scoped entry needs at least one path and one value"));
-                }
-                paths.iter().chain(values).try_for_each(|v| check_value(key, v))?;
-                let path = match paths.as_slice() {
-                    [one] => ("path", ystr(one)),
-                    many => ("paths", ystrs(many)),
-                };
-                Ok(ymap([path, (value_key, ystrs(values))]))
+    pub(super) fn retain_scoped(&self, key: &str, keep: impl Fn(&str) -> bool, out: &mut Vec<Yaml>) -> Result<()> {
+        for entry in self.list(key) {
+            if let Some(value) = entry.as_str().filter(|s| keep(s)) {
+                out.push(global(key, value)?);
             }
-        });
-        let items = items.collect::<Result<Vec<_>>>()?;
-        self.put(&[key], (!items.is_empty()).then_some(Yaml::Array(items))).map(drop)
+            let Some(map) = entry.as_hash() else { continue };
+            let strings = |keys: &[&str]| -> Vec<&str> {
+                keys.iter().filter_map(|key| map.get(&ystr(*key))).flat_map(items).filter_map(Yaml::as_str).collect()
+            };
+            let (paths, values) = (strings(&PATH_KEYS), strings(&VALUE_KEYS));
+            if paths.is_empty() || values.is_empty() { continue; }
+            paths.iter().chain(&values).try_for_each(|s| check_value(key, s))?;
+            let path = match paths.as_slice() {
+                [one] => ("path", ystr(*one)),
+                _ => ("paths", ystrs(paths)),
+            };
+            let value_key = if key == ENABLED { "models" } else { "providers" };
+            out.push(ymap([path, (value_key, ystrs(values))]));
+        }
+        Ok(())
     }
 
-    pub fn provider_order(&self) -> Vec<String> {
-        self.list(PROVIDER_ORDER).iter().filter_map(Yaml::as_str).map(str::to_owned).collect()
+    pub(super) fn set_list(&mut self, key: &str, entries: Vec<Yaml>) -> Result<()> {
+        self.put(&[key], (!entries.is_empty()).then_some(Yaml::Array(entries))).map(drop)
     }
 
     pub fn set_provider_order(&mut self, providers: &[String]) -> Result<()> {
-        for (i, value) in providers.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        for value in providers {
             check_value(PROVIDER_ORDER, value)?;
-            if providers[..i].contains(value) {
+            if !seen.insert(value) {
                 return Err(invalid(PROVIDER_ORDER, format!("`{value}` is listed twice")));
             }
         }
@@ -200,18 +165,9 @@ fn check_value(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_scoped(item: &Yaml) -> Option<ScopedEntry> {
-    let map = match item {
-        Yaml::String(s) => return Some(ScopedEntry::Everywhere(s.clone())),
-        Yaml::Hash(map) => map,
-        _ => return None,
-    };
-    let strings = |keys: &[&str]| -> Vec<String> {
-        keys.iter().filter_map(|key| map.get(&ystr(*key))).flat_map(items)
-            .filter_map(Yaml::as_str).map(str::to_owned).collect()
-    };
-    let (paths, values) = (strings(&PATH_KEYS), strings(&VALUE_KEYS));
-    (!paths.is_empty() && !values.is_empty()).then_some(ScopedEntry::Paths { paths, values })
+pub(super) fn global(key: &str, value: &str) -> Result<Yaml> {
+    check_value(key, value)?;
+    Ok(ystr(value))
 }
 
 #[cfg(test)]

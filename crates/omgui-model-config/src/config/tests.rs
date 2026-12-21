@@ -11,7 +11,7 @@ fn edits_touch_only_their_keys_and_save_atomically() {
     assert_eq!((cfg.model_roles().unwrap()[2].candidates.clone(), cfg.fallback_chain("judge").unwrap()), (vec![Selector::parse("@slow").unwrap()], Some(vec![])));
     cfg.set_model_role("default", &[Selector::parse("openai/g:medium").unwrap(), Selector::parse("anthropic/s").unwrap()]).unwrap();
     cfg.set_fallback_chain("default", &[]).unwrap();
-    cfg.set_scoped_list(ScopedList::DisabledProviders, &[]).unwrap();
+    cfg.set_list(DISABLED, Vec::new()).unwrap();
     cfg.set_provider_order(&["anthropic".into(), "openai".into()]).unwrap();
     assert!(cfg.set_provider_order(&["a".into(), "a".into()]).is_err());
     assert!(cfg.set_model_role("judge", &[Selector::parse("t/j:high").unwrap()]).is_err());

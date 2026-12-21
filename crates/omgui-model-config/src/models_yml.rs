@@ -1,10 +1,6 @@
-use std::path::Path;
-
-use omgui_util_api::error::{Context, Result};
-use omgui_fs::Snapshot;
-
+use omgui_util_api::error::Result;
 use omgui_settings_api::validation::SettingsValidator;
-use super::yaml::{Yaml, YamlDocument};
+use super::yaml::{Yaml, YamlFile};
 
 pub const APIS: [&str; 15] = [
     "openai-completions", "openai-responses", "openai-codex-responses", "azure-openai-responses", "anthropic-messages",
@@ -31,22 +27,9 @@ pub fn is_provider_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-#[derive(Debug, Clone)]
-pub struct ModelsYml {
-    pub(crate) doc: YamlDocument,
-    snapshot: Snapshot,
-}
+pub type ModelsYml = YamlFile<()>;
 
 impl ModelsYml {
-    pub fn load(path: &Path) -> Result<Self> {
-        let snapshot = Snapshot::load(path).with_context(|| path.display())?;
-        let doc = YamlDocument::from_snapshot(&snapshot)?;
-        Ok(Self { doc, snapshot })
-    }
-
-    pub fn snapshot(&self) -> &Snapshot { &self.snapshot }
-    pub fn text(&self) -> &str { self.doc.text() }
-    pub fn save(&mut self) -> Result<()> { self.snapshot.save_checked(self.doc.text().as_bytes()) }
     pub async fn validate(&self, validator: &dyn SettingsValidator<serde_json::Value>) -> Result<()> { validator.check_models(self.doc.text()).await }
 
     pub(crate) fn providers(&self) -> impl Iterator<Item = (&str, &Yaml)> {
