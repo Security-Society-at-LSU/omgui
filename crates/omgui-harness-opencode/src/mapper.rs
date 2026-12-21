@@ -149,22 +149,6 @@ pub struct QuestionRequest {
     #[serde(default)] tool: Option<ToolRef>,
 }
 
-impl Event {
-    fn session_id(&self) -> Option<&str> {
-        let id: &str = match self {
-            Event::Other { properties, .. } => properties.get("sessionID")?.as_str()?,
-            Event::Known(Known::SessionCreated { info } | Known::SessionUpdated { info }) => info.get("id")?.as_str()?,
-            Event::Known(Known::PermissionAsked(PermissionRequest { session_id, .. }) | Known::QuestionAsked(QuestionRequest { session_id, .. })) => session_id,
-            Event::Known(
-                Known::SessionIdle(at) | Known::MessageRemoved(at) | Known::PartRemoved(at) | Known::QuestionRejected(at) | Known::SessionStatus { at, .. }
-                | Known::SessionError { at, .. } | Known::MessageUpdated { at, .. } | Known::PartUpdated { at, .. } | Known::PartDelta { at, .. }
-                | Known::TodoUpdated { at, .. } | Known::PermissionReplied { at, .. } | Known::QuestionReplied { at, .. },
-            ) => &at.session,
-        };
-        Some(id).filter(|id| !id.is_empty())
-    }
-}
-
 pub struct Reply {
     pub path: String,
     pub body: Option<Json>,
@@ -179,7 +163,6 @@ struct Msg {
 }
 
 struct Call {
-    node: NodeId,
     input: NodeId,
     result: Option<NodeId>,
     status: CallStatus,
@@ -190,20 +173,13 @@ struct Call {
 }
 
 enum PartKind {
-    Text { node: NodeId, text: String, status: MessageStatus },
+    Text { text: String, status: MessageStatus },
     Call(Call),
-    Ext { node: NodeId },
-}
-
-impl PartKind {
-    fn node(&self) -> NodeId {
-        match self {
-            PartKind::Text { node, .. } | PartKind::Ext { node } | PartKind::Call(Call { node, .. }) => *node,
-        }
-    }
+    Ext,
 }
 
 struct Part {
+    node: NodeId,
     turn: NodeId,
     message: String,
     oc: String,
@@ -450,28 +426,32 @@ impl Mapper {
     }
 
     pub fn apply_event(&mut self, w: &DomWriter, event: Event) -> Result<()> {
-        let Some(sid) = event.session_id() else { return Ok(()) };
-        let child = (sid != self.native_id).then(|| sid.to_owned());
+        let primary = |id: &str| !id.is_empty() && id == self.native_id;
         let known = match event {
-            Event::Known(Known::SessionCreated { info }) => {
-                if let Some(id) = child && str_at(&info, "/parentID") == Some(self.native_id.as_str()) {
-                    self.children.entry(id).or_default();
+            Event::Known(known) => known,
+            Event::Other { kind, properties } => {
+                if str_at(&properties, "/sessionID").is_some_and(primary)
+                    && !kind.starts_with("session.next.") && !matches!(kind.as_str(), "session.diff" | "command.executed" | "session.compacted")
+                {
+                    w.ext(self.ledger.session, HARNESS, &kind, properties)?;
                 }
                 return Ok(());
             }
-            _ if child.as_ref().is_some_and(|c| !self.children.contains_key(c)) => return Ok(()),
-            Event::Known(known) => known,
-            Event::Other { .. } if child.is_some() => return Ok(()),
-            Event::Other { kind, .. } if kind.starts_with("session.next.") || matches!(kind.as_str(), "session.diff" | "command.executed" | "session.compacted") => {
-                return Ok(());
-            }
-            Event::Other { kind, properties } => return w.ext(self.ledger.session, HARNESS, &kind, properties).map(drop),
         };
+        let accepts = |id: &str| primary(id) || (!id.is_empty() && self.children.contains_key(id));
+        let new_request = |session: &str, id: &str| accepts(session) && !self.requests.contains_key(id);
         match known {
-            Known::PermissionAsked(PermissionRequest { ref id, .. }) | Known::QuestionAsked(QuestionRequest { ref id, .. }) if self.requests.contains_key(id.as_str()) => Ok(()),
-            Known::PermissionAsked(request) => self.permission_asked(w, &request, child.as_deref()),
-            Known::QuestionAsked(request) => self.question_asked(w, &request, child.as_deref()),
-            Known::PermissionReplied { at, reply } => {
+            Known::SessionCreated { info } => {
+                if let Some(id) = str_at(&info, "/id").filter(|id| !id.is_empty() && !primary(id))
+                    && str_at(&info, "/parentID") == Some(self.native_id.as_str())
+                {
+                    self.children.entry(id.to_owned()).or_default();
+                }
+                Ok(())
+            }
+            Known::PermissionAsked(r) if new_request(&r.session_id, &r.id) => self.permission_asked(w, &r),
+            Known::QuestionAsked(r) if new_request(&r.session_id, &r.id) => self.question_asked(w, &r),
+            Known::PermissionReplied { at, reply } if accepts(&at.session) => {
                 let value = match reply.as_str() {
                     "once" => answer::ALLOW_ONCE,
                     "always" => answer::ALLOW_SESSION,
@@ -479,30 +459,29 @@ impl Mapper {
                 };
                 self.resolve(w, &at.request, |_| Some(vec![value.to_owned()]))
             }
-            Known::QuestionReplied { at, answers } => self.resolve(w, &at.request, |index| Some(answers.get(index).cloned().unwrap_or_default())),
-            Known::QuestionRejected(at) => self.resolve(w, &at.request, |_| None),
-            _ if child.is_some() => Ok(()),
-            Known::SessionCreated { .. } => Ok(()),
-            Known::SessionUpdated { info } => self.session_updated(w, info),
-            Known::SessionStatus { status, .. } => match str_at(&status, "/type") {
+            Known::QuestionReplied { at, answers } if accepts(&at.session) => self.resolve(w, &at.request, |index| Some(answers.get(index).cloned().unwrap_or_default())),
+            Known::QuestionRejected(at) if accepts(&at.session) => self.resolve(w, &at.request, |_| None),
+            Known::SessionUpdated { info } if str_at(&info, "/id").is_some_and(primary) => self.session_updated(w, info),
+            Known::SessionStatus { at, status } if primary(&at.session) => match str_at(&status, "/type") {
                 Some("idle") => self.close_active(w, None),
                 Some("retry") => w.ext(self.active().unwrap_or(self.ledger.session), HARNESS, "session.status", status).map(drop),
                 _ => Ok(()),
             },
-            Known::SessionIdle(_) => self.close_active(w, None),
-            Known::SessionError { error, .. } => self.session_error(w, error),
-            Known::MessageUpdated { info, .. } => self.message_updated(w, info),
-            Known::MessageRemoved(at) => self.message_removed(w, &at.message),
-            Known::PartUpdated { part, .. } => self.part_updated(w, part),
-            Known::PartDelta { at, field, delta } => match self.parts.get_mut(&at.part) {
-                Some(Part { kind: PartKind::Text { node, text, .. }, .. }) if field == "text" => {
+            Known::SessionIdle(at) if primary(&at.session) => self.close_active(w, None),
+            Known::SessionError { at, error } if primary(&at.session) => self.session_error(w, error),
+            Known::MessageUpdated { at, info } if primary(&at.session) => self.message_updated(w, info),
+            Known::MessageRemoved(at) if primary(&at.session) => self.message_removed(w, &at.message),
+            Known::PartUpdated { at, part } if primary(&at.session) => self.part_updated(w, part),
+            Known::PartDelta { at, field, delta } if primary(&at.session) && field == "text" => {
+                if let Some(Part { node, kind: PartKind::Text { text, .. }, .. }) = self.parts.get_mut(&at.part) {
                     text.push_str(&delta);
-                    w.append(*node, delta)
+                    w.append(*node, delta)?;
                 }
-                _ => Ok(()),
-            },
-            Known::PartRemoved(at) => self.parts.remove(&at.part).map_or(Ok(()), |part| w.remove(part.kind.node())),
-            Known::TodoUpdated { todos, .. } => self.sync_todos(w, todos),
+                Ok(())
+            }
+            Known::PartRemoved(at) if primary(&at.session) => self.parts.remove(&at.part).map_or(Ok(()), |part| w.remove(part.node)),
+            Known::TodoUpdated { at, todos } if primary(&at.session) => self.sync_todos(w, todos),
+            _ => Ok(()),
         }
     }
 
@@ -619,7 +598,7 @@ impl Mapper {
         msg.compacted = true;
         let model = msg.model.clone();
         let mut texts: Vec<(NodeId, &str)> = (self.parts.values().filter(|p| p.message == message_id))
-            .filter_map(|p| if let PartKind::Text { node, text, .. } = &p.kind { Some((*node, text.as_str())) } else { None })
+            .filter_map(|p| if let PartKind::Text { text, .. } = &p.kind { Some((p.node, text.as_str())) } else { None })
             .collect();
         texts.sort_by_key(|(node, _)| *node);
         let summary = texts.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n\n");
@@ -653,7 +632,7 @@ impl Mapper {
             return Ok(());
         }
         let parts = self.parts.extract_if(|_, p| p.message == message_id);
-        let mut doomed: Vec<_> = msg.ext.into_iter().chain(parts.map(|(_, p)| p.kind.node())).collect();
+        let mut doomed: Vec<_> = msg.ext.into_iter().chain(parts.map(|(_, p)| p.node)).collect();
         doomed.sort();
         doomed.into_iter().try_for_each(|node| w.remove(node))
     }
@@ -680,7 +659,7 @@ impl Mapper {
         let oc = residual_text(&part);
         let status = if user || int_at(&part, "/time/end").is_some() { MessageStatus::Done } else { MessageStatus::Streaming };
         match self.parts.get_mut(&id) {
-            Some(Part { kind: PartKind::Text { node, text, status: current }, oc: old, .. }) => {
+            Some(Part { node, kind: PartKind::Text { text, status: current }, oc: old, .. }) => {
                 sync_text(w, *node, text, &full)?;
                 *text = full;
                 sync_attr(w, *node, X_OC, old, oc)?;
@@ -710,28 +689,29 @@ impl Mapper {
                 w.at(int_at(&part, "/time/start").unwrap_or_else(|| w.now())).insert(turn, K::Message, attrs, full.as_str())?
             }
         };
-        let kind = PartKind::Text { node, text: full, status };
-        self.parts.insert(id, Part { turn, message, oc, kind });
+        let kind = PartKind::Text { text: full, status };
+        self.parts.insert(id, Part { node, turn, message, oc, kind });
         Ok(())
     }
 
     fn tool_part(&mut self, w: &DomWriter, id: String, message: String, part: Json, turn: NodeId) -> Result<()> {
         let mut tool = ToolState::of(part);
+        let writes_todos = tool.tool == "todowrite" && matches!(tool.output, Some((_, false)));
         let part = match self.parts.entry(id) {
             Entry::Occupied(slot) => {
                 let part = slot.into_mut();
                 if let PartKind::Call(call) = &mut part.kind {
-                    update_call(w, call, &mut part.oc, &mut tool)?;
+                    update_call(w, part.node, call, &mut part.oc, &mut tool)?;
                 }
                 part
             }
             Entry::Vacant(slot) => {
-                let call = new_call(w, turn, slot.key(), &message, &tool)?;
-                self.calls.insert(std::mem::take(&mut tool.call_id), (call.node, turn));
-                slot.insert(Part { turn, message, oc: std::mem::take(&mut tool.oc), kind: PartKind::Call(call) })
+                let (node, call) = new_call(w, turn, slot.key(), &message, &mut tool)?;
+                self.calls.insert(std::mem::take(&mut tool.call_id), (node, turn));
+                slot.insert(Part { node, turn, message, oc: std::mem::take(&mut tool.oc), kind: PartKind::Call(call) })
             }
         };
-        if tool.tool == "todowrite" && matches!(tool.output, Some((_, false))) {
+        if writes_todos {
             let Ok(todos) = Vec::<Todo>::deserialize(&tool.input["todos"]) else { return Ok(()) };
             return self.sync_todos(&w.at(tool.ended.unwrap_or_else(|| w.now())), todos);
         }
@@ -741,13 +721,13 @@ impl Mapper {
             None => {
                 let Some(child) = tool.child.as_deref() else { return Ok(()) };
                 let started = call.started.unwrap_or_else(|| w.now());
-                let mut attrs: Attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, call.node.into())];
+                let mut attrs: Attrs = vec![(attr::KIND, JobKind::Subagent.into()), (attr::STATUS, JobStatus::Running.into()), (attr::CALL, part.node.into())];
                 attrs.extend([(attr::STARTED, started.into()), (X_NATIVE_SESSION, child.into())]);
                 attrs.extend(tool.title.as_deref().or_else(|| str_at(&tool.input, "/description")).map(|title| (attr::TITLE, title.into())));
                 attrs.extend(str_at(&tool.input, "/subagent_type").map(|agent| (attr::AGENT, agent.into())));
                 let entry = self.children.entry(child.to_owned()).or_default();
-                let job = w.at(started).insert(call.node, K::Job, attrs, "")?;
-                *entry = Some(ActiveChild { job, call: call.node, turn });
+                let job = w.at(started).insert(part.node, K::Job, attrs, "")?;
+                *entry = Some(ActiveChild { job, call: part.node, turn });
                 call.job = Some(job);
                 job
             }
@@ -778,7 +758,7 @@ impl Mapper {
             self.current.steps.insert(id.to_owned(), (tokens, part.pointer("/cost").and_then(Json::as_f64).unwrap_or(0.0)));
         }
         match self.parts.get_mut(&id) {
-            Some(Part { kind: PartKind::Ext { node }, oc: previous, .. }) => {
+            Some(Part { node, kind: PartKind::Ext, oc: previous, .. }) => {
                 if file {
                     sync_attr(w, *node, X_FILE, previous, oc)?;
                 } else if !previous.is_empty() {
@@ -792,7 +772,7 @@ impl Mapper {
                 let mut attrs = vec![(attr::HARNESS, HARNESS), (attr::TYPE, EXT_PART), (X_PART, id.as_str()), (X_MESSAGE, message.as_str())];
                 if file { attrs.push((X_FILE, &oc)); }
                 let node = w.insert(turn, K::Ext, attrs, text.into_owned())?;
-                self.parts.insert(id, Part { turn, message, kind: PartKind::Ext { node }, oc });
+                self.parts.insert(id, Part { node, turn, message, kind: PartKind::Ext, oc });
             }
         }
         Ok(())
@@ -803,18 +783,18 @@ impl Mapper {
         let st = std::mem::take(&mut self.current);
         let status = forced.unwrap_or(if st.error { TurnStatus::Error } else if st.aborted { TurnStatus::Cancelled } else { TurnStatus::Done });
         let mut parts: Vec<&mut Part> = self.parts.values_mut().filter(|p| p.turn == turn).collect();
-        parts.sort_by_key(|p| p.kind.node());
+        parts.sort_by_key(|p| p.node);
         for part in parts {
             match &mut part.kind {
-                PartKind::Text { node, status: current, .. } if *current == MessageStatus::Streaming => {
+                PartKind::Text { status: current, .. } if *current == MessageStatus::Streaming => {
                     *current = if status == TurnStatus::Cancelled { MessageStatus::Cancelled } else { MessageStatus::Done };
-                    w.set(*node, attr::STATUS, *current)?;
+                    w.set(part.node, attr::STATUS, *current)?;
                 }
                 PartKind::Call(call) if matches!(call.status, CallStatus::Pending | CallStatus::Running) => {
                     call.status = CallStatus::Cancelled;
-                    w.set(call.node, attr::STATUS, CallStatus::Cancelled)?;
+                    w.set(part.node, attr::STATUS, CallStatus::Cancelled)?;
                     if call.ended.is_none() {
-                        w.set(call.node, attr::ENDED, w.now())?;
+                        w.set(part.node, attr::ENDED, w.now())?;
                         call.ended = Some(w.now());
                     }
                     if let Some(job) = call.job.filter(|job| finish_child(&mut self.children, *job)) {
@@ -888,8 +868,8 @@ impl Mapper {
         request.count = count.max(request.slots.len());
     }
 
-    fn decide<'a>(&mut self, w: &DomWriter, request_id: &str, tool: Option<&ToolRef>, child: Option<&str>, kind: DecisionKind, rows: impl ExactSizeIterator<Item = (Attrs<'a>, &'a str)>) -> Result<()> {
-        let running_child = child.and_then(|id| self.children.get(id)?.as_ref()).map(|c| (c.call, c.turn));
+    fn decide<'a>(&mut self, w: &DomWriter, request_id: &str, tool: Option<&ToolRef>, session: &str, kind: DecisionKind, rows: impl ExactSizeIterator<Item = (Attrs<'a>, &'a str)>) -> Result<()> {
+        let running_child = self.children.get(session).filter(|_| session != self.native_id).and_then(Option::as_ref).map(|c| (c.call, c.turn));
         let (parent, call, turn) = match running_child.or_else(|| tool.and_then(|t| self.calls.get(&t.call_id)).copied()) {
             Some((call, turn)) => (call, Some(call), Some(turn)),
             None => self.active().map_or((self.ledger.session, None, None), |turn| (turn, None, Some(turn))),
@@ -910,7 +890,7 @@ impl Mapper {
         Ok(())
     }
 
-    fn permission_asked(&mut self, w: &DomWriter, request: &PermissionRequest, child: Option<&str>) -> Result<()> {
+    fn permission_asked(&mut self, w: &DomWriter, request: &PermissionRequest) -> Result<()> {
         let title = if request.patterns.is_empty() { request.permission.clone() } else { format!("{}: {}", request.permission, request.patterns.join(", ")) };
         let body = ["/command", "/diff", "/filepath"].iter().find_map(|p| str_at(&request.metadata, p)).map_or_else(|| request.patterns.join("\n"), str::to_owned);
         let oc = json!({ "permission": request.permission, "patterns": request.patterns, "always": request.always, "metadata": request.metadata });
@@ -918,10 +898,10 @@ impl Mapper {
         let session = allow_session.then_some(answer::ALLOW_SESSION);
         let options = Value::List([Some(answer::ALLOW_ONCE), session, Some(answer::DENY)].into_iter().flatten().map(Into::into).collect());
         let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, options), (X_OC, oc.to_string().into())];
-        self.decide(w, &request.id, request.tool.as_ref(), child, DecisionKind::Approval, std::iter::once((attrs, body.as_str())))
+        self.decide(w, &request.id, request.tool.as_ref(), &request.session_id, DecisionKind::Approval, std::iter::once((attrs, body.as_str())))
     }
 
-    fn question_asked(&mut self, w: &DomWriter, request: &QuestionRequest, child: Option<&str>) -> Result<()> {
+    fn question_asked(&mut self, w: &DomWriter, request: &QuestionRequest) -> Result<()> {
         let rows = request.questions.iter().enumerate().map(|(index, q)| {
             let options = Value::List(q.options.iter().map(|o| Value::Str(o.label.clone())).collect());
             let mut attrs: Attrs = vec![(attr::OPTIONS, options), (attr::MULTI, q.multiple.unwrap_or(false).into()), (X_INDEX, i64::try_from(index).unwrap_or(i64::MAX).into())];
@@ -929,7 +909,7 @@ impl Mapper {
             attrs.extend(q.custom.map(|custom| (X_CUSTOM, custom.into())));
             (attrs, q.question.as_str())
         });
-        self.decide(w, &request.id, request.tool.as_ref(), child, DecisionKind::Question, rows)
+        self.decide(w, &request.id, request.tool.as_ref(), &request.session_id, DecisionKind::Question, rows)
     }
 
     pub fn plan_reply(&self, decision: NodeId, answer: &Answer) -> Result<Option<Reply>> {
@@ -1065,10 +1045,10 @@ impl Mapper {
                     self.messages.insert(message, Msg { turn: turn.id, ext: Some(node.id), oc: node.text.clone(), model, compacted: true });
                     continue;
                 }
-                K::Ext if node.str_attr(attr::TYPE) == Some(EXT_PART) => (node.str_attr(X_PART), node.str_attr(X_FILE).unwrap_or_default().to_owned(), PartKind::Ext { node: node.id }),
+                K::Ext if node.str_attr(attr::TYPE) == Some(EXT_PART) => (node.str_attr(X_PART), node.str_attr(X_FILE).unwrap_or_default().to_owned(), PartKind::Ext),
                 K::Message => {
                     let status = node.str_attr(attr::STATUS).and_then(MessageStatus::parse).unwrap_or(MessageStatus::Done);
-                    (node.str_attr(attr::ID), oc, PartKind::Text { node: node.id, text: Prompt::model_text_from_message(node).into_owned(), status })
+                    (node.str_attr(attr::ID), oc, PartKind::Text { text: Prompt::model_text_from_message(node).into_owned(), status })
                 }
                 K::Call => {
                     let Some(input) = dom.children_of_kind(node.id, K::Input).next() else { continue };
@@ -1086,7 +1066,7 @@ impl Mapper {
                     let result = dom.children_of_kind(node.id, K::Result).next().map(|r| r.id);
                     let status = node.str_attr(attr::STATUS).and_then(CallStatus::parse).unwrap_or(CallStatus::Done);
                     let (title, started, ended) = (node.str_attr(attr::TITLE).map(str::to_owned), node.int_attr(attr::STARTED), node.int_attr(attr::ENDED));
-                    let call = Call { node: node.id, input: input.id, result, status, title, started, ended, job: job.map(|j| j.id) };
+                    let call = Call { input: input.id, result, status, title, started, ended, job: job.map(|j| j.id) };
                     (node.str_attr(X_PART), oc, PartKind::Call(call))
                 }
                 K::Decision => {
@@ -1096,7 +1076,7 @@ impl Mapper {
                 _ => continue,
             };
             if let Some(id) = id {
-                self.parts.insert(id.to_owned(), Part { turn: turn.id, message, oc, kind });
+                self.parts.insert(id.to_owned(), Part { node: node.id, turn: turn.id, message, oc, kind });
             }
         }
     }
@@ -1109,7 +1089,7 @@ impl Mapper {
     }
 }
 
-fn new_call(w: &DomWriter, turn: NodeId, id: &str, message: &str, tool: &ToolState) -> Result<Call> {
+fn new_call(w: &DomWriter, turn: NodeId, id: &str, message: &str, tool: &mut ToolState) -> Result<(NodeId, Call)> {
     let at = tool.started.unwrap_or_else(|| w.now());
     let mut attrs: Attrs = vec![(attr::TOOL, tool.tool.as_str().into()), (attr::CALL_ID, tool.call_id.as_str().into()), (attr::STATUS, tool.status.into())];
     attrs.extend([(attr::STARTED, at.into()), (X_PART, id.into()), (X_MESSAGE, message.into())]);
@@ -1118,31 +1098,31 @@ fn new_call(w: &DomWriter, turn: NodeId, id: &str, message: &str, tool: &ToolSta
     attrs.extend((!tool.oc.is_empty()).then(|| (X_OC, tool.oc.as_str().into())));
     let w = w.at(at);
     let node = w.insert(turn, K::Call, attrs, "")?;
-    let input = w.insert(node, K::Input, Attrs::new(), tool.text.as_str())?;
-    let result = tool.output.as_ref().map(|(text, is_error)| insert_result(&w.at(tool.ended.unwrap_or(at)), node, text, *is_error)).transpose()?;
+    let input = w.insert(node, K::Input, Attrs::new(), std::mem::take(&mut tool.text))?;
+    let result = tool.output.take().map(|(text, is_error)| insert_result(&w.at(tool.ended.unwrap_or(at)), node, text, is_error)).transpose()?;
     let title = tool.title.clone();
-    Ok(Call { node, input, result, status: tool.status, title, started: Some(at), ended: tool.ended, job: None })
+    Ok((node, Call { input, result, status: tool.status, title, started: Some(at), ended: tool.ended, job: None }))
 }
 
-fn insert_result(w: &DomWriter, call: NodeId, text: &str, is_error: bool) -> Result<NodeId> {
+fn insert_result(w: &DomWriter, call: NodeId, text: String, is_error: bool) -> Result<NodeId> {
     let attrs: Attrs = is_error.then_some((attr::IS_ERROR, Value::Bool(true))).into_iter().collect();
     w.insert(call, K::Result, attrs, text)
 }
 
-fn update_call(w: &DomWriter, call: &mut Call, oc: &mut String, tool: &mut ToolState) -> Result<()> {
+fn update_call(w: &DomWriter, node: NodeId, call: &mut Call, oc: &mut String, tool: &mut ToolState) -> Result<()> {
     w.reconcile_text(call.input, TextUpdate::Growing(&tool.text))?;
-    sync_optional(w, call.node, attr::TITLE, &mut call.title, tool.title.as_ref())?;
-    sync_optional(w, call.node, attr::STARTED, &mut call.started, tool.started.as_ref())?;
-    match (&tool.output, &mut call.result) {
-        (Some((text, _)), Some(node)) => w.reconcile_text(*node, TextUpdate::Growing(text))?,
-        (Some((text, is_error)), result @ None) => *result = Some(insert_result(&w.at(tool.ended.unwrap_or_else(|| w.now())), call.node, text, *is_error)?),
+    sync_optional(w, node, attr::TITLE, &mut call.title, tool.title.as_ref())?;
+    sync_optional(w, node, attr::STARTED, &mut call.started, tool.started.as_ref())?;
+    match (tool.output.take(), &mut call.result) {
+        (Some((text, _)), Some(node)) => w.reconcile_text(*node, TextUpdate::Growing(&text))?,
+        (Some((text, is_error)), result @ None) => *result = Some(insert_result(&w.at(tool.ended.unwrap_or_else(|| w.now())), node, text, is_error)?),
         (None, _) => {}
     }
-    sync_optional(w, call.node, attr::ENDED, &mut call.ended, tool.ended.as_ref())?;
+    sync_optional(w, node, attr::ENDED, &mut call.ended, tool.ended.as_ref())?;
     if call.status != CallStatus::Cancelled {
-        sync_attr(w, call.node, attr::STATUS, &mut call.status, tool.status)?;
+        sync_attr(w, node, attr::STATUS, &mut call.status, tool.status)?;
     }
-    sync_attr(w, call.node, X_OC, oc, std::mem::take(&mut tool.oc))
+    sync_attr(w, node, X_OC, oc, std::mem::take(&mut tool.oc))
 }
 
 #[cfg(test)]

@@ -88,7 +88,7 @@ impl NativeCodec for CodexNative {
 
 pub(super) fn import(reader: impl BufRead, sink: &dyn PatchSink, node: &str) -> Result<()> {
     let mut importer = Importer {
-        sink, node, ts: 0, session: None, turn: None, calls: HashMap::new(),
+        writer: DomWriter::new(sink).at(0), node, session: None, turn: None, calls: HashMap::new(),
         turns: Vec::new(), model: None, effort: None, mode: None,
     };
     for (index, line) in reader.lines().enumerate() {
@@ -116,6 +116,10 @@ struct Line {
 }
 
 impl Line {
+    fn metadata(&self) -> Option<&Json> {
+        self.rest.get(OMGUI_KEY).or_else(|| self.rest.get(LEGACY_KEY))
+    }
+
     fn residual(mut self) -> String {
         self.rest.insert("payload".to_owned(), Json::Object(self.payload));
         canonical(Json::Object(self.rest))
@@ -136,9 +140,8 @@ struct Call {
 }
 
 struct Importer<'a> {
-    sink: &'a dyn PatchSink,
+    writer: DomWriter<'a>,
     node: &'a str,
-    ts: i64,
     session: Option<NodeId>,
     turn: Option<Turn>,
     calls: HashMap<String, Call>,
@@ -148,20 +151,16 @@ struct Importer<'a> {
     mode: Option<SessionMode>,
 }
 
-impl<'a> Importer<'a> {
-    fn w(&self) -> DomWriter<'a> {
-        DomWriter::new(self.sink).at(self.ts)
-    }
-
+impl Importer<'_> {
     fn put(&self, parent: NodeId, kind: E, mut attrs: Attrs, text: String, l: Line) -> Result<NodeId> {
         attrs.extend([(X_LINE, l.at.into()), (X_CODEX, l.residual().into())]);
-        self.w().insert(parent, kind, attrs, text)
+        self.writer.insert(parent, kind, attrs, text)
     }
 
     fn line(&mut self, index: usize, raw: &str) -> Result<()> {
         let Json::Object(mut rest) = serde_json::from_str(raw).map_err(|e| format_error(index, e))? else { return Err(format_error(index, "not a JSON object")) };
         if let Some(ts) = rest.get("timestamp").and_then(Json::as_str).and_then(parse_iso_ms) {
-            self.ts = ts;
+            self.writer = self.writer.at(ts);
         }
         let kind = rest.get("type").and_then(Json::as_str).unwrap_or_default().to_owned();
         let sub = rest.get("payload").and_then(|p| str_at(p, "type")).map(str::to_owned);
@@ -171,7 +170,7 @@ impl<'a> Importer<'a> {
                 return Err(format_error(index, "the rollout doesn't start with session_meta"));
             }
             let Some(Json::Object(mut payload)) = rest.remove("payload") else { return Err(format_error(index, "session_meta without payload")) };
-            let created = payload.get("timestamp").and_then(Json::as_str).and_then(parse_iso_ms).unwrap_or(self.ts);
+            let created = payload.get("timestamp").and_then(Json::as_str).and_then(parse_iso_ms).unwrap_or(self.writer.now());
             let native = take_str(&mut payload, "id").ok_or_else(|| format_error(index, "session_meta without id"))?;
             let mut attrs: Attrs = vec![(attr::ID, native.as_str().into()), (attr::HARNESS, HARNESS.into()), (attr::NODE, self.node.into())];
             attrs.extend([(attr::CREATED, created.into()), (attr::SCHEMA, i64::from(SCHEMA_VERSION).into())]);
@@ -192,9 +191,9 @@ impl<'a> Importer<'a> {
                 ("response_item", "local_shell_call") => self.call(l, CallLine::LocalShell)?,
                 ("response_item", "function_call_output" | "custom_tool_call_output") => self.output(l)?,
                 ("compacted", _) => self.compacted(session, l)?,
-                ("event_msg", "task_started" | "turn_started") => self.task_started(session, l)?,
+                ("event_msg", "task_started" | "turn_started") => self.start_turn(session, Some(l))?,
                 ("event_msg", "task_complete" | "turn_complete") => {
-                    let failed = l.rest.get(OMGUI_KEY).or_else(|| l.rest.get(LEGACY_KEY)).and_then(|x| str_at(x, "status")) == Some("error");
+                    let failed = l.metadata().and_then(|x| str_at(x, "status")) == Some("error");
                     self.task_end(l, if failed { TurnStatus::Error } else { TurnStatus::Done })?
                 }
                 ("event_msg", "turn_aborted") => self.task_end(l, TurnStatus::Cancelled)?,
@@ -212,17 +211,13 @@ impl<'a> Importer<'a> {
         let parent = self.turn.as_ref().map_or(session, |t| t.node);
         let ty = sub.map_or_else(|| kind.clone(), |sub| format!("{kind}:{sub}"));
         let attrs: Attrs = vec![(attr::HARNESS, HARNESS.into()), (attr::TYPE, ty.into()), (X_LINE, at.into())];
-        self.w().insert(parent, E::Ext, attrs, raw).map(drop)
+        self.writer.insert(parent, E::Ext, attrs, raw).map(drop)
     }
 
     fn turn_for(&mut self, prompt: bool, replied: bool) -> Result<NodeId> {
         if self.turn.as_ref().is_none_or(|t| prompt && t.implicit && t.replied) {
-            self.close_turn(TurnStatus::Done)?;
             let Some(session) = self.session else { return fail(Errc::Parse, "no session") };
-            let attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, self.ts.into()), (X_IMPLICIT, true.into())];
-            let node = self.w().insert(session, E::Turn, attrs, "")?;
-            self.turns.push(node);
-            self.turn = Some(Turn { node, id: None, implicit: true, replied: false, open_calls: Vec::new() });
+            self.start_turn(session, None)?;
         }
         let Some(turn) = self.turn.as_mut() else { return fail(Errc::Parse, "no turn") };
         turn.replied |= replied;
@@ -232,9 +227,9 @@ impl<'a> Importer<'a> {
     fn close_turn(&mut self, status: TurnStatus) -> Result<()> {
         let Some(turn) = self.turn.take() else { return Ok(()) };
         for call in &turn.open_calls {
-            self.w().set(*call, attr::STATUS, CallStatus::Cancelled)?;
+            self.writer.set(*call, attr::STATUS, CallStatus::Cancelled)?;
         }
-        self.w().set(turn.node, attr::STATUS, if turn.implicit { TurnStatus::Done } else { status })
+        self.writer.set(turn.node, attr::STATUS, if turn.implicit { TurnStatus::Done } else { status })
     }
 
     fn message(&mut self, mut l: Line, thinking: bool) -> Result<bool> {
@@ -282,7 +277,7 @@ impl<'a> Importer<'a> {
         let call = self.put(parent, E::Call, attrs, String::new(), l)?;
         if let Some(input) = input {
             let format: Attrs = (kind == CallLine::Custom).then(|| (attr::FORMAT, "text".into())).into_iter().collect();
-            self.w().insert(call, E::Input, format, input)?;
+            self.writer.insert(call, E::Input, format, input)?;
         }
         if let Some(key) = key {
             self.calls.insert(key, Call { node: call, item: false, flagged: false });
@@ -304,15 +299,15 @@ impl<'a> Importer<'a> {
             Some(other) => canonical(other.clone()),
             None => String::new(),
         };
-        let is_error = l.rest.get(OMGUI_KEY).or_else(|| l.rest.get(LEGACY_KEY)).and_then(|x| x.get("is_error")).and_then(Json::as_bool) == Some(true);
+        let is_error = l.metadata().and_then(|x| x.get("is_error")).and_then(Json::as_bool) == Some(true);
         attrs.extend(is_error.then(|| (attr::IS_ERROR, true.into())));
         call.flagged |= is_error;
         let (call, item) = (call.node, call.item);
         self.put(call, E::Result, attrs, text, l)?;
         match (item, is_error) {
             (true, false) => {}
-            (true, true) => self.w().set(call, attr::STATUS, CallStatus::Error)?,
-            (false, _) => self.w().close(call, if is_error { CallStatus::Error } else { CallStatus::Done })?,
+            (true, true) => self.writer.set(call, attr::STATUS, CallStatus::Error)?,
+            (false, _) => self.writer.close(call, if is_error { CallStatus::Error } else { CallStatus::Done })?,
         }
         self.turn.iter_mut().for_each(|t| t.open_calls.retain(|c| *c != call));
         Ok(true)
@@ -328,7 +323,7 @@ impl<'a> Importer<'a> {
             mapper::call_status(item, exit_code).or_else(|| (item["status"] == "completed").then_some(CallStatus::Done))
         };
         let call = call.node;
-        let w = self.w();
+        let w = self.writer;
         if let Some(started) = l.payload.get("started_at_ms").and_then(Json::as_i64) {
             w.set(call, attr::STARTED, started)?;
         }
@@ -336,20 +331,20 @@ impl<'a> Importer<'a> {
             Some(status) => w.set(call, attr::STATUS, status)?,
             None => w.clear(call, attr::STATUS)?,
         }
-        w.set(call, attr::ENDED, l.payload.get("completed_at_ms").and_then(Json::as_i64).unwrap_or(self.ts))?;
+        w.set(call, attr::ENDED, l.payload.get("completed_at_ms").and_then(Json::as_i64).unwrap_or(self.writer.now()))?;
         self.turn.iter_mut().for_each(|t| t.open_calls.retain(|c| *c != call));
         Ok(())
     }
 
     fn compacted(&mut self, session: NodeId, mut l: Line) -> Result<bool> {
         let summary = take_str(&mut l.payload, "message").unwrap_or_default();
-        let attrs = mapper::compaction(&mut self.turns, self.ts);
+        let attrs = mapper::compaction(&mut self.turns, self.writer.now());
         self.put(session, E::Compaction, attrs, summary, l).map(|_| true)
     }
 
     fn turn_context(&mut self, session: NodeId, payload: Option<&Json>) -> Result<()> {
         let Some(payload) = payload else { return Ok(()) };
-        let w = self.w();
+        let w = self.writer;
         for (field, name, key) in [(&mut self.model, attr::MODEL, "model"), (&mut self.effort, attr::EFFORT, "effort")] {
             if let Some(value) = str_at(payload, key)
                 && field.as_deref() != Some(value)
@@ -367,14 +362,19 @@ impl<'a> Importer<'a> {
         Ok(())
     }
 
-    fn task_started(&mut self, session: NodeId, mut l: Line) -> Result<bool> {
-        let id = take_str(&mut l.payload, "turn_id");
-        self.close_turn(TurnStatus::Cancelled)?;
-        let mut attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, self.ts.into())];
+    fn start_turn(&mut self, session: NodeId, mut line: Option<Line>) -> Result<bool> {
+        let implicit = line.is_none();
+        let id = line.as_mut().and_then(|l| take_str(&mut l.payload, "turn_id"));
+        self.close_turn(if implicit { TurnStatus::Done } else { TurnStatus::Cancelled })?;
+        let mut attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, self.writer.now().into())];
         attrs.extend(id.as_deref().map(|id| (attr::ID, id.into())));
-        let node = self.put(session, E::Turn, attrs, String::new(), l)?;
+        attrs.extend(implicit.then(|| (X_IMPLICIT, true.into())));
+        let node = match line {
+            Some(l) => self.put(session, E::Turn, attrs, String::new(), l)?,
+            None => self.writer.insert(session, E::Turn, attrs, "")?,
+        };
         self.turns.push(node);
-        self.turn = Some(Turn { node, id, implicit: false, replied: false, open_calls: Vec::new() });
+        self.turn = Some(Turn { node, id, implicit, replied: false, open_calls: Vec::new() });
         Ok(true)
     }
 
@@ -386,10 +386,10 @@ impl<'a> Importer<'a> {
             (Some(_), Some(_)) => drop(l.payload.remove("turn_id")),
             _ => {}
         }
-        let (at, w) = (l.at, self.w());
+        let (at, w) = (l.at, self.writer);
         w.set(node, X_CODEX_END, l.residual())?;
         w.set(node, X_LINE_END, at)?;
-        w.set(node, attr::ENDED, self.ts)?;
+        w.set(node, attr::ENDED, self.writer.now())?;
         self.close_turn(status).map(|()| true)
     }
 
@@ -653,16 +653,15 @@ impl Exporter<'_> {
         if !self.dom.get(node.parent).is_some_and(|p| p.kind == E::Turn) {
             return Ok(());
         }
-        let count = |name| node.int_attr(name).unwrap_or(0);
-        let (input, output) = (count(attr::INPUT_TOKENS), count(attr::OUTPUT_TOKENS));
-        let mut usage = json!({
-            "input_tokens": input, "cached_input_tokens": count(attr::CACHE_READ_TOKENS), "output_tokens": output,
-            "reasoning_output_tokens": 0, "total_tokens": node.int_attr(attr::TOTAL_TOKENS).unwrap_or_else(|| input.saturating_add(output)),
-        });
-        if let (Some(write), Some(obj)) = (node.int_attr(attr::CACHE_WRITE_TOKENS), usage.as_object_mut()) {
-            insert(obj, "cache_write_input_tokens", write);
+        let mut usage = json!({ "reasoning_output_tokens": 0 });
+        for (_, key, name) in mapper::TOKEN_COUNTERS {
+            usage[key] = match (name, node.int_attr(name)) {
+                (attr::TOTAL_TOKENS, None) => node.int_attr(attr::INPUT_TOKENS).unwrap_or(0).saturating_add(node.int_attr(attr::OUTPUT_TOKENS).unwrap_or(0)),
+                (attr::CACHE_WRITE_TOKENS, None) => continue,
+                (_, value) => value.unwrap_or(0),
+            }.into();
         }
-        let info = json!({ "total_token_usage": usage.clone(), "last_token_usage": usage, "model_context_window": null });
+        let info = json!({ "total_token_usage": usage, "last_token_usage": usage, "model_context_window": null });
         let mut line = self.line_of("event_msg", json!({ "type": "token_count", "info": info, "rate_limits": null }));
         if node.str_attr(USAGE_MODE) == Some(UsageMode::Cumulative.as_str()) {
             insert(&mut line, OMGUI_KEY, json!({ "usage_mode": UsageMode::Cumulative.as_str() }));

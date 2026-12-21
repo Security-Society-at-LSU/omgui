@@ -34,17 +34,9 @@ pub enum Reply {
     HostTool { id: Json, tool: String, arguments: Json },
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Kind {
-    Message,
-    Thinking,
-    Call,
-    User,
-}
-
 struct Item {
     node: NodeId,
-    kind: Kind,
+    open: Option<E>,
     has_text: bool,
     result: Option<NodeId>,
     diff: String,
@@ -72,10 +64,10 @@ const NOTIFICATIONS: &[(&str, Notification)] = &[
     ("turn/completed", |m, p, w| m.turn_completed(p.get("turn").unwrap_or(&Json::Null), w)),
     ("item/started", |m, p, w| m.item(p, true, w)),
     ("item/completed", |m, p, w| m.item(p, false, w)),
-    ("item/agentMessage/delta", |m, p, w| m.text_delta(p, Kind::Message, "agentMessage", w)),
-    ("item/plan/delta", |m, p, w| m.text_delta(p, Kind::Message, "plan", w)),
-    ("item/reasoning/summaryTextDelta", |m, p, w| m.text_delta(p, Kind::Thinking, "reasoning", w)),
-    ("item/reasoning/textDelta", |m, p, w| m.text_delta(p, Kind::Thinking, "reasoning", w)),
+    ("item/agentMessage/delta", |m, p, w| m.text_delta(p, "agentMessage", w)),
+    ("item/plan/delta", |m, p, w| m.text_delta(p, "plan", w)),
+    ("item/reasoning/summaryTextDelta", |m, p, w| m.text_delta(p, "reasoning", w)),
+    ("item/reasoning/textDelta", |m, p, w| m.text_delta(p, "reasoning", w)),
     ("item/reasoning/summaryPartAdded", Mapper::summary_part),
     ("item/commandExecution/outputDelta", Mapper::output_delta),
     ("item/fileChange/outputDelta", Mapper::output_delta),
@@ -309,33 +301,33 @@ impl Mapper {
         Ok(())
     }
 
-    fn message_item(&mut self, turn_id: Option<&str>, id: &str, kind: Kind, item_type: &str, w: &DomWriter) -> Result<NodeId> {
+    fn message_item(&mut self, turn_id: Option<&str>, id: &str, item_type: &str, w: &DomWriter) -> Result<NodeId> {
         self.clear_retry(w)?;
         if let Some(item) = self.items.get(id) {
             return Ok(item.node);
         }
         let mut attrs: Attrs = vec![(attr::ROLE, Role::Assistant.into()), (attr::STATUS, MessageStatus::Streaming.into()), (attr::ID, id.into())];
-        attrs.extend((kind == Kind::Thinking).then(|| (attr::KIND, MessageKind::Thinking.into())));
+        attrs.extend((item_type == "reasoning").then(|| (attr::KIND, MessageKind::Thinking.into())));
         attrs.extend(self.model.as_deref().map(|m| (attr::MODEL, m.into())));
         attrs.extend((item_type == "plan").then(|| ("x-codex-item", "plan".into())));
         let parent = self.ensure_turn(turn_id, w)?;
         let node = w.insert(parent, E::Message, attrs, "")?;
-        self.track(id, node, kind);
+        self.track(id, node, Some(E::Message));
         Ok(node)
     }
 
-    fn track(&mut self, id: &str, node: NodeId, kind: Kind) -> &mut Item {
+    fn track(&mut self, id: &str, node: NodeId, open: Option<E>) -> &mut Item {
         let id = Arc::<str>::from(id);
-        if kind != Kind::User {
+        if open.is_some() {
             self.ledger.open(id.clone(), node);
         }
-        self.items.entry(id).insert_entry(Item { node, kind, has_text: false, result: None, diff: String::new() }).into_mut()
+        self.items.entry(id).insert_entry(Item { node, open, has_text: false, result: None, diff: String::new() }).into_mut()
     }
 
-    fn text_delta(&mut self, params: &Json, kind: Kind, item_type: &str, w: &DomWriter) -> Result<()> {
+    fn text_delta(&mut self, params: &Json, item_type: &str, w: &DomWriter) -> Result<()> {
         let (Some(id), Some(delta)) = (str_at(params, "itemId"), str_at(params, "delta")) else { return Ok(()) };
         if !delta.is_empty() {
-            let node = self.message_item(str_at(params, "turnId"), id, kind, item_type, w)?;
+            let node = self.message_item(str_at(params, "turnId"), id, item_type, w)?;
             w.append(node, delta)?;
             self.items.get_mut(id).expect("tracked message").has_text = true;
         }
@@ -399,7 +391,7 @@ impl Mapper {
         self.clear_retry(w)?;
         let node = w.insert(parent, E::Call, attrs, "")?;
         w.insert(node, E::Input, Attrs::new(), canonical(input))?;
-        self.track(id, node, Kind::Call).diff = diff;
+        self.track(id, node, Some(E::Call)).diff = diff;
         Ok(())
     }
 
@@ -408,10 +400,10 @@ impl Mapper {
         let Some(id) = str_at(&item, "id") else { return Ok(()) };
         let turn_id = str_at(params, "turnId");
         let ty = str_at(&item, "type").unwrap_or_default();
-        let (kind, text) = match ty {
+        let text = match ty {
             "userMessage" => return self.user_message(turn_id, id, &item, w),
-            "agentMessage" | "plan" => (Kind::Message, str_at(&item, "text").map(Cow::Borrowed)),
-            "reasoning" => (Kind::Thinking, Some(Cow::Owned(reasoning_text(&item)))),
+            "agentMessage" | "plan" => str_at(&item, "text").map(Cow::Borrowed),
+            "reasoning" => Some(Cow::Owned(reasoning_text(&item))),
             "contextCompaction" if !started => {
                 let attrs = compaction(&mut self.turns, now_ms());
                 return w.insert(self.ledger.session, E::Compaction, attrs, "").map(drop);
@@ -428,7 +420,7 @@ impl Mapper {
                 return w.ext(parent, HARNESS, &format!("item:{ty}"), canonical(item)).map(drop);
             }
         };
-        let node = self.message_item(turn_id, id, kind, ty, w)?;
+        let node = self.message_item(turn_id, id, ty, w)?;
         if started {
             let entry = self.items.get_mut(id).expect("tracked message");
             if let Some(text) = text.filter(|s| !s.is_empty() && !entry.has_text) {
@@ -459,7 +451,7 @@ impl Mapper {
             let attrs = [(attr::ROLE, Role::User.as_str()), (attr::STATUS, MessageStatus::Done.as_str()), (attr::ID, id)];
             w.insert(turn, E::Message, attrs, text)?
         };
-        self.track(id, node, Kind::User);
+        self.track(id, node, None);
         Ok(())
     }
 
@@ -597,8 +589,8 @@ impl Mapper {
         let Some(closed) = self.ledger.end_turn(w, status, |_| {})? else { return Ok(()) };
         let now = now_ms();
         for (key, node) in closed.open {
-            match self.items.get(&key).map(|i| i.kind) {
-                Some(Kind::Call) => w.set(node, attr::ENDED, now)?,
+            match self.items.get(&key).and_then(|i| i.open) {
+                Some(E::Call) => w.set(node, attr::ENDED, now)?,
                 _ if status == TurnStatus::Done => w.set(node, attr::STATUS, MessageStatus::Done)?,
                 _ => {}
             }

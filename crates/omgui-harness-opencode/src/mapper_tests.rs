@@ -13,7 +13,16 @@ fn resumed_questions_send_one_reply_in_original_order() {
     let (w, mut mapper) = setup(&sink);
     mapper.begin_turn(&w, "u", &Prompt::default()).unwrap();
     let ask = json!({"type":"question.asked","properties":{"id":"q","sessionID":"native","questions":[{"question":"A"},{"question":"B"}]}});
-    mapper.apply_event(&w, serde_json::from_value(ask.clone()).unwrap()).unwrap();
+    for event in [
+        json!({"type":"session.created","properties":{"info":{"id":"child","parentID":"native"}}}),
+        json!({"type":"session.idle","properties":{"sessionID":"child"}}),
+        json!({"type":"permission.asked","properties":{"sessionID":"foreign","id":"q","permission":"bash"}}),
+        ask.clone(),
+        json!({"type":"question.rejected","properties":{"sessionID":"foreign","requestID":"q"}}),
+    ] {
+        mapper.apply_event(&w, serde_json::from_value(event).unwrap()).unwrap();
+    }
+    assert_eq!(mapper.state(), SessionState::Waiting);
     let nodes = sink.dom().waiting_decisions().map(|n| n.id).collect::<Vec<_>>();
     let [a, b] = nodes[..] else { panic!("expected two questions") };
     let answer = |value: &str| Answer { values: vec![value.into()], ..Answer::default() };
