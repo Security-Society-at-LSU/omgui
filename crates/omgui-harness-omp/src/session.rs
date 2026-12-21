@@ -8,7 +8,7 @@ use super::rpc::{self, BashResult, CancellationResult, Command, CompactionResult
 use super::{GOAL_CONTINUATION, HARNESS, MEMORY_OFF};
 use super::todo::{self, CurrentTodos};
 use omgui_rpc::proc::ExitCause;
-use omgui_rpc::rpc::RpcError;
+use omgui_rpc::rpc::{RpcError, STARTUP_TIMEOUT, startup_error};
 use omgui_harness_runtime::insert_root;
 use async_trait::async_trait;
 use omgui_account_api::{McpServerSpec, McpTransport};
@@ -25,7 +25,7 @@ use omgui_core_api::{Dom, ElementKind, JobKind, JobStatus, PatchSink, Value, att
 use omgui_core_api::NodeId;
 use omgui_core_api::DecisionKind;
 use omgui_util_api::LockExt;
-use omgui_util_api::error::fail;
+use omgui_util_api::error::{err, fail};
 use omgui_workload::process::NoWindow;
 use omgui_exec::exec::retry_busy;
 use omgui_util_api::error::{Errc, Error, Result};
@@ -39,7 +39,7 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
@@ -126,7 +126,7 @@ impl OmpAdapterConfig {
         if session.sandbox_only || session.delegated_access == Some(AccessLevel::ReadOnly) {
             opts.args.extend(SANDBOX_FLAGS.map(OsString::from));
         } else if !session.app_plan && !session.disabled_tools.is_empty() {
-            opts.args.push(tools_arg(&enabled_builtins(&session.disabled_tools)));
+            opts.args.push(tools_arg(&enabled_builtins(DEFAULT_TOOLS, &session.disabled_tools)));
             if tool_disabled(&session.disabled_tools, "lsp") { opts.args.push("--no-lsp".into()); }
         }
         if let Some(effort) = &session.effort {
@@ -233,8 +233,8 @@ fn host_tool_disabled(disabled: &[String], tool: &str) -> bool {
     disabled.iter().any(|name| name == tool || canonical_tool(name) == bare)
 }
 
-fn enabled_builtins(disabled: &[String]) -> Vec<&'static str> {
-    DEFAULT_TOOLS.iter().copied().filter(|tool| !tool_disabled(disabled, tool)).collect()
+fn enabled_builtins(tools: &[&'static str], disabled: &[String]) -> Vec<&'static str> {
+    tools.iter().copied().filter(|tool| !tool_disabled(disabled, tool)).collect()
 }
 
 fn tools_arg(tools: &[&str]) -> OsString {
@@ -305,24 +305,18 @@ fn unexpected_tool<'a>(dumped: &'a [Json], host_tools: &[ToolSpec]) -> Option<&'
         .find(|name| !registered.contains(name))
 }
 
-fn plan_read_tools(disabled: &[String]) -> Vec<&'static str> {
-    PLAN_READ_TOOLS.iter().copied().filter(|name| !disabled.iter().any(|off| off.as_str() == *name)).collect()
-}
-
-fn unexpected_roster_tool(dumped: &[Json], permitted: &[&str]) -> Option<String> {
-    for tool in dumped {
-        match tool.get("name").and_then(Json::as_str) {
-            Some(name) if permitted.contains(&name) => {}
-            Some(name) => return Some(name.to_owned()),
-            None => return Some("an unnamed tool".to_owned()),
-        }
-    }
-    None
+fn unexpected_roster_tool<'a>(dumped: &'a [Json], permitted: &[&str]) -> Option<&'a str> {
+    dumped.iter().find_map(|tool| match tool.get("name").and_then(Json::as_str) {
+        Some(name) => (!permitted.contains(&name)).then_some(name),
+        None => Some("an unnamed tool"),
+    })
 }
 
 const READ_ONLY: u8 = 1;
 const CAPPED_WRITES: u8 = 2;
 const FULL: u8 = 4;
+const PLUGIN_DIRS: u8 = 8;
+const PROBED: u8 = 16;
 
 fn delegation_support(help: &str, no_tools: Option<&str>) -> u8 {
     let mut supported = 0;
@@ -371,7 +365,7 @@ fn same_effective_policy(source: &Json, target: &Json) -> bool {
 
 fn config_value<'a>(config: &'a Json, key: &str) -> Result<&'a Json> {
     config.get(key).and_then(|entry| entry.get("value"))
-        .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("OMP couldn't report {key}; update OMP to delegate writable access")))
+        .ok_or_else(|| err(Errc::Unsupported, format!("OMP couldn't report {key}; update OMP to delegate writable access")))
 }
 
 fn delegated_mode(access: AccessLevel, native: &str, app: Option<&str>) -> Result<&'static str> {
@@ -387,12 +381,12 @@ fn delegated_mode(access: AccessLevel, native: &str, app: Option<&str>) -> Resul
 fn writable_policy(config: &Json, access: AccessLevel, session: &SessionConfig) -> Result<(&'static str, Json)> {
     let mode = config_value(config, "tools.approvalMode")?.as_str()
         .filter(|mode| crate::OMP_APPROVAL_MODES.contains(mode))
-        .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, "OMP returned an unknown approval mode"))?;
+        .ok_or_else(|| err(Errc::Unsupported, "OMP returned an unknown approval mode"))?;
     let mode = delegated_mode(access, mode, session.approval_mode.as_deref())?;
     let inherited = config_value(config, "tools.approval")?.as_object()
-        .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, "OMP couldn't report per-tool approvals"))?;
+        .ok_or_else(|| err(Errc::Unsupported, "OMP couldn't report per-tool approvals"))?;
     let patterns = config_value(config, "bash.patterns")?.as_array()
-        .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, "OMP couldn't report Bash approval patterns"))?;
+        .ok_or_else(|| err(Errc::Unsupported, "OMP couldn't report Bash approval patterns"))?;
     Errc::Unsupported.reject_if(patterns.iter().any(|rule| is_allow(&rule["approval"])),
         "OMP can't cap Bash allow patterns without changing ordered restrictions; remove the allow rules to delegate Ask or Edits access")?;
     let mut approvals = host_approvals(&session.host_tools, Some(inherited), &session.disabled_tools);
@@ -411,7 +405,7 @@ fn is_allow(value: &Json) -> bool {
 }
 
 fn probe_error(stage: &str, status: Option<i32>) -> Error {
-    omgui_util_api::error::err(Errc::Io, match status {
+    err(Errc::Io, match status {
         Some(code) => format!("probe_failed: {stage} exit {code}"),
         None => format!("probe_failed: {stage} exit unknown"),
     })
@@ -486,26 +480,11 @@ impl Drop for PluginDir {
 #[derive(Debug, Default)]
 struct CapabilityProbe {
     lock: tokio::sync::Mutex<()>,
-    ready: AtomicBool,
-    delegation: AtomicU8,
-    plugin_dirs: AtomicBool,
+    support: AtomicU8,
     attempts: AtomicU64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HelpFacts {
-    plugin_dirs: bool,
-    delegation: u8,
-}
-
-fn help_facts(help: &str) -> HelpFacts {
-    HelpFacts {
-        plugin_dirs: help.contains("--plugin-dir"),
-        delegation: delegation_support(help, no_tools_help(help).as_deref()),
-    }
-}
-
-static OMP_HELP_PROBES: LazyLock<ProbeFlights<PathBuf, Result<HelpFacts>>> = LazyLock::new(ProbeFlights::default);
+static OMP_HELP_PROBES: LazyLock<ProbeFlights<PathBuf, Result<u8>>> = LazyLock::new(ProbeFlights::default);
 
 #[derive(Clone, Debug)]
 pub struct OmpAdapter {
@@ -525,28 +504,25 @@ impl OmpAdapter {
     }
 
     async fn detect(&self) -> Availability {
-        let availability = probe(&self.config.executable, &["--version"]).await;
-        if let Some(executable) = availability.executable.as_deref().filter(|_| availability.is_ready()) {
-            let facts = match OMP_HELP_PROBES.run(executable.to_owned(), async {
-                let help = access_probe(tokio::process::Command::new(executable), "--help", &[]).await?;
-                Ok(help_facts(&String::from_utf8_lossy(&help)))
-            }).await {
-                Ok(facts) => facts,
-                Err(failure) => {
-                    self.probe.ready.store(false, Ordering::Release);
-                    return Availability {
-                        status: AvailabilityStatus::Unknown,
-                        detail: Some(failure.message),
-                        ..availability
-                    };
-                }
-            };
-            self.probe.plugin_dirs.store(facts.plugin_dirs, Ordering::Relaxed);
-            self.probe.delegation.store(facts.delegation, Ordering::Relaxed);
-            self.probe.ready.store(true, Ordering::Release);
-        } else {
-            self.probe.delegation.store(0, Ordering::Relaxed);
-            self.probe.ready.store(false, Ordering::Release);
+        let mut availability = probe(&self.config.executable, &["--version"]).await;
+        let Some(executable) = availability.executable.as_deref().filter(|_| availability.is_ready()) else {
+            self.probe.support.fetch_and(PLUGIN_DIRS, Ordering::Release);
+            return availability;
+        };
+        let result = OMP_HELP_PROBES.run(executable.to_owned(), async {
+            let help = access_probe(tokio::process::Command::new(executable), "--help", &[]).await?;
+            let help = String::from_utf8_lossy(&help);
+            let mut support = delegation_support(&help, no_tools_help(&help).as_deref());
+            if help.contains("--plugin-dir") { support |= PLUGIN_DIRS; }
+            Ok(support)
+        }).await;
+        match result {
+            Ok(support) => self.probe.support.store(support | PROBED, Ordering::Release),
+            Err(failure) => {
+                self.probe.support.fetch_and(!PROBED, Ordering::Release);
+                availability.status = AvailabilityStatus::Unknown;
+                availability.detail = Some(failure.message);
+            }
         }
         availability
     }
@@ -574,20 +550,22 @@ impl OmpAdapter {
             Errc::Unsupported.reject_if(!sandbox_support(&String::from_utf8_lossy(&help)),
                 "OMP lacks the flags to run a sandbox-only session without native tools, extensions or MCP; update OMP")?;
         }
-        let plan_tools = if config.app_plan {
-            if config.sandbox_only || config.delegated_access.is_some() {
-                return fail(Errc::PermissionDenied, "a plan launch can't also be a sandbox worker or a delegated session");
-            }
+        let read_only = config.delegated_access == Some(AccessLevel::ReadOnly);
+        let permitted = if config.app_plan {
+            Errc::PermissionDenied.reject_if(config.sandbox_only || config.delegated_access.is_some(),
+                "a plan launch can't also be a sandbox worker or a delegated session")?;
             let help = access_probe(probe(), "--help", &[]).await?;
             let help = String::from_utf8_lossy(&help);
             Errc::Unsupported.reject_if(!sandbox_support(&help),
                 "OMP can't launch a verified read-only plan session; update OMP")?;
             let exact = no_tools_help(&help).is_some_and(|description| description.contains("only the built-in tools named in --tools"));
-            Some(if exact { plan_read_tools(&config.disabled_tools) } else { Vec::new() })
-        } else { None };
+            if exact { enabled_builtins(PLAN_READ_TOOLS, &config.disabled_tools) } else { Vec::new() }
+        } else if read_only {
+            enabled_builtins(READ_TOOLS, &config.disabled_tools)
+        } else { Vec::new() };
         let (mut options, mcp_plugin) = self.config.spawn_options_with_mcp(&config, resume)?;
-        if let Some(tools) = &plan_tools && !tools.is_empty() {
-            options.args.push(tools_arg(tools));
+        if config.app_plan && !permitted.is_empty() {
+            options.args.push(tools_arg(&permitted));
         }
         let policy_file = if config.app_plan || config.sandbox_only {
             Some(add_config(&mut options, &self.config.state_dir, &sandbox_policy(&config.host_tools))?)
@@ -598,7 +576,6 @@ impl OmpAdapter {
             Errc::Unsupported.reject_if(source.is_none() && access != AccessLevel::ReadOnly,
                 "OMP can't delegate writable access without the lead's original project folder")?;
             let relocated = source.filter(|source| *source != config.cwd.as_path());
-            let read_only = access == AccessLevel::ReadOnly;
             let strict = matches!(access, AccessLevel::Ask | AccessLevel::Edits);
             let help = access_probe(probe(), "--help", &[]).await?;
             let help = String::from_utf8_lossy(&help);
@@ -625,9 +602,8 @@ impl OmpAdapter {
                 "OMP can't preserve the lead's settings for tool access in this checkout; delegate in the shared project folder")?;
             match access {
                 AccessLevel::ReadOnly => {
-                    if same_policy && exact_reads && settings.as_ref().is_some_and(Json::is_object) {
-                        let reads: Vec<_> = READ_TOOLS.iter().copied().filter(|name| !config.disabled_tools.iter().any(|off| off.as_str() == *name)).collect();
-                        if !reads.is_empty() { options.args.push(tools_arg(&reads)); }
+                    if same_policy && exact_reads && !permitted.is_empty() && settings.as_ref().is_some_and(Json::is_object) {
+                        options.args.push(tools_arg(&permitted));
                     }
                     let inherited = settings.as_ref().and_then(|settings| settings["tools.approval"]["value"].as_object());
                     let mut approvals = inherited.map(|policies| host_approvals(&config.host_tools, Some(policies), &config.disabled_tools)).unwrap_or_default();
@@ -636,9 +612,8 @@ impl OmpAdapter {
                             approvals.insert(tool.name.clone(), json!("prompt"));
                         }
                     }
-                    for tool in config.host_tools.iter().filter(|tool| host_tool_disabled(&config.disabled_tools, &tool.name)) {
-                        approvals.insert(tool.name.clone(), json!("deny"));
-                    }
+                    approvals.extend(config.host_tools.iter().filter(|tool| host_tool_disabled(&config.disabled_tools, &tool.name))
+                        .map(|tool| (tool.name.clone(), json!("deny"))));
                     let cached = settings.as_ref().is_some_and(|settings| settings["tools.approvalMode"]["value"] == "always-ask-cached");
                     let mode = if cached { "always-ask-cached" } else { "always-ask" };
                     options.args.extend(["--approval-mode".into(), mode.into()]);
@@ -680,7 +655,7 @@ impl OmpAdapter {
                 Err(StartFailure { error: RpcError::Exited { stderr, cause: ExitCause::Other, .. }, .. }) if drop_unavailable_tools(&mut options, &stderr) => {}
                 Err(StartFailure { stage: "ready", error: RpcError::Exited { cause: ExitCause::Other, .. } }
                     | StartFailure { stage: "spawn", error: RpcError::Io(_) }) if options.jam_extension_mut().and_then(Option::take).is_some() => {}
-                Err(StartFailure { stage, error }) => return Err(omgui_rpc::rpc::startup_error(HARNESS, stage, error)),
+                Err(StartFailure { stage, error }) => return Err(startup_error(HARNESS, stage, error)),
             }
         };
         let setup = async {
@@ -698,85 +673,69 @@ impl OmpAdapter {
             }
             client.request::<rpc::SessionState>(Command::GetState).await.map_err(|error| ("get_state", error))
         };
-        let startup = match tokio::time::timeout(omgui_rpc::rpc::STARTUP_TIMEOUT, setup).await {
-            Ok(Ok(state)) if expected_id.is_some_and(|id| state.session_id != id) => {
-                Err(omgui_util_api::error::err(Errc::Conflict, "omp opened a different native session; the rewind was not sent"))
+        let startup = tokio::time::timeout(STARTUP_TIMEOUT, setup).await
+            .unwrap_or(Err(("startup", RpcError::StartTimeout(STARTUP_TIMEOUT))))
+            .map_err(|(stage, error)| startup_error(HARNESS, stage, error))
+            .and_then(|state| {
+                Errc::Conflict.reject_if(expected_id.is_some_and(|id| state.session_id != id),
+                    "omp opened a different native session; the rewind was not sent")?;
+                Ok(state)
+            });
+        let kill_on_failure = startup.is_ok();
+        let initialized = async {
+            let state = startup?;
+            if config.sandbox_only || config.app_plan || read_only {
+                let dumped = state.extra.get("dumpTools").and_then(Json::as_array)
+                    .ok_or_else(|| err(Errc::Unsupported, if config.app_plan {
+                        "OMP didn't report its active tools, so Plan mode's read-only roster can't be verified"
+                    } else if config.sandbox_only {
+                        "OMP didn't report its active tools, so a sandbox worker's tool isolation can't be verified"
+                    } else {
+                        "OMP didn't report its active tools, so a delegated read-only session's tool roster can't be verified"
+                    }))?;
+                let unexpected = if config.sandbox_only {
+                    unexpected_tool(dumped, &config.host_tools)
+                } else {
+                    let mut permitted: Vec<&str> = permitted;
+                    if read_only {
+                        permitted.extend(config.host_tools.iter().map(|tool| tool.name.as_str()));
+                    }
+                    unexpected_roster_tool(dumped, &permitted)
+                };
+                if let Some(name) = unexpected {
+                    return fail(Errc::PermissionDenied, if config.app_plan {
+                        format!("OMP offered `{name}` in Plan mode, which allows only read tools")
+                    } else if config.sandbox_only {
+                        format!("OMP offered `{name}` to a sandbox-only worker")
+                    } else {
+                        format!("OMP offered `{name}` to a read-only delegated session; delegate from the lead's project folder with a current OMP so it can be limited to read tools")
+                    });
+                }
             }
-            Ok(Ok(state)) => Ok(state),
-            Ok(Err((stage, error))) => Err(omgui_rpc::rpc::startup_error(HARNESS, stage, error)),
-            Err(_) => Err(omgui_rpc::rpc::startup_error(HARNESS, "startup", RpcError::StartTimeout(omgui_rpc::rpc::STARTUP_TIMEOUT))),
-        };
-        let state = match startup {
-            Ok(state) => state,
+            let live_voice = audio::probe(&client).await;
+            let reopened = if let LaunchSource::Reopen { file, dom } = source {
+                let rows = if let Some(entry) = dom.root().and_then(|r| r.str_attr(X_REWIND_ENTRY)).filter(|s| !s.is_empty()) {
+                    let tree = OmpSession::verify_navigation(&client, entry, None).await
+                        .map_err(|error| match error { NavigationError::Unchanged(e) | NavigationError::Unknown(e) => e })?;
+                    Some(branch_todos(&tree)?)
+                } else if let Some(rows) = state.extra.get("todoPhases").and_then(todo::phases) {
+                    Some(rows)
+                } else {
+                    let path = config.cwd.join(state.session_file.as_deref().unwrap_or(file));
+                    tokio::fs::read_to_string(path).await.ok().and_then(|text| native::todo_snapshot(&text))
+                };
+                Some((dom, rows))
+            } else { None };
+            Ok((state, live_voice, reopened))
+        }.await;
+        let (state, live_voice, reopened) = match initialized {
+            Ok(ready) => ready,
             Err(error) => {
                 drop(events);
+                if kill_on_failure { client.kill(); }
                 client.shutdown(self.config.shutdown_grace).await;
                 return Err(error);
             }
-        };
-        let delegated_read_only = config.delegated_access == Some(AccessLevel::ReadOnly);
-        if config.sandbox_only || config.app_plan || delegated_read_only {
-            let Some(dumped) = state.extra.get("dumpTools").and_then(Json::as_array) else {
-                drop(events);
-                client.kill();
-                client.shutdown(self.config.shutdown_grace).await;
-                return fail(Errc::Unsupported, if config.app_plan {
-                    "OMP didn't report its active tools, so Plan mode's read-only roster can't be verified"
-                } else if config.sandbox_only {
-                    "OMP didn't report its active tools, so a sandbox worker's tool isolation can't be verified"
-                } else {
-                    "OMP didn't report its active tools, so a delegated read-only session's tool roster can't be verified"
-                });
-            };
-            let mut permitted = Vec::new();
-            if delegated_read_only {
-                permitted.extend(config.host_tools.iter().map(|tool| tool.name.as_str()));
-                permitted.extend(READ_TOOLS.iter().copied().filter(|name| !config.disabled_tools.iter().any(|off| off.as_str() == *name)));
-            }
-            if let Some(name) = if config.app_plan {
-                plan_tools.as_deref().and_then(|tools| unexpected_roster_tool(dumped, tools))
-            } else if config.sandbox_only {
-                unexpected_tool(dumped, &config.host_tools).map(str::to_owned)
-            } else {
-                unexpected_roster_tool(dumped, &permitted)
-            } {
-                drop(events);
-                client.kill();
-                client.shutdown(self.config.shutdown_grace).await;
-                return fail(Errc::PermissionDenied, if config.app_plan {
-                    format!("OMP offered `{name}` in Plan mode, which allows only read tools")
-                } else if config.sandbox_only {
-                    format!("OMP offered `{name}` to a sandbox-only worker")
-                } else {
-                    format!("OMP offered `{name}` to a read-only delegated session; delegate from the lead's project folder with a current OMP so it can be limited to read tools")
-                });
-            }
-        }
-        let live_voice = audio::probe(&client).await;
-        let reopened = match source {
-            LaunchSource::Reopen { file, dom } => {
-                let rows = if let Some(entry) = dom.root().and_then(|r| r.str_attr(X_REWIND_ENTRY)).filter(|s| !s.is_empty()) {
-                    match OmpSession::verify_navigation(&client, entry, None).await {
-                        Ok(tree) => branch_todos(&tree).map(Some),
-                        Err(NavigationError::Unchanged(error) | NavigationError::Unknown(error)) => Err(error),
-                    }
-                } else if let Some(rows) = state.extra.get("todoPhases").and_then(todo::phases) {
-                    Ok(Some(rows))
-                } else {
-                    let path = config.cwd.join(state.session_file.as_deref().unwrap_or(file));
-                    Ok(tokio::fs::read_to_string(path).await.ok().and_then(|text| native::todo_snapshot(&text)))
-                };
-                match rows {
-                    Ok(rows) => Some((dom, rows)),
-                    Err(error) => {
-                        drop(events);
-                        client.kill();
-                        client.shutdown(self.config.shutdown_grace).await;
-                        return Err(error);
-                    }
-                }
-            }
-            _ => None,
         };
         let w = DomWriter::new(&*sink);
         if !state.session_id.is_empty() {
@@ -805,13 +764,13 @@ impl OmpAdapter {
         let mapper = Mutex::new(mapper);
         let shared = Arc::new(Shared {
             sink, mapper, state: watch::Sender::new(initial), failure: Mutex::new(None), client: Arc::downgrade(&client),
-            events: Mutex::new(config.session_events.take()),
             prompt_delivery: Mutex::default(),
             shell: Arc::default(),
             active_shell: Mutex::default(),
         });
-        if let Some(queue) = queue {
-            shared.emit(SessionEvent::QueueUpdate { steering: queue.steering, follow_up: queue.follow_up });
+        let session_events = config.session_events.take();
+        if let (Some(queue), Some(tx)) = (queue, &session_events) {
+            let _ = tx.send(SessionEvent::QueueUpdate { steering: queue.steering, follow_up: queue.follow_up });
         }
         let reader = shared.clone();
         let reader = tokio::spawn(async move {
@@ -821,13 +780,13 @@ impl OmpAdapter {
                     break reader.client.upgrade().and_then(|client| client.disconnect_reason())
                         .unwrap_or_else(|| "omp stopped sending events".to_owned());
                 }
-                if let Err(error) = reader.feed(incoming) {
+                if let Err(error) = reader.feed(incoming, &session_events) {
                     if let Some(client) = reader.client.upgrade() { client.kill(); }
                     break format!("OMGUI requested shutdown because omp event handling failed: {error}");
                 }
             };
             drop(events);
-            reader.finish(reason).await
+            reader.finish(reason, session_events).await
         });
         let approval_mode = self.config.ordinary_approval(&config).map(str::to_owned);
         Ok(OmpSession { client, shared, reader: tokio::sync::Mutex::new(Some(reader)), session_id: config.session_id, changes: tokio::sync::Mutex::new(()), shutdown_grace: self.config.shutdown_grace, transcripts: Mutex::default(), live_voice, approval_mode, plan_only: config.app_plan, _policy_file: policy_file, _mcp_plugin: mcp_plugin })
@@ -849,10 +808,10 @@ impl Adapter for OmpAdapter {
     }
 
     async fn ensure_capabilities(&self) {
-        if self.probe.ready.load(Ordering::Acquire) { return; }
+        if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
         let seen = self.probe.attempts.load(Ordering::Acquire);
         let _guard = self.probe.lock.lock().await;
-        if self.probe.ready.load(Ordering::Acquire) { return; }
+        if self.probe.support.load(Ordering::Acquire) & PROBED != 0 { return; }
         if self.probe.attempts.load(Ordering::Acquire) != seen { return; }
         let availability = self.detect().await;
         self.probe.attempts.fetch_add(1, Ordering::Release);
@@ -863,7 +822,7 @@ impl Adapter for OmpAdapter {
 
     fn capabilities(&self) -> Capabilities {
         let mut features = vec![Feature::Rewind, Feature::Compaction, Feature::ClearContext, Feature::CancelSubagent, Feature::SessionOptions, Feature::Shell, Feature::Subagents, Feature::SubagentMessages, Feature::OmpTools, Feature::AdvisorRules, Feature::RewindInPlace, Feature::SessionExtras, Feature::LiveVoice];
-        if self.probe.plugin_dirs.load(Ordering::Acquire) { features.push(Feature::McpPluginDirs); }
+        if self.probe.support.load(Ordering::Acquire) & PLUGIN_DIRS != 0 { features.push(Feature::McpPluginDirs); }
         Capabilities {
             model_switch: ModelSwitch::PerCall, context_delivery: vec![ContextDelivery::SystemPrompt],
             host_tools: true, sandbox_only: true, queue_mid_turn: true, effort: true, import: true, export: true,
@@ -872,7 +831,7 @@ impl Adapter for OmpAdapter {
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
-        let supported = self.probe.delegation.load(Ordering::Relaxed);
+        let supported = self.probe.support.load(Ordering::Relaxed);
         match (supported & READ_ONLY != 0, supported & CAPPED_WRITES != 0, supported & FULL != 0) {
             (true, true, _) => &AccessLevel::ALL,
             (false, true, _) => &[AccessLevel::Ask, AccessLevel::Edits, AccessLevel::Full],
@@ -893,20 +852,20 @@ impl Adapter for OmpAdapter {
     async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         let (root, file, titled) = session_file(dom)?;
         omgui_codec::ledger::cancel_stale(dom, &DomWriter::new(&*sink))?;
-        Ok(Box::new(self.launch(config, LaunchSource::Reopen { file: &file, dom }, sink, root, titled).await?))
+        Ok(Box::new(self.launch(config, LaunchSource::Reopen { file, dom }, sink, root, titled).await?))
     }
 
     async fn resume_for_rewind(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         let (root, file, titled) = session_file(dom)?;
         let native_id = dom.get(root).and_then(|node| node.str_attr(attr::NATIVE_ID)).filter(|id| !id.is_empty())
-            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The session has no recorded native omp ID"))?;
-        let source = LaunchSource::PrepareRewind { file: &file, native_id };
+            .ok_or_else(|| err(Errc::NotFound, "The session has no recorded native omp ID"))?;
+        let source = LaunchSource::PrepareRewind { file, native_id };
         Ok(Box::new(self.launch(config, source, sink, root, titled).await?))
     }
 
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         let (root, file, titled) = session_file(dom)?;
-        let session = self.launch(config, LaunchSource::Reopen { file: &file, dom }, sink, root, titled).await?;
+        let session = self.launch(config, LaunchSource::Reopen { file, dom }, sink, root, titled).await?;
         if session.client.request::<CancellationResult>(Command::Fork { entry_id: None }).await?.cancelled {
             return fail(Errc::Protocol, "omp cancelled fork");
         }
@@ -932,10 +891,10 @@ impl Adapter for OmpAdapter {
     }
 }
 
-fn session_file(dom: &Dom) -> Result<(NodeId, String, bool)> {
-    let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::Parse, "missing session root"))?;
-    let file = root.str_attr(X_SESSION_FILE).ok_or_else(|| omgui_util_api::error::err(Errc::Parse, format!("resuming omp needs the native session file in {X_SESSION_FILE}")))?;
-    Ok((root.id, file.to_owned(), root.str_attr(attr::TITLE).is_some_and(|title| !title.trim().is_empty())))
+fn session_file(dom: &Dom) -> Result<(NodeId, &str, bool)> {
+    let root = dom.root().ok_or_else(|| err(Errc::Parse, "missing session root"))?;
+    let file = root.str_attr(X_SESSION_FILE).ok_or_else(|| err(Errc::Parse, format!("resuming omp needs the native session file in {X_SESSION_FILE}")))?;
+    Ok((root.id, file, root.str_attr(attr::TITLE).is_some_and(|title| !title.trim().is_empty())))
 }
 
 fn harness_model(model: ModelInfo) -> HarnessModel {
@@ -995,7 +954,7 @@ fn branch_entries<'a>(tree: &'a [Json], leaf_id: &str) -> Option<Vec<&'a Json>> 
 }
 
 fn branch_todos(data: &Json) -> Result<Vec<OmpRewindTodo>> {
-    let invalid = || omgui_util_api::error::err(Errc::Protocol, "omp did not provide its active todo branch");
+    let invalid = || err(Errc::Protocol, "omp did not provide its active todo branch");
     let Some(leaf) = nullable_id(data.get("leafId")).ok_or_else(invalid)? else { return Ok(Vec::new()) };
     let entries = data["tree"].as_array().and_then(|tree| branch_entries(tree, leaf)).ok_or_else(invalid)?;
     Ok(entries.into_iter().rev().filter_map(Json::as_object).find_map(todo::entry_snapshot).unwrap_or_default())
@@ -1023,56 +982,61 @@ struct PromptDelivery {
     reply: tokio::sync::oneshot::Sender<Result<(), DeliveryError>>,
 }
 
+type SessionEvents = Option<tokio::sync::mpsc::UnboundedSender<SessionEvent>>;
+
 struct Shared {
     sink: Arc<dyn PatchSink>,
     mapper: Mutex<Mapper>,
     state: watch::Sender<SessionState>,
     failure: Mutex<Option<String>>,
     client: std::sync::Weak<RpcClient>,
-    events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<SessionEvent>>>,
     prompt_delivery: Mutex<Option<PromptDelivery>>,
     shell: Arc<tokio::sync::RwLock<()>>,
     active_shell: Mutex<ShellState>,
 }
 
 impl Shared {
-    fn feed(self: &Arc<Self>, incoming: Incoming) -> Result<()> {
+    fn feed(self: &Arc<Self>, incoming: Incoming, events: &SessionEvents) -> Result<()> {
         use Incoming::Event as Frame;
-        match incoming {
-            Frame(Event::QueueUpdate { steering, follow_up }) => self.emit(SessionEvent::QueueUpdate { steering, follow_up }),
-            Frame(Event::DictationState { capture_id, state }) => self.emit(SessionEvent::DictationState { capture_id, state }),
-            Frame(Event::DictationTranscript { capture_id, text }) => self.emit(SessionEvent::DictationTranscript { capture_id, text }),
-            Frame(Event::DictationEnd { capture_id, text, error }) => self.emit(SessionEvent::DictationEnd { capture_id, text, error }),
-            Frame(Event::BtwRecord { record }) => self.emit(SessionEvent::BtwRecord(record)),
-            Frame(Event::BtwDelta { record_id, delta }) => self.emit(SessionEvent::BtwDelta { record_id, delta }),
-            Frame(Event::Notice { message, source, .. }) if source.as_deref() == Some("btw-history") => self.emit(SessionEvent::Notice(message)),
+        let event = match incoming {
+            Frame(Event::QueueUpdate { steering, follow_up }) => SessionEvent::QueueUpdate { steering, follow_up },
+            Frame(Event::DictationState { capture_id, state }) => SessionEvent::DictationState { capture_id, state },
+            Frame(Event::DictationTranscript { capture_id, text }) => SessionEvent::DictationTranscript { capture_id, text },
+            Frame(Event::DictationEnd { capture_id, text, error }) => SessionEvent::DictationEnd { capture_id, text, error },
+            Frame(Event::BtwRecord { record }) => SessionEvent::BtwRecord(record),
+            Frame(Event::BtwDelta { record_id, delta }) => SessionEvent::BtwDelta { record_id, delta },
+            Frame(Event::Notice { message, source, .. }) if source.as_deref() == Some("btw-history") => SessionEvent::Notice(message),
             Frame(Event::Unknown(raw)) if raw["type"] == "response" => {
                 if let Some((id, response)) = rpc::prompt_response(&raw) {
                     self.acknowledge_prompt(id, response);
                 }
+                return Ok(());
             }
-            other => return self.feed_input(Input::Frame(other)),
+            other => return self.feed_input(other),
+        };
+        if let Some(tx) = events {
+            let _ = tx.send(event);
         }
         Ok(())
     }
 
-    fn feed_input(self: &Arc<Self>, input: Input) -> Result<()> {
+    fn feed_input(self: &Arc<Self>, input: Incoming) -> Result<()> {
         let replies = match &input {
-            Input::Frame(Incoming::Event(Event::PromptResult { id: Some(id), .. })) => {
+            Incoming::Event(Event::PromptResult { id: Some(id), .. }) => {
                 let mut pending = self.prompt_delivery.locked();
                 let delivery = pending.take_if(|delivery| delivery.id == *id);
                 let result = self.update(|mapper, w| {
                     if delivery.is_some() {
                         let _ = w.set(mapper.session(), X_REWIND_ENTRY, "");
                     }
-                    mapper.apply(input, w)
+                    mapper.apply(Input::Frame(input), w)
                 });
                 if let Some(delivery) = delivery {
                     let _ = delivery.reply.send(result.as_ref().map(|_| ()).map_err(|error| DeliveryError::Uncertain(error.clone())));
                 }
                 result?
             }
-            _ => self.update(|mapper, w| mapper.apply(input, w))?,
+            _ => self.update(|mapper, w| mapper.apply(Input::Frame(input), w))?,
         };
         if let Some(client) = self.client.upgrade() {
             for Reply { response, .. } in replies {
@@ -1112,7 +1076,7 @@ impl Shared {
             return Err(DeliveryError::Rejected(self.closed()));
         }
         if pending.is_some() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "omp has not acknowledged the previous prompt; retry once it responds")));
+            return Err(DeliveryError::Rejected(err(Errc::Busy, "omp has not acknowledged the previous prompt; retry once it responds")));
         }
         Ok(pending)
     }
@@ -1144,13 +1108,7 @@ impl Shared {
         });
     }
 
-    fn emit(&self, event: SessionEvent) {
-        if let Some(events) = self.events.locked().as_ref() {
-            let _ = events.send(event);
-        }
-    }
-
-    async fn finish(&self, message: String) -> Result<()> {
+    async fn finish(&self, message: String, events: SessionEvents) -> Result<()> {
         let _shell = self.shell.write().await;
         let mut pending = self.prompt_delivery.locked();
         let mut mapper = self.mapper.locked();
@@ -1158,10 +1116,10 @@ impl Shared {
         if let Err(error) = &settled {
             tracing::warn!(%error, "could not settle the omp journal");
         }
-        let delivery = pending.take().map(|delivery| (delivery, omgui_util_api::error::err(Errc::Closed, message.clone())));
+        let delivery = pending.take().map(|delivery| (delivery, err(Errc::Closed, message.clone())));
         *self.failure.locked() = Some(message);
         self.state.send_replace(SessionState::Closed);
-        self.events.locked().take();
+        drop(events);
         if let Some((delivery, error)) = delivery {
             let _ = delivery.reply.send(Err(DeliveryError::Uncertain(error)));
         }
@@ -1169,7 +1127,7 @@ impl Shared {
     }
 
     fn closed(&self) -> Error {
-        self.failure.locked().clone().map_or_else(|| omgui_util_api::error::err(Errc::Closed, "the omp session is closed"), |msg| omgui_util_api::error::err(Errc::Protocol, msg))
+        self.failure.locked().clone().map_or_else(|| err(Errc::Closed, "the omp session is closed"), |msg| err(Errc::Protocol, msg))
     }
 
     fn write(&self, set: impl FnOnce(&DomWriter, NodeId) -> Result<()>) -> Result<()> {
@@ -1201,35 +1159,25 @@ enum ShellState {
     AbortRequested(NodeId),
 }
 
-struct ShellJob<'a> {
-    writer: DomWriter<'a>,
-    node: NodeId,
-}
-
-impl ShellJob<'_> {
-    fn finish(self, outcome: Result<BashResult>) -> Result<()> {
-        let (status, result) = match outcome {
-            Ok(result) => {
-                let status = if result.cancelled { JobStatus::Cancelled } else if result.exit_code.is_some_and(|code| code != 0) { JobStatus::Error } else { JobStatus::Done };
-                let details = (|| {
-                    if !result.output.is_empty() {
-                        self.writer.append(self.node, result.output)?;
-                    }
-                    if let Some(code) = result.exit_code {
-                        self.writer.set(self.node, "exit_code", i64::from(code))?;
-                    }
-                    Ok(())
-                })();
-                (status, details)
-            }
-            Err(error) => {
-                let status = if matches!(error.code, Errc::Closed | Errc::Cancelled) { JobStatus::Cancelled } else { JobStatus::Error };
-                (status, Err(error))
-            }
-        };
-        self.writer.close(self.node, status)?;
-        result
-    }
+fn finish_shell(writer: DomWriter, node: NodeId, outcome: Result<BashResult>) -> Result<()> {
+    let status = match &outcome {
+        Ok(result) if result.cancelled => JobStatus::Cancelled,
+        Ok(result) if result.exit_code.is_some_and(|code| code != 0) => JobStatus::Error,
+        Ok(_) => JobStatus::Done,
+        Err(error) if matches!(error.code, Errc::Closed | Errc::Cancelled) => JobStatus::Cancelled,
+        Err(_) => JobStatus::Error,
+    };
+    let details = outcome.and_then(|result| {
+        if !result.output.is_empty() {
+            writer.append(node, result.output)?;
+        }
+        if let Some(code) = result.exit_code {
+            writer.set(node, "exit_code", i64::from(code))?;
+        }
+        Ok(())
+    });
+    writer.close(node, status)?;
+    details
 }
 
 #[derive(Default)]
@@ -1259,13 +1207,11 @@ fn prompt_message<'a>(text: impl Into<Cow<'a, str>>, files: &[String]) -> Cow<'a
 
 impl OmpSession {
     async fn request<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
-        self.open()?;
-        Ok(self.client.request(command).await?)
+        Ok(self.open()?.request(command).await?)
     }
 
     async fn dictation<T: DeserializeOwned>(&self, command: Command) -> Result<T> {
-        self.open()?;
-        match tokio::time::timeout(DICTATION_DEADLINE, self.client.request(command)).await {
+        match tokio::time::timeout(DICTATION_DEADLINE, self.open()?.request(command)).await {
             Ok(result) => result.map_err(Error::from),
             Err(_) => fail(Errc::Timeout, format!("omp didn't answer dictation within {DICTATION_DEADLINE:?}")),
         }
@@ -1273,15 +1219,30 @@ impl OmpSession {
 
     async fn read_rewind_tree(client: &RpcClient) -> Result<Json> {
         Ok(tokio::time::timeout(Duration::from_secs(10), client.request(Command::GetTree)).await
-            .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "omp did not provide its active tree"))??)
+            .map_err(|_| err(Errc::Timeout, "omp did not provide its active tree"))??)
     }
 
-    async fn rewind_entry(&self, entry: Option<&str>, user_index: usize, text: &str) -> Result<(String, Json)> {
+    async fn rewind_entry(&self, binding: &RewindBinding, source: &Dom, user_index: usize, text: &str) -> Result<(String, Json)> {
+        Errc::InvalidArgument.reject_if(!binding.matches_session(source, &self.session_id),
+            "The rewind belongs to a different session or operation")?;
+        match self.state() {
+            SessionState::Idle => {}
+            SessionState::Closed => return Err(self.shared.closed()),
+            _ => return fail(Errc::Busy, "Wait for the omp turn to finish before rewinding"),
+        }
+        Errc::Busy.reject_if(self.shared.prompt_delivery.locked().is_some(),
+            "Wait for omp to acknowledge the previous prompt before rewinding")?;
+        let selected = source.get(binding.target).filter(|node| node.is_user_message())
+            .ok_or_else(|| err(Errc::NotFound, "The selected prompt is absent from the source session"))?;
+        Errc::InvalidArgument.reject_if(selected.text != text, "The selected prompt no longer matches the rewind draft")?;
+        let entry = native::message_entry_id(selected)?;
+        let files = DraftAttachments::from_message(selected)?.files;
+        let message = prompt_message(Prompt::model_text_from_message(selected), &files);
         let data = Self::read_rewind_tree(&self.client).await?;
-        let leaf = data["leafId"].as_str().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "no active leaf"))?;
+        let leaf = data["leafId"].as_str().ok_or_else(|| err(Errc::NotFound, "no active leaf"))?;
         let (id, _) = branch_user_messages(data["tree"].as_array().map_or(&[], Vec::as_slice), leaf)
-            .nth(user_index).filter(|(id, native_text)| native_text.as_ref() == text && entry.is_none_or(|entry| entry == *id))
-            .ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "The selected prompt did not match the active omp branch"))?;
+            .nth(user_index).filter(|(id, native_text)| native_text.as_ref() == message.as_ref() && entry.as_deref().is_none_or(|entry| entry == *id))
+            .ok_or_else(|| err(Errc::NotFound, "The selected prompt did not match the active omp branch"))?;
         Ok((id.to_owned(), data))
     }
 
@@ -1292,12 +1253,12 @@ impl OmpSession {
             Some(before) => before,
             None => Self::read_rewind_tree(client).await.map_err(Unchanged)?,
         };
-        let old_leaf = nullable_id(before.get("leafId")).ok_or_else(|| Unchanged(omgui_util_api::error::err(Errc::Protocol, "omp did not report its active leaf")))?;
+        let old_leaf = nullable_id(before.get("leafId")).ok_or_else(|| Unchanged(err(Errc::Protocol, "omp did not report its active leaf")))?;
         let target = before["tree"].as_array().and_then(|tree| tree_entry(tree, entry))
             .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
-            .ok_or_else(|| Unchanged(omgui_util_api::error::err(Errc::NotFound, "omp did not report the selected user entry")))?;
+            .ok_or_else(|| Unchanged(err(Errc::NotFound, "omp did not report the selected user entry")))?;
         let parent = nullable_id(target.get("parentId"))
-            .ok_or_else(|| Unchanged(omgui_util_api::error::err(Errc::Protocol, "omp did not report the selected entry's parent")))?;
+            .ok_or_else(|| Unchanged(err(Errc::Protocol, "omp did not report the selected entry's parent")))?;
         if restoring && old_leaf == parent {
             return Ok(before);
         }
@@ -1306,20 +1267,20 @@ impl OmpSession {
             Ok(Ok(response)) => response,
             Ok(Err(error)) if matches!(error.code(), Some("entry_not_found" | "session_busy")) => return Err(Unchanged(error.into())),
             Ok(Err(error)) => return Err(Unknown(error.into())),
-            Err(_) => return Err(Unknown(omgui_util_api::error::err(Errc::Timeout, "omp did not acknowledge the requested rewind"))),
+            Err(_) => return Err(Unknown(err(Errc::Timeout, "omp did not acknowledge the requested rewind"))),
         };
         let Some(cancelled) = response["cancelled"].as_bool() else {
-            return Err(Unknown(omgui_util_api::error::err(Errc::Protocol, "omp did not confirm the requested rewind")));
+            return Err(Unknown(err(Errc::Protocol, "omp did not confirm the requested rewind")));
         };
         let after = Self::read_rewind_tree(client).await.map_err(Unknown)?;
         let leaf = nullable_id(after.get("leafId"));
         if cancelled && leaf == Some(old_leaf) {
-            return Err(Unchanged(omgui_util_api::error::err(Errc::Cancelled, "omp cancelled the requested rewind")));
+            return Err(Unchanged(err(Errc::Cancelled, "omp cancelled the requested rewind")));
         }
         if !cancelled && response["aborted"] != true && leaf == Some(parent) {
             return Ok(after);
         }
-        Err(Unknown(omgui_util_api::error::err(Errc::Protocol, "omp did not verify the selected rewind point as its active leaf")))
+        Err(Unknown(err(Errc::Protocol, "omp did not verify the selected rewind point as its active leaf")))
     }
 
     fn unknown_rewind(&self, error: Error) -> RewindOutcome {
@@ -1357,7 +1318,7 @@ impl OmpSession {
                 Ok(true)
             }).map_err(DeliveryError::Uncertain)?;
             if !sent {
-                return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "The selected OMP turn is no longer running")));
+                return Err(DeliveryError::Rejected(err(Errc::Busy, "The selected OMP turn is no longer running")));
             }
             *pending = Some(PromptDelivery { id, reply });
             response
@@ -1365,10 +1326,10 @@ impl OmpSession {
         response.await.map_err(|_| DeliveryError::Uncertain(self.shared.closed()))?
     }
 
-    fn open(&self) -> Result<()> {
+    fn open(&self) -> Result<&RpcClient> {
         match self.state() {
             SessionState::Closed => Err(self.shared.closed()),
-            _ => Ok(()),
+            _ => Ok(&self.client),
         }
     }
 }
@@ -1420,7 +1381,7 @@ impl HarnessSession for OmpSession {
                     }
                 }
                 result
-            }).await.map_err(|error| omgui_util_api::error::err(Errc::Internal, format!("omp shell abort task failed: {error}")))??;
+            }).await.map_err(|error| err(Errc::Internal, format!("omp shell abort task failed: {error}")))??;
         }
         if self.state() == SessionState::Idle {
             return Ok(());
@@ -1453,7 +1414,7 @@ impl HarnessSession for OmpSession {
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
         self.open()?;
         let split = omgui_settings_api::selector::split_model(&selection.model);
-        let (provider, model) = split.ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, format!("model `{}` isn't a provider/model selector", selection.model)))?;
+        let (provider, model) = split.ok_or_else(|| err(Errc::InvalidArgument, format!("model `{}` isn't a provider/model selector", selection.model)))?;
         let model: ModelInfo = self.client.request(Command::SetModel { provider: provider.into(), model_id: model.into(), role: selection.role }).await?;
         self.shared.write(|w, session| w.set(session, attr::MODEL, model.selector()))
     }
@@ -1461,8 +1422,7 @@ impl HarnessSession for OmpSession {
     fn effective_approval_mode(&self) -> Option<String> { self.approval_mode.clone() }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
-        self.open()?;
-        match self.client.request::<RpcModelPickerResult>(Command::GetModelPicker { query: None, limit: Some(10_000) }).await {
+        match self.open()?.request::<RpcModelPickerResult>(Command::GetModelPicker { query: None, limit: Some(10_000) }).await {
             Ok(picker) if picker.total <= picker.rows.len() => return Ok(picker.rows.into_iter().map(picker_model).collect()),
             Ok(_) => {}
             Err(RpcError::Command { message, .. }) if message.contains("Unknown command") => {}
@@ -1501,18 +1461,15 @@ impl HarnessSession for OmpSession {
 
     async fn start_native_worker(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> Result<NativeWorkerStatus> {
         if self.plan_only { return fail(Errc::PermissionDenied, "Plan mode can't start native workers"); }
-        self.open()?;
-        self.client.start_native_worker(config, tools).await
+        self.open()?.start_native_worker(config, tools).await
     }
 
     async fn native_worker_status(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
-        self.open()?;
-        self.client.native_worker_status(attempt_id).await
+        self.open()?.native_worker_status(attempt_id).await
     }
 
     async fn cancel_native_worker(&self, attempt_id: &str) -> Result<NativeWorkerStatus> {
-        self.open()?;
-        self.client.cancel_native_worker(attempt_id).await
+        self.open()?.cancel_native_worker(attempt_id).await
     }
 
     async fn promote_queued(&self, message: String) -> Result<bool> {
@@ -1544,8 +1501,7 @@ impl HarnessSession for OmpSession {
     }
 
     async fn predict_word_feedback(&self, text: String, cursor: u32, suggestion: String, accepted: bool) -> Result<()> {
-        self.open()?;
-        Ok(self.client.send(Command::PredictWordFeedback { text, cursor, suggestion, accepted })?)
+        Ok(self.open()?.send(Command::PredictWordFeedback { text, cursor, suggestion, accepted })?)
     }
 
     async fn shell(&self, command: String, exclude_from_context: bool) -> Result<()> {
@@ -1566,7 +1522,7 @@ impl HarnessSession for OmpSession {
             let command = Command::Bash { command, exclude_from_context: exclude_from_context.then_some(true) };
             let reply = match self.client.begin_request_as(self.client.reserve_id(), command) {
                 Ok(reply) => reply,
-                Err(error) => return ShellJob { writer, node }.finish(Err(error.into())),
+                Err(error) => return finish_shell(writer, node, Err(error.into())),
             };
             *active = ShellState::Running(node);
             (node, reply)
@@ -1576,10 +1532,10 @@ impl HarnessSession for OmpSession {
             let _lease = lease;
             let outcome = reply.await.and_then(omgui_rpc::rpc::decode).map_err(Error::from);
             let mut active = shared.active_shell.locked();
-            let result = ShellJob { writer: DomWriter::new(&*shared.sink), node }.finish(outcome);
+            let result = finish_shell(DomWriter::new(&*shared.sink), node, outcome);
             *active = ShellState::Idle;
             result
-        }).await.map_err(|error| omgui_util_api::error::err(Errc::Internal, format!("omp shell task failed: {error}")))?
+        }).await.map_err(|error| err(Errc::Internal, format!("omp shell task failed: {error}")))?
     }
 
     async fn subagent_transcript(&self, id: &str) -> Result<SubagentTranscript> {
@@ -1630,33 +1586,7 @@ impl HarnessSession for OmpSession {
 
     async fn rewind_in_place(&self, binding: &RewindBinding, source: &Dom, user_index: usize, text: &str, record: &RewindRecorder) -> RewindOutcome {
         let _change = self.changes.lock().await;
-        if !binding.matches_session(source, &self.session_id) {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The rewind belongs to a different session or operation"));
-        }
-        match self.state() {
-            SessionState::Idle => {}
-            SessionState::Closed => return RewindOutcome::Unchanged(self.shared.closed()),
-            _ => return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "Wait for the omp turn to finish before rewinding")),
-        }
-        if self.shared.prompt_delivery.locked().is_some() {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::Busy, "Wait for omp to acknowledge the previous prompt before rewinding"));
-        }
-        let Some(selected) = source.get(binding.target).filter(|node| node.is_user_message()) else {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::NotFound, "The selected prompt is absent from the source session"));
-        };
-        if selected.text != text {
-            return RewindOutcome::Unchanged(omgui_util_api::error::err(Errc::InvalidArgument, "The selected prompt no longer matches the rewind draft"));
-        }
-        let entry = match native::message_entry_id(selected) {
-            Ok(entry) => entry,
-            Err(error) => return RewindOutcome::Unchanged(error),
-        };
-        let files = match DraftAttachments::from_message(selected) {
-            Ok(files) => files.files,
-            Err(error) => return RewindOutcome::Unchanged(error),
-        };
-        let message = prompt_message(Prompt::model_text_from_message(selected), &files);
-        let (entry_id, before) = match self.rewind_entry(entry.as_deref(), user_index, &message).await {
+        let (entry_id, before) = match self.rewind_entry(binding, source, user_index, text).await {
             Ok(entry) => entry,
             Err(error) => return RewindOutcome::Unchanged(error),
         };
@@ -1665,28 +1595,22 @@ impl HarnessSession for OmpSession {
             Err(NavigationError::Unchanged(error)) => return RewindOutcome::Unchanged(error),
             Err(NavigationError::Unknown(error)) => return self.unknown_rewind(error),
         };
-        let mut root_attrs = vec![(X_REWIND_ENTRY.to_owned(), Some(entry_id))];
-        let rows = match branch_todos(&after) {
-            Ok(rows) => rows,
-            Err(error) => return self.unknown_rewind(error),
-        };
-        if !todo::matches_projection(source, &rows) {
-            let encoded = match serde_json::to_string(&rows) {
-                Ok(encoded) => encoded,
-                Err(error) => return self.unknown_rewind(error.into()),
-            };
-            root_attrs.push((OMP_REWIND_TODOS_ATTR.to_owned(), Some(encoded)));
+        let recorded = branch_todos(&after).and_then(|rows| {
+            let mut root_attrs = vec![(X_REWIND_ENTRY.to_owned(), Some(entry_id))];
+            if !todo::matches_projection(source, &rows) {
+                root_attrs.push((OMP_REWIND_TODOS_ATTR.to_owned(), Some(serde_json::to_string(&rows)?)));
+            }
+            let receipt = RewindReceipt { binding: binding.clone(), editor_text: text.to_owned(), root_attrs };
+            record(&receipt)?;
+            Ok(receipt)
+        });
+        match recorded {
+            Ok(receipt) => {
+                self.shared.mapper.locked().reset_after_rewind();
+                RewindOutcome::Confirmed(receipt)
+            }
+            Err(error) => self.unknown_rewind(error),
         }
-        let receipt = RewindReceipt {
-            binding: binding.clone(),
-            editor_text: text.to_owned(),
-            root_attrs,
-        };
-        if let Err(error) = record(&receipt) {
-            return self.unknown_rewind(error);
-        }
-        self.shared.mapper.locked().reset_after_rewind();
-        RewindOutcome::Confirmed(receipt)
     }
 
     fn rewind_applied(&self, dom: &Dom) {
@@ -1698,8 +1622,8 @@ impl HarnessSession for OmpSession {
     }
 
     async fn goal(&self, op: GoalOp) -> Result<Option<GoalInfo>> {
-        let res: Json = self.request(Command::Goal { op }).await?;
-        res.get("goal").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose().map_err(|e| omgui_util_api::error::err(Errc::Protocol, e.to_string()))
+        let mut res: Json = self.request(Command::Goal { op }).await?;
+        res.get_mut("goal").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.take())).transpose().map_err(|e| err(Errc::Protocol, e.to_string()))
     }
 
     async fn handoff(&self, instructions: Option<String>) -> Result<()> {
@@ -1708,7 +1632,7 @@ impl HarnessSession for OmpSession {
 
     async fn export_html(&self, output_path: Option<String>) -> Result<String> {
         let res: Json = self.request(Command::ExportHtml { output_path }).await?;
-        res.get("path").and_then(Json::as_str).map(str::to_owned).ok_or_else(|| omgui_util_api::error::err(Errc::Protocol, "export_html missing path"))
+        res.get("path").and_then(Json::as_str).map(str::to_owned).ok_or_else(|| err(Errc::Protocol, "export_html missing path"))
     }
 
     fn supports_live_voice(&self) -> bool {
@@ -1720,8 +1644,7 @@ impl HarnessSession for OmpSession {
     }
 
     fn audio_request(&self, command: AudioCommand) -> Result<AudioRequest> {
-        self.open()?;
-        audio::request(&self.client, self.live_voice, command)
+        audio::request(self.open()?, self.live_voice, command)
     }
 
     async fn dictation_start(&self, capture_id: String) -> Result<()> {
@@ -1761,7 +1684,7 @@ impl HarnessSession for OmpSession {
         let Some(running) = reader.as_mut() else { return Ok(()) };
         let result = running.await;
         *reader = None;
-        result.map_err(|error| omgui_util_api::error::err(Errc::Internal, format!("omp event reader failed: {error}")))?
+        result.map_err(|error| err(Errc::Internal, format!("omp event reader failed: {error}")))?
     }
 }
 
