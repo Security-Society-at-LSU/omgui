@@ -7,6 +7,7 @@ import type {ProjectsApi} from '../../features/projects/shared/api';
 import type {NotesApi} from '../../features/notes/shared/api';
 import {useDomainResource} from '../../ui/useDomainResource';
 import {rendererClient} from '../../ui/client';
+import {createPinStore} from './pins';
 import {WorkspaceManager, type WorkspaceTarget} from './WorkspaceManager';
 import {SessionTile, type SessionTab} from './SessionTile';
 import {TerminalTile} from './TerminalTile';
@@ -31,7 +32,6 @@ import {
 } from '../../features/session-activity/renderer/wiring';
 import {ConversationTile, ConversationTilesProvider, type ActivityChatJump, provideChat} from '../../features/chat/renderer/wiring';
 import {InputIcon} from '../../ui/InputIcons';
-import type {SessionActionResult} from '../../features/composer/renderer/api';
 import {
   Composer, ComposerContext, Elapsed, NewSessionControls, PendingMessage, changeDraftText, type Draft, useSessionRevision, createSessionOperations, emptyDraft, useDraftLaunch, provideComposer, useConversationStatus, useOutgoing, imageColor, imageTokens,
 } from '../../features/composer/renderer/wiring';
@@ -274,13 +274,6 @@ function shortcutList(entries: readonly {id: string; label: string; keys: KeyCho
   </List>;
 }
 
-function withPin(current: Set<string> | null, name: string, pinned: boolean) {
-  const next = new Set(current);
-  if (pinned) next.add(name);
-  else next.delete(name);
-  return next;
-}
-
 function useRevision() {
   return useReducer((value: number) => value + 1, 0);
 }
@@ -346,35 +339,11 @@ function WorkspaceContent() {
   const id = selectedId ?? null;
   const {drafts, send, invalidate, control} = operations;
   const revision = useSessionRevision(id, operations);
-  const [pins, setPins] = useState<Set<string> | null>(null);
-  const [projectPins, setProjectPins] = useState<Set<string> | null>(null);
-  const [pinError, setPinError] = useState<string | null>(null);
-  const {value: projectNames = emptyProjects, error: projectListError, reload: loadProjects} = useDomainResource(listProjects);
-  const loadPins = useCallback(async () => {
-    try {
-      const [sessions, projects] = await Promise.all([client().listSessionPins(), client().listProjectPins()]);
-      setPins(new Set(sessions));
-      setProjectPins(new Set(projects));
-      setPinError(null);
-    } catch {
-      setPinError('Could not load pins.');
-    }
-  }, []);
+  const [pinStore] = useState(() => createPinStore(client()));
+  const {loadPins, changePin, removeSessionPin} = pinStore;
+  const {pins, projectPins, pinError} = useSyncExternalStore(pinStore.subscribe, pinStore.getSnapshot);
   useEffect(() => { void loadPins(); }, [loadPins]);
-  const changePin = useCallback(async (kind: 'session' | 'project', name: string, pinned: boolean): Promise<SessionActionResult> => {
-    try {
-      if (kind === 'session') await client().setSessionPinned(name, pinned);
-      else await client().setProjectPinned(name, pinned);
-      const update = kind === 'session' ? setPins : setProjectPins;
-      update(current => withPin(current, name, pinned));
-      setPinError(null);
-      return true;
-    } catch {
-      const message = `Could not ${pinned ? 'pin' : 'unpin'} the ${kind}.`;
-      setPinError(message);
-      return message;
-    }
-  }, []);
+  const {value: projectNames = emptyProjects, error: projectListError, reload: loadProjects} = useDomainResource(listProjects);
   const [activityChatJump, setActivityChatJump] = useState<ActivityChatJump>();
   const {value: folder, error: folderError, reload: reloadFolder, setValue: setFolder} =
     useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
@@ -630,14 +599,14 @@ function WorkspaceContent() {
     if (kind === 'delete') {
       catalog.remove(session);
       operations.clear(session);
-      setPins(current => current?.has(session) ? withPin(current, session, false) : current);
+      removeSessionPin(session);
       sessionRemoved(session);
     } else {
       invalidateHistory();
     }
     if (kind !== 'rename') loadProjects();
     refreshProjects();
-  }, [catalog, operations, sessionRemoved, invalidateHistory, loadProjects, refreshProjects]);
+  }, [catalog, operations, removeSessionPin, sessionRemoved, invalidateHistory, loadProjects, refreshProjects]);
 
   const openRules = useCallback(() => {
     changePage({name: 'Configs', rules: {harness, project: selectedProject, remote}});

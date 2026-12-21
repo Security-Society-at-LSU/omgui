@@ -9,6 +9,7 @@
     "app/host/rendererRequests.test.ts",
     "app/host/startup-diagnostic.test.ts",
     "app/host/window-placement.test.ts",
+    "app/renderer/pins.test.ts",
     "app/web/connection.test.ts",
     "features/accounts/host/accounts.test.ts",
     "features/accounts/renderer/accountsModel.test.ts",
