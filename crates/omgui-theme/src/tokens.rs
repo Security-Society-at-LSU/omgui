@@ -208,6 +208,16 @@ pub struct TokenSet {
     pub chat: ChatSpec,
 }
 
+pub(super) enum Setting<'a> {
+    Number(f32),
+    Spacing(f32),
+    Integer(u64),
+    Flag(bool),
+    Text(String),
+    Color(Paint),
+    Stops(&'a [(Paint, f32)]),
+}
+
 const LINE_RANGE: std::ops::RangeInclusive<f32> = 0.8..=3.0;
 
 impl TokenSet {
@@ -367,22 +377,15 @@ impl TokenSet {
     fn style_path<'a>(&self, path: &'a str) -> Option<(StyleKey, StyleState, &'a str)> {
         let (component, tail) = path.split_once('.')?;
         let (part_or_state, tail) = tail.split_once('.')?;
-        let (key, state, field) = if let Some(state) = StyleState::parse(part_or_state) {
-            let mut candidates = self.styles.keys().filter(|k| k.component == component);
-            let key = if let Some(key) = candidates.clone().find(|k| k.part == "field") {
-                key
-            } else {
-                let first = candidates.next()?;
-                if candidates.next().is_some() { return None }
-                first
-            };
-            (*key, state, tail)
-        } else {
-            let (state, field) = tail.split_once('.')?;
-            let key = self.styles.keys().find(|k| k.component == component && k.part == part_or_state)?;
-            (*key, StyleState::parse(state)?, field)
-        };
-        Some((key, state, field))
+        let mut candidates = self.styles.keys().filter(|k| k.component == component).peekable();
+        if let Some(state) = StyleState::parse(part_or_state) {
+            let first = candidates.next()?;
+            let key = if first.part == "field" || candidates.peek().is_none() { first } else { candidates.find(|k| k.part == "field")? };
+            return Some((*key, state, tail));
+        }
+        let (state, field) = tail.split_once('.')?;
+        let key = candidates.find(|k| k.part == part_or_state)?;
+        Some((*key, StyleState::parse(state)?, field))
     }
 
     fn apply_style(&mut self, path: &str, v: &TokenValue) -> Option<()> {
@@ -572,11 +575,11 @@ impl TokenSet {
         let bad = |why: &str| bad_value(key, why);
         let finite = || numeric(v).filter(|n| n.is_finite()).ok_or_else(|| bad("expected a number"));
         let paint = || self.paint_from(v).ok_or_else(|| bad("expected a colour"));
-        let positive = || {
+        let checked = |accept: fn(f32) -> bool, why: &str| {
             let n = finite()?;
-            if n <= 0.0 { return Err(bad("must be greater than 0")); }
-            Ok(n)
+            accept(n).then_some(n).ok_or_else(|| bad(why))
         };
+        let positive = || checked(|n| n > 0.0, "must be greater than 0");
         match part {
             "image" => {
                 let rel = v.as_str().ok_or_else(|| bad("expected a path string"))?;
@@ -586,19 +589,11 @@ impl TokenSet {
                 .ok_or_else(|| bad("expected cover, contain, fill, tile or center"))?,
             "align" => self.ground_mut().align = v.as_str().and_then(GroundAlign::parse)
                 .ok_or_else(|| bad("expected an alignment such as center or top-left"))?,
-            "opacity" => {
-                let n = finite()?;
-                if !(0.0..=1.0).contains(&n) { return Err(bad("must be within [0.0, 1.0]")); }
-                self.ground_mut().opacity = n;
-            }
+            "opacity" => self.ground_mut().opacity = checked(|n| (0.0..=1.0).contains(&n), "must be within [0.0, 1.0]")?,
             "tint" => self.ground_mut().tint = Some(paint()?),
             "attach" => self.ground_mut().attach = v.as_str().and_then(GroundAttach::parse)
                 .ok_or_else(|| bad("expected window or tile"))?,
-            "min_contrast" => {
-                let n = finite()?;
-                if n < 0.0 { return Err(bad("must be at least 0")); }
-                self.ground_mut().min_contrast = n;
-            }
+            "min_contrast" => self.ground_mut().min_contrast = checked(|n| n >= 0.0, "must be at least 0")?,
             "gradient.angle" => self.gradient_mut().angle = finite()?,
             "gradient.stops" => self.gradient_mut().stops = self.gradient_stops(v).map_err(bad)?,
             "pattern.kind" => self.pattern_mut().kind = v.as_str().and_then(PatternKind::parse)
@@ -656,6 +651,54 @@ impl TokenSet {
         Ok(stops)
     }
 
+    pub(super) fn settings(&self, mut add: impl FnMut(&str, &str, Setting<'_>)) {
+        use Setting::*;
+        let chrome = |p| match p {
+            ChromePaint::System => Text("system".into()),
+            ChromePaint::Paint(p) => Color(p),
+        };
+        add("line", "height", Number(self.line_height));
+        add("scale", "text", Number(self.text_scale));
+        add("scale", "space", Number(self.space_scale));
+        add("window", "opacity", Number(self.window.opacity));
+        add("window", "backdrop", Text(self.window.backdrop.as_str().into()));
+        add("window.caption", "bg", chrome(self.window.caption_bg));
+        add("window.caption", "fg", chrome(self.window.caption_fg));
+        add("window", "border", chrome(self.window.border));
+        add("window", "plain", Flag(self.window.plain));
+        add("window", "glass", Flag(self.window.glass));
+        if let Some(g) = &self.ground {
+            if let Some(file) = g.image.as_ref().and_then(|image| image.file_name()) {
+                add("window.ground", "image", Text(format!("images/{}", file.to_string_lossy())));
+            }
+            add("window.ground", "fit", Text(g.fit.as_str().into()));
+            add("window.ground", "align", Text(g.align.as_str().into()));
+            add("window.ground", "opacity", Number(g.opacity));
+            if let Some(tint) = g.tint { add("window.ground", "tint", Color(tint)); }
+            add("window.ground", "attach", Text(g.attach.as_str().into()));
+            if let Some(gradient) = &g.gradient {
+                add("window.ground.gradient", "angle", Number(gradient.angle));
+                add("window.ground.gradient", "stops", Stops(&gradient.stops));
+            }
+            if let Some(pattern) = &g.pattern {
+                add("window.ground.pattern", "kind", Text(pattern.kind.as_str().into()));
+                add("window.ground.pattern", "color", Color(pattern.color));
+                add("window.ground.pattern", "spacing", Spacing(pattern.spacing));
+                add("window.ground.pattern", "size", Number(pattern.size));
+                add("window.ground.pattern", "seed", Integer(pattern.seed));
+            }
+            add("window.ground", "min_contrast", Number(g.min_contrast));
+        }
+        if let Some(stroke) = self.icon.stroke { add("icon", "stroke", Number(stroke)); }
+        add("icon", "scale", Number(self.icon.scale));
+        if self.icon.dir.is_some() { add("icon", "set", Text("custom".into())); }
+        add("motion", "shimmer.cycle", Integer(self.motion.shimmer_cycle_ms.into()));
+        add("motion", "shimmer.band", Number(self.motion.shimmer_band));
+        add("motion", "spinner.turns", Number(self.motion.spinner_turns));
+        add("motion", "frame", Integer(self.motion.frame_ms.into()));
+        add("chat", "thought_stream", Text(self.chat.thought_stream.as_str().into()));
+    }
+
     pub fn export_table(&self) -> toml::Table {
         fn section<R: Copy>(all: &[R], name: impl Fn(R) -> &'static str, value: impl Fn(R) -> toml::Value) -> toml::Table {
             all.iter().map(|&r| (name(r).to_owned(), value(r))).collect()
@@ -667,63 +710,20 @@ impl TokenSet {
         out.insert("radius".into(), section(RadiusRole::ALL, RadiusRole::as_str, |r| number(self.radius(r))).into());
         out.insert("alpha".into(), section(AlphaRole::ALL, AlphaRole::as_str, |r| number(self.alpha(r))).into());
         out.insert("layout".into(), section(LayoutRole::ALL, LayoutRole::as_str, |r| number(self.layout(r))).into());
-        let mut line = section(LineRole::ALL, LineRole::as_str, |r| number(self.line(r)));
-        line.insert("height".into(), number(self.line_height));
-        out.insert("line".into(), toml::Value::Table(line));
-        let scale = subtable(&mut out, "scale");
-        scale.insert("text".into(), number(self.text_scale));
-        scale.insert("space".into(), number(self.space_scale));
+        out.insert("line".into(), section(LineRole::ALL, LineRole::as_str, |r| number(self.line(r))).into());
         out.insert("font".into(), section(TextRole::ALL, TextRole::as_str, |r| export_font(self.font(r))).into());
-        let window = subtable(&mut out, "window");
-        window.insert("opacity".into(), number(self.window.opacity));
-        window.insert("backdrop".into(), self.window.backdrop.as_str().into());
-        let chrome = |p: ChromePaint| match p {
-            ChromePaint::System => "system".into(),
-            ChromePaint::Paint(p) => paint_value(p),
-        };
-        let caption = subtable(window, "caption");
-        caption.insert("bg".into(), chrome(self.window.caption_bg));
-        caption.insert("fg".into(), chrome(self.window.caption_fg));
-        window.insert("border".into(), chrome(self.window.border));
-        window.insert("plain".into(), self.window.plain.into());
-        window.insert("glass".into(), self.window.glass.into());
-        if let Some(g) = &self.ground {
-            let ground = subtable(window, "ground");
-            if let Some(file) = g.image.as_ref().and_then(|image| image.file_name()) {
-                ground.insert("image".into(), toml::Value::String(format!("images/{}", file.to_string_lossy())));
-            }
-            ground.insert("fit".into(), g.fit.as_str().into());
-            ground.insert("align".into(), g.align.as_str().into());
-            ground.insert("opacity".into(), number(g.opacity));
-            if let Some(tint) = &g.tint { ground.insert("tint".into(), paint_value(*tint)); }
-            ground.insert("attach".into(), g.attach.as_str().into());
-            if let Some(grad) = &g.gradient {
-                let gradient = subtable(ground, "gradient");
-                gradient.insert("angle".into(), number(grad.angle));
-                let stops: Vec<toml::Value> = grad.stops.iter().map(|(p, o)| toml::Value::Array(vec![paint_value(*p), number(*o)])).collect();
-                gradient.insert("stops".into(), toml::Value::Array(stops));
-            }
-            if let Some(pat) = &g.pattern {
-                let pattern = subtable(ground, "pattern");
-                pattern.insert("kind".into(), pat.kind.as_str().into());
-                pattern.insert("color".into(), paint_value(pat.color));
-                pattern.insert("spacing".into(), number(pat.spacing));
-                pattern.insert("size".into(), number(pat.size));
-                pattern.insert("seed".into(), toml::Value::Integer(pat.seed as i64));
-            }
-            ground.insert("min_contrast".into(), number(g.min_contrast));
-        }
-        let icon = subtable(&mut out, "icon");
-        if let Some(stroke) = self.icon.stroke { icon.insert("stroke".into(), number(stroke)); }
-        icon.insert("scale".into(), number(self.icon.scale));
-        if self.icon.dir.is_some() { icon.insert("set".into(), "custom".into()); }
-        let motion = subtable(&mut out, "motion");
-        motion.insert("shimmer.cycle".into(), toml::Value::Integer(self.motion.shimmer_cycle_ms as i64));
-        motion.insert("shimmer.band".into(), number(self.motion.shimmer_band));
-        motion.insert("spinner.turns".into(), number(self.motion.spinner_turns));
-        motion.insert("frame".into(), toml::Value::Integer(self.motion.frame_ms as i64));
-        let chat = subtable(&mut out, "chat");
-        chat.insert("thought_stream".into(), self.chat.thought_stream.as_str().into());
+        self.settings(|section, name, value| {
+            use Setting::*;
+            let table = section.split('.').fold(&mut out, subtable);
+            table.insert(name.into(), match value {
+                Number(n) | Spacing(n) => number(n),
+                Integer(n) => toml::Value::Integer(n as i64),
+                Flag(b) => b.into(),
+                Text(s) => s.into(),
+                Color(p) => paint_value(p),
+                Stops(stops) => toml::Value::Array(stops.iter().map(|&(p, at)| toml::Value::Array(vec![paint_value(p), number(at)])).collect()),
+            });
+        });
         out.insert("style".into(), toml::Value::Table(self.export_styles(None)));
         out
     }
@@ -825,8 +825,8 @@ fn color_array(values: &[toml::Value]) -> Option<Color> {
 }
 
 fn subtable<'a>(table: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
-    let entry = table.entry(key.to_owned()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    entry.as_table_mut().expect("theme section is a table")
+    if !table.contains_key(key) { table.insert(key.into(), toml::Value::Table(toml::Table::new())); }
+    table.get_mut(key).and_then(toml::Value::as_table_mut).expect("theme section is a table")
 }
 
 fn export_spec(spec: &StyleSpec, inherited: Option<&StyleSpec>) -> toml::Table {
@@ -898,7 +898,7 @@ fn font_entry<'a>(ui: &mut FontPatch<'a>, fonts: &mut [FontPatch<'a>; TextRole::
     match field {
         "family" => {
             let name = text()?;
-            if name.trim().is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            if !super::valid_name(name) {
                 return Err(bad("expected a nonempty font family name of at most 256 bytes"));
             }
             patch.family = Some(name);

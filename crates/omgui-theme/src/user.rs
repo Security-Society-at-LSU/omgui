@@ -40,7 +40,7 @@ pub struct ThemeCatalog {
 impl ThemeCatalog {
     pub fn user_themes(&self) -> &[UserTheme] { &self.themes }
 
-    fn user_theme(&self, id: &str) -> Option<&UserTheme> {
+    pub(super) fn user_theme(&self, id: &str) -> Option<&UserTheme> {
         self.themes.binary_search_by(|t| t.id.as_str().cmp(id)).ok().map(|i| &self.themes[i])
     }
 
@@ -108,9 +108,9 @@ pub fn themes_stamp(dir: &Path) -> Option<SystemTime> {
     Some(stamp)
 }
 
-fn builtin(id: &str) -> bool { THEMES.iter().any(|(name, ..)| *name == id) }
+pub(super) fn builtin(id: &str) -> bool { THEMES.iter().any(|(name, ..)| *name == id) }
 
-fn valid_id(id: &str) -> bool { id.len() <= 128 && valid_slug(id) }
+pub(super) fn valid_id(id: &str) -> bool { id.len() <= 128 && valid_slug(id) }
 
 pub fn local_metadata(path: &Path) -> io::Result<fs::Metadata> {
     reject_links(fs::symlink_metadata(path)?)
@@ -258,7 +258,7 @@ fn load_theme(id: &str, path: &Path, folder: Option<&Path>, notices: &mut Vec<St
     };
     let folder = folder.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned()));
     let name = match table.remove("name") {
-        Some(toml::Value::String(name)) if !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) => name,
+        Some(toml::Value::String(name)) if super::valid_name(&name) => name,
         Some(_) => { notices.push(format!("theme `{id}` has an invalid display name; using its id")); id.to_owned() }
         None => id.to_owned(),
     };

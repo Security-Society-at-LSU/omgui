@@ -22,6 +22,10 @@ pub type Appearance = omgui_settings_api::theme::Appearance<toml::Table>;
 use omgui_util_api::error::{Errc, Error};
 use std::sync::Arc;
 
+fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
 pub const DEFAULT_FONT: model::Font = model::Font::with_name("Figtree");
 pub const DEFAULT_LINE_HEIGHT: f32 = astryx::LINE_HEIGHT;
 

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use omgui_util_api::error::{Context, Errc, Result, fail};
 use crate::Appearance;
-use omgui_settings_api::theme::{ColorScheme, DEFAULT_PROFILE, ThemeCodec, ThemeConfig, ThemeRef, valid_slug};
+use crate::user::{builtin, valid_id};
+use omgui_settings_api::theme::{ColorScheme, DEFAULT_PROFILE, ThemeCodec, ThemeConfig, ThemeRef};
 
 type Config = ThemeConfig<toml::Table>;
 use crate::{THEMES, ThemeCatalog, Variant, local_metadata, read_local, wire};
@@ -70,7 +71,7 @@ struct ProfileSource<'a, C: ThemeCodec<toml::Table>> {
 
 impl<'a, C: ThemeCodec<toml::Table>> ProfileSource<'a, C> {
     fn read(data: &Path, codec: &'a C, config: &Config) -> io::Result<Self> {
-        if !valid_slug(&config.profile) || config.profile.len() > 128 {
+        if !valid_id(&config.profile) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid active profile id"));
         }
         let root = data.join("profiles");
@@ -245,13 +246,12 @@ fn checked_value(key: &str, input: &str) -> Result<Value> {
 }
 
 fn validate_id(id: &str) -> Result<()> {
-    if id.len() <= 128 && valid_slug(id) && !THEMES.iter().any(|&(builtin, ..)| builtin == id) { Ok(()) }
-    else { fail(Errc::InvalidArgument, "Invalid user theme ID") }
+    Errc::InvalidArgument.reject_if(!valid_id(id) || builtin(id), "Invalid user theme ID")
 }
 
 fn validate_name(name: &str) -> Result<&str> {
     let name = name.trim();
-    if !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control) { Ok(name) }
+    if crate::valid_name(name) { Ok(name) }
     else { fail(Errc::InvalidArgument, "A theme name must be nonempty and at most 256 bytes") }
 }
 
@@ -315,10 +315,7 @@ impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {
         let dir = self.data.join("themes");
         match command {
             ThemeCommand::Select { id } => {
-                if !THEMES.iter().any(|&(builtin, ..)| builtin == id)
-                    && !ThemeCatalog::scan(&dir).0.user_themes().iter().any(|t| t.id == id) {
-                    return fail(Errc::InvalidArgument, "Unknown theme");
-                }
+                Errc::InvalidArgument.reject_if(!builtin(&id) && ThemeCatalog::scan(&dir).0.user_theme(&id).is_none(), "Unknown theme")?;
                 appearance.theme = ThemeRef(id);
                 if appearance.theme.as_str() == ThemeRef::SYSTEM && config.color_scheme.is_some() && let Some(original) = raw.as_deref() {
                     clear_legacy_color_scheme(&path, original)?;

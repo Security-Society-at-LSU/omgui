@@ -54,9 +54,11 @@ fn import_theme(store: &ProfileStore, archive: &Path, expected: &str) -> String 
 }
 
 #[track_caller]
-fn export_clean(store: &ProfileStore, slug: &str, path: &Path) {
-    let notices = store.export(slug, path).unwrap();
+fn export_clean(dir: &tempfile::TempDir, store: &ProfileStore, slug: &str, name: &str) -> PathBuf {
+    let path = dir.path().join(format!("{name}.omgui-profile"));
+    let notices = store.export(slug, &path).unwrap();
     assert!(notices.is_empty(), "{notices:?}");
+    path
 }
 
 type Assets<'a> = &'a [(&'a str, &'a [u8])];
@@ -143,9 +145,8 @@ fn export_import_round_trips_profile_fonts_without_unreferenced_scripts() {
     write_asset(dir.join("fonts/sub/heading.otf"), b"heading-bytes");
     write_asset(themes_dir(&tmp_a).join("nord.toml"), b"theme = \"nord\"");
 
-    let zip_path = tmp_a.path().join("portable.omgui-profile");
-    fs::write(&zip_path, b"old garbage").unwrap();
-    export_clean(&store_a, &slug, &zip_path);
+    fs::write(tmp_a.path().join("portable.omgui-profile"), b"old garbage").unwrap();
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "portable");
 
     let (tmp_b, store_b) = store();
     let imported_slug = import_clean(&store_b, &zip_path);
@@ -280,8 +281,7 @@ fn export_charges_only_written_entries_across_the_profile_and_theme() {
     for n in 1..=497 {
         fs::write(fonts.join(format!("{n:03}.ttf")), []).unwrap();
     }
-    folder_theme(&tmp, "nord", b"name='Nord'", &[("tail.ttf", b"font")]);
-    let theme = themes_dir(&tmp).join("nord");
+    let theme = folder_theme(&tmp, "nord", b"name='Nord'", &[("tail.ttf", b"font")]);
     for name in ["images", "icons"] {
         write_asset(theme.join(name).join("last.png"), b"last");
     }
@@ -388,13 +388,14 @@ fn export_snapshot_archives_the_live_profile() {
     assert_eq!(store_b.load(&slug2).unwrap(), Profile { origin: Origin::Imported, ..live });
 }
 
-fn folder_theme(tmp: &tempfile::TempDir, id: &str, toml: &[u8], fonts: Assets<'_>) {
+fn folder_theme(tmp: &tempfile::TempDir, id: &str, toml: &[u8], fonts: Assets<'_>) -> PathBuf {
     let folder = themes_dir(tmp).join(id);
     fs::create_dir_all(folder.join("fonts")).unwrap();
     fs::write(folder.join("theme.toml"), toml).unwrap();
     for (name, bytes) in fonts {
         fs::write(folder.join("fonts").join(name), bytes).unwrap();
     }
+    folder
 }
 
 fn archive_names(path: &Path) -> Vec<String> {
@@ -410,8 +411,7 @@ fn folder_theme_with_fonts_round_trips() {
     let theme = b"name = \"Nord\"\nbase = \"dark\"\n";
     folder_theme(&tmp_a, "nord", theme, &[("Nord.TTF", b"nord-font"), ("readme.txt", b"not a font")]);
 
-    let zip_path = tmp_a.path().join("folder.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "folder");
     assert_eq!(archive_names(&zip_path), ["fonts/Nord.TTF", "profile.toml", "themes/nord.toml"]);
 
     let (tmp_b, store_b) = store();
@@ -436,7 +436,8 @@ fn folder_theme_font_clashes_rename_the_theme_font() {
     let notices = store_a.export(&slug, &zip_path).unwrap();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("mine.ttf") && notices[0].contains("nord") && notices[0].contains("mine-2.ttf"), "{notices:?}");
-    assert_eq!(archive_names(&zip_path), ["fonts/extra.ttc", "fonts/mine-2.ttf", "fonts/mine.ttf", "fonts/same.otf", "profile.toml", "themes/nord.toml"]);
+    let expected = ["fonts/extra.ttc", "fonts/mine-2.ttf", "fonts/mine.ttf", "fonts/same.otf", "profile.toml", "themes/nord.toml"];
+    assert_eq!(archive_names(&zip_path), expected);
 
     let (tmp_b, store_b) = store();
     let slug2 = import_clean(&store_b, &zip_path);
@@ -446,9 +447,8 @@ fn folder_theme_font_clashes_rename_the_theme_font() {
     assert_eq!(fs::read(imported.join("same.otf")).unwrap(), b"shared-font");
     assert_eq!(fs::read(imported.join("extra.ttc")).unwrap(), b"extra-font");
 
-    let re_zip = tmp_b.path().join("clash-re.omgui-profile");
-    export_clean(&store_b, &slug2, &re_zip);
-    assert_eq!(archive_names(&re_zip), ["fonts/extra.ttc", "fonts/mine-2.ttf", "fonts/mine.ttf", "fonts/same.otf", "profile.toml", "themes/nord.toml"]);
+    let re_zip = export_clean(&tmp_b, &store_b, &slug2, "clash-re");
+    assert_eq!(archive_names(&re_zip), expected);
 }
 
 #[test]
@@ -472,8 +472,7 @@ fn folder_theme_import_respects_an_installed_folder_theme() {
     let (tmp_a, store_a, slug) = themed_store("FolderDest");
     let theme = b"name = \"Nord\"\nbase = \"dark\"\n";
     folder_theme(&tmp_a, "nord", theme, &[]);
-    let zip_path = tmp_a.path().join("folderdest.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "folderdest");
 
     let (tmp_b, store_b) = store();
     folder_theme(&tmp_b, "nord", b"folder kept = true\nbase = \"dark\"\n", &[("local.ttf", b"local-font")]);
@@ -488,12 +487,11 @@ fn flat_theme_file_exports_as_before_and_wins_over_a_folder() {
     let (tmp_a, store_a, slug) = themed_store("Flat");
     write_asset(themes_dir(&tmp_a).join("nord.toml"), b"flat = true");
 
-    let zip_path = tmp_a.path().join("flat.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "flat");
     assert_eq!(archive_names(&zip_path), ["profile.toml", "themes/nord.toml"]);
 
     folder_theme(&tmp_a, "nord", b"folder = true", &[("nord.ttf", b"font")]);
-    export_clean(&store_a, &slug, &zip_path);
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "flat");
     assert_eq!(archive_names(&zip_path), ["profile.toml", "themes/nord.toml"]);
 
     let (tmp_b, store_b) = store();
@@ -508,8 +506,7 @@ fn builtin_themes_are_never_exported_or_imported() {
         let p = Profile { name: "Builtin".into(), ..profile_with_theme(id) };
         let (tmp_a, store_a, slug) = store_with("Builtin", &p);
         write_asset(themes_dir(&tmp_a).join(format!("{id}.toml")), b"shadow");
-        let zip_path = tmp_a.path().join("builtin.omgui-profile");
-        export_clean(&store_a, &slug, &zip_path);
+        let zip_path = export_clean(&tmp_a, &store_a, &slug, "builtin");
 
         let (tmp_b, store_b) = store();
         import_theme(&store_b, &zip_path, id);
@@ -528,8 +525,7 @@ fn builtin_themes_are_never_exported_or_imported() {
 fn folder_theme_with_images_and_icons_round_trips() {
     let (tmp_a, store_a, slug) = themed_store("Media");
     let theme = b"name = \"Nord\"\nbase = \"dark\"\n[window.ground]\nimage = \"images/starfield.jpg\"\n[icon]\nset = \"custom\"\n";
-    folder_theme(&tmp_a, "nord", theme, &[]);
-    let folder = themes_dir(&tmp_a).join("nord");
+    let folder = folder_theme(&tmp_a, "nord", theme, &[]);
     let media: [(&str, &[u8]); 4] = [
         ("icons/check.svg", b"<svg/>"),
         ("icons/note.txt", b"notes"),
@@ -538,8 +534,7 @@ fn folder_theme_with_images_and_icons_round_trips() {
     ];
     for (path, bytes) in media { write_asset(folder.join(path), bytes); }
 
-    let zip_path = tmp_a.path().join("media.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "media");
     let mut expected = vec!["profile.toml".to_owned()];
     expected.extend(media.map(|(path, _)| format!("themes/nord/{path}")));
     expected.push("themes/nord/theme.toml".into());
@@ -553,8 +548,7 @@ fn folder_theme_with_images_and_icons_round_trips() {
         assert_eq!(fs::read(installed.join(path)).unwrap(), bytes, "{path}");
     }
 
-    let re_zip = tmp_b.path().join("media-re.omgui-profile");
-    export_clean(&store_b, &slug2, &re_zip);
+    let re_zip = export_clean(&tmp_b, &store_b, &slug2, "media-re");
     assert_eq!(archive_names(&re_zip), expected);
 }
 
@@ -562,17 +556,16 @@ const PARENT: &[u8] = b"name = \"Base Dark\"\nbase = \"dark\"\n[window.ground]\n
 const CHILD: &[u8] = b"name = \"Nord\"\nextends = \"base-dark\"\n[icon]\nset = \"custom\"\n";
 
 fn install_parent(dir: &tempfile::TempDir) {
-    folder_theme(dir, "base-dark", PARENT, &[]);
-    write_asset(themes_dir(dir).join("base-dark/images/base.png"), b"base-img");
+    let folder = folder_theme(dir, "base-dark", PARENT, &[]);
+    write_asset(folder.join("images/base.png"), b"base-img");
 }
 
 fn export_chain(name: &str, file: &str) -> (tempfile::TempDir, PathBuf) {
     let (dir, store, slug) = themed_store(name);
     install_parent(&dir);
-    folder_theme(&dir, "nord", CHILD, &[]);
-    write_asset(themes_dir(&dir).join("nord/icons/check.svg"), b"<svg/>");
-    let archive = dir.path().join(format!("{file}.omgui-profile"));
-    export_clean(&store, &slug, &archive);
+    let folder = folder_theme(&dir, "nord", CHILD, &[]);
+    write_asset(folder.join("icons/check.svg"), b"<svg/>");
+    let archive = export_clean(&dir, &store, &slug, file);
     (dir, archive)
 }
 
@@ -608,8 +601,8 @@ fn folder_theme_chain_collision_suffixes_and_rewrites() {
 
     let (tmp_b, store_b) = store();
     folder_theme(&tmp_b, "nord", b"name = \"Other Nord\"\nbase = \"dark\"\n", &[]);
-    folder_theme(&tmp_b, "base-dark", b"name = \"Other Base\"\nbase = \"dark\"\n", &[]);
-    fs::write(themes_dir(&tmp_b).join("base-dark/other.png"), b"other").unwrap();
+    let folder = folder_theme(&tmp_b, "base-dark", b"name = \"Other Base\"\nbase = \"dark\"\n", &[]);
+    fs::write(folder.join("other.png"), b"other").unwrap();
 
     import_theme(&store_b, &zip_path, "nord-portable");
     let themes = themes_dir(&tmp_b);
@@ -621,7 +614,6 @@ fn folder_theme_chain_collision_suffixes_and_rewrites() {
 #[test]
 fn theme_collision_retargets_only_the_parsed_parent() {
     let (source, exporter, slug) = themed_store("Portable");
-    let zip = source.path().join("theme.omgui-profile");
     let themes = themes_dir(&source);
     write_asset(themes.join("base-dark.toml"), "base = 'dark'\n");
 
@@ -632,7 +624,7 @@ fn theme_collision_retargets_only_the_parsed_parent() {
     ] {
         let child = |line: &str| format!("name = 'Nord'\r\n{line} # parent\r\n[nested]\r\nextends='base-dark'");
         fs::write(themes.join("nord.toml"), child(line)).unwrap();
-        export_clean(&exporter, &slug, &zip);
+        let zip = export_clean(&source, &exporter, &slug, "theme");
 
         let (dest, importer) = store();
         let installed = themes_dir(&dest);
@@ -666,8 +658,7 @@ fn folder_theme_chain_reuses_identical_parents() {
     install_parent(&tmp_a);
     let child = b"name = \"Nord\"\nextends = \"base-dark\"\n";
     folder_theme(&tmp_a, "nord", child, &[]);
-    let zip_path = tmp_a.path().join("reuse.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let zip_path = export_clean(&tmp_a, &store_a, &slug, "reuse");
 
     let (tmp_b, store_b) = store();
     install_parent(&tmp_b);

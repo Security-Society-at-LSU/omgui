@@ -828,6 +828,18 @@ fn bad_new_values_report_each_and_skip() {
 }
 
 #[test]
+fn ground_settings_keep_base_sizes_in_exports_and_scaled_sizes_on_the_wire() {
+    let (set, wire) = dark_wire("scale.space = 1.5\nground.pattern.spacing = 12\nground.gradient.angle = 30");
+    let table = set.export_table();
+    assert_eq!(override_value(&table, "window.ground.pattern.spacing"), Some(&toml::Value::Float(12.0)));
+    assert_eq!(wire.values["window.ground.pattern.spacing"], "18");
+    assert_eq!(override_value(&table, "window.ground.gradient.stops"), Some(&toml::Value::Array(vec![])));
+    assert!(!wire.values.contains_key("window.ground.gradient.stops"));
+    assert!(override_value(&table, "icon.set").is_none());
+    assert_eq!(wire.values["icon.set"], "lucide");
+}
+
+#[test]
 fn invalid_gradient_stops_preserve_the_entire_previous_gradient() {
     let mut set = dark("ground.gradient.angle = 30\nground.gradient.stops = ['text', 'accent']");
     let before = set.ground.clone();

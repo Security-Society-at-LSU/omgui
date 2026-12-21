@@ -58,48 +58,24 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
             add(format!("font.{name}.style"), STYLES[f.style as usize].1.to_owned(), None);
             add(format!("font.{name}.stretch"), CSS_STRETCHES[f.stretch as usize].to_owned(), None);
         }
-        let mut add_value = |key: &str, value: String| add(key.to_owned(), value, None);
-        for (key, value) in [
-            ("line.height", set.line_height), ("scale.text", set.text_scale), ("scale.space", set.space_scale),
-            ("window.opacity", set.window.opacity), ("icon.scale", set.icon.scale),
-            ("motion.shimmer.band", set.motion.shimmer_band), ("motion.spinner.turns", set.motion.spinner_turns),
-        ] { add_value(key, value.to_string()); }
-        for (key, paint) in [("window.caption.bg", set.window.caption_bg), ("window.caption.fg", set.window.caption_fg), ("window.border", set.window.border)] {
-            add_value(key, set.chrome(paint).map_or_else(|| "system".to_owned(), hex_string));
-        }
-        add_value("window.backdrop", set.window.backdrop.as_str().to_owned());
-        add_value("window.plain", set.window.plain.to_string());
-        add_value("window.glass", set.window.glass.to_string());
-        add_value("chat.thought_stream", set.chat.thought_stream.as_str().to_owned());
-        add_value("icon.set", if set.icon.dir.is_some() { "custom" } else { "lucide" }.to_owned());
-        if let Some(stroke) = set.icon.stroke { add_value("icon.stroke", stroke.to_string()); }
-        add_value("motion.shimmer.cycle", set.motion.shimmer_cycle_ms.to_string());
-        add_value("motion.frame", set.motion.frame_ms.to_string());
-        if let Some(ground) = &set.ground {
-            if let Some(path) = &ground.image && let Some(name) = path.file_name() {
-                add_value("window.ground.image", format!("images/{}", name.to_string_lossy()));
-            }
-            add_value("window.ground.fit", ground.fit.as_str().to_owned());
-            add_value("window.ground.align", ground.align.as_str().to_owned());
-            add_value("window.ground.opacity", ground.opacity.to_string());
-            add_value("window.ground.min_contrast", ground.min_contrast.to_string());
-            add_value("window.ground.attach", ground.attach.as_str().to_owned());
-            if let Some(tint) = ground.tint { add_value("window.ground.tint", hex_string(set.paint(tint))); }
-            if let Some(gradient) = &ground.gradient {
-                add_value("window.ground.gradient.angle", gradient.angle.to_string());
-                if !gradient.stops.is_empty() {
-                    let stops: Vec<_> = gradient.stops.iter().map(|&(paint, at)| (hex_string(set.paint(paint)), at)).collect();
-                    add_value("window.ground.gradient.stops", serde_json::to_string(&stops).expect("validated stops"));
+        set.settings(|section, name, value| {
+            use crate::tokens::Setting::*;
+            let text = match value {
+                Number(n) => n.to_string(),
+                Spacing(n) => (n * set.space_scale).to_string(),
+                Integer(n) => n.to_string(),
+                Flag(b) => b.to_string(),
+                Text(s) => s,
+                Color(p) => hex_string(set.paint(p)),
+                Stops([]) => return,
+                Stops(stops) => {
+                    let stops: Vec<_> = stops.iter().map(|&(p, at)| (hex_string(set.paint(p)), at)).collect();
+                    serde_json::to_string(&stops).expect("validated stops")
                 }
-            }
-            if let Some(pattern) = &ground.pattern {
-                add_value("window.ground.pattern.kind", pattern.kind.as_str().to_owned());
-                add_value("window.ground.pattern.color", hex_string(set.paint(pattern.color)));
-                add_value("window.ground.pattern.spacing", (pattern.spacing * set.space_scale).to_string());
-                add_value("window.ground.pattern.size", pattern.size.to_string());
-                add_value("window.ground.pattern.seed", pattern.seed.to_string());
-            }
-        }
+            };
+            add([section, ".", name].concat(), text, None);
+        });
+        if set.icon.dir.is_none() { add("icon.set".into(), "lucide".into(), None); }
     }
     for &key in set.styles.keys() {
         for &state in StyleState::ALL {
