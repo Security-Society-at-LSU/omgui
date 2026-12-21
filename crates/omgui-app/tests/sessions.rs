@@ -53,10 +53,9 @@ fn application(id: &str) -> (TempDir, Application, SessionConfig) {
 }
 
 async fn first_request(id: &str, mode: Option<SessionMode>, text: &str, kind: DecisionKind) -> (TempDir, Application, Feed, NodeId) {
-    let (data, app, mut config) = application(id);
+    let (data, app, config) = application(id);
     let mut feed = app.subscribe();
-    config.mode = mode;
-    app.start("scripted", config).await.unwrap();
+    app.start("scripted", SessionConfig { mode, ..config }).await.unwrap();
     let decision = request(&app, id, text, kind, &mut feed).await;
     (data, app, feed, decision)
 }
@@ -197,13 +196,13 @@ await-file finish-followup
     app.send(id, prompt("start with a tool")).await.unwrap();
     let tool = journal_node(&app, id, &mut feed, |node| node.kind == ElementKind::Call && node.str_attr(attr::CALL_ID) == Some("tool")).await;
     let turn = app.snapshot(id).unwrap().get(tool).unwrap().parent;
-    let mode = Some(PromptMode::Steer { turn: Some(turn) });
+    let steer = |text| app.send_with_mode(id, prompt(text), Some(PromptMode::Steer { turn: Some(turn) }));
     let (_, mut followup) = queue(&app, id, "after this turn").await;
 
-    let rejected = within_two_seconds(app.send_with_mode(id, prompt("preserve unsupported draft"), mode)).await.unwrap_err();
+    let rejected = within_two_seconds(steer("preserve unsupported draft")).await.unwrap_err();
     assert!(matches!(rejected, DeliveryError::Rejected(error) if error.code == Errc::Unsupported));
     assert!(!app.snapshot(id).unwrap().iter().any(|node| node.text == "preserve unsupported draft"));
-    assert!(matches!(within_two_seconds(app.send_with_mode(id, prompt("revise course"), mode)).await.unwrap(), PromptDelivery::Sent));
+    assert!(matches!(within_two_seconds(steer("revise course")).await.unwrap(), PromptDelivery::Sent));
     let dom = app.snapshot(id).unwrap();
     assert_eq!(dom.get(tool).unwrap().str_attr(attr::STATUS), Some("running"));
     assert!(dom.children(turn).any(|node| node.is_user_message() && node.text == "revise course"));
@@ -217,11 +216,11 @@ await-file finish-followup
 
     std::fs::write(data.path().join("finish-turn"), "").unwrap();
     assert_eq!(within_two_seconds(followup).await.unwrap().unwrap(), QueuedDelivery::Sent);
-    let stale = app.send_with_mode(id, prompt("must not steer the follow-up"), mode).await.unwrap_err();
+    let stale = steer("must not steer the follow-up").await.unwrap_err();
     assert!(matches!(stale, DeliveryError::Rejected(error) if error.code == Errc::Conflict));
     std::fs::write(data.path().join("finish-followup"), "").unwrap();
     within_two_seconds(binding.wait_idle()).await.unwrap();
-    assert!(matches!(app.send_with_mode(id, prompt("must not start a turn"), mode).await,
+    assert!(matches!(steer("must not start a turn").await,
         Err(DeliveryError::Rejected(error)) if error.code == Errc::Busy));
     let frames = fake.received();
     let calls: Vec<_> = frames.iter().filter(|frame| frame["method"].as_str().is_some_and(|method| method.starts_with("turn/"))).collect();

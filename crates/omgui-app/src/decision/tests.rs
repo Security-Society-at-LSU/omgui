@@ -42,6 +42,13 @@ fn take_timeout(app: &Application, id: NodeId) -> DispatchClaim {
     app.claim_timeout(SESSION, id, armed_token(app, id).expect("the decision has no armed timeout")).unwrap()
 }
 
+async fn deny_on_timeout(app: &Application, writer: &SessionWriter, id: NodeId) {
+    app.set_unattended(policy(answer::DENY));
+    let mut denial = take_timeout(app, id);
+    app.dispatch_answer(SESSION, &mut denial).await.unwrap();
+    assert_eq!(recorded_answer(writer, id), [answer::DENY]);
+}
+
 #[tokio::test]
 async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     let (_dir, app) = test_session();
@@ -130,10 +137,7 @@ async fn a_queued_allow_cannot_cross_a_new_delegated_ceiling_but_deny_can() {
         let root = writer.with_dom(|dom| dom.root().unwrap().id);
         writer.commit(Draft::set(root, attr::DELEGATED_ACCESS, "ask")).unwrap();
     }).await;
-    app.set_unattended(policy(answer::DENY));
-    let mut denial = take_timeout(&app, id);
-    app.dispatch_answer(SESSION, &mut denial).await.unwrap();
-    assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
+    deny_on_timeout(&app, &writer, id).await;
     app.shutdown().await.unwrap();
 }
 
@@ -171,10 +175,7 @@ async fn a_direct_ask_launch_keeps_its_deny_only_ceiling_and_persists_it() {
     let (_dir, app, _, writer, id) = pending(Some(AccessLevel::Ask)).await;
     app.set_unattended(policy(answer::ALLOW_ONCE));
     assert!(armed_token(&app, id).is_none(), "a directly launched Ask session must not time out to allow");
-    app.set_unattended(policy(answer::DENY));
-    let mut denial = take_timeout(&app, id);
-    app.dispatch_answer(SESSION, &mut denial).await.unwrap();
-    assert_eq!(recorded_answer(&writer, id), [answer::DENY]);
+    deny_on_timeout(&app, &writer, id).await;
     app.close(SESSION, false).await.unwrap();
     let reopened = app.open_session(SESSION).unwrap();
     assert_eq!(reopened.dom.root().unwrap().str_attr(attr::DELEGATED_ACCESS), Some("ask"));
