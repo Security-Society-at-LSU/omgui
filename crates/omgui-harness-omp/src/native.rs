@@ -5,7 +5,7 @@ use omgui_codec::native::{NativeCodec, NativeSession};
 use omgui_codec::native;
 use omgui_harness_api::OmpRewindTodo;
 use omgui_core_api::writer::DomWriter;
-use omgui_core_api::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, MessageKind, MessageStatus, Node, PatchSink, Role, SCHEMA_VERSION, SessionMode, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, Dom, ElementKind as K, JobStatus, MessageKind, MessageStatus, Node, PatchSink, Role, SCHEMA_VERSION, SessionMode, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_util_api::error::{Errc, Result};
 use serde_json::{Map, Value as Json, json};
@@ -120,11 +120,12 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
     });
     attrs.extend(resume_selector(changes).map(|model| (attr::MODEL, model.into())));
     attrs.extend([(X_ENTRY, header.raw.as_ref().into()), (X_LINE, header.line.into())]);
-    let session = sink.commit_at(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), header.ts)?.node;
+    let writer = DomWriter::new(sink).at(header.ts);
+    let session = writer.insert(omgui_core_api::DOCUMENT, K::Session, attrs, "")?;
 
-    let mut importer = Importer { sink, session, turn: None, turns: Vec::new(), starts: HashMap::new() };
+    let mut importer = Importer { writer, session, turn: None, turns: Vec::new(), starts: HashMap::new() };
     if let Some(slot) = &title_slot {
-        importer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_ref(), header.ts)?;
+        writer.insert(session, K::Ext, ext_attrs("title", slot), slot.raw.as_ref())?;
     }
     for &index in path.iter().rev() {
         entries[index].active = true;
@@ -132,9 +133,9 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
     }
     importer.close_turn()?;
     let ts = path.first().map_or(header.ts, |&i| entries[i].ts);
-    CurrentTodos::default().replace(&DomWriter::new(sink).at(ts), session, latest_todos(&entries, path.into_iter()))?;
+    CurrentTodos::default().replace(&writer.at(ts), session, latest_todos(&entries, path.into_iter()))?;
     for entry in entries.iter().filter(|entry| !entry.active) {
-        importer.insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_ref(), entry.ts)?;
+        writer.at(entry.ts).insert(session, K::Ext, ext_attrs("branch", entry), entry.raw.as_ref())?;
     }
     Ok(())
 }
@@ -222,7 +223,7 @@ struct OpenTurn {
 }
 
 struct Importer<'a> {
-    sink: &'a dyn PatchSink,
+    writer: DomWriter<'a>,
     session: NodeId,
     turn: Option<OpenTurn>,
     turns: Vec<NodeId>,
@@ -230,16 +231,9 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
-    fn insert(&self, parent: NodeId, kind: K, attrs: Vec<(&str, Value)>, text: impl Into<String>, ts: i64) -> Result<NodeId> {
-        Ok(self.sink.commit_at(Draft::insert(parent, kind, attrs, text), ts)?.node)
-    }
-
-    fn set(&self, node: NodeId, name: &str, value: impl Into<Value>, ts: i64) -> Result<()> {
-        self.sink.commit_at(Draft::set(node, name, value), ts).map(drop)
-    }
-
     fn entry(&mut self, entry: &Line) -> Result<()> {
-        let (session, ts) = (self.session, entry.ts);
+        let session = self.session;
+        self.writer = self.writer.at(entry.ts);
         let kind = entry.str("type").unwrap_or_default();
         if kind == "custom" && entry.str("customType") == Some("tool_execution_start") {
             self.tool_start(entry)?;
@@ -249,13 +243,13 @@ impl Importer<'_> {
             "compaction" => {
                 let mut attrs: Vec<(&str, Value)> = vec![(attr::COVERS, Value::List(self.turns.iter().map(|t| Value::from(*t)).collect()))];
                 attrs.extend(entry.json.get("tokensBefore").and_then(Json::as_i64).map(|tokens| (attr::TOKENS_BEFORE, tokens.into())));
-                attrs.push((attr::CREATED, ts.into()));
+                attrs.push((attr::CREATED, entry.ts.into()));
                 mark(&mut attrs, entry);
-                return self.insert(session, K::Compaction, attrs, entry.str("summary").unwrap_or_default(), ts).map(drop);
+                return self.writer.insert(session, K::Compaction, attrs, entry.str("summary").unwrap_or_default()).map(drop);
             }
-            "thinking_level_change" => entry.str("thinkingLevel").map(|level| self.set(session, attr::EFFORT, level, ts)),
-            "mode_change" => Some(self.set(session, attr::MODE, if entry.str("mode") == Some("plan") { SessionMode::Plan } else { SessionMode::Normal }, ts)),
-            "title_change" => entry.str("title").map(|title| self.set(session, attr::TITLE, title, ts)),
+            "thinking_level_change" => entry.str("thinkingLevel").map(|level| self.writer.set(session, attr::EFFORT, level)),
+            "mode_change" => Some(self.writer.set(session, attr::MODE, if entry.str("mode") == Some("plan") { SessionMode::Plan } else { SessionMode::Normal })),
+            "title_change" => entry.str("title").map(|title| self.writer.set(session, attr::TITLE, title)),
             _ => None,
         }
         .transpose()?;
@@ -279,22 +273,19 @@ impl Importer<'_> {
 
     fn user(&mut self, entry: &Line, message: &Json) -> Result<()> {
         self.close_turn()?;
-        let ts = entry.ts;
         let id = entry.str("id");
-        let mut attrs: Vec<(&str, Value)> = id.map(|id| (attr::ID, id.into())).into_iter().collect();
-        attrs.extend([(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, ts.into())]);
-        let turn = self.open(attrs, ts)?;
+        let turn = self.open(id)?;
         let mut attrs: Vec<(&str, Value)> = vec![(attr::ROLE, Role::User.into()), (attr::STATUS, MessageStatus::Done.into())];
         attrs.extend(id.map(|id| (attr::ID, id.into())));
         mark(&mut attrs, entry);
-        self.insert(turn, K::Message, attrs, content_text(message.get("content")), ts).map(drop)
+        self.writer.insert(turn, K::Message, attrs, content_text(message.get("content"))).map(drop)
     }
 
     fn assistant(&mut self, entry: &Line, message: &Json) -> Result<()> {
         let ts = entry.ts;
         let turn = match &self.turn {
             Some(open) => open.node,
-            None => self.open(vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, ts.into())], ts)?,
+            None => self.open(None)?,
         };
         let model = message_model(message);
         let mut marked = false;
@@ -313,7 +304,7 @@ impl Importer<'_> {
                     }
                     attrs.extend(model.as_deref().map(|model| (attr::MODEL, model.into())));
                     mark_first(&mut attrs);
-                    last_message = Some(self.insert(turn, K::Message, attrs, block[kind].as_str().unwrap_or_default(), ts)?);
+                    last_message = Some(self.writer.insert(turn, K::Message, attrs, block[kind].as_str().unwrap_or_default())?);
                 }
                 Some("toolCall") => {
                     let call_id = block["id"].as_str();
@@ -323,9 +314,9 @@ impl Importer<'_> {
                     attrs.extend(call_id.map(|id| (attr::CALL_ID, id.into())));
                     attrs.extend(block["intent"].as_str().map(|intent| (attr::TITLE, intent.into())));
                     mark_first(&mut attrs);
-                    let call = self.insert(turn, K::Call, attrs, "", ts)?;
+                    let call = self.writer.insert(turn, K::Call, attrs, "")?;
                     let input = block.get("arguments").map_or_else(|| Ok("{}".to_owned()), serde_json::to_string)?;
-                    self.insert(call, K::Input, vec![(attr::FORMAT, "json".into())], input, ts)?;
+                    self.writer.insert(call, K::Input, [(attr::FORMAT, "json")], input)?;
                     if let (Some(call_id), Some(open)) = (call_id, self.turn.as_mut()) {
                         open.calls.insert(call_id.to_owned(), (call, started));
                     }
@@ -337,7 +328,7 @@ impl Importer<'_> {
             self.ext(entry, "message")?;
         }
         if let Some(attrs) = usage(message) {
-            self.insert(last_message.unwrap_or(turn), K::Usage, attrs, "", ts)?;
+            self.writer.insert(last_message.unwrap_or(turn), K::Usage, attrs, "")?;
         }
         if let Some(open) = self.turn.as_mut() {
             open.last_ts = ts;
@@ -355,15 +346,14 @@ impl Importer<'_> {
         let Some((call, started)) = call else {
             return self.ext(entry, "message");
         };
-        let ts = entry.ts;
         let is_error = message["isError"].as_bool().unwrap_or(false);
         let mut attrs: Vec<(&str, Value)> = vec![(attr::IS_ERROR, is_error.into())];
         mark(&mut attrs, entry);
-        self.insert(call, K::Result, attrs, content_text(message.get("content")), ts)?;
-        self.set(call, attr::STATUS, if is_error { CallStatus::Error } else { CallStatus::Done }, ts)?;
-        self.set(call, attr::ENDED, message["timestamp"].as_i64().unwrap_or(ts).max(started), ts)?;
+        self.writer.insert(call, K::Result, attrs, content_text(message.get("content")))?;
+        self.writer.set(call, attr::STATUS, if is_error { CallStatus::Error } else { CallStatus::Done })?;
+        self.writer.set(call, attr::ENDED, message["timestamp"].as_i64().unwrap_or(entry.ts).max(started))?;
         if let Some(open) = self.turn.as_mut() {
-            open.last_ts = ts;
+            open.last_ts = entry.ts;
         }
         Ok(())
     }
@@ -375,8 +365,7 @@ impl Importer<'_> {
         match self.turn.as_mut().and_then(|open| open.calls.get_mut(id)) {
             Some((call, at)) => {
                 *at = started;
-                let call = *call;
-                self.set(call, attr::STARTED, started, entry.ts)
+                self.writer.set(*call, attr::STARTED, started)
             }
             None => {
                 self.starts.insert(id.to_owned(), started);
@@ -393,11 +382,14 @@ impl Importer<'_> {
             }
             None => self.session,
         };
-        self.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_ref(), entry.ts).map(drop)
+        self.writer.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_ref()).map(drop)
     }
 
-    fn open(&mut self, attrs: Vec<(&str, Value)>, ts: i64) -> Result<NodeId> {
-        let turn = self.insert(self.session, K::Turn, attrs, "", ts)?;
+    fn open(&mut self, id: Option<&str>) -> Result<NodeId> {
+        let ts = self.writer.now();
+        let mut attrs = vec![(attr::STATUS, Value::from(TurnStatus::Running)), (attr::STARTED, ts.into())];
+        attrs.extend(id.map(|id| (attr::ID, id.into())));
+        let turn = self.writer.insert(self.session, K::Turn, attrs, "")?;
         self.turns.push(turn);
         self.turn = Some(OpenTurn { node: turn, last_ts: ts, status: TurnStatus::Done, calls: HashMap::new() });
         Ok(turn)
@@ -405,8 +397,7 @@ impl Importer<'_> {
 
     fn close_turn(&mut self) -> Result<()> {
         if let Some(open) = self.turn.take() {
-            self.set(open.node, attr::STATUS, open.status, open.last_ts)?;
-            self.set(open.node, attr::ENDED, open.last_ts, open.last_ts)?;
+            self.writer.at(open.last_ts).close(open.node, open.status)?;
         }
         Ok(())
     }

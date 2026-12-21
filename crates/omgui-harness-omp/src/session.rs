@@ -173,10 +173,9 @@ impl OmpAdapterConfig {
         Ok((options, Some(plugin)))
     }
 
-    async fn add_goal_default(&self, session: &SessionConfig, options: &mut SpawnOptions) -> Result<()> {
+    async fn add_goal_default(&self, probe: impl Fn() -> tokio::process::Command, options: &mut SpawnOptions) -> Result<()> {
         for scope in ["global", "project"] {
-            let command = omgui_rpc::proc::session_command(session.executable.as_deref().unwrap_or(&self.executable), &session.cwd, &session.env);
-            let Ok(output) = access_probe(command, "config", &["list", "--scope", scope, "--json"]).await else {
+            let Ok(output) = access_probe(probe(), "config", &["list", "--scope", scope, "--json"]).await else {
                 return Ok(());
             };
             let Ok(settings) = serde_json::from_slice::<serde_json::Map<String, Json>>(&output) else {
@@ -190,20 +189,15 @@ impl OmpAdapterConfig {
         const KEY: &str = "PI_CONFIG_FILES";
         let path = write_state_file(&self.state_dir, "goal-continuation.yml", GOAL_CONTINUATION)?;
         let Ok(mut files) = std::env::join_paths([std::path::absolute(path)?]) else { return Ok(()) };
-        let existing = options.env.iter_mut().find(|(key, _)| {
-            crate::platform::env_key(key, KEY)
-        });
-        let inherited = existing.is_none().then(|| std::env::var_os(KEY)).flatten();
-        let user_files = existing.as_ref().map(|(_, value)| value.as_os_str()).or(inherited.as_deref());
-        if let Some(user_files) = user_files.filter(|files| !files.is_empty()) {
+        let user_files = match options.env.iter_mut().find(|(key, _)| crate::platform::env_key(key, KEY)) {
+            Some((_, value)) => value,
+            None => &mut options.env.push_mut((KEY.into(), std::env::var_os(KEY).unwrap_or_default())).1,
+        };
+        if !user_files.is_empty() {
             files.push(crate::platform::PATH_LIST_SEPARATOR);
-            files.push(user_files);
+            files.push(user_files.as_os_str());
         }
-        if let Some((_, value)) = existing {
-            *value = files;
-        } else {
-            options.env.push((KEY.into(), files));
-        }
+        *user_files = files;
         Ok(())
     }
 }
@@ -637,7 +631,7 @@ impl OmpAdapter {
                 AccessLevel::Full => None,
             }
         } else { None };
-        self.config.add_goal_default(&config, &mut options).await?;
+        self.config.add_goal_default(probe, &mut options).await?;
         if !config.app_plan && !config.sandbox_only && config.delegated_access.is_none() {
             let extension = write_state_file(&self.config.state_dir, "model-refresh.ts", include_str!("model-refresh.ts"))?;
             options.args.extend(["--extension".into(), std::path::absolute(extension)?.into_os_string()]);
@@ -665,7 +659,7 @@ impl OmpAdapter {
                 ("set_ask_dialog", Command::SetAskDialog { enabled: true }),
             ];
             if !config.host_tools.is_empty() {
-                let tools = config.host_tools.iter().map(|t| json!({"name": t.name, "description": t.description, "parameters": t.input_schema, "loadMode": "essential"}));
+                let tools = config.host_tools.iter().map(|tool| json!(rpc::HostTool::from(tool)));
                 commands.push(("set_host_tools", Command::SetHostTools { tools: tools.collect() }));
             }
             for (stage, command) in commands {

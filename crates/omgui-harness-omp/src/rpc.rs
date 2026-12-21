@@ -21,6 +21,20 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 mod subagents;
 pub(super) use subagents::{AgentRunUpdate, task_run_results};
 
+pub(super) fn token_usage(usage: &Value, total: Option<i64>, cost: Option<f64>) -> Vec<(&'static str, omgui_core_api::Value)> {
+    use omgui_core_api::attr;
+    let counts = [
+        (attr::TOTAL_TOKENS, total),
+        (attr::INPUT_TOKENS, usage["input"].as_i64()),
+        (attr::OUTPUT_TOKENS, usage["output"].as_i64()),
+        (attr::CACHE_READ_TOKENS, usage["cacheRead"].as_i64()),
+        (attr::CACHE_WRITE_TOKENS, usage["cacheWrite"].as_i64()),
+    ];
+    let mut attrs: Vec<_> = counts.into_iter().filter_map(|(name, count)| Some((name, count?.into()))).collect();
+    attrs.extend(cost.or_else(|| usage["cost"]["total"].as_f64()).map(|cost| (attr::COST, cost.into())));
+    attrs
+}
+
 const MIN_PROTOCOL: u32 = 1;
 const MAX_PROTOCOL: u32 = 2;
 const EVENT_CAPACITY: usize = 1024;
@@ -527,6 +541,48 @@ impl Incoming {
 pub type Events = mpsc::Receiver<Incoming>;
 
 pub use crate::platform::SpawnOptions;
+use crate::platform::Launcher;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostTool<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+    load_mode: &'static str,
+}
+
+impl<'a> From<&'a ToolSpec> for HostTool<'a> {
+    fn from(tool: &'a ToolSpec) -> Self {
+        Self { name: &tool.name, description: &tool.description, parameters: &tool.input_schema, load_mode: "essential" }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerRequest {
+    #[serde(rename = "type")]
+    pub command: &'static str,
+    pub attempt_id: String,
+    #[serde(flatten)]
+    pub start: Option<StartWorker>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct StartWorker {
+    prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    access: &'static str,
+    #[serde(serialize_with = "serialize_tools")]
+    pub tools: Vec<ToolSpec>,
+}
+
+fn serialize_tools<S: serde::Serializer>(tools: &[ToolSpec], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tools.iter().map(HostTool::from))
+}
 
 fn resume_stderr(events: &mpsc::Sender<Incoming>) -> impl FnMut(&[u8]) -> bool + Send + 'static {
     let mut notify = Some(events.downgrade());
@@ -627,7 +683,7 @@ pub struct RpcClient {
     ready: Ready,
     audio: broadcast::Sender<AudioEvent>,
     resume_hold: Option<Arc<AtomicBool>>,
-    launcher: crate::platform::Launcher,
+    launcher: Option<Launcher>,
 }
 
 pub struct StartFailure {
@@ -672,7 +728,7 @@ impl RpcClient {
             rpc.kill();
             return Err(fail("negotiate", RpcError::Version { offered, min: MIN_PROTOCOL, max: MAX_PROTOCOL }));
         };
-        let launcher = private.connect().await;
+        let launcher = private.await;
         let client = Arc::new(Self { rpc, ready, audio, resume_hold, launcher });
         if chosen >= 2 && opts.negotiate {
             let request = client.request::<Value>(Command::NegotiateProtocol { protocol_version: chosen });
@@ -692,25 +748,31 @@ impl RpcClient {
     }
 
     pub(super) fn native_worker_access(&self) -> &'static [AccessLevel] {
-        if !self.has_exited() && self.launcher.is_open() {
+        if !self.has_exited() && self.launcher.as_ref().is_some_and(Launcher::is_open) {
             return &[AccessLevel::ReadOnly];
         }
         &[]
     }
 
+    fn launcher(&self) -> omgui_util_api::error::Result<&Launcher> {
+        self.launcher.as_ref().filter(|launcher| launcher.is_open()).ok_or_else(|| unsupported(super::HARNESS, "native jam workers"))
+    }
+
     pub(super) async fn start_native_worker(&self, config: NativeWorkerConfig, tools: Vec<ToolSpec>) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        if self.native_worker_access().contains(&config.access) {
-            return self.launcher.start(config, tools).await;
+        if !self.native_worker_access().contains(&config.access) {
+            return Err(unsupported(super::HARNESS, "native jam workers at this access level"));
         }
-        Err(unsupported(super::HARNESS, "native jam workers at this access level"))
+        let NativeWorkerConfig { attempt_id, prompt, model, effort, .. } = config;
+        let start = StartWorker { prompt, model, effort, access: "read-only", tools };
+        self.launcher()?.request(WorkerRequest { command: "start_jam_worker", attempt_id, start: Some(start) }).await
     }
 
     pub(super) async fn native_worker_status(&self, attempt_id: &str) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        self.launcher.status(attempt_id).await
+        self.launcher()?.request(WorkerRequest { command: "get_jam_worker", attempt_id: attempt_id.into(), start: None }).await
     }
 
     pub(super) async fn cancel_native_worker(&self, attempt_id: &str) -> omgui_util_api::error::Result<NativeWorkerStatus> {
-        self.launcher.cancel(attempt_id).await
+        self.launcher()?.request(WorkerRequest { command: "cancel_jam_worker", attempt_id: attempt_id.into(), start: None }).await
     }
 
     pub fn has_exited(&self) -> bool {
@@ -777,12 +839,12 @@ impl RpcClient {
     }
 
     pub fn kill(&self) {
-        self.launcher.close();
+        if let Some(launcher) = &self.launcher { launcher.close(); }
         self.rpc.kill();
     }
 
     pub async fn shutdown(&self, grace: Duration) -> Option<ExitStatus> {
-        self.launcher.close();
+        if let Some(launcher) = &self.launcher { launcher.close(); }
         self.rpc.shutdown(grace).await
     }
 }
@@ -845,7 +907,7 @@ impl Framing for OmpFrames {
     fn response(&self, id: Value, method: &str, result: Result<Value>) -> Value {
         result.unwrap_or_else(|err| match method {
             "host_uri_request" => json!({"type": "host_uri_result", "id": id, "isError": true, "error": err.to_string()}),
-            _ => json!({"type": "host_tool_result", "id": id, "isError": true, "result": {"content": [{"type": "text", "text": err.to_string()}]}}),
+            _ => host_tool_result(&id, ToolOutput::error(err.to_string())),
         })
     }
 

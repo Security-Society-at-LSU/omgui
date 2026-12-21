@@ -847,8 +847,7 @@ impl Mapper {
         let turn = self.turn();
         let owner = call_id.unwrap_or(id).to_owned();
         let jobs = self.subagents.entry(id.to_owned()).or_default();
-        jobs.push(SubagentJob { node, status, owner, turn, call, session, details, last_encoded: encoded, shown: Vec::new(), usage: None, usage_shown: Vec::new(), delegates: HashMap::new() });
-        Ok(jobs.last_mut().expect("just inserted"))
+        Ok(jobs.push_mut(SubagentJob { node, status, owner, turn, call, session, details, last_encoded: encoded, shown: Vec::new(), usage: None, usage_shown: Vec::new(), delegates: HashMap::new() }))
     }
 
     fn select_job(&mut self, w: &DomWriter, id: &str, call_id: Option<&str>, index: Option<i64>,
@@ -1282,10 +1281,7 @@ impl Mapper {
 fn set_job_attr(w: &DomWriter, job: &mut SubagentJob, name: &'static str, value: Option<Value>) -> Result<()> {
     let previous = job.shown.iter_mut().find(|(n, _)| *n == name);
     if previous.as_ref().is_some_and(|entry| entry.1 == value) { return Ok(()) }
-    match &value {
-        Some(v) => w.set(job.node, name, v.clone())?,
-        None => w.clear(job.node, name)?,
-    }
+    w.commit(Draft::Set { node: job.node, name: name.into(), value: value.clone() })?;
     match previous {
         Some(entry) => entry.1 = value,
         None => job.shown.push((name, value)),
@@ -1356,19 +1352,11 @@ impl SubagentJob {
         }
     }
 
-    fn publish(&mut self, w: &DomWriter, mut update: AgentRunUpdate, changed: bool, force_usage: bool) -> Result<()> {
-        for (name, value) in [
-            (attr::MODEL, update.model.map(Value::from)),
-            (attr::CONTEXT_TOKENS, update.context_tokens.map(Value::from)),
-            (attr::CONTEXT_WINDOW, update.context_window.map(Value::from)),
-            (attr::EXIT_CODE, update.exit_code.map(Value::from)),
-        ] {
+    fn publish(&mut self, w: &DomWriter, update: AgentRunUpdate, changed: bool, force_usage: bool) -> Result<()> {
+        for (name, value) in update.attrs {
             if value.is_some() { set_job_attr(w, self, name, value)?; }
         }
         sync_current_tool(w, self)?;
-        if let Some(duration) = update.duration_ms {
-            update.usage.push((attr::DURATION_MS, duration.into()));
-        }
         if patch_usage(w, self, update.usage, force_usage)? || changed {
             persist_details(w, self)?;
         }
@@ -1485,11 +1473,8 @@ pub(crate) fn message_model(message: &Json) -> Option<String> {
 }
 
 pub(crate) fn usage(message: &Json) -> Option<Vec<(&'static str, Value)>> {
-    let usage = message.get("usage")?.as_object()?;
-    let counts = [(attr::INPUT_TOKENS, "input"), (attr::OUTPUT_TOKENS, "output"), (attr::CACHE_READ_TOKENS, "cacheRead"),
-        (attr::CACHE_WRITE_TOKENS, "cacheWrite"), (attr::TOTAL_TOKENS, "totalTokens")];
-    let mut attrs: Vec<(&str, Value)> = counts.into_iter().filter_map(|(name, key)| Some((name, usage.get(key)?.as_i64()?.into()))).collect();
-    attrs.extend(usage.get("cost").and_then(|cost| cost.get("total")).and_then(Json::as_f64).map(|cost| (attr::COST, cost.into())));
+    let usage = message.get("usage").filter(|usage| usage.is_object())?;
+    let mut attrs = super::rpc::token_usage(usage, usage["totalTokens"].as_i64(), None);
     attrs.extend(message_model(message).map(|model| (attr::MODEL, model.into())));
     attrs.extend(message["api"].as_str().map(|api| (X_API, api.into())));
     Some(attrs)

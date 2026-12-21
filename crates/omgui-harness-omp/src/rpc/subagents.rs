@@ -13,11 +13,7 @@ pub(crate) struct AgentRunUpdate {
     pub details: RunDetails,
     pub clear_tools: bool,
     pub clear_output: bool,
-    pub model: Option<String>,
-    pub context_tokens: Option<i64>,
-    pub context_window: Option<i64>,
-    pub duration_ms: Option<i64>,
-    pub exit_code: Option<i64>,
+    pub attrs: [(&'static str, Option<Value>); 4],
     pub usage: Vec<(&'static str, Value)>,
     pub status: Option<JobStatus>,
 }
@@ -66,7 +62,7 @@ impl SubagentProgress {
 
     pub(crate) fn snapshot(&self) -> AgentRunUpdate {
         let p = &self.progress;
-        let mut update = common(p, Some(self));
+        let mut update = common(p, Some(self), None);
         let details = &mut update.details;
         details.background = self.detached;
         details.transcript_available = availability(self.session_file.as_deref());
@@ -136,13 +132,13 @@ pub(crate) fn task_run_results(result: &Json) -> impl Iterator<Item = (&str, Age
     array(&result["details"], "results").filter_map(|r| {
         let id = r["id"].as_str()?.trim();
         if id.is_empty() { return None; }
-        let mut update = common(r, None);
+        let exit_code = r["exitCode"].as_i64();
+        let mut update = common(r, None, exit_code);
         let aborted = r["aborted"].as_bool();
-        update.exit_code = r["exitCode"].as_i64();
         update.status = if aborted == Some(true) {
             Some(JobStatus::Cancelled)
         } else {
-            update.exit_code.map(|code| if code == 0 { JobStatus::Done } else { JobStatus::Error })
+            exit_code.map(|code| if code == 0 { JobStatus::Done } else { JobStatus::Error })
         };
         update.details.pending = update.status.map(|_| false);
         let result = RunResult {
@@ -165,22 +161,15 @@ pub(crate) fn task_run_results(result: &Json) -> impl Iterator<Item = (&str, Age
     })
 }
 
-fn common(p: &Json, progress: Option<&SubagentProgress>) -> AgentRunUpdate {
+fn common(p: &Json, progress: Option<&SubagentProgress>, exit_code: Option<i64>) -> AgentRunUpdate {
     let model = p["resolvedModelIdentity"].as_str().and_then(model_selector)
         .or_else(|| p["resolvedModel"].as_str().and_then(model_selector));
     let selector = &p["modelOverride"];
     let model_override = selector.as_array().map_or(std::slice::from_ref(selector), Vec::as_slice)
         .iter().take(8).filter_map(|value| model_selector(value.as_str()?)).collect();
     let usage = &p["usage"];
-    let counts = [
-        (attr::TOTAL_TOKENS, p["tokens"].as_i64()),
-        (attr::INPUT_TOKENS, usage["input"].as_i64()),
-        (attr::OUTPUT_TOKENS, usage["output"].as_i64()),
-        (attr::CACHE_READ_TOKENS, usage["cacheRead"].as_i64()),
-        (attr::CACHE_WRITE_TOKENS, usage["cacheWrite"].as_i64()),
-    ];
-    let mut usage_attrs: Vec<_> = counts.into_iter().filter_map(|(name, count)| Some((name, count?.into()))).collect();
-    usage_attrs.extend(p["cost"].as_f64().or_else(|| usage["cost"]["total"].as_f64()).map(|cost| (attr::COST, cost.into())));
+    let mut usage_attrs = super::token_usage(usage, p["tokens"].as_i64(), p["cost"].as_f64());
+    usage_attrs.extend(p["durationMs"].as_i64().map(|duration| (attr::DURATION_MS, duration.into())));
     AgentRunUpdate {
         details: RunDetails {
             description: text(p, "description", LABEL),
@@ -199,10 +188,12 @@ fn common(p: &Json, progress: Option<&SubagentProgress>) -> AgentRunUpdate {
             retry_failure: retry(&p["retryFailure"]),
             ..RunDetails::default()
         },
-        model,
-        context_tokens: p["contextTokens"].as_i64(),
-        context_window: p["contextWindow"].as_i64(),
-        duration_ms: p["durationMs"].as_i64(),
+        attrs: [
+            (attr::MODEL, model.map(Value::from)),
+            (attr::CONTEXT_TOKENS, p["contextTokens"].as_i64().map(Value::from)),
+            (attr::CONTEXT_WINDOW, p["contextWindow"].as_i64().map(Value::from)),
+            (attr::EXIT_CODE, exit_code.map(Value::from)),
+        ],
         usage: usage_attrs,
         ..AgentRunUpdate::default()
     }

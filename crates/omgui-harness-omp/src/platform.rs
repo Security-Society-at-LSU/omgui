@@ -1,12 +1,14 @@
 use omgui_tools_api::{CallCtx, ToolSpec};
-use omgui_harness_api::{NativeWorkerConfig, NativeWorkerStatus, unsupported};
+use omgui_harness_api::NativeWorkerStatus;
 use omgui_workload::process::NoWindow;
 use omgui_util_api::error::Result;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use crate::rpc::WorkerRequest;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 #[cfg(unix)]
 #[path = "jam_unix.rs"]
@@ -105,7 +107,7 @@ impl SpawnOptions {
         None
     }
 
-    pub(crate) fn command(&self) -> (tokio::process::Command, Option<oneshot::Sender<()>>, PendingLauncher) {
+    pub(crate) fn command(&self) -> (tokio::process::Command, Option<oneshot::Sender<()>>, impl Future<Output = Option<Launcher>> + use<>) {
         let mut command = tokio::process::Command::new(omgui_exec::program::resolve(&self.executable));
         command.no_window();
         command.arg("--mode").arg(if self.rpc_ui { "rpc-ui" } else { "rpc" });
@@ -128,71 +130,44 @@ impl SpawnOptions {
             command.current_dir(cwd);
         }
         #[cfg(unix)]
-        if let Some(path) = &self.jam_extension && let Ok(socket) = jam::inherit(&mut command, path) {
+        let (exited, pending) = if let Some(path) = &self.jam_extension && let Ok(socket) = jam::inherit(&mut command, path) {
             let (tx, rx) = oneshot::channel();
-            return (command, Some(tx), PendingLauncher::Socket(socket, rx));
-        }
-        (command, None, PendingLauncher::Disabled)
-    }
-}
-
-pub(crate) enum PendingLauncher {
-    Disabled,
-    #[cfg(unix)]
-    Socket(tokio::net::UnixStream, oneshot::Receiver<()>),
-}
-
-impl PendingLauncher {
-    pub(crate) async fn connect(self) -> Launcher {
-        match self {
+            (Some(tx), Some((socket, rx)))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(unix))]
+        let exited = None;
+        (command, exited, async move {
             #[cfg(unix)]
-            Self::Socket(socket, exited) => jam::Launcher::connect(socket, exited).await.map_or(Launcher::Disabled, Launcher::Connected),
-            Self::Disabled => Launcher::Disabled,
-        }
+            if let Some((socket, rx)) = pending { return Launcher::connect(socket, rx).await; }
+            None
+        })
     }
 }
 
-pub(crate) enum Launcher {
-    Disabled,
-    #[cfg(unix)]
-    Connected(jam::Launcher),
+type Reply = oneshot::Sender<Result<NativeWorkerStatus>>;
+
+pub(crate) struct Launcher {
+    requests: mpsc::Sender<(WorkerRequest, Reply)>,
+    task: JoinHandle<()>,
 }
 
 impl Launcher {
-    pub(crate) fn is_open(&self) -> bool {
-        match self {
-            #[cfg(unix)]
-            Self::Connected(launcher) => launcher.is_open(),
-            Self::Disabled => false,
-        }
-    }
+    pub fn is_open(&self) -> bool { !self.requests.is_closed() }
+    pub fn close(&self) { self.task.abort(); }
 
-    pub(crate) fn close(&self) {
-        #[cfg(unix)]
-        if let Self::Connected(launcher) = self { launcher.close(); }
+    pub async fn request(&self, request: WorkerRequest) -> Result<NativeWorkerStatus> {
+        use omgui_util_api::error::{Errc, err};
+        let (reply, response) = oneshot::channel();
+        let closed = || err(Errc::Closed, "OMP jam launcher connection closed");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            self.requests.send((request, reply)).await.map_err(|_| closed())?;
+            response.await.map_err(|_| closed())?
+        }).await.map_err(|_| err(Errc::Timeout, "OMP did not answer the jam worker request"))?
     }
+}
 
-    pub(crate) async fn start(&self, _config: NativeWorkerConfig, _tools: Vec<ToolSpec>) -> Result<NativeWorkerStatus> {
-        match self {
-            #[cfg(unix)]
-            Self::Connected(launcher) if launcher.is_open() => launcher.request(jam::Operation::Start(_config, _tools)).await,
-            _ => Err(unsupported(crate::HARNESS, "native jam workers")),
-        }
-    }
-
-    pub(crate) async fn status(&self, _attempt_id: &str) -> Result<NativeWorkerStatus> {
-        match self {
-            #[cfg(unix)]
-            Self::Connected(launcher) if launcher.is_open() => launcher.request(jam::Operation::Status(_attempt_id.into())).await,
-            _ => Err(unsupported(crate::HARNESS, "native jam workers")),
-        }
-    }
-
-    pub(crate) async fn cancel(&self, _attempt_id: &str) -> Result<NativeWorkerStatus> {
-        match self {
-            #[cfg(unix)]
-            Self::Connected(launcher) if launcher.is_open() => launcher.request(jam::Operation::Cancel(_attempt_id.into())).await,
-            _ => Err(unsupported(crate::HARNESS, "native jam workers")),
-        }
-    }
+impl Drop for Launcher {
+    fn drop(&mut self) { self.close(); }
 }
