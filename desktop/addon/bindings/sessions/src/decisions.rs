@@ -22,19 +22,6 @@ struct Pending<'a> {
 
 impl<'a> Pending<'a> {
     fn read(dom: &Dom, node: &'a Node) -> Option<Self> {
-        if !node.is_waiting_decision() {
-            return None;
-        }
-        Some(Self { node, decision: Decision::from_node(dom, node)? })
-    }
-
-    fn settled(dom: &Dom, node: &'a Node) -> Option<Self> {
-        if node.kind != ElementKind::Decision
-            || node.str_attr(attr::STATUS).and_then(DecisionStatus::parse) != Some(DecisionStatus::Cancelled)
-            || node.str_attr(attr::REASON).is_none_or(|reason| reason.trim().is_empty())
-        {
-            return None;
-        }
         Some(Self { node, decision: Decision::from_node(dom, node)? })
     }
 
@@ -67,8 +54,8 @@ impl<'a> Pending<'a> {
 
     fn approval_body(&self, dom: &Dom) -> Cow<'_, str> {
         let mut body = Cow::Borrowed(self.decision.body.as_str());
-        let mut append = |label: &str, detail: &str| {
-            if !detail.trim().is_empty() && !body.contains(detail) {
+        let mut append = |label: &str, detail: Option<&str>| {
+            if let Some(detail) = detail.filter(|s| !s.trim().is_empty() && !body.contains(*s)) {
                 let text = body.to_mut();
                 if !text.is_empty() {
                     text.push_str("\n\n");
@@ -77,17 +64,11 @@ impl<'a> Pending<'a> {
                 text.push_str(detail);
             }
         };
-        if let Some(tool) = self.decision.tool.as_deref() {
-            append("Tool: ", tool);
-        }
-        if let Some(reason) = self.node.str_attr("x-claude-decision-reason") {
-            append("Reason: ", reason);
-        }
-        if let Some(path) = self.node.str_attr("x-claude-blocked-path") {
-            append("Blocked path: ", path);
-        }
+        append("Tool: ", self.decision.tool.as_deref());
+        append("Reason: ", self.node.str_attr("x-claude-decision-reason"));
+        append("Blocked path: ", self.node.str_attr("x-claude-blocked-path"));
         if let Some(input) = self.node.str_attr("x-claude-decision-input") {
-            append("Tool arguments:\n", input);
+            append("Tool arguments:\n", Some(input));
         } else {
             let call = self.node.int_attr(attr::CALL)
                 .and_then(|id| dom.get(NodeId(id.try_into().ok()?)))
@@ -95,13 +76,11 @@ impl<'a> Pending<'a> {
                 .or_else(|| dom.ancestors(self.node.id).find(|node| node.kind == ElementKind::Call));
             if let Some(call) = call {
                 for input in dom.children_of_kind(call.id, ElementKind::Input) {
-                    append("Tool arguments:\n", &input.text);
+                    append("Tool arguments:\n", Some(&input.text));
                 }
             }
         }
-        if let Some(rules) = self.node.str_attr("x-claude-session-permissions") {
-            append("Allow for this session would grant:\n", rules);
-        }
+        append("Allow for this session would grant:\n", self.node.str_attr("x-claude-session-permissions"));
         body
     }
 
@@ -136,7 +115,7 @@ impl<'a> Pending<'a> {
             "fields": d.fields,
             "target": d.target,
             "sessionScope": d.session_scope,
-            "status": if d.status == DecisionStatus::Waiting { "waiting" } else { "cancelled" },
+            "status": d.status,
             "reason": d.reason,
         })
     }
@@ -184,13 +163,12 @@ impl<'a> Pending<'a> {
     }
 }
 
-pub(super) fn pending(dom: &Dom) -> Vec<Value> {
-    let latest_turn = dom.root().and_then(|root| dom.children_of_kind(root.id, ElementKind::Turn).last().map(|turn| turn.id));
-    dom.iter().filter_map(|node| {
-        let card = Pending::read(dom, node)
-            .or_else(|| latest_turn.filter(|turn| node.parent == *turn).and_then(|_| Pending::settled(dom, node)))?;
-        Some(card.project(dom))
-    }).collect()
+pub(super) fn project_card(dom: &Dom, node: &Node, latest_turn: Option<NodeId>) -> Option<Value> {
+    let settled = Some(node.parent) == latest_turn
+        && node.str_attr(attr::STATUS) == Some(DecisionStatus::Cancelled.as_str())
+        && node.str_attr(attr::REASON).is_some_and(|reason| !reason.trim().is_empty());
+    if !node.is_waiting_decision() && !settled { return None; }
+    Some(Pending::read(dom, node)?.project(dom))
 }
 
 #[derive(Serialize)]
@@ -224,11 +202,11 @@ pub(crate) async fn pending_decision_notices(data_dir: String, ids: Either<Vec<S
 }
 
 fn project_notices(session: &str, dom: &Dom, notices: &mut Vec<DecisionNotice>) {
-    let mut waiting = dom.iter().filter_map(|node| Pending::read(dom, node)).peekable();
+    let mut waiting = dom.waiting_decisions().filter_map(|node| Decision::from_node(dom, node)).peekable();
     if waiting.peek().is_none() { return; }
     let name = title(dom);
     let name = name.as_deref().unwrap_or("A session");
-    for Pending { decision, .. } in waiting {
+    for decision in waiting {
         let action = match decision.kind {
             DecisionKind::Approval => "needs approval",
             DecisionKind::Question => "has a question",
@@ -247,7 +225,7 @@ fn project_notices(session: &str, dom: &Dom, notices: &mut Vec<DecisionNotice>) 
 
 pub fn validate_in(dom: &Dom, decision: &str, values: Vec<String>, reason: String) -> Result<(NodeId, Answer)> {
     let id = decision_id(decision)?;
-    let reply = dom.get(id).and_then(|node| Pending::read(dom, node))
+    let reply = dom.get(id).filter(|node| node.is_waiting_decision()).and_then(|node| Pending::read(dom, node))
         .ok_or_else(|| Error::from_reason("The decision is no longer waiting"))?
         .validate(values, reason)?;
     Ok((id, reply))
@@ -338,8 +316,12 @@ mod tests {
     }
 
     fn reply(dom: &Dom, id: u64, values: &[&str], reason: &str) -> Result<Answer> {
-        let pending = Pending::read(dom, dom.get(NodeId(id)).unwrap()).unwrap();
-        pending.validate(values.iter().map(|v| (*v).into()).collect(), reason.into())
+        let values = values.iter().map(|v| (*v).into()).collect();
+        validate_in(dom, &id.to_string(), values, reason.into()).map(|(_, answer)| answer)
+    }
+
+    fn pending(dom: &Dom) -> Value {
+        crate::transcript::project(dom)["decisions"].take()
     }
 
     #[test]
@@ -434,11 +416,11 @@ mod tests {
             card(big, DecisionKind::Approval, &[(attr::OPTIONS, Attr::List(vec![value::DENY.into()]))]),
             card(NodeId(2), DecisionKind::Approval, &[(attr::STATUS, "answered".into())]),
         ]);
-        assert_eq!(pending(&dom), vec![json!({
+        assert_eq!(pending(&dom), json!([{
             "id": "9007199254740993", "kind": "approval", "title": "Approval required", "body": "Prompt body",
             "options": [{ "value": "deny", "label": "Deny" }], "multi": false, "fields": null,
             "target": null, "sessionScope": null, "status": "waiting", "reason": null,
-        })]);
+        }]));
         assert_eq!(decision_id("9007199254740993").unwrap(), big);
         assert_eq!(decision_id("18446744073709551615").unwrap(), NodeId(u64::MAX));
         for invalid in ["", "+2", "-1", "02", "2 ", "2.0", "2e0", "18446744073709551616"] {
@@ -446,27 +428,35 @@ mod tests {
         }
     }
 
+    fn linked_approval(id: u64, created: i64, tool: &str, arguments: &str, text: &str, attrs: &[(&str, Attr)]) -> Vec<Node> {
+        let [decision, turn, call, input] = [id, id + 1, id + 2, id + 3].map(NodeId);
+        let mut approval = card(decision, DecisionKind::Approval, attrs);
+        approval.parent = turn;
+        approval.text = text.into();
+        approval.attrs.insert(attr::CALL.into(), call.into());
+        vec![
+            approval,
+            Node {
+                id: turn, kind: ElementKind::Turn, parent: NodeId(1), children: vec![decision, call],
+                attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created,
+            },
+            Node {
+                id: call, kind: ElementKind::Call, parent: turn, children: vec![input],
+                attrs: [(attr::TOOL.into(), tool.into())].into(), text: String::new(), created,
+            },
+            Node {
+                id: input, kind: ElementKind::Input, parent: call, children: Vec::new(),
+                attrs: Default::default(), text: arguments.into(), created,
+            },
+        ]
+    }
+
     #[test]
     fn approval_description_preserves_arguments_from_the_linked_call() {
-        let mut approval = card(NodeId(2), DecisionKind::Approval, &[
-            (attr::CALL, NodeId(4).into()),
-            ("x-claude-blocked-path", "/workspace/output".into()),
-        ]);
-        approval.parent = NodeId(3);
-        approval.text = "Show the current branch".into();
-        let turn = Node {
-            id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(2), NodeId(4)],
-            attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created: 1,
-        };
-        let call = Node {
-            id: NodeId(4), kind: ElementKind::Call, parent: NodeId(3), children: vec![NodeId(5)],
-            attrs: [(attr::TOOL.into(), "Bash".into())].into(), text: String::new(), created: 1,
-        };
-        let input = Node {
-            id: NodeId(5), kind: ElementKind::Input, parent: NodeId(4), children: Vec::new(),
-            attrs: Default::default(), text: r#"{"command":"git branch --show-current"}"#.into(), created: 1,
-        };
-        let dom = journal("claude-code", vec![approval, turn, call, input]);
+        let dom = journal("claude-code", linked_approval(
+            2, 1, "Bash", r#"{"command":"git branch --show-current"}"#, "Show the current branch",
+            &[("x-claude-blocked-path", "/workspace/output".into())],
+        ));
         assert_eq!(pending(&dom)[0]["body"], concat!(
             "Show the current branch\n\nTool: Bash\n\nBlocked path: /workspace/output",
             "\n\nTool arguments:\n{\"command\":\"git branch --show-current\"}"
@@ -475,25 +465,11 @@ mod tests {
 
     #[test]
     fn a_linked_file_call_names_the_target_and_an_exited_card_keeps_its_reason() {
-        let mut approval = card(NodeId(2), DecisionKind::Approval, &[
-            (attr::CALL, NodeId(4).into()),
-            (attr::SESSION_SCOPE, "directory: /workspace/proj".into()),
-        ]);
-        approval.parent = NodeId(3);
-        approval.text = "Allow tool: read\nPath: /workspace/proj".into();
-        let turn = Node {
-            id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(2), NodeId(4)],
-            attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created: 1,
-        };
-        let call = Node {
-            id: NodeId(4), kind: ElementKind::Call, parent: NodeId(3), children: vec![NodeId(5)],
-            attrs: [(attr::TOOL.into(), "read".into())].into(), text: String::new(), created: 1,
-        };
-        let input = Node {
-            id: NodeId(5), kind: ElementKind::Input, parent: NodeId(4), children: Vec::new(),
-            attrs: Default::default(), text: r#"{"path":"/workspace/proj/src/main.rs:1"}"#.into(), created: 1,
-        };
-        let dom = journal("omp", vec![approval, turn, call, input]);
+        let text = "Allow tool: read\nPath: /workspace/proj";
+        let dom = journal("omp", linked_approval(
+            2, 1, "read", r#"{"path":"/workspace/proj/src/main.rs:1"}"#, text,
+            &[(attr::SESSION_SCOPE, "directory: /workspace/proj".into())],
+        ));
         let cards = pending(&dom);
         assert_eq!(cards[0]["target"], "/workspace/proj/src/main.rs:1", "the exact argument is shown verbatim");
         assert_eq!(cards[0]["body"], concat!(
@@ -503,41 +479,40 @@ mod tests {
         assert_eq!(cards[0]["sessionScope"], "directory: /workspace/proj");
         assert_eq!((cards[0]["status"].clone(), cards[0]["reason"].clone()), (json!("waiting"), Value::Null));
 
-        let mut cancelled = card(NodeId(12), DecisionKind::Approval, &[
-            (attr::CALL, NodeId(14).into()),
+        let cancelled = [
             (attr::STATUS, "cancelled".into()),
             (attr::REASON, "omp stopped before this was answered".into()),
-        ]);
-        cancelled.parent = NodeId(13);
-        cancelled.text = "Allow tool: read\nPath: /workspace/proj".into();
-        let mut earlier = card(NodeId(8), DecisionKind::Approval, &[
-            (attr::STATUS, "cancelled".into()),
-            (attr::REASON, "omp stopped before this was answered".into()),
-        ]);
+        ];
+        let mut earlier = card(NodeId(8), DecisionKind::Approval, &cancelled);
         earlier.parent = NodeId(3);
         let old_turn = Node {
             id: NodeId(3), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(8)],
             attrs: [(attr::STATUS.into(), "cancelled".into())].into(), text: String::new(), created: 1,
         };
-        let turn = Node {
-            id: NodeId(13), kind: ElementKind::Turn, parent: NodeId(1), children: vec![NodeId(12), NodeId(14)],
-            attrs: [(attr::STATUS.into(), "waiting".into())].into(), text: String::new(), created: 2,
-        };
-        let call = Node {
-            id: NodeId(14), kind: ElementKind::Call, parent: NodeId(13), children: vec![NodeId(15)],
-            attrs: [(attr::TOOL.into(), "read".into())].into(), text: String::new(), created: 2,
-        };
-        let input = Node {
-            id: NodeId(15), kind: ElementKind::Input, parent: NodeId(14), children: Vec::new(),
-            attrs: Default::default(), text: r#"{"path":"/workspace/proj/README.md"}"#.into(), created: 2,
-        };
-        let dom = journal("omp", vec![earlier, cancelled, old_turn, turn, call, input]);
+        let mut nodes = vec![earlier, old_turn];
+        nodes.extend(linked_approval(12, 2, "read", r#"{"path":"/workspace/proj/README.md"}"#, text, &cancelled));
+        let dom = journal("omp", nodes);
         let cards = pending(&dom);
-        assert_eq!(cards.len(), 1, "an earlier turn's cancellation is history");
+        assert_eq!(cards.as_array().unwrap().len(), 1, "an earlier turn's cancellation is history");
         assert_eq!(cards[0]["status"], "cancelled");
         assert_eq!(cards[0]["reason"], "omp stopped before this was answered");
         assert_eq!(cards[0]["target"], "/workspace/proj/README.md");
         assert!(validate_in(&dom, "12", vec![value::ALLOW_ONCE.into()], String::new()).is_err(), "a settled card cannot be answered");
+    }
+
+    #[test]
+    fn transcript_interleaves_cancelled_and_waiting_cards_but_notices_only_include_waiting_cards() {
+        let mut nodes = vec![card(NodeId(8), DecisionKind::Question, &[])];
+        nodes.extend(linked_approval(2, 1, "read", "{}", "Read file", &[
+            (attr::STATUS, "cancelled".into()), (attr::REASON, "Interrupted".into()),
+        ]));
+        nodes.push(card(NodeId(6), DecisionKind::Plan, &[]));
+        let dom = journal("omp", nodes);
+        let cards = pending(&dom);
+        assert!(cards.as_array().unwrap().iter().map(|card| card["id"].as_str().unwrap()).eq(["8", "2", "6"]));
+        let mut notices = Vec::new();
+        project_notices("omp", &dom, &mut notices);
+        assert!(notices.iter().map(|notice| notice.id.as_str()).eq(["8", "6"]));
     }
 
     #[test]
