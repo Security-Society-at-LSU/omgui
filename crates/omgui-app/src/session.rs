@@ -73,7 +73,7 @@ impl PatchSink for BindingSink {
 
 type Launch = (Arc<dyn HarnessSession>, Option<Creating>, Option<ManagedLaunch>);
 
-async fn check_admission(running: &dyn HarnessSession, admission: Result<()>) -> Result<()> {
+pub(super) async fn check_admission(running: &dyn HarnessSession, admission: Result<()>) -> Result<()> {
     if admission.is_err() { let _ = running.shutdown().await; }
     admission
 }
@@ -812,7 +812,7 @@ impl Application {
         result.map(|()| PromptDelivery::Sent)
     }
 
-    pub(super) fn failed_send(&self, id: &str, policy: Option<Arc<Mutex<TurnPolicy>>>) {
+    fn failed_send(&self, id: &str, policy: Option<Arc<Mutex<TurnPolicy>>>) {
         self.clear_orchestration_send(id);
         if let Some(policy) = policy { policy.locked().hooks.clear_rules(); }
     }
