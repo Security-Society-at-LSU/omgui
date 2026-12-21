@@ -416,6 +416,7 @@ fn committed_batch_keeps_sequences_available_for_replay_and_fork() {
     assert_eq!(journal.append_batch(&patches[5..]).unwrap_err().code, Errc::Conflict);
     assert_eq!(fs::read(&path).unwrap(), legacy);
     journal.append_batch(&patches[4..]).unwrap();
+    assert_eq!(journal.fork(12, "before-snapshot").unwrap().load_at(12).unwrap(), replay(&patches, 12));
     journal.write_snapshot(&replay(&patches, 12)).unwrap();
     journal.close().unwrap();
     let journal = store.open("s").unwrap();
@@ -424,8 +425,6 @@ fn committed_batch_keeps_sequences_available_for_replay_and_fork() {
     for seq in 4..=12 {
         assert_eq!(journal.load_at(seq).unwrap(), replay(&patches, seq));
         assert_eq!(journal.patches(seq).unwrap().map(Result::unwrap).collect::<Vec<_>>(), patches[(seq - 1) as usize..]);
-    }
-    for seq in [4, 5, 8, 12] {
         let id = format!("fork-{seq}");
         let fork = journal.fork(seq, &id).unwrap();
         assert_eq!(fork.load_at(seq).unwrap(), replay(&patches, seq));

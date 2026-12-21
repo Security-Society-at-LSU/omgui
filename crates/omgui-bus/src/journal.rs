@@ -514,23 +514,22 @@ impl Journal {
 
     fn fork_into(&self, at_seq: u64, new_session_id: &str, staging_root: Option<&Path>) -> Result<(Journal, Dom)> {
         let src = self.live()?;
-        let mut dom = src.load_at(at_seq)?;
-        let (at_record, cut, copied_seq, partial_frame) = if at_seq == 0 {
-            (None, src.data_start, 0, VecDeque::new())
+        let (mut dom, mut at) = src.restore_at(at_seq)?;
+        if at_seq > 0 && at.record.1 > at_seq {
+            at = src.reader_at(at_seq)?;
+            at.expect(at_seq)?;
+        }
+        let (start, first) = at.record;
+        let (end, complete) = (at.offset, at.queued.is_empty());
+        drop(at);
+        let (cut, copied_seq, partial_frame) = if complete {
+            (end, at_seq, VecDeque::new())
         } else {
-            let mut at = src.reader_before(at_seq)?;
-            loop {
-                let first = at.expect(at_seq)?;
-                let last = at.next_frame_seq - 1;
-                if last == at_seq { break (Some(at.record), at.offset, at_seq, VecDeque::new()); }
-                if last > at_seq {
-                    let before = first.seq - 1;
-                    at.queued.truncate((at_seq - first.seq) as usize);
-                    at.queued.push_front(first);
-                    break (None, at.record.0, before, at.queued);
-                }
-                at.queued.clear();
-            }
+            let mut frame = Patches::new(&src.path, start, end, first)?;
+            let head = frame.expect(at_seq)?;
+            frame.queued.truncate((at_seq - first) as usize);
+            frame.queued.push_front(head);
+            (start, first - 1, frame.queued)
         };
         let dir = staging_root.or_else(|| src.dir.parent()).unwrap_or(Path::new(".")).join(new_session_id);
         let parent = Parent { session_id: self.session_id.clone(), forked_at: at_seq };
@@ -548,8 +547,8 @@ impl Journal {
             let (from, to) = (src.data_start, out.data_start);
             let shift = move |offset: u64| offset - from + to;
             out.pending = 1;
-            if let Some((offset, seq)) = at_record {
-                out.record_frame((shift(offset), seq), shift(cut), copied_seq);
+            if complete && at_seq > 0 {
+                out.record_frame((shift(start), first), shift(cut), copied_seq);
             } else {
                 (out.end, out.last_seq) = (shift(cut), copied_seq);
             }
@@ -745,6 +744,10 @@ impl Inner {
     }
 
     fn load_at(&self, seq: u64) -> Result<Dom> {
+        self.restore_at(seq).map(|(dom, _)| dom)
+    }
+
+    fn restore_at(&self, seq: u64) -> Result<(Dom, Patches)> {
         if seq > self.last_seq {
             return fail(Errc::InvalidArgument, format!("seq {seq} is past the last patch {}", self.last_seq));
         }
@@ -776,16 +779,16 @@ impl Inner {
         Ok(lineage)
     }
 
-    fn replay(&self, mut dom: Dom, offset: u64, target: u64) -> Result<Dom> {
+    fn replay(&self, mut dom: Dom, offset: u64, target: u64) -> Result<(Dom, Patches)> {
         let mut reader = Patches::new(&self.path, offset, self.end, dom.seq() + 1)?;
         while dom.seq() < target {
             let patch = reader.expect(target)?;
             dom.apply(&patch).with_context(|| format!("replaying patch {}", patch.seq))?;
         }
-        Ok(dom)
+        Ok((dom, reader))
     }
 
-    fn reader_before(&self, seq: u64) -> Result<Patches> {
+    fn reader_at(&self, seq: u64) -> Result<Patches> {
         if seq > self.last_seq + 1 {
             return fail(Errc::InvalidArgument, format!("seq {seq} is past the last patch {}", self.last_seq));
         }
@@ -796,11 +799,7 @@ impl Inner {
         } else {
             self.snapshots.iter().rev().find(|s| s.seq < seq).map_or((self.data_start, 1), |s| (s.offset, s.seq + 1))
         };
-        Patches::new(&self.path, offset, self.end, next)
-    }
-
-    fn reader_at(&self, seq: u64) -> Result<Patches> {
-        let mut reader = self.reader_before(seq)?;
+        let mut reader = Patches::new(&self.path, offset, self.end, next)?;
         while reader.next_frame_seq < seq {
             let first = reader.expect(seq)?;
             let skip = seq.min(reader.next_frame_seq) - first.seq - 1;
