@@ -6,7 +6,7 @@ use crate::apps::{self, Candidate};
 use crate::activity::{Activity, Deadline};
 use crate::{HARNESS, USAGE, call_title, task_output, workflow::{self, Workflow}};
 use super::permission::{self, LaunchPermission};
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result};
 use omgui_harness_runtime::insert_root;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -258,7 +258,8 @@ pub struct Mapper {
     session: SessionProjection,
     native: NativeHistory,
     sink: Arc<dyn PatchSink>,
-    ledger: TurnLedger<Key>,
+    ledger: TurnLedger,
+    open: HashMap<Key, NodeId>,
     title_revision: u64,
     permission_revision: u64,
     pub(super) caller: permission::CallerPermission,
@@ -474,7 +475,7 @@ impl Mapper {
 
     fn new_attempt(sink: Arc<dyn PatchSink>, root: NodeId, session: SessionProjection, native: NativeHistory) -> Self {
         let (ledger, calls, jobs) = (TurnLedger::new(root), HashMap::new(), HashMap::new());
-        Self { activity: Activity::default(), sink, ledger, session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
+        Self { activity: Activity::default(), sink, ledger, open: HashMap::new(), session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
             caller: Default::default(), delegated_mode: None,
             mcp_auth_required: BTreeSet::new(), mcp_announced: BTreeSet::new(), app_capabilities: Default::default(), restore_plan: false, endpoint: None, version_warning: false, context: None, context_window: None, compact_window: None, compact_percent: None }
     }
@@ -554,7 +555,7 @@ impl Mapper {
     }
 
     pub(super) fn turn(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|t| t.node)
+        self.ledger.active()
     }
 
     pub(super) fn check_steer_turn(&self, turn: NodeId) -> Result<()> {
@@ -713,6 +714,7 @@ impl Mapper {
 
     fn begin_turn(&mut self, id: &str) -> Result<NodeId> {
         let node = self.ledger.begin(&DomWriter::new(&*self.sink), None)?;
+        self.open.clear();
         self.w().set(node, attr::STARTED, now_ms())?;
         if !id.is_empty() {
             self.w().set(node, attr::ID, id)?;
@@ -758,15 +760,15 @@ impl Mapper {
             self.w().set(cursor.node, attr::STATUS, status.as_str())?;
             self.pending_opening = None;
         }
+        let writer = DomWriter::new(&*self.sink);
         if status == TurnStatus::Done {
-            let open = self.ledger.turn().into_iter().flat_map(|turn| turn.open.iter());
-            let messages: Vec<_> = open.filter_map(|(key, node)| matches!(key, Key::Message(_)).then_some(*node)).collect();
-            for node in messages {
-                self.finish_message(node)?;
+            for (_, node) in self.open.extract_if(|key, _| matches!(key, Key::Message(_))) {
+                writer.set(node, attr::STATUS, MessageStatus::Done)?;
             }
         }
-        let closed = self.ledger.end_turn(&DomWriter::new(&*self.sink), status, |_| {})?;
-        for (key, node) in closed.into_iter().flat_map(|turn| turn.open) {
+        let open = std::mem::take(&mut self.open);
+        self.ledger.end_turn(&writer, status, open.values().copied(), |_| {})?;
+        for (key, node) in open {
             let Key::Call(id) = key else { continue };
             self.calls.remove(&id);
             self.w().set(node, attr::ENDED, now_ms())?;
@@ -898,18 +900,8 @@ impl Mapper {
 
     pub(super) fn record_effort(&mut self, preference: Option<&str>, effort: Option<&str>) -> Result<()> {
         let writer = DomWriter::new(&*self.sink);
-        for (key, current, next) in [
-            (EFFORT_PREFERENCE, &mut self.session.effort_preference, preference),
-            (attr::EFFORT, &mut self.session.effort, effort),
-        ] {
-            if current.as_deref() == next { continue }
-            match next {
-                Some(value) => writer.set(self.ledger.session, key, value)?,
-                None => writer.clear(self.ledger.session, key)?,
-            }
-            *current = next.map(str::to_owned);
-        }
-        Ok(())
+        self.ledger.sync_session_text(&writer, EFFORT_PREFERENCE, &mut self.session.effort_preference, preference)?;
+        self.ledger.sync_session_text(&writer, attr::EFFORT, &mut self.session.effort, effort)
     }
 
     pub fn title_revision(&self) -> u64 { self.title_revision }
@@ -970,12 +962,8 @@ impl Mapper {
 
     fn record_title(&mut self, title: &str) -> Result<()> {
         let title = title.trim();
-        if title.is_empty() || self.session.title.as_deref() == Some(title) {
-            return Ok(());
-        }
-        self.w().set(self.ledger.session, attr::TITLE, title)?;
-        self.session.title = Some(title.to_owned());
-        Ok(())
+        if title.is_empty() { return Ok(()) }
+        self.ledger.sync_session_text(&DomWriter::new(&*self.sink), attr::TITLE, &mut self.session.title, Some(title))
     }
 
     pub fn record_model(&mut self, model: &str) -> Result<()> {
@@ -1100,7 +1088,7 @@ impl Mapper {
     }
 
     pub(super) fn is_turn_progress(&self, kind: &str, raw: &Value) -> bool {
-        let active_call = |id: &Value| id.as_str().is_some_and(|id| self.ledger.get(&Key::Call(id.to_owned())).is_some());
+        let active_call = |id: &Value| id.as_str().is_some_and(|id| self.open.contains_key(&Key::Call(id.to_owned())));
         match kind {
             "assistant" | "stream_event" => foreground_response(kind, raw),
             "user" => raw["parent_tool_use_id"].is_null() && raw["isReplay"] != true
@@ -1559,7 +1547,7 @@ impl Mapper {
             let attrs = [(attr::TOOL, V::from(tool)), (attr::CALL_ID, id.into()), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, V::Int(now_ms()))];
             let node = self.w().insert(turn, E::Call, attrs, "")?;
             let target = self.w().insert(node, E::Input, [(attr::FORMAT, "json")], text)?;
-            self.ledger.open(Key::Call(id.to_owned()), node);
+            self.open.insert(Key::Call(id.to_owned()), node);
             self.calls.insert(id.to_owned(), Call { node, tool: tool.into(), input: Value::Null, job: None, task: None });
             return Ok(StreamBlock { kind, node, target, streamed: false });
         }
@@ -1567,16 +1555,14 @@ impl Mapper {
             Some(body) => body["model"].as_str(),
             None => self.stream.as_ref().and_then(|s| s.model.as_deref()),
         };
-        let mut attrs = vec![(attr::ROLE, V::from(Role::Assistant)), (attr::STATUS, MessageStatus::Streaming.into())];
-        attrs.extend((kind == "thinking").then(|| (attr::KIND, MessageKind::Thinking.into())));
-        attrs.extend(model.map(|m| (attr::MODEL, m.into())));
+        let attrs = assistant_attrs(kind == "thinking", model, None);
         let node = self.w().insert(turn, E::Message, attrs, text)?;
-        self.ledger.open(Key::Message(node), node);
+        self.open.insert(Key::Message(node), node);
         Ok(StreamBlock { kind, node, target: node, streamed: false })
     }
 
     fn finish_message(&mut self, node: NodeId) -> Result<()> {
-        match self.ledger.take(&Key::Message(node)) {
+        match self.open.remove(&Key::Message(node)) {
             Some(_) => self.w().set(node, attr::STATUS, MessageStatus::Done),
             None => Ok(()),
         }
@@ -1720,13 +1706,12 @@ impl Mapper {
         let output = tasks::ToolResult { block: &block, structured, text: &text };
         let task = self.turn().zip(task);
         let is_error = self.native.lists.apply_result(&w, self.ledger.session, task, output, &mut attrs)?;
-        attrs.push((attr::IS_ERROR, V::Bool(is_error)));
         attrs.extend(uuid.map(|uuid| (UUID_ATTR, uuid.into())));
         attrs.extend(json.then(|| (attr::FORMAT, "json".into())));
-        let result = w.insert(node, E::Result, attrs, text)?;
+        let result = insert_result(&w, node, text, Some(is_error), attrs)?;
         if uuid.is_some() && let Some(turn) = self.turn() { self.allocate_cursor(turn, result)?; }
         self.w().close(node, if is_error { CallStatus::Error } else { CallStatus::Done })?;
-        self.ledger.take(&Key::Call(id.to_owned()));
+        self.open.remove(&Key::Call(id.to_owned()));
         let status = if is_error { JobStatus::Error } else { JobStatus::Done };
         if let Some(task) = self.foreground_agents.iter().find_map(|(task, tool)| (tool == id).then(|| task.clone())) {
             self.end_task(&task, status, None)?;
@@ -2007,14 +1992,7 @@ impl Mapper {
             self.w().close(decision, DecisionStatus::Cancelled)?;
             self.ledger.answered(decision);
         }
-        self.resume_turn()
-    }
-
-    fn resume_turn(&mut self) -> Result<()> {
-        match self.turn() {
-            Some(turn) if self.pending.is_empty() => self.w().set(turn, attr::STATUS, TurnStatus::Running),
-            _ => Ok(()),
-        }
+        self.ledger.resume_if(&self.w(), |_| self.pending.is_empty())
     }
 
     fn approval_options(&self) -> &'static [&'static str] {
@@ -2051,7 +2029,7 @@ impl Mapper {
                 self.restore_plan = true;
             }
         }
-        self.resume_turn()?;
+        self.ledger.resume_if(&self.w(), |_| self.pending.is_empty())?;
         Ok(Some(control_response(&pending.request_id, Ok(response))))
     }
 

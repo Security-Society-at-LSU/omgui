@@ -1,6 +1,6 @@
 use super::{HARNESS, canonical, str_at};
 use omgui_rpc::rpc::id_key;
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result};
 use omgui_harness_runtime::insert_root;
 use omgui_journal::usage::{USAGE_MODE, UsageMode};
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -8,7 +8,7 @@ use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::schema::TEXT;
 use omgui_core_api::writer::DomWriter;
 use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobKind, JobStatus, MessageKind, MessageStatus, Role, TextUpdate, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, JobKind, JobStatus, MessageStatus, Role, TextUpdate, TodoState, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
@@ -102,14 +102,14 @@ const REQUESTS: &[(&str, Request)] = &[
 ];
 
 pub struct Mapper {
-    pub(super) ledger: TurnLedger<Arc<str>>,
+    pub(super) ledger: TurnLedger,
     pub(super) model: Option<String>,
     turns: Vec<NodeId>,
     pub(super) turn_id: Option<String>,
     prompted: bool,
     once_approvals_only: bool,
     retry: Option<NodeId>,
-    items: HashMap<Arc<str>, Item>,
+    items: HashMap<String, Item>,
     usage: Option<[Option<i64>; TOKEN_COUNTERS.len()]>,
     todos: Vec<NodeId>,
     jobs: HashMap<String, NodeId>,
@@ -198,7 +198,7 @@ impl Mapper {
     pub fn steer_turn(&self, turn: NodeId) -> Result<&str> {
         Errc::Busy.reject_if(self.ledger.state() == SessionState::Waiting,
             "Answer the pending decision before steering the current turn.")?;
-        Errc::Conflict.reject_if(!self.ledger.turn().is_some_and(|current| current.node == turn),
+        Errc::Conflict.reject_if(self.ledger.active() != Some(turn),
             "The selected Codex turn has already ended.")?;
         self.turn_id.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::Busy, "Codex has not acknowledged the previous prompt."))
     }
@@ -306,10 +306,8 @@ impl Mapper {
         if let Some(item) = self.items.get(id) {
             return Ok(item.node);
         }
-        let mut attrs: Attrs = vec![(attr::ROLE, Role::Assistant.into()), (attr::STATUS, MessageStatus::Streaming.into()), (attr::ID, id.into())];
-        attrs.extend((item_type == "reasoning").then(|| (attr::KIND, MessageKind::Thinking.into())));
-        attrs.extend(self.model.as_deref().map(|m| (attr::MODEL, m.into())));
-        attrs.extend((item_type == "plan").then(|| ("x-codex-item", "plan".into())));
+        let attrs = assistant_attrs(item_type == "reasoning", self.model.as_deref(), Some(id))
+            .chain((item_type == "plan").then(|| ("x-codex-item", "plan".into())));
         let parent = self.ensure_turn(turn_id, w)?;
         let node = w.insert(parent, E::Message, attrs, "")?;
         self.track(id, node, Some(E::Message));
@@ -317,11 +315,7 @@ impl Mapper {
     }
 
     fn track(&mut self, id: &str, node: NodeId, open: Option<E>) -> &mut Item {
-        let id = Arc::<str>::from(id);
-        if open.is_some() {
-            self.ledger.open(id.clone(), node);
-        }
-        self.items.entry(id).insert_entry(Item { node, open, has_text: false, result: None, diff: String::new() }).into_mut()
+        self.items.entry(id.to_owned()).insert_entry(Item { node, open, has_text: false, result: None, diff: String::new() }).into_mut()
     }
 
     fn text_delta(&mut self, params: &Json, item_type: &str, w: &DomWriter) -> Result<()> {
@@ -346,7 +340,7 @@ impl Mapper {
         let Some(item) = self.items.get_mut(id) else { return Ok(()) };
         match item.result {
             Some(result) => w.append(result, delta)?,
-            None => item.result = Some(w.insert(item.node, E::Result, Attrs::new(), delta)?),
+            None => item.result = Some(insert_result(w, item.node, delta, None, [])?),
         }
         Ok(())
     }
@@ -413,7 +407,7 @@ impl Mapper {
                     self.start_call(turn_id, id, &item, w)?;
                 }
                 if started { return Ok(()) }
-                if let Some(entry) = self.take_item(id) {
+                if let Some(entry) = self.items.remove(id) {
                     return self.finish_call(entry, item, w);
                 }
                 let parent = self.ensure_turn(turn_id, w)?;
@@ -433,7 +427,7 @@ impl Mapper {
             w.reconcile_text(node, TextUpdate::Final(text))?;
         }
         w.set(node, attr::STATUS, MessageStatus::Done)?;
-        self.take_item(id);
+        self.items.remove(id);
         Ok(())
     }
 
@@ -453,12 +447,6 @@ impl Mapper {
         };
         self.track(id, node, None);
         Ok(())
-    }
-
-    fn take_item(&mut self, id: &str) -> Option<Item> {
-        let (key, item) = self.items.remove_entry(id)?;
-        self.ledger.take(&key);
-        Some(item)
     }
 
     fn finish_call(&mut self, entry: Item, mut item: Json, w: &DomWriter) -> Result<()> {
@@ -494,7 +482,7 @@ impl Mapper {
                 w.set(result, attr::IS_ERROR, is_error)?;
                 result
             }
-            None => w.insert(entry.node, E::Result, [(attr::IS_ERROR, is_error)], output.unwrap_or_default())?,
+            None => insert_result(w, entry.node, output.unwrap_or_default(), Some(is_error), [])?,
         };
         if let Some(code) = exit_code {
             w.set(result, "x-exit-code", code)?;
@@ -507,7 +495,7 @@ impl Mapper {
     }
 
     fn agent_jobs(&mut self, call: NodeId, item: &Json, w: &DomWriter) -> Result<()> {
-        let Some(parent) = self.ledger.turn().map(|t| t.node) else { return Ok(()) };
+        let Some(parent) = self.ledger.active() else { return Ok(()) };
         let spawn = str_at(item, "tool") == Some("spawnAgent");
         for thread in item.get("receiverThreadIds").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
             let state = item.get("agentsStates").and_then(|s| s.get(thread)).and_then(|s| str_at(s, "status"));
@@ -575,7 +563,7 @@ impl Mapper {
     }
 
     fn end_turn(&mut self, status: TurnStatus, detail: Option<(&str, &str)>, w: &DomWriter) -> Result<()> {
-        let Some(turn) = self.ledger.turn().map(|t| t.node) else { return Ok(()) };
+        let Some(turn) = self.ledger.active() else { return Ok(()) };
         if let Some((kind, message)) = detail {
             w.ext(turn, HARNESS, kind, message)?;
         }
@@ -586,11 +574,12 @@ impl Mapper {
                 .chain([(USAGE_MODE, UsageMode::Cumulative.as_str().into())]);
             w.insert(turn, E::Usage, tokens, "")?;
         }
-        let Some(closed) = self.ledger.end_turn(w, status, |_| {})? else { return Ok(()) };
+        let open = self.items.values().filter_map(|item| Some((item.node, item.open?)));
+        let Some(closed) = self.ledger.end_turn(w, status, open.clone().map(|(node, _)| node), |_| {})? else { return Ok(()) };
         let now = now_ms();
-        for (key, node) in closed.open {
-            match self.items.get(&key).and_then(|i| i.open) {
-                Some(E::Call) => w.set(node, attr::ENDED, now)?,
+        for (node, kind) in open {
+            match kind {
+                E::Call => w.set(node, attr::ENDED, now)?,
                 _ if status == TurnStatus::Done => w.set(node, attr::STATUS, MessageStatus::Done)?,
                 _ => {}
             }
@@ -644,7 +633,7 @@ impl Mapper {
 
     fn decision_target(&mut self, params: &Json, w: &DomWriter) -> Result<(NodeId, Option<NodeId>)> {
         let call = str_at(params, "itemId").and_then(|id| self.items.get(id)).map(|item| item.node);
-        let parent = match (call.or_else(|| self.ledger.turn().map(|t| t.node)), str_at(params, "turnId")) {
+        let parent = match (call.or_else(|| self.ledger.active()), str_at(params, "turnId")) {
             (Some(node), _) => node,
             (None, Some(id)) => self.ensure_turn(Some(id), w)?,
             (None, None) => self.ledger.session,

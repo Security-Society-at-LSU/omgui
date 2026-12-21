@@ -88,7 +88,7 @@ pub struct Dialect<M: 'static> {
     pub command: fn(&Engine<M>, Cmd) -> Fut<'_, Json>,
     pub approval_mode: fn(&M, bool) -> Option<String>,
     pub models: fn(&Engine<M>) -> Fut<'_, Vec<HarnessModel>>,
-    pub ledger: fn(&mut M) -> &mut TurnLedger<String>,
+    pub ledger: fn(&mut M) -> &mut TurnLedger,
     pub quit: Option<fn() -> Json>,
     pub new_mapper: fn(NodeId, &SessionConfig) -> Result<M>,
     pub resume_mapper: fn(&Dom, &SessionConfig) -> Result<M>,

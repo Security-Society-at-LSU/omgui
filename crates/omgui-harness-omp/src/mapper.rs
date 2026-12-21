@@ -2,7 +2,7 @@ use omgui_journal::editor_files::JournalPrompt;
 use super::HARNESS;
 use super::rpc::{AgentRunUpdate, AskAnswer, AskQuestion, AssistantEvent, CompactionResult, Event, Incoming, PromptError, PromptStatus, SubagentLifecycle, SubagentProgress, UiRequest, UiResponse, task_run_results};
 use super::todo::{self, CurrentTodos};
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr};
 use omgui_journal::agent_run::RunDetails;
 use omgui_journal::output::omp_bash_spill;
 use omgui_harness_api::{Answer, Prompt, SessionState};
@@ -231,7 +231,7 @@ impl PromptTarget {
 
 #[derive(Debug)]
 pub struct Mapper {
-    ledger: TurnLedger<String>,
+    ledger: TurnLedger,
     open: Open,
     subagents: HashMap<String, Vec<SubagentJob>>,
     queued: VecDeque<PendingPrompt>,
@@ -318,7 +318,7 @@ impl Mapper {
     }
 
     pub(super) fn turn(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|t| t.node)
+        self.ledger.active()
     }
 
     pub fn state(&self) -> SessionState {
@@ -620,19 +620,19 @@ impl Mapper {
             w.set(call, attr::ENDED, ended)?;
             if let Some(job) = tool.job { w.set(job, attr::ENDED, ended)?; }
             if let Some(result) = result {
-                let mut attrs = vec![(attr::IS_ERROR, Value::from(is_error))];
-                if !is_error && let Some(diff) = edit_diff(&tool.name, result) {
-                    attrs.push((native_attr::OMP_EDIT_DIFF, diff.into()));
-                }
-                if tool.name == "bash" && let Some(spill) = omp_bash_spill(result) {
-                    let marker = if spill.is_empty() || self.native_output_scope.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}:{spill}", self.native_output_scope)
-                    };
-                    attrs.push((native_attr::OMP_FULL_OUTPUT, marker.into()));
-                }
-                w.insert(call, K::Result, attrs, content(result).unwrap_or_else(|| result.to_string()))?;
+                let attrs = if tool.name == "bash" {
+                    omp_bash_spill(result).map(|spill| {
+                        let marker = if spill.is_empty() || self.native_output_scope.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}:{spill}", self.native_output_scope)
+                        };
+                        (native_attr::OMP_FULL_OUTPUT, marker.into())
+                    })
+                } else if !is_error {
+                    edit_diff(&tool.name, result).map(|diff| (native_attr::OMP_EDIT_DIFF, diff.into()))
+                } else { None };
+                insert_result(w, call, content(result).unwrap_or_else(|| result.to_string()), Some(is_error), attrs)?;
             }
             tool.status = if is_error { CallStatus::Error } else { CallStatus::Done };
             w.set(call, attr::STATUS, tool.status)?;
@@ -1061,7 +1061,7 @@ impl Mapper {
         let (reply, typed) = self.reply(id, answer)?;
         w.answer(id, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.ledger.answered(id);
-        self.turn().iter().try_for_each(|turn| w.set(*turn, attr::STATUS, TurnStatus::Running))?;
+        self.ledger.resume_if(w, |_| true)?;
         self.open.requests.remove(&id);
         if typed.is_some() { self.open.typed = typed; }
         Ok(Some(reply))
@@ -1298,12 +1298,7 @@ fn persist_details(w: &DomWriter, job: &mut SubagentJob) -> Result<()> {
         for (_, call) in job.delegates.drain() { w.close(call, CallStatus::Cancelled)?; }
     }
     job.details.last_update_ms = Some(w.now());
-    let encoded = job.details.encode();
-    if job.last_encoded != encoded {
-        w.set(job.node, attr::RUN_DETAILS, encoded.as_str())?;
-        job.last_encoded = encoded;
-    }
-    Ok(())
+    sync_attr(w, job.node, attr::RUN_DETAILS, &mut job.last_encoded, job.details.encode())
 }
 
 fn patch_usage(w: &DomWriter, job: &mut SubagentJob, mut usage: Vec<(&'static str, Value)>, force: bool) -> Result<bool> {

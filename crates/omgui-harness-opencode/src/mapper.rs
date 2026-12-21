@@ -1,5 +1,5 @@
 use omgui_journal::editor_files::JournalPrompt;
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, insert_result, sync_attr, update_attr};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -197,7 +197,7 @@ struct ToolState {
     text: String,
     child: Option<String>,
     oc: String,
-    output: Option<(String, bool)>,
+    output: Option<String>,
 }
 
 type Usage = ([i64; 5], f64);
@@ -238,7 +238,7 @@ pub struct Mapper {
     session_oc: String,
     title: Option<String>,
     revert: Option<String>,
-    ledger: TurnLedger<String>,
+    ledger: TurnLedger,
     current: TurnState,
     turns: HashMap<String, NodeId>,
     turn_seq: Vec<NodeId>,
@@ -282,14 +282,6 @@ fn sync_optional<T: PartialEq + Clone + Into<Value>>(w: &DomWriter, node: NodeId
     Ok(())
 }
 
-fn sync_attr<T: PartialEq + Clone + Into<Value>>(w: &DomWriter, node: NodeId, name: &str, current: &mut T, value: T) -> Result<()> {
-    if *current != value {
-        w.set(node, name, value.clone())?;
-        *current = value;
-    }
-    Ok(())
-}
-
 fn todo_state(status: &str) -> Option<TodoState> {
     if status == "completed" { Some(TodoState::Done) } else { TodoState::parse(status) }
 }
@@ -299,6 +291,16 @@ fn unknown_decision(decision: NodeId) -> Error {
 }
 
 impl ToolState {
+    fn write_output(&mut self, w: &DomWriter, call: NodeId, result: Option<NodeId>) -> Result<Option<NodeId>> {
+        let Some(text) = self.output.take() else { return Ok(result) };
+        if let Some(node) = result {
+            w.reconcile_text(node, TextUpdate::Growing(&text))?;
+            return Ok(result);
+        }
+        let error = (self.status == CallStatus::Error).then_some(true);
+        insert_result(&w.at(self.ended.unwrap_or_else(|| w.now())), call, text, error, []).map(Some)
+    }
+
     fn of(mut part: Json) -> Self {
         remove(&mut part, "type");
         let call_id = take_string(&mut part, "callID").unwrap_or_default();
@@ -312,8 +314,8 @@ impl ToolState {
         let (status, output) = match str_at(state, "/status").unwrap_or("pending") {
             "pending" => (CallStatus::Pending, None),
             "running" => (CallStatus::Running, None),
-            "error" => (CallStatus::Error, Some((error.unwrap_or_default(), true))),
-            "completed" => (CallStatus::Done, Some((output.unwrap_or_default(), false))),
+            "error" => (CallStatus::Error, Some(error.unwrap_or_default())),
+            "completed" => (CallStatus::Done, Some(output.unwrap_or_default())),
             _ => (CallStatus::Done, None),
         };
         let (started, ended) = (int_at(state, "/time/start"), int_at(state, "/time/end"));
@@ -385,10 +387,6 @@ impl Mapper {
         self.ledger.state()
     }
 
-    fn active(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|turn| turn.node)
-    }
-
     fn insert_turn(&mut self, w: &DomWriter, id: Option<&str>, started: i64) -> Result<NodeId> {
         let mut attrs: Attrs = vec![(attr::STATUS, TurnStatus::Running.into()), (attr::STARTED, started.into())];
         attrs.extend(id.map(|id| (attr::ID, id.into())));
@@ -403,7 +401,7 @@ impl Mapper {
     }
 
     pub fn begin_turn(&mut self, w: &DomWriter, message_id: &str, prompt: &Prompt) -> Result<NodeId> {
-        Errc::Busy.reject_if(self.active().is_some(), "a turn is already running")?;
+        Errc::Busy.reject_if(self.ledger.active().is_some(), "a turn is already running")?;
         let turn = self.insert_turn(w, Some(message_id), w.now())?;
         let mut attrs: Attrs = vec![(attr::ROLE, Role::User.into()), (attr::STATUS, MessageStatus::Done.into()), (X_MESSAGE, message_id.into())];
         attrs.extend((!prompt.by.is_empty()).then(|| (attr::BY, prompt.by.as_str().into())));
@@ -464,7 +462,7 @@ impl Mapper {
             Known::SessionUpdated { info } if str_at(&info, "/id").is_some_and(primary) => self.session_updated(w, info),
             Known::SessionStatus { at, status } if primary(&at.session) => match str_at(&status, "/type") {
                 Some("idle") => self.close_active(w, None),
-                Some("retry") => w.ext(self.active().unwrap_or(self.ledger.session), HARNESS, "session.status", status).map(drop),
+                Some("retry") => w.ext(self.ledger.active().unwrap_or(self.ledger.session), HARNESS, "session.status", status).map(drop),
                 _ => Ok(()),
             },
             Known::SessionIdle(at) if primary(&at.session) => self.close_active(w, None),
@@ -486,25 +484,19 @@ impl Mapper {
     }
 
     fn session_updated(&mut self, w: &DomWriter, info: Json) -> Result<()> {
-        if let Some(title) = str_at(&info, "/title").filter(|t| Some(*t) != self.title.as_deref()) {
-            w.set(self.ledger.session, attr::TITLE, title)?;
-            self.title = Some(title.to_owned());
+        if let Some(title) = str_at(&info, "/title") {
+            self.ledger.sync_session_text(w, attr::TITLE, &mut self.title, Some(title))?;
         }
         let revert = info.get("revert").filter(|r| !r.is_null()).map(Json::to_string);
-        if revert != self.revert {
-            match &revert {
-                Some(r) => w.set(self.ledger.session, X_REVERT, r.as_str())?,
-                None => w.clear(self.ledger.session, X_REVERT)?,
-            }
-            self.revert = revert;
-        }
+        update_attr(w, self.ledger.session, X_REVERT, self.revert.as_deref(), revert.as_deref())?;
+        self.revert = revert;
         sync_attr(w, self.ledger.session, X_OC, &mut self.session_oc, session_residual(info))
     }
 
     fn session_error(&mut self, w: &DomWriter, error: Option<Json>) -> Result<()> {
         let Some(error) = error else { return Ok(()) };
         let aborted = str_at(&error, "/name") == Some("MessageAbortedError");
-        let turn = self.active();
+        let turn = self.ledger.active();
         if turn.is_some() {
             if aborted { self.current.aborted = true } else { self.current.error = true }
         }
@@ -538,7 +530,7 @@ impl Mapper {
         if !oc.is_empty() {
             w.set(turn, X_OC, oc.as_str())?;
         }
-        if let Some(model) = model_at(&info, "/model/providerID", "/model/modelID").filter(|_| self.active() == Some(turn)) {
+        if let Some(model) = model_at(&info, "/model/providerID", "/model/modelID").filter(|_| self.ledger.active() == Some(turn)) {
             self.current.model = Some(model);
         }
         self.messages.insert(id, Msg { turn, ext: None, oc, model: None, compacted: false });
@@ -564,7 +556,7 @@ impl Mapper {
             }
             None => {
                 let parent = str_at(info, "/parentID").and_then(|p| self.turns.get(p)).copied();
-                let turn = match parent.or(self.active()) {
+                let turn = match parent.or(self.ledger.active()) {
                     Some(turn) => turn,
                     None => self.insert_turn(w, None, w.now())?,
                 };
@@ -575,7 +567,7 @@ impl Mapper {
             }
         };
         let completed = int_at(info, "/time/completed");
-        if self.active() == Some(turn) {
+        if self.ledger.active() == Some(turn) {
             let st = &mut self.current;
             if let Some(model) = self.messages.get(id).and_then(|m| m.model.clone()) {
                 st.model = Some(model);
@@ -626,7 +618,7 @@ impl Mapper {
                 }
                 !request.slots.is_empty()
             });
-            if self.active() == Some(msg.turn) {
+            if self.ledger.active() == Some(msg.turn) {
                 self.ledger = TurnLedger::new(self.ledger.session);
             }
             return Ok(());
@@ -696,7 +688,7 @@ impl Mapper {
 
     fn tool_part(&mut self, w: &DomWriter, id: String, message: String, part: Json, turn: NodeId) -> Result<()> {
         let mut tool = ToolState::of(part);
-        let writes_todos = tool.tool == "todowrite" && matches!(tool.output, Some((_, false)));
+        let writes_todos = tool.tool == "todowrite" && tool.status == CallStatus::Done && tool.output.is_some();
         let part = match self.parts.entry(id) {
             Entry::Occupied(slot) => {
                 let part = slot.into_mut();
@@ -753,7 +745,7 @@ impl Mapper {
         } else {
             (String::new(), std::borrow::Cow::Owned(payload))
         };
-        if part["type"] == "step-finish" && self.active() == Some(turn) {
+        if part["type"] == "step-finish" && self.ledger.active() == Some(turn) {
             let tokens = ["input", "output", "reasoning", "cache/read", "cache/write"].map(|key| int_at(part, &format!("/tokens/{key}")).unwrap_or(0));
             self.current.steps.insert(id.to_owned(), (tokens, part.pointer("/cost").and_then(Json::as_f64).unwrap_or(0.0)));
         }
@@ -779,7 +771,7 @@ impl Mapper {
     }
 
     fn close_active(&mut self, w: &DomWriter, forced: Option<TurnStatus>) -> Result<()> {
-        let Some(turn) = self.active() else { return Ok(()) };
+        let Some(turn) = self.ledger.active() else { return Ok(()) };
         let st = std::mem::take(&mut self.current);
         let status = forced.unwrap_or(if st.error { TurnStatus::Error } else if st.aborted { TurnStatus::Cancelled } else { TurnStatus::Done });
         let mut parts: Vec<&mut Part> = self.parts.values_mut().filter(|p| p.turn == turn).collect();
@@ -804,7 +796,7 @@ impl Mapper {
                 _ => {}
             }
         }
-        self.ledger.end_turn(w, status, |node| {
+        self.ledger.end_turn(w, status, [], |node| {
             self.waiting.remove(&node);
         })?;
         if let Some((tokens, cost)) = st.steps.values().copied().reduce(|(a, ac), (b, bc)| (std::array::from_fn(|i| a[i] + b[i]), ac + bc)) {
@@ -836,9 +828,7 @@ impl Mapper {
                 w.set(*node, attr::ORIGIN, "harness")?;
                 *legacy = false;
             }
-            if current.content != todo.content {
-                w.set_text(*node, todo.content.as_str())?;
-            }
+            update_attr(w, *node, omgui_core_api::schema::TEXT, Some(current.content.as_str()), Some(todo.content.as_str()))?;
             if current.status != todo.status || (state.is_some() && *raw_status) {
                 w.set(*node, attr::STATE, state.unwrap_or(TodoState::Pending))?;
                 match state {
@@ -848,9 +838,7 @@ impl Mapper {
                 }
                 *raw_status = state.is_none();
             }
-            if current.priority != todo.priority {
-                w.set(*node, X_PRIORITY, todo.priority.as_str())?;
-            }
+            update_attr(w, *node, X_PRIORITY, Some(current.priority.as_str()), Some(todo.priority.as_str()))?;
             *current = todo;
         }
         for TrackedTodo { node, .. } in self.todos.drain(count.min(self.todos.len())..) {
@@ -872,7 +860,7 @@ impl Mapper {
         let running_child = self.children.get(session).filter(|_| session != self.native_id).and_then(Option::as_ref).map(|c| (c.call, c.turn));
         let (parent, call, turn) = match running_child.or_else(|| tool.and_then(|t| self.calls.get(&t.call_id)).copied()) {
             Some((call, turn)) => (call, Some(call), Some(turn)),
-            None => self.active().map_or((self.ledger.session, None, None), |turn| (turn, None, Some(turn))),
+            None => self.ledger.active().map_or((self.ledger.session, None, None), |turn| (turn, None, Some(turn))),
         };
         let id = Arc::<str>::from(request_id);
         let count = rows.len();
@@ -882,7 +870,7 @@ impl Mapper {
             let node = w.insert(parent, K::Decision, attrs, text)?;
             let index = (kind == DecisionKind::Question).then_some(i);
             self.track(id.clone(), Slot { node, index, turn, answer: None }, true, count);
-            if let Some(open) = turn.filter(|t| Some(*t) == self.active()) {
+            if let Some(open) = turn.filter(|t| Some(*t) == self.ledger.active()) {
                 self.ledger.wait(node);
                 w.set(open, attr::STATUS, TurnStatus::Waiting)?;
             }
@@ -967,10 +955,7 @@ impl Mapper {
     }
 
     fn resume_turn(&self, w: &DomWriter, turn: Option<NodeId>) -> Result<()> {
-        match turn {
-            Some(node) if self.ledger.turn().is_some_and(|t| t.node == node && !t.waiting.iter().any(|id| self.waiting.contains_key(id))) => w.set(node, attr::STATUS, TurnStatus::Running),
-            _ => Ok(()),
-        }
+        self.ledger.resume_if(w, |active| turn == Some(active.node) && !active.waiting.iter().any(|id| self.waiting.contains_key(id)))
     }
 
     fn resolve(&mut self, w: &DomWriter, request_id: &str, reply: impl Fn(usize) -> Option<Vec<String>>) -> Result<()> {
@@ -1023,7 +1008,7 @@ impl Mapper {
         for request in m.requests.values_mut() {
             request.slots.sort_unstable_by_key(|slot| slot.node);
         }
-        if let Some(turn) = m.active().and_then(|turn| dom.get(turn)) {
+        if let Some(turn) = m.ledger.active().and_then(|turn| dom.get(turn)) {
             m.current.last_ts = turn.int_attr(attr::STARTED).unwrap_or(0);
         }
         Ok(m)
@@ -1099,25 +1084,16 @@ fn new_call(w: &DomWriter, turn: NodeId, id: &str, message: &str, tool: &mut Too
     let w = w.at(at);
     let node = w.insert(turn, K::Call, attrs, "")?;
     let input = w.insert(node, K::Input, Attrs::new(), std::mem::take(&mut tool.text))?;
-    let result = tool.output.take().map(|(text, is_error)| insert_result(&w.at(tool.ended.unwrap_or(at)), node, text, is_error)).transpose()?;
+    let result = tool.write_output(&w, node, None)?;
     let title = tool.title.clone();
     Ok((node, Call { input, result, status: tool.status, title, started: Some(at), ended: tool.ended, job: None }))
-}
-
-fn insert_result(w: &DomWriter, call: NodeId, text: String, is_error: bool) -> Result<NodeId> {
-    let attrs: Attrs = is_error.then_some((attr::IS_ERROR, Value::Bool(true))).into_iter().collect();
-    w.insert(call, K::Result, attrs, text)
 }
 
 fn update_call(w: &DomWriter, node: NodeId, call: &mut Call, oc: &mut String, tool: &mut ToolState) -> Result<()> {
     w.reconcile_text(call.input, TextUpdate::Growing(&tool.text))?;
     sync_optional(w, node, attr::TITLE, &mut call.title, tool.title.as_ref())?;
     sync_optional(w, node, attr::STARTED, &mut call.started, tool.started.as_ref())?;
-    match (tool.output.take(), &mut call.result) {
-        (Some((text, _)), Some(node)) => w.reconcile_text(*node, TextUpdate::Growing(&text))?,
-        (Some((text, is_error)), result @ None) => *result = Some(insert_result(&w.at(tool.ended.unwrap_or_else(|| w.now())), node, text, is_error)?),
-        (None, _) => {}
-    }
+    call.result = tool.write_output(w, node, call.result)?;
     sync_optional(w, node, attr::ENDED, &mut call.ended, tool.ended.as_ref())?;
     if call.status != CallStatus::Cancelled {
         sync_attr(w, node, attr::STATUS, &mut call.status, tool.status)?;

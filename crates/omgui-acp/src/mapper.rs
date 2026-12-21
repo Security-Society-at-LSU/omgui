@@ -1,7 +1,7 @@
 use super::HARNESS;
 use super::host::Host;
 use crate::agent::{Agent, Decision, PolicyRequest};
-use omgui_codec::ledger::TurnLedger;
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, update_attr};
 use omgui_harness_runtime::delegation::mode_access;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{Answer, Prompt};
@@ -9,8 +9,8 @@ use omgui_harness_runtime::SessionConfig;
 use omgui_core_api::schema::TEXT;
 use omgui_core_api::writer::DomWriter;
 use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, Role, SessionMode, TodoState, TurnStatus, Value, attr};
-use omgui_core_api::{Draft, NodeId};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, SessionMode, TodoState, TurnStatus, Value, attr};
+use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result};
 use serde::Deserialize;
@@ -116,14 +116,6 @@ struct Todo {
     legacy: bool,
 }
 
-fn update_attr<T: Into<Value> + PartialEq>(w: &DomWriter, node: NodeId, name: &str, before: Option<T>, after: Option<T>) -> Result<bool> {
-    if before == after {
-        return Ok(false);
-    }
-    w.commit(Draft::Set { node, name: name.to_owned(), value: after.map(Into::into) })?;
-    Ok(true)
-}
-
 fn respond(id: Json, result: Json) -> Json {
     super::DIALECT.framing.response(id, "", Ok(result))
 }
@@ -141,7 +133,7 @@ impl Drop for Scratch {
 }
 
 pub struct AcpMapper {
-    pub(super) ledger: TurnLedger<String>,
+    pub(super) ledger: TurnLedger,
     turn: Turn,
     pub(super) model: Option<String>,
     pub(super) native: Option<String>,
@@ -345,18 +337,12 @@ impl AcpMapper {
         w.answer(decision, vec![canonical.to_owned()], &answer.by, answer.reason.as_deref())?;
         w.set(decision, X_OPTION, option_id.as_str())?;
         self.ledger.answered(decision);
-        if let Some(turn) = self.ledger.turn().filter(|_| self.decisions.is_empty()) {
-            w.set(turn.node, attr::STATUS, TurnStatus::Running)?;
-        }
+        self.ledger.resume_if(w, |_| self.decisions.is_empty())?;
         Ok(respond(rpc_id, json!({ "outcome": { "optionId": option_id, "outcome": "selected" } })))
     }
 
-    fn turn_node(&self) -> Option<NodeId> {
-        self.ledger.turn().map(|t| t.node)
-    }
-
     fn end_turn(&mut self, w: &DomWriter, end: TurnEnd) -> Result<Vec<Json>> {
-        let Some(node) = self.turn_node() else { return Ok(Vec::new()) };
+        let Some(node) = self.ledger.active() else { return Ok(Vec::new()) };
         let turn = std::mem::take(&mut self.turn);
         let cancelled = turn.interrupted || matches!(end, TurnEnd::Stop(StopReason::Cancelled) | TurnEnd::Closed { shutdown: true });
         let (turn_status, message_status) = match &end {
@@ -378,7 +364,7 @@ impl AcpMapper {
             TurnEnd::Failed(message) => w.ext(node, HARNESS, "error", message).map(drop)?,
             TurnEnd::Closed { shutdown: false } => w.ext(node, HARNESS, "error", "the agent exited").map(drop)?,
         }
-        self.ledger.end_turn(w, turn_status, |_| {})?;
+        self.ledger.end_turn(w, turn_status, [], |_| {})?;
         if let Some(agent) = self.agent.as_mut() {
             agent.turn_end(self.native.as_deref(), self.model.as_deref());
         }
@@ -392,9 +378,7 @@ impl AcpMapper {
             self.ledger.answered(node);
             frames.push(cancelled(rpc_id));
         }
-        if let Some(turn) = self.ledger.turn().filter(|_| !frames.is_empty()) {
-            w.set(turn.node, attr::STATUS, TurnStatus::Running)?;
-        }
+        self.ledger.resume_if(w, |_| !frames.is_empty())?;
         Ok(frames)
     }
 
@@ -402,7 +386,7 @@ impl AcpMapper {
         let kind = update["sessionUpdate"].as_str().unwrap_or("malformed");
         if matches!(kind, "tool_call" | "tool_call_update") {
             return match ToolCall::deserialize(update) {
-                Ok(call) if self.turn_node().is_some() => self.tool_call(w, call).map(drop),
+                Ok(call) if self.ledger.active().is_some() => self.tool_call(w, call).map(drop),
                 Ok(_) => self.ext_here(w, kind, update),
                 Err(e) => self.ext_here(w, kind, &format!("{e}: {update}")),
             };
@@ -431,7 +415,7 @@ impl AcpMapper {
         let content = &update["content"];
         let update_kind = update["sessionUpdate"].as_str().unwrap_or_default();
         let Some(text) = content["text"].as_str().filter(|_| content["type"] == "text") else { return self.ext_here(w, update_kind, update) };
-        let Some(turn) = self.turn_node() else { return w.ext(self.root(), HARNESS, update_kind, text).map(drop) };
+        let Some(turn) = self.ledger.active() else { return w.ext(self.root(), HARNESS, update_kind, text).map(drop) };
         let open = self.turn.message.as_ref().filter(|(_, k, id)| *k == kind && (message_id.is_none() || id.is_none() || *id == message_id));
         if let Some((node, ..)) = open {
             return w.append(*node, text);
@@ -439,17 +423,14 @@ impl AcpMapper {
         if let Some((previous, ..)) = self.turn.message.take() {
             w.set(previous, attr::STATUS, MessageStatus::Done)?;
         }
-        let mut attrs = vec![(attr::ROLE, Value::from(Role::Assistant)), (attr::STATUS, MessageStatus::Streaming.into())];
-        attrs.extend((kind == MessageKind::Thinking).then(|| (attr::KIND, kind.into())));
-        attrs.extend(self.model.as_deref().map(|m| (attr::MODEL, m.into())));
-        attrs.extend(message_id.as_deref().map(|id| (attr::ID, id.into())));
+        let attrs = assistant_attrs(kind == MessageKind::Thinking, self.model.as_deref(), message_id.as_deref());
         let node = w.insert(turn, E::Message, attrs, text)?;
         self.turn.message = Some((node, kind, message_id));
         Ok(())
     }
 
     fn tool_call(&mut self, w: &DomWriter, fields: ToolCall) -> Result<Option<NodeId>> {
-        let Some(turn) = self.turn_node() else { return Ok(None) };
+        let Some(turn) = self.ledger.active() else { return Ok(None) };
         let tool = fields.name.as_deref().or(fields.kind.as_deref());
         let call = match self.turn.calls.entry(fields.tool_call_id) {
             Entry::Occupied(entry) => {
@@ -567,7 +548,7 @@ impl AcpMapper {
             Some(call) => Some(call.node),
             None => self.tool_call(w, request.tool_call)?,
         };
-        let parent = call.or(self.turn_node()).unwrap_or(self.root());
+        let parent = call.or(self.ledger.active()).unwrap_or(self.root());
         let options = &request.options;
         let list = |f: fn(&PermissionOption) -> String| Value::from(options.iter().map(f).collect::<Vec<_>>());
         let request_id = rpc_id.as_str().map_or_else(|| rpc_id.to_string(), str::to_owned);
@@ -595,7 +576,7 @@ impl AcpMapper {
             };
             return Ok(vec![frame]);
         }
-        if let Some(turn) = self.turn_node() {
+        if let Some(turn) = self.ledger.active() {
             w.set(turn, attr::STATUS, TurnStatus::Waiting)?;
         }
         self.ledger.wait(node);
@@ -604,7 +585,7 @@ impl AcpMapper {
     }
 
     fn ext_here(&self, w: &DomWriter, kind: &str, raw: &(impl std::fmt::Display + ?Sized)) -> Result<()> {
-        w.ext(self.turn_node().unwrap_or(self.root()), HARNESS, kind, raw).map(drop)
+        w.ext(self.ledger.active().unwrap_or(self.root()), HARNESS, kind, raw).map(drop)
     }
 }
 
@@ -622,16 +603,16 @@ fn finish_call(w: &DomWriter, node: NodeId, status: CallStatus, content: Vec<Jso
     let is_text = |item: &Json| item["type"] == "content" && item.pointer("/content/text").is_some_and(Json::is_string);
     let (texts, other): (Vec<Json>, Vec<Json>) = content.into_iter().partition(is_text);
     let mut text = texts.iter().filter_map(|item| item.pointer("/content/text").and_then(Json::as_str)).collect::<Vec<_>>().join("\n");
-    let mut attrs = vec![(attr::IS_ERROR, Value::Bool(status == CallStatus::Error))];
+    let mut format = None;
     match raw_output.filter(|_| text.is_empty()) {
         Some(Json::String(output)) => text = output,
         Some(output) => {
-            attrs.push((attr::FORMAT, "json".into()));
+            format = Some((attr::FORMAT, "json".into()));
             text = output.to_string();
         }
         None => {}
     }
-    w.insert(node, E::Result, attrs, text)?;
+    insert_result(w, node, text, Some(status == CallStatus::Error), format)?;
     write_content(w, node, other)?;
     w.close(node, status)
 }

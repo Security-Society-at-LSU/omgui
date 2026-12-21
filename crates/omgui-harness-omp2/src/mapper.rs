@@ -121,7 +121,7 @@ type Replay<'a> = Option<&'a HashMap<(Handle, &'a str), &'a str>>;
 enum Pending { Approval { prompt_id: String, allow_session: bool }, Select { id: Json, options: Vec<String> } }
 
 pub struct Omp2Mapper {
-    pub(crate) ledger: TurnLedger<String>,
+    pub(crate) ledger: TurnLedger,
     high_water: u64,
     tree: HashMap<Handle, Node>,
     back: HashMap<NodeId, (Handle, NodeId)>,
@@ -136,7 +136,7 @@ pub struct Omp2Mapper {
 impl Omp2Mapper {
     pub fn new(root: NodeId) -> Self { Self::with_ledger(TurnLedger::new(root)) }
 
-    fn with_ledger(ledger: TurnLedger<String>) -> Self {
+    fn with_ledger(ledger: TurnLedger) -> Self {
         let (tree, back, streams, calls, decisions) = Default::default();
         Self { ledger, high_water: 0, tree, back, streams, pending: None, turn: None, open: BTreeMap::new(), calls, decisions }
     }
@@ -176,7 +176,7 @@ impl Omp2Mapper {
         for (id, is_call) in std::mem::take(&mut self.open) {
             if is_call { w.close(id, call)? } else { w.set(id, attr::STATUS, message)? }
         }
-        self.ledger.end_turn(w, status, |_| {}).map(drop)
+        self.ledger.end_turn(w, status, [], |_| {}).map(drop)
     }
 
     fn running_turn(&mut self) -> Option<NodeId> {
