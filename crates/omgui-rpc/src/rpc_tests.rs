@@ -265,11 +265,14 @@ async fn transport_exit_releases_a_pending_stdin_write() {
 
     let (mut input, mut peer) = tokio::io::duplex(1);
     let writer = async move { let _ = input.write_all(b"ok").await; };
-    wait_with_writer(writer, async {
+    let core = Core { framing: TestFraming, out: Mutex::default(), state: Mutex::default() };
+    let status = async {
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
         assert_eq!(first, *b"o");
-    }).await;
+        (None, None, std::future::ready(ExitCause::Other))
+    };
+    finish_transport(&core, writer, status, async { String::new() }).await;
 
     let mut next = [0u8];
     assert_eq!(peer.read(&mut next).await.unwrap(), 0, "transport exit must close stdin before the pending byte is written");

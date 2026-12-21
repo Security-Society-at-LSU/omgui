@@ -1,44 +1,13 @@
 use omgui_core_api::DecisionKind;
 use serde::{Deserialize, Serialize};
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum Feature {
-    Fork,
-    Rewind,
-    Compaction,
-    ClearContext,
-    CancelSubagent,
-    SessionOptions,
-    Shell,
-    Subagents,
-    SubagentMessages,
-    PlanMode,
-    OmpTools,
-    AdvisorRules,
-    RewindInPlace,
-    SessionExtras,
-    LiveVoice,
-    McpAuth,
-    McpPluginDirs,
-    SubagentTranscripts,
-    FastMode,
-    NativeTitles,
-}
-
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ModelSwitch {
-    #[default]
-    Never,
-    PerTurn,
-    PerCall,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub enum ContextDelivery {
-    SystemPrompt,
-    ContextFile,
-    McpResource,
-}
+harness_enum!(Feature + Hash + Serialize + Deserialize {
+    Fork, Rewind, Compaction, ClearContext, CancelSubagent, SessionOptions, Shell, Subagents,
+    SubagentMessages, PlanMode, OmpTools, AdvisorRules, RewindInPlace, SessionExtras, LiveVoice,
+    McpAuth, McpPluginDirs, SubagentTranscripts, FastMode, NativeTitles,
+});
+harness_enum!(ModelSwitch + Default + Serialize + Deserialize { #[default] Never, PerTurn, PerCall });
+harness_enum!(ContextDelivery + Hash + Serialize + Deserialize { SystemPrompt, ContextFile, McpResource });
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {

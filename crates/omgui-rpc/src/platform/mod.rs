@@ -12,14 +12,4 @@ pub const PATH_OPENER: &str = if cfg!(target_os = "macos") { "open" } else if cf
 
 pub const HOME_KEY: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
-#[cfg(windows)]
-pub type ManagedChild = Box<dyn process_wrap::tokio::ChildWrapper>;
-#[cfg(not(windows))]
-pub type ManagedChild = tokio::process::Child;
-
-pub fn take_output(child: &mut ManagedChild) -> (Option<tokio::process::ChildStdout>, Option<tokio::process::ChildStderr>) {
-    #[cfg(windows)]
-    { (child.stdout().take(), child.stderr().take()) }
-    #[cfg(not(windows))]
-    { (child.stdout.take(), child.stderr.take()) }
-}
+pub use process::{ManagedChild, take_output};

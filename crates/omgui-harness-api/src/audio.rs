@@ -19,13 +19,8 @@ pub enum AudioResponse {
     LiveStopped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LivePhase { Connecting, Listening, Working, Speaking, Muted, Error }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LiveRole { User, Assistant }
+harness_enum!(LivePhase + Deserialize as "snake_case" { Connecting, Listening, Working, Speaking, Muted, Error });
+harness_enum!(LiveRole + Deserialize as "snake_case" { User, Assistant });
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]

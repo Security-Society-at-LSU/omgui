@@ -38,10 +38,8 @@ pub enum Start<'a> {
 
 impl Start<'_> {
     pub fn native(&self) -> Option<&str> {
-        match self {
-            Start::Resume(dom) | Start::Fork(dom) => dom.root()?.str_attr(attr::NATIVE_ID),
-            Start::Probe | Start::New => None,
-        }
+        let (Self::Resume(dom) | Self::Fork(dom)) = self else { return None };
+        dom.root()?.str_attr(attr::NATIVE_ID)
     }
 }
 
@@ -101,10 +99,10 @@ pub struct Dialect<M: 'static> {
     pub launch_review: fn(&Path) -> Result<Vec<LaunchReviewFile>>,
 }
 
-#[derive(Default)]
-struct Delegation {
-    qualification: Option<Qualification>,
-    support: Option<DelegationSupport>,
+type Delegation = (Qualification, Option<DelegationSupport>);
+
+fn target_levels(probe: Option<&Delegation>) -> &'static [AccessLevel] {
+    probe.and_then(|(qualification, _)| qualification.available()).map_or(&[], |profile| profile.target)
 }
 
 struct Shared<M: 'static> {
@@ -115,7 +113,7 @@ struct Shared<M: 'static> {
     writer: Writer<&'static dyn Framing>,
     closing: AtomicBool,
     guard: Option<Arc<dyn LaunchGuard>>,
-    delegation: Arc<Mutex<Delegation>>,
+    delegation: Arc<Mutex<Option<Delegation>>>,
     hooks: Option<&'static dyn DelegationHooks>,
     executable: PathBuf,
 }
@@ -228,12 +226,12 @@ impl<M: Send + 'static> Engine<M> {
         self.shared.with(f)
     }
 
-    pub fn record_qualification(&self, info: &Json) -> (Qualification, Option<DelegationSupport>) {
+    pub fn record_qualification(&self, info: &Json) -> Delegation {
         let Shared { dialect, executable, hooks, delegation, .. } = &*self.shared;
         let qualification = dialect.qualify.map(|f| f(executable, info))
             .unwrap_or_else(|| Qualification::Unavailable("target_access_unsupported".into()));
         let support = hooks.map(|hooks| hooks.support(executable, info)).or_else(|| dialect.support.map(|f| f(executable, info)));
-        *delegation.locked() = Delegation { qualification: Some(qualification.clone()), support: support.clone() };
+        *delegation.locked() = Some((qualification.clone(), support.clone()));
         (qualification, support)
     }
 
@@ -343,7 +341,7 @@ pub struct EngineAdapter<M: 'static> {
     pub missing: Option<String>,
     learned: Mutex<Option<Capabilities>>,
     guard: Option<Arc<dyn LaunchGuard>>,
-    delegation: Arc<Mutex<Delegation>>,
+    delegation: Arc<Mutex<Option<Delegation>>>,
     hooks: Option<&'static dyn DelegationHooks>,
 }
 
@@ -369,13 +367,11 @@ impl<M: Send + 'static> EngineAdapter<M> {
     async fn open(&self, config: &SessionConfig, start: &Start<'_>, sink: Arc<dyn PatchSink>) -> Result<(Engine<M>, Option<String>)> {
         let dialect = self.dialect;
         if let Some(level) = config.delegated_access {
-            let delegation = self.delegation.locked();
-            if let Some(support) = &delegation.support {
-                qualification::admit(support, config, level)?;
-            } else if dialect.qualify.is_none() {
-                return fail(Errc::Unsupported, "target_access_unsupported");
-            } else if let Some(Qualification::Unavailable(reason)) = &delegation.qualification {
-                return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
+            match self.delegation.locked().as_ref() {
+                Some((_, Some(support))) => qualification::admit(support, config, level).map(drop)?,
+                _ if dialect.qualify.is_none() => return fail(Errc::Unsupported, "target_access_unsupported"),
+                Some((Qualification::Unavailable(reason), _)) => return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}")),
+                _ => (),
             }
         }
         let program = config.executable.as_ref().unwrap_or(&self.program);
@@ -472,39 +468,32 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
     }
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
-        self.delegation.locked().qualification.as_ref().and_then(Qualification::available)
-            .map_or(&[], |profile| profile.target)
+        target_levels(self.delegation.locked().as_ref())
     }
 
     fn can_be_delegation_target(&self) -> bool {
-        let delegation = self.delegation.locked();
-        match (&delegation.support, &delegation.qualification) {
-            (Some(support), _) => self.interop_restriction().is_none() && !support.allowed(true).is_empty(),
+        match self.delegation.locked().as_ref() {
+            Some((_, Some(support))) => self.interop_restriction().is_none() && !support.allowed(true).is_empty(),
             _ if self.probes_support() => true,
-            (_, Some(q)) => self.interop_restriction().is_none() && q.available().is_some_and(|p| !p.target.is_empty()),
-            _ => self.dialect.qualify.is_some(),
+            None => self.dialect.qualify.is_some(),
+            probe => self.interop_restriction().is_none() && !target_levels(probe).is_empty(),
         }
     }
 
     fn delegation_support(&self) -> DelegationSupport {
-        let support = self.delegation.locked().support.clone();
-        match support {
-            Some(support) => support,
-            None if self.probes_support() => DelegationSupport::unsupported("not probed"),
-            None => DelegationSupport::from_levels(self.delegation_access()),
+        match self.delegation.locked().as_ref() {
+            Some((_, Some(support))) => support.clone(),
+            _ if self.probes_support() => DelegationSupport::unsupported("not probed"),
+            probe => DelegationSupport::from_levels(target_levels(probe)),
         }
     }
 
     fn delegation_reason(&self) -> Option<String> {
-        let delegation = self.delegation.locked();
-        match (&delegation.support, &delegation.qualification) {
-            (Some(support), _) => support.reason(),
+        match self.delegation.locked().as_ref() {
+            Some((_, Some(support))) => support.reason(),
             _ if self.probes_support() => None,
-            (_, Some(qualification)) => qualification.unavailable().map(str::to_owned),
-            _ if self.dialect.qualify.is_some() => {
-                qualification::qualify(self.dialect.harness, None, "").unavailable().map(str::to_owned)
-            }
-            _ => None,
+            Some((qualification, _)) => qualification.unavailable().map(str::to_owned),
+            None => self.dialect.qualify.and_then(|_| qualification::qualify(self.harness(), None, "").unavailable().map(str::to_owned)),
         }
     }
 

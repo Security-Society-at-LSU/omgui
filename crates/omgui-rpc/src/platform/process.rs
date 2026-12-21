@@ -1,4 +1,4 @@
-use super::{ManagedChild, take_output};
+use process_wrap::tokio::ChildWrapper;
 use crate::{proc::{self, ExitCause, Piped}, rpc::RpcError};
 use omgui_exec::exec::{StderrTail, retry_busy};
 use std::{io, process::ExitStatus};
@@ -6,6 +6,15 @@ use std::{io, process::ExitStatus};
 #[cfg(target_os = "linux")]
 #[path = "oomd_linux.rs"]
 mod oomd;
+
+#[cfg(windows)]
+pub type ManagedChild = Box<dyn ChildWrapper>;
+#[cfg(not(windows))]
+pub type ManagedChild = tokio::process::Child;
+
+pub fn take_output(child: &mut ManagedChild) -> (Option<tokio::process::ChildStdout>, Option<tokio::process::ChildStderr>) {
+    (child.stdout().take(), child.stderr().take())
+}
 
 pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
     #[cfg(unix)]
@@ -17,31 +26,26 @@ pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(
     let mut cmd = cmd.wrapped();
     #[cfg(windows)]
     omgui_workload::process::job_tree(&mut cmd);
-    let inner = retry_busy(|| cmd.spawn()).map_err(|err| match err.kind() {
+    let mut tree = retry_busy(|| cmd.spawn()).map_err(|err| match err.kind() {
         io::ErrorKind::NotFound => RpcError::NotFound(cmd.command_mut().as_std().get_program().to_string_lossy().into_owned()),
         _ => RpcError::Io(err),
     })?;
-    let mut child = RpcChild {
+    let (Some(stdin), Some(stdout), Some(stderr)) = (tree.stdin().take(), tree.stdout().take(), tree.stderr().take()) else {
+        return Err(RpcError::Protocol("child pipes were not created".to_owned()));
+    };
+    let child = RpcChild {
         #[cfg(target_os = "linux")]
-        workload: inner.id().and_then(|pid| oomd::Workload::capture(pid, launched)),
+        workload: tree.id().and_then(|pid| oomd::Workload::capture(pid, launched)),
         stop: None,
-        inner,
+        tree,
         #[cfg(unix)]
         guardian,
-    };
-    #[cfg(not(windows))]
-    let stdin = child.inner.stdin.take();
-    #[cfg(windows)]
-    let stdin = child.inner.stdin().take();
-    let (stdout, stderr) = take_output(&mut child.inner);
-    let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-        return Err(RpcError::Protocol("child pipes were not created".to_owned()));
     };
     Ok(Piped { child, stdin, stdout, stderr: StderrTail::spawn_filtered(stderr, 64, keep_stderr) })
 }
 
 pub struct RpcChild {
-    inner: ManagedChild,
+    tree: ManagedChild,
     #[cfg(unix)]
     guardian: ManagedChild,
     stop: Option<ExitCause>,
@@ -50,16 +54,10 @@ pub struct RpcChild {
 }
 
 impl RpcChild {
-    #[cfg(windows)]
-    fn leader(&mut self) -> &mut dyn process_wrap::tokio::ChildWrapper { self.inner.inner_mut() }
-
-    #[cfg(not(windows))]
-    fn leader(&mut self) -> &mut ManagedChild { &mut self.inner }
-
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.leader().wait().await;
+        let status = self.tree.inner_mut().wait().await;
         #[cfg(windows)]
-        let _ = self.inner.start_kill();
+        let _ = self.tree.start_kill();
         let status = status?;
         #[cfg(target_os = "linux")]
         if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
@@ -76,11 +74,11 @@ impl RpcChild {
     }
 
     pub(crate) fn stop_for(&mut self, cause: ExitCause) {
-        if let Ok(Some(_)) = self.leader().try_wait() { return; }
+        if let Ok(Some(_)) = self.tree.inner_mut().try_wait() { return; }
         self.stop.get_or_insert(cause);
         #[cfg(unix)]
         drop(self.guardian.stdin.take());
-        let _ = self.inner.start_kill();
+        let _ = self.tree.start_kill();
     }
 
     pub(crate) async fn cause(self, status: Option<ExitStatus>, closing: bool) -> ExitCause {

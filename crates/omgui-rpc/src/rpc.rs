@@ -1,5 +1,6 @@
 use super::proc::{self, ExitCause};
 use async_trait::async_trait;
+use futures::future::{FutureExt, FusedFuture};
 use omgui_util_api::{LockExt, error::{Errc, Error}};
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
@@ -343,26 +344,18 @@ pub struct StdioRpc<F: Framing> {
     kill: watch::Sender<()>,
 }
 
-async fn wait_with_writer<T>(writer: impl Future<Output = ()>, status: impl Future<Output = T>) -> T {
-    tokio::pin!(status);
-    tokio::select! {
-        biased;
-        exit = &mut status => exit,
-        () = writer => status.await,
-    }
-}
-
 async fn finish_transport<F: Framing, C: Future<Output = ExitCause>>(
     core: &Core<F>,
     writer: impl Future<Output = ()>,
     status: impl Future<Output = (Option<ExitStatus>, Option<String>, C)>,
     stderr: impl Future<Output = String>,
 ) -> Arc<Exit> {
-    let (status, stream_failure, cause) = wait_with_writer(writer, async {
-        let outcome = status.await;
-        core.state.locked().draining = true;
-        outcome
-    }).await;
+    let mut status = std::pin::pin!(status.inspect(|_| core.state.locked().draining = true));
+    let (status, stream_failure, cause) = tokio::select! {
+        biased;
+        exit = &mut status => exit,
+        () = writer => status.await,
+    };
     let (stderr, cause) = tokio::join!(stderr, cause);
     let exit = Arc::new(Exit { status, stderr: core.framing.exit_stderr(stderr), stream_failure, cause });
     core.exited(&exit);
@@ -377,17 +370,13 @@ async fn wait_for_exit(
     stdin_failure: oneshot::Receiver<String>,
     read: impl Future<Output = Option<String>>,
 ) -> (Option<ExitStatus>, Option<String>) {
-    tokio::pin!(read);
+    let mut read = std::pin::pin!(read.fuse());
     let mut failure = None;
-    let mut read_done = false;
     let broken_stream = async {
         failure = tokio::select! {
             biased;
             Ok(error) = stdin_failure => Some(error),
-            error = &mut read => {
-                read_done = true;
-                error
-            }
+            error = &mut read => error,
         };
         tokio::time::sleep(STREAM_EXIT_GRACE).await;
         failure.get_or_insert_with(|| "the harness output stream closed".into());
@@ -399,7 +388,7 @@ async fn wait_for_exit(
             child.wait().await
         }
         status = child.wait() => {
-            if !read_done {
+            if !read.is_terminated() {
                 tokio::select! {
                     biased;
                     _ = kill.changed() => {}

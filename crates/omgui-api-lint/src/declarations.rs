@@ -42,13 +42,23 @@ impl Checker<'_> {
         let parent = path.parent().unwrap();
         match std::fs::read_to_string(path).map_err(|e| syn::Error::new(Span::call_site(), e))
             .and_then(|text| syn::parse_file(&text)) {
-            Ok(file) => self.module(&file.items, directory.unwrap_or(parent), parent),
+            Ok(mut file) => self.module(&mut file.items, directory.unwrap_or(parent), parent),
             Err(error) => self.reject(error.span(), error.to_string()),
         }
         self.sources.pop();
     }
 
-    fn module(&mut self, items: &[Item], directory: &Path, attr_dir: &Path) {
+    fn module(&mut self, items: &mut Vec<Item>, directory: &Path, attr_dir: &Path) {
+        let mut expanded = Vec::new();
+        for item in items.iter() {
+            if let Item::Macro(m) = item && m.mac.path.is_ident("wire") {
+                match m.mac.parse_body::<syn::File>() {
+                    Ok(file) => expanded.extend(file.items),
+                    Err(error) => self.reject(error.span(), error.to_string()),
+                }
+            }
+        }
+        items.extend(expanded);
         self.scopes.push(Names::new(items));
         for item in items {
             let Item::Mod(module) = item else {
@@ -63,7 +73,7 @@ impl Checker<'_> {
                 let Expr::Lit(ExprLit { lit: Lit::Str(path), .. }) = &value.value else { return None };
                 value.path.is_ident("path").then(|| attr_dir.join(path.value()))
             });
-            if let Some((_, items)) = &module.content {
+            if let Some((_, items)) = &mut module.content {
                 let dir = custom.as_ref().unwrap_or(&child);
                 self.module(items, dir, dir);
             } else if let Some(path) = custom {

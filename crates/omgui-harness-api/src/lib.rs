@@ -1,3 +1,11 @@
+macro_rules! harness_enum {
+    ($name:ident $(+ $extra:ident)* $(as $case:literal)? { $(#[default] $first:ident,)? $($variant:ident),+ $(,)? }) => {
+        #[derive(Copy, Clone, Debug, PartialEq, Eq $(, $extra)*)]
+        $(#[serde(rename_all = $case)])?
+        pub enum $name { $(#[default] $first,)? $($variant),+ }
+    };
+}
+
 pub mod quota;
 pub mod workspace;
 
@@ -69,11 +77,7 @@ pub struct McpAuthStatus {
     pub connected: Vec<String>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum QueueKind {
-    Steering,
-    FollowUp,
-}
+harness_enum!(QueueKind { Steering, FollowUp });
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -204,13 +208,7 @@ pub struct HarnessModel {
     pub efforts: Vec<String>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SessionState {
-    Idle,
-    Running,
-    Waiting,
-    Closed,
-}
+harness_enum!(SessionState { Idle, Running, Waiting, Closed });
 
 #[derive(Clone, Debug)]
 pub struct NativeWorkerConfig {
@@ -228,14 +226,7 @@ pub struct NativeWorkerStatus {
     pub state: NativeWorkerState,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NativeWorkerState {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
+harness_enum!(NativeWorkerState + Deserialize as "lowercase" { Running, Completed, Failed, Cancelled });
 
 #[derive(Clone, Debug)]
 pub struct SubagentTranscript {
@@ -284,17 +275,9 @@ pub struct GoalInfo {
     pub token_budget: Option<u64>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheWarming { Off, Streaming, Idle }
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum QueueMode { All, OneAtATime }
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InterruptMode { Immediate, Wait }
+harness_enum!(CacheWarming + Serialize as "lowercase" { Off, Streaming, Idle });
+harness_enum!(QueueMode + Serialize as "kebab-case" { All, OneAtATime });
+harness_enum!(InterruptMode + Serialize as "lowercase" { Immediate, Wait });
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SessionOption {

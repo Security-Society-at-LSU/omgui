@@ -221,6 +221,8 @@ fn forbidden_items_report_source_lines_even_in_nested_and_conditional_modules() 
         ("impl Record { fn method() { unsafe {} } }", "unsafe blocks"),
         ("include!(\"other.rs\");", "include! is forbidden"),
         ("static VALUE: u8 = 0;", "static items"),
+        ("wire! { pub struct Row { pub payload: external::Record } }", "type path external::Record"),
+        ("wire! { pub enum Request { Run(unsafe fn()) } }", "unsafe function types"),
         ("unsafe trait Dangerous {}", "unsafe traits"),
         ("trait T { unsafe fn run(); }", "unsafe functions"),
         ("type Handler = unsafe fn();", "unsafe function types"),

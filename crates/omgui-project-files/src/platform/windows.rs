@@ -1,5 +1,5 @@
-use std::{ffi::OsStr, fs::File, io::{self, ErrorKind::{InvalidData, InvalidInput, NotFound}}};
-use std::{os::windows::ffi::OsStrExt, os::windows::fs::MetadataExt};
+use std::{ffi::{OsStr, OsString}, fs::File, io::{self, ErrorKind::{InvalidData, InvalidInput, NotFound}}};
+use std::os::windows::{ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}};
 use std::{os::windows::io::{AsRawHandle, FromRawHandle}, path::{Component, Path, Prefix}};
 use std::ptr::{null, null_mut};
 
@@ -13,11 +13,11 @@ use windows_sys::Win32::Foundation::{
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     FILE_TYPE_DISK, FileIdBothDirectoryInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFileType,
-    OPEN_EXISTING, SYNCHRONIZE,
+    SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
@@ -38,15 +38,10 @@ impl Root {
             else { return Err(InvalidInput.into()) };
         let (Prefix::Disk(disk) | Prefix::VerbatimDisk(disk)) = prefix.kind() else { return Err(InvalidInput.into()) };
         let drive = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
-        let handle = unsafe {
-            require(matches!(GetDriveTypeW(drive.as_ptr()), DRIVE_FIXED | DRIVE_REMOVABLE), InvalidInput)?;
-            CreateFileW(drive.as_ptr(), LIST_DIR | FILE_READ_ATTRIBUTES,
-                SHARE, null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, null_mut())
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let volume = unsafe { File::from_raw_handle(handle) };
+        require(matches!(unsafe { GetDriveTypeW(drive.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE), InvalidInput)?;
+        let volume = File::options().access_mode(LIST_DIR | FILE_READ_ATTRIBUTES).share_mode(SHARE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(OsString::from_wide(&drive[..3]))?;
         let mut parents = vec![check_kind(volume, true)?];
         let mut components = components.peekable();
         while let Some(component) = components.next() {
