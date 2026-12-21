@@ -50,6 +50,7 @@ export async function inspectPackagedApp(executable, platform = process.platform
     'dist/preload.cjs',
     'dist/renderer/index.html',
     'dist/renderer/index.js',
+    'dist/renderer/temml.js',
     'native/omgui_app.node',
   ];
   for (const relative of required) {

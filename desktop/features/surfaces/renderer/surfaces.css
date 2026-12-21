@@ -12,17 +12,20 @@
   flex: none;
 }
 
-.surfaces-strip > :first-child {
+.surfaces-strip > .tile-view-tabs {
   flex: 1 1 auto;
-  min-inline-size: 0;
+}
+
+.surfaces-body,
+.surfaces-pages {
+  flex: 1 1 auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 
 .surfaces-body {
-  flex: 1 1 auto;
   min-inline-size: 0;
   overflow-wrap: anywhere;
-  scrollbar-width: thin;
-  overscroll-behavior: contain;
 }
 
 .surfaces-launcher > * {
@@ -71,10 +74,7 @@
 }
 
 .surfaces-pages {
-  flex: 1 1 auto;
   inline-size: 100%;
-  scrollbar-width: thin;
-  overscroll-behavior: contain;
 }
 
 .surfaces-page {

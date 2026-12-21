@@ -12,7 +12,7 @@ import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, ResourceStatus} from './domainScreenControls';
+import {Feedback, useEditorAction, ResourceStatus} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
 import {PlusIcon} from '../../../ui/SidebarIcons';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
@@ -295,25 +295,16 @@ function Settings({screen, providers, editor, edit}: {
 }) {
   const {ModelRoles, invalidateModelCatalog} = useSlots();
   const resource = useDomainResource(loadSettings, screen, settingsStamp);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{error?: string; notice?: string}>({});
+  const {busy, feedback: message, clear, run} = useEditorAction(modelErrorText);
   const settings = resource.value;
-  async function reload() {
-    if (busy) return;
-    setBusy(true);
-    setMessage({});
-    try {
-      await client().modelsRefresh();
-      invalidateModelCatalog();
-      resource.reload();
-    } catch (cause) { setMessage({error: modelErrorText(cause)}); }
-    finally { setBusy(false); }
-  }
+  const reload = () => run(async () => {
+    await client().modelsRefresh();
+    invalidateModelCatalog();
+    resource.reload();
+  });
   const change: EditModel = async (action, revision = settings?.revision) => {
-    if (!revision || busy) return false;
-    setBusy(true);
-    setMessage({});
-    try {
+    if (!revision) return false;
+    return run(async () => {
       const saved = await client().modelsEdit(revision, action);
       if (!saved) return false;
       resource.setValue(saved);
@@ -325,10 +316,8 @@ function Settings({screen, providers, editor, edit}: {
         notice = missing ? 'Provider saved. Check authentication and enabled models for missing IDs.'
           : `Provider ${action.value.id} saved.`;
       }
-      setMessage({notice});
-      return true;
-    } catch (cause) { setMessage({error: modelErrorText(cause)}); return false; }
-    finally { setBusy(false); }
+      return notice;
+    });
   };
   return <>
     {!providers && <ModelRoles inEditor settingsStamp={settings?.stamp} />}
@@ -341,7 +330,7 @@ function Settings({screen, providers, editor, edit}: {
       </HStack>}
       {settings.catalogError && <Feedback error={`Model list not updated. ${modelErrorText(settings.catalogError)}`} />}
       {editor ? <ProviderEditor {...{settings, busy, change, editor}} error={message.error}
-        close={cancel => { if (cancel) setMessage({}); edit(); }} />
+        close={cancel => { if (cancel) clear(); edit(); }} />
         : providers ? <ProviderList {...{settings, busy, change, edit}} /> : <>
       <EnabledModels {...{settings, busy, change}} />
       <details className="models-section">

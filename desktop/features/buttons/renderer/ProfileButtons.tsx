@@ -141,17 +141,17 @@ export function useButtonRunner(
           <VStack gap={1}>
             <Text weight="semibold">Shell command{shellActions.length === 1 ? '' : 's'}</Text>
             {shellActions.map((action, index) => (
-              <Text key={index} type="code" className="buttons-step-code">{action.value}</Text>
+              <Text key={index} type="code">{action.value}</Text>
             ))}
             <Text type="supporting" color="secondary">Working folder</Text>
-            <Text type="code" className="buttons-step-code">{pending.prepared.shellCwd}</Text>
+            <Text type="code">{pending.prepared.shellCwd}</Text>
           </VStack>
         )}
         {imported && otherActions.length > 0 && (
           <VStack gap={1}>
             <Text weight="semibold">Other effects from this imported button</Text>
             {otherActions.map((action, index) => (
-              <Text key={index} type="code" className="buttons-step-code">{describeAction(action)}</Text>
+              <Text key={index} type="code">{describeAction(action)}</Text>
             ))}
           </VStack>
         )}

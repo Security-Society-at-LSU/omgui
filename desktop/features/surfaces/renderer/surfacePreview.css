@@ -70,20 +70,20 @@
   }
 
   @keyframes surface-preview-pulse {
-    0%,
-    100% {
-      background-color: var(--color-background-surface);
-    }
     50% {
       background-color: color-mix(in srgb, var(--color-text-secondary) 10%, var(--color-background-surface));
     }
   }
 }
 
-.surface-preview-canvas {
+.surface-preview-canvas,
+.surface-preview-icon svg {
   display: block;
   inline-size: 100%;
   block-size: 100%;
+}
+
+.surface-preview-canvas {
   object-fit: contain;
 }
 
@@ -144,12 +144,6 @@
   block-size: 1.5rem;
 }
 
-.surface-preview-icon svg {
-  inline-size: 100%;
-  block-size: 100%;
-  display: block;
-}
-
 .surface-preview-text {
   display: flex;
   flex-direction: column;
@@ -164,11 +158,15 @@
   min-inline-size: 0;
 }
 
-.surface-preview-name {
+.surface-preview-name,
+.surface-preview-description {
   min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.surface-preview-name {
   font-size: var(--text-supporting-size);
   font-weight: 600;
   color: var(--color-text-primary);
@@ -181,10 +179,6 @@
 
 .surface-preview-description {
   display: block;
-  min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .surface-preview-open {
@@ -254,8 +248,7 @@
 
 @media (forced-colors: active) {
   .surface-preview-card.surface-preview-card:focus-visible {
-    outline: 2px solid Highlight;
-    outline-offset: 2px;
+    outline-color: Highlight;
   }
 
   .surface-preview-card.surface-preview-card[data-active='true'] {

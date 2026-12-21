@@ -393,6 +393,7 @@ export type SettingsTab = typeof settingsGroups[number]['items'][number];
 
 export type SettingsLeaveGuard = (proceed: () => void) => void;
 
+type SaveFeedback = {field?: string; notice?: string; error?: string};
 type SaveOptions = {field?: string; saved?: string; onSaved?: () => void};
 
 function useSettingsEditor() {
@@ -400,7 +401,7 @@ function useSettingsEditor() {
   const [error, setError] = useState<string>();
   useEffect(() => settingsFeed.subscribe(setValue, setError), []);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{field?: string; notice?: string; error?: string}>({});
+  const [feedback, setFeedback] = useState<SaveFeedback>({});
 
   async function save(edit: SettingEdit, {field, saved = 'Setting saved.', onSaved}: SaveOptions = {}) {
     if (busy) return;
@@ -421,20 +422,25 @@ function useSettingsEditor() {
     }
   }
 
-  return {value, error, reload: settingsFeed.refresh, busy, notice: feedback.notice, saveError: feedback.error, field: feedback.field, save};
+  return {value, error, reload: settingsFeed.refresh, busy, feedback, save};
 }
 
 const reduceMotionNames = {system: 'Follow system', true: 'Always reduce', false: 'Don’t reduce'} as const;
 const textSizes = Array.from({length: (CHAT_TEXT_SIZE_MAX - CHAT_TEXT_SIZE_MIN) / CHAT_TEXT_SIZE_STEP + 1},
   (_, index) => CHAT_TEXT_SIZE_MIN + index * CHAT_TEXT_SIZE_STEP);
 
-function FieldFeedback({statusId, errorId, label, show, notice, error}: {
-  statusId: string; errorId: string; label: string; show: boolean; notice?: string; error?: string;
-}) {
-  return <>
-    {show && error && <p id={errorId} className="preferences-error" role="alert">Couldn’t save {label}. {error}</p>}
-    <p id={statusId} className="preferences-field-status" role="status">{show && notice}</p>
-  </>;
+function useFieldFeedback(feedback: SaveFeedback, field: string, label: string) {
+  const statusId = useId();
+  const errorId = useId();
+  const {notice, error} = feedback.field === field ? feedback : {};
+  return {
+    descriptionId: error ? errorId : statusId,
+    error,
+    content: <>
+      {error && <p id={errorId} className="preferences-error" role="alert">Couldn’t save {label}. {error}</p>}
+      <p id={statusId} className="preferences-field-status" role="status">{notice}</p>
+    </>,
+  };
 }
 
 const glowSwitches = [
@@ -443,15 +449,14 @@ const glowSwitches = [
   ['waiting', 'While waiting for your input'],
 ] as const;
 
-function ComposerGlowControls({glow, busy, save, notice, error}: {
-  glow: ComposerGlowSettings; busy: boolean; save: SaveSetting; notice?: string; error?: string;
+function ComposerGlowControls({glow, busy, save, feedback}: {
+  glow: ComposerGlowSettings; busy: boolean; save: SaveSetting; feedback: SaveFeedback;
 }) {
-  const statusId = useId();
-  const errorId = useId();
+  const glowFeedback = useFieldFeedback(feedback, 'composerGlow', 'composer glow');
   const update = (patch: Partial<ComposerGlowSettings>) => void save({kind: 'composerGlow', value: {...glow, ...patch}},
     {field: 'composerGlow', saved: 'Composer glow saved.'});
 
-  return <VStack as="section" gap={1} width="100%" aria-label="Composer glow" aria-busy={busy} aria-describedby={error ? errorId : statusId}>
+  return <VStack as="section" gap={1} width="100%" aria-label="Composer glow" aria-busy={busy} aria-describedby={glowFeedback.descriptionId}>
     <Switch label="Enable composer glow" value={glow.enabled} isDisabled={busy} size="sm" labelPosition="start"
       labelSpacing="spread" width="100%" onChange={enabled => update({enabled})} />
     <Collapsible trigger="Glow options" defaultIsOpen={false}>
@@ -497,26 +502,23 @@ function ComposerGlowControls({glow, busy, save, notice, error}: {
         </HStack>}
       </fieldset>
     </Collapsible>
-    <FieldFeedback statusId={statusId} errorId={errorId} label="composer glow" show notice={notice} error={error} />
+    {glowFeedback.content}
   </VStack>;
 }
 
 function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<SettingsLeaveGuard | null>; onAdvanced?: () => void} = {}) {
   const {ThemeAppearance} = useSlots();
-  const {value, error, reload, busy, notice, saveError, field, save} = useSettingsEditor();
+  const {value, error, reload, busy, feedback, save} = useSettingsEditor();
   const [lengthDraft, setLengthDraft] = useState<string>();
   const [leaving, setLeaving] = useState<(() => void) | null>(null);
   const textSizeRef = useRef<HTMLSelectElement>(null);
   const lengthRef = useRef<HTMLInputElement>(null);
-  const motionStatusId = useId();
-  const motionErrorId = useId();
+  const motionFeedback = useFieldFeedback(feedback, 'reduceMotion', 'reduce motion');
   const textSizeHelpId = useId();
-  const textSizeStatusId = useId();
-  const textSizeErrorId = useId();
+  const textSizeFeedback = useFieldFeedback(feedback, 'chatTextSize', 'text size');
   const lengthHelpId = useId();
   const lengthPendingId = useId();
-  const lengthStatusId = useId();
-  const lengthErrorId = useId();
+  const lengthFeedback = useFieldFeedback(feedback, 'chatLineLength', 'chat line length');
 
   const savedLength = value?.chatLineLength ?? null;
   const length = lengthDraft ?? savedLength?.toString() ?? '';
@@ -559,12 +561,11 @@ function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<Se
         {onAdvanced && <Button label="Advanced appearance" size="sm" variant="secondary" onClick={onAdvanced} />}
       </HStack>
       <ThemeAppearance />
-      <ComposerGlowControls glow={value.composerGlow} busy={busy} save={save}
-        notice={field === 'composerGlow' ? notice : undefined} error={field === 'composerGlow' ? saveError : undefined} />
+      <ComposerGlowControls glow={value.composerGlow} busy={busy} save={save} feedback={feedback} />
       <div className="preferences-fields" aria-busy={busy}>
         <div className="preferences-fields">
           <label>Reduce motion<select value={value.reduceMotion === null ? 'system' : String(value.reduceMotion)}
-            aria-disabled={busy} aria-describedby={field === 'reduceMotion' && saveError ? motionErrorId : motionStatusId}
+            aria-disabled={busy} aria-describedby={motionFeedback.descriptionId}
             onChange={event => {
               const choice = event.currentTarget.value as keyof typeof reduceMotionNames;
               void save({kind: 'reduceMotion', value: choice === 'system' ? null : choice === 'true'},
@@ -573,12 +574,11 @@ function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<Se
             <option value="system">{reduceMotionNames.system}</option><option value="true">{reduceMotionNames.true}</option>
             <option value="false">{reduceMotionNames.false}</option>
           </select></label>
-          <FieldFeedback statusId={motionStatusId} errorId={motionErrorId} label="reduce motion"
-            show={field === 'reduceMotion'} notice={notice} error={saveError} />
+          {motionFeedback.content}
         </div>
         <div className="preferences-fields">
           <label>Text size<select ref={textSizeRef} value={String(value.chatTextSize)}
-            aria-disabled={busy} aria-describedby={`${textSizeHelpId} ${field === 'chatTextSize' && saveError ? textSizeErrorId : textSizeStatusId}`}
+            aria-disabled={busy} aria-describedby={`${textSizeHelpId} ${textSizeFeedback.descriptionId}`}
             onChange={event => {
               const size = Number(event.currentTarget.value);
               void save({kind: 'chatTextSize', value: size}, {field: 'chatTextSize', saved: `Text size saved: ${size}%.`});
@@ -599,8 +599,7 @@ function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<Se
                 },
               });
             }} /></Actions>
-          <FieldFeedback statusId={textSizeStatusId} errorId={textSizeErrorId} label="text size"
-            show={field === 'chatTextSize'} notice={notice} error={saveError} />
+          {textSizeFeedback.content}
         </div>
         <form className="preferences-fields" onSubmit={event => {
           event.preventDefault();
@@ -608,7 +607,7 @@ function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<Se
         }}>
           <label>Chat line length<input ref={lengthRef} inputMode="numeric" value={length} placeholder="Theme default" readOnly={busy}
             onChange={event => setLengthDraft(event.currentTarget.value)} aria-invalid={!validLength}
-            aria-describedby={`${lengthHelpId} ${lengthPendingId} ${field === 'chatLineLength' && saveError ? lengthErrorId : lengthStatusId}`} /></label>
+            aria-describedby={`${lengthHelpId} ${lengthPendingId} ${lengthFeedback.descriptionId}`} /></label>
           <Text as="p" id={lengthHelpId} type="supporting">{CHAT_LINE_LENGTH_MIN}–{CHAT_LINE_LENGTH_MAX} characters</Text>
           <p id={lengthPendingId} className={`preferences-field-status ${validLength ? 'preferences-pending' : 'preferences-error'}`}
             role="status">{lengthPending ? (validLength
@@ -618,8 +617,7 @@ function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<Se
             <Button type="button" size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
               onClick={() => void save({kind: 'chatLineLength', value: null},
                 {field: 'chatLineLength', saved: 'Chat line length reset to theme default.', onSaved: () => setLengthDraft(undefined)})} /></Actions>
-          <FieldFeedback statusId={lengthStatusId} errorId={lengthErrorId} label="chat line length"
-            show={field === 'chatLineLength'} notice={notice} error={saveError} />
+          {lengthFeedback.content}
         </form>
       </div>
 
@@ -632,8 +630,8 @@ function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<Se
           ? `Chat line length has an unapplied change: ${lengthName}.`
           : `Chat line length “${length}” isn’t valid. Enter a whole number from ${CHAT_LINE_LENGTH_MIN} to ${CHAT_LINE_LENGTH_MAX}, or leave it empty.`}</Text>
         <Text as="p" type="supporting">Discard keeps the saved line length. Other saved settings don’t change.</Text>
-        {field === 'chatLineLength' && saveError &&
-          <p className="preferences-error" role="alert">Couldn’t apply chat line length. {saveError}</p>}
+        {lengthFeedback.error &&
+          <p className="preferences-error" role="alert">Couldn’t apply chat line length. {lengthFeedback.error}</p>}
         <HStack gap={2} hAlign="end" wrap="wrap">
           <Button label="Continue editing" variant="ghost" isDisabled={busy} onClick={continueEditing} />
           <Button label="Discard" variant="secondary" isDisabled={busy} onClick={() => {
@@ -830,7 +828,7 @@ function FastRefreshSettings({busy}: {busy: boolean}) {
 }
 
 function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance' | 'Harnesses' | 'Accounts' | 'Web app'>}) {
-  const {value, error, reload, busy, notice, saveError, save} = useSettingsEditor();
+  const {value, error, reload, busy, feedback, save} = useSettingsEditor();
   const defaultHarnessId = useId();
   const defaultHarnessHelpId = useId();
   const busyModeLabelId = useId();
@@ -905,7 +903,7 @@ function GeneralOrInteropSettings({tab}: {tab: Exclude<SettingsTab, 'Appearance'
         </VStack>
       </>}
     </VStack>
-    <Notice message={notice} error={saveError} />
+    <Notice message={feedback.notice} error={feedback.error} />
   </>;
 }
 
@@ -957,7 +955,7 @@ function Configs({tab, target, onTarget, onSelect, harnesses, chatRules, content
   onOpenOmpEditor?: OpenOmpEditor;
 }) {
   const {ToolsPanel} = useSlots();
-  const {value, error, reload, busy, save, saveError, notice, field} = useSettingsEditor();
+  const {value, error, reload, busy, save, feedback} = useSettingsEditor();
   if (!value) return <VStack gap={2} padding={3}><LoadState error={error} reload={reload} /></VStack>;
   const choices = value.harnesses.map(item => ({
     ...item, label: item.id === 'omp' ? 'OMP' : item.label,
@@ -967,8 +965,8 @@ function Configs({tab, target, onTarget, onSelect, harnesses, chatRules, content
   const omp = choices.find(option => option.id === 'omp');
   const harness = selected?.id ?? null;
   const editor = configEditor(tab, harness);
-  const feedback = `${harness}/${tab}`;
-  const saveForTarget: SaveSetting = edit => save(edit, {field: feedback});
+  const targetField = `${harness}/${tab}`;
+  const saveForTarget: SaveSetting = edit => save(edit, {field: targetField});
   return <>
     <nav className="preferences-nav configs-nav" aria-label="Configs sections">
       <Selector label="Configuration harness" placeholder="Choose a harness" size="sm" width="100%"
@@ -1006,7 +1004,7 @@ function Configs({tab, target, onTarget, onSelect, harnesses, chatRules, content
           <DocumentConfigs key={`${editor}:${harness}`} tab={editor}
             chatRules={tab === 'Rules' && target === initialConfigTarget(undefined, chatRules) ? chatRules : undefined} />
         </>}
-      {field === feedback && <Notice error={saveError} message={notice} />}
+      {feedback.field === targetField && <Notice error={feedback.error} message={feedback.notice} />}
     </section>
   </>;
 }

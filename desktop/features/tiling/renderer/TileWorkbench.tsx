@@ -644,9 +644,13 @@ const BuiltinTileContent = memo(function BuiltinTileContent({instance, host, til
     if (shown) lastVisible.current = content;
   }, [shown, content]);
   return lifecycle === 'own' || lifecycle === 'retain' ? content : <Activity mode={shown ? 'visible' : 'hidden'}>{content}</Activity>;
-}, (previous, next) => !previous.shown && !next.shown ||
-  previous.shown === next.shown && previous.visible === next.visible &&
-  previous.detached === next.detached && previous.tiles === next.tiles);
+}, (previous, next) => {
+  if (previous.instance !== next.instance || previous.host !== next.host || previous.tile !== next.tile) return false;
+  if (!previous.shown && !next.shown) return true;
+  const renderer = isCoreTile(next.tile) ? next.tile : 'extensionTile';
+  return previous.shown === next.shown && previous.detached === next.detached &&
+    previous.visible === next.visible && previous.tiles[renderer] === next.tiles[renderer];
+});
 
 export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, workspaceActions,

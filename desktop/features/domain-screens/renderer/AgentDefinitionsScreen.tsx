@@ -8,7 +8,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import type {AgentChange, AgentDraft, AgentRef} from '../shared/api';
 import {splitSelectors, type PreferencesProject} from '../../preferences/shared/api';
 import {FolderIcon} from '../../../ui/SidebarIcons';
-import {Feedback, ModelSelectors, ResourceStatus, Screen} from './domainScreenControls';
+import {Feedback, useEditorAction, ModelSelectors, ResourceStatus, Screen} from './domainScreenControls';
 
 const blank: AgentDraft = {name: '', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
 const reference = ({id, revision}: AgentRef): AgentRef => ({id, revision});
@@ -96,8 +96,7 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
   const [dirty, setDirty] = useState(false);
   useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const [modelText, setModelText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{error?: string; notice?: string}>({});
+  const {busy, feedback, clear, run} = useEditorAction();
   const agents = listing.value?.agents ?? [];
   const source = editor.base ?? editor.template;
   const selected = agents.find(agent => agent.id === source?.id);
@@ -110,32 +109,26 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
     setEditor(next);
     setDirty(!!next.template);
     setModelText(next.draft.model.join(', '));
-    setFeedback({});
+    clear();
   }
   async function choose(agent?: AgentRef, copy = false) {
     if (busy) return;
     if (!agent) return show(selection());
     const ref = reference(agent);
-    setBusy(true);
-    try {
+    await run(async () => {
       show(selection(ref, await client().agentDefinitionDraft(target, ref), copy));
-    } catch (cause) { setFeedback({error: String(cause)}); }
-    finally { setBusy(false); }
+    });
   }
   async function save(change: AgentChange) {
-    if (busy) return;
-    setBusy(true);
-    setFeedback({});
-    try {
+    await run(async () => {
       const saved = await client().agentDefinitionEdit(target, change);
-      if (!saved) return;
+      if (!saved) return false;
       listing.setValue(saved.listing);
       const row = saved.listing.agents.find(agent => agent.id === saved.selected);
       show(row && saved.draft ? selection(reference(row), saved.draft) : selection());
-      setFeedback({notice: change.kind === 'delete' ? 'Agent deleted.' : change.kind === 'enabled'
-        ? change.enabled ? 'Agent enabled.' : 'Agent disabled.' : 'Agent definition saved.'});
-    } catch (cause) { setFeedback({error: String(cause)}); }
-    finally { setBusy(false); }
+      return change.kind === 'delete' ? 'Agent deleted.' : change.kind === 'enabled'
+        ? change.enabled ? 'Agent enabled.' : 'Agent disabled.' : 'Agent definition saved.';
+    });
   }
   return <>
     <ResourceStatus error={listing.error ?? choices.error} loading={!listing.value || !choices.value} reload={() => {

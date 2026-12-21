@@ -441,46 +441,61 @@ function useAddForm<T extends HostForm | ServerForm>(
     });
   }
 
-  function field<K extends keyof T>(key: K, value: T[K]) {
-    setForm(current => ({...current, [key]: value}));
+  function field<K extends keyof T & string>(key: K) {
+    return {
+      value: form[key], error: errors[key], isDisabled: busy,
+      onChange: (value: T[K]) => setForm(current => ({...current, [key]: value})),
+    };
   }
-  return {form, field, errors, busy, error, notice, submit};
+  return {form, field, busy, error, notice, submit};
 }
 
-function AddServer({onClose}: {onClose: () => void}) {
-  const {form, field, errors, busy, error, notice, submit} = useAddForm<ServerForm>(
-    {name: '', http: false, command: '', url: ''}, client().toolsAddServer, () => 'Server added.', onClose,
-  );
-  return <Card title="Add MCP server" actions={<Button size="sm" variant="ghost" label="Close" isDisabled={busy} onClick={onClose} />}>
+function AddField({label, value, maxLength = 255, placeholder, isDisabled, onChange, error}: {
+  label: string; value: string; maxLength?: number; placeholder: string;
+  isDisabled: boolean; onChange: (value: string) => void; error?: string;
+}) {
+  return <label>{label}
+    <input value={value} maxLength={maxLength} autoComplete="off" disabled={isDisabled} placeholder={placeholder}
+      onChange={event => onChange(event.currentTarget.value)} />
+    {error && <Alert>{error}</Alert>}
+  </label>;
+}
+
+function AddForm({title, submitLabel, canSubmit, busy, submit, onClose, notice, error, children}: {
+  title: string; submitLabel: string; canSubmit: boolean; busy: boolean; submit: (event: FormEvent<HTMLFormElement>) => void;
+  onClose: () => void; notice?: string; error?: string; children: ReactNode;
+}) {
+  return <Card title={title} actions={<Button size="sm" variant="ghost" label="Close" isDisabled={busy} onClick={onClose} />}>
     <form className="tools-form" onSubmit={submit}>
-      <label>Name
-        <input value={form.name} maxLength={255} autoComplete="off" disabled={busy} placeholder="my-server"
-          onChange={event => field('name', event.currentTarget.value)} />
-        {errors.name && <Alert>{errors.name}</Alert>}
-      </label>
-      <SegmentedControl value={form.http ? 'http' : 'stdio'} onChange={value => field('http', value === 'http')}
-        label="Server transport" size="sm" isDisabled={busy}>
-        <SegmentedControlItem value="stdio" label="stdio" />
-        <SegmentedControlItem value="http" label="HTTP" />
-      </SegmentedControl>
-      {form.http ? <label>URL
-        <input value={form.url} maxLength={4096} autoComplete="off" disabled={busy} placeholder="https://host/mcp"
-          onChange={event => field('url', event.currentTarget.value)} />
-        {errors.url && <Alert>{errors.url}</Alert>}
-      </label> : <label>Command
-        <input value={form.command} maxLength={16 * 1024} autoComplete="off" disabled={busy} placeholder="npx -y @scope/server"
-          onChange={event => field('command', event.currentTarget.value)} />
-        {errors.command && <Alert>{errors.command}</Alert>}
-      </label>}
-      <Text type="supporting" color="secondary">Only add commands and URLs you trust. A stdio server runs a local program whenever it starts.</Text>
+      {children}
       <Stack direction="horizontal" className="tools-actions">
-        <Button type="submit" variant="primary" label={form.http ? 'Add server' : 'Add and start server'} isDisabled={busy || !form.name.trim()} />
+        <Button type="submit" variant="primary" label={submitLabel} isDisabled={busy || !canSubmit} />
         <Button type="button" variant="ghost" label="Cancel" isDisabled={busy} onClick={onClose} />
       </Stack>
       {notice && <p role="status">{notice}</p>}
       {error && <Alert>{error}</Alert>}
     </form>
   </Card>;
+}
+
+function AddServer({onClose}: {onClose: () => void}) {
+  const {form, field, ...state} = useAddForm<ServerForm>(
+    {name: '', http: false, command: '', url: ''}, client().toolsAddServer, () => 'Server added.', onClose,
+  );
+  const http = field('http');
+  return <AddForm {...state} title="Add MCP server" onClose={onClose} canSubmit={!!form.name.trim()}
+    submitLabel={http.value ? 'Add server' : 'Add and start server'}>
+    <AddField {...field('name')} label="Name" placeholder="my-server" />
+    <SegmentedControl value={http.value ? 'http' : 'stdio'} onChange={value => http.onChange(value === 'http')}
+      label="Server transport" size="sm" isDisabled={http.isDisabled}>
+      <SegmentedControlItem value="stdio" label="stdio" />
+      <SegmentedControlItem value="http" label="HTTP" />
+    </SegmentedControl>
+    {http.value
+      ? <AddField {...field('url')} label="URL" maxLength={4096} placeholder="https://host/mcp" />
+      : <AddField {...field('command')} label="Command" maxLength={16 * 1024} placeholder="npx -y @scope/server" />}
+    <Text type="supporting" color="secondary">Only add commands and URLs you trust. A stdio server runs a local program whenever it starts.</Text>
+  </AddForm>;
 }
 
 function ImportPanel({project, onClose}: {project: string; onClose: () => void}) {
@@ -691,40 +706,17 @@ function HostCard({host, query, busy}: {host: RemoteHostRow; query: string; busy
 }
 
 function AddHost({onClose}: {onClose: () => void}) {
-  const {form, field, errors, busy, error, notice, submit} = useAddForm<HostForm>(
+  const {form, field, ...state} = useAddForm<HostForm>(
     {alias: '', hostname: '', user: '', port: ''}, client().toolsAddHost, form => `Added ${form.alias.trim()}.`,
   );
-  return <Card title="Add remote host" actions={<Button size="sm" variant="ghost" label="Close" isDisabled={busy} onClick={onClose} />}>
-    <form className="tools-form" onSubmit={submit}>
-      <label>Alias
-        <input value={form.alias} maxLength={255} autoComplete="off" disabled={busy} placeholder="build"
-          onChange={event => field('alias', event.currentTarget.value)} />
-        {errors.alias && <Alert>{errors.alias}</Alert>}
-      </label>
-      <label>Hostname
-        <input value={form.hostname} maxLength={255} autoComplete="off" disabled={busy} placeholder="build.internal"
-          onChange={event => field('hostname', event.currentTarget.value)} />
-        {errors.hostname && <Alert>{errors.hostname}</Alert>}
-      </label>
-      <label>User
-        <input value={form.user} maxLength={255} autoComplete="off" disabled={busy} placeholder="optional"
-          onChange={event => field('user', event.currentTarget.value)} />
-        {errors.user && <Alert>{errors.user}</Alert>}
-      </label>
-      <label>Port
-        <input value={form.port} maxLength={16} autoComplete="off" disabled={busy} placeholder="optional"
-          onChange={event => field('port', event.currentTarget.value)} />
-        {errors.port && <Alert>{errors.port}</Alert>}
-      </label>
-      <Text type="supporting" color="secondary">New hosts start read only and keep their paths empty until you open their limits.</Text>
-      <Stack direction="horizontal" className="tools-actions">
-        <Button type="submit" variant="primary" label="Add host" isDisabled={busy || !form.alias.trim() || !form.hostname.trim()} />
-        <Button type="button" variant="ghost" label="Cancel" isDisabled={busy} onClick={onClose} />
-      </Stack>
-      {notice && <p role="status">{notice}</p>}
-      {error && <Alert>{error}</Alert>}
-    </form>
-  </Card>;
+  return <AddForm {...state} title="Add remote host" onClose={onClose} submitLabel="Add host"
+    canSubmit={!!form.alias.trim() && !!form.hostname.trim()}>
+    <AddField {...field('alias')} label="Alias" placeholder="build" />
+    <AddField {...field('hostname')} label="Hostname" placeholder="build.internal" />
+    <AddField {...field('user')} label="User" placeholder="optional" />
+    <AddField {...field('port')} label="Port" maxLength={16} placeholder="optional" />
+    <Text type="supporting" color="secondary">New hosts start read only and keep their paths empty until you open their limits.</Text>
+  </AddForm>;
 }
 
 function HostsSection({hosts, query, busy}: {hosts: RemoteHostRow[]; query: string; busy: boolean}) {

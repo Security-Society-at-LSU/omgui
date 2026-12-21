@@ -6,7 +6,7 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, ModelSelectors, ResourceStatus, useApplyModel, type SessionTarget} from './domainScreenControls';
+import {Feedback, useEditorAction, ModelSelectors, ResourceStatus, useApplyModel, type SessionTarget} from './domainScreenControls';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
 const emptyRules: ManagedRules = {kind: 'managed', name: '', description: '', allowed: [], disallowed: [], notes: '', routing: [], steps: [], blocks: []};
@@ -134,8 +134,7 @@ export function WorkflowsScreen(target: SessionTarget) {
   const loadAgents = useMemo(() => routingReader(session, pendingAgents), [session, pendingAgents]);
   const apply = useApplyModel(target);
   const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: Workflow; models: string}>();
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{error?: string; notice?: string}>({});
+  const {busy, feedback, clear, run} = useEditorAction();
   const data = definitions.value;
   const revision = editor?.revision ?? data?.revision;
   const previousRole = editor?.previousRole ?? null;
@@ -144,7 +143,7 @@ export function WorkflowsScreen(target: SessionTarget) {
   const conflict = data?.revision !== revision;
   function choose(workflow?: Workflow, copy = false, baseline = data?.revision) {
     const next = workflow && copy ? copyWorkflow(workflow) : workflow ?? emptyWorkflow;
-    setFeedback({});
+    clear();
     setEditor(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft: next, models: next.models.join(', ')} : undefined);
   }
   function update(next: Workflow, models = modelText) {
@@ -152,12 +151,10 @@ export function WorkflowsScreen(target: SessionTarget) {
     setEditor({revision, previousRole, draft: next, models});
   }
   async function save(change: WorkflowChange) {
-    if (busy || !data || !revision || conflict) return;
-    setBusy(true);
-    setFeedback({});
-    try {
+    if (!data || !revision || conflict) return;
+    await run(async () => {
       const saved = await client().workflowEdit(revision, change);
-      if (!saved) return;
+      if (!saved) return false;
       definitions.setValue(saved);
       let selected;
       if (change.kind === 'save') {
@@ -165,9 +162,8 @@ export function WorkflowsScreen(target: SessionTarget) {
         selected = saved.workflows.find(row => row.role === name || !name && !data.workflows.some(old => old.role === row.role));
       }
       choose(selected, false, saved.revision);
-      setFeedback({notice: change.kind === 'delete' ? 'Workflow deleted.' : 'Workflow saved.'});
-    } catch (cause) { setFeedback({error: String(cause)}); }
-    finally { setBusy(false); }
+      return change.kind === 'delete' ? 'Workflow deleted.' : 'Workflow saved.';
+    });
   }
   return <VStack role="region" aria-label="Workflows" ref={screen} gap={3}>
     <Text type="supporting">Global OMP roles and RULES.md. {apply.enabled

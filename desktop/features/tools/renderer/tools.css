@@ -68,7 +68,7 @@
   min-block-size: var(--spacing-8);
 }
 
-.tools-panel .tools-toolbar {
+.tools-panel :is(.tools-toolbar, .tools-inline) {
   display: flex;
   flex-wrap: wrap;
   align-items: end;
@@ -87,26 +87,6 @@
 .tools-panel .tools-search {
   flex: 2 1 12rem;
   min-inline-size: 0;
-}
-
-.tools-panel .tools-inline {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: var(--spacing-2);
-}
-
-.tools-panel :is(.tools-search, .tools-form > label > input, .tools-inline > input),
-.tools-panel .tools-form textarea,
-.tools-panel .tools-toolbar select,
-.tools-panel .tools-form select {
-  padding: var(--spacing-2);
-  min-inline-size: 0;
-  border: thin solid var(--color-border);
-  border-radius: var(--radius-element);
-  background: var(--color-background-card);
-  color: var(--color-text-primary);
-  font: inherit;
 }
 
 .tools-panel :focus-visible {
@@ -144,13 +124,14 @@
   gap: var(--spacing-2);
 }
 
-.tools-panel .tools-card-head > .astryx-heading {
+.tools-panel .tools-card-head > .astryx-heading,
+.tools-panel :is(.tools-plugin-details, .tools-preview) dd {
   margin: 0;
   min-inline-size: 0;
   overflow-wrap: anywhere;
 }
 
-.tools-panel .tools-actions {
+.tools-panel :is(.tools-actions, .tools-row-meta) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -158,12 +139,10 @@
 }
 
 .tools-panel .tools-row {
-  display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: start;
   gap: var(--spacing-1) var(--spacing-2);
   padding-block: var(--spacing-1);
-  border-block-end: thin solid var(--color-border);
 }
 
 .tools-panel .tools-row > :first-child {
@@ -181,13 +160,20 @@
   grid-row: 1;
 }
 
-.tools-panel .tools-details {
-  grid-column: 1 / -1;
-  display: grid;
-  gap: var(--spacing-1);
+.tools-panel :is(.tools-details, .tools-list, .tools-chips, .sandbox-providers) {
   list-style: none;
   margin: 0;
   padding: 0;
+}
+
+.tools-panel :is(.tools-details, .tools-list),
+.tools-panel .tools-list > li {
+  display: grid;
+  gap: var(--spacing-1);
+}
+
+.tools-panel .tools-details {
+  grid-column: 1 / -1;
   font-size: .8125em;
   color: var(--color-text-secondary);
 }
@@ -197,13 +183,6 @@
   flex-wrap: wrap;
   gap: var(--spacing-2);
   overflow-wrap: anywhere;
-}
-
-.tools-panel .tools-row-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--spacing-2);
 }
 
 .tools-panel .tools-form {
@@ -218,27 +197,18 @@
   inline-size: 100%;
 }
 
-.tools-panel .tools-field-label {
+.tools-panel :is(.tools-field-label, .tools-note, .tools-error) {
   font-size: .875em;
-  color: var(--color-text-secondary);
 }
 
-.tools-panel .tools-note {
+.tools-panel :is(.tools-note, .tools-error) {
   margin: 0;
-  font-size: .875em;
-  color: var(--color-text-secondary);
-  overflow-wrap: anywhere;
-}
-
-.tools-panel .tools-error {
-  margin: 0;
-  font-size: .875em;
-  color: var(--color-text-error);
   overflow-wrap: anywhere;
 }
 
 .tools-panel .tools-mono,
-.tools-panel .tools-code {
+.tools-panel .tools-code,
+.tools-panel .tools-plugin-row code {
   font-family: ui-monospace, monospace;
   overflow-wrap: anywhere;
 }
@@ -248,32 +218,23 @@
   max-block-size: 12rem;
   overflow: auto;
   padding: var(--spacing-2);
-  border: thin solid var(--color-border);
   border-radius: var(--radius-element);
   background: var(--color-background-body);
   white-space: pre-wrap;
 }
 
 .tools-panel .tools-tone-ok { color: var(--color-text-success); }
-.tools-panel .tools-tone-muted { color: var(--color-text-secondary); }
+.tools-panel :is(.tools-tone-muted, .tools-field-label, .tools-note) { color: var(--color-text-secondary); }
 .tools-panel .tools-tone-warn { color: var(--color-text-warning); }
-.tools-panel .tools-tone-danger { color: var(--color-text-error); }
+.tools-panel :is(.tools-tone-danger, .tools-error) { color: var(--color-text-error); }
 
-.tools-panel .tools-list {
-  display: grid;
-  gap: var(--spacing-1);
-  list-style: none;
-  margin: 0;
-  padding: 0;
+.tools-panel :is(.tools-list, .tools-catalog),
+.tools-panel .tools-list > li {
   min-inline-size: 0;
 }
 
 .tools-panel .tools-list > li {
-  display: grid;
-  gap: var(--spacing-1);
   padding-block: var(--spacing-1);
-  border-block-end: thin solid var(--color-border);
-  min-inline-size: 0;
 }
 
 .tools-panel .tools-plugin-row {
@@ -301,15 +262,15 @@
 }
 
 .tools-panel .tools-plugin-row code {
-  font-family: ui-monospace, monospace;
   font-size: .8125em;
   color: var(--color-text-secondary);
-  overflow-wrap: anywhere;
 }
 
 .tools-panel .tools-plugin-details {
-  display: grid;
   gap: var(--spacing-2);
+}
+
+.tools-panel :is(.tools-plugin-details, .tools-audit) {
   padding: var(--spacing-2);
   border-radius: var(--radius-element);
   background: var(--color-background-body);
@@ -337,31 +298,18 @@
   }
 }
 
-.tools-panel .tools-plugin-details dt,
-.tools-panel .tools-preview dt {
+.tools-panel :is(.tools-plugin-details, .tools-preview) dt {
   color: var(--color-text-secondary);
 }
 
-.tools-panel .tools-plugin-details dd,
-.tools-panel .tools-preview dd {
-  margin: 0;
-  min-inline-size: 0;
-  overflow-wrap: anywhere;
-}
-
-.tools-panel .tools-catalog {
-  display: grid;
+.tools-panel :is(.tools-catalog, .tools-audit) {
   gap: var(--spacing-1);
-  min-inline-size: 0;
 }
 
 .tools-panel .tools-chips {
   display: flex;
   flex-wrap: wrap;
   gap: var(--spacing-1);
-  list-style: none;
-  margin: 0;
-  padding: 0;
 }
 
 .tools-panel .tools-chips li {
@@ -369,7 +317,6 @@
   align-items: center;
   gap: var(--spacing-1);
   padding: var(--spacing-1) var(--spacing-2);
-  border: thin solid var(--color-border);
   border-radius: var(--radius-element);
   font-size: .8125em;
   overflow-wrap: anywhere;
@@ -388,7 +335,6 @@
 
 .tools-panel .tools-table :is(th, td) {
   padding: var(--spacing-1) var(--spacing-2);
-  border-block-end: thin solid var(--color-border);
   text-align: start;
   vertical-align: top;
   overflow-wrap: anywhere;
@@ -397,14 +343,6 @@
 .tools-panel .tools-table thead th {
   color: var(--color-text-secondary);
   font-weight: var(--text-label-weight);
-}
-
-.tools-panel .tools-audit {
-  display: grid;
-  gap: var(--spacing-1);
-  padding: var(--spacing-2);
-  border-radius: var(--radius-element);
-  background: var(--color-background-body);
 }
 
 .standalone-sandbox.tools-panel > .tools-card {
@@ -420,9 +358,6 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
   gap: var(--spacing-3);
-  margin: 0;
-  padding: 0;
-  list-style: none;
   overflow-wrap: anywhere;
 }
 

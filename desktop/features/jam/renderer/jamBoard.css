@@ -67,6 +67,8 @@
 .jam-board-channel-header,
 .jam-board-channel-header h2,
 .jam-board-filters,
+.jam-board-row-content,
+.jam-board-title-input,
 .jam-board-alert,
 .jam-board-form-actions,
 .jam-board-meta {
@@ -105,13 +107,6 @@
 
 .jam-board-row > span > span:has(> :is(.jam-board-row-content, .jam-board-member-content)) { inline-size: 100%; }
 
-.jam-board-row-content {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  min-inline-size: 0;
-}
-
 .jam-board-row .jam-board-channel-name,
 .jam-board-post-title {
   flex: 1;
@@ -130,7 +125,6 @@
 .jam-board-hash,
 .jam-board-counts,
 .jam-board-meta,
-.jam-board-member-status,
 .jam-board-form-actions > span,
 .jam-board-title-input > span,
 .jam-board-empty { color: var(--color-text-secondary); }
@@ -156,16 +150,11 @@
   font-weight: 600;
 }
 
-.jam-board-member-group [data-state='error'],
-.jam-board-member-counts [data-state='error'] { color: var(--color-text-error); }
-.jam-board-member-group [data-state='waiting on input'],
-.jam-board-member-counts [data-state='waiting on input'] { color: var(--color-text-warning); }
-.jam-board-member-group [data-state='working'],
-.jam-board-member-counts [data-state='working'] { color: var(--color-accent); }
-.jam-board-member-group [data-state='idle'],
-.jam-board-member-counts [data-state='idle'] { color: var(--color-text-secondary); }
-.jam-board-member-group [data-state='done'],
-.jam-board-member-counts [data-state='done'] { color: var(--color-text-success); }
+:is(.jam-board-member-group, .jam-board-member-counts) [data-state='error'] { color: var(--color-text-error); }
+:is(.jam-board-member-group, .jam-board-member-counts) [data-state='waiting on input'] { color: var(--color-text-warning); }
+:is(.jam-board-member-group, .jam-board-member-counts) [data-state='working'] { color: var(--color-accent); }
+:is(.jam-board-member-group, .jam-board-member-counts) [data-state='idle'] { color: var(--color-text-secondary); }
+:is(.jam-board-member-group, .jam-board-member-counts) [data-state='done'] { color: var(--color-text-success); }
 
 .jam-board-member {
   block-size: auto;
@@ -211,13 +200,6 @@
   border-radius: var(--radius-element);
 }
 
-.jam-board-title-input {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-2);
-  min-inline-size: 0;
-}
-
 .jam-board-title-input > span,
 .jam-board-form-actions > span,
 .jam-board-invites legend {
@@ -250,7 +232,6 @@
 
 .jam-board-meta {
   flex-wrap: wrap;
-  column-gap: var(--spacing-2);
   row-gap: 0;
   font-size: var(--text-supporting-size);
   font-weight: 400;

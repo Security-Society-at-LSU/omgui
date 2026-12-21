@@ -37,7 +37,14 @@ function packagedFixture(t, platform = process.platform) {
   mkdirSync(join(app, 'native'), { recursive: true });
   writeFileSync(executable, 'binary', { mode: 0o755 });
   writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'omgui', main: 'dist/main.cjs' }));
-  for (const relative of ['dist/main.cjs', 'dist/preload.cjs', 'dist/renderer/index.html', 'dist/renderer/index.js', 'native/omgui_app.node']) {
+  for (const relative of [
+    'dist/main.cjs',
+    'dist/preload.cjs',
+    'dist/renderer/index.html',
+    'dist/renderer/index.js',
+    'dist/renderer/temml.js',
+    'native/omgui_app.node',
+  ]) {
     writeFileSync(join(app, relative), 'fixture');
   }
   return { root, executable, app };
@@ -69,6 +76,12 @@ test('packaged inspection requires the manifest, main, preload, renderer and nat
   rmSync(join(fixture.app, 'native', 'omgui_app.node'));
   await assert.rejects(() => inspectPackagedApp(fixture.executable), /native\/omgui_app\.node/);
   await assert.rejects(() => inspectPackagedApp(join(fixture.root, 'missing')), /does not exist/);
+});
+
+test('packaged inspection rejects a missing lazy-loaded math module', async t => {
+  const { app, executable } = packagedFixture(t);
+  rmSync(join(app, 'dist', 'renderer', 'temml.js'));
+  await assert.rejects(() => inspectPackagedApp(executable), /dist\/renderer\/temml\.js/);
 });
 
 test('isolated environments drop inherited execution switches and redirect all user paths', t => {

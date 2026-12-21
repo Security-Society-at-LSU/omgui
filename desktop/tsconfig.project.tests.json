@@ -97,6 +97,7 @@
     "features/terminal/renderer/terminalPalette.test.ts",
     "features/theme/host/theme.test.ts",
     "features/theme/host/themeChrome.test.ts",
+    "features/theme/renderer/groupStates.test.ts",
     "features/theme/renderer/themeAppearanceModel.test.ts",
     "features/theme/renderer/themeStore.test.ts",
     "features/theme/renderer/thoughtStream.test.ts",

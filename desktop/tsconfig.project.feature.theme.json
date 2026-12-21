@@ -8,6 +8,7 @@
     "features/theme/renderer/ThemeAppearance.tsx",
     "features/theme/renderer/applyTheme.ts",
     "features/theme/renderer/client.ts",
+    "features/theme/renderer/groupStates.ts",
     "features/theme/renderer/liveTheme.ts",
     "features/theme/renderer/themeAppearanceModel.ts",
     "features/theme/renderer/themeRecipes.ts",

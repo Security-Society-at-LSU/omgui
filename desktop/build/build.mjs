@@ -25,6 +25,12 @@ const resizeObserver = {
     });
   },
 };
+const mathModule = {
+  name: 'temml-module',
+  setup(build) {
+    build.onResolve({filter: /^temml$/}, () => ({path: './temml.js', external: true}));
+  },
+};
 const browser = {
   ...common,
   platform: 'browser',
@@ -47,15 +53,20 @@ await Promise.all([
   }),
   build({...browser, banner: {js: '"use strict";'}, entryPoints: ['features/user-tiles/worker/tile-host.worker.ts'],
     outfile: 'dist/renderer/tile-host.worker.js'}),
-  build({...browser, plugins: [resizeObserver], entryPoints: {index: 'app/renderer/bootstrap.tsx', ...workers}, outdir: 'dist/renderer'}),
+  build({...browser, format: 'esm', entryPoints: [fileURLToPath(import.meta.resolve('temml'))],
+    outfile: 'dist/renderer/temml.js'}),
+  build({...browser, plugins: [resizeObserver, mathModule], entryPoints: {index: 'app/renderer/bootstrap.tsx', ...workers}, outdir: 'dist/renderer'}),
   build({
     ...browser,
+    plugins: [mathModule],
     define: {...common.define, 'process.platform': '"win32"'},
     entryPoints: {index: 'app/web/main.tsx', ...workers},
     outdir: 'dist/web',
   }),
 ]);
-await copyFile(new URL('dist/renderer/tile-host.worker.js', desktop), new URL('dist/web/tile-host.worker.js', desktop));
+for (const file of ['tile-host.worker.js', 'temml.js']) {
+  await copyFile(new URL(`dist/renderer/${file}`, desktop), new URL(`dist/web/${file}`, desktop));
+}
 
 const licenses = [
   [import.meta.resolve('@fontsource/jetbrains-mono/LICENSE'), 'JetBrains-Mono-LICENSE.txt'],

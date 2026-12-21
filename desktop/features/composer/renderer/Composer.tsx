@@ -7,12 +7,10 @@ import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import type {Transcript} from '../../transcript/shared/api';
 import type {BusySendMode} from '../../preferences/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
-import {formatFileSize} from '../shared/api';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 import {FolderIcon} from '../../../ui/SidebarIcons';
 import {InputIcon} from '../../../ui/InputIcons';
@@ -32,7 +30,7 @@ import {type DraftScope, harnessIsReady} from './draftLaunch';
 import {AttachedImagePreview, PastedImage} from './PastedImage';
 import {changeDraftText, hasDraftContent, type Draft, activeImages, addFiles, isPngFile, pasteImages, removeFile, removeImage, unavailableOmpSessionCommand} from './promptDraft';
 import {usePaneSlot} from '../../../ui/usePaneSlot';
-import {FileChipIcon} from '../../../ui/FileChipIcon';
+import {FileChip} from '../../../ui/FileChip';
 import {harnessNames} from '../../../ui/harnessNames';
 
 type Todo = NonNullable<Transcript['todos']>[number];
@@ -493,13 +491,8 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
               <HStack gap={2} wrap="wrap" role="group" aria-label="Attached files">
                 {attachedFiles.map(({id: fileId, file}) => (
                   <AttachedImagePreview key={fileId} file={file}>
-                    <Token
-                      size="sm"
-                      label={file.name}
-                      icon={<Icon icon={FileChipIcon} size="sm" />}
-                      endContent={<Text type="supporting" color="secondary">{describePromptFileType(file.name)} · {formatFileSize(file.size)}</Text>}
-                      onRemove={() => removeAttachedFile(fileId)}
-                    />
+                    <FileChip name={file.name} kind={describePromptFileType(file.name)} bytes={file.size}
+                      onRemove={() => removeAttachedFile(fileId)} />
                   </AttachedImagePreview>
                 ))}
               </HStack>

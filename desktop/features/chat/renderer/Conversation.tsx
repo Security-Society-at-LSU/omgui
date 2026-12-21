@@ -15,14 +15,14 @@ import {Token} from '@astryxdesign/core/Token';
 import type {Transcript} from '../../transcript/shared/api';
 import type {ProjectWorkspace} from '../../projects/shared/api';
 import type {TranscriptRead} from '../../transcript/shared/api';
-import {formatFileSize, type VoiceSignal} from '../../composer/shared/api';
+import type {VoiceSignal} from '../../composer/shared/api';
 import type {VoiceTurn} from '../../voice/shared/api';
 import {activityHistory, activityPageStart, isLatestNotice, latestToolIndex} from '../../transcript/shared/api';
 import {builtinKind, type Tile, type BuiltinInstance} from '../../tiling/shared/api';
 import {TileDialogHost} from '../../../ui/TileDialog';
 import type {VoiceBlock} from '../../voice/renderer/api';
 import {usePaneSlot} from '../../../ui/usePaneSlot';
-import {FileChipIcon} from '../../../ui/FileChipIcon';
+import {AttachmentChips} from '../../../ui/FileChip';
 import {harnessNames} from '../../../ui/harnessNames';
 import './composerKeywords.css';
 import './composerSuggestions.css';
@@ -75,13 +75,7 @@ const Message = memo(function Message({id, sessionId, role, text, images, files,
         <ChatMessageBubble className="user-bubble">
           {parts ? <Text as="p" display="block" className="sent-image-text" data-transcript-message="">{parts}{text.slice(end)}</Text>
             : text && <MessageContent role={role} text={text} />}
-          {files && files.length > 0 && <HStack gap={1} wrap="wrap" className="sent-files" aria-label="Attached files">
-            {files.map((file, index) => (
-              <Token key={`${file.name}:${index}`} size="sm" label={file.name}
-                icon={<Icon icon={FileChipIcon} size="sm" />}
-                endContent={<Text type="supporting" color="secondary">{file.kind} · {formatFileSize(file.bytes)}</Text>} />
-            ))}
-          </HStack>}
+          <AttachmentChips attachments={files} />
           {images && images.length > 0 && <HStack gap={2} wrap="wrap" vAlign="center" className="sent-images">
             {images.map(({key, label}, index) => {
               if (!key) return <Text key={index}>{label} unavailable</Text>;

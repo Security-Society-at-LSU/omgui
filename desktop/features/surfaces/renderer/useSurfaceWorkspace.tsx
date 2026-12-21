@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useState, type RefObject} from 'react';
+import {useCallback, useEffect, useMemo, useState, type RefObject} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Dialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -18,10 +18,14 @@ export function useSurfaceWorkspace(id: string | null, selection: RefObject<stri
       setSurfaceRequest({session, uri, overlay: !workbench.current?.revealTile('surfaces', 'chat')});
     },
   }), [id, visibleSurface]);
+  const tileRequest = request?.overlay ? undefined : request;
+  const surfaces = useCallback(({shown, detached}: {shown: boolean; detached: boolean}) => (
+    <SurfacesTile sessionId={id} isVisible={shown} isDetached={detached}
+      request={tileRequest} onActive={setVisibleSurface} />
+  ), [id, tileRequest]);
   return {
     chatSurfaces,
-    surfaces: ({shown, detached}: {shown: boolean; detached: boolean}) => <SurfacesTile sessionId={id} isVisible={shown} isDetached={detached}
-      request={request?.overlay ? undefined : request} onActive={setVisibleSurface} />,
+    surfaces,
     overlay: request?.overlay && <Dialog aria-label="Surfaces" isOpen variant="fullscreen" padding={0}
     onOpenChange={open => { if (!open) setSurfaceRequest(undefined); }}>
     <VStack gap={0} height="100%" minHeight={0}>

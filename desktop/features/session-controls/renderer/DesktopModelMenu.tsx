@@ -62,7 +62,7 @@ export function DesktopModelMenu({
             {effortLabel && <Text type="inherit" color="secondary" className="model-menu-effort">{effortLabel}</Text>}
             <InputIcon name="down" />
           </HStack>}>
-          <Text type="inherit" maxLines={1} className="session-control-value">{modelLabel}</Text>
+          <Text type="inherit" maxLines={1}>{modelLabel}</Text>
         </Button>
       )}
     >

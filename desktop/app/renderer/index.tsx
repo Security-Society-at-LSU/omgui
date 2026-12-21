@@ -204,6 +204,93 @@ export function Workspace() {
   return <PopupPlacementProvider><WorkspaceSlots><WorkspaceContent /></WorkspaceSlots></PopupPlacementProvider>;
 }
 
+function useWorkspacePages(workbench: React.RefObject<TileWorkbenchCommands | null>, compact: boolean, phone: boolean, setPicker: (open: boolean) => void) {
+  const activeHost = useCallback(() => workbench.current?.activeTileHost() ?? null, [workbench]);
+  const [pages, setPages] = useState<OpenPage[]>([]);
+  const pageSequence = useRef(0);
+  const [workspaceTarget, setWorkspaceTarget] = useState<WorkspaceTarget & {instance?: BuiltinInstance}>();
+  const [editorRequest, setEditorRequest] = useState<{tab: 'roles' | 'agents'; nonce: number}>();
+  const changePage = useCallback((next: WorkspacePage | null, then?: () => void, host = next?.host ?? activeHost()) => {
+    const go = () => {
+      const destination = next && {...next, host, key: ++pageSequence.current, leave: createRef<SettingsLeaveGuard>()};
+      setPages(current => {
+        const remaining = current.filter(page => page.host !== host);
+        return destination ? [...remaining, destination] : remaining;
+      });
+      then?.();
+    };
+    const leave = pages.find(page => page.host === host)?.leave.current;
+    if (leave) leave(go);
+    else go();
+  }, [activeHost, pages]);
+  const openPage = useCallback((name: SidebarPage, selection?: UsageSelection, host?: HTMLElement | null) => {
+    changePage(name === 'Accounts' ? {name: 'Settings', settings: 'Accounts', host} : {name, selection, host}, () => {
+      if (name !== 'Usage') setPicker(false);
+    });
+  }, [changePage, setPicker]);
+
+  function openEditor(page: OpenPage, tab: 'appearance' | 'roles' | 'agents') {
+    const bench = workbench.current;
+    const instance = tab === 'appearance' ? bench?.instanceFor('profiles') ?? 'profiles' : 'screen.models';
+    const host = bench?.tileHost(instance);
+    const destination = ompEditorDestination(bench?.snapshot?.layout, compact,
+      Boolean(host?.isConnected && host.ownerDocument !== document), instance);
+    if ('error' in destination) {
+      setPages(current => current.map(item => item === page ? {...item, editorError: destination.error} : item));
+      return;
+    }
+    changePage(null, () => {
+      if (tab === 'appearance') {
+        setWorkspaceTarget(previous => ({field: tab, instance, nonce: (previous?.nonce ?? 0) + 1}));
+      } else {
+        setEditorRequest(previous => ({tab, nonce: (previous?.nonce ?? 0) + 1}));
+      }
+      workbench.current?.openTile(instance, destination.pane);
+    }, page.host);
+  }
+
+  function renderPages(id: string | null, revision: number | undefined, localHarness: string | null,
+    harnesses: React.ComponentProps<typeof PreferencesPanel>['harnesses']) {
+    return pages.map(page => page.name !== 'Usage' ? (
+      <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} className="preferences-dialog" isOpen variant={phone ? 'fullscreen' : 'standard'}
+        width="min(92dvw, 64rem)" maxHeight="85dvh" padding={0}
+        onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
+        <DialogHeader title={page.name} hasDivider className="preferences-dialog-header"
+          onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }} />
+        {page.host && page.host.ownerDocument !== document && <Text type="supporting">
+          Reattach for native actions.
+        </Text>}
+        {page.editorError && <Text role="alert" type="supporting">{page.editorError}</Text>}
+        {page.name === 'Updates' ? (
+          <section className="page-dialog-body"><UpdatesPanel inDialog /></section>
+        ) : (
+          <PreferencesPanel page={page.name} initialConfig={page.rules ? 'Rules' : page.config}
+            chatRules={page.rules} harness={localHarness} harnesses={harnesses}
+            onAdvanced={() => openEditor(page, 'appearance')} onOpenOmpEditor={tab => openEditor(page, tab)}
+            initialSettings={page.settings} leaveRef={page.leave} />
+        )}
+      </Dialog>
+    ) : (
+      <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} isOpen width="min(90vw, 48rem)" maxHeight="85dvh"
+        onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
+        <section className="page-dialog-body">
+          <UsagePanel selection={page.selection} session={id} revision={revision} />
+        </section>
+        <Button label="Close" size="sm" variant="secondary" onClick={() => changePage(null, undefined, page.host)} />
+      </Dialog>
+    ));
+  }
+
+  return {activeHost, changePage, openPage, workspaceTarget, setWorkspaceTarget, editorRequest, renderPages,
+    windowPageOpen: pages.some(page => !page.host)};
+}
+
+const sharedTiles: Pick<TileRenderers, 'chat' | 'process-manager' | 'sandbox'> = {
+  chat: ({instance, visible, detached}) => <ConversationTile instance={instance} tile="chat" visible={visible} detached={detached} />,
+  'process-manager': ({shown, detached}) => <ProcessManagerTile isVisible={shown} isDetached={detached} />,
+  sandbox: ({detached}) => <section className="standalone-sandbox tools-panel" aria-label="Sandbox"><SandboxPanel detached={detached} /></section>,
+};
+
 function WorkspaceContent() {
   const compact = useCompact();
   const mobileWeb = compact && client().host === 'browser';
@@ -219,61 +306,13 @@ function WorkspaceContent() {
   }), []);
   const [picker, setPicker] = useState(false);
   const workbench = useRef<TileWorkbenchCommands>(null);
-  const activeHost = useCallback(() => workbench.current?.activeTileHost() ?? null, []);
-  const [pages, setPages] = useState<OpenPage[]>([]);
-  const pageSequence = useRef(0);
-  const [workspaceTarget, setWorkspaceTarget] = useState<WorkspaceTarget & {instance?: BuiltinInstance}>();
-  const [editorRequest, setEditorRequest] = useState<{tab: 'roles' | 'agents'; nonce: number}>();
+  const {activeHost, changePage, openPage, workspaceTarget, setWorkspaceTarget, editorRequest, renderPages, windowPageOpen} =
+    useWorkspacePages(workbench, compact, phone, setPicker);
   const {draft: projectDraft, open: createProject, close: closeProjectDraft} = useNewProject();
   const [inboxOpen, setInboxOpen] = useState(false);
   const [projects, setProjects] = useState<{host: HTMLElement | null}>();
   const openProjects = useCallback((host?: HTMLElement | null) => setProjects({host: host ?? activeHost()}), [activeHost]);
   const sessionsPicker = useRef<HTMLDialogElement>(null);
-  const changePage = useCallback((next: WorkspacePage | null, then?: () => void, host = next?.host ?? activeHost()) => {
-    const go = () => {
-      const destination = next && {...next, host, key: ++pageSequence.current, leave: createRef<SettingsLeaveGuard>()};
-      setPages(current => {
-        const remaining = current.filter(page => page.host !== host);
-        return destination ? [...remaining, destination] : remaining;
-      });
-      then?.();
-    };
-    const leave = pages.find(page => page.host === host)?.leave.current;
-    if (leave) leave(go);
-    else go();
-  }, [activeHost, pages]);
-  const openAppearance = (page: OpenPage) => {
-    const instance = workbench.current?.instanceFor('profiles') ?? 'profiles';
-    const host = workbench.current?.tileHost(instance);
-    const destination = ompEditorDestination(workbench.current?.snapshot?.layout, compact,
-      Boolean(host?.isConnected && host.ownerDocument !== document), instance);
-    if ('error' in destination) {
-      setPages(current => current.map(item => item === page ? {...item, editorError: destination.error} : item));
-      return;
-    }
-    changePage(null, () => {
-      setWorkspaceTarget(previous => ({field: 'appearance', instance, nonce: (previous?.nonce ?? 0) + 1}));
-      workbench.current?.openTile(instance, destination.pane);
-    }, page.host);
-  };
-  const openOmpEditor = useCallback((page: OpenPage, tab: 'roles' | 'agents') => {
-    const editor = workbench.current?.tileHost('screen.models');
-    const destination = ompEditorDestination(workbench.current?.snapshot?.layout, compact,
-      Boolean(editor?.isConnected && editor.ownerDocument !== document));
-    if ('error' in destination) {
-      setPages(current => current.map(item => item === page ? {...item, editorError: destination.error} : item));
-      return;
-    }
-    changePage(null, () => {
-      setEditorRequest(previous => ({tab, nonce: (previous?.nonce ?? 0) + 1}));
-      workbench.current?.openTile('screen.models', destination.pane);
-    }, page.host);
-  }, [changePage, compact]);
-  const openPage = useCallback((name: SidebarPage, selection?: UsageSelection, host?: HTMLElement | null) => {
-    changePage(name === 'Accounts' ? {name: 'Settings', settings: 'Accounts', host} : {name, selection, host}, () => {
-      if (name !== 'Usage') setPicker(false);
-    });
-  }, [changePage]);
   const [history, setHistory] = useState<HistoryState>({status: 'loading'});
   const [{refresh, invalidate: invalidateHistory, cancel, markSeen, remove}] = useState(() =>
     createSessionHistoryLoader(() => client().listSessions(), setHistory));
@@ -490,7 +529,7 @@ function WorkspaceContent() {
 
   const {chatSurfaces, surfaces, overlay} = useSurfaceWorkspace(id, selection, workbench);
   const otherDialogOpen = Boolean(overlay || picker || inboxOpen) || [projectDraft, projects, tileAuthor, shortcuts, templates].some(view => view && !view.host);
-  const dialogOpen = pages.some(page => !page.host) || otherDialogOpen;
+  const dialogOpen = windowPageOpen || otherDialogOpen;
 
   const openCommands = useCallback((owner: Document) => workbench.current?.openCommandPalette(owner), []);
   const activitySessions = useMemo(() => visibleRows.map(row => ({
@@ -518,7 +557,8 @@ function WorkspaceContent() {
     return () => window.removeEventListener('focus', reload);
   }, []);
   const [fileViews, setFileViews] = useState<ReadonlyMap<BuiltinInstance, FileView>>(() => new Map());
-  const setFileView = (tile: BuiltinInstance, view: FileView) => setFileViews(current => new Map(current).set(tile, view));
+  const setFileView = useCallback((tile: BuiltinInstance, view: FileView) =>
+    setFileViews(current => new Map(current).set(tile, view)), []);
   function openFiles(view: FileView) {
     setFileView('files', view);
     workbench.current?.openTile('files');
@@ -901,19 +941,22 @@ function WorkspaceContent() {
     onNewProject: () => createProject(activeHost()),
     onSelectSession: selectChat, onNewInProject: newInProject, onProjectChanged: projectChanged,
   };
-  const projectTool = (tile: keyof typeof projectPanels) =>
-    ({detached}: TileView) => <ProjectTool tile={tile} active={active} detached={detached} projectsRevision={projectsRevision} />;
+  const projectTool = useCallback((tile: keyof typeof projectPanels, {detached}: TileView) =>
+    <ProjectTool tile={tile} active={active} detached={detached} projectsRevision={projectsRevision} />, [active, projectsRevision]);
   const tiles: TileRenderers = {
+    ...sharedTiles,
     sidebar: ({host}) => <Sidebar {...sidebarProps(host)} />,
-    chat: ({instance, visible, detached}) => <ConversationTile instance={instance} tile="chat" visible={visible} detached={detached} />,
-    files: view => <FilesTile mode={fileViews.get(view.instance) ?? 'files'} onChange={mode => setFileView(view.instance, mode)}
-      browse={projectTool('files')(view)} diff={projectTool('diff')(view)} />,
-    terminal: view => <TerminalTile shown={view.shown} detached={view.detached} local={projectTool('terminal')(view)} remote={<RemoteShellPanel />} />,
-    'process-manager': ({shown, detached}) => <ProcessManagerTile isVisible={shown} isDetached={detached} />,
+    files: useCallback(view => <FilesTile mode={fileViews.get(view.instance) ?? 'files'} onChange={mode => setFileView(view.instance, mode)}
+      browse={projectTool('files', view)} diff={projectTool('diff', view)} />, [fileViews, setFileView, projectTool]),
+    terminal: useCallback(view => <TerminalTile shown={view.shown} detached={view.detached}
+      local={projectTool('terminal', view)} remote={<RemoteShellPanel />} />, [projectTool]),
     surfaces,
-    'screen.models': ({instance}) => <ModelsScreen session={id} project={newProject} harness={localHarness} sessionProject={active?.project} request={instance === 'screen.models' ? editorRequest : undefined} />,
+    'screen.models': useCallback(({instance}) => (
+      <ModelsScreen session={id} project={newProject} harness={localHarness} sessionProject={active?.project}
+        request={instance === 'screen.models' ? editorRequest : undefined} />
+    ), [id, newProject, localHarness, active?.project, editorRequest]),
     extensionTile: useExtensionTiles(id),
-    agents: ({shown}) => <LiveAgentsPanel sessionId={id} shown={shown} onSelectSession={select} />,
+    agents: useCallback(({shown}) => <LiveAgentsPanel sessionId={id} shown={shown} onSelectSession={select} />, [id, select]),
     session: ({instance, shown, visible, detached}) => {
       const sessionTab = sessionTabs.get(instance) ?? 'decisions';
       const setSessionTab = (tab: SessionTab) => setSessionTabs(current => new Map(current).set(instance, tab));
@@ -959,8 +1002,10 @@ function WorkspaceContent() {
         />
       );
     },
-    btw: ({shown}) => <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={() => runWorkspaceCommand('sidebar.search')} />,
-    profiles: ({host, instance}) => <WorkspaceManager
+    btw: useCallback(({shown}) => (
+      <SideQuestionsPanel sessionId={id} shown={shown} onFindSession={() => runWorkspaceCommand('sidebar.search')} />
+    ), [id, runWorkspaceCommand]),
+    profiles: useCallback(({host, instance}) => <WorkspaceManager
       target={instance === (workspaceTarget?.instance ?? 'profiles') ? workspaceTarget : undefined}
       profiles={<ProfilesPanel
         switchProfile={switchProfile}
@@ -974,12 +1019,12 @@ function WorkspaceContent() {
         <ProfileButtonBar label="Workspace buttons" buttons={workspaceButtons} run={runButton} />
         <ButtonsPanel run={runButton} />
       </>}
-    />,
-    peers: ({instance}) => <PeersTile request={instance === 'peers' ? peerRequest : undefined} onSessionForked={sessionForked} />,
-    tools: ({detached, instance}) => <section className="standalone-tools" aria-label="Tools">
+    />, [workspaceTarget, switchProfile, applyProfileLayout, currentProfileLayout, workspaceButtons, runButton]),
+    peers: useCallback(({instance}) => <PeersTile request={instance === 'peers' ? peerRequest : undefined}
+      onSessionForked={sessionForked} />, [peerRequest, sessionForked]),
+    tools: useCallback(({detached, instance}) => <section className="standalone-tools" aria-label="Tools">
       <ToolsPanel detached={detached} pluginsRequest={instance === 'tools' ? pluginsRequest : undefined} harness={localHarness} harnesses={harnesses} />
-    </section>,
-    sandbox: ({detached}) => <section className="standalone-sandbox tools-panel" aria-label="Sandbox"><SandboxPanel detached={detached} /></section>,
+    </section>, [pluginsRequest, localHarness, harnesses]),
   };
   const workbenchView = (
       <TileWorkbench compact={compact} definitions={tileCatalog.definitions} unavailable={tileCatalog.unavailable}
@@ -1015,34 +1060,7 @@ function WorkspaceContent() {
       </NotesProvider>
       {mobileWeb && inboxOpen && <MobileInbox inbox={inbox} onClose={() => setInboxOpen(false)}
         onSelect={session => { setInboxOpen(false); select(session); }} />}
-      {pages.map(page => page.name !== 'Usage' ? (
-        <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} className="preferences-dialog" isOpen variant={phone ? 'fullscreen' : 'standard'}
-          width="min(92dvw, 64rem)" maxHeight="85dvh" padding={0}
-          onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
-          <DialogHeader title={page.name} hasDivider className="preferences-dialog-header"
-            onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }} />
-          {page.host && page.host.ownerDocument !== document && <Text type="supporting">
-            Reattach for native actions.
-          </Text>}
-          {page.editorError && <Text role="alert" type="supporting">{page.editorError}</Text>}
-          {page.name === 'Updates' ? (
-            <section className="page-dialog-body"><UpdatesPanel inDialog /></section>
-          ) : (
-            <PreferencesPanel page={page.name} initialConfig={page.rules ? 'Rules' : page.config}
-              chatRules={page.rules} harness={localHarness} harnesses={harnesses}
-              onAdvanced={() => openAppearance(page)} onOpenOmpEditor={tab => openOmpEditor(page, tab)}
-              initialSettings={page.settings} leaveRef={page.leave} />
-          )}
-        </Dialog>
-      ) : (
-        <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} isOpen width="min(90vw, 48rem)" maxHeight="85dvh"
-          onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
-          <section className="page-dialog-body">
-            <UsagePanel selection={page.selection} session={id} revision={operation?.revision} />
-          </section>
-          <Button label="Close" size="sm" variant="secondary" onClick={() => changePage(null, undefined, page.host)} />
-        </Dialog>
-      ))}
+      {renderPages(id, operation?.revision, localHarness, harnesses)}
       {templates && <TileDialogHost.Provider value={templates.host}>
         <LayoutTemplates initialName={templates.name} switchProfile={async (slug, review) => {
           await switchProfile(slug);

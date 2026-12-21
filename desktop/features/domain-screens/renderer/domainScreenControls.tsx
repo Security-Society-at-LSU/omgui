@@ -22,6 +22,32 @@ export function Screen({title, children, embedded = false, ref}: {
   return embedded ? body : <VStack ref={ref} className="preferences-panel standalone-domain" gap={3} role="region" aria-label={title}>{body}</VStack>;
 }
 
+export function useEditorAction(describeError: (cause: unknown) => string = String) {
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{error?: string; notice?: string}>({});
+  const clear = () => setFeedback({});
+
+  async function run(action: () => Promise<string | false | void>) {
+    if (pending.current) return false;
+    pending.current = true;
+    setBusy(true);
+    clear();
+    try {
+      const notice = await action();
+      if (notice) setFeedback({notice});
+      return notice !== false;
+    } catch (cause) {
+      setFeedback({error: describeError(cause)});
+      return false;
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  }
+  return {busy, feedback, clear, run};
+}
+
 export function Feedback({error, notice}: {error?: string; notice?: string}) {
   return <>{error && <Text as="p" role="alert" className="preferences-error">{error}</Text>}
     {notice && <Text as="p" role="status">{notice}</Text>}</>;

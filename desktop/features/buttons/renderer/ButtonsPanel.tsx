@@ -11,28 +11,22 @@ import {Switch} from '@astryxdesign/core/Switch';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {buttonActionKinds, buttonConditions, isValidControlId, type GuardedAction, type ProfileBar, type ProfileButton, type ProfilePlace} from '../../profiles/shared/api';
+import {
+  BAR_PLACE_LABELS, buttonActionKinds, buttonBarIds, buttonConditions, deriveControlId, isValidControlId, PINNED_COMPOSER_BAR,
+  type GuardedAction, type ProfileBar, type ProfileButton, type ProfilePlace,
+} from '../../profiles/shared/api';
 import {buttonEligibility, buttonShortcuts, mapButtonStep} from './buttonActions';
 import {parseShortcut} from '../../../ui/keymap';
-import {
-  BAR_PLACE_LABELS, buttonBarIds, deriveControlId, PINNED_COMPOSER_BAR,
-} from '../../profiles/shared/api';
 import {useSlots} from './slots';
 
-const actionOptions = buttonActionKinds.map(value => ({value, label: value}));
-const conditionOptions = [{value: '', label: 'Always'}, ...buttonConditions.map(value => ({value, label: value}))];
+const actionOptions = [...buttonActionKinds];
+const conditionOptions = [{value: '', label: 'Always'}, ...buttonConditions];
 
-interface ButtonDraft {
+interface ButtonDraft extends ProfileButton {
   previousId: string | null;
   autoId: boolean;
-  id: string;
-  label: string;
   tooltip: string;
   keys: string;
-  iconOnly: boolean;
-  icon: string | null;
-  actions: GuardedAction[];
-  legacy: string | null;
   recreating: boolean;
   bars: string[];
 }
@@ -47,11 +41,11 @@ const PROFILE_ICON_NAMES = [
   'panels', 'layout',
 ];
 const NO_ICON = '';
-const iconOptions = [{value: NO_ICON, label: 'No icon'}, ...PROFILE_ICON_NAMES.map(name => ({value: name, label: name}))];
-const placeOptions = (['topbar', 'composer', 'tile'] as const).map(value => ({value, label: BAR_PLACE_LABELS[value]}));
+const iconOptions = [{value: NO_ICON, label: 'No icon'}, ...PROFILE_ICON_NAMES];
+const placeOptions = Object.entries(BAR_PLACE_LABELS).map(([value, label]) => ({value, label}));
 
 function isPlace(value: string): value is ProfilePlace {
-  return value === 'topbar' || value === 'composer' || value === 'tile';
+  return Object.hasOwn(BAR_PLACE_LABELS, value);
 }
 
 function createDraft(button: ProfileButton | null, bars: readonly ProfileBar[]): ButtonDraft {
@@ -71,11 +65,11 @@ function createDraft(button: ProfileButton | null, bars: readonly ProfileBar[]):
   };
 }
 
-function draftError(draft: ButtonDraft): string | undefined {
-  if (!draft.label.trim()) return 'Enter a label.';
-  if (!isValidControlId(draft.id.trim())) return 'Use only lowercase letters, digits and hyphens in the ID.';
-  if (draft.keys.trim() && !parseShortcut(draft.keys.trim())) return 'Invalid shortcut. Try ctrl+shift+r or alt+f5.';
-  if (!draft.actions.length) return 'Add at least one action.';
+function buttonError(button: ProfileButton): string | undefined {
+  if (!button.label) return 'Enter a label.';
+  if (!isValidControlId(button.id)) return 'Use only lowercase letters, digits and hyphens in the ID.';
+  if (button.keys && !parseShortcut(button.keys)) return 'Invalid shortcut. Try ctrl+shift+r or alt+f5.';
+  if (!button.actions.length) return 'Add at least one action.';
 }
 
 interface ButtonsPanelProps {
@@ -111,11 +105,6 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
 
   const saveDraft = () => {
     if (!draft) return;
-    const invalid = draftError(draft);
-    if (invalid) {
-      setError(invalid);
-      return;
-    }
     const button: ProfileButton = {
       id: draft.id.trim(),
       label: draft.label.trim(),
@@ -126,6 +115,11 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
       actions: draft.actions,
       legacy: null,
     };
+    const invalid = buttonError(button);
+    if (invalid) {
+      setError(invalid);
+      return;
+    }
     void saveButton({previousId: draft.previousId, button, bars: draft.bars}, (saved, bars) => setDraft(createDraft(saved, bars)));
   };
 
@@ -145,6 +139,7 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
     });
   };
 
+  const addCustomBar = () => addBar(barId.trim(), barPlace);
   const moveBar = (id: string, place: ProfilePlace) => void editBar({kind: 'move', id, place});
 
   const removeBar = (id: string) => void editBar({kind: 'remove', id}, () => {
@@ -160,7 +155,7 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
   };
 
   return (
-    <VStack as="section" aria-label="Buttons" className="buttons-tile" width="100%" gap={3}>
+    <VStack as="section" aria-label="Buttons" width="100%" gap={3}>
       <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
         <HStack gap={2} vAlign="center">
           <Heading level={3}>Buttons</Heading>
@@ -278,7 +273,6 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
                 {active.buttons.map(button => {
                   const eligibility = buttonEligibility(button, active.origin);
                   const bars = buttonBarIds(active.bars, button.id);
-                  const kind = eligibility.summary;
                   return (
                     <ListItem key={button.id} isSelected={draft?.previousId === button.id}
                       label={<HStack gap={2} vAlign="center" wrap="wrap">
@@ -286,7 +280,7 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
                         <Text type="code" color="secondary">{button.id}</Text>
                         {button.keys && <Text type="code" color="secondary">{button.keys}</Text>}
                       </HStack>}
-                      description={`${kind}${bars.length ? ` · ${bars.join(', ')}` : ''}`}
+                      description={`${eligibility.summary}${bars.length ? ` · ${bars.join(', ')}` : ''}`}
                       endContent={<HStack gap={1} vAlign="center">
                         <Button label="Run" size="sm" variant="secondary" isDisabled={busy || !eligibility.runnable} onClick={() => run(button)} />
                         <Button label="Edit" size="sm" variant="ghost" isDisabled={busy}
@@ -321,11 +315,11 @@ export function ButtonsPanel({run}: ButtonsPanelProps) {
             )}
             <HStack gap={2} vAlign="end" wrap="wrap">
               <TextInput label="Bar ID" placeholder="review-tools" size="sm" value={barId} isDisabled={busy}
-                onChange={setBarId} onEnter={() => addBar(barId.trim(), barPlace)} />
+                onChange={setBarId} onEnter={addCustomBar} />
               <Selector label="Placement" size="sm" value={barPlace} options={placeOptions} isDisabled={busy}
                 onChange={value => { if (isPlace(value)) setBarPlace(value); }} />
               <Button label="Add bar" size="sm" variant="secondary" isDisabled={busy || !barId.trim()}
-                onClick={() => addBar(barId.trim(), barPlace)} />
+                onClick={addCustomBar} />
             </HStack>
           </VStack>
         </>

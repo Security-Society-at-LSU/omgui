@@ -1,3 +1,4 @@
+import {groupStates} from './groupStates';
 import type {ThemeSnapshot} from '../shared/api';
 
 const select = ':is(:checked, [aria-selected="true"], [aria-pressed="true"], [data-checked="checked"], [data-selected="selected"])';
@@ -40,17 +41,21 @@ const targets: RecipeTarget[] = [
   {part: 'container.raised', selector: '.astryx-chat-message-bubble[data-sender="user"], .user-bubble'},
   {part: 'container.composer', selector: '.astryx-chat-composer > :has(.composer-keyword-field, .astryx-chat-composer-input, textarea):not(.astryx-chat-composer-drawer)'},
   {part: 'container.warning', selector: '.astryx-banner[data-status="warning"], .harness-warning'},
-  {part: 'container.popup', selector: '.tile-popover, .composer-suggestions-popup, .workbench-command-picker, .astryx-dropdown-menu:not(.astryx-popover *), .astryx-popover:not(.astryx-tooltip), .astryx-dialog[data-variant="standard"], .astryx-trigger-menu'},
+  {part: 'container.popup', selector: '.tile-popover, .composer-suggestions-popup, .astryx-dropdown-menu:not(.astryx-popover *), .astryx-popover:not(.astryx-tooltip), .astryx-dialog[data-variant="standard"], .astryx-trigger-menu'},
   {part: 'container.tooltip', selector: '.astryx-tooltip'},
-  {part: 'container.well', selector: '.astryx-code-block, .astryx-codeeditor, .terminal-output, .project-patch, pre.preferences-code'},
+  {part: 'container.well', selector: '.astryx-code-block, .terminal-output, .project-patch, pre.preferences-code'},
   {part: 'container.error', selector: '.action-error, .transcript-error, .preferences-error, .tile-error, .astryx-banner[data-status="error"]'},
   {part: 'container.badge', selector: '.astryx-badge:not(.updates-count)'},
   {part: 'container.scrim', selector: '.astryx-overlay-scrim'},
-  {part: 'input.field', selector: '.astryx-text-input, .session-search:focus-within, .session-sidebar[data-mobile] .session-search, .preferences-fields input:not([type="checkbox"])', focus: entry},
-  {part: 'input.bare', selector: '.astryx-command-palette-input, :is(.astryx-selector-search, .workbench-command-picker[popover], [data-astryx-submenu-regions]) .astryx-text-input', focus: entry},
+  {part: 'input.field', focus: entry, selector: [
+    '.astryx-text-input', '.session-search:focus-within', ':where(.session-sidebar[data-mobile]) .session-search',
+    '.preferences-fields :where(label > input:not([type="checkbox"], [type="hidden"]), input[type="search"])',
+    '.tools-panel :where(.tools-search, .tools-form > label > input, .tools-inline > input)',
+  ].join(', ')},
+  {part: 'input.bare', selector: ':is(.astryx-selector-search, [data-astryx-submenu-regions]) .astryx-text-input', focus: entry},
   {part: 'editor.field', selector: '.astryx-text-area-control, textarea:not(.composer-input, .astryx-text-area-control, .astryx-text-area textarea)', focus: entry},
   {part: 'editor.bare', selector: '.composer-keyword-field, .astryx-chat-composer-input:not(:has(.composer-keyword-field))', focus: entry},
-  {part: 'pick.field', selector: '.astryx-selector:not(.session-control-trigger), .preferences-fields select', focus: ':is(:focus-within, :has([aria-expanded="true"]))'},
+  {part: 'pick.field', selector: '.astryx-selector:not(.session-control-trigger), :is(.preferences-fields, .tools-panel) select', focus: ':is(:focus-within, :has([aria-expanded="true"]))'},
   {part: 'check.box', selector: '.astryx-checkbox-indicator, .preferences-fields input[type="checkbox"]', focus: ':is(:focus-visible, .astryx-checkbox-input:focus-within .astryx-checkbox-indicator)', selection: `:is(${select}, [data-checked="indeterminate"])`, mode: 'check'},
   {part: 'slider.rail', selector: '.astryx-slider-track', mode: 'slider-rail'},
   {part: 'slider.handle', selector: '.astryx-slider-thumb', focus: button},
@@ -133,26 +138,11 @@ function face(style: Style, cuttable = false): Declarations {
 const cuts = ['cut.top_left', 'cut.top_right', 'cut.bottom_right', 'cut.bottom_left'] as const;
 
 function cases(target: RecipeTarget, states: number[]) {
-  const groups = new Map<number, string[]>();
-  if (!target.focus || states.every(index => index === states[0])) {
-    groups.set(states[0], []);
-    return groups;
-  }
+  if (!target.focus || states.every(index => index === states[0])) return new Map([[states[0], []]]);
   const selection = target.selection ?? (target.part.startsWith('button.') ? select : undefined);
-  for (let mask = 0; mask <= (disabledBit | selectedBit); mask++) {
-    if (!selection && (mask & selectedBit)) continue;
-    const condition = (bit: number, test: string) => mask & bit ? test : `:not(${test})`;
-    let suffix = selection ? condition(selectedBit, selection) : '';
-    suffix += condition(disabledBit, disable);
-    if (!(mask & disabledBit)) {
-      suffix += condition(hoverBit, ':hover') + condition(pressedBit, ':active') + condition(focusBit, target.focus);
-    }
-    const index = states[mask];
-    const group = groups.get(index);
-    if (group) group.push(suffix);
-    else groups.set(index, [suffix]);
-  }
-  return groups;
+  return groupStates([
+    [disabledBit, disable], [selectedBit, selection], [hoverBit, ':hover'], [pressedBit, ':active'], [focusBit, target.focus],
+  ], mask => states[mask & disabledBit ? mask & (disabledBit | selectedBit) : mask]);
 }
 
 const glassTint: Record<string, number> = {
@@ -188,6 +178,11 @@ export function paintRecipes(recipes: ThemeSnapshot['recipes'], scope: string, {
       }
       if (target.part === 'container.popup') declarations['border-color'] = 'transparent';
       if (tint && style.bg) declarations['background-color'] = `color-mix(in srgb, ${style.bg} ${tint}%, transparent)`;
+      if (target.part === 'input.field' || target.part === 'editor.field' || target.part === 'pick.field') {
+        const fill = declarations['background-color'];
+        if (fill) declarations['background-color'] = `var(--omgui-editor-fill, ${fill})`;
+        declarations['box-shadow'] ??= 'none';
+      }
       if (mode === 'rail' && style['rail.color'] && style['rail.width'] !== '0px') {
         declarations['--omgui-rail-color'] = style['rail.color'];
         declarations['--omgui-rail-width'] = style['rail.width'] ?? '1px';

@@ -24,12 +24,7 @@ body,
 }
 
 .conversation,
-.chat-layout {
-  flex: 1;
-  min-inline-size: 0;
-  min-block-size: 0;
-}
-
+.chat-layout,
 .delegated-transcript {
   flex: 1;
   min-inline-size: 0;
@@ -139,13 +134,6 @@ body,
   min-inline-size: 0;
 }
 
-@container session-pane (width < 20rem) {
-  .session-tile .activity-detail-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--spacing-1);
-  }
-}
-
 @container session-pane (height < 24rem) or (width < 20rem) {
   .session-tile > header {
     padding-block: var(--spacing-1);
@@ -206,9 +194,6 @@ body,
 
 .session-sidebar {
   background: var(--color-background-body);
-}
-
-.session-sidebar {
   inline-size: 100%;
   min-inline-size: 0;
   block-size: 100%;
@@ -387,10 +372,6 @@ body,
   .sidebar-list .session-entry {
     flex-wrap: wrap;
     padding-inline: var(--spacing-1);
-  }
-
-  .session-entry .session-row {
-    flex-basis: 50%;
   }
 
   .session-entry .sidebar-row-actions {
@@ -683,11 +664,6 @@ body,
   .chat-layout > :last-child > :last-child {
     padding-inline: var(--spacing-3);
   }
-
-  .new-chat-stage .new-chat-greeting.astryx-heading {
-    font-size: clamp(var(--text-heading-3-size), 7cqi, 1.8rem);
-    margin-block-end: var(--spacing-3);
-  }
 }
 
 @container chat-content (height < 16rem) {
@@ -754,7 +730,9 @@ body,
   max-inline-size: 100%;
 }
 
-.session-context-trailing {
+.session-context-trailing,
+.session-context-folder,
+.session-context-branch {
   flex: 0 1 auto;
 }
 
@@ -768,12 +746,7 @@ body,
   flex: none;
 }
 
-.session-context-folder {
-  flex: 0 1 auto;
-}
-
 .session-context-branch {
-  flex: 0 1 auto;
   max-inline-size: 45%;
 }
 
@@ -881,7 +854,7 @@ body,
   padding: var(--spacing-1);
 }
 
-.sent-files {
+.sent-attachments {
   padding-block-start: var(--spacing-1);
 }
 
@@ -1098,10 +1071,6 @@ body,
 
 .conversation-composer > :has(.composer-input:focus) {
   outline-offset: calc(-1 * var(--focus-outline-width));
-}
-
-.composer-meta {
-  min-inline-size: 0;
 }
 
 .composer-harness {

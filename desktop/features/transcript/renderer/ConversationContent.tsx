@@ -12,7 +12,6 @@ import {Link} from '@astryxdesign/core/Link';
 import {createIncrementalState, Markdown, parseMarkdownIncremental, type MarkdownComponents} from '@astryxdesign/core/Markdown';
 import {createMarkdownPlugin, type MarkdownExtensionNode} from '@astryxdesign/core/Markdown/plugins';
 import {Text} from '@astryxdesign/core/Text';
-import Temml from 'temml';
 import type {TranscriptActivity} from '../shared/api';
 import {isRasterLink, imagePreviewPath, type LocalImageStatus, referenceName} from '../../images/shared/api';
 import {parseTranscriptFileLink} from '../../files/shared/api';
@@ -102,9 +101,20 @@ function containsImage(node: ReactNode): boolean {
 }
 
 const maxMathLength = 4_096;
+let cachedTemml: typeof import('temml').default | undefined;
 
 function TranscriptMath({value, display}: {value: string; display: 'inline' | 'block'}) {
   const ref = useRef<HTMLElement>(null);
+  const [Temml, setTemml] = useState(cachedTemml);
+  const withinLimit = value.length <= maxMathLength;
+
+  useEffect(() => {
+    if (!withinLimit || Temml) return;
+    void import('temml').then(module => {
+      cachedTemml = module.default;
+      setTemml(cachedTemml);
+    }, () => {});
+  }, [Temml, withinLimit]);
 
   useLayoutEffect(() => {
     const node = ref.current;
@@ -112,7 +122,7 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
     const delimiter = display === 'block' ? '$$' : '$';
     const source = `${delimiter}${value}${delimiter}`;
     let rendered = false;
-    if (value.length <= maxMathLength) {
+    if (withinLimit && Temml) {
       try {
         Temml.render(value, node, {
           displayMode: display === 'block',
@@ -139,7 +149,7 @@ function TranscriptMath({value, display}: {value: string; display: 'inline' | 'b
       node.style.whiteSpace = 'pre-wrap';
       node.textContent = source;
     }
-  }, [display, value]);
+  }, [Temml, display, value, withinLimit]);
 
   return <Text as="span" type="inherit" color="inherit" display={display} ref={ref}>{null}</Text>;
 }

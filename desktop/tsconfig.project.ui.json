@@ -1,7 +1,7 @@
 {
   "extends": "./tsconfig.composite.json",
   "files": [
-    "ui/FileChipIcon.tsx",
+    "ui/FileChip.tsx",
     "ui/HistoryList.tsx",
     "ui/InputIcons.tsx",
     "ui/SidebarIcons.tsx",
