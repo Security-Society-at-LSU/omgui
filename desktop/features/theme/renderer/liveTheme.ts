@@ -122,11 +122,12 @@ export function attachTheme(root: HTMLElement) {
   };
 }
 
-export function refreshTheme() {
+function refreshTheme() {
   void store.refresh(true);
 }
 
 export const editTheme = store.edit;
+export const duringProfileSwitch = store.duringProfileSwitch;
 
 const readThoughtStream = () => thoughtStreams[thoughtStreamMode(store.getSnapshot().snapshot?.values)];
 

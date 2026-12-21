@@ -116,7 +116,7 @@ function ThemeInspector(controls: ThemeControls) {
       </>}
       {field.value && <>
         <Selector label={mode === 'tokens' ? 'Token' : 'Recipe field'} {...field} />
-        <ValueEditor key={field.value} token={field.value} {...controls} />
+        <ValueEditor key={`${controls.snapshot.active}:${field.value}`} token={field.value} {...controls} />
       </>}
     </VStack>
   </Collapsible>;
@@ -207,11 +207,12 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
   const [name, setName] = useState('');
   const [includeSizing, setIncludeSizing] = useState(true);
   const [parent, setParent] = useState<string>();
-  const [deletingId, setDeletingId] = useState<string>();
+  const [confirmation, setConfirmation] = useState<{id: string; revision: string}>();
+  if (confirmation && confirmation.revision !== snapshot.target?.revision) setConfirmation(undefined);
   const {choices, active} = snapshot;
   const users = choices.filter(choice => isUserTheme(choice.id));
   const activeChoice = choices.find(choice => choice.id === active);
-  const deleting = users.find(choice => choice.id === deletingId);
+  const deleting = users.find(choice => choice.id === confirmation?.id);
   const extendable = activeChoice !== undefined && isUserTheme(active);
   const nameText = name.trim();
   const canSave = !busy && !!nameText && nameText.length <= 256;
@@ -244,16 +245,18 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
           label={choice.name + (choice.id === active ? ' (active)' : '')}
           description={`${choice.id}${choice.extends ? ` · extends ${themeName(choice)}` : ''}`}
           endContent={<Button label="Delete…" aria-label={`Delete ${choice.name}…`} variant="ghost"
-            isDisabled={busy} onClick={() => setDeletingId(choice.id)} />} />)}
+            isDisabled={busy} onClick={() => {
+              if (snapshot.target) setConfirmation({id: choice.id, revision: snapshot.target.revision});
+            }} />} />)}
       </List>}
     </Collapsible>
-    {deleting && <ActionDialog title="Delete theme" purpose="info" width="min(90vw, 27rem)" onCancel={() => setDeletingId(undefined)}
+    {deleting && <ActionDialog title="Delete theme" purpose="info" width="min(90vw, 27rem)" onCancel={() => setConfirmation(undefined)}
       confirm={{
         label: 'Delete theme',
         variant: 'destructive',
         isLoading: busy,
         onClick: () => {
-          void apply({kind: 'delete', id: deleting.id}, `Deleted “${deleting.name}”.`).then(() => setDeletingId(undefined));
+          void apply({kind: 'delete', id: deleting.id}, `Deleted “${deleting.name}”.`).then(() => setConfirmation(undefined));
         },
       }}>
       <Text as="p">Delete “{deleting.name}” ({deleting.id}) and its bundled assets?</Text>
@@ -263,18 +266,20 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
 }
 
 export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} = {}) {
-  const {snapshot, error, edit} = useLiveTheme();
-  const {busy, feedback, clear, run} = useFormAction(errorMessage);
+  const {snapshot, error, edit, switching} = useLiveTheme();
+  const {busy: saving, feedback, clear, run} = useFormAction(errorMessage);
+  const busy = saving || switching || !!error || !snapshot?.target;
+  const draftKey = snapshot?.target && `${snapshot.target.profileSlug}:${snapshot.active}`;
   if (feedback.notice && feedback.field !== undefined && feedback.field !== snapshot?.active) clear();
   const apply: Apply = (action, message, onSuccess) => run(async () => {
-    await edit(action);
+    await edit(action, snapshot?.target);
     onSuccess?.();
     return message;
   }, action.kind === 'select' || action.kind === 'save' ? action.id : undefined);
   return <VStack gap={3}>
     {error && <p className="preferences-error" role="alert">{error}</p>}
     {!snapshot ? !error && <Text type="supporting" role="status">Loading themes…</Text> : <>
-      {!inWorkspace && <Text as="p" role="status" style={{overflowWrap: 'anywhere'}}>Active profile: {(!error && snapshot.profileName) || 'Unavailable'}</Text>}
+      {!inWorkspace && <Text as="p" role="status" style={{overflowWrap: 'anywhere'}}>Active profile: {(!error && (snapshot.profileName || snapshot.target?.profileSlug)) || 'Unavailable'}</Text>}
       <Selector label="Theme" value={snapshot.choices.some(choice => choice.id === snapshot.active) ? snapshot.active : 'system'}
         options={snapshot.choices.map(choice => ({value: choice.id, label: choice.name}))} width="100%" size="sm" isDisabled={busy}
         onChange={value => {if (value && value !== snapshot.active) void apply({kind: 'select', id: value}, 'Theme saved.');}} />
@@ -290,8 +295,8 @@ export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} =
       </VStack>}
       {inWorkspace && <>
       <ThemeGallery values={snapshot.values} />
-      <ThemeInspector snapshot={snapshot} busy={busy} apply={apply} />
-      <ThemeFiles snapshot={snapshot} busy={busy} apply={apply} />
+      <ThemeInspector key={snapshot.target?.profileSlug} snapshot={snapshot} busy={busy} apply={apply} />
+      <ThemeFiles key={draftKey} snapshot={snapshot} busy={busy} apply={apply} />
       </>}
     </>}
     {feedback.error && <p className="preferences-error" role="alert">{feedback.error}</p>}

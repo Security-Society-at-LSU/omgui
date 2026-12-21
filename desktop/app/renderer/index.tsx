@@ -80,7 +80,7 @@ import {
 import {ModelsScreen, provideDomainScreens} from '../../features/domain-screens/renderer/wiring';
 import {UserTileBody, UserTileAuthor, useTileCatalog, provideUserTiles, UnavailableTile} from '../../features/user-tiles/renderer/wiring';
 import './workspace.css';
-import {ThemeAppearance, editTheme, refreshTheme, attachTheme, useThoughtStream} from '../../features/theme/renderer/wiring';
+import {ThemeAppearance, editTheme, duringProfileSwitch, attachTheme, useThoughtStream} from '../../features/theme/renderer/wiring';
 
 import {AccountsPanel} from '../../features/accounts/renderer/wiring';
 import {DecisionCards, provideDecisions} from '../../features/decisions/renderer/wiring';
@@ -491,12 +491,10 @@ function WorkspaceContent() {
     const layout = workbench.current?.snapshot?.layout;
     return layout && electronLayoutToProfileLayout(layout);
   }, []);
-  const switchProfile = useCallback(async (slug: string, discardFrom?: string) => {
+  const switchProfile = useCallback((slug: string, discardFrom?: string) => duringProfileSwitch(async () => {
     const next = await activateProfile(slug, () => profileLayoutForSave(workbench.current?.snapshot), discardFrom);
-    if (!next) return;
-    refreshTheme();
-    if (next.active) applyProfileLayout(next.active.layout);
-  }, [applyProfileLayout]);
+    if (next?.active) applyProfileLayout(next.active.layout);
+  }), [applyProfileLayout]);
 
   const runWorkspaceCommand = useCallback((command: WorkspaceShortcutId, host?: HTMLElement | null, current = id) => {
     switch (command) {
