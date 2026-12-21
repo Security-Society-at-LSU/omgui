@@ -293,6 +293,12 @@ export function isLatestNotice(messages: Messages, index: number) {
   return index === messages.length - 1 && isNotice(messages[index].role);
 }
 
+export function currentTurnStart(messages: Messages, first = 0) {
+  let index = messages.length;
+  while (index > first && messages[index - 1].role !== 'user') index--;
+  return index;
+}
+
 export function latestToolIndex(messages: Messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const {role} = messages[i];

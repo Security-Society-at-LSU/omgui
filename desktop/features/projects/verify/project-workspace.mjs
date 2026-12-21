@@ -201,6 +201,17 @@ export async function exerciseProjectWorkspace(window, dialog, consent, ui, root
     await clickButton(contents, 'Refresh diff', null, {until: ({paneFor}) =>
       paneFor('files')?.innerText.includes('Working tree is clean.')});
 
+    await fileView('Browse', {until: toolsShow, untilArgs: [changed.station, changed.orchard]});
+    await fileView('Diff', {until: ({paneFor}) => paneFor('files')?.innerText.includes('Working tree is clean.')});
+    const renamed = join(stationFolder, 'after-switch.txt');
+    const originalFile = join(stationFolder, changed.station);
+    await rename(originalFile, renamed);
+    await fileView('Browse', {until: toolsShow, untilArgs: ['after-switch.txt', changed.station]});
+    await fileView('Diff', {until: ({paneFor}) => paneFor('files')?.innerText.includes('after-switch.txt')});
+    await rename(renamed, originalFile);
+    await fileView('Browse', {until: toolsShow, untilArgs: [changed.station, 'after-switch.txt']});
+    await fileView('Diff', {until: ({paneFor}) => paneFor('files')?.innerText.includes('Working tree is clean.')});
+
     await selectChat(standaloneProjectSmoke, 'Recents');
     await expectContext(standalone);
     await expectPage(contents, 'Diff no longer shows the previous project for a standalone recent', ({paneFor, visible}) => {

@@ -1,10 +1,8 @@
+import {useFormAction} from './useFormAction';
 import {useEffect, useMemo, useState, type ReactNode} from 'react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List} from '@astryxdesign/core/List';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {errorMessage} from '../app/shared/errorMessage';
+import {ActionDialog} from './TileDialog';
+import {Badge, Button, HStack, Heading, List, Text, TextInput, VStack} from '@astryxdesign/core';
 
 type Pins = ReadonlySet<string> | null;
 
@@ -59,10 +57,10 @@ export function HistoryList({title, keepRowsWhileLoading, onEnter, autoFocus, qu
       {error && (
         <HStack gap={2} align="center" wrap="wrap">
           <ListNotice error>{error}</ListNotice>
-          <Button label="Retry" size="sm" variant="secondary" onClick={onRetry} />
+          <Button label="Retry" size="sm" onClick={onRetry} />
         </HStack>
       )}
-      {loading === true && <Text role="status" type="supporting" color="secondary">Loading {noun}…</Text>}
+      {loading === true && <Text role="status" type="supporting">Loading {noun}…</Text>}
       {!loading && !children.length ? (
         <Text color="secondary">{query.trim() ? `No matching ${noun}.` : `No ${noun} yet.`}</Text>
       ) : (!loading || keepRowsWhileLoading) && (
@@ -77,4 +75,46 @@ export function PinButton({id, pinned, onPin, variant = 'ghost'}: {
 }) {
   return <Button label={pinned ? 'Unpin' : 'Pin'} size="sm" variant={variant}
     isDisabled={pinned === undefined} onClick={() => void onPin(id, !pinned)} />;
+}
+
+type HistoryAction = {
+  title: string;
+  onClose: () => void;
+  onSubmit: (name: string) => Promise<void>;
+  onSuccess: (name: string) => void;
+} & (
+  | {kind: 'rename'; label: string; name: string; original?: string}
+  | {kind: 'delete'; children: ReactNode}
+  | {kind: 'move'; confirm: string; valid: boolean; children: (pending: boolean) => ReactNode}
+);
+
+export function HistoryActionDialog(props: HistoryAction) {
+  const {title, onClose, onSubmit, onSuccess} = props;
+  const [name, setName] = useState(props.kind === 'rename' ? props.name : '');
+  const {busy: pending, feedback: {error}, run} = useFormAction(errorMessage);
+  const deleting = props.kind === 'delete';
+  const valid = deleting || (props.kind === 'rename'
+    ? !!name.trim() && name.trim() !== (props.original ?? props.name)
+    : props.valid);
+
+  function submit() {
+    if (valid) void run(async () => {
+      await onSubmit(name);
+      onSuccess(name);
+    });
+  }
+
+  return <ActionDialog title={title} width="min(90vw, 27rem)" purpose={deleting ? 'info' : 'form'} onCancel={onClose}
+    confirm={{
+      label: props.kind === 'move' ? props.confirm : title,
+      variant: deleting ? 'destructive' : 'primary',
+      isLoading: pending,
+      isDisabled: !valid && !pending,
+      onClick: submit,
+    }}>
+    {props.kind === 'rename'
+      ? <TextInput label={props.label} value={name} onChange={setName} isReadOnly={pending} hasAutoFocus onEnter={submit} />
+      : deleting ? <Text as="p">{props.children}</Text> : props.children(pending)}
+    {error && <Text type="supporting" role="alert">{error}</Text>}
+  </ActionDialog>;
 }

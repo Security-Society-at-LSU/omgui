@@ -1,2 +1,2 @@
 export {ProjectMenu, NewProjectDialog, ProjectsScreen, useNewProject} from './ProjectsScreen';
-export {ProjectActionDialog} from './ProjectActionDialog';
+export {ProjectActionDialog, provideProjects} from './ProjectActionDialog';

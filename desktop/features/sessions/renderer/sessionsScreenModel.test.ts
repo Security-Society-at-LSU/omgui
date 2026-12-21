@@ -58,6 +58,12 @@ test('filterSessions matches title, project, harness and id and puts pinned sess
   );
 });
 
+test('search keeps history order within both pinned and unpinned sessions', () => {
+  const rows = ['a', 'b', 'c', 'd', 'e'].map(id => makeRow({id, project: id === 'c' ? 'Station' : 'Orchard'}));
+  const matches = filterSessions(rows, 'orchard', new Set(['e', 'c', 'b']));
+  assert.deepEqual(matches.map(row => row.id), ['b', 'e', 'a', 'd']);
+});
+
 test('sessionStatusLabel and formatSessionMeta prioritize waiting, working, done and pinned states', () => {
   const now = 1_800_000_120_000;
   assert.equal(sessionStatusLabel(makeRow({waiting: true, working: true}), true), 'Needs you');

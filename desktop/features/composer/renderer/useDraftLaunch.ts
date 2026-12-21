@@ -1,27 +1,32 @@
 import {client} from './client';
 import type {SessionLaunchChoices} from '../../sessions/shared/api';
 import {useCallback, useEffect, useMemo, useRef, useState, type RefObject} from 'react';
-import type {HarnessChoice, SessionRow} from '../../../app/shared/api';
+import type {SessionRow} from '../../../app/shared/api';
 import {
   applyHarnessProbe, draftHarness, draftLaunchReadiness, draftModelReady, recordDraftModelReady,
-  type DraftHarnessCheck, type DraftModelReady, type DraftScope,
+  type DraftScope, type HarnessProbeUpdate,
 } from './draftLaunch';
-import type {DraftStore} from './draftStore';
-import {outgoingMessage} from './outgoing';
 import {hasDraftContent} from './promptDraft';
+import {useSessionStarting} from './composerContext';
 import {explain, type createSessionOperations} from './sessionOperations';
 
 type Choices = SessionLaunchChoices | undefined;
 
-export function useDraftLaunch({newProject, projectsRevision, historyLoading, drafts, operations, navigation,
-  didSelectInitial, select, setCreated, focusEditor, invalidateHistory, projectRepaired, sessionLaunchChoices, clearSessionLaunchChoices}: {
+function probeHarness(id: string) {
+  return client().harnesses(id === 'omp2' ? 'omp2' : undefined).then(
+    rows => ({rows, failure: undefined}),
+    error => ({rows: null, failure: error instanceof Error ? error.message : String(error)}),
+  );
+}
+
+export function useDraftLaunch({newProject, projectsRevision, historyLoading, operations, navigation,
+  claimDraft, select, setCreated, focusEditor, invalidateHistory, projectRepaired, sessionLaunchChoices, clearSessionLaunchChoices}: {
   newProject?: string;
   projectsRevision: number;
   historyLoading: boolean;
-  drafts: DraftStore;
   operations: ReturnType<typeof createSessionOperations>;
   navigation: RefObject<number>;
-  didSelectInitial: RefObject<boolean>;
+  claimDraft(): void;
   select(session: string): void;
   setCreated(row: SessionRow): void;
   focusEditor(): void;
@@ -30,23 +35,14 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
   sessionLaunchChoices(harness: string, project?: string): Choices;
   clearSessionLaunchChoices(harness: string, choices: Choices, project?: string): void;
 }) {
-  const {launch, send} = operations;
-  const launching = useRef(false);
-  const [harnesses, setHarnesses] = useState<HarnessChoice[] | null>(null);
+  const {drafts, get, beginLaunch, finishLaunch, send} = operations;
+  const [{harnesses, harnessCheck, loadFailed = false}, setCatalog] =
+    useState<HarnessProbeUpdate & {loadFailed?: boolean}>({harnesses: null});
   const [preferredHarness, setHarness] = useState('');
-  const [loadFailed, setLoadFailed] = useState(false);
   const [harnessRequest, requestHarnesses] = useState(0);
   const harnessLoadRequest = useRef(-1);
-  const harnessCheckRequest = useRef(0);
-  const [harnessCheck, setHarnessCheck] = useState<DraftHarnessCheck>();
-  const [starting, setStarting] = useState(false);
+  const starting = useSessionStarting(operations);
   const harness = draftHarness(harnesses, preferredHarness);
-  const harnessRef = useRef(harness);
-  harnessRef.current = harness;
-  const preferredHarnessRef = useRef(preferredHarness);
-  preferredHarnessRef.current = preferredHarness;
-  const harnessesRef = useRef(harnesses);
-  harnessesRef.current = harnesses;
   const draftScope = useMemo<DraftScope>(() => ({
     harness,
     project: newProject ?? null,
@@ -54,10 +50,10 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
   }), [harness, newProject, projectsRevision]);
   const draftScopeRef = useRef(draftScope);
   draftScopeRef.current = draftScope;
-  const [draftModelState, setDraftModelState] = useState<DraftModelReady>();
-  const modelReady = draftModelReady(draftModelState, draftScope);
+  const [readyScope, setReadyScope] = useState<DraftScope>();
+  const modelReady = draftModelReady(readyScope, draftScope);
   const onModelReady = useCallback((ready: boolean) => {
-    setDraftModelState(current => recordDraftModelReady(current, draftScopeRef.current, draftScope, ready));
+    setReadyScope(current => recordDraftModelReady(current, draftScopeRef.current, draftScope, ready));
   }, [draftScope]);
   const readiness = useMemo(() => draftLaunchReadiness({
     harness, harnesses, loadFailed, starting, modelReady, harnessCheck,
@@ -65,117 +61,72 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
   const readinessRef = useRef(readiness);
   readinessRef.current = readiness;
 
-  useEffect(() => {
-    const reload = () => {
-      harnessCheckRequest.current++;
-      setHarnessCheck(undefined);
-      setHarness('');
-      requestHarnesses(value => value + 1);
-    };
-    return client().onHarnessesChanged(reload);
+  const retryHarnesses = useCallback(() => {
+    setCatalog(current => ({...current, harnessCheck: undefined}));
+    requestHarnesses(request => request + 1);
   }, []);
+  useEffect(() => client().onHarnessesChanged(() => {
+    setHarness('');
+    retryHarnesses();
+  }), [retryHarnesses]);
 
   useEffect(() => {
     if (historyLoading || harnessLoadRequest.current === harnessRequest) return;
     harnessLoadRequest.current = harnessRequest;
-    harnessCheckRequest.current++;
-    const probe = (preferredHarnessRef.current || harnessRef.current) === 'omp2' ? 'omp2' : undefined;
-    setHarnessCheck(probe ? {id: probe, status: 'checking'} : undefined);
-    setHarnesses(null);
-    setLoadFailed(false);
-    const probeRequest = probe ? client().harnesses(probe).then(
-      rows => ({rows}),
-      error => ({error: error instanceof Error ? error.message : String(error)}),
-    ) : Promise.resolve(undefined);
+    const probe = (preferredHarness || harness) === 'omp2' ? 'omp2' : undefined;
+    setCatalog({harnesses: null, harnessCheck: probe ? {id: probe, status: 'checking'} : undefined});
+    const probeRequest = probe && probeHarness(probe);
     Promise.all([client().harnesses(), probeRequest]).then(([available, probed]) => {
       if (harnessLoadRequest.current !== harnessRequest) return;
-      if (!probe || !probed) {
-        setHarnesses(available);
-        setHarnessCheck(undefined);
-        return;
-      }
-      if ('error' in probed) {
-        setHarnesses(available);
-        setHarnessCheck({id: probe, status: 'failed', message: probed.error});
-        return;
-      }
-      const update = applyHarnessProbe(available, probe, probed.rows);
-      setHarnesses(update.harnesses);
-      setHarnessCheck(update.harnessCheck);
+      setCatalog(probe && probed
+        ? applyHarnessProbe(available, probe, probed.rows, probed.failure)
+        : {harnesses: available});
     }, () => {
       if (harnessLoadRequest.current !== harnessRequest) return;
-      setHarnesses(null);
-      setHarnessCheck(undefined);
-      setLoadFailed(true);
+      setCatalog({harnesses: null, loadFailed: true});
     });
-  }, [historyLoading, harnessRequest]);
+  }, [historyLoading, harnessRequest, preferredHarness, harness]);
 
-  const probeHarness = useCallback((choice: string) => {
-    const request = ++harnessCheckRequest.current;
-    setHarnessCheck({id: choice, status: 'checking'});
-    client().harnesses(choice === 'omp2' ? 'omp2' : undefined).then(rows => {
-      if (request !== harnessCheckRequest.current) return;
-      const update = applyHarnessProbe(harnessesRef.current, choice, rows);
-      harnessesRef.current = update.harnesses;
-      setHarnesses(update.harnesses);
-      setHarnessCheck(update.harnessCheck);
-    }, error => {
-      if (request !== harnessCheckRequest.current) return;
-      setHarnessCheck({id: choice, status: 'failed', message: error instanceof Error ? error.message : String(error)});
-    });
-  }, []);
   const chooseHarness = useCallback((choice: string) => {
-    didSelectInitial.current = true;
+    claimDraft();
     setHarness(choice);
     const row = harnesses?.find(entry => entry.id === choice);
-    if (row?.deferred !== true) {
-      if (harnessCheck && harnessCheck.id !== choice) {
-        harnessCheckRequest.current++;
-        setHarnessCheck(undefined);
-      }
+    if (!row?.deferred) {
+      if (harnessCheck && harnessCheck.id !== choice) setCatalog(({harnesses}) => ({harnesses}));
       return;
     }
     if (harnessCheck?.id === choice && harnessCheck.status === 'checking') return;
-    probeHarness(choice);
-  }, [harnesses, harnessCheck, probeHarness]);
-  const retryHarnesses = useCallback(() => {
-    harnessCheckRequest.current++;
-    setHarnessCheck(undefined);
-    requestHarnesses(request => request + 1);
-  }, []);
+    const check = {id: choice, status: 'checking'} as const;
+    setCatalog(({harnesses}) => ({harnesses, harnessCheck: check}));
+    probeHarness(choice).then(({rows, failure}) => {
+      setCatalog(current => current.harnessCheck === check ? applyHarnessProbe(current.harnesses, choice, rows, failure) : current);
+    });
+  }, [harnesses, harnessCheck, claimDraft]);
 
   const start = useCallback(async (sendDraft: boolean) => {
-    if (launching.current) return;
-    const scope = draftScope;
-    if (draftScopeRef.current !== scope) return;
-    const current = readinessRef.current;
-    if (!current.ready) {
-      const message = current.block ?? 'The session is not ready to start.';
-      if (sendDraft) launch({sendFeedback: {failed: true, message: `Session not started. ${message} Your draft remains.`}});
+    if (get(null)?.starting) return;
+    if (draftScopeRef.current !== draftScope) return;
+    const message = readinessRef.current.block;
+    if (message !== undefined) {
+      if (sendDraft) finishLaunch({failed: true, message: `Session not started. ${message} Your draft remains.`});
       else drafts.setError(null, message);
       return;
     }
     const {draft} = drafts.getSnapshot(null);
     if (sendDraft && !hasDraftContent(draft)) return;
-    launching.current = true;
-    didSelectInitial.current = true;
+    claimDraft();
     const request = navigation.current;
     const submitted = sendDraft ? draft : undefined;
-    if (submitted) drafts.take(null, submitted);
-    drafts.setError(null, undefined);
-    const outgoing = submitted ? [outgoingMessage(submitted)] : undefined;
-    launch({outgoing, sendFeedback: undefined});
-    setStarting(true);
+    if (!beginLaunch(submitted)) return;
+    let restore = submitted;
+    let feedback: Parameters<typeof finishLaunch>[0];
+    let failure: string | undefined;
     try {
       const choices = sessionLaunchChoices(harness, newProject);
-      if (draftScopeRef.current !== scope) {
-        if (submitted) drafts.restore(null, submitted);
-        return;
-      }
+      if (draftScopeRef.current !== draftScope) return;
       const result = await client().startSession(harness, choices, newProject);
-      const stillHere = navigation.current === request && draftScopeRef.current === scope;
+      const stillHere = navigation.current === request && draftScopeRef.current === draftScope;
       if (result.status !== 'started') {
-        if (submitted) drafts.restore(null, submitted);
         if (result.status === 'project-repaired') {
           projectRepaired(newProject, result.folder, stillHere);
         }
@@ -183,7 +134,7 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
           const message = result.status === 'project-repaired'
             ? 'Project folder updated. Review the new folder, then start or send again.'
             : submitted ? 'Session not started. Your message remains in the draft.' : 'Session not started.';
-          launch({sendFeedback: {message}});
+          feedback = {message};
           focusEditor();
         }
         return;
@@ -194,34 +145,28 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
       drafts.moveNewDraft(session, draft, stillHere);
       if (stillHere) select(session);
       invalidateHistory();
+      restore = undefined;
       if (submitted) void send(session, submitted);
       return session;
     } catch (error) {
-      const stillHere = navigation.current === request && draftScopeRef.current === scope;
+      const stillHere = navigation.current === request && draftScopeRef.current === draftScope;
+      if (!stillHere) return;
       if (submitted) {
-        drafts.restore(null, submitted);
-        if (stillHere) {
-          launch({sendFeedback: {failed: true,
-            message: explain('Session did not start. Your message was not sent.', error)}});
-        }
-      } else if (stillHere) {
-        drafts.setError(null, explain('Could not start the session.', error));
-      }
-      if (stillHere) focusEditor();
+        const message = explain('Session did not start. Your message was not sent.', error);
+        feedback = {failed: true, message};
+      } else failure = explain('Could not start the session.', error);
+      focusEditor();
     } finally {
-      launching.current = false;
-      launch({outgoing: undefined});
-      setStarting(false);
+      finishLaunch(feedback, restore, failure);
     }
-  }, [draftScope, harness, drafts, launch, newProject, focusEditor, select, invalidateHistory, projectRepaired, send,
-    sessionLaunchChoices, clearSessionLaunchChoices, navigation, didSelectInitial, setCreated]);
+  }, [draftScope, harness, drafts, get, beginLaunch, finishLaunch, newProject, focusEditor, select, invalidateHistory, projectRepaired, send,
+    sessionLaunchChoices, clearSessionLaunchChoices, navigation, claimDraft, setCreated]);
 
   async function startForPrompt() {
     if (hasDraftContent(drafts.getSnapshot(null).draft)) throw new Error('Send or clear the new session draft first.');
     if (draftScopeRef.current !== draftScope) throw new Error('The draft changed. Try again.');
-    const current = readinessRef.current;
-    if (!current.ready) {
-      const message = current.block ?? 'The session is not ready to start.';
+    const message = readinessRef.current.block;
+    if (message !== undefined) {
       drafts.setError(null, message);
       throw new Error(message);
     }

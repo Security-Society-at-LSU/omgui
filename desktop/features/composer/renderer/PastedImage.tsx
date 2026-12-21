@@ -1,17 +1,7 @@
-import {useLayoutEffect, useRef, useState, type ReactNode, type SVGProps} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {ImageIcon} from 'lucide-react';
+import {useLayoutEffect, useRef, useState, type ReactNode} from 'react';
+import {Button, HStack, Icon, Text, VStack} from '@astryxdesign/core';
 import {imageColor} from './promptDraft';
-
-function ImageGlyph(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" {...props}>
-    <rect x="3" y="3" width="18" height="18" rx="2" />
-    <circle cx="8.5" cy="8.5" r="1.5" />
-    <path d="m21 16-5-5-7 7" />
-  </svg>;
-}
 
 const imageExtension = /\.(?:apng|avif|bmp|gif|heic|heif|ico|jfif|jpe?g|jxl|png|svg|tiff?|webp)$/i;
 
@@ -37,25 +27,19 @@ function useImagePreview(file: File | undefined, svg = false) {
     const canvas = preview.current!;
     canvas.width = canvas.height = 1;
     setDimensions('');
-    function paint(image: CanvasImageSource, width: number, height: number) {
-      if (!active || !width || !height) return;
-      const scale = Math.min(1, 144 / width, 76 / height);
-      canvas.width = Math.max(1, Math.round(width * scale));
-      canvas.height = Math.max(1, Math.round(height * scale));
-      canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
-      setDimensions(`${width} × ${height}`);
-    }
     async function decode(file: File) {
-      if (svg) {
-        const image = await svgPreview(file, canvas.ownerDocument);
-        paint(image, image.naturalWidth || 300, image.naturalHeight || 150);
-      } else {
-        const bitmap = await createImageBitmap(file);
-        try {
-          paint(bitmap, bitmap.width, bitmap.height);
-        } finally {
-          bitmap.close();
-        }
+      const image = svg ? await svgPreview(file, canvas.ownerDocument) : await createImageBitmap(file);
+      try {
+        const width = 'naturalWidth' in image ? image.naturalWidth || 300 : image.width;
+        const height = 'naturalHeight' in image ? image.naturalHeight || 150 : image.height;
+        if (!active || !width || !height) return;
+        const scale = Math.min(1, 144 / width, 76 / height);
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+        setDimensions(`${width} × ${height}`);
+      } finally {
+        if ('close' in image) image.close();
       }
     }
     void decode(file).catch(() => { if (active) setDimensions('Preview unavailable'); });
@@ -82,7 +66,7 @@ export function PastedImage({file, number, remove}: {file: File; number: number;
   return <VStack gap={1} padding={2} hAlign="center" className="composer-image" data-image-color={imageColor(number)} data-image-number={number}>
     <HStack gap={1} vAlign="center" className="composer-image-header">
       <HStack gap={1} vAlign="center">
-        <Icon icon={ImageGlyph} color="inherit" size="sm" />
+        <Icon icon={ImageIcon} size="sm" />
         <Text type="supporting" color="inherit" weight="semibold">#{number}</Text>
       </HStack>
       <Button label={`Remove image ${number}`} tooltip={`Remove image ${number}`} isIconOnly size="sm"

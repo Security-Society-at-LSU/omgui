@@ -225,6 +225,16 @@ async function exercisePaneSplitMenu(window, BrowserWindow) {
   await clickButton(contents, 'Agent definitions', {pane: 'screen.models'});
   await expectPage(contents, 'the Agent definitions section of the OMP editor',
     ({button, paneFor}) => !!button('Choose project folder…', paneFor('screen.models')));
+  const agentName = '[aria-label="OMP editor"] input[placeholder="e.g. reviewer"]';
+  await clickAndType(contents, agentName, '.invalid');
+  await clickAndType(contents, '[aria-label="OMP editor"] input[placeholder="When to use this agent"]', 'Review changes');
+  await clickButton(contents, 'Save agent', {pane: 'screen.models'}, {until: ({button, ready, visible}, selector) =>
+    document.querySelector(selector)?.value === '.invalid' && ready(button('Save agent')) &&
+    [...document.querySelectorAll('[aria-label="OMP editor"] [role="alert"]')].some(alert =>
+      visible(alert) && alert.innerText.includes('name must not start')), untilArgs: [agentName]});
+  await clickButton(contents, 'Discard agent edits', {pane: 'screen.models'}, {until: ({visible}, selector) =>
+    document.querySelector(selector)?.value === '' &&
+    ![...document.querySelectorAll('[aria-label="OMP editor"] [role="alert"]')].some(visible), untilArgs: [agentName]});
   await clickButton(contents, 'Providers', {pane: 'screen.models'});
   await clickButton(contents, 'Add provider', {pane: 'screen.models'});
   await expectPage(contents, 'visible provider controls on the tile surface', ({visible}) => {

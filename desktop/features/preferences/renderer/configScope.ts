@@ -10,17 +10,17 @@ export const configsGroups = [
 
 export type ConfigsTab = typeof configsGroups[number]['items'][number];
 
-const scopes = {
-  'Model roles': 'OMP',
-  Agents: 'OMP',
-  Skills: 'OMP',
-  Rules: 'Shared',
-  'Tools & MCP': 'Mixed',
-  Delegation: 'Harness',
-} as const satisfies Record<ConfigsTab, string>;
+const sections = {
+  'Model roles': {scope: 'OMP', omp: 'roles', other: null},
+  Agents: {scope: 'OMP', omp: 'agents', other: null},
+  Skills: {scope: 'OMP', omp: 'skills', other: null},
+  Rules: {scope: 'Shared', omp: 'rules', other: 'projectInstructions'},
+  'Tools & MCP': {scope: 'Mixed', omp: 'tools', other: 'tools'},
+  Delegation: {scope: 'Harness', omp: 'delegation', other: 'delegation'},
+} as const;
 
 export function configTabLabel(tab: ConfigsTab) {
-  return `${tab} · ${scopes[tab]}`;
+  return `${tab} · ${sections[tab].scope}`;
 }
 
 export function initialConfigTarget(harness?: string | null, chatRules?: {remote: boolean; harness?: string | null}) {
@@ -29,11 +29,7 @@ export function initialConfigTarget(harness?: string | null, chatRules?: {remote
 }
 
 export function configEditor(tab: ConfigsTab, harness: string | null) {
-  if (tab === 'Tools & MCP') return 'tools';
-  if (tab === 'Delegation') return 'delegation';
-  if (tab === 'Rules') return harness === 'omp' ? 'rules' : 'projectInstructions';
-  if (harness !== 'omp') return null;
-  return tab === 'Skills' ? 'skills' : tab === 'Agents' ? 'agents' : 'roles';
+  return sections[tab][harness === 'omp' ? 'omp' : 'other'];
 }
 
 export function supportsDelegation(harness?: ConfigHarness) {
