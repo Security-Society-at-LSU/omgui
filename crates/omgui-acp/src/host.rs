@@ -174,7 +174,10 @@ impl Host {
             for reader in readers.into_iter().flatten() {
                 let _ = reader.await;
             }
-            exit_tx.send_replace(Some(status.map_or_else(|| json!({ "exitCode": null, "signal": null }), exit_json)));
+            exit_tx.send_replace(Some(json!({
+                "exitCode": status.and_then(|exit| exit.code()),
+                "signal": status.and_then(exit_signal),
+            })));
         });
         let id = format!("term-{number}");
         self.terminals.locked().insert(id.clone(), Arc::new(Terminal { output, exit, kill: Mutex::new(Some(kill)) }));
@@ -198,11 +201,6 @@ fn pump(mut from: impl AsyncRead + Unpin + Send + 'static, into: &Arc<Mutex<Tail
             into.locked().push(&buf[..n]);
         }
     })
-}
-
-fn exit_json(status: std::process::ExitStatus) -> Json {
-    let signal = exit_signal(status);
-    json!({ "exitCode": status.code(), "signal": signal })
 }
 
 fn unknown(id: &str) -> RpcError {

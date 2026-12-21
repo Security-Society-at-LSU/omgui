@@ -572,8 +572,10 @@ impl Mapper {
         let full = take_string(&mut part, "text").unwrap_or_default();
         let oc = residual_text(&part);
         let status = if user || int_at(&part, "/time/end").is_some() { MessageStatus::Done } else { MessageStatus::Streaming };
-        match self.parts.get_mut(&id) {
-            Some(Part { node, kind: PartKind::Text { text, status: current }, oc: old, .. }) => {
+        let slot = match self.parts.entry(id) {
+            Entry::Vacant(slot) => slot,
+            Entry::Occupied(slot) => {
+                let Part { node, kind: PartKind::Text { text, status: current }, oc: old, .. } = slot.into_mut() else { return Ok(()) };
                 sync_text(w, *node, text, &full)?;
                 *text = full;
                 sync_attr(w, *node, X_OC, old, oc)?;
@@ -582,9 +584,8 @@ impl Mapper {
                 }
                 return Ok(());
             }
-            Some(_) => return Ok(()),
-            None => {}
-        }
+        };
+        let id = slot.key();
         let node = match self.bind.take_if(|bind| user && !thinking && bind.0 == message) {
             Some((_, node, text)) => {
                 w.set(node, attr::ID, id.as_str())?;
@@ -604,7 +605,7 @@ impl Mapper {
             }
         };
         let kind = PartKind::Text { text: full, status };
-        self.parts.insert(id, Part { node, turn, message, oc, kind });
+        slot.insert(Part { node, turn, message, oc, kind });
         Ok(())
     }
 
@@ -690,25 +691,23 @@ impl Mapper {
             (String::new(), std::borrow::Cow::Owned(payload))
         };
         if part["type"] == "step-finish" && self.ledger.active() == Some(turn) {
-            let tokens = ["input", "output", "reasoning", "cache/read", "cache/write"].map(|key| int_at(part, &format!("/tokens/{key}")).unwrap_or(0));
+            let tokens = ["/tokens/input", "/tokens/output", "/tokens/reasoning", "/tokens/cache/read", "/tokens/cache/write"]
+                .map(|path| int_at(part, path).unwrap_or(0));
             self.current.steps.insert(id.to_owned(), (tokens, part.pointer("/cost").and_then(Json::as_f64).unwrap_or(0.0)));
         }
-        match self.parts.get_mut(&id) {
-            Some(Part { node, kind: PartKind::Ext, oc: previous, .. }) => {
-                if file {
-                    sync_attr(w, *node, X_FILE, previous, oc)?;
-                } else if !previous.is_empty() {
-                    w.clear(*node, X_FILE)?;
-                    previous.clear();
-                }
+        match self.parts.entry(id) {
+            Entry::Occupied(slot) => {
+                let Part { node, kind: PartKind::Ext, oc: previous, .. } = slot.into_mut() else { return Ok(()) };
+                let old = (!previous.is_empty()).then_some(previous.as_str());
+                update_attr(w, *node, X_FILE, old, file.then_some(oc.as_str()))?;
+                *previous = oc;
                 w.reconcile_text(*node, TextUpdate::Final(text))?;
             }
-            Some(_) => {}
-            None => {
-                let mut attrs = vec![(attr::HARNESS, HARNESS), (attr::TYPE, EXT_PART), (X_PART, id.as_str()), (X_MESSAGE, message.as_str())];
+            Entry::Vacant(slot) => {
+                let mut attrs = vec![(attr::HARNESS, HARNESS), (attr::TYPE, EXT_PART), (X_PART, slot.key().as_str()), (X_MESSAGE, message.as_str())];
                 if file { attrs.push((X_FILE, &oc)); }
                 let node = w.insert(turn, K::Ext, attrs, text.into_owned())?;
-                self.parts.insert(id, Part { node, turn, message, kind: PartKind::Ext, oc });
+                slot.insert(Part { node, turn, message, kind: PartKind::Ext, oc });
             }
         }
         Ok(())
@@ -926,18 +925,17 @@ impl Mapper {
             self.messages.insert(id.to_owned(), Msg { turn: turn.id, ext: None, oc, model: None, compacted: true });
         }
         for node in dom.children(turn.id) {
-            let message = node.str_attr(X_MESSAGE).unwrap_or_default().to_owned();
-            let oc = node.str_attr(X_OC).unwrap_or_default().to_owned();
+            let native = |name| node.str_attr(name).unwrap_or_default().to_owned();
             let (id, oc, kind) = match node.kind {
                 K::Ext if node.str_attr(attr::TYPE) == Some(EXT_MESSAGE) => {
                     let model = model_at(&parse_object(&node.text).unwrap_or(Json::Null), "/providerID", "/modelID");
-                    self.messages.insert(message, Msg { turn: turn.id, ext: Some(node.id), oc: node.text.clone(), model, compacted: true });
+                    self.messages.insert(native(X_MESSAGE), Msg { turn: turn.id, ext: Some(node.id), oc: node.text.clone(), model, compacted: true });
                     continue;
                 }
-                K::Ext if node.str_attr(attr::TYPE) == Some(EXT_PART) => (node.str_attr(X_PART), node.str_attr(X_FILE).unwrap_or_default().to_owned(), PartKind::Ext),
+                K::Ext if node.str_attr(attr::TYPE) == Some(EXT_PART) => (node.str_attr(X_PART), native(X_FILE), PartKind::Ext),
                 K::Message => {
                     let status = node.str_attr(attr::STATUS).and_then(MessageStatus::parse).unwrap_or(MessageStatus::Done);
-                    (node.str_attr(attr::ID), oc, PartKind::Text { text: Prompt::model_text_from_message(node).into_owned(), status })
+                    (node.str_attr(attr::ID), native(X_OC), PartKind::Text { text: Prompt::model_text_from_message(node).into_owned(), status })
                 }
                 K::Call => {
                     let Some(input) = dom.children_of_kind(node.id, K::Input).next() else { continue };
@@ -956,7 +954,7 @@ impl Mapper {
                     let status = node.str_attr(attr::STATUS).and_then(CallStatus::parse).unwrap_or(CallStatus::Done);
                     let (title, started, ended) = (node.str_attr(attr::TITLE).map(str::to_owned), node.int_attr(attr::STARTED), node.int_attr(attr::ENDED));
                     let call = Call { input: input.id, result, status, title, started, ended, job: job.map(|j| j.id) };
-                    (node.str_attr(X_PART), oc, PartKind::Call(call))
+                    (node.str_attr(X_PART), native(X_OC), PartKind::Call(call))
                 }
                 K::Decision => {
                     self.index_decision(node, turn.id);
@@ -965,7 +963,7 @@ impl Mapper {
                 _ => continue,
             };
             if let Some(id) = id {
-                self.parts.insert(id.to_owned(), Part { node: node.id, turn: turn.id, message, oc, kind });
+                self.parts.insert(id.to_owned(), Part { node: node.id, turn: turn.id, message: native(X_MESSAGE), oc, kind });
             }
         }
     }

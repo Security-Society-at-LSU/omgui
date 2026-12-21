@@ -92,9 +92,16 @@ enum TurnEnd {
     Closed { shutdown: bool },
 }
 
+type OpenMessage = (NodeId, MessageKind, Option<String>);
+
+fn finish_message(w: &DomWriter, message: Option<OpenMessage>, status: MessageStatus) -> Result<()> {
+    if let Some((node, ..)) = message { w.set(node, attr::STATUS, status)?; }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Turn {
-    message: Option<(NodeId, MessageKind, Option<String>)>,
+    message: Option<OpenMessage>,
     calls: HashMap<String, Call>,
     prompt: Option<String>,
     interrupted: bool,
@@ -336,9 +343,7 @@ impl AcpMapper {
             TurnEnd::Stop(_) => (TurnStatus::Error, MessageStatus::Done),
             TurnEnd::Failed(_) | TurnEnd::Closed { .. } => (TurnStatus::Error, MessageStatus::Error),
         };
-        if let Some((message, ..)) = turn.message {
-            w.set(message, attr::STATUS, message_status)?;
-        }
+        finish_message(w, turn.message, message_status)?;
         for call in turn.calls.values().filter(|c| matches!(c.status, CallStatus::Pending | CallStatus::Running)) {
             w.close(call.node, CallStatus::Cancelled)?;
         }
@@ -408,9 +413,7 @@ impl AcpMapper {
         if let Some((node, ..)) = open {
             return w.append(*node, text);
         }
-        if let Some((previous, ..)) = self.turn.message.take() {
-            w.set(previous, attr::STATUS, MessageStatus::Done)?;
-        }
+        finish_message(w, self.turn.message.take(), MessageStatus::Done)?;
         let attrs = assistant_attrs(kind == MessageKind::Thinking, self.model.as_deref(), message_id.as_deref());
         let node = w.insert(turn, E::Message, attrs, text)?;
         self.turn.message = Some((node, kind, message_id));
@@ -432,9 +435,7 @@ impl AcpMapper {
             }
             Entry::Vacant(entry) => {
                 let id = entry.key();
-                if let Some((message, ..)) = self.turn.message.take() {
-                    w.set(message, attr::STATUS, MessageStatus::Done)?;
-                }
+                finish_message(w, self.turn.message.take(), MessageStatus::Done)?;
                 let title = fields.title.as_deref().unwrap_or(id);
                 let attrs = [(attr::TOOL, Value::from(tool.unwrap_or("other"))), (attr::CALL_ID, id.as_str().into()), (attr::TITLE, title.into()), (attr::STATUS, CallStatus::Pending.into()), (attr::STARTED, w.now().into())];
                 let node = w.insert(turn, E::Call, attrs, "")?;

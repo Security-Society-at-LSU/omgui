@@ -105,6 +105,12 @@ fn reported(dir: &Path, parent: Option<UsageParent>) -> Recorder {
     recorder
 }
 
+fn usage_fixture() -> (tempfile::TempDir, Recorder) {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = reported(dir.path(), None);
+    (dir, recorder)
+}
+
 fn report(recorder: &mut Recorder, model: Option<&str>) -> Vec<serde_json::Value> {
     recorder.turn_end(Some(CONVERSATION), model);
     recorder.flush();
@@ -137,8 +143,7 @@ fn a_delegated_session_reads_its_private_app_data() {
 
 #[test]
 fn a_turn_reports_each_new_model_call_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let (_dir, mut recorder) = usage_fixture();
     let written = report(&mut recorder, Some("gemini-3.1-pro"));
     assert_calls(&written, &[(1, 10653, 58, 0), (3, 2977, 28, 8604)]);
     assert_eq!(written[0]["v"], 1);
@@ -153,8 +158,7 @@ fn a_turn_reports_each_new_model_call_once() {
 
 #[test]
 fn a_restarted_app_does_not_report_earlier_calls_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut first = reported(dir.path(), None);
+    let (dir, mut first) = usage_fixture();
     assert_eq!(report(&mut first, Some("gemini-3.1-pro")).len(), 2);
     let cursor: HashMap<String, i64> = serde_json::from_slice(&std::fs::read(dir.path().join("usage-cursor.json")).unwrap()).unwrap();
     assert_eq!(cursor.get(CONVERSATION).copied(), Some(3));
@@ -191,8 +195,7 @@ fn a_delegated_session_attributes_its_usage_to_the_parent() {
 
 #[test]
 fn an_unverified_version_reports_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let (_dir, mut recorder) = usage_fixture();
     for version in [None, Some("1.6.0"), Some("1.6.0-rc.1"), Some("1.6.0+build.7"), Some("agy_acp_server_1.6.1+build"), Some("2.0.0"),
                     Some("1.5.24"), Some("1.5.25-beta"), Some("1.5.25+build."), Some("1.5.025"), Some("unknown1.5.25"),
                     Some("not a version"), Some("")] {
@@ -204,8 +207,7 @@ fn an_unverified_version_reports_nothing() {
 #[test]
 fn every_verified_patch_reads_the_fixture_identically() {
     for version in ["1.5.25", "1.5.26", "1.5.30", "1.5.99"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut recorder = reported(dir.path(), None);
+        let (_dir, mut recorder) = usage_fixture();
         recorder.set_version(Some(version));
         let calls = report(&mut recorder, Some("gemini-3.1-pro"));
         assert_calls(&calls, &[(1, 10653, 58, 0), (3, 2977, 28, 8604)]);
@@ -279,8 +281,7 @@ fn assert_gemini(fixture: &str, expected: [(f64, i64); 2]) {
 
 #[test]
 fn a_database_that_isnt_agy_format_reports_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let (dir, mut recorder) = usage_fixture();
     let db = recorder.conversations.join(format!("{CONVERSATION}.db"));
     std::fs::write(&db, "not a database").unwrap();
     assert!(report(&mut recorder, None).is_empty());
@@ -300,8 +301,7 @@ fn a_database_that_isnt_agy_format_reports_nothing() {
 
 #[test]
 fn a_missing_tokenmunchers_folder_writes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let (dir, mut recorder) = usage_fixture();
     std::fs::remove_dir(dir.path().join("agent").join("tokenmunchers")).unwrap();
     assert!(report(&mut recorder, None).is_empty());
     assert!(!dir.path().join("agent").join("tokenmunchers").exists());
@@ -310,8 +310,7 @@ fn a_missing_tokenmunchers_folder_writes_nothing() {
 
 #[test]
 fn a_missing_conversation_database_is_skipped() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut recorder = reported(dir.path(), None);
+    let (dir, mut recorder) = usage_fixture();
     std::fs::remove_file(dir.path().join("conversations").join(format!("{CONVERSATION}.db"))).unwrap();
     assert!(report(&mut recorder, None).is_empty());
     recorder.turn_end(None, None);
