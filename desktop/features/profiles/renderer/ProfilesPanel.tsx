@@ -12,8 +12,8 @@ import './profiles.css';
 
 interface ProfilesPanelProps {
   switchProfile: (slug: string, discardFrom?: string) => Promise<void>;
-  applyLayout: (layout: ProfileLayout) => void;
-  currentLayout: () => ProfileLayout | undefined;
+  applyLayout: (layout: ProfileLayout, slug: string) => void;
+  currentLayout: () => {layout: ProfileLayout; profileSlug?: string; saved: () => void} | undefined;
   openTemplates: (name: string) => void;
   toggleLayoutLock: () => void;
 }
@@ -63,7 +63,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
     if (kind !== 'delete' && !name) return;
     if (kind === 'rename') return void update(() => client().profilesRename(slug, name), undefined, close);
     if (kind === 'delete') return void update(() => client().profilesDelete(slug), `Deleted profile ${slug}.`, close);
-    const layout = kind === 'copy' && slug === snapshot?.activeSlug ? currentLayout() : undefined;
+    const layout = kind === 'copy' && slug === snapshot?.activeSlug ? currentLayout()?.layout : undefined;
     void createProfile({name, sourceSlug: slug, chatFirstPreview: kind === 'preview', ...(layout ? {layout} : {})}, close);
   };
 
@@ -81,8 +81,10 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
   });
 
   const saveLayout = () => {
-    const layout = currentLayout();
-    if (layout) void update(() => client().profilesSaveLayout(layout), 'Layout saved.');
+    const current = currentLayout();
+    if (!current || !active) return;
+    if (current.profileSlug !== active.slug) return setError('The layout belongs to another profile. Use Save profile as to keep it.');
+    void update(() => client().profilesSaveLayout(active.slug, current.layout), 'Layout saved.', current.saved);
   };
 
   const editItems = (slug: string, current: boolean) => <>
@@ -125,7 +127,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
             </DropdownMenuSubMenu>)}
           </DropdownMenuSubMenu>}
           <DropdownMenuDivider />
-          <DropdownMenuItem label="Apply saved layout" isDisabled={!active} onClick={() => { if (active) applyLayout(active.layout); }} />
+          <DropdownMenuItem label="Apply saved layout" isDisabled={!active} onClick={() => { if (active) applyLayout(active.layout, active.slug); }} />
           <DropdownMenuItem label="Lock or unlock layout" onClick={toggleLayoutLock} />
           <DropdownMenuDivider />
           <DropdownMenuItem label="Import…" onClick={importProfile} />

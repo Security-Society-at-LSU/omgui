@@ -424,7 +424,8 @@ export interface TileWorkbenchCommands {
   maximizeActivePane(): void;
   resetLayout(): void;
   runLayoutCommand(command: LayoutShortcutId): void;
-  applyLayout(next: LayoutState): void;
+  applyLayout(next: LayoutState, slug: string): void;
+  markSaved(snapshot: LayoutSnapshot): void;
   readonly visible: ReadonlySet<Tile>;
   readonly snapshot: LayoutSnapshot | undefined;
 }
@@ -438,6 +439,7 @@ export type TileRenderers = {
 };
 
 type WorkbenchProps = {
+  profileSlug?: string;
   tiles: TileRenderers;
   renderUserTile: (instance: UserTileInstance, definition: UserTileDef) => ReactNode;
   definitions: readonly UserTileDef[];
@@ -493,12 +495,12 @@ function createTileMount() {
   return mount;
 }
 
-export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
+export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,
   revealSidebarRequest, dialogOpen, workspaceDialogOpen, sessionsPicker, runWorkspaceCommand, workspaceActions,
   openTemplates, commandsRef}: WorkbenchProps) {
   const {UnavailableTile} = useSlots();
   const revision = useSyncExternalStore(extensionRegistry.subscribe, extensionRegistry.snapshot);
-  const {snapshot, dispatch, replaceLayout} = useLayout();
+  const {snapshot, dispatch, replaceLayout, markSaved} = useLayout(profileSlug);
   const layout = snapshot?.layout;
   const workbench = useRef<HTMLElement>(null);
   const startupFocus = useRef<LayoutState | 'settled'>(undefined);
@@ -760,10 +762,10 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     return () => { for (const cleanup of cleanups) cleanup(); };
   }, [activeTile, dialogOpen, resolveLayoutCommand, mounts, picker, resetFrom, runWorkspaceAction, sessionsPicker, windows, workspaceDialogOpen]);
 
-  function setLayout(next?: LayoutState) {
+  function setLayout(...args: [] | [LayoutState, string]) {
     closeAll();
     setDetachError(undefined);
-    if (next) replaceLayout(next);
+    if (args.length === 2) replaceLayout(...args);
     else dispatch({type: 'reset'});
   }
 
@@ -817,9 +819,9 @@ export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, 
     runLayoutCommand(command) {
       if (!resetFrom) resolveLayoutCommand(command)?.();
     },
-    applyLayout: setLayout,
+    applyLayout: setLayout, markSaved,
   }), [activeTile, activeTileHost, allPanes, apply, canClose, closeAll, compact, dialogOpen, dispatch, docked, focusedPane,
-    resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, resetFrom, focusDetached, snapshot, visible, windows]);
+    resolveLayoutCommand, layout, locked, maximized, mounts, placed, redock, replaceLayout, markSaved, resetFrom, focusDetached, snapshot, visible, windows]);
 
   if (!layout) return <section className="tile-workbench" ref={workbench} aria-label="Tile workspace" aria-busy="true" />;
 

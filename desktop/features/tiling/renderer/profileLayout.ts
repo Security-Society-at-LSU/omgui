@@ -1,4 +1,4 @@
-import {adjacentPane, decodeLayout, findNode, isLegacyComposer, MAX_RATIO, MIN_RATIO} from '../shared/layout';
+import {adjacentPane, decodeLayout, findNode, isLegacyComposer, MAX_RATIO, MIN_RATIO, type StoredLayout} from '../shared/layout';
 import {resolveTileId, type LayoutState, type Pane, type Tile, type Tree} from '../shared/api';
 import {userTileFromProfile, userTileProfileWriter} from '../../user-tiles/shared/api';
 import type {ProfileHiddenStack, ProfileLayout, ProfileLayoutTile} from '../../profiles/shared/api';
@@ -103,6 +103,19 @@ export function electronLayoutToProfileLayout(state: LayoutState): ProfileLayout
   return {main, hidden, windows: []};
 }
 
-export function profileLayoutForSave(snapshot: LayoutSnapshot | undefined): ProfileLayout | undefined {
-  return snapshot?.dirty ? electronLayoutToProfileLayout(snapshot.layout) : undefined;
+export function restoreLayoutSnapshot(raw: unknown): LayoutSnapshot {
+  const {profile, ...layout} = decodeLayout(raw);
+  return {layout, profileSlug: profile?.slug, dirty: profile?.dirty ?? false};
+}
+
+export function storedLayout({layout, profileSlug, dirty}: LayoutSnapshot): StoredLayout {
+  return profileSlug ? {...layout, profile: {slug: profileSlug, dirty}} : layout;
+}
+
+export function profileLayoutForSave(snapshot: LayoutSnapshot | undefined, activeSlug: string): ProfileLayout | undefined {
+  if (!snapshot?.dirty) return;
+  if (snapshot.profileSlug !== activeSlug) {
+    throw new Error('The layout belongs to another profile. Use Save profile as to keep it, or Apply saved layout to discard it.');
+  }
+  return electronLayoutToProfileLayout(snapshot.layout);
 }

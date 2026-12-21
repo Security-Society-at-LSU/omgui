@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {once} from 'node:events';
 import {readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {appData} from '../../../../tooling/driver/isolation.mjs';
@@ -54,6 +55,10 @@ async function exerciseLayoutTemplates(window) {
     paneIds().length === 2 && paneRect('files')?.width > width + 50 && paneFor('chat') === paneFor('session') &&
     paneFor('chat') && !paneFor('terminal');
   await expectPage(contents, 'the edited two-pane layout', customized, width);
+  const reloaded = once(contents, 'did-finish-load');
+  contents.reload();
+  await reloaded;
+  await expectPage(contents, 'the pending arrangement after reload', customized, width);
   await arrange('chat', 'Layout templates');
   await applyTemplate('Development', development);
 

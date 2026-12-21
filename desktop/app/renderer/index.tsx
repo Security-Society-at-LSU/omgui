@@ -72,7 +72,7 @@ import {
 } from '../../features/tiling/renderer/wiring';
 import type {ProfileButtonContext, ProfileLayout} from '../../features/profiles/shared/api';
 import {
-  ProfilesPanel, placedButtons, activateProfile, editProfile, refreshProfiles, useActiveProfile, useProfileEditor,
+  ProfilesPanel, placedButtons, activateProfile, editProfile, refreshProfiles, useProfilesSnapshot, useProfileEditor,
 } from '../../features/profiles/renderer/wiring';
 import {
   ButtonsPanel, ProfileButtonBar, useButtonRunner, buttonShortcuts, type RendererActionHost, createActionSession, provideButtons,
@@ -457,7 +457,8 @@ function WorkspaceContent() {
   const selectFromSidebar = useCallback((session: SessionKey) =>
     session === null ? selectChat(null) : select(session), [select, selectChat]);
   const newInProject = useCallback((project?: string) => selectChat(null, project), [selectChat]);
-  const activeProfile = useActiveProfile();
+  const profiles = useProfilesSnapshot();
+  const activeProfile = profiles?.active ?? null;
   useEffect(() => {
     void refreshProfiles();
     function refresh(event: Event) {
@@ -483,17 +484,21 @@ function WorkspaceContent() {
     setFileView(instance, view);
     bench.openTile(instance);
   }
-  const applyProfileLayout = useCallback((layout: ProfileLayout) => {
+  const applyProfileLayout = useCallback((layout: ProfileLayout, slug: string) => {
     resetFileViews();
-    workbench.current?.applyLayout(profileLayoutToElectronLayout(layout));
+    workbench.current?.applyLayout(profileLayoutToElectronLayout(layout), slug);
   }, [resetFileViews]);
   const currentProfileLayout = useCallback(() => {
-    const layout = workbench.current?.snapshot?.layout;
-    return layout && electronLayoutToProfileLayout(layout);
+    const snapshot = workbench.current?.snapshot;
+    return snapshot && {
+      layout: electronLayoutToProfileLayout(snapshot.layout),
+      profileSlug: snapshot.profileSlug,
+      saved: () => workbench.current?.markSaved(snapshot),
+    };
   }, []);
   const switchProfile = useCallback((slug: string, discardFrom?: string) => duringProfileSwitch(async () => {
-    const next = await activateProfile(slug, () => profileLayoutForSave(workbench.current?.snapshot), discardFrom);
-    if (next?.active) applyProfileLayout(next.active.layout);
+    const next = await activateProfile(slug, source => profileLayoutForSave(workbench.current?.snapshot, source), discardFrom);
+    if (next?.active) applyProfileLayout(next.active.layout, next.activeSlug);
   }), [applyProfileLayout]);
 
   const runWorkspaceCommand = useCallback((command: WorkspaceShortcutId, host?: HTMLElement | null, current = id) => {
@@ -889,7 +894,7 @@ function WorkspaceContent() {
     </section>, [pluginsRequest, localHarness, harnesses]),
   };
   const workbenchView = (
-      <TileWorkbench compact={compact} definitions={tileCatalog.definitions} unavailable={tileCatalog.unavailable}
+      <TileWorkbench profileSlug={profiles?.activeSlug} compact={compact} definitions={tileCatalog.definitions} unavailable={tileCatalog.unavailable}
         initialSessionReady={selectedId !== undefined || history.status === 'error'} commandsRef={workbench}
         revealSidebarRequest={revealSidebarRequest} dialogOpen={dialogOpen}
         workspaceDialogOpen={otherDialogOpen} runWorkspaceCommand={runWorkspaceCommand}

@@ -115,6 +115,29 @@ function switchFixture() {
   return {store, calls, source};
 }
 
+test('a pending layout is saved for its source before switching and a clean return never writes', async () => {
+  const calls: string[] = [];
+  const store = createProfilesStore(async () => snapshot('work'), () => ({
+    async profilesSaveLayout(slug, layout) {
+      assert.deepEqual(layout, dirtyLayout());
+      calls.push('save ' + slug);
+      return snapshot(slug);
+    },
+    async profilesSwitch(slug) {
+      calls.push('switch ' + slug);
+      return snapshot(slug);
+    },
+  }));
+  await assert.rejects(store.activate('other', dirtyLayout), /active profile to load/);
+  await store.refresh();
+  await store.activate('other', slug => {
+    assert.equal(slug, 'work');
+    return dirtyLayout();
+  });
+  await store.activate('work', () => undefined);
+  assert.deepEqual(calls, ['save work', 'switch other', 'switch work']);
+});
+
 test('switching cannot discard layout changes after a normal write failure', async () => {
   const {store, calls} = switchFixture();
   await assert.rejects(store.activate('other', dirtyLayout), /Save failed/);

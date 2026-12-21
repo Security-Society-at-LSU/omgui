@@ -4,10 +4,10 @@ import '../../../app/composition/extensions';
 import type {ProfileLayout} from '../../profiles/shared/api';
 import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinTile, LEGACY_TILE_IDS, type LayoutState, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {decodeLayout, defaultLayout, findNode, MAX_LAYOUT_TILES} from '../shared/layout';
-import {parseLayout} from '../shared/wiring';
+import {parseLayout, parseSavedLayout} from '../shared/wiring';
 import {tileMetadata, describeTile, tileScope} from './catalog';
 import {adjacentPaneInDirection, minimumExtent, reducer, revealTileAction, tileLifecycle, updateLayout, visibleTiles, type LayoutAction} from './model';
-import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile} from './profileLayout';
+import {electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, profileTabToTile, restoreLayoutSnapshot, storedLayout} from './profileLayout';
 
 test('visible tiles include detached tabs even when their pane shows a different tab', () => {
   const files: Pane = {type: 'pane', id: 'a', active: 'files', tabs: ['files', 'btw']};
@@ -868,43 +868,71 @@ test('revealing a docked tile never overwrites unsupported profile tabs or detac
     main: {tabs: ['chat', 'future.view', 'btw'], active: 0},
     hidden: [], windows: [{tab: 'files', width: 900, height: 700}],
   });
-  assert.equal(profileLayoutForSave(undefined), undefined);
+  assert.equal(profileLayoutForSave(undefined, 'work'), undefined);
   const revealed = updateLayout({layout, dirty: false}, {type: 'open', pane: layout.focus, tile: 'btw'});
   assert.equal(pane(revealed.layout.root).active, 'btw');
-  assert.equal(profileLayoutForSave(revealed), undefined);
+  assert.equal(profileLayoutForSave(revealed, 'work'), undefined);
   const locked = updateLayout(revealed, {type: 'lock'});
   const focused = updateLayout(locked, {type: 'open', tile: 'files'});
   assert.equal(pane(focused.layout.root).active, 'files');
-  assert.equal(profileLayoutForSave(focused), undefined);
+  assert.equal(profileLayoutForSave(focused, 'work'), undefined);
   assert.equal(updateLayout(focused, {type: 'open', tile: 'terminal'}), focused);
 });
 
 test('only structural changes are saved, and navigation after an edit keeps the edit', () => {
   const layout = reducer(defaultLayout(), {type: 'open', tile: 'btw'});
-  const dropped = updateLayout({layout, dirty: false}, {
+  const dropped = updateLayout({layout, dirty: false, profileSlug: 'work'}, {
     type: 'move', pane: 'chat', tile: 'chat', zone: 'center', before: 'btw',
   });
   assert.equal(pane(split(dropped.layout.root).second).active, 'chat');
-  assert.equal(profileLayoutForSave(dropped), undefined);
+  assert.equal(profileLayoutForSave(dropped, 'work'), undefined);
   const maximized = updateLayout(dropped, {type: 'maximize', pane: 'chat'});
   const revealed = updateLayout(maximized, {type: 'open', pane: 'chat', tile: 'sidebar'});
   assert.equal(revealed.layout.focus, 'sidebar');
   assert.equal(revealed.layout.maximized, null);
-  assert.equal(profileLayoutForSave(revealed), undefined);
+  assert.equal(profileLayoutForSave(revealed, 'work'), undefined);
   const added = updateLayout(revealed, {type: 'open', tile: 'files'});
   const selected = updateLayout(added, {type: 'select', pane: 'chat', tile: 'btw'});
-  assert.deepEqual(profileLayoutForSave(selected)?.main, {
+  assert.deepEqual(profileLayoutForSave(selected, 'work')?.main, {
     split: 'row', ratio: split(layout.root).ratio,
     a: {tabs: ['sidebar', 'files'], active: 1}, b: {tabs: ['chat', 'btw'], active: 1},
   });
+});
+
+test('reloading a structural edit retains the owner through focus changes and a profile round trip', () => {
+  const initial = {layout: defaultLayout(), dirty: false, profileSlug: 'work'};
+  const edited = updateLayout(initial, {type: 'resize', split: 'workspace', ratio: 0.4});
+  const saved = parseLayout(storedLayout(edited));
+  assert.ok(saved);
+  const restored = restoreLayoutSnapshot(parseSavedLayout(JSON.parse(JSON.stringify(saved))));
+  assert.deepEqual(restored, edited);
+  const focused = updateLayout(restored, {type: 'focus', pane: 'sidebar'});
+  assert.throws(() => profileLayoutForSave(focused, 'other'), /another profile/);
+  const profile = profileLayoutForSave(focused, 'work');
+  assert.ok(profile);
+  assert.equal(split(profileLayoutToElectronLayout(profile).root).ratio, 0.4);
+});
+
+test('viewing, fresh startup and legacy layouts never schedule a profile write after reload', () => {
+  const layout = reducer(defaultLayout(), {type: 'open', tile: 'files'});
+  const viewed = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'select', pane: 'chat', tile: 'chat'});
+  for (const raw of [storedLayout(viewed), layout, null]) {
+    const loaded = restoreLayoutSnapshot(parseSavedLayout(raw));
+    assert.equal(profileLayoutForSave(loaded, 'work'), undefined);
+    assert.deepEqual(loaded.layout, raw === null ? defaultLayout() : raw === layout ? layout : viewed.layout);
+  }
+  for (const profile of [{slug: '../bad', dirty: true}, {slug: 'work', dirty: 1}, {dirty: true}]) {
+    assert.equal(parseLayout({...layout, profile}), null);
+    assert.equal(profileLayoutForSave(restoreLayoutSnapshot({...layout, profile}), 'work'), undefined);
+  }
 });
 
 test('opening a hidden stack is a structural change and obeys the layout lock', () => {
   const layout = reducer(defaultLayout(), {type: 'hide', pane: 'sidebar'});
   const locked = updateLayout({layout, dirty: false}, {type: 'lock'});
   assert.equal(updateLayout(locked, {type: 'open', tile: 'sidebar'}), locked);
-  const restored = updateLayout({layout, dirty: false}, {type: 'open', tile: 'sidebar'});
-  assert.deepEqual(profileLayoutForSave(restored), electronLayoutToProfileLayout(defaultLayout()));
+  const restored = updateLayout({layout, dirty: false, profileSlug: 'work'}, {type: 'open', tile: 'sidebar'});
+  assert.deepEqual(profileLayoutForSave(restored, 'work'), electronLayoutToProfileLayout(defaultLayout()));
 });
 
 test('revealing Surfaces splits it beside Chat, selects it elsewhere, and opens plainly when locked or full', () => {

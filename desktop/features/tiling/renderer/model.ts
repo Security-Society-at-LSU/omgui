@@ -14,7 +14,7 @@ export type LayoutAction =
   | {type: 'lock'}
   | {type: 'reset'};
 
-export type LayoutSnapshot = {layout: LayoutState; dirty: boolean};
+export type LayoutSnapshot = {layout: LayoutState; dirty: boolean; profileSlug?: string};
 
 export function visibleTiles(panes: readonly Pane[], maximized: Pane | undefined, compact: boolean, detached: Iterable<Tile>) {
   const active = new Set(detached);
@@ -104,7 +104,7 @@ export function updateLayout(current: LayoutSnapshot, action: LayoutAction): Lay
   const layout = reducer(previous, action);
   if (layout === previous) return current;
   const dirty = current.dirty || previous.hidden !== layout.hidden || !sameStructure(previous.root, layout.root);
-  return {layout, dirty};
+  return {...current, layout, dirty};
 }
 
 function findTile(node: Tree, tile: Tile): Pane | undefined {

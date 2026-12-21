@@ -52,7 +52,7 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
     subscribe,
     getState: () => state,
     refresh,
-    async activate(slug: string, currentLayout: () => ProfileLayout | undefined, discardFrom?: string) {
+    async activate(slug: string, currentLayout: (slug: string) => ProfileLayout | undefined, discardFrom?: string) {
       const source = state.snapshot?.activeSlug;
       if (discardFrom !== undefined) {
         if (source !== discardFrom || !await unreadable(discardFrom)) {
@@ -60,12 +60,13 @@ export function createProfilesStore(read: () => Promise<ProfilesSnapshot>,
         }
       } else {
         if (source === slug) return;
-        const layout = currentLayout();
+        if (!source) throw new Error('Wait for the active profile to load before switching.');
+        const layout = currentLayout(source);
         if (layout) {
           try {
-            await actions().profilesSaveLayout(layout);
+            await actions().profilesSaveLayout(source, layout);
           } catch (cause) {
-            if (source && await unreadable(source)) throw new UnreadableProfile(source);
+            if (await unreadable(source)) throw new UnreadableProfile(source);
             throw cause;
           }
         }
@@ -95,8 +96,8 @@ const store = createProfilesStore(() => client().profilesSnapshot());
 export const refreshProfiles = store.refresh;
 export const editProfile: <T>(work: () => Promise<T>) => Promise<T> = store.edit;
 
-export function useActiveProfile() {
-  return useSyncExternalStore(store.subscribe, () => store.getState().snapshot?.active ?? null);
+export function useProfilesSnapshot() {
+  return useSyncExternalStore(store.subscribe, () => store.getState().snapshot);
 }
 
 export const activateProfile = store.activate;

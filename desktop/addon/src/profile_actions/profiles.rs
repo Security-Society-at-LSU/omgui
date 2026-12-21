@@ -485,11 +485,15 @@ pub(crate) async fn profiles_delete(data_dir: String, slug: String) -> Result<St
 }
 
 #[napi]
-pub(crate) async fn profiles_save_layout(data_dir: String, layout: String) -> Result<String> {
+pub(crate) async fn profiles_save_layout(data_dir: String, slug: String, layout: String) -> Result<String> {
+    check_slug(&slug)?;
     let layout = convert_layout(decode_json(&layout, "profile layout")?)?;
     Lease::acquire(data_dir).await?.user_tiles(move |lease, _| {
         let data_dir = lease.data_dir();
         let config = load_config(data_dir)?;
+        if slug != config.profile {
+            return Err(invalid_arg("The active profile changed. Review it before saving the layout."));
+        }
         let store = ProfileStore::new(data_dir.join("profiles"));
         let (mut profile, _) = ensure_profile_for_edit(&store, data_dir, &config, &config.profile)?;
         profile.layout = layout;
@@ -1390,12 +1394,17 @@ mod tests {
                 "hidden": [{"tabs": ["diff"], "beside": "chat", "besideEnd": "files", "axis": "column", "after": true, "ratio": 0.25}],
                 "windows": [{"tab": "terminal", "width": 800, "height": 600}]
             });
-            let saved = response(profiles_save_layout(dir.into(), layout.to_string()).await);
+            let file = folder.join("profile.toml");
+            let before = fs::read(&file).unwrap();
+            let stale = profiles_save_layout(dir.into(), "default".into(), layout.to_string()).await.unwrap_err();
+            assert!(stale.reason.contains("active profile changed"));
+            assert_eq!(fs::read(file).unwrap(), before);
+            let saved = response(profiles_save_layout(dir.into(), "desk".into(), layout.to_string()).await);
             assert_eq!(saved["active"]["layout"]["hidden"][0]["besideEnd"], "files");
             assert_eq!(saved["active"]["layout"]["windows"][0]["tab"], "terminal");
             let mut invalid = layout;
             invalid["windows"][0]["width"] = json!(0);
-            assert_eq!(profiles_save_layout(dir.into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
+            assert_eq!(profiles_save_layout(dir.into(), "desk".into(), invalid.to_string()).await.unwrap_err().status, Status::InvalidArg);
 
             let path = Path::new(dir).join("desk.omgui-profile");
             let exported = response(profiles_export(dir.into(), "desk".into(), native_display(&path)).await);
