@@ -7,8 +7,7 @@ impl Run {
     }
 
     pub(super) fn fault_row(&mut self, row: usize, path: &str, kind: FaultKind, detail: &str) -> Vec<Action> {
-        let group = self.row_group(row);
-        let scope = self.groups[group].scope;
+        let scope = self.row_group(row).scope;
         let node = &self.nodes[row];
         let routed = self.graph(scope).edges.iter().any(|edge| edge.from == node.node && edge.on == "failed");
         let id = self.incidents.len() as u32 + 1;
@@ -44,7 +43,7 @@ impl Run {
         let at = self.clock;
         match action {
             Resolve::Retry => {
-                let scope = self.groups[self.row_group(row)].scope;
+                let scope = self.row_group(row).scope;
                 let node = &mut self.nodes[row];
                 node.state = NodeState::Running;
                 node.execution = None;
@@ -87,24 +86,22 @@ impl Run {
         let index = id.checked_sub(1)? as usize;
         let incident = self.incidents.get(index)?;
         if incident.resolution.is_some() { return None; }
-        Some((index, self.faulted_row(&incident.path)?))
+        let row = self.workers().filter_map(|(row, _, faulted)| (faulted && self.nodes[row].path == incident.path).then_some(row)).max()?;
+        Some((index, row))
     }
 
-    fn row_group(&self, row: usize) -> usize {
-        self.agents.get(&row).map_or_else(|| self.programs[&row].group, |agent| agent.group)
+    fn row_group(&self, row: usize) -> &super::Group {
+        let index = self.agents.get(&row).map_or_else(|| self.programs[&row].group, |agent| agent.group);
+        &self.groups[index]
     }
 
     pub(super) fn row_outcomes(&self, row: usize) -> &[String] {
-        let group = &self.groups[self.row_group(row)];
+        let group = self.row_group(row);
         group.outcomes.as_deref().unwrap_or_else(|| &self.graph(group.scope).nodes[group.node.unwrap()].outcomes)
     }
 
-    fn faulted_row(&self, path: &str) -> Option<usize> {
-        self.workers().filter_map(|(row, _, faulted)| (faulted && self.nodes[row].path == path).then_some(row)).max()
-    }
-
     pub(super) fn has_faulted(&self, scope: usize) -> bool {
-        self.workers().any(|(_, group, faulted)| faulted && self.lineage(self.groups[group].scope).any(|id| id == scope))
+        self.workers().any(|(_, group, faulted)| faulted && self.contains_scope(scope, self.groups[group].scope))
     }
 
     pub(super) fn cancel_incident(&mut self, row: usize) {

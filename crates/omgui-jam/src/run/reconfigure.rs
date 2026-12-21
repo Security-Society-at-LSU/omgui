@@ -1,4 +1,4 @@
-use super::{Action, Loaded, NodeKind, NodeState, Progress, Run, RunStatus, Trigger};
+use super::{Action, Loaded, NodeKind, Progress, Run, RunStatus, Trigger};
 use crate::graph::Edge;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -26,12 +26,10 @@ impl Run {
         }
         for (scope, groups) in by_scope.into_iter().enumerate() {
             if self.scopes[scope].closed { continue }
-            let name = if let Some((row, parent)) = self.scopes[scope].parent {
+            let name = if let Some((_, parent)) = self.scopes[scope].parent {
                 let group = &self.groups[parent];
                 let Some(node) = group.node.filter(|_| !self.scopes[group.scope].closed) else {
-                    self.scopes[scope].closed = true;
-                    self.scopes[scope].triggers.clear();
-                    self.finish_node(row, NodeState::Cancelled);
+                    self.deactivate_scope(scope, true);
                     continue;
                 };
                 let model = &self.graph(group.scope).nodes[node];

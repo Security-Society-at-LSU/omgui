@@ -77,8 +77,8 @@ fn omit(value: &mut serde_json::Value, fields: &[&str]) {
 
 #[test]
 fn run_state_excludes_the_graph_and_round_trips() {
-    let top = graph(vec![agent("a", "first prompt", &["ok"]), agent("b", "unlaunched prompt", &["ok"])], vec![]);
-    let run = run(top, vec![], 1).start_agents(&["a"]);
+    let nodes = vec![agent("a", "first prompt", &["ok"]), agent("b", "unlaunched prompt", &["ok"])];
+    let run = workflow(nodes, vec![], 1).start_agents(&["a"]);
     let state = run.to_state();
     assert!(!state.contains("\"loaded\""));
     assert!(!state.contains("unlaunched prompt"));
@@ -87,8 +87,7 @@ fn run_state_excludes_the_graph_and_round_trips() {
 
 #[test]
 fn legacy_record_splits() {
-    let mut run = review_run("Review this.");
-    run.start();
+    let mut run = review_run("Review this.").start_agents(&["review"]);
     run.started("review", "old-worker", None, None);
     let record = run.legacy_record();
     let restored = Run::from_legacy_record(&record.to_string()).unwrap();
@@ -117,11 +116,7 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
     run.start();
     assert!(store.save("lead", &run).unwrap());
     assert!(!run_dir.join("graph-1.json").exists());
-    let new_graph = revised(&run, |top| {
-        let NodeKind::Agent(agent) = &mut top.nodes[0].kind else { unreachable!() };
-        agent.prompt = "new prompt".into();
-    });
-    run.reconfigure(new_graph).unwrap();
+    run.edit(|top| top.nodes[0] = agent("review", "new prompt", &["ok"]));
     assert!(store.save("lead", &run).unwrap());
     assert_eq!(std::fs::read_to_string(old_graph_path).unwrap(), old_graph);
     let state = other.read_state("lead", "run").unwrap().unwrap();
@@ -203,8 +198,7 @@ fn run_store_does_not_publish_a_failed_layout_rename() {
 fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
     let (dir, store, mut run) = saved_review("Review this.");
     let previous = store.load("lead", "run").unwrap();
-    let graph = revised(&run, |top| top.description = "Edited".into());
-    run.reconfigure(graph).unwrap();
+    run.edit(|top| top.description = "Edited".into());
     let graph_path = dir.path().join("lead/run/graph-1.json");
     std::fs::create_dir(&graph_path).unwrap();
     assert!(store.save("lead", &run).is_err());
@@ -262,6 +256,11 @@ impl Run {
     #[track_caller]
     pub(crate) fn node_at(&self, path: &str) -> &NodeRun {
         self.nodes.iter().find(|row| row.path == path).unwrap_or_else(|| panic!("missing visit {path}"))
+    }
+
+    #[track_caller]
+    fn edit(&mut self, change: impl FnOnce(&mut Graph)) -> Vec<Action> {
+        self.reconfigure(revised(self, change)).unwrap()
     }
 
     #[track_caller]
@@ -325,13 +324,12 @@ fn native_intent_and_ack_round_trip_for_reconciliation_even_while_paused() {
 
 #[test]
 fn removing_and_readding_a_path_cannot_reauthorize_a_retired_attempt() {
-    let mut run = agents(&["step"], 1, None);
+    let run = agents(&["step"], 1, None);
     let original = run.loaded.clone();
-    assert_eq!(paths(&run.start()), ["step"]);
+    let mut run = run.start_agents(&["step"]);
     assert!(run.native_intent("step", "lead", "old-attempt"));
     let old_member = run.member_id("step");
-    let empty = revised(&run, |graph| graph.nodes.clear());
-    assert!(matches!(run.reconfigure(empty).unwrap().first(), Some(Action::StopNative { attempt_id, .. }) if attempt_id == "old-attempt"));
+    assert!(matches!(run.edit(|graph| graph.nodes.clear()).first(), Some(Action::StopNative { attempt_id, .. }) if attempt_id == "old-attempt"));
     assert_eq!(paths(&run.reconfigure(original).unwrap()), ["step@2"]);
     assert!(run.native_intent("step@2", "lead", "new-attempt"));
     assert!(!run.native_attempt_live("step@2", "old-attempt"));
@@ -344,8 +342,7 @@ fn removing_and_readding_a_path_cannot_reauthorize_a_retired_attempt() {
 #[test]
 fn a_deferred_visit_keeps_its_prompt_and_outcomes_across_a_graph_edit() {
     let mut run = workflow(vec![agent("step", "original", &["ok"])], vec![], 1).start_agents(&["step"]);
-    let edited = revised(&run, |graph| graph.nodes[0] = agent("step", "replacement", &["other"]));
-    assert!(run.reconfigure(edited).unwrap().is_empty());
+    assert!(run.edit(|graph| graph.nodes[0] = agent("step", "replacement", &["other"])).is_empty());
     let (start, execution) = run.pending_agent("step").unwrap();
     assert_eq!(start.prompt, "original");
     assert_eq!(execution, Execution::Auto);
@@ -599,8 +596,7 @@ fn retry_relaunches_the_same_row_with_a_new_visit_even_when_the_slot_is_taken() 
 
 #[test]
 fn explicitly_failing_an_incident_finishes_the_run_as_failed() {
-    let mut run = agents(&["worker"], 1, None);
-    run.start();
+    let mut run = agents(&["worker"], 1, None).start_agents(&["worker"]);
     run.fault("worker", FaultKind::LaunchFailed, "launcher unavailable");
     run.set_clock(18);
 
@@ -612,8 +608,7 @@ fn explicitly_failing_an_incident_finishes_the_run_as_failed() {
 
 #[test]
 fn a_faulted_worker_cannot_complete_through_a_late_report() {
-    let mut run = agents(&["worker"], 1, None);
-    run.start();
+    let mut run = agents(&["worker"], 1, None).start_agents(&["worker"]);
     run.started("worker", "old-session", None, None);
     assert_eq!(run.fault("worker", FaultKind::Exited, "worker closed"), [Action::Incident { id: 1 }]);
 
@@ -759,12 +754,10 @@ fn restart_round_trip_restarts_only_unfinished_agents_and_preserves_queue() {
 fn standalone_role_stays_unbundled_but_legacy_records_use_the_current_scope() {
     let source = source::agent("review", "Review this.", &["ok"]) + "agent = 'reviewer'\n";
     let top = crate::graph::parse(Path::new("top.toml"), &source).unwrap();
-    let mut run = run(top, vec![], 1);
-    run.start();
+    let mut run = run(top, vec![], 1).start_agents(&["review"]);
 
     let folder = PathBuf::from("bundle");
-    let loaded = revised(&run, |graph| graph.path = folder.join("bundle.jam"));
-    assert!(run.reconfigure(loaded).unwrap().is_empty());
+    assert!(run.edit(|graph| graph.path = folder.join("bundle.jam")).is_empty());
     run.agent_models.insert("reviewer".into(), "test/project".into());
     run.folder_agent_settings.insert(folder.clone(), BTreeMap::from([
         ("reviewer".into(), AgentSettings { model: Some("test/bundle".into()), effort: Some("high".into()) }),
@@ -829,19 +822,15 @@ fn revised(run: &Run, edit: impl FnOnce(&mut Graph)) -> Loaded {
 
 #[test]
 fn edits_reopen_finished_run_and_use_completed_edge_and_join() {
-    let mut run = workflow(vec![agent("plan", "", &["ready"])], vec![], 3);
-    run.start();
+    let mut run = workflow(vec![agent("plan", "", &["ready"])], vec![], 3).start_agents(&["plan"]);
     assert_eq!(run.finish_with("plan", "ready", "design", &["one"]), finished("ready"));
-    let loaded = revised(&run, |g| {
-        let mut join = agent("join", "Use {{plan.summary}}", &["ok"]);
-        join.after = strings(&["plan"]);
-        let mut both = agent("both", "{{item}}", &["ok"]);
-        both.after = strings(&["plan"]);
-        both.for_each = Some("plan.items".into());
+    let actions = run.edit(|g| {
+        let after_plan = |id, prompt| Node { after: strings(&["plan"]), ..agent(id, prompt, &["ok"]) };
+        let join = after_plan("join", "Use {{plan.summary}}");
+        let both = Node { for_each: Some("plan.items".into()), ..after_plan("both", "{{item}}") };
         g.nodes.extend([join, both, agent("root", "", &["ok"])]);
         g.edges.push(edge("plan", "ready", "both"));
     });
-    let actions = run.reconfigure(loaded).unwrap();
     assert_eq!(paths(&actions), ["both[0]", "join", "root"]);
     assert!(matches!(&actions[1], Action::Start(start) if start.prompt == "Use design"));
     assert_eq!(run.status, RunStatus::Running);
@@ -854,11 +843,11 @@ fn edits_keep_waiting_triggers_ahead_of_new_edges() {
     let nodes = vec![agent("plan", "", &["ready"]), agent("gate", "", &["ok"]), blocked("old")];
     let mut run = workflow(nodes, vec![edge("plan", "ready", "old")], 2).start_agents(&["plan", "gate"]);
     assert!(run.finish_as("plan", "ready").is_empty());
-    let edited = revised(&run, |graph| {
+    let actions = run.edit(|graph| {
         graph.nodes.push(blocked("new"));
         graph.edges.insert(0, edge("plan", "ready", "new"));
     });
-    assert!(run.reconfigure(edited).unwrap().is_empty());
+    assert!(actions.is_empty());
     assert_eq!(paths(&run.finish_as("gate", "ok")), ["old", "new"]);
 }
 
@@ -868,8 +857,7 @@ fn edits_remap_live_rows_and_preserve_bounded_edge_visits() {
     let review = review("", "retry");
     let mut run = workflow(vec![
         agent("plan", "", &["ready"]), agent("impl", "original", &["ok"]), review, agent("extra", "", &["ok"]),
-    ], vec![edge("plan", "ready", "impl"), retry], 3);
-    run.start();
+    ], vec![edge("plan", "ready", "impl"), retry], 3).start_agents(&["plan", "extra"]);
     run.started("extra", "stop-me", None, None);
     assert_eq!(paths(&run.finish_as("plan", "ready")), ["impl"]);
     run.started("impl", "keep-me", None, None);
@@ -925,9 +913,14 @@ fn check_run() -> Run {
     source_run(&check_graph(), &[], 1)
 }
 
-fn held_check() -> (Run, Exec) {
-    let mut run = check_run();
+fn started_check(mut run: Run) -> (Run, Exec) {
     let initial = only_exec(&run.start()).clone();
+    assert_eq!(initial.path, "check");
+    (run, initial)
+}
+
+fn held_check() -> (Run, Exec) {
+    let (mut run, initial) = started_check(check_run());
     run.hold("check", &initial.resolve(Path::new("/project")));
     (run, initial)
 }
@@ -944,8 +937,7 @@ fn check_graph() -> String {
 
 #[test]
 fn skipping_a_faulted_program_routes_the_chosen_outcome() {
-    let mut run = check_run();
-    assert_eq!(only_exec(&run.start()).path, "check");
+    let (mut run, _) = started_check(check_run());
     assert_eq!(run.fault("check", FaultKind::ProgramDidNotStart, "missing executable"), [Action::Incident { id: 1 }]);
     for invalid in ["unknown", "failed"] {
         assert!(run.resolve(1, Resolve::Skip { outcome: invalid.into() }, "operator").is_err());
@@ -963,8 +955,7 @@ fn skipping_a_faulted_program_routes_the_chosen_outcome() {
 #[test]
 fn skipping_a_faulted_program_keeps_the_siblings_slot_occupied() {
     let source = check_graph() + &source::agent("sibling", "", &["done"]);
-    let mut run = source_run(&source, &[], 1);
-    assert_eq!(only_exec(&run.start()).path, "check");
+    let (mut run, _) = started_check(source_run(&source, &[], 1));
     assert!(matches!(&run.fault("check", FaultKind::ProgramDidNotStart, "missing")[..],
         [Action::Start(start), Action::Incident { id: 1 }] if start.path == "sibling"));
 
@@ -1012,8 +1003,8 @@ fn program_output_branches_on_exact_exit_wildcard_or_stdout_json() {
             "stderr", "ok", "pass", "checked"),
         (1, "ordinary", "{\"outcome\":\"pass\"}", "fix", "fail", "ordinary\n{\"outcome\":\"pass\"}"),
     ] {
-        let mut run = check_run();
-        assert_eq!(only_exec(&run.start()).timeout_ms, 600_000);
+        let (mut run, initial) = started_check(check_run());
+        assert_eq!(initial.timeout_ms, 600_000);
         assert_eq!(paths(&run.exited_with_stderr("check", Some(code), stdout, stderr)), [follow]);
         assert_eq!(run.nodes[0].outcome.as_deref(), Some(outcome));
         assert_eq!(run.nodes[0].summary.as_deref(), Some(summary));
@@ -1028,9 +1019,7 @@ fn recovery_run() -> Run {
         source::agent("recover", "", &[]),
         source::edge("check", "failed", "recover"),
     ].concat();
-    let mut run = source_run(&source, &[], 1);
-    assert_eq!(only_exec(&run.start()).path, "check");
-    run
+    started_check(source_run(&source, &[], 1)).0
 }
 
 #[test]
@@ -1103,12 +1092,12 @@ fn reconfigure_stops_removed_instance_and_refills_under_new_limit() {
     let mut run = run(top, vec![child], 3).start_agents(&["first/worker", "second/worker"]);
     run.started("first/worker", "first-session", None, None);
     run.started("second/worker", "second-session", None, None);
-    let loaded = revised(&run, |g| {
+    let actions = run.edit(|g| {
         g.nodes.remove(0);
         g.nodes.push(agent("fresh", "", &["ok"]));
         g.concurrency = Some(1);
     });
-    assert_eq!(run.reconfigure(loaded).unwrap(), [Action::Stop { path: "first/worker".into(), session: "first-session".into() }]);
+    assert_eq!(actions, [Action::Stop { path: "first/worker".into(), session: "first-session".into() }]);
     assert_eq!(run.path_of("second-session"), Some("second/worker"));
     assert_eq!(run.nodes[0].state, NodeState::Cancelled);
     assert_eq!(paths(&run.finish_as("second/worker", "approved")), ["fresh"]);
@@ -1117,11 +1106,10 @@ fn reconfigure_stops_removed_instance_and_refills_under_new_limit() {
 #[test]
 fn removing_a_held_program_cancels_approval_without_reexecuting_it() {
     let (mut run, _) = held_check();
-    let loaded = revised(&run, |g| {
+    let actions = run.edit(|g| {
         g.nodes.remove(0);
         g.edges.clear();
     });
-    let actions = run.reconfigure(loaded).unwrap();
     assert!(matches!(&actions[..], [Action::Kill { path }, Action::Start(start)] if path == "check" && start.path == "ok"));
     assert!(run.held_exec("check").is_none());
     assert!(run.release("check").is_empty());
@@ -1158,8 +1146,7 @@ fn program_visits_keep_exit_and_output_across_a_loop() {
 fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
     let mut run = check_run();
     run.set_clock(10);
-    let loaded = run.loaded.clone();
-    let actions = run.reconfigure_by(loaded, "lead").unwrap();
+    let actions = run.reconfigure_by(run.loaded.clone(), "lead").unwrap();
     let exec = only_exec(&actions);
     assert_eq!(exec.path, "check");
     assert_eq!(run.nodes[0].added_by.as_deref(), Some("lead"));
@@ -1197,8 +1184,7 @@ fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
 
 #[test]
 fn activity_keeps_only_the_newest_two_hundred_entries() {
-    let mut run = check_run();
-    run.start();
+    let (mut run, _) = started_check(check_run());
     for at in 1..=120 {
         run.set_clock(at);
         run.control(Control::Pause, "user");
@@ -1217,10 +1203,9 @@ fn denied_program_starts_its_branch_and_releases_a_join() {
         source::agent("join", "", &[]) + "after = ['check']\n",
         source::edge("check", "denied", "recover"),
     ].concat();
-    let mut run = source_run(&source, &[], 2);
-    let actions = run.start();
+    let (mut run, initial) = started_check(source_run(&source, &[], 2));
     run.set_clock(10);
-    run.hold("check", &only_exec(&actions).resolve(Path::new("/work")));
+    run.hold("check", &initial.resolve(Path::new("/work")));
     run.set_clock(11);
     assert_eq!(paths(&run.denied("check")), ["recover", "join"]);
     let check = &run.nodes[0];
@@ -1235,7 +1220,7 @@ fn denied_program_starts_its_branch_and_releases_a_join() {
 
 #[test]
 fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_jam_outputs() {
-    let mut exec = only_exec(&check_run().start()).clone();
+    let (_, mut exec) = started_check(check_run());
     exec.argv = Some(strings(&["check", "two words"]));
     let approval_key = |exec: &Exec, cwd: &str| exec.resolve(Path::new(cwd)).approval_key().to_owned();
     let key = approval_key(&exec, "/project");
@@ -1256,8 +1241,7 @@ fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_ja
 
 #[test]
 fn legacy_record_without_metadata_can_finish_a_live_visit() {
-    let mut run = check_run();
-    run.start();
+    let (mut run, _) = started_check(check_run());
     let mut json = run.legacy_record();
     omit(&mut json, &["config", "started", "ended", "paused", "cancelled_by", "failure", "activity",
         "clock", "initial_author", "terminal_failure"]);
@@ -1275,7 +1259,7 @@ fn legacy_record_without_metadata_can_finish_a_live_visit() {
 fn unhandled_program_failure_records_reason_and_end_time() {
     let mut run = source_run(&source::program("check", "['check']", &["pass"]), &[], 1);
     run.set_clock(7);
-    run.start();
+    let (mut run, _) = started_check(run);
     run.set_clock(11);
     assert_eq!(run.exited("check", None, "timed out"), [Action::Finished(RunStatus::Failed)]);
     assert_eq!(run.failure.as_deref(), Some("check: timed out"));

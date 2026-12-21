@@ -542,7 +542,7 @@ impl Run {
             Control::Cancel if self.active() => {
                 let mut actions = Vec::new();
                 self.cancelled_by = Some(by.into());
-                self.retire(0, &mut actions);
+                self.close_scope(0, None, &mut actions);
                 self.paused = None;
                 return self.finish(actions, RunStatus::Cancelled, format!("Run cancelled by {by}"));
             }
@@ -598,14 +598,12 @@ impl Run {
 
     pub fn channel_origin(&self, path: &str, channel: &str) -> Option<&str> {
         if channel == crate::MAIN { return None; }
-        let (row, group, _) = self.workers().find(|&(row, _, _)| self.nodes[row].path == path)?;
-        let mut scope = self.groups[group].scope;
-        if self.scopes[scope].main != channel { return Some(self.nodes[row].path.as_str()); }
-        while let Some((instance, group)) = self.scopes[scope].parent {
-            scope = self.groups[group].scope;
-            if self.scopes[scope].main != channel { return Some(self.nodes[instance].path.as_str()); }
+        let (mut row, mut group, _) = self.workers().find(|&(row, _, _)| self.nodes[row].path == path)?;
+        loop {
+            let scope = &self.scopes[self.groups[group].scope];
+            if scope.main != channel { return Some(&self.nodes[row].path); }
+            (row, group) = scope.parent?;
         }
-        None
     }
 
     pub fn to_state(&self) -> String {
@@ -660,6 +658,10 @@ impl Run {
 
     fn lineage(&self, scope: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(scope), |&id| self.parent(id))
+    }
+
+    fn contains_scope(&self, parent: usize, scope: usize) -> bool {
+        self.lineage(scope).any(|id| id == parent)
     }
 
     fn count_live(&mut self, mut scope: usize, add: bool) {
@@ -721,14 +723,13 @@ impl Run {
             if remaining == 0 { self.settled.push_back(group); }
             true
         };
-        for _ in 0..state.triggers.len() {
-            let trigger = state.triggers.pop_front().unwrap();
-            let node = match trigger {
+        state.triggers.retain(|trigger| {
+            let node = match *trigger {
                 Trigger::LegacyTarget(node) => node,
                 Trigger::Edge { edge } => index(&graph.edges[edge].to).unwrap(),
             };
-            if !enqueue(node, false) { state.triggers.push_back(trigger); }
-        }
+            !enqueue(node, false)
+        });
         for node in 0..graph.nodes.len() { enqueue(node, true); }
     }
 
@@ -764,7 +765,7 @@ impl Run {
         result
     }
 
-    fn launch(&mut self, job: Job) -> Option<Action> {
+    fn launch(&mut self, job: Job, actions: &mut Vec<Action>) {
         let group = &self.groups[job.group];
         let scope = group.scope;
         let context = &self.scopes[scope];
@@ -788,7 +789,7 @@ impl Run {
             ..NodeRun::default()
         };
         let expand = |template: &str| self.render(scope, template, node.item.as_deref());
-        let action = match &model.kind {
+        match &model.kind {
             NodeKind::Agent(agent) => {
                 let start = Start {
                     label: path.clone(), path, agent: agent.agent.clone(), prompt: expand(&agent.prompt),
@@ -804,7 +805,7 @@ impl Run {
                     None => RoleOrigin::Standalone,
                 });
                 self.agents.insert(row, Agent { group: job.group, start: start.clone(), restart: false, faulted: false, role_origin });
-                Action::Start(start)
+                actions.push(Action::Start(start));
             }
             NodeKind::Program(program) => {
                 let exec = Exec {
@@ -814,7 +815,7 @@ impl Run {
                 };
                 let live = program::LiveProgram { group: job.group, exec: exec.clone(), exit: program.exit.clone(), restart: false, faulted: false };
                 self.programs.insert(row, live);
-                Action::Exec(exec)
+                actions.push(Action::Exec(exec));
             }
             NodeKind::Graph { args, .. } => {
                 let args = args.iter().map(|(key, template)| (key.clone(), expand(template))).collect();
@@ -822,12 +823,11 @@ impl Run {
                 let main = channel.unwrap_or_else(|| context.main.clone());
                 self.begin_node(node, job.group);
                 self.open(graph, path, main, args, Some((row, job.group)));
-                return None;
+                return;
             }
-        };
+        }
         self.begin_node(node, job.group);
         self.count_live(scope, true);
-        Some(action)
     }
 
     fn begin_node(&mut self, node: NodeRun, group: usize) {
@@ -884,47 +884,47 @@ impl Run {
                     fired |= state.trigger(index, edge.max_visits);
                 }
             }
-            if !fired {
-                let outcome = outcome.clone();
-                if let Some((row, parent_group)) = state.parent {
-                    if graph.interface.as_ref().is_some_and(|i| i.outcomes.contains(&outcome)) {
-                        self.retire(scope, actions);
-                        self.nodes[row].outcome = Some(outcome);
-                        self.nodes[row].summary = Some(std::mem::take(&mut self.groups[id].summary));
-                        self.nodes[row].items = std::mem::take(&mut self.groups[id].items);
-                        self.complete(row, parent_group, NodeState::Done);
-                        return;
-                    }
-                } else {
-                    self.terminal = Some(outcome);
-                    self.terminal_failure = self.groups[id].rows.iter().rev().map(|&row| &self.nodes[row])
-                        .find(|node| node.state == NodeState::Failed && node.outcome == self.terminal)
-                        .map(|node| {
-                            let reason = node.summary.as_deref().and_then(|text| text.lines().rev().find(|line| !line.trim().is_empty()));
-                            match reason {
-                                Some(text) => format!("{}: {}", node.path, &text[..text.floor_char_boundary(text.len().min(240))]),
-                                None => format!("{} failed", node.path),
-                            }
-                        });
-                }
+            if !fired && state.parent.is_none() {
+                self.terminal = group.outcome.clone();
+                self.terminal_failure = group.rows.iter().rev().map(|&row| &self.nodes[row])
+                    .find(|node| node.state == NodeState::Failed && node.outcome == self.terminal)
+                    .map(NodeRun::failure_reason);
+            } else if !fired && graph.interface.as_ref().is_some_and(|i| i.outcomes.contains(outcome)) {
+                return self.close_scope(scope, Some(id), actions);
             }
         }
         self.activate(scope, true);
     }
 
-    fn retire(&mut self, scope: usize, actions: &mut Vec<Action>) {
-        let descendant = |run: &Self, id| run.lineage(id).any(|ancestor| ancestor == scope);
-        self.stop_matching(actions, |run, group| descendant(run, group.scope));
+    fn deactivate_scope(&mut self, id: usize, cancelled: bool) {
+        let scope = &mut self.scopes[id];
+        scope.closed = true;
+        scope.triggers.clear();
+        if cancelled {
+            let (row, _) = scope.parent.unwrap();
+            self.finish_node(row, NodeState::Cancelled);
+        }
+    }
+
+    fn close_scope(&mut self, scope: usize, output_group: Option<usize>, actions: &mut Vec<Action>) {
+        self.stop_matching(actions, |run, group| run.contains_scope(scope, group.scope));
         for id in scope..self.scopes.len() {
-            if self.scopes[id].closed || !descendant(self, id) { continue }
-            self.scopes[id].closed = true;
-            self.scopes[id].triggers.clear();
-            if id != scope {
-                let (row, _) = self.scopes[id].parent.unwrap();
-                self.finish_node(row, NodeState::Cancelled);
-            }
+            if self.scopes[id].closed || !self.contains_scope(scope, id) { continue }
+            self.deactivate_scope(id, id != scope);
         }
         self.queue.retain(|job| !self.scopes[self.groups[job.group].scope].closed);
+        let Some((row, parent)) = self.scopes.get(scope).and_then(|scope| scope.parent) else { return };
+        let node = &mut self.nodes[row];
+        if let Some(id) = output_group {
+            let output = &mut self.groups[id];
+            node.outcome.clone_from(&output.outcome);
+            node.summary = Some(std::mem::take(&mut output.summary));
+            node.items = std::mem::take(&mut output.items);
+            self.complete(row, parent, NodeState::Done);
+        } else {
+            node.outcome = Some("failed".into());
+            self.complete(row, parent, NodeState::Failed);
+        }
     }
 
     fn workers(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
@@ -1007,26 +1007,22 @@ impl Run {
         loop {
             while let Some(group) = self.settled.pop_front() { self.settle(group, &mut actions); }
             let running = self.status == RunStatus::Running;
-            if running
-                && let Some(index) = self.queue.iter().position(|job| self.can_launch(job)) {
-                    let job = self.queue.remove(index).unwrap();
-                    if let Some(action) = self.launch(job) { actions.push(action); }
-                    continue;
-                }
-            let stalled = (1..self.scopes.len()).rev().find(|&id| {
-                let scope = &self.scopes[id];
-                !scope.closed && scope.live == 0 && !self.has_faulted(id) && ((running && self.scopes[0].live == 0) || !self.queue.iter().any(|job| {
-                    self.lineage(self.groups[job.group].scope).any(|ancestor| ancestor == id)
-                }))
-            });
-            if let Some(id) = stalled {
-                let (row, group) = self.scopes[id].parent.unwrap();
-                self.retire(id, &mut actions);
-                self.nodes[row].outcome = Some("failed".into());
-                self.complete(row, group, NodeState::Failed);
+            if running && let Some(index) = self.queue.iter().position(|job| self.can_launch(job)) {
+                let job = self.queue.remove(index).unwrap();
+                self.launch(job, &mut actions);
                 continue;
             }
-            if running && self.scopes[0].live == 0 && !self.has_faulted(0) {
+            let drained = running && self.scopes[0].live == 0;
+            let stalled = (1..self.scopes.len()).rev().find(|&id| {
+                let scope = &self.scopes[id];
+                !scope.closed && scope.live == 0 && !self.has_faulted(id) &&
+                    (drained || !self.queue.iter().any(|job| self.contains_scope(id, self.groups[job.group].scope)))
+            });
+            if let Some(id) = stalled {
+                self.close_scope(id, None, &mut actions);
+                continue;
+            }
+            if drained && !self.has_faulted(0) {
                 self.failure = self.terminal_failure.take();
                 let outcome = self.terminal.take();
                 let status = if self.failure.is_some() { RunStatus::Failed } else { RunStatus::Finished { outcome } };
@@ -1065,6 +1061,14 @@ fn effective_setting<'a>(
 }
 
 impl NodeRun {
+    fn failure_reason(&self) -> String {
+        let reason = self.summary.as_deref().and_then(|text| text.lines().rfind(|line| !line.trim().is_empty()));
+        match reason {
+            Some(text) => format!("{}: {}", self.path, &text[..text.floor_char_boundary(text.len().min(240))]),
+            None => format!("{} failed", self.path),
+        }
+    }
+
     fn transport(&self, requested: Execution) -> Execution {
         if matches!(self.execution, Some(ExecutionBinding::Session { .. })) { Execution::Session } else { requested }
     }
