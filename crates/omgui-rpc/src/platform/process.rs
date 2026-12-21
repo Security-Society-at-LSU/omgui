@@ -1,19 +1,13 @@
-use crate::proc::{ExitCause, Piped};
-#[cfg(windows)]
-use crate::proc::pipe_stdio;
-#[cfg(not(windows))]
-use crate::proc::spawn;
+use super::{ManagedChild, take_output};
+use crate::proc::{self, ExitCause, Piped};
 use crate::rpc::RpcError;
-use omgui_exec::exec::StderrTail;
-use omgui_exec::exec::retry_busy;
+use omgui_exec::exec::{StderrTail, retry_busy};
 use std::io;
 use std::process::ExitStatus;
 #[cfg(unix)]
 use std::process::Stdio;
 #[cfg(unix)]
 use tokio::process::{Child, Command};
-#[cfg(windows)]
-use process_wrap::tokio::ChildWrapper;
 
 #[cfg(target_os = "linux")]
 #[path = "oomd_linux.rs"]
@@ -21,25 +15,21 @@ mod oomd;
 
 const STDERR_LINES: usize = 64;
 
-pub(crate) fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
+pub fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl FnMut(&[u8]) -> bool + Send + 'static) -> Result<Piped, RpcError> {
     let program = cmd.command_mut().as_std().get_program().to_string_lossy().into_owned();
     let error = |err: io::Error| match err.kind() {
-        io::ErrorKind::NotFound => RpcError::NotFound(program.clone()),
+        io::ErrorKind::NotFound => RpcError::NotFound(program),
         _ => RpcError::Io(err),
     };
     #[cfg(unix)]
-    let guardian = {
-        let (guardian, pgid) = group_guardian().map_err(RpcError::Io)?;
-        cmd.command_mut().process_group(pgid);
-        Some(guardian)
-    };
+    let guardian = group_guardian(cmd.command_mut())?;
     #[cfg(target_os = "linux")]
     let launched = oomd::now();
     #[cfg(not(windows))]
-    let inner = spawn(&mut cmd).map_err(error)?;
+    let inner = proc::spawn(&mut cmd).map_err(error)?;
     #[cfg(windows)]
-    let inner: Box<dyn ChildWrapper> = {
-        pipe_stdio(cmd.command_mut());
+    let inner = {
+        proc::pipe_stdio(cmd.command_mut());
         let mut cmd = cmd.wrapped();
         omgui_workload::process::job_tree(&mut cmd);
         retry_busy(|| cmd.spawn()).map_err(error)?
@@ -53,22 +43,20 @@ pub(crate) fn spawn_filtered(mut cmd: omgui_workload::Tracked, keep_stderr: impl
         guardian,
     };
     #[cfg(not(windows))]
-    let pipes = (child.inner.stdin.take(), child.inner.stdout.take(), child.inner.stderr.take());
+    let stdin = child.inner.stdin.take();
     #[cfg(windows)]
-    let pipes = (child.inner.stdin().take(), child.inner.stdout().take(), child.inner.stderr().take());
-    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+    let stdin = child.inner.stdin().take();
+    let (stdout, stderr) = take_output(&mut child.inner);
+    let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
         return Err(RpcError::Protocol("child pipes were not created".to_owned()));
     };
     Ok(Piped { child, stdin, stdout, stderr: StderrTail::spawn_filtered(stderr, STDERR_LINES, keep_stderr) })
 }
 
 pub struct RpcChild {
-    #[cfg(not(windows))]
-    inner: Child,
-    #[cfg(windows)]
-    inner: Box<dyn ChildWrapper>,
+    inner: ManagedChild,
     #[cfg(unix)]
-    guardian: Option<Child>,
+    guardian: Child,
     stop: Option<ExitCause>,
     #[cfg(target_os = "linux")]
     workload: Option<oomd::Workload>,
@@ -76,16 +64,17 @@ pub struct RpcChild {
 
 impl RpcChild {
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(unix)]
-        if let Some(guardian) = &mut self.guardian {
+        #[cfg(not(windows))]
+        {
             let status = self.inner.wait().await?;
             #[cfg(target_os = "linux")]
             if std::os::unix::process::ExitStatusExt::signal(&status) == Some(libc::SIGKILL)
                 && let Some(workload) = &mut self.workload {
                 workload.killed();
             }
-            let _ = guardian.wait().await;
-            return Ok(status);
+            #[cfg(unix)]
+            let _ = self.guardian.wait().await;
+            Ok(status)
         }
         #[cfg(windows)]
         {
@@ -93,8 +82,6 @@ impl RpcChild {
             let _ = self.inner.start_kill();
             status
         }
-        #[cfg(not(windows))]
-        self.inner.wait().await
     }
 
     pub fn stop(&mut self) {
@@ -109,7 +96,7 @@ impl RpcChild {
         if matches!(status, Ok(Some(_))) { return; }
         self.stop.get_or_insert(cause);
         #[cfg(unix)]
-        if let Some(guardian) = &mut self.guardian { drop(guardian.stdin.take()); }
+        drop(self.guardian.stdin.take());
         let _ = self.inner.start_kill();
     }
 
@@ -128,7 +115,7 @@ impl RpcChild {
 }
 
 #[cfg(unix)]
-fn group_guardian() -> io::Result<(Child, i32)> {
+fn group_guardian(child: &mut Command) -> io::Result<Child> {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "read -r owner; kill -KILL 0"])
         .env_clear().current_dir("/").process_group(0)
@@ -136,5 +123,6 @@ fn group_guardian() -> io::Result<(Child, i32)> {
     let guardian = retry_busy(|| command.spawn())?;
     let pgid = guardian.id().and_then(|id| i32::try_from(id).ok())
         .ok_or_else(|| io::Error::other("could not identify the new harness process group"))?;
-    Ok((guardian, pgid))
+    child.process_group(pgid);
+    Ok(guardian)
 }

@@ -47,24 +47,25 @@ impl Framing for JsonRpc2 {
     }
 
     fn classify(&self, mut msg: Json) -> Option<Incoming> {
-        let params = msg.get_mut("params").map_or(Json::Null, Json::take);
-        let id = msg.get_mut("id").map(Json::take).filter(|id| !id.is_null());
-        match (msg.get("method").and_then(Json::as_str), id) {
-            (Some(method), Some(id)) => Some(Incoming::Request { id, method: method.to_owned(), params }),
-            (Some(method), None) => Some(Incoming::Notification { method: method.to_owned(), params }),
-            (None, Some(id)) => {
-                let result = match msg.get_mut("error").map(Json::take) {
+        let msg = msg.as_object_mut()?;
+        let id = msg.remove("id").filter(|id| !id.is_null());
+        let params = msg.remove("params").unwrap_or_default();
+        match (msg.remove("method"), id) {
+            (Some(Json::String(method)), Some(id)) => Some(Incoming::Request { id, method, params }),
+            (Some(Json::String(method)), None) => Some(Incoming::Notification { method, params }),
+            (_, Some(id)) => {
+                let result = match msg.get("error") {
                     Some(error) => Err(RpcError::Command {
                         command: "request".to_owned(),
-                        message: error.get("message").and_then(Json::as_str).unwrap_or("error").to_owned(),
+                        message: error["message"].as_str().unwrap_or("error").to_owned(),
                         code: error.get("code").map(Json::to_string),
                         data: error.get("data").filter(|data| !data.is_null()).map(Json::to_string),
                     }),
-                    None => Ok(msg.get_mut("result").map_or(Json::Null, Json::take)),
+                    None => Ok(msg.remove("result").unwrap_or_default()),
                 };
                 Some(Incoming::Response { id: id_key(&id), result })
             }
-            (None, None) => None,
+            (_, None) => None,
         }
     }
 }

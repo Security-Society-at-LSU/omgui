@@ -311,42 +311,22 @@ async fn cancelled_host_call_cannot_reply_after_id_reuse() {
 }
 
 async fn check_paused_reply(cancel: Option<&[u8]>) {
-    struct EchoCall {
-        _done: oneshot::Sender<()>,
-    }
-
-    #[async_trait]
-    impl Inbound for EchoCall {
-        async fn on_request(&self, _: &str, params: Json) -> Result<Json> { Ok(params) }
-        async fn on_notification(&self, _: &str, _: Json) {}
-        async fn on_closed(&self, _: Option<ExitStatus>, _: &str) {}
-    }
-
-    async fn deliver(core: &Arc<Core<PausedReply>>, line: &[u8]) -> oneshot::Receiver<()> {
-        let (_done, done) = oneshot::channel();
-        let inbound: Arc<dyn Inbound> = Arc::new(EchoCall { _done });
-        core.dispatch(line, &inbound).await;
-        done
-    }
-
     tokio::time::timeout(Duration::from_secs(3), async {
         let (started, mut constructing) = mpsc::unbounded_channel();
         let (resume, release) = std::sync::mpsc::channel();
-        let framing = PausedReply { started, resume: Mutex::new(release) };
-        let (out, mut peer) = mpsc::unbounded_channel();
-        let core = Arc::new(Core { framing, out: Mutex::new(Some(out)), state: Mutex::default() });
+        let mut wire = Wire::new(PausedReply { started, resume: Mutex::new(release) });
 
-        let original = deliver(&core, br#"{"id":"same","method":"echo","params":"original"}"#).await;
+        let original = wire.dispatch(br#"{"id":"same","method":"echo","params":"original"}"#).await;
         constructing.recv().await.expect("original reached reply construction");
         if let Some(cancel) = cancel {
-            let _ = deliver(&core, cancel).await.await;
+            let _ = wire.dispatch(cancel).await.await;
         }
-        let _ = deliver(&core, br#"{"id":"same","method":"echo","params":"contender"}"#).await.await;
-        let _ = deliver(&core, br#"{"id":"unique","method":"echo","params":"control"}"#).await.await;
+        let _ = wire.dispatch(br#"{"id":"same","method":"echo","params":"contender"}"#).await.await;
+        let _ = wire.dispatch(br#"{"id":"unique","method":"echo","params":"control"}"#).await.await;
         resume.send(()).unwrap();
         let _ = original.await;
 
-        let replies: Vec<Json> = std::iter::from_fn(|| peer.try_recv().ok())
+        let replies: Vec<Json> = std::iter::from_fn(|| wire.peer.try_recv().ok())
             .map(|line| serde_json::from_slice(&line).unwrap()).collect();
         let unique = json!({"id":"unique","result":"control"});
         let expected = if cancel.is_some() {

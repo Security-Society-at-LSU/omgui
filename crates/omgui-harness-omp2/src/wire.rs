@@ -40,7 +40,7 @@ pub struct Prop(pub String);
 
 impl From<String> for Prop {
     fn from(wire: String) -> Self {
-        Prop(wire.strip_prefix("custom:").map_or_else(|| wire.clone(), str::to_owned))
+        Prop(wire.strip_prefix("custom:").map(str::to_owned).unwrap_or(wire))
     }
 }
 
@@ -131,7 +131,6 @@ pub enum Frame {
         tool_call_id: Option<String>,
         title: Option<String>,
         body: Option<String>,
-        #[serde(default)]
         scopes: Option<Vec<String>>,
         timeout_ms: Option<i64>,
     },

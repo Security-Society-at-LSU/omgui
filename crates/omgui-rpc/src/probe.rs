@@ -8,26 +8,19 @@ use omgui_util_api::LockExt;
 use tokio::sync::watch;
 
 pub async fn probe(program: &Path, version_args: &[&str]) -> Availability {
-    let Some(exe) = omgui_exec::program::which(program) else {
+    let Some(executable) = omgui_exec::program::which(program) else {
         return Availability::unavailable(AvailabilityStatus::NotInstalled, format!("`{}` not found", program.display()));
     };
-    let key = ProbeKey { executable: exe.clone(), args: version_args.iter().map(|arg| (*arg).to_owned()).collect() };
-    PROBES.run(key, probe_executable(exe, version_args)).await
+    let key = (executable.clone(), version_args.iter().copied().map(str::to_owned).collect());
+    PROBES.run(key, async {
+        match exec::probe_cli(&executable, version_args, Availability::PROBE_TIMEOUT).await {
+            Ok(stdout) => Availability::ready(Some(executable), exec::parse_version(&stdout)),
+            Err(err) => Availability { executable: Some(executable), ..Availability::unavailable(AvailabilityStatus::Failed, err.to_string()) },
+        }
+    }).await
 }
 
-async fn probe_executable(executable: PathBuf, version_args: &[&str]) -> Availability {
-    match exec::probe_cli(&executable, version_args, Availability::PROBE_TIMEOUT).await {
-        Ok(stdout) => Availability::ready(Some(executable), exec::parse_version(&stdout)),
-        Err(err) => Availability { executable: Some(executable), ..Availability::unavailable(AvailabilityStatus::Failed, err.to_string()) },
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ProbeKey {
-    executable: PathBuf,
-    args: Vec<String>,
-}
-
+type ProbeKey = (PathBuf, Vec<String>);
 static PROBES: LazyLock<ProbeFlights<ProbeKey, Availability>> = LazyLock::new(ProbeFlights::default);
 
 pub struct ProbeFlights<K, V> {
@@ -35,44 +28,31 @@ pub struct ProbeFlights<K, V> {
 }
 
 impl<K, V> Default for ProbeFlights<K, V> {
-    fn default() -> Self { Self { entries: Mutex::new(HashMap::new()) } }
-}
-
-struct LeaderGuard<'a, K: Eq + Hash, V> {
-    entries: &'a Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
-    key: K,
-    tx: watch::Sender<Option<V>>,
-}
-
-impl<K: Eq + Hash, V> Drop for LeaderGuard<'_, K, V> {
-    fn drop(&mut self) {
-        self.entries.locked().remove(&self.key);
-    }
+    fn default() -> Self { Self { entries: Default::default() } }
 }
 
 impl<K: Clone + Eq + Hash, V: Clone + Send + Sync> ProbeFlights<K, V> {
     pub async fn run(&self, key: K, probe: impl Future<Output = V>) -> V {
-        loop {
-            let (mut rx, leader) = {
+        let tx = loop {
+            let mut rx = {
                 let mut entries = self.entries.locked();
-                if let Some(rx) = entries.get(&key) {
-                    (rx.clone(), None)
-                } else {
+                let Some(rx) = entries.get(&key) else {
                     let (tx, rx) = watch::channel(None);
-                    entries.insert(key.clone(), rx.clone());
-                    (rx, Some(tx))
-                }
+                    entries.insert(key.clone(), rx);
+                    break tx;
+                };
+                rx.clone()
             };
-            if let Some(tx) = leader {
-                let guard = LeaderGuard { entries: &self.entries, key, tx };
-                let value = probe.await;
-                guard.tx.send_replace(Some(value.clone()));
-                return value;
-            }
             if rx.changed().await.is_ok() && let Some(value) = rx.borrow().clone() {
                 return value;
             }
-        }
+        };
+        let leader = scopeguard::guard(tx, move |_tx| {
+            self.entries.locked().remove(&key);
+        });
+        let value = probe.await;
+        leader.send_replace(Some(value.clone()));
+        value
     }
 }
 

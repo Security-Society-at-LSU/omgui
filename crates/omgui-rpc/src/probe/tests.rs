@@ -80,61 +80,41 @@ echo "fake 2.3.4"
 
 #[tokio::test]
 async fn probe_flights_share_concurrent_probes_and_retry_after_completion() {
-    let flights = ProbeFlights::<&str, u32>::default();
+    check_shared_probe(Ok(7)).await;
+}
+
+#[tokio::test]
+async fn probe_flights_share_failed_probes_and_retry_after_completion() {
+    check_shared_probe(Err("bad flag")).await;
+}
+
+async fn check_shared_probe(outcome: Result<u32, &'static str>) {
+    let flights = ProbeFlights::default();
     let calls = AtomicUsize::new(0);
     let gate = Notify::new();
     let leader = flights.run("same", async {
         calls.fetch_add(1, Ordering::SeqCst);
         gate.notified().await;
-        7
+        outcome
     });
     tokio::pin!(leader);
     assert!(futures::poll!(leader.as_mut()).is_pending());
     let follower = flights.run("same", async {
         calls.fetch_add(1, Ordering::SeqCst);
-        99
+        Ok(99)
     });
     tokio::pin!(follower);
     assert!(futures::poll!(follower.as_mut()).is_pending());
     assert_eq!(calls.load(Ordering::SeqCst), 1, "only the leader polls its probe future");
     gate.notify_one();
-    assert_eq!(tokio::join!(leader.as_mut(), follower.as_mut()), (7, 7));
+    assert_eq!(tokio::join!(leader.as_mut(), follower.as_mut()), (outcome, outcome));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let refreshed = flights.run("same", async {
         calls.fetch_add(1, Ordering::SeqCst);
-        11
+        Ok(11)
     }).await;
-    assert_eq!(refreshed, 11);
+    assert_eq!(refreshed, Ok(11));
     assert_eq!(calls.load(Ordering::SeqCst), 2, "completed results are not cached");
-}
-
-#[tokio::test]
-async fn probe_flights_share_failed_probes_and_retry_after_completion() {
-    let flights = ProbeFlights::<&str, Result<u32, &'static str>>::default();
-    let calls = AtomicUsize::new(0);
-    let gate = Notify::new();
-    let leader = flights.run("key", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        gate.notified().await;
-        Err("bad flag")
-    });
-    tokio::pin!(leader);
-    assert!(futures::poll!(leader.as_mut()).is_pending());
-    let follower = flights.run("key", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        Ok(9)
-    });
-    tokio::pin!(follower);
-    assert!(futures::poll!(follower.as_mut()).is_pending());
-    gate.notify_one();
-    assert_eq!(tokio::join!(leader.as_mut(), follower.as_mut()), (Err("bad flag"), Err("bad flag")));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let retry = flights.run("key", async {
-        calls.fetch_add(1, Ordering::SeqCst);
-        Ok(9)
-    }).await;
-    assert_eq!(retry, Ok(9));
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "failed results are not cached");
 }
 
 #[tokio::test]
@@ -188,4 +168,11 @@ async fn probe_flights_cancellation_releases_key_and_follower_retries() {
     }).await;
     assert_eq!(next, 43, "cancellation released the key");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn probes_can_run_on_another_thread_with_a_send_only_key() {
+    fn assert_send(_: impl Send) {}
+    let key = std::marker::PhantomData::<std::cell::Cell<u8>>;
+    assert_send(ProbeFlights::default().run(key, async {}));
 }

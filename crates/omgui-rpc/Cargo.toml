@@ -11,6 +11,7 @@ omgui-harness-api.workspace = true
 omgui-exec = { workspace = true, features = ["process"] }
 omgui-util-api.workspace = true
 async-trait.workspace = true
+scopeguard = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

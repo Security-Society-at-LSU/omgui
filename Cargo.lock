@@ -4039,6 +4039,7 @@ dependencies = [
  "omgui-util-api",
  "omgui-workload",
  "process-wrap",
+ "scopeguard",
  "serde",
  "serde_json",
  "tempfile",

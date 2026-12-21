@@ -1,12 +1,10 @@
 pub(crate) mod process;
 
 pub fn opener_command(url: &str) -> (&'static str, Vec<&str>) {
-    if cfg!(target_os = "macos") {
-        ("open", vec![url])
-    } else if cfg!(windows) {
+    if cfg!(windows) {
         ("rundll32.exe", vec!["url.dll,FileProtocolHandler", url])
     } else {
-        ("xdg-open", vec![url])
+        (PATH_OPENER, vec![url])
     }
 }
 

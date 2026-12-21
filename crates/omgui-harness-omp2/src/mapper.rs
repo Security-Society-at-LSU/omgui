@@ -8,7 +8,7 @@ use omgui_util_api::error::{Errc, Error, Result};
 use omgui_core_api::schema::{self, TEXT};
 use omgui_core_api::writer::DomWriter;
 use omgui_journal::todo::is_harness_root_todo;
-use omgui_core_api::{Attrs, DecisionStatus, Dom, Draft, ElementKind as K, TurnStatus, Value, ValueType, attr};
+use omgui_core_api::{Attrs, DecisionStatus, Dom, Draft, ElementKind as K, IntoAttrs, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use serde_json::Value as Json;
@@ -31,21 +31,24 @@ impl Element {
 }
 
 #[derive(Copy, Clone, PartialEq)]
-enum Rule { Root, Flatten, Assistant, Element(Element), Ext }
+enum Rule { Flatten, Assistant, Element(Element), Ext }
 
 const ELEMENTS: [(&str, Element); 9] = [("turn", E::Turn), ("user", E::User), ("item", E::Todo), ("job", E::Job), ("subagent", E::Subagent), ("compaction", E::Compaction), ("input", E::Input), ("result", E::Result), ("usage", E::Usage)];
 
 fn rule(tag: &Tag, parent_tag: &Tag, parent: Option<K>) -> Rule {
-    match (parent, tag.custom, tag.name.as_str()) {
-        (None, ..) => Rule::Ext,
-        (Some(K::Turn), true, "assistant-content") if parent_tag.is("assistant") => Rule::Element(E::Block),
-        (Some(K::Turn), true, _) if parent_tag.is("turn") => Rule::Element(E::Call),
-        (_, true, _) => Rule::Ext,
-        (_, _, "session") => Rule::Root,
-        (_, _, "meta" | "body" | "todo" | "jobs") => Rule::Flatten,
-        (_, _, "assistant") => Rule::Assistant,
-        (_, _, name) => ELEMENTS.iter().find(|(n, _)| *n == name).map_or(Rule::Ext, |(_, e)| Rule::Element(*e)),
-    }
+    let Some(parent) = parent else { return Rule::Ext };
+    let element = match (tag.custom, tag.name.as_str()) {
+        (true, "assistant-content") if parent == K::Turn && parent_tag.is("assistant") => E::Block,
+        (true, _) if parent == K::Turn && parent_tag.is("turn") => E::Call,
+        (true, _) => return Rule::Ext,
+        (_, "meta" | "body" | "todo" | "jobs") => return Rule::Flatten,
+        (_, "assistant") => return Rule::Assistant,
+        (_, name) => match ELEMENTS.iter().find(|(n, _)| *n == name) {
+            Some((_, e)) => *e,
+            None => return Rule::Ext,
+        },
+    };
+    if element.kind().spec().parents.contains(&parent) { Rule::Element(element) } else { Rule::Ext }
 }
 
 fn dest(e: Element, prop: &str) -> Option<&'static str> {
@@ -74,17 +77,6 @@ fn dest(e: Element, prop: &str) -> Option<&'static str> {
     })
 }
 
-fn enum_value(e: Element, name: &str, raw: &str) -> Option<&'static str> {
-    let table: &[(&str, &'static str)] = match (e, name) {
-        (E::Call, attr::STATUS) => &[("arguments", "pending"), ("running", "running"), ("ok", "done"), ("error", "error"), ("cancelled", "cancelled"), ("aborted", "cancelled")],
-        (E::Todo, attr::STATE) => &[("pending", "pending"), ("blocked", "blocked"), ("in_progress", "in_progress"), ("completed", "done"), ("abandoned", "cancelled")],
-        (E::Job | E::Subagent, attr::STATUS) => &[("running", "running"), ("completed", "done"), ("done", "done"), ("ok", "done"), ("failed", "error"), ("error", "error"), ("cancelled", "cancelled"), ("killed", "cancelled"), ("aborted", "cancelled")],
-        (E::Block, attr::KIND) => &[("text", "text"), ("thinking", "thinking")],
-        _ => &[],
-    };
-    table.iter().find(|(k, _)| *k == raw).map(|(_, v)| *v)
-}
-
 fn fixed_attrs(e: Element, tag: &Tag) -> Attrs {
     let fixed: &[(&str, &str)] = match e {
         E::Turn => &[(attr::STATUS, "running")],
@@ -96,7 +88,7 @@ fn fixed_attrs(e: Element, tag: &Tag) -> Attrs {
         E::Subagent => &[(attr::KIND, "subagent")],
         _ => &[],
     };
-    fixed.iter().map(|(k, v)| ((*k).to_owned(), Value::from(*v))).collect()
+    fixed.iter().copied().into_attrs()
 }
 
 fn stop_status(reason: &str) -> &'static str {
@@ -113,29 +105,42 @@ fn to_value(v: &Json) -> Option<Value> {
     })
 }
 
+fn enum_value(kind: K, raw: &str) -> Option<Value> {
+    Some(Value::from(match (kind, raw) {
+        (K::Call, "arguments") => "pending",
+        (K::Call | K::Job, "ok") | (K::Job | K::Todo, "completed") => "done",
+        (K::Call | K::Job, "aborted") | (K::Job, "killed") | (K::Todo, "abandoned") => "cancelled",
+        (K::Job, "failed") => "error",
+        (K::Call | K::Job, "running" | "error" | "cancelled") | (K::Job, "done")
+        | (K::Todo, "pending" | "blocked" | "in_progress") | (K::Message, "text" | "thinking") => raw,
+        _ => return None,
+    }))
+}
+
 fn element_write(e: Element, prop: &str, v: &Json) -> (String, Option<Value>) {
-    let mapped = match dest(e, prop) {
-        Some(name) if v.is_null() => Some((name, None)),
-        Some(TEXT) => v.as_str().map(|t| (TEXT, Some(t.into()))),
-        Some(attr::COST) => v.as_f64().map(|nano| (attr::COST, Some(Value::Float(nano / 1e9)))),
-        Some(name) => e.kind().spec().attr(name).and_then(|spec| match (v, spec.ty) {
-            _ if !spec.values.is_empty() => v.as_str().and_then(|raw| enum_value(e, name, raw)).map(Value::from),
-            (Json::Bool(_), ValueType::Bool) | (Json::String(_) | Json::Array(_) | Json::Object(_), ValueType::Str) => to_value(v),
-            (Json::Number(n), ValueType::Int) => n.as_i64().map(Value::Int),
-            (Json::Number(n), ValueType::Float) => n.as_f64().map(Value::Float),
-            _ => None,
-        }).map(|value| (name, Some(value))),
-        None => None,
+    let Some(name) = dest(e, prop) else { return (x(prop), to_value(v)) };
+    let kind = e.kind();
+    let mapped = match name {
+        _ if v.is_null() => return (name.to_owned(), None),
+        TEXT => v.as_str().map(Value::from),
+        attr::COST => v.as_f64().map(|nano| Value::Float(nano / 1e9)),
+        _ => kind.spec().attr(name).and_then(|spec| {
+            if spec.values.is_empty() { to_value(v).filter(|value| value.value_type() == spec.ty) }
+            else { enum_value(kind, v.as_str()?) }
+        }),
     };
-    mapped.map_or_else(|| (x(prop), to_value(v)), |(name, value)| (name.to_owned(), value))
+    mapped.map_or_else(|| (x(prop), to_value(v)), |value| (name.to_owned(), Some(value)))
 }
 
 fn x(prop: &str) -> String { format!("{}{prop}", schema::EXTENSION_PREFIX) }
 fn bad(what: &str) -> Error { omgui_util_api::error::err(Errc::Protocol, format!("malformed omp2 event: {what}")) }
 fn unknown(h: Handle) -> Error { omgui_util_api::error::err(Errc::Protocol, format!("omp2 named node {}, which it never inserted", h.0)) }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-enum Target { Unset, Root, Flat, Assistant, Node(NodeId, Option<Element>) }
+#[derive(Copy, Clone)]
+struct AppParent { origin: Handle, id: NodeId, kind: Option<K> }
+
+#[derive(Copy, Clone)]
+enum Target { Unset, Root, Flat(AppParent), Node(NodeId, Option<Element>) }
 
 struct Node { tag: Tag, parent: Option<Handle>, kids: Vec<Handle>, props: Vec<(String, Json)>, content: Option<String>, target: Target }
 
@@ -149,6 +154,7 @@ impl Node {
 }
 
 enum Stream { Text(NodeId), Prop(Handle, String, String), Ignored }
+type Replay<'a> = Option<&'a HashMap<(Handle, &'a str), &'a str>>;
 
 enum Pending { Approval { prompt_id: String, allow_session: bool }, Select { id: Json, options: Vec<String> } }
 
@@ -159,21 +165,19 @@ pub struct Omp2Mapper {
     ids: HashMap<Handle, NodeId>,
     back: HashMap<NodeId, (Handle, NodeId)>,
     streams: HashMap<u32, Stream>,
-    seed: HashMap<(Handle, String), String>,
     pending: Option<(NodeId, Option<NodeId>)>,
     turn: Option<NodeId>,
     open: BTreeMap<NodeId, bool>,
     calls: HashMap<String, NodeId>,
     decisions: HashMap<NodeId, Pending>,
-    replaying: bool,
 }
 
 impl Omp2Mapper {
     pub fn new(root: NodeId) -> Self { Self::with_ledger(TurnLedger::new(root)) }
 
     fn with_ledger(ledger: TurnLedger<String>) -> Self {
-        let (tree, ids, back, streams, seed, calls, decisions) = Default::default();
-        Self { ledger, high_water: 0, tree, ids, back, streams, seed, pending: None, turn: None, open: BTreeMap::new(), calls, decisions, replaying: false }
+        let (tree, ids, back, streams, calls, decisions) = Default::default();
+        Self { ledger, high_water: 0, tree, ids, back, streams, pending: None, turn: None, open: BTreeMap::new(), calls, decisions }
     }
 
     pub fn from_dom(dom: &Dom) -> Self {
@@ -294,66 +298,43 @@ impl Omp2Mapper {
     }
 
     fn node(&self, h: Handle) -> Result<&Node> { self.tree.get(&h).ok_or_else(|| unknown(h)) }
+    fn node_mut(&mut self, h: Handle) -> Result<&mut Node> { self.tree.get_mut(&h).ok_or_else(|| unknown(h)) }
     fn kids(&self, h: Handle) -> &[Handle] { self.tree.get(&h).map_or(&[], |n| &n.kids) }
     fn target(&self, h: Handle) -> Option<Target> { self.tree.get(&h).map(|n| n.target) }
-    fn flat(&self, h: Handle) -> bool { matches!(self.target(h), Some(Target::Flat | Target::Assistant)) }
-
-    fn set_target(&mut self, h: Handle, target: Target) {
-        if let Some(node) = self.tree.get_mut(&h) {
-            node.target = target;
-        }
-    }
 
     fn bind(&mut self, h: Handle, id: NodeId, parent: NodeId) {
         self.ids.insert(h, id);
         self.back.insert(id, (h, parent));
     }
 
-    fn app_parent_of(&self, mut at: Handle) -> Result<(NodeId, Option<K>)> {
-        loop {
-            let node = self.node(at)?;
-            match node.target {
-                Target::Root => return Ok((self.ledger.session, Some(K::Session))),
-                Target::Node(id, e) => return Ok((id, e.map(Element::kind))),
-                Target::Flat | Target::Assistant => at = node.parent.ok_or_else(|| bad("a container without a parent"))?,
-                Target::Unset => return Err(unknown(at)),
-            }
-        }
-    }
-
-    fn app_index(&self, h: Handle) -> Option<u32> {
-        let mut origin = self.tree.get(&h).and_then(|n| n.parent);
-        while let Some(at) = origin.filter(|at| self.flat(*at)) {
-            origin = self.tree[&at].parent;
-        }
-        let mut stack: Vec<Handle> = self.kids(origin.unwrap_or(ROOT)).iter().rev().copied().collect();
-        let (mut count, mut seen) = (0, false);
-        while let Some(at) = stack.pop() {
-            match self.target(at) {
-                _ if at == h => seen = true,
-                Some(Target::Node(..)) if seen => return Some(count),
-                Some(Target::Node(..)) => count += 1,
-                _ if self.flat(at) => stack.extend(self.kids(at).iter().rev()),
+    fn app_nodes(&self, roots: &[Handle], slot: Option<Handle>) -> impl Iterator<Item = Option<NodeId>> + '_ {
+        let mut stack: Vec<_> = roots.iter().rev().copied().collect();
+        std::iter::from_fn(move || loop {
+            let h = stack.pop()?;
+            match (slot, self.target(h)) {
+                (Some(at), _) if at == h => return Some(None),
+                (_, Some(Target::Node(id, _))) => return Some(Some(id)),
+                (None, Some(Target::Root)) | (_, Some(Target::Flat(_))) => stack.extend(self.kids(h).iter().rev()),
                 _ => {}
             }
-        }
-        None
+        })
     }
 
-    fn app_nodes(&self, h: Handle, out: &mut Vec<NodeId>) {
-        match self.target(h) {
-            Some(Target::Node(id, _)) => out.push(id),
-            Some(Target::Flat | Target::Assistant | Target::Root) => self.kids(h).iter().for_each(|k| self.app_nodes(*k, out)),
-            _ => {}
+    fn app_index(&self, origin: Handle, h: Handle, replay: Replay<'_>) -> Option<u32> {
+        if replay.is_some() {
+            return None;
         }
+        let mut siblings = self.app_nodes(self.kids(origin), Some(h));
+        let index = siblings.position(|id| id.is_none())?;
+        siblings.flatten().next()?;
+        u32::try_from(index).ok()
     }
 
     fn turn_index(&self) -> Option<u32> {
         let kids = self.kids(ROOT);
         let body = kids.iter().position(|k| *k == BODY)?;
-        let count = |hs: &[Handle]| hs.iter().map(|h| { let mut out = Vec::new(); self.app_nodes(*h, &mut out); out.len() }).sum::<usize>();
-        let index = u32::try_from(count(&kids[..=body])).ok();
-        index.filter(|_| count(&kids[body + 1..]) > 0)
+        self.app_nodes(&kids[body + 1..], None).next()?;
+        u32::try_from(self.app_nodes(&kids[..=body], None).count()).ok()
     }
 
     fn under(&self, id: NodeId, set: &HashSet<NodeId>) -> bool {
@@ -367,66 +348,57 @@ impl Omp2Mapper {
         self.turn = self.turn.filter(|t| !gone.contains(t));
     }
 
-    fn detach(&mut self, w: &DomWriter, h: Handle) -> Result<()> {
-        let mut doomed = Vec::new();
-        self.app_nodes(h, &mut doomed);
-        doomed.iter().try_for_each(|id| w.remove(*id))?;
+    fn detach(&mut self, w: &DomWriter, h: Handle, new_parent: Option<Handle>) -> Result<()> {
+        let parent = self.node(h)?.parent;
+        if let Some(to) = new_parent {
+            self.node(to)?;
+        }
+        self.app_nodes(&[h], None).flatten().try_for_each(|id| w.remove(id))?;
         let (mut stack, mut gone) = (vec![h], HashSet::new());
         while let Some(at) = stack.pop() {
             gone.extend(self.ids.remove(&at).inspect(|id| { self.back.remove(id); }));
             if let Some(node) = self.tree.get_mut(&at) {
                 gone.extend(match node.target { Target::Node(id, _) => Some(id), _ => None });
                 node.target = Target::Unset;
-                stack.extend(node.kids.iter().copied());
+                stack.extend(&node.kids);
+                if new_parent.is_none() {
+                    self.tree.remove(&at);
+                } else if at == h {
+                    node.parent = new_parent;
+                }
             }
         }
         self.forget(&gone);
-        if let Some(parent) = self.node(h)?.parent.and_then(|p| self.tree.get_mut(&p)) {
+        if let Some(parent) = parent.and_then(|p| self.tree.get_mut(&p)) {
             parent.kids.retain(|k| *k != h);
         }
         Ok(())
     }
 
-    fn link(&mut self, h: Handle, parent: Handle, after: Option<Handle>) -> Result<()> {
-        let node = self.tree.get_mut(&parent).ok_or_else(|| unknown(parent))?;
-        let at = after.and_then(|a| node.kids.iter().position(|k| *k == a)).map_or(0, |i| i + 1);
-        node.kids.insert(at, h);
-        Ok(())
-    }
-
     fn op(&mut self, w: &DomWriter, op: Op) -> Result<()> {
-        match op {
+        let (h, parent, after, visit) = match op {
+            Op::Set(_, h, prop, value) => return self.set_prop(w, h, prop.0, value),
+            Op::Rm(_, h) => return self.detach(w, h, None),
             Op::Ins(_, parent, after, spec) => {
                 self.node(parent)?;
                 self.high_water += 1;
                 let h = Handle(self.high_water);
                 self.tree.insert(h, Node::new(spec, Some(parent)));
-                self.link(h, parent, after)?;
-                self.materialize(w, h, true)
+                (h, parent, after, Visit::Insert)
             }
-            Op::Rm(_, h) => {
-                self.node(h)?;
-                self.detach(w, h)?;
-                let mut stack = vec![h];
-                while let Some(at) = stack.pop() {
-                    stack.extend(self.tree.remove(&at).into_iter().flat_map(|n| n.kids));
-                }
-                Ok(())
-            }
-            Op::Set(_, h, prop, value) => self.set_prop(w, h, prop.0, value),
             Op::Mv(_, h, parent, after) => {
-                self.node(h)?;
-                self.node(parent)?;
-                self.detach(w, h)?;
-                self.tree.get_mut(&h).ok_or_else(|| unknown(h))?.parent = Some(parent);
-                self.link(h, parent, after)?;
-                self.materialize(w, h, false)
+                self.detach(w, h, Some(parent))?;
+                (h, parent, after, Visit::Move)
             }
-        }
+        };
+        let kids = &mut self.node_mut(parent)?.kids;
+        let at = after.and_then(|a| kids.iter().position(|k| *k == a)).map_or(0, |i| i + 1);
+        kids.insert(at, h);
+        self.materialize(w, h, visit, None)
     }
 
     fn set_prop(&mut self, w: &DomWriter, h: Handle, prop: String, value: Json) -> Result<()> {
-        let node = self.tree.get_mut(&h).ok_or_else(|| unknown(h))?;
+        let node = self.node_mut(h)?;
         if prop == DROPPED {
             return Ok(());
         }
@@ -434,56 +406,66 @@ impl Omp2Mapper {
             Some((_, current)) => current.clone_from(&value),
             None => node.props.push((prop.clone(), value.clone())),
         }
-        self.on_set(w, h, &prop, &value)
+        self.on_set(w, h, &prop, &value, true)
     }
 
-    fn rule_of(&self, h: Handle) -> Result<Rule> {
+    fn materialize(&mut self, w: &DomWriter, h: Handle, visit: Visit, replay: Replay<'_>) -> Result<()> {
+        let existing = self.ids.get(&h).copied().filter(|_| visit == Visit::Reconcile);
         let node = self.node(h)?;
-        let Some(parent) = node.parent else { return if h == ROOT { Ok(Rule::Root) } else { Err(bad("a node without a parent")) } };
-        let (_, kind) = self.app_parent_of(parent)?;
-        Ok(match rule(&node.tag, &self.node(parent)?.tag, kind) {
-            Rule::Root => Rule::Ext,
-            Rule::Element(e) if !kind.is_some_and(|k| e.kind().spec().parents.contains(&k)) => Rule::Ext,
-            rule => rule,
-        })
+        if h == ROOT && (node.parent.is_none() || (visit == Visit::Reconcile && existing.is_none())) {
+            self.restore(w, h, replay, existing.map_or(Target::Root, |id| Target::Node(id, None)))?;
+        } else {
+            let wire_parent = node.parent.ok_or_else(|| bad("a node without a parent"))?;
+            let source = self.node(wire_parent)?;
+            let parent = match source.target {
+                Target::Root => AppParent { origin: wire_parent, id: self.ledger.session, kind: Some(K::Session) },
+                Target::Node(id, e) => AppParent { origin: wire_parent, id, kind: e.map(Element::kind) },
+                Target::Flat(parent) => parent,
+                Target::Unset => return Err(unknown(wire_parent)),
+            };
+            match (existing, rule(&node.tag, &source.tag, parent.kind)) {
+                (Some(id), Rule::Element(e)) => self.restore(w, h, replay, Target::Node(id, Some(e)))?,
+                (Some(_), Rule::Assistant) | (None, Rule::Flatten) => self.restore(w, h, replay, Target::Flat(parent))?,
+                (Some(id), _) => self.restore(w, h, replay, Target::Node(id, None))?,
+                (None, Rule::Assistant) => self.node_mut(h)?.target = Target::Flat(parent),
+                (None, Rule::Element(e)) => self.insert_element(w, h, parent, e, visit == Visit::Insert, replay)?,
+                (None, Rule::Ext) => self.insert_ext(w, h, parent, replay)?,
+            }
+        }
+        self.node(h)?.kids.clone().into_iter().try_for_each(|kid| self.materialize(w, kid, Visit::Reconcile, replay))
     }
 
-    fn materialize(&mut self, w: &DomWriter, h: Handle, live: bool) -> Result<()> {
-        match self.rule_of(h)? {
-            rule @ (Rule::Root | Rule::Flatten) => {
-                self.set_target(h, if rule == Rule::Root { Target::Root } else { Target::Flat });
-                for (prop, value) in self.node(h)?.props.clone() {
-                    self.on_set(w, h, &prop, &value)?;
+    fn insert_element(&mut self, w: &DomWriter, h: Handle, app: AppParent, e: Element, insert: bool, replay: Replay<'_>) -> Result<()> {
+        let pending = match (e, &mut self.pending) {
+            (E::Turn, Some((turn, _))) if app.id == self.ledger.session => Some(*turn),
+            (E::User, Some((turn, user))) if app.id == *turn => user.take(),
+            _ => None,
+        };
+        if let Some(id) = pending.filter(|id| !self.back.contains_key(id)) {
+            self.bind(h, id, app.id);
+            w.set(id, HANDLE_ATTR, Value::from(h.0))?;
+            for (prop, value) in self.node(h)?.props.clone() {
+                if !matches!(dest(e, &prop), Some(TEXT | attr::BY | attr::STATUS)) {
+                    self.write(w, id, e, &prop, &value, replay.is_none())?;
                 }
             }
-            Rule::Assistant => self.set_target(h, Target::Assistant),
-            Rule::Element(e) => self.insert_element(w, h, e, live)?,
-            Rule::Ext => self.insert_ext(w, h)?,
-        }
-        self.node(h)?.kids.clone().into_iter().try_for_each(|kid| self.reconcile(w, kid))
-    }
-
-    fn insert_element(&mut self, w: &DomWriter, h: Handle, e: Element, live: bool) -> Result<()> {
-        let parent = self.node(h)?.parent.ok_or_else(|| bad("an element without a parent"))?;
-        let (app_parent, parent_kind) = self.app_parent_of(parent)?;
-        if let Some(bound) = self.bind_pending(w, h, e, app_parent)? {
-            self.set_target(h, Target::Node(bound, Some(e)));
+            self.node_mut(h)?.target = Target::Node(id, Some(e));
             return Ok(());
         }
         let node = self.node(h)?;
         let mut attrs = fixed_attrs(e, &node.tag);
-        if e == E::Todo && parent_kind == Some(K::Session) {
+        if e == E::Todo && app.kind == Some(K::Session) {
             attrs.insert(attr::ORIGIN.to_owned(), "harness".into());
         }
-        if matches!(e, E::Turn | E::Call | E::Job | E::Subagent) && !self.replaying {
+        if matches!(e, E::Turn | E::Call | E::Job | E::Subagent) && replay.is_none() {
             attrs.insert(attr::STARTED.to_owned(), Value::Int(w.now()));
         }
         if e == E::Block {
-            let assistant = self.node(parent)?;
+            let assistant = self.node(node.parent.ok_or_else(|| bad("a block without a parent"))?)?;
             for (prop, name) in [("model", attr::MODEL), ("provider", "x-provider"), ("route", "x-route")] {
                 attrs.extend(assistant.prop(prop).and_then(to_value).map(|v| (name.to_owned(), v)));
             }
-            if !live && !self.seed.contains_key(&(h, "text".to_owned())) {
+            if !insert && replay.is_none_or(|streams| !streams.contains_key(&(h, "text"))) {
                 attrs.insert(attr::STATUS.to_owned(), assistant.prop("stop-reason").and_then(Json::as_str).map_or("done", stop_status).into());
             }
         }
@@ -494,83 +476,60 @@ impl Omp2Mapper {
                 (name, Some(v)) if name != TEXT => { attrs.insert(name, v); }
                 _ => {}
             }
-            if dest(e, prop) == Some(TEXT) && let Some(seeded) = self.seed.get(&(h, prop.clone())) {
-                text.clone_from(seeded);
+            if dest(e, prop) == Some(TEXT) && let Some(&seeded) = replay.and_then(|streams| streams.get(&(h, prop.as_str()))) {
+                seeded.clone_into(&mut text);
             }
         }
         attrs.insert(HANDLE_ATTR.to_owned(), Value::from(h.0));
-        if omgui_core::schema::validate_insert(parent_kind, e.kind(), attrs.iter().map(|(k, v)| (k.as_str(), v))).is_err() {
-            return self.insert_ext(w, h);
+        if omgui_core::schema::validate_insert(app.kind, e.kind(), attrs.iter().map(|(k, v)| (k.as_str(), v))).is_err() {
+            return self.insert_ext(w, h, app, replay);
         }
-        let status = attrs.get(attr::STATUS).and_then(Value::as_str).map(str::to_owned);
+        let status = attrs.get(attr::STATUS).and_then(Value::as_str);
+        let open = matches!((e, status), (E::Block, Some("streaming")) | (E::Call, Some("pending" | "running")));
         let call_id = attrs.get(attr::CALL_ID).and_then(Value::as_str).map(str::to_owned);
-        let id = w.commit(Draft::Insert { parent: app_parent, index: self.app_index(h), kind: e.kind(), attrs, text })?;
-        self.bind(h, id, app_parent);
-        self.set_target(h, Target::Node(id, Some(e)));
-        match (e, status.as_deref()) {
-            (E::Turn, _) => self.turn_seen(id),
-            (E::Block, Some("streaming")) | (E::Call, Some("pending" | "running")) => { self.open.insert(id, e == E::Call); }
-            _ => {}
+        let id = w.commit(Draft::Insert { parent: app.id, index: self.app_index(app.origin, h, replay), kind: e.kind(), attrs, text })?;
+        self.bind(h, id, app.id);
+        self.node_mut(h)?.target = Target::Node(id, Some(e));
+        if e == E::Turn {
+            self.turn_seen(id);
+        } else if open {
+            self.open.insert(id, e == E::Call);
         }
         self.calls.extend(call_id.filter(|_| e == E::Call).map(|c| (c, id)));
         Ok(())
     }
 
-    fn bind_pending(&mut self, w: &DomWriter, h: Handle, e: Element, app_parent: NodeId) -> Result<Option<NodeId>> {
-        let id = match (e, self.pending) {
-            (E::Turn, Some((turn, _))) if app_parent == self.ledger.session => turn,
-            (E::User, Some((turn, Some(user)))) if app_parent == turn => {
-                self.pending = Some((turn, None));
-                user
-            }
-            _ => return Ok(None),
-        };
-        if self.back.contains_key(&id) {
-            return Ok(None);
-        }
-        self.bind(h, id, app_parent);
-        w.set(id, HANDLE_ATTR, Value::from(h.0))?;
-        for (prop, value) in self.node(h)?.props.clone() {
-            if !matches!(dest(e, &prop), Some(TEXT | attr::BY | attr::STATUS)) {
-                self.write(w, id, e, &prop, &value)?;
-            }
-        }
-        Ok(Some(id))
-    }
-
-    fn insert_ext(&mut self, w: &DomWriter, h: Handle) -> Result<()> {
+    fn insert_ext(&mut self, w: &DomWriter, h: Handle, app: AppParent, replay: Replay<'_>) -> Result<()> {
         let node = self.node(h)?;
-        let (app_parent, _) = self.app_parent_of(node.parent.ok_or_else(|| bad("an element without a parent"))?)?;
         let mut attrs = Attrs::from([(attr::HARNESS.to_owned(), Value::from(HARNESS)), (attr::TYPE.to_owned(), Value::from(node.tag.name.as_str())), (HANDLE_ATTR.to_owned(), Value::from(h.0))]);
         attrs.extend(node.props.iter().filter_map(|(prop, v)| Some((x(prop), to_value(v)?))));
         let text = node.content.clone().unwrap_or_default();
-        let id = w.commit(Draft::Insert { parent: app_parent, index: self.app_index(h), kind: K::Ext, attrs, text })?;
-        self.bind(h, id, app_parent);
-        self.set_target(h, Target::Node(id, None));
+        let id = w.commit(Draft::Insert { parent: app.id, index: self.app_index(app.origin, h, replay), kind: K::Ext, attrs, text })?;
+        self.bind(h, id, app.id);
+        self.node_mut(h)?.target = Target::Node(id, None);
         Ok(())
     }
 
-    fn write(&mut self, w: &DomWriter, id: NodeId, e: Element, prop: &str, v: &Json) -> Result<()> {
+    fn write(&mut self, w: &DomWriter, id: NodeId, e: Element, prop: &str, v: &Json, live: bool) -> Result<()> {
         let (mut name, mut value) = element_write(e, prop, v);
         if omgui_core::schema::validate_set(e.kind(), &name, value.as_ref()).is_err() {
             (name, value) = (x(prop), to_value(v));
         }
-        w.commit(Draft::Set { node: id, name: name.clone(), value: value.clone() })?;
-        let status = match value { Some(Value::Str(status)) if name == attr::STATUS => status, _ => return Ok(()) };
-        let terminal = matches!(status.as_str(), "done" | "error" | "cancelled");
-        let replaying = self.replaying;
-        let stamp = |w: &DomWriter| if replaying { Ok(()) } else { w.set(id, attr::ENDED, w.now()) };
-        match e {
-            E::Call if terminal => {
-                self.open.remove(&id);
-                stamp(w)?;
-                if let Some(result) = self.result_of(id).filter(|_| status == "error") {
-                    w.set(result, attr::IS_ERROR, true)?;
-                }
-            }
-            E::Call => { self.open.insert(id, true); }
-            E::Job | E::Subagent if terminal => stamp(w)?,
-            _ => {}
+        let status = value.as_ref().and_then(Value::as_str).filter(|_| name == attr::STATUS);
+        let terminal = matches!(status, Some("done" | "error" | "cancelled"));
+        let failed = status == Some("error");
+        let call = e == E::Call && status.is_some();
+        w.commit(Draft::Set { node: id, name, value })?;
+        if call && terminal {
+            self.open.remove(&id);
+        } else if call {
+            self.open.insert(id, true);
+        }
+        if terminal && live && matches!(e, E::Call | E::Job | E::Subagent) {
+            w.set(id, attr::ENDED, w.now())?;
+        }
+        if call && failed && let Some(result) = self.result_of(id) {
+            w.set(result, attr::IS_ERROR, true)?;
         }
         Ok(())
     }
@@ -580,15 +539,15 @@ impl Omp2Mapper {
         self.kids(*h).iter().find_map(|k| match self.target(*k)? { Target::Node(id, Some(E::Result)) => Some(id), _ => None })
     }
 
-    fn on_set(&mut self, w: &DomWriter, h: Handle, prop: &str, value: &Json) -> Result<()> {
+    fn on_set(&mut self, w: &DomWriter, h: Handle, prop: &str, value: &Json, live: bool) -> Result<()> {
         let node = self.node(h)?;
         let (target, name) = match node.target {
             Target::Unset => return Err(unknown(h)),
             Target::Root if prop == "name" && matches!(value, Json::String(_) | Json::Null) => (self.ledger.session, attr::TITLE.to_owned()),
             Target::Root => (self.ledger.session, x(prop)),
-            Target::Flat => (self.app_parent_of(node.parent.ok_or_else(|| bad("a container without a parent"))?)?.0, x(&format!("{}-{prop}", node.tag.name))),
-            Target::Assistant => return self.assistant_set(w, h, prop, value),
-            Target::Node(id, Some(e)) => return self.write(w, id, e, prop, value),
+            Target::Flat(_) if node.tag.is("assistant") => return self.assistant_set(w, h, prop, value),
+            Target::Flat(parent) => (parent.id, x(&format!("{}-{prop}", node.tag.name))),
+            Target::Node(id, Some(e)) => return self.write(w, id, e, prop, value, live),
             Target::Node(id, None) => (id, x(prop)),
         };
         w.commit(Draft::Set { node: target, name, value: to_value(value) }).map(drop)
@@ -615,8 +574,7 @@ impl Omp2Mapper {
         match op {
             StreamOp::Open => {
                 let (h, prop) = bound.ok_or_else(|| bad("stream open without node and prop"))?;
-                let stream = self.stream_target(h, &prop, None)?;
-                self.streams.insert(sid, stream);
+                self.open_stream(sid, h, prop, None)?;
             }
             StreamOp::Append => match (self.streams.get_mut(&sid).ok_or_else(missing)?, text.ok_or_else(|| bad("stream append without text"))?) {
                 (Stream::Text(id), text) => w.append(*id, text)?,
@@ -632,14 +590,24 @@ impl Omp2Mapper {
         Ok(())
     }
 
-    fn stream_target(&self, h: Handle, prop: &str, text: Option<&str>) -> Result<Stream> {
+    fn open_stream(&mut self, sid: u32, h: Handle, prop: String, seed: Option<String>) -> Result<()> {
         let node = self.node(h)?;
-        Ok(match node.target {
-            Target::Node(id, Some(e)) if dest(e, prop) == Some(TEXT) => Stream::Text(id),
-            Target::Node(..) => Stream::Prop(h, prop.to_owned(), text.or_else(|| node.prop(prop).and_then(Json::as_str)).unwrap_or_default().to_owned()),
+        let stream = match node.target {
+            Target::Node(id, Some(e)) if dest(e, &prop) == Some(TEXT) => {
+                if seed.is_some() && e == E::Block {
+                    self.open.insert(id, false);
+                }
+                Stream::Text(id)
+            }
+            Target::Node(..) => {
+                let text = seed.unwrap_or_else(|| node.prop(&prop).and_then(Json::as_str).unwrap_or_default().to_owned());
+                Stream::Prop(h, prop, text)
+            }
             Target::Unset => return Err(unknown(h)),
-            Target::Root | Target::Flat | Target::Assistant => Stream::Ignored,
-        })
+            Target::Root | Target::Flat(_) => Stream::Ignored,
+        };
+        self.streams.insert(sid, stream);
+        Ok(())
     }
 
     fn reset(&mut self, w: &DomWriter, snapshot: Snapshot) -> Result<()> {
@@ -648,58 +616,44 @@ impl Omp2Mapper {
         if !self.tree.contains_key(&ROOT) {
             return Err(bad("a snapshot without the session root"));
         }
-        self.seed = snapshot.streams.iter().map(|s| ((s.node, s.prop.0.clone()), s.text.clone())).collect();
         self.streams.clear();
         self.open.retain(|_, is_call| *is_call);
         let stale: HashSet<NodeId> = self.ids.iter().filter(|(h, _)| !self.tree.contains_key(h)).map(|(_, id)| *id).collect();
-        for id in stale.iter().filter(|id| !self.back.get(id).is_some_and(|(_, parent)| self.under(*parent, &stale))) {
-            w.remove(*id)?;
-        }
-        let gone: HashSet<NodeId> = self.back.keys().copied().filter(|id| self.under(*id, &stale)).collect();
-        for (h, _) in gone.iter().filter_map(|id| self.back.remove(id)) {
-            self.ids.remove(&h);
-        }
-        self.forget(&gone);
-        self.replaying = true;
-        let reconciled = self.reconcile(w, ROOT);
-        self.replaying = false;
-        reconciled?;
-        for stream in &snapshot.streams {
-            let target = self.stream_target(stream.node, &stream.prop.0, Some(&stream.text))?;
-            if let Stream::Text(id) = target && matches!(self.target(stream.node), Some(Target::Node(_, Some(E::Block)))) {
-                self.open.insert(id, false);
+        if !stale.is_empty() {
+            for id in stale.iter().filter(|id| !self.back.get(id).is_some_and(|(_, parent)| self.under(*parent, &stale))) {
+                w.remove(*id)?;
             }
-            self.streams.insert(stream.sid, target);
+            let gone: HashSet<NodeId> = self.back.keys().copied().filter(|id| self.under(*id, &stale)).collect();
+            for (h, _) in gone.iter().filter_map(|id| self.back.remove(id)) {
+                self.ids.remove(&h);
+            }
+            self.forget(&gone);
         }
-        self.seed.clear();
-        Ok(())
+        let streams = snapshot.streams.iter().map(|s| ((s.node, s.prop.0.as_str()), s.text.as_str())).collect();
+        self.materialize(w, ROOT, Visit::Reconcile, Some(&streams))?;
+        snapshot.streams.into_iter().try_for_each(|s| self.open_stream(s.sid, s.node, s.prop.0, Some(s.text)))
     }
 
-    fn reconcile(&mut self, w: &DomWriter, h: Handle) -> Result<()> {
-        let target = match self.ids.get(&h).copied() {
-            None if h != ROOT => return self.materialize(w, h, false),
-            None => Target::Root,
-            Some(id) => match self.rule_of(h)? { Rule::Element(e) => Target::Node(id, Some(e)), Rule::Assistant => Target::Assistant, _ => Target::Node(id, None) },
-        };
-        self.set_target(h, target);
-        let node = self.node(h)?;
-        let (props, kids) = (node.props.clone(), node.kids.clone());
+    fn restore(&mut self, w: &DomWriter, h: Handle, replay: Replay<'_>, target: Target) -> Result<()> {
+        let node = self.node_mut(h)?;
+        node.target = target;
+        let props = node.props.clone();
         for (prop, value) in &props {
-            self.on_set(w, h, prop, value)?;
+            self.on_set(w, h, prop, value, replay.is_none())?;
         }
         if let Target::Node(id, Some(e)) = target {
             if e == E::Turn {
                 self.turn_seen(id);
             }
-            for (prop, value) in &props {
-                match (dest(e, prop), self.seed.get(&(h, prop.clone())), value.as_str()) {
-                    (Some(TEXT), Some(text), _) => w.set_text(id, text.clone())?,
-                    (Some(attr::CALL_ID), _, Some(call_id)) => { self.calls.insert(call_id.to_owned(), id); }
+            for (prop, value) in props {
+                match (dest(e, &prop), replay.and_then(|streams| streams.get(&(h, prop.as_str()))), value) {
+                    (Some(TEXT), Some(&text), _) => w.set_text(id, text)?,
+                    (Some(attr::CALL_ID), _, Json::String(call_id)) => { self.calls.insert(call_id, id); }
                     _ => {}
                 }
             }
         }
-        kids.into_iter().try_for_each(|kid| self.reconcile(w, kid))
+        Ok(())
     }
 
     pub fn input(&mut self, w: &DomWriter, input: Input) -> Result<()> {
@@ -734,6 +688,9 @@ impl Omp2Mapper {
         Ok(reply)
     }
 }
+
+#[derive(PartialEq)]
+enum Visit { Insert, Move, Reconcile }
 
 #[cfg(test)]
 #[path = "mapper_tests.rs"]
