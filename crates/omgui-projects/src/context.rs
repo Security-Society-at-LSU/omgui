@@ -1,7 +1,7 @@
-use crate::digest::{Digest, digest_of};
+use crate::digest::digest_of;
 use crate::sessions::{LiveSessions, is_excluded};
 use crate::settings::FileSettingsStore;
-use crate::model::ProjectSettings;
+use crate::model::{DigestContent, DigestState, ProjectSettings};
 use omgui_util_api::error::Result;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,23 +13,24 @@ const CONTEXT_BUDGET: usize = 4_000;
 pub(crate) struct Candidate {
     pub session: String,
     pub title: Option<String>,
-    pub digest: Digest,
+    pub digest: DigestContent,
+    pub state: DigestState,
     pub last_active: i64,
 }
 
 impl Candidate {
     fn fields(&self) -> impl Iterator<Item = &str> {
-        let d = &self.digest.content;
+        let d = &self.digest;
         let files = d.files.iter().flat_map(|f| [f.path.as_str(), f.note.as_str()]);
         let lists = d.decisions.iter().chain(&d.open_items).map(String::as_str);
         self.title.as_deref().into_iter().chain([d.summary.as_str()]).chain(lists).chain(files)
     }
 
     fn section(&self) -> String {
-        let d = &self.digest.content;
+        let d = &self.digest;
         let title = self.title.as_deref().unwrap_or("Untitled session");
         let mut out = format!("\n### {title} (session `{}`)\n\n", self.session);
-        if self.digest.stale {
+        if self.state == DigestState::Stale {
             out.push_str("_This digest may be out of date._\n\n");
         }
         let _ = writeln!(out, "{}", d.summary.trim());
@@ -59,7 +60,7 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     words.map(str::to_lowercase).filter(|w| !STOP.contains(&w.as_str()))
 }
 
-fn bm25(ranked: &mut [(f64, Candidate)], query: &str) {
+fn bm25(ranked: &mut [(f64, &Candidate)], query: &str) {
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
     let mut terms: BTreeMap<_, Vec<(usize, usize)>> = words(query).map(|word| (word, Vec::new())).collect();
@@ -89,8 +90,8 @@ fn bm25(ranked: &mut [(f64, Candidate)], query: &str) {
     if best > 0.0 { for (score, _) in ranked { *score /= best; } }
 }
 
-pub(crate) fn rank_and_pack(candidates: Vec<Candidate>, query: &str, now: i64, mut budget: usize) -> impl Iterator<Item = (String, String)> {
-    let mut ranked: Vec<_> = candidates.into_iter().map(|c| (0.0, c)).collect();
+pub(crate) fn rank_and_pack<'a>(candidates: &'a [Candidate], query: &str, now: i64, mut budget: usize) -> impl Iterator<Item = (&'a str, String)> {
+    let mut ranked: Vec<_> = candidates.iter().map(|c| (0.0, c)).collect();
     bm25(&mut ranked, query);
     for (score, c) in &mut ranked {
         let recency = 0.5f64.powf(now.saturating_sub(c.last_active).max(0) as f64 / HALF_LIFE_MS);
@@ -100,7 +101,7 @@ pub(crate) fn rank_and_pack(candidates: Vec<Candidate>, query: &str, now: i64, m
     ranked.into_iter().filter_map(move |(_, c)| {
         let section = c.section();
         budget = budget.checked_sub(section.len().div_ceil(4))?;
-        Some((c.session, section))
+        Some((c.session.as_str(), section))
     })
 }
 
@@ -113,13 +114,13 @@ pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, proje
     let notes = if notes.is_some() && !store.load(project)?.notes_in_context { None } else { notes };
     let mut candidates = Vec::new();
     sessions.library.visit_project(project, &mut |info, dom| {
-        if session != Some(&info.id) && !is_excluded(dom) && let Some(digest) = digest_of(dom) {
-            candidates.push(Candidate { session: info.id.clone(), title: omgui_core_api::session::title(dom), digest, last_active: info.last_active });
+        if session != Some(&info.id) && !is_excluded(dom) && let Some((digest, state)) = digest_of(dom) {
+            candidates.push(Candidate { session: info.id.clone(), title: omgui_core_api::session::title(dom), digest, state, last_active: info.last_active });
         }
     })?;
     let mut out = render_header(project, &settings, notes.as_deref());
     let budget = CONTEXT_BUDGET.saturating_sub((out.len() + DIGEST_HEADER.len()).div_ceil(4));
-    let mut digests = rank_and_pack(candidates, query, omgui_util_api::time::now_ms(), budget).peekable();
+    let mut digests = rank_and_pack(&candidates, query, omgui_util_api::time::now_ms(), budget).peekable();
     if digests.peek().is_some() {
         out.push_str(DIGEST_HEADER);
         out.extend(digests.map(|(_, section)| section));

@@ -1,5 +1,5 @@
 use crate::context::{Candidate, rank_and_pack};
-use crate::digest::{Digest, build_prompt, digest_of, digest_state, parse_answer};
+use crate::digest::{build_prompt, digest_of, digest_node, parse_answer};
 use crate::*;
 use omgui_bus::{Authorize, JournalOptions, SessionId, SessionWriter, Store};
 use omgui_bus_api::NodeKey;
@@ -231,14 +231,14 @@ async fn tools_search_and_read_the_callers_project() {
 }
 
 fn candidate(session: &str, summary: &str, last_active: i64) -> Candidate {
-    let content = DigestContent { summary: summary.to_owned(), ..Default::default() };
-    Candidate { session: session.into(), title: None, digest: Digest { content, stale: false }, last_active }
+    let digest = DigestContent { summary: summary.to_owned(), ..Default::default() };
+    Candidate { session: session.into(), title: None, digest, state: DigestState::Fresh, last_active }
 }
 
 #[test]
 fn ranking_mixes_relevance_and_recency_within_the_budget() {
     let day = 24 * 3600 * 1000;
-    let order = |pool: Vec<Candidate>, query: &str, now: i64, budget: usize| rank_and_pack(pool, query, now, budget).map(|(s, _)| s).collect::<Vec<_>>();
+    let order = |pool: Vec<Candidate>, query: &str, now: i64, budget: usize| rank_and_pack(&pool, query, now, budget).map(|(s, _)| s.to_owned()).collect::<Vec<_>>();
     let pool = || vec![candidate("old", "Configured the iroh relay and iroh endpoint", 0), candidate("new", "Styled buttons", 10 * day)];
     assert_eq!(order(pool(), "iroh", 10 * day, 10_000), ["old", "new"]);
     assert_eq!(order(pool(), "", 10 * day, 10_000), ["new", "old"]);
@@ -254,7 +254,7 @@ async fn digests_rebuild_once_per_burst_and_failures_flag_them_stale() {
     let mut env = env();
     let s = open(&env, "s", Some("omgui"), "/w", 1);
     let dom = || s.with_dom(Dom::clone);
-    assert_eq!(digest_state(&dom()), DigestState::Missing);
+    assert_eq!(digest_node(&dom()).1, DigestState::Missing);
     env.service.notify("s");
     assert_eq!(env.outcomes.recv().await, Some(RebuildOutcome::Skipped { session: "s".into() }));
 
@@ -263,17 +263,18 @@ async fn digests_rebuild_once_per_burst_and_failures_flag_them_stale() {
     env.service.save_settings("omgui", model("fast")).unwrap();
     (0..3).for_each(|_| assert!(env.service.notify("s")));
     assert!(matches!(env.outcomes.recv().await, Some(RebuildOutcome::Rebuilt { .. })));
-    let digest = digest_of(&dom()).unwrap();
-    assert_eq!((digest.content.summary.as_str(), digest.content.pointers), ("digest 1", vec![t1]));
+    let (digest, state) = digest_of(&dom()).unwrap();
+    assert_eq!(state, DigestState::Fresh);
+    assert_eq!((digest.summary.as_str(), digest.pointers), ("digest 1", vec![t1]));
     assert_eq!(env.service.overview("omgui").unwrap().sessions[0].digest_model.as_deref(), Some("fast"));
-    assert_eq!(digest_state(&dom()), DigestState::Fresh);
+    assert_eq!(digest_node(&dom()).1, DigestState::Fresh);
 
     turn(&s, "More", "Sure.", 3);
-    assert_eq!(digest_state(&dom()), DigestState::Stale);
+    assert_eq!(digest_node(&dom()).1, DigestState::Stale);
     env.service.save_settings("omgui", model("broken")).unwrap();
     env.service.notify("s");
     assert!(matches!(env.outcomes.recv().await, Some(RebuildOutcome::Failed { .. })));
-    assert_eq!((digest_of(&dom()).unwrap().content.summary.as_str(), digest_state(&dom())), ("digest 1", DigestState::Stale));
+    assert_eq!((digest_of(&dom()).unwrap().0.summary.as_str(), digest_node(&dom()).1), ("digest 1", DigestState::Stale));
 
     assert!(env.service.set_excluded("s", true).unwrap());
     env.service.notify("s");
@@ -498,7 +499,7 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
         assert_eq!(root.str_attr(attr::PROJECT), Some(to));
     }
     let dom = reopened.load("live").unwrap();
-    assert_eq!(digest_of(&dom).unwrap().content.summary, "a saved digest");
+    assert_eq!(digest_of(&dom).unwrap().0.summary, "a saved digest");
     assert_eq!(dom.children_of_kind(user_turn, K::Message).map(|node| node.text.as_str()).collect::<Vec<_>>(), ["question", "answer"]);
 }
 

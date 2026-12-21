@@ -15,21 +15,17 @@ use tokio::time::Instant;
 
 const OWN_PATCHES: &str = "x-own_patches";
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Digest {
-    pub content: DigestContent,
-    pub stale: bool,
-}
-
-pub(crate) fn digest_node(dom: &Dom) -> Option<(&Node, DigestState)> {
-    let node = dom.root()?.children.iter().rev().filter_map(|id| dom.get(*id)).find(|n| n.kind == K::Digest)?;
+pub(crate) fn digest_node(dom: &Dom) -> (Option<&Node>, DigestState) {
+    let latest = dom.root().and_then(|root| root.children.iter().rev().filter_map(|id| dom.get(*id)).find(|n| n.kind == K::Digest));
+    let Some(node) = latest else { return (None, DigestState::Missing) };
     let uint = |name| node.int_attr(name).unwrap_or(0).max(0) as u64;
     let stale = node.bool_attr(attr::STALE) == Some(true) || dom.seq() > uint(attr::SOURCE_SEQ).saturating_add(uint(OWN_PATCHES));
-    Some((node, if stale { DigestState::Stale } else { DigestState::Fresh }))
+    (Some(node), if stale { DigestState::Stale } else { DigestState::Fresh })
 }
 
-pub(crate) fn digest_of(dom: &Dom) -> Option<Digest> {
-    let (node, state) = digest_node(dom)?;
+pub(crate) fn digest_of(dom: &Dom) -> Option<(DigestContent, DigestState)> {
+    let (node, state) = digest_node(dom);
+    let node = node?;
     let list = |name: &str| node.attr(name).into_iter().flat_map(Value::str_items);
     let pointers = node.attr(attr::POINTERS).and_then(Value::as_list).unwrap_or_default();
     let content = DigestContent {
@@ -39,11 +35,7 @@ pub(crate) fn digest_of(dom: &Dom) -> Option<Digest> {
         open_items: list(attr::OPEN_ITEMS).map(str::to_owned).collect(),
         pointers: pointers.iter().filter_map(Value::as_int).map(|id| NodeId(id.max(0) as u64)).collect(),
     };
-    Some(Digest { content, stale: state == DigestState::Stale })
-}
-
-pub(crate) fn digest_state(dom: &Dom) -> DigestState {
-    digest_node(dom).map_or(DigestState::Missing, |(_, state)| state)
+    Some((content, state))
 }
 
 pub(crate) fn write_drafts(dom: &Dom, content: DigestContent, model: Option<&str>, created: i64) -> Vec<Draft> {
@@ -91,18 +83,15 @@ pub(crate) fn build_prompt(dom: &Dom) -> Result<(String, Vec<NodeId>)> {
     if let Some(compaction) = dom.children_of_kind(root.id, K::Compaction).filter(|c| c.str_attr(attr::STATUS).is_none_or(|s| s == JobStatus::Done.as_str()) && !c.text.is_empty()).last() {
         let _ = writeln!(text, "\n## Earlier summary\n{}", clip_marked(&compaction.text, MESSAGE_CHARS));
     }
-    let mut sections: Vec<String> = Vec::new();
-    let mut used = 0;
+    let mut remaining = MAX_CHARS;
+    let mut sections = Vec::new();
     for (i, &turn) in turns.iter().enumerate().rev() {
         let section = render_turn(dom, turn, i + 1, turns.len() - i <= FULL_TURNS);
-        let room = MAX_CHARS.saturating_sub(used);
-        if section.len() > room {
-            if sections.is_empty() {
-                sections.push(clip_marked(&section, room));
-            }
+        let Some(room) = remaining.checked_sub(section.len()) else {
+            if sections.is_empty() { sections.push(clip_marked(&section, remaining)); }
             break;
-        }
-        used += section.len();
+        };
+        remaining = room;
         sections.push(section);
     }
     text.push_str("\n## Turns\n");
@@ -206,7 +195,7 @@ pub(crate) fn parse_answer(text: &str, labels: &[NodeId]) -> Result<DigestConten
         return Err(bad("empty summary"));
     }
     let lines = |items: Vec<String>| items.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(answer.files.len());
     for file in answer.files {
         let path = file.path.trim();
         if path.is_empty() {
@@ -267,13 +256,15 @@ pub(crate) fn spawn_rebuilds(
 }
 
 async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarizers: &Summarizers, session: String) -> RebuildOutcome {
-    let (s, id) = (sessions.clone(), session.clone());
-    let dom = match blocking(move || s.get(&id)).await {
+    let id = session.clone();
+    let dom = match blocking(sessions.clone(), move |s| s.get(&id)).await {
         Ok(dom) => dom,
         Err(e) => return RebuildOutcome::Failed { session, error: e.to_string() },
     };
     let has_turns = dom.root().is_some_and(|root| dom.children_of_kind(root.id, K::Turn).next().is_some());
-    if is_excluded(&dom) || !has_turns || digest_state(&dom) == DigestState::Fresh {
+    if is_excluded(&dom) || !has_turns { return RebuildOutcome::Skipped { session }; }
+    let (previous, state) = digest_node(&dom);
+    if state == DigestState::Fresh {
         return RebuildOutcome::Skipped { session };
     }
     let rebuilt = async {
@@ -291,7 +282,7 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         Ok(source_seq) => RebuildOutcome::Rebuilt { session, source_seq },
         Err(error) => {
             let mut error = error.to_string();
-            let stale = digest_node(&dom).filter(|(node, _)| node.bool_attr(attr::STALE) != Some(true)).map(|(node, _)| Draft::set(node.id, attr::STALE, true));
+            let stale = previous.filter(|node| node.bool_attr(attr::STALE) != Some(true)).map(|node| Draft::set(node.id, attr::STALE, true));
             if let Some(Err(e)) = stale.map(|draft| sessions.library.commit(&session, draft)) {
                 error = format!("{error}; flagging the old digest stale failed: {e}");
             }

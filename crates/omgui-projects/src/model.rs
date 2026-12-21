@@ -11,18 +11,17 @@ pub struct PinnedFile {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectSettings {
-    #[serde(default)]
     pub instructions: String,
-    #[serde(default)]
     pub pinned: Vec<PinnedFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
-    #[serde(default, rename = "ideas_in_context", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(rename = "ideas_in_context", skip_serializing_if = "std::ops::Not::not")]
     pub notes_in_context: bool,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub jam: serde_json::Map<String, serde_json::Value>,
 }
 

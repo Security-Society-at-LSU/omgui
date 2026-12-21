@@ -38,41 +38,22 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     (temp, base)
 }
 
-struct BlockedWriter {
-    pipe: PathBuf,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl BlockedWriter {
-    fn start(pipe: &Path) -> Self {
-        let path = pipe.to_owned();
-        let thread = thread::spawn(move || {
-            if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
-                let _ = file.write_all(b"x");
-            }
-        });
-        thread::sleep(Duration::from_millis(50));
-        Self { pipe: pipe.to_owned(), thread: Some(thread) }
-    }
-
-    fn still_blocked(mut self) -> bool {
-        self.release() == Some(true)
-    }
-
-    fn release(&mut self) -> Option<bool> {
-        let thread = self.thread.take()?;
-        let nonblocking = OFlags::NONBLOCK.bits() as i32;
-        let mut reader = OpenOptions::new().read(true).custom_flags(nonblocking).open(&self.pipe).ok()?;
-        thread.join().ok()?;
+fn blocked_writer(pipe: PathBuf) -> impl FnOnce() -> bool {
+    let path = pipe.clone();
+    let writer = thread::spawn(move || {
+        if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+            let _ = file.write_all(b"x");
+        }
+    });
+    thread::sleep(Duration::from_millis(50));
+    let release = |(pipe, writer): (PathBuf, thread::JoinHandle<()>)| {
+        let mut reader = OpenOptions::new().read(true).custom_flags(OFlags::NONBLOCK.bits() as i32).open(pipe).ok()?;
+        writer.join().ok()?;
         let mut byte = [0];
         Some(matches!(reader.read(&mut byte), Ok(1)) && byte == *b"x")
-    }
-}
-
-impl Drop for BlockedWriter {
-    fn drop(&mut self) {
-        self.release();
-    }
+    };
+    let pending = scopeguard::guard((pipe, writer), move |pair| { let _ = release(pair); });
+    move || release(scopeguard::ScopeGuard::into_inner(pending)) == Some(true)
 }
 
 #[test]
@@ -80,7 +61,7 @@ fn the_helper_lists_previews_and_searches_inside_the_project_only() {
     let (_temp, base) = fixture();
     let root = base.join("project");
     let root = root.to_str().unwrap();
-    let writer = BlockedWriter::start(&base.join("project/pipe"));
+    let still_blocked = blocked_writer(base.join("project/pipe"));
     let inspect = |segments: &[&str], read: bool| {
         helper(&json!({"op": "inspect", "root": root, "segments": segments, "read": read}))
     };
@@ -96,7 +77,7 @@ fn the_helper_lists_previews_and_searches_inside_the_project_only() {
     let (ok, found) = helper(&json!({"op": "search", "root": root, "query": "f.txt"}));
     assert!(ok);
     assert_eq!(serde_json::from_str::<Value>(&found).unwrap()["paths"], json!(["docs/f.txt"]));
-    assert!(writer.still_blocked(), "a lookup released the FIFO's writer");
+    assert!(still_blocked(), "a lookup released the FIFO's writer");
 
     assert_eq!(helper(&json!({"op": "inspect", "root": "/tmp", "segments": [], "read": false})),
         (true, r#"{"status":"unavailable"}"#.to_owned()));
@@ -107,7 +88,7 @@ fn the_helper_lists_previews_and_searches_inside_the_project_only() {
 fn the_kernel_refuses_what_the_confined_helper_must_never_open() {
     let (_temp, base) = fixture();
     let pipe = base.join("project/pipe");
-    let writer = BlockedWriter::start(&pipe);
+    let still_blocked = blocked_writer(pipe);
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "confined_child", "--nocapture", "--ignored"])
         .env(CHILD_ENV, &base)
@@ -125,7 +106,7 @@ fn the_kernel_refuses_what_the_confined_helper_must_never_open() {
         ("regular file", "ok"),
         ("symlink to outside", "EPERM"),
     ]));
-    assert!(writer.still_blocked(), "opening the FIFO released its writer");
+    assert!(still_blocked(), "opening the FIFO released its writer");
 }
 
 #[test]

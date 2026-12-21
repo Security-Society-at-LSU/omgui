@@ -16,8 +16,8 @@ pub(crate) fn not_found(session: &str) -> Error {
     omgui_util_api::error::err(Errc::NotFound, format!("session {session} not found"))
 }
 
-pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(omgui_task::join_error)?
+pub(crate) async fn blocking<S: Send + 'static, T: Send + 'static>(source: S, work: impl FnOnce(&S) -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(move || work(&source)).await.map_err(omgui_task::join_error)?
 }
 
 #[derive(Clone)]
@@ -31,8 +31,7 @@ impl LiveSessions {
     }
 
     pub async fn native_sessions(&self, harness: &'static str) -> Result<HashMap<String, String>> {
-        let library = Arc::clone(&self.library);
-        blocking(move || library.native_sessions(harness)).await
+        blocking(self.clone(), move |s| s.library.native_sessions(harness)).await
     }
 
     pub(crate) fn load(&self, session: &str) -> Result<Option<Arc<Dom>>> {

@@ -18,19 +18,13 @@ const BEFORE: usize = 60;
 const AFTER: usize = 120;
 
 pub(crate) fn tools(sessions: LiveSessions) -> Vec<ToolSpec> {
-    let s = sessions.clone();
-    let run_search = move |ctx: CallCtx, args: SearchArgs| {
-        let s = s.clone();
-        blocking(move || search(&s, &ctx.session_id, args))
-    };
-    let run_read = move |ctx: CallCtx, args: ReadArgs| {
-        let s = sessions.clone();
-        blocking(move || read(&s, &ctx.session_id, args))
-    };
+    let reader = sessions.clone();
     vec![
         omgui_tools::typed(PROJECT_SEARCH, "Search the other sessions of this project by text or element type (decisions, calls, messages, todos, ...). \
-             Returns hits with session id, node id, a snippet and where the node sits. Read a hit with project_read.", run_search),
-        omgui_tools::typed(PROJECT_READ, "Read the full record behind a project_search hit or a digest pointer: the element and everything inside it, in pages.", run_read),
+             Returns hits with session id, node id, a snippet and where the node sits. Read a hit with project_read.",
+            move |ctx: CallCtx, args| blocking(sessions.clone(), move |s| search(s, &ctx.session_id, args))),
+        omgui_tools::typed(PROJECT_READ, "Read the full record behind a project_search hit or a digest pointer: the element and everything inside it, in pages.",
+            move |ctx: CallCtx, args| blocking(reader.clone(), move |s| read(s, &ctx.session_id, args))),
     ]
 }
 
@@ -108,9 +102,10 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
             || session_project(&dom) != Some(project.as_str()) || (!args.include_excluded && is_excluded(&dom)) { continue; }
         let mut title = None;
         for node in dom.iter() {
-            let Some(snippet) = matches(&args, kind, &needles, &dom, node) else { continue };
+            let visible = total >= skip && hits.len() < limit;
+            let Some(snippet) = matches(&args, kind, &needles, &dom, node, visible) else { continue };
             total += 1;
-            if total > skip && hits.len() < limit {
+            if visible {
                 let mut path: Vec<String> = dom.ancestors(node.id).map(label).collect();
                 path.reverse();
                 let path = path.join(" > ");
@@ -124,7 +119,7 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
     Ok(ToolOutput::text(json!({"total": total, "hits": hits, "next_cursor": next_cursor}).to_string()))
 }
 
-fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom: &Dom, node: &Node) -> Option<String> {
+fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom: &Dom, node: &Node, visible: bool) -> Option<String> {
     if kind.is_some_and(|k| k != node.kind) {
         return None;
     }
@@ -135,30 +130,30 @@ fn matches(args: &SearchArgs, kind: Option<ElementKind>, needles: &[String], dom
         if let Some(want) = want && !strings(value).any(|v| v.to_lowercase().contains(want)) {
             return None;
         }
-        let _ = write!(prefix, "{name}={} ", render_value(value));
+        if visible { let _ = write!(prefix, "{name}={} ", render_value(value)); }
     }
     if needles.is_empty() {
+        if !visible { return Some(prefix); }
         let text = shared_text(node.kind, &node.attrs, &node.text).trim();
         let shown = if text.is_empty() { node.str_attr(attr::TITLE).unwrap_or_default() } else { text };
         return Some(format!("{prefix}{}", one_line(clip(shown, BEFORE + AFTER))).trim_end().to_owned());
     }
     let scope = std::iter::once(node).chain(kind.into_iter().flat_map(|_| dom.descendants(node.id).skip(1)));
     let mut found = vec![false; needles.len()];
-    let mut snippet = None;
+    let mut missing = needles.len();
     for field in scope.flat_map(|n| std::iter::once(shared_text(n.kind, &n.attrs, &n.text)).chain(
         n.attrs.iter().filter(|(name, _)| is_shared_field(n.kind, name, true)).flat_map(|(_, value)| strings(value)))) {
         let lower: String = field.chars().flat_map(char::to_lowercase).collect();
         for (i, needle) in needles.iter().enumerate() {
-            if let Some(at) = lower.find(needle.as_str()) {
-                found[i] = true;
-                snippet.get_or_insert_with(|| {
-                    let back = |at| if field.is_ascii() { at } else { original_offset(field, at) };
-                    window(field, back(at), back(at + needle.len()))
-                });
+            if found[i] { continue; }
+            let Some(at) = lower.find(needle.as_str()) else { continue };
+            if visible && missing == needles.len() {
+                let back = |at| if field.is_ascii() { at } else { original_offset(field, at) };
+                prefix.push_str(&window(field, back(at), back(at + needle.len())));
             }
-        }
-        if found.iter().all(|f| *f) {
-            return Some(format!("{prefix}{}", snippet.unwrap_or_default()));
+            found[i] = true;
+            missing -= 1;
+            if missing == 0 { return Some(prefix); }
         }
     }
     None
@@ -226,22 +221,8 @@ fn read(sessions: &LiveSessions, caller: &str, args: ReadArgs) -> Result<ToolOut
 }
 
 pub fn transcript_page(dom: &Dom, node: NodeId, session: &str, tool: &str, offset: usize, max_bytes: Option<usize>) -> ToolOutput {
-    let rendered = render_subtree(dom, node);
-    let (range, next) = page(&rendered, offset, max_bytes.unwrap_or(0));
-    let (start, end) = (range.start, range.end);
-    let mut out = format!("session {session} node {node} (bytes {start}..{end} of {})\n{}", rendered.len(), &rendered[range]);
-    if let Some(next) = next {
-        out += &format!("\n[more: call {tool} with offset={next}]\n");
-    }
-    ToolOutput::text(out)
-}
-
-pub(crate) fn page_size(max: usize) -> usize {
-    if max == 0 { 8_000 } else { max.min(32_000) }
-}
-
-fn page(text: &str, offset: usize, max: usize) -> (std::ops::Range<usize>, Option<usize>) {
-    let max = page_size(max);
+    let text = render_subtree(dom, node);
+    let max = page_size(max_bytes.unwrap_or(0));
     let start = text.floor_char_boundary(offset);
     let mut end = text.floor_char_boundary(start.saturating_add(max));
     if end < text.len() {
@@ -252,7 +233,15 @@ fn page(text: &str, offset: usize, max: usize) -> (std::ops::Range<usize>, Optio
             end = text.ceil_char_boundary(start + 1);
         }
     }
-    (start..end, (end < text.len()).then_some(end))
+    let mut out = format!("session {session} node {node} (bytes {start}..{end} of {})\n{}", text.len(), &text[start..end]);
+    if end < text.len() {
+        let _ = writeln!(out, "\n[more: call {tool} with offset={end}]");
+    }
+    ToolOutput::text(out)
+}
+
+pub(crate) fn page_size(max: usize) -> usize {
+    if max == 0 { 8_000 } else { max.min(32_000) }
 }
 
 pub(crate) fn render_subtree(dom: &Dom, node: NodeId) -> String {

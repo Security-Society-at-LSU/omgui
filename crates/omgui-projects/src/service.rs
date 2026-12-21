@@ -4,7 +4,7 @@ use crate::sessions::{LiveSessions, blocking, is_excluded, not_found, session_pr
 use crate::settings::FileSettingsStore;
 use omgui_tools_api::ToolSpec;
 use omgui_core_api::{Dom, Draft, ElementKind, attr};
-use crate::model::{DigestState, Notes, ProjectOverview, ProjectSettings, SessionRow};
+use crate::model::{Notes, ProjectOverview, ProjectSettings, SessionRow};
 use omgui_core_api::projects::ProjectMember;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Context, Errc, Result, fail};
@@ -34,17 +34,14 @@ fn session_row(info: &ProjectMember, dom: &Dom) -> SessionRow {
     let harness = dom.root().and_then(|r| r.str_attr(attr::HARNESS)).map(str::to_owned);
     let turns = dom.children_of_kind(info.root, ElementKind::Turn).count();
     const MAX_SHOWN_DECISIONS: usize = 3;
-    let (digest_state, digest_model, digest_summary, digest_decisions) = match digest_node(dom) {
-        Some((node, state)) => {
-            let decisions = node.attr(attr::DECISIONS).into_iter().flat_map(|v| v.str_items())
-                .take(MAX_SHOWN_DECISIONS).map(str::to_owned).collect();
-            (state, node.str_attr(attr::MODEL).map(str::to_owned), Some(node.text.clone()), decisions)
-        }
-        None => (DigestState::Missing, None, None, Vec::new()),
-    };
+    let (digest, digest_state) = digest_node(dom);
+    let decisions = digest.and_then(|node| node.attr(attr::DECISIONS)).into_iter().flat_map(|v| v.str_items());
     SessionRow {
         id, title, harness, created, last_active, turns, excluded: is_excluded(dom),
-        digest_state, digest_model, digest_summary, digest_decisions,
+        digest_state,
+        digest_model: digest.and_then(|node| node.str_attr(attr::MODEL)).map(str::to_owned),
+        digest_summary: digest.map(|node| node.text.clone()),
+        digest_decisions: decisions.take(MAX_SHOWN_DECISIONS).map(str::to_owned).collect(),
     }
 }
 
@@ -133,8 +130,7 @@ impl ProjectService {
     }
 
     pub async fn run<T: Send + 'static>(&self, work: impl FnOnce(&Self) -> Result<T> + Send + 'static) -> Result<T> {
-        let this = self.clone();
-        blocking(move || work(&this)).await
+        blocking(self.clone(), work).await
     }
 
     pub fn notify(&self, session: &str) -> bool {
