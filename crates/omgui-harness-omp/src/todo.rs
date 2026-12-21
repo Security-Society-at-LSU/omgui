@@ -1,3 +1,4 @@
+use omgui_codec::ledger::{sync_attr, update_attr};
 use omgui_harness_api::OmpRewindTodo;
 use omgui_journal::todo::omp_root_todos;
 use omgui_core_api::writer::DomWriter;
@@ -91,19 +92,10 @@ impl CurrentTodos {
                     w.set(row.node, attr::ORIGIN, "harness")?;
                     row.canonical = true;
                 }
-                if row.text != text {
-                    w.set_text(row.node, text.as_str())?;
-                    row.text = text;
-                }
-                if row.state != Some(state) {
-                    w.set(row.node, attr::STATE, state)?;
-                    row.state = Some(state);
-                }
-                if row.phase != phase {
-                    match phase.as_deref() {
-                        Some(phase) => w.set(row.node, attr::PHASE, phase)?,
-                        None => w.clear(row.node, attr::PHASE)?,
-                    }
+                sync_attr(w, row.node, omgui_core_api::schema::TEXT, &mut row.text, text)?;
+                update_attr(w, row.node, attr::STATE, row.state, Some(state))?;
+                row.state = Some(state);
+                if update_attr(w, row.node, attr::PHASE, row.phase.as_deref(), phase.as_deref())? {
                     row.phase = phase;
                 }
             } else {

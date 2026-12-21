@@ -214,16 +214,10 @@ enum PromptTarget {
 }
 
 impl PromptTarget {
-    fn turn(self) -> NodeId {
+    fn position(self) -> (NodeId, u32) {
         match self {
-            Self::Start { turn, .. } | Self::Steer { turn, .. } | Self::LocalOutput(turn) => turn,
-        }
-    }
-
-    fn index(self) -> u32 {
-        match self {
-            Self::Steer { index, .. } => index,
-            _ => 0,
+            Self::Steer { turn, index } => (turn, index),
+            Self::Start { turn, .. } | Self::LocalOutput(turn) => (turn, 0),
         }
     }
 
@@ -534,7 +528,7 @@ impl Mapper {
         }
         if assistant {
             let anonymous = if id.is_none() { self.open.last_anonymous.take() } else { None };
-            if let Some(attrs) = usage(message)
+            if let Some(attrs) = usage(message, || message_model(message))
                 && let Some(target) = id.and_then(|id| self.open.last_block.get(id).copied()).or(anonymous).or(self.turn())
             {
                 self.insert(w, target, K::Usage, attrs, "")?;
@@ -1066,8 +1060,8 @@ impl Mapper {
         let target = pending.target(agent_invoked);
         if let Some(target) = target.filter(|target| target.invokes_agent()) {
             let PendingPrompt { id, prompt, .. } = pending;
-            let turn = target.turn();
-            self.journal_prompt(w, turn, &prompt, Some(target.index()))?;
+            let (turn, index) = target.position();
+            self.journal_prompt(w, turn, &prompt, Some(index))?;
             if let PromptTarget::Start { echoed, .. } = target && self.turn() == Some(turn) {
                 self.open.primary = Some(id);
                 self.open.echo = !echoed;
@@ -1091,7 +1085,7 @@ impl Mapper {
         if self.turn().is_some() || self.pending.is_some() || !self.queued.is_empty() { return None; }
         let mut primaries = self.delivered.values().filter(|target| matches!(target, PromptTarget::Start { .. }));
         let primary = *primaries.next()?;
-        if primaries.next().is_some() || self.turns.last() != Some(&primary.turn()) { return None; }
+        if primaries.next().is_some() || self.turns.last() != Some(&primary.position().0) { return None; }
         self.delivered.retain(|_, target| !matches!(target, PromptTarget::Start { .. }));
         Some(primary)
     }
@@ -1112,7 +1106,7 @@ impl Mapper {
         if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. }))
             && let Some(target) = pending.targets.pop_front()
         {
-            return Some(target.turn());
+            return Some(target.position().0);
         }
         if self.open.primary.is_none() { self.turn() } else { None }
     }
@@ -1140,14 +1134,15 @@ impl Mapper {
                 self.journal_prompt(w, turn, &prompt, None)?;
                 return self.prompt_error(w, Some(turn), error);
             };
-            self.journal_prompt(w, target.turn(), &prompt, Some(target.index()))?;
+            let (turn, index) = target.position();
+            self.journal_prompt(w, turn, &prompt, Some(index))?;
             target
         } else {
             let turn = self.turn();
             self.finish(w, status)?;
             return self.prompt_error(w, turn, error);
         };
-        let turn = target.turn();
+        let turn = target.position().0;
         if !matches!(target, PromptTarget::Steer { .. }) {
             if self.turn() == Some(turn) {
                 self.finish(w, status)?;
@@ -1458,10 +1453,10 @@ pub(crate) fn message_model(message: &Json) -> Option<String> {
     }
 }
 
-pub(crate) fn usage(message: &Json) -> Option<Vec<(&'static str, Value)>> {
+pub(crate) fn usage(message: &Json, model: impl FnOnce() -> Option<String>) -> Option<Vec<(&'static str, Value)>> {
     let usage = message.get("usage").filter(|usage| usage.is_object())?;
     let mut attrs = super::rpc::token_usage(usage, usage["totalTokens"].as_i64(), None);
-    attrs.extend(message_model(message).map(|model| (attr::MODEL, model.into())));
+    attrs.extend(model().map(|model| (attr::MODEL, model.into())));
     attrs.extend(message["api"].as_str().map(|api| (X_API, api.into())));
     Some(attrs)
 }

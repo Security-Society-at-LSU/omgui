@@ -119,7 +119,7 @@ pub(crate) fn import_str(text: &str, sink: &dyn PatchSink, node: &str) -> Result
         model_change(entry.str("type"), entry.str("role"), entry.str("model"))
     });
     attrs.extend(resume_selector(changes).map(|model| (attr::MODEL, model.into())));
-    attrs.extend([(X_ENTRY, header.raw.as_ref().into()), (X_LINE, header.line.into())]);
+    mark(&mut attrs, &header);
     let writer = DomWriter::new(sink).at(header.ts);
     let session = writer.insert(omgui_core_api::DOCUMENT, K::Session, attrs, "")?;
 
@@ -235,11 +235,8 @@ impl Importer<'_> {
         let session = self.session;
         self.writer = self.writer.at(entry.ts);
         let kind = entry.str("type").unwrap_or_default();
-        if kind == "custom" && entry.str("customType") == Some("tool_execution_start") {
-            self.tool_start(entry)?;
-        }
         match kind {
-            "message" => return self.message(entry),
+            "message" => self.message(entry)?,
             "compaction" => {
                 let mut attrs: Vec<(&str, Value)> = vec![(attr::COVERS, Value::List(self.turns.iter().map(|t| Value::from(*t)).collect()))];
                 attrs.extend(entry.json.get("tokensBefore").and_then(Json::as_i64).map(|tokens| (attr::TOKENS_BEFORE, tokens.into())));
@@ -247,16 +244,24 @@ impl Importer<'_> {
                 mark(&mut attrs, entry);
                 return self.writer.insert(session, K::Compaction, attrs, entry.str("summary").unwrap_or_default()).map(drop);
             }
-            "thinking_level_change" => entry.str("thinkingLevel").map(|level| self.writer.set(session, attr::EFFORT, level)),
-            "mode_change" => Some(self.writer.set(session, attr::MODE, if entry.str("mode") == Some("plan") { SessionMode::Plan } else { SessionMode::Normal })),
-            "title_change" => entry.str("title").map(|title| self.writer.set(session, attr::TITLE, title)),
-            _ => None,
+            _ => {
+                match kind {
+                    "thinking_level_change" => entry.str("thinkingLevel").map(|level| self.writer.set(session, attr::EFFORT, level)),
+                    "mode_change" => Some(self.writer.set(session, attr::MODE, if entry.str("mode") == Some("plan") { SessionMode::Plan } else { SessionMode::Normal })),
+                    "title_change" => entry.str("title").map(|title| self.writer.set(session, attr::TITLE, title)),
+                    "custom" if entry.str("customType") == Some("tool_execution_start") => Some(self.tool_start(entry)),
+                    _ => None,
+                }.transpose()?;
+                match entry.str("customType").filter(|_| kind == "custom") {
+                    Some(custom) => self.ext(entry, &format!("custom:{custom}"))?,
+                    None => self.ext(entry, kind)?,
+                }
+            }
         }
-        .transpose()?;
-        match entry.str("customType").filter(|_| kind == "custom") {
-            Some(custom) => self.ext(entry, &format!("custom:{custom}")),
-            None => self.ext(entry, kind),
+        if let Some(open) = &mut self.turn {
+            open.last_ts = entry.ts;
         }
+        Ok(())
     }
 
     fn message(&mut self, entry: &Line) -> Result<()> {
@@ -283,10 +288,11 @@ impl Importer<'_> {
 
     fn assistant(&mut self, entry: &Line, message: &Json) -> Result<()> {
         let ts = entry.ts;
-        let turn = match &self.turn {
-            Some(open) => open.node,
-            None => self.open(None)?,
-        };
+        if self.turn.is_none() {
+            self.open(None)?;
+        }
+        let open = self.turn.as_mut().expect("assistant turn");
+        let turn = open.node;
         let model = message_model(message);
         let mut marked = false;
         let mut mark_first = |attrs: &mut Vec<(&str, Value)>| {
@@ -317,26 +323,23 @@ impl Importer<'_> {
                     let call = self.writer.insert(turn, K::Call, attrs, "")?;
                     let input = block.get("arguments").map_or_else(|| Ok("{}".to_owned()), serde_json::to_string)?;
                     self.writer.insert(call, K::Input, [(attr::FORMAT, "json")], input)?;
-                    if let (Some(call_id), Some(open)) = (call_id, self.turn.as_mut()) {
+                    if let Some(call_id) = call_id {
                         open.calls.insert(call_id.to_owned(), (call, started));
                     }
                 }
                 _ => {}
             }
         }
+        open.status = match message["stopReason"].as_str() {
+            Some("error") => TurnStatus::Error,
+            Some("aborted") => TurnStatus::Cancelled,
+            _ => TurnStatus::Done,
+        };
         if !marked {
             self.ext(entry, "message")?;
         }
-        if let Some(attrs) = usage(message) {
+        if let Some(attrs) = usage(message, || model) {
             self.writer.insert(last_message.unwrap_or(turn), K::Usage, attrs, "")?;
-        }
-        if let Some(open) = self.turn.as_mut() {
-            open.last_ts = ts;
-            open.status = match message["stopReason"].as_str() {
-                Some("error") => TurnStatus::Error,
-                Some("aborted") => TurnStatus::Cancelled,
-                _ => TurnStatus::Done,
-            };
         }
         Ok(())
     }
@@ -351,11 +354,7 @@ impl Importer<'_> {
         mark(&mut attrs, entry);
         self.writer.insert(call, K::Result, attrs, content_text(message.get("content")))?;
         self.writer.set(call, attr::STATUS, if is_error { CallStatus::Error } else { CallStatus::Done })?;
-        self.writer.set(call, attr::ENDED, message["timestamp"].as_i64().unwrap_or(entry.ts).max(started))?;
-        if let Some(open) = self.turn.as_mut() {
-            open.last_ts = entry.ts;
-        }
-        Ok(())
+        self.writer.set(call, attr::ENDED, message["timestamp"].as_i64().unwrap_or(entry.ts).max(started))
     }
 
     fn tool_start(&mut self, entry: &Line) -> Result<()> {
@@ -375,13 +374,7 @@ impl Importer<'_> {
     }
 
     fn ext(&mut self, entry: &Line, kind: &str) -> Result<()> {
-        let parent = match self.turn.as_mut() {
-            Some(open) => {
-                open.last_ts = entry.ts;
-                open.node
-            }
-            None => self.session,
-        };
+        let parent = self.turn.as_ref().map_or(self.session, |open| open.node);
         self.writer.insert(parent, K::Ext, ext_attrs(kind, entry), entry.raw.as_ref()).map(drop)
     }
 
@@ -568,11 +561,13 @@ impl Writer {
     fn assistant(&mut self, dom: &Dom, turn: NodeId, group: &mut Vec<&Node>, ts: i64) {
         let Some(first) = group.first().map(|node| node.id) else { return };
         let mut model = None;
-        let has_call = group.iter().any(|item| item.kind == K::Call);
+        let mut has_call = false;
+        let mut usage = None;
         let content: Vec<Json> = group
             .iter()
             .map(|item| {
                 if item.kind == K::Call {
+                    has_call = true;
                     let input = dom.children_of_kind(item.id, K::Input).next();
                     let arguments = input.and_then(|input| serde_json::from_str::<Json>(&input.text).ok()).filter(Json::is_object).unwrap_or_else(|| json!({}));
                     let mut block = json!({"type": "toolCall", "id": item.str_attr(attr::CALL_ID).unwrap_or_default(), "name": item.str_attr(attr::TOOL).unwrap_or_default(), "arguments": null});
@@ -582,7 +577,8 @@ impl Writer {
                     }
                     return block;
                 }
-                model = model.or(item.str_attr(attr::MODEL));
+                model = model.or_else(|| item.str_attr(attr::MODEL));
+                usage = usage.or_else(|| dom.children_of_kind(item.id, K::Usage).next());
                 if item.bool_attr(X_NARRATION) == Some(true) {
                     let mut block = json!({"type": "thinking", "thinking": item.text, "narration": true});
                     if let Some(signature) = item.str_attr(X_THINKING_SIGNATURE) {
@@ -596,7 +592,6 @@ impl Writer {
                 }
             })
             .collect();
-        let usage = group.iter().filter(|item| item.kind == K::Message).find_map(|item| dom.children_of_kind(item.id, K::Usage).next());
         let usage = usage.or_else(|| dom.children_of_kind(turn, K::Usage).next());
         let model = model.or_else(|| usage.and_then(|usage| usage.str_attr(attr::MODEL)));
         let (provider, model) = model.and_then(|model| model.split_once('/')).unwrap_or(("unknown", model.unwrap_or("unknown")));

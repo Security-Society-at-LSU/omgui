@@ -909,14 +909,18 @@ enum NavigationError {
     Unknown(Error),
 }
 
-fn tree_entry<'a>(nodes: &'a [Json], id: &str) -> Option<&'a Json> {
+fn tree_entry<'a>(nodes: &'a [Json], id: &str, mut path: Option<&mut Vec<&'a Json>>) -> Option<&'a Json> {
     nodes.iter().find_map(|node| {
-        let entry = node.get("entry")?;
-        if entry["id"] == id {
-            Some(entry)
+        let entry = if path.is_some() { &node["entry"] } else { node.get("entry")? };
+        let found = if entry["id"] == id {
+            entry
         } else {
-            tree_entry(node["children"].as_array()?, id)
+            tree_entry(node["children"].as_array()?, id, path.as_deref_mut())?
+        };
+        if let Some(path) = path.as_deref_mut() {
+            path.push(entry);
         }
+        Some(found)
     })
 }
 
@@ -928,31 +932,21 @@ fn nullable_id(value: Option<&Json>) -> Option<Option<&str>> {
     }
 }
 
-fn branch_entries<'a>(tree: &'a [Json], leaf_id: &str) -> Option<Vec<&'a Json>> {
-    fn path_to<'a>(nodes: &'a [Json], target: &str, out: &mut Vec<&'a Json>) -> bool {
-        for node in nodes {
-            let entry = &node["entry"];
-            out.push(entry);
-            if entry["id"].as_str() == Some(target) || node["children"].as_array().is_some_and(|c| path_to(c, target, out)) {
-                return true;
-            }
-            out.pop();
-        }
-        false
-    }
+fn branch_leaf_to_root<'a>(tree: &'a [Json], leaf_id: &str) -> Option<Vec<&'a Json>> {
     let mut path = Vec::new();
-    path_to(tree, leaf_id, &mut path).then_some(path)
+    tree_entry(tree, leaf_id, Some(&mut path))?;
+    Some(path)
 }
 
 fn branch_todos(data: &Json) -> Result<Vec<OmpRewindTodo>> {
     let invalid = || err(Errc::Protocol, "omp did not provide its active todo branch");
     let Some(leaf) = nullable_id(data.get("leafId")).ok_or_else(invalid)? else { return Ok(Vec::new()) };
-    let entries = data["tree"].as_array().and_then(|tree| branch_entries(tree, leaf)).ok_or_else(invalid)?;
-    Ok(entries.into_iter().rev().filter_map(Json::as_object).find_map(todo::entry_snapshot).unwrap_or_default())
+    let entries = data["tree"].as_array().and_then(|tree| branch_leaf_to_root(tree, leaf)).ok_or_else(invalid)?;
+    Ok(entries.into_iter().filter_map(Json::as_object).find_map(todo::entry_snapshot).unwrap_or_default())
 }
 
 fn branch_user_messages<'a>(tree: &'a [Json], leaf_id: &str) -> impl Iterator<Item = (&'a str, Cow<'a, str>)> {
-    branch_entries(tree, leaf_id).into_iter().flatten().filter_map(|e| {
+    branch_leaf_to_root(tree, leaf_id).into_iter().flatten().rev().filter_map(|e| {
         if e["type"].as_str() != Some("message") || e["message"]["role"].as_str() != Some("user") { return None }
         let text = match &e["message"]["content"] {
             Json::String(s) => Cow::Borrowed(s.as_str()),
@@ -1242,7 +1236,7 @@ impl OmpSession {
             None => Self::read_rewind_tree(client).await.map_err(Unchanged)?,
         };
         let old_leaf = nullable_id(before.get("leafId")).ok_or_else(|| Unchanged(err(Errc::Protocol, "omp did not report its active leaf")))?;
-        let target = before["tree"].as_array().and_then(|tree| tree_entry(tree, entry))
+        let target = before["tree"].as_array().and_then(|tree| tree_entry(tree, entry, None))
             .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
             .ok_or_else(|| Unchanged(err(Errc::NotFound, "omp did not report the selected user entry")))?;
         let parent = nullable_id(target.get("parentId"))
