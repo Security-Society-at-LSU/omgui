@@ -1,5 +1,5 @@
 use crate::{HARNESS, USAGE, call_title};
-use super::mapper::tasks::{STRUCTURED_RESULT, TaskLists, TaskProjection};
+use super::mapper::tasks::{STRUCTURED_RESULT, TaskLists, TaskProjection, ToolResult};
 use omgui_codec::native::{NativeCodec, NativeSession};
 use omgui_codec::{native, residual};
 use omgui_core_api::writer::DomWriter;
@@ -85,13 +85,12 @@ impl NativeCodec for ClaudeNative {
                 }
             }
         }
-        files.sort();
         let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut importer = Importer::new(sink, &lines, &stem, &files)?;
+        let mut importer = Importer::new(sink, &lines, &stem, files)?;
         for (index, (text, json)) in lines.iter().enumerate() {
             importer.line(index as i64, text, json.as_ref())?;
         }
-        importer.finish(files)
+        importer.finish()
     }
 
     fn export(dom: &Dom, out: &Path) -> Result<()> {
@@ -109,13 +108,13 @@ impl NativeCodec for ClaudeNative {
                 _ => {}
             }
         }
-        let mut writer = Writer { dom, root, out: String::new(), last_uuid: None, call_lines: HashMap::new(), call_ids: HashMap::new(), assistant: None };
+        let mut writer = Writer { dom, root, out: Vec::new(), last_uuid: None, call_lines: HashMap::new(), call_ids: HashMap::new(), assistant: None };
         for mut parts in lines.into_values() {
             parts.sort_by_cached_key(|node| node.int_attr(X_PART).unwrap_or(-1));
             writer.group(&parts)?;
         }
         for node in fresh {
-            writer.fresh(node);
+            writer.fresh(node)?;
         }
         write_file(out, writer.out)?;
         if files.is_empty() {
@@ -167,7 +166,7 @@ impl Origin<'_> {
 struct CallState<'a> {
     node: NodeId,
     turn: NodeId,
-    task: Option<TaskProjection>,
+    task: Option<TaskProjection<&'a J>>,
     started: i64,
     answered: bool,
     job: Option<NodeId>,
@@ -179,7 +178,7 @@ struct Importer<'a> {
     root: NodeId,
     subagent_file: bool,
     subagents: HashMap<String, Subagent>,
-    side_paths: HashSet<String>,
+    files: Vec<(String, Vec<u8>)>,
     ts: i64,
     turn: Option<(NodeId, i64)>,
     uncompacted: Vec<V>,
@@ -194,7 +193,7 @@ struct Importer<'a> {
 }
 
 impl<'a> Importer<'a> {
-    fn new(sink: &'a dyn PatchSink, lines: &[(&str, Option<J>)], stem: &str, files: &[(String, Vec<u8>)]) -> Result<Self> {
+    fn new(sink: &'a dyn PatchSink, lines: &[(&str, Option<J>)], stem: &str, mut files: Vec<(String, Vec<u8>)>) -> Result<Self> {
         let objects = || lines.iter().filter_map(|(_, j)| j.as_ref());
         let first_str = |name: &str| objects().find_map(|j| str_field(j, name));
         let session_id = first_str("sessionId");
@@ -211,17 +210,17 @@ impl<'a> Importer<'a> {
         attrs.extend(session_id.map(|id| (attr::NATIVE_ID, V::from(id))));
         attrs.extend(first_str("cwd").map(|cwd| (attr::CWD, V::from(cwd))));
         let root = DomWriter::new(sink).at(created).insert(omgui_core_api::DOCUMENT, E::Session, attrs, "")?;
+        files.sort();
         let mut subagents = HashMap::new();
-        for (path, bytes) in files {
+        for (path, bytes) in &files {
             let Some(agent_id) = path.strip_prefix("subagents/agent-").and_then(|rest| rest.strip_suffix(".meta.json")) else { continue };
             let Ok(meta) = serde_json::from_slice::<J>(bytes) else { continue };
             let Some(tool_use_id) = str_field(&meta, "toolUseId") else { continue };
             let (agent_type, description) = (str_field(&meta, "agentType"), str_field(&meta, "description"));
             subagents.insert(tool_use_id, Subagent { agent_id: agent_id.to_owned(), agent_type, description });
         }
-        let side_paths = files.iter().map(|(p, _)| p.clone()).collect();
         let (calls, call_index, messages) = (Vec::new(), HashMap::new(), HashSet::new());
-        Ok(Self { sink, root, subagent_file, subagents, side_paths, ts: 0, turn: None, uncompacted: Vec::new(), calls, call_index, lists: TaskLists::default(), messages, model: None, custom_title: None, summary: None, pre_tokens: None })
+        Ok(Self { sink, root, subagent_file, subagents, files, ts: 0, turn: None, uncompacted: Vec::new(), calls, call_index, lists: TaskLists::default(), messages, model: None, custom_title: None, summary: None, pre_tokens: None })
     }
 
     fn w(&self) -> DomWriter<'a> {
@@ -360,13 +359,9 @@ impl<'a> Importer<'a> {
         origin.annotate(&mut attrs, Some(part));
         let w = self.w();
         let state = &mut self.calls[call];
-        let failed = match (block.get("is_error"), state.task.take()) {
-            (None | Some(J::Bool(false)), Some(task)) => {
-                self.lists.apply(&w, self.root, state.turn, task, structured.unwrap_or(&J::Null), &text)?.record(&mut attrs)
-            }
-            (Some(_), Some(_)) => true,
-            _ => is_error == Some(true),
-        };
+        let task = state.task.take().map(|task| (state.turn, task));
+        let result = ToolResult { block, structured: structured.unwrap_or(&J::Null), text: &text };
+        let failed = self.lists.apply_result(&w, self.root, task, result, &mut attrs)?;
         let node = state.node;
         w.insert(node, E::Result, attrs, text)?;
         w.close(node, if failed { CallStatus::Error } else { CallStatus::Done })?;
@@ -435,7 +430,8 @@ impl<'a> Importer<'a> {
             job = Some(w.insert(node, E::Job, attrs, "")?);
         }
         self.call_index.insert(id, self.calls.len());
-        self.calls.push(CallState { node, turn, task: TaskProjection::from_call(name, input.unwrap_or(&J::Null)), started: self.ts, answered: false, job, input });
+        let task = TaskProjection::prepare(name, || input.unwrap_or(&J::Null));
+        self.calls.push(CallState { node, turn, task, started: self.ts, answered: false, job, input });
         Ok(node)
     }
 
@@ -445,7 +441,7 @@ impl<'a> Importer<'a> {
         attrs.extend(agent.or_else(|| from_input("subagent_type")).map(|a| (attr::AGENT, V::from(a))));
         attrs.extend(title.or_else(|| from_input("description")).map(|t| (attr::TITLE, V::from(t))));
         let transcript = format!("subagents/agent-{id}.jsonl");
-        attrs.extend(self.side_paths.contains(&transcript).then(|| (X_FILE, V::from(transcript))));
+        attrs.extend(self.files.binary_search_by(|(path, _)| path.cmp(&transcript)).is_ok().then(|| (X_FILE, V::from(transcript))));
         attrs
     }
 
@@ -459,7 +455,7 @@ impl<'a> Importer<'a> {
         self.w().insert(self.root, E::Compaction, attrs, text).map(drop)
     }
 
-    fn finish(mut self, files: Vec<(String, Vec<u8>)>) -> Result<()> {
+    fn finish(mut self) -> Result<()> {
         self.close_turn()?;
         let w = self.w();
         for call in self.calls.iter().filter(|c| !c.answered) {
@@ -468,7 +464,7 @@ impl<'a> Importer<'a> {
                 w.set(job, attr::STATUS, JobStatus::Cancelled)?;
             }
         }
-        for (path, bytes) in files {
+        for (path, bytes) in self.files {
             let mut attrs: Attrs = vec![(attr::HARNESS, V::from(HARNESS)), (attr::TYPE, V::from("file")), (X_PATH, V::from(path))];
             let text = String::from_utf8(bytes).unwrap_or_else(|err| {
                 attrs.push((attr::RAW, V::Bytes(err.into_bytes())));
@@ -507,7 +503,7 @@ fn block_residual(node: &Node, default_type: &str) -> Map<String, J> {
 struct Writer<'d> {
     dom: &'d Dom,
     root: &'d Node,
-    out: String,
+    out: Vec<u8>,
     last_uuid: Option<String>,
     call_lines: HashMap<NodeId, String>,
     call_ids: HashMap<NodeId, String>,
@@ -515,26 +511,29 @@ struct Writer<'d> {
 }
 
 impl Writer<'_> {
-    fn push(&mut self, text: &str, line: Option<&J>) {
-        if let Some(line) = line {
-            if let Some(uuid) = line["uuid"].as_str().filter(|_| line.get("parentUuid").is_some()) {
-                self.last_uuid = Some(uuid.to_owned());
-            }
-            if line["type"] == "user" {
-                self.assistant = None;
-            }
+    fn push(&mut self, mut line: J, raw: Option<&str>) -> Result<()> {
+        if let Some(text) = raw {
+            self.out.extend_from_slice(text.as_bytes());
+        } else {
+            serde_json::to_writer(&mut self.out, &line)?;
         }
-        self.out.push_str(text);
-        self.out.push('\n');
+        self.out.push(b'\n');
+        if line.get("parentUuid").is_some() && let Some(J::String(uuid)) = line.get_mut("uuid") {
+            self.last_uuid = Some(std::mem::take(uuid));
+        }
+        if line["type"] == "user" {
+            self.assistant = None;
+        }
+        Ok(())
     }
 
     fn group(&mut self, nodes: &[&Node]) -> Result<()> {
         let Some(head) = nodes.iter().find(|n| n.attr(X_ENVELOPE).is_some()) else {
             for node in nodes {
                 match node.kind {
-                    E::Ext if node.attr(X_PART).is_none() => self.push(&node.text, serde_json::from_str::<J>(&node.text).ok().as_ref()),
+                    E::Ext if node.attr(X_PART).is_none() => self.push(serde_json::from_str(&node.text).unwrap_or_default(), Some(&node.text))?,
                     E::Ext => {}
-                    _ => self.fresh(node),
+                    _ => self.fresh(node)?,
                 }
             }
             return Ok(());
@@ -563,9 +562,7 @@ impl Writer<'_> {
                 self.call_lines.insert(node.id, uuid.to_owned());
             }
         }
-        let line = J::Object(line);
-        self.push(&line.to_string(), Some(&line));
-        Ok(())
+        self.push(J::Object(line), None)
     }
 
     fn compaction(&self, node: &Node) -> Option<J> {
@@ -662,43 +659,29 @@ impl Writer<'_> {
         message
     }
 
-    fn fresh(&mut self, node: &Node) {
+    fn fresh(&mut self, node: &Node) -> Result<()> {
         let uuid = Uuid::new_v4().to_string();
-        let mut extra = Map::new();
-        let user = |content| J::Object(Map::from_iter([("role".into(), J::from("user")), ("content".into(), content)]));
         let role = node.str_attr(attr::ROLE).and_then(Role::parse);
-        let (ty, message) = match node.kind {
-            E::Call => {
-                if node.str_attr(attr::CALL_ID).is_none() {
-                    self.call_ids.insert(node.id, format!("toolu_{}", Uuid::new_v4().simple()));
-                }
-                self.call_lines.insert(node.id, uuid.clone());
-                ("assistant", self.assistant_message(node))
+        if node.kind == E::Call {
+            if node.str_attr(attr::CALL_ID).is_none() {
+                self.call_ids.insert(node.id, format!("toolu_{}", Uuid::new_v4().simple()));
             }
-            E::Message if role == Some(Role::Assistant) => ("assistant", self.assistant_message(node)),
-            E::Message | E::Compaction => {
-                if node.kind == E::Compaction {
-                    extra.insert("isCompactSummary".to_owned(), J::Bool(true));
-                } else if role == Some(Role::System) {
-                    extra.insert("isMeta".to_owned(), J::Bool(true));
-                }
-                ("user", user(J::String(node.text.clone())))
-            }
-            E::Result => {
-                if let Some(source) = self.call_lines.get(&node.parent) {
-                    extra.insert("sourceToolAssistantUUID".to_owned(), J::String(source.clone()));
-                }
-                if let Some(output) = node.str_attr(STRUCTURED_RESULT).and_then(|raw| serde_json::from_str(raw).ok()) {
-                    extra.insert("toolUseResult".to_owned(), output);
-                }
-                ("user", user(J::Array(vec![self.block(node)])))
-            }
-            _ => return,
+            self.call_lines.insert(node.id, uuid.clone());
+        }
+        let (ty, message) = if node.kind == E::Call || (node.kind == E::Message && role == Some(Role::Assistant)) {
+            ("assistant", self.assistant_message(node))
+        } else {
+            let content = match node.kind {
+                E::Message | E::Compaction => J::String(node.text.clone()),
+                E::Result => J::Array(vec![self.block(node)]),
+                _ => return Ok(()),
+            };
+            ("user", J::Object(Map::from_iter([("role".into(), J::from("user")), ("content".into(), content)])))
         };
         let root = self.root;
         let session_id = root.str_attr(attr::NATIVE_ID).or_else(|| root.str_attr(attr::ID)).unwrap_or_default();
         let mut line = Map::new();
-        line.insert("parentUuid".to_owned(), self.last_uuid.clone().map_or(J::Null, J::String));
+        line.insert("parentUuid".to_owned(), self.last_uuid.take().map_or(J::Null, J::String));
         line.insert("isSidechain".to_owned(), J::Bool(false));
         line.insert("userType".to_owned(), J::from("external"));
         if let Some(cwd) = root.str_attr(attr::CWD) {
@@ -707,9 +690,19 @@ impl Writer<'_> {
         let timestamp = omgui_time::format_iso_ms(self.fresh_ts(node));
         let fields = [("sessionId", J::from(session_id)), ("type", J::from(ty)), ("message", message), ("uuid", J::String(uuid)), ("timestamp", J::String(timestamp))];
         line.extend(fields.into_iter().map(|(key, value)| (key.to_owned(), value)));
-        line.extend(extra);
-        let line = J::Object(line);
-        self.push(&line.to_string(), Some(&line));
+        if node.kind == E::Compaction {
+            line.insert("isCompactSummary".to_owned(), J::Bool(true));
+        } else if node.kind == E::Message && role == Some(Role::System) {
+            line.insert("isMeta".to_owned(), J::Bool(true));
+        } else if node.kind == E::Result {
+            if let Some(source) = self.call_lines.get(&node.parent) {
+                line.insert("sourceToolAssistantUUID".to_owned(), J::String(source.clone()));
+            }
+            if let Some(output) = node.str_attr(STRUCTURED_RESULT).and_then(|raw| serde_json::from_str(raw).ok()) {
+                line.insert("toolUseResult".to_owned(), output);
+            }
+        }
+        self.push(J::Object(line), None)
     }
 }
 

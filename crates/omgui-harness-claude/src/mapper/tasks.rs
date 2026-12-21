@@ -37,19 +37,15 @@ pub(super) struct TaskRow {
     pub(super) state: TodoState,
 }
 
-pub(crate) enum TaskProjection {
+pub(crate) enum TaskProjection<T = Value> {
     Create,
     List,
-    Update(Value),
-    ReplaceTodos(Value),
+    Update(T),
+    ReplaceTodos(T),
 }
 
-impl TaskProjection {
-    pub(crate) fn from_call(tool: &str, input: &Value) -> Option<Self> {
-        Self::prepare(tool, || input.clone())
-    }
-
-    pub(super) fn prepare(tool: &str, input: impl FnOnce() -> Value) -> Option<Self> {
+impl<T> TaskProjection<T> {
+    pub(crate) fn prepare(tool: &str, input: impl FnOnce() -> T) -> Option<Self> {
         match tool {
             "TodoWrite" => Some(Self::ReplaceTodos(input())),
             "TaskCreate" => Some(Self::Create),
@@ -60,50 +56,31 @@ impl TaskProjection {
     }
 }
 
-pub(crate) enum TaskOutcome {
-    Accepted,
-    Rejected,
-    Todos(V),
-    Unrecognized,
+pub(crate) struct ToolResult<'a> {
+    pub block: &'a Value,
+    pub structured: &'a Value,
+    pub text: &'a str,
 }
 
-impl TaskOutcome {
-    pub(crate) fn record(self, attrs: &mut Vec<(&'static str, V)>) -> bool {
-        match self {
-            Self::Todos(snapshot) => attrs.push((TODO_SNAPSHOT, snapshot)),
-            Self::Rejected => return true,
-            _ => {}
-        }
-        false
-    }
-}
-
-fn update_outcome(id: &str, input: &Value, structured: &Value, text: &str) -> TaskOutcome {
+fn update_success(id: &str, input: &Value, structured: &Value, text: &str) -> Option<bool> {
     if !structured.is_null() {
         if let Some(result_id) = structured.get("taskId") && result_id.as_str() != Some(id) {
-            return TaskOutcome::Unrecognized;
+            return None;
         }
-        return match structured["success"].as_bool() {
-            Some(false) => TaskOutcome::Rejected,
-            Some(true) if structured["taskId"] == id => TaskOutcome::Accepted,
-            _ => TaskOutcome::Unrecognized,
-        };
+        let success = structured["success"].as_bool()?;
+        return (!success || structured["taskId"] == id).then_some(success);
     }
-    let text = text.trim();
-    match text {
-        "Task not found" => TaskOutcome::Rejected,
-        "Task updated" => TaskOutcome::Accepted,
-        _ => {
-            let Some(rest) = text.strip_prefix("Updated task #") else { return TaskOutcome::Unrecognized };
-            if rest == id { return TaskOutcome::Accepted; }
-            let Some((task_id, fields)) = rest.split_once(' ') else { return TaskOutcome::Unrecognized };
+    match text.trim() {
+        "Task not found" => Some(false),
+        "Task updated" => Some(true),
+        text => {
+            let rest = text.strip_prefix("Updated task #")?;
+            if rest == id { return Some(true); }
+            let (task_id, fields) = rest.split_once(' ')?;
             let fields = fields.split(", ");
-            if task_id == id && fields.clone().all(|field| field != "taskId" && input.get(field).is_some())
-                && ["status", "subject"].iter().all(|key| input.get(*key).is_none() || fields.clone().any(|f| f == *key)) {
-                TaskOutcome::Accepted
-            } else {
-                TaskOutcome::Unrecognized
-            }
+            let confirmed = task_id == id && fields.clone().all(|field| field != "taskId" && input.get(field).is_some())
+                && ["status", "subject"].iter().all(|key| input.get(*key).is_none() || fields.clone().any(|f| f == *key));
+            confirmed.then_some(true)
         }
     }
 }
@@ -178,9 +155,21 @@ impl TaskLists {
         Ok(())
     }
 
-    pub(crate) fn apply(&mut self, w: &DomWriter<'_>, root: NodeId, turn: NodeId, task: TaskProjection, structured: &Value, text: &str) -> Result<TaskOutcome> {
+    pub(crate) fn apply_result<T: std::borrow::Borrow<Value>>(
+        &mut self,
+        w: &DomWriter<'_>,
+        root: NodeId,
+        task: Option<(NodeId, TaskProjection<T>)>,
+        result: ToolResult<'_>,
+        attrs: &mut Vec<(&'static str, V)>,
+    ) -> Result<bool> {
+        let ToolResult { block, structured, text } = result;
+        let Some((turn, task)) = task else { return Ok(block["is_error"] == true) };
+        if !matches!(block.get("is_error"), None | Some(Value::Bool(false))) {
+            return Ok(true);
+        }
         if !matches!(task, TaskProjection::Update(_)) && let Some(success) = structured.get("success") && success != true {
-            return Ok(if success == false { TaskOutcome::Rejected } else { TaskOutcome::Unrecognized });
+            return Ok(success == false);
         }
         let valid_task = |id: &str, subject: &str| !id.is_empty() && !id.contains(char::is_whitespace) && !subject.trim().is_empty();
         match task {
@@ -191,17 +180,18 @@ impl TaskLists {
                     "Todos have been modified successfully." | concat!("Todos have been modified successfully. ",
                         "Ensure that you continue to use the todo list to track your progress. ",
                         "Please proceed with the current tasks if applicable"))) {
-                    &input["todos"]
+                    &input.borrow()["todos"]
                 } else {
-                    return Ok(TaskOutcome::Unrecognized);
+                    return Ok(false);
                 };
-                let Some(todos) = todos.as_array() else { return Ok(TaskOutcome::Unrecognized) };
+                let Some(todos) = todos.as_array() else { return Ok(false) };
                 let rows: Option<Vec<_>> = todos.iter().map(|todo| {
                     Some((todo["content"].as_str()?, status(todo["status"].as_str()?, true)?))
                 }).collect();
-                let Some(rows) = rows else { return Ok(TaskOutcome::Unrecognized) };
+                let Some(rows) = rows else { return Ok(false) };
                 self.write_todos(w, root, &rows)?;
-                return Ok(TaskOutcome::Todos(V::List(rows.into_iter().flat_map(|(text, state)| [text.into(), state.into()]).collect())));
+                let snapshot = rows.into_iter().flat_map(|(text, state)| [text.into(), state.into()]).collect();
+                attrs.push((TODO_SNAPSHOT, V::List(snapshot)));
             }
             TaskProjection::Create => {
                 let created = if structured.is_null() {
@@ -210,14 +200,14 @@ impl TaskLists {
                     let task = &structured["task"];
                     task["id"].as_str().zip(task["subject"].as_str())
                 };
-                let Some((id, subject)) = created.filter(|(id, subject)| valid_task(id, subject)) else { return Ok(TaskOutcome::Unrecognized) };
+                let Some((id, subject)) = created.filter(|(id, subject)| valid_task(id, subject)) else { return Ok(false) };
                 Self::store_task(w, turn, id, subject.to_owned(), TodoState::Pending, self.tasks.entry(id.to_owned()).or_default())?;
             }
             TaskProjection::List => {
-                let Some(tasks) = listed_tasks(structured, text) else { return Ok(TaskOutcome::Unrecognized) };
+                let Some(tasks) = listed_tasks(structured, text) else { return Ok(false) };
                 let mut listed = HashSet::with_capacity(tasks.len());
                 if tasks.iter().any(|task| !valid_task(task.id, task.subject) || !listed.insert(task.id)) {
-                    return Ok(TaskOutcome::Unrecognized);
+                    return Ok(false);
                 }
                 for (id, rows) in &mut self.tasks {
                     if let Some(row) = rows.last() && row.state != TodoState::Cancelled && !listed.contains(id.as_str()) {
@@ -230,14 +220,17 @@ impl TaskLists {
                 }
             }
             TaskProjection::Update(input) => {
-                let Some(id) = input["taskId"].as_str() else { return Ok(TaskOutcome::Unrecognized) };
-                let outcome = update_outcome(id, &input, structured, text);
-                if !matches!(outcome, TaskOutcome::Accepted) { return Ok(outcome); }
+                let input = input.borrow();
+                let Some(id) = input["taskId"].as_str() else { return Ok(false) };
+                match update_success(id, input, structured, text) {
+                    Some(true) => {}
+                    success => return Ok(success == Some(false)),
+                }
                 let confirmed = |field| structured.get("updatedFields").is_none_or(|fields|
                     fields.as_array().is_some_and(|fields| fields.iter().any(|value| value.as_str() == Some(field))));
                 let subject = input["subject"].as_str().filter(|_| confirmed("subject"));
                 let state = if let Some(change) = structured.get("statusChange") {
-                    let Some(state) = change["to"].as_str().and_then(|s| status(s, false)) else { return Ok(TaskOutcome::Unrecognized) };
+                    let Some(state) = change["to"].as_str().and_then(|s| status(s, false)) else { return Ok(false) };
                     Some(state)
                 } else {
                     input["status"].as_str().filter(|_| confirmed("status")).and_then(|s| status(s, false))
@@ -249,7 +242,7 @@ impl TaskLists {
                 }
             }
         }
-        Ok(TaskOutcome::Accepted)
+        Ok(false)
     }
 }
 

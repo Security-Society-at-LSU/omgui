@@ -1717,12 +1717,9 @@ impl Mapper {
         if task.is_some() && !structured.is_null() {
             attrs.push((tasks::STRUCTURED_RESULT, structured.to_string().into()));
         }
-        let is_error = if let (Some(turn), Some(task)) = (self.turn(), task) {
-            !matches!(block.get("is_error"), None | Some(Value::Bool(false)))
-                || self.native.lists.apply(&w, self.ledger.session, turn, task, structured, &text)?.record(&mut attrs)
-        } else {
-            block["is_error"] == true
-        };
+        let output = tasks::ToolResult { block: &block, structured, text: &text };
+        let task = self.turn().zip(task);
+        let is_error = self.native.lists.apply_result(&w, self.ledger.session, task, output, &mut attrs)?;
         attrs.push((attr::IS_ERROR, V::Bool(is_error)));
         attrs.extend(uuid.map(|uuid| (UUID_ATTR, uuid.into())));
         attrs.extend(json.then(|| (attr::FORMAT, "json".into())));
