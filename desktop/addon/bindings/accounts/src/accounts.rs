@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
 
 use napi::{Error, Result};
@@ -23,9 +22,6 @@ const MAX_FINISHED_SESSIONS: usize = 16;
 const MAX_INPUT_BYTES: usize = 16_384;
 const MAX_URL_BYTES: usize = 8_192;
 
-static WORKSPACES: LazyLock<Mutex<HashMap<PathBuf, Arc<WorkspaceAccounts>>>> =
-    LazyLock::new(Mutex::default);
-
 #[derive(Serialize)]
 struct Choice {
     ticket: String,
@@ -43,8 +39,13 @@ struct SignOutChoices {
 struct WorkspaceAccounts {
     backend: AsyncMutex<Option<(Executables, Backend)>>,
     providers: Mutex<Vec<ProviderEntry>>,
+    next_login: AtomicU64,
     logins: Mutex<HashMap<String, Arc<LoginSession>>>,
     tickets: Mutex<HashMap<ProviderKey, SignOutChoices>>,
+}
+
+impl omgui_napi::Resource for WorkspaceAccounts {
+    fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Application }
 }
 
 struct LoginSession {
@@ -177,18 +178,14 @@ fn validate_login_input(text: &str) -> Result<()> {
     invalid_if(text.trim().is_empty() || text.len() > MAX_INPUT_BYTES || text.contains('\0'), "Invalid login input")
 }
 
-fn workspace_accounts(data_dir: &Path) -> Arc<WorkspaceAccounts> {
-    let mut workspaces = WORKSPACES.locked();
-    if let Some(existing) = workspaces.get(data_dir) { return existing.clone(); }
-    workspaces.entry(data_dir.to_owned()).or_default().clone()
-}
-
 pub(super) fn build_backend(config: &Executables) -> Backend {
     Backend::new((crate::factory().parts)(config, Arc::new(HostUrlOpener)))
 }
 
-async fn workspace_backend(dir: PathBuf) -> Result<(Arc<WorkspaceAccounts>, Backend)> {
-    let workspace = workspace_accounts(&dir);
+async fn workspace_backend(lease: impl std::borrow::Borrow<Lease>) -> Result<(Arc<WorkspaceAccounts>, Backend)> {
+    let dir = lease.borrow().data_dir().to_owned();
+    let workspace = lease.borrow().state().resource::<WorkspaceAccounts>();
+    drop(lease);
     let config = blocking(move || (crate::factory().executables)(&dir)).await?;
     let backend = {
         let mut cached = workspace.backend.lock().await;
@@ -203,12 +200,11 @@ async fn workspace_backend(dir: PathBuf) -> Result<(Arc<WorkspaceAccounts>, Back
 }
 
 pub async fn models_backend(lease: &Lease) -> Result<Backend> {
-    workspace_backend(lease.data_dir().to_owned()).await.map(|(_, backend)| backend)
+    workspace_backend(lease).await.map(|(_, backend)| backend)
 }
 
 async fn accounts_backend(data_dir: String) -> Result<(Arc<WorkspaceAccounts>, Backend)> {
-    let data = Lease::acquire(data_dir).await?.data_dir().to_owned();
-    workspace_backend(data).await
+    workspace_backend(Lease::acquire(data_dir).await?).await
 }
 
 async fn provider_entry<T>(
@@ -227,14 +223,13 @@ async fn provider_entry<T>(
     found
 }
 
-async fn login_session(data_dir: String, session_id: &str) -> Result<Option<Arc<LoginSession>>> {
-    let workspace = workspace_accounts(Lease::acquire(data_dir).await?.data_dir());
-    Ok(workspace.logins.locked().get(session_id).cloned())
+async fn accounts(data_dir: String) -> Result<Arc<WorkspaceAccounts>> {
+    Ok(Lease::acquire(data_dir).await?.state().resource())
 }
 
-fn next_order() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+async fn login_session(data_dir: String, session_id: &str) -> Result<Option<Arc<LoginSession>>> {
+    let workspace = accounts(data_dir).await?;
+    Ok(workspace.logins.locked().get(session_id).cloned())
 }
 
 #[napi]
@@ -264,7 +259,7 @@ pub(crate) async fn accounts_login(
         key,
         backend,
         tx: watch::Sender::new(initial),
-        created_order: next_order(),
+        created_order: workspace.next_login.fetch_add(1, Ordering::Relaxed),
     });
 
     {
@@ -383,7 +378,7 @@ pub(crate) async fn accounts_sign_out(
 ) -> Result<String> {
     let key = provider_key(harness, provider)?;
     validate_session_id("sign-out ticket", &ticket)?;
-    let workspace = workspace_accounts(Lease::acquire(data_dir).await?.data_dir());
+    let workspace = accounts(data_dir).await?;
 
     let expired = || Error::from_reason("The stored sign in confirmation expired. Check the account again.");
     let SignOutChoices { backend, entry, issued } = workspace.tickets.locked().remove(&key).ok_or_else(expired)?;
@@ -400,15 +395,15 @@ pub async fn with_model_files(run: impl AsyncFnOnce(&str)) {
     use omgui_settings_api::OmpFiles;
 
     omgui_napi::test_host::with_workspace(async |dir| {
-        let root = Path::new(dir);
+        let root = std::path::Path::new(dir);
         let config = Executables::from([("omp".into(), root.join("uninstalled-omp"))]);
         let mut parts = (crate::factory().parts)(&config, Arc::new(HostUrlOpener));
         parts.files = omgui_models::service::FilesSource::Fixed(OmpFiles::new(root));
         parts.harnesses.clear();
         let backend = Backend::new(parts);
-        *workspace_accounts(root).backend.lock().await = Some(((crate::factory().executables)(root).unwrap(), backend));
+        let workspace = accounts(dir.into()).await.unwrap();
+        *workspace.backend.lock().await = Some(((crate::factory().executables)(root).unwrap(), backend));
         run(dir).await;
-        WORKSPACES.locked().remove(root);
     }).await;
 }
 
@@ -432,7 +427,7 @@ mod tests {
         with_model_files(async |dir| {
             let entry = removed_provider(Removal::Listed, false);
             let ProviderKey { harness, provider } = entry.key.clone();
-            workspace_accounts(Path::new(dir)).providers.locked().push(entry);
+            accounts(dir.into()).await.unwrap().providers.locked().push(entry);
             let initial = response(accounts_login(dir.into(), harness.clone(), provider.clone()).await);
             let id = initial["sessionId"].as_str().unwrap();
             let seq = initial["seq"].as_u64().unwrap() as u32;
@@ -449,7 +444,7 @@ mod tests {
             expect_message(accounts_credentials(dir.into(), harness.clone(), provider.clone()).await, "no removable sign in");
             expect_message(accounts_sign_out(dir.into(), harness, provider, id.into()).await, "confirmation expired");
 
-            std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
+            std::fs::write(std::path::Path::new(dir).join("config.toml"), "[").unwrap();
             assert!(accounts_list(dir.into()).await.unwrap_err().reason.starts_with("Load account settings:"));
         }).await;
     }
@@ -563,8 +558,10 @@ mod tests {
 
     #[tokio::test]
     async fn sign_out_consumes_only_the_requested_providers_choices_even_on_failure() {
+        let mut cache = std::sync::Weak::new();
         with_model_files(async |dir| {
             let (workspace, backend) = accounts_backend(dir.into()).await.unwrap();
+            cache = Arc::downgrade(&workspace);
             let entry = removed_provider(Removal::Command(omgui_account_api::SignInMethod::Subscription), true);
             let issued = ["a", "b"].map(|digit| Choice {
                 ticket: digit.repeat(32),
@@ -578,6 +575,7 @@ mod tests {
             expect_message(attempt("example", "a").await, "unknown harness");
             expect_message(attempt("example", "b").await, "confirmation expired");
         }).await;
+        assert!(cache.upgrade().is_none());
     }
 
     #[test]

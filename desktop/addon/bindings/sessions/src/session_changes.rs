@@ -28,6 +28,7 @@ const MAX_WAIT_MS: u32 = 25_000;
 #[derive(Default)]
 pub struct SessionResources {
     observer: Mutex<Option<Observer>>,
+    pub(super) next_stop: std::sync::atomic::AtomicU64,
     pub(super) stop_tickets: Mutex<HashMap<u64, crate::workloads::StopTicket>>,
     pub(super) app: std::sync::OnceLock<SessionHandle>,
 }

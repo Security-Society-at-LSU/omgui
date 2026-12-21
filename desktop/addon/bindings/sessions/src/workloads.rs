@@ -112,11 +112,6 @@ fn monotonic_ms() -> u64 {
     u64::try_from(MONOTONIC_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn next_ticket_order() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
 fn parse_group_id(raw: &str) -> Result<u64> {
     crate::decimal_id(raw).filter(|id| *id != 0).ok_or_else(|| invalid("Invalid workload group ID"))
 }
@@ -436,7 +431,7 @@ pub(crate) async fn process_manager_request_stop(
         };
         let label = group_label(&group.owner, title.as_deref());
         let ticket = random_hex(16);
-        let order = next_ticket_order();
+        let order = pending.next_stop.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let active: HashSet<_> = snapshot.groups.iter().map(|g| g.id).collect();
             let mut tickets = pending.stop_tickets.locked();
@@ -598,15 +593,15 @@ mod tests {
     #[tokio::test]
     async fn a_mismatched_stop_confirmation_invalidates_only_the_requested_group() {
         with_workspace(async |dir| {
+            let pending = Lease::acquire(dir.into()).await.unwrap().resources;
             let ticket = |token| StopTicket {
                 token,
                 owner: Owner::Job("index".into()),
-                order: next_ticket_order(),
+                order: pending.next_stop.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 issued: Instant::now(),
             };
             let first = "a".repeat(32);
             let second = "b".repeat(32);
-            let pending = Lease::acquire(dir.into()).await.unwrap().resources;
             let group = u64::MAX;
             *pending.stop_tickets.locked() = HashMap::from([
                 (group - 1, ticket(first.clone())),

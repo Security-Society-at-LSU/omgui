@@ -69,7 +69,7 @@ pub enum Shutdown {
 #[async_trait::async_trait]
 pub trait Resource: Any + Send + Sync {
     fn order() -> Shutdown where Self: Sized;
-    async fn shutdown(&self) -> Result<()>;
+    async fn shutdown(&self) -> Result<()> { Ok(()) }
 }
 
 type Resources = BTreeMap<(Shutdown, TypeId), Arc<dyn Resource>>;
