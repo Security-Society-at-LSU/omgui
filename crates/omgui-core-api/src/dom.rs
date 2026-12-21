@@ -80,10 +80,12 @@ impl Dom {
     }
 
     pub fn descendants(&self, id: NodeId) -> impl Iterator<Item = &Node> {
-        let mut stack = Vec::<NodeId>::new();
-        std::iter::successors(self.get(id), move |node| {
-            stack.extend(node.children.iter().rev());
-            self.get(stack.pop()?)
+        let mut pending = Vec::<&[NodeId]>::new();
+        std::iter::successors(self.get(id), move |&node| {
+            let siblings = if node.children.is_empty() { pending.pop()? } else { node.children.as_slice() };
+            let (&first, rest) = siblings.split_first()?;
+            if !rest.is_empty() { pending.push(rest); }
+            self.get(first)
         })
     }
 

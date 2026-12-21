@@ -4,15 +4,19 @@ use crate::*;
 use omgui_core_api::{schema::TEXT, *};
 use omgui_util_api::error::Errc;
 
+const ROOT: NodeId = NodeId(1);
 const TURN: NodeId = NodeId(2);
 const MSG: NodeId = NodeId(3);
 
+fn session(id: &str, harness: &str) -> [(&'static str, Value); 4] {
+    [(attr::ID, id.into()), (attr::HARNESS, harness.into()), (attr::NODE, "k".into()), (attr::CREATED, 1i64.into())]
+}
+
 fn seeded() -> Dom {
     let mut dom = Dom::new();
-    let session = [(attr::ID, Value::from("s1")), (attr::HARNESS, Value::from("omp")), (attr::NODE, Value::from("k")), (attr::CREATED, Value::from(1i64))];
-    dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, session, ""), 1).unwrap();
-    dom.commit(Draft::insert(NodeId(1), ElementKind::Turn, Attrs::new(), ""), 1).unwrap();
-    dom.commit(Draft::insert(TURN, ElementKind::Message, [(attr::ROLE, Value::from(Role::User))], "hi"), 1).unwrap();
+    dom.commit(Draft::insert(DOCUMENT, ElementKind::Session, session("s1", "omp"), ""), 1).unwrap();
+    dom.commit(Draft::insert(ROOT, ElementKind::Turn, Attrs::new(), ""), 1).unwrap();
+    dom.commit(Draft::insert(TURN, ElementKind::Message, [(attr::ROLE, Role::User)], "hi"), 1).unwrap();
     dom
 }
 
@@ -33,11 +37,11 @@ fn waiting_decisions_keep_document_order_on_reopen_replay_and_subtree_removal() 
         patch.node
     };
     let attrs = [(attr::KIND, "question"), (attr::STATUS, "waiting")];
-    let root = NodeId(1);
-    let last = apply(&mut dom, Draft::insert(root, ElementKind::Decision, attrs, ""));
+    let last = apply(&mut dom, Draft::insert(ROOT, ElementKind::Decision, attrs, ""));
     let call = apply(&mut dom, Draft::insert(TURN, ElementKind::Call, [(attr::TOOL, "ask")], ""));
     let nested = apply(&mut dom, Draft::insert(call, ElementKind::Decision, attrs, ""));
-    let first = apply(&mut dom, insert_at(root, 0, ElementKind::Decision, attrs, ""));
+    let first = apply(&mut dom, insert_at(ROOT, 0, ElementKind::Decision, attrs, ""));
+    assert_eq!(dom.iter().map(|n| n.id).collect::<Vec<_>>(), [ROOT, first, TURN, MSG, call, nested, last]);
     let ids = |dom: &Dom| dom.waiting_decisions().map(|node| node.id).collect::<Vec<_>>();
     assert_eq!(ids(&dom), [first, nested, last]);
     apply(&mut dom, Draft::clear(nested, attr::STATUS));
@@ -47,21 +51,20 @@ fn waiting_decisions_keep_document_order_on_reopen_replay_and_subtree_removal() 
     assert_eq!(ids(&dom), [first, nested, last]);
     apply(&mut dom, Draft::remove(TURN));
     assert_eq!(ids(&dom), [first, last]);
-    apply(&mut dom, Draft::remove(root));
+    apply(&mut dom, Draft::remove(ROOT));
     assert!(ids(&dom).is_empty());
 }
 
 #[test]
 fn open_turns_and_root_shells_are_independent_and_counted() {
     let mut dom = seeded();
-    let root = NodeId(1);
     let shell = |parent| Draft::insert(parent, ElementKind::Job, [(attr::KIND, "shell"), (attr::STATUS, "running")], "");
     dom.commit(shell(TURN), 1).unwrap();
     assert!(!dom.has_running_shell());
-    let a = dom.commit(shell(root), 2).unwrap().node;
-    let b = dom.commit(shell(root), 3).unwrap().node;
+    let a = dom.commit(shell(ROOT), 2).unwrap().node;
+    let b = dom.commit(shell(ROOT), 3).unwrap().node;
     dom.commit(Draft::set(TURN, attr::STATUS, "waiting"), 4).unwrap();
-    let turn = dom.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, "running")], ""), 5).unwrap().node;
+    let turn = dom.commit(Draft::insert(ROOT, ElementKind::Turn, [(attr::STATUS, "running")], ""), 5).unwrap().node;
     dom.commit(Draft::set(a, attr::KIND, "subagent"), 6).unwrap();
     dom.commit(Draft::set(turn, attr::STATUS, "done"), 7).unwrap();
     assert!(dom.has_open_turn() && dom.has_running_shell());
@@ -72,7 +75,7 @@ fn open_turns_and_root_shells_are_independent_and_counted() {
     restored.commit(Draft::set(a, attr::KIND, "shell"), 9).unwrap();
     restored.commit(Draft::remove(TURN), 10).unwrap();
     assert!(!restored.has_open_turn() && restored.has_running_shell());
-    restored.commit(Draft::remove(root), 11).unwrap();
+    restored.commit(Draft::remove(ROOT), 11).unwrap();
     assert!(!restored.has_running_shell());
 }
 
@@ -83,28 +86,26 @@ fn current_todo_texts(dom: &Dom) -> Vec<&str> {
 #[test]
 fn current_todos_preserve_dom_order_and_leave_other_root_rows_inline() {
     let mut dom = seeded();
-    let root = NodeId(1);
-    dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::STATE, "in_progress")], "Write and review a plan"), 0).unwrap();
-    dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::ID, "9"), (attr::ORIGIN, "app")], "Not owned"), 0).unwrap();
-    dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::ID, "0")], "Legacy OMP"), 0).unwrap();
-    dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::ID, "1"), (attr::TODO_SERIES, "historical")], "Not a legacy OMP row"), 0).unwrap();
+    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::STATE, "in_progress")], "Write and review a plan"), 0).unwrap();
+    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ID, "9"), (attr::ORIGIN, "app")], "Not owned"), 0).unwrap();
+    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ID, "0")], "Legacy OMP"), 0).unwrap();
+    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ID, "1"), (attr::TODO_SERIES, "historical")], "Not a legacy OMP row"), 0).unwrap();
     dom.commit(Draft::insert(TURN, ElementKind::Todo, [(attr::ID, "1")], "Turn history"), 0).unwrap();
     let blocked = [(attr::ORIGIN, "harness"), (attr::STATE, TodoState::Blocked.as_str())];
-    dom.commit(insert_at(root, 0, ElementKind::Todo, blocked, "Blocked"), 0).unwrap();
+    dom.commit(insert_at(ROOT, 0, ElementKind::Todo, blocked, "Blocked"), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["Blocked", "Legacy OMP"]);
-    dom.commit(Draft::set(root, attr::HARNESS, "codex"), 0).unwrap();
+    dom.commit(Draft::set(ROOT, attr::HARNESS, "codex"), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["Blocked"]);
 }
 
 #[test]
 fn current_todos_keep_terminal_task_revisions_and_restore_the_predecessor() {
     let mut dom = seeded();
-    let root = NodeId(1);
-    dom.commit(Draft::set(root, attr::HARNESS, "claude-code"), 0).unwrap();
+    dom.commit(Draft::set(ROOT, attr::HARNESS, "claude-code"), 0).unwrap();
     dom.commit(Draft::insert(TURN, ElementKind::Todo, [(attr::TODO_SERIES, "task-a")], "Original"), 0).unwrap();
     dom.commit(Draft::insert(TURN, ElementKind::Todo, Attrs::new(), "Ambiguous old TodoWrite"), 0).unwrap();
-    dom.commit(Draft::insert(root, ElementKind::Todo, [(attr::ORIGIN, "harness")], "TodoWrite"), 0).unwrap();
-    let turn = dom.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), ""), 0).unwrap().node;
+    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ORIGIN, "harness")], "TodoWrite"), 0).unwrap();
+    let turn = dom.commit(Draft::insert(ROOT, ElementKind::Turn, Attrs::new(), ""), 0).unwrap().node;
     dom.commit(Draft::insert(turn, ElementKind::Todo, [(attr::TODO_SERIES, "task-b")], "Second task"), 0).unwrap();
     dom.commit(Draft::insert(turn, ElementKind::Todo, [(attr::TODO_SERIES, "task-a"), (attr::STATE, "done")], "Revised"), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["TodoWrite", "Second task", "Revised"]);
@@ -115,17 +116,16 @@ fn current_todos_keep_terminal_task_revisions_and_restore_the_predecessor() {
 #[test]
 fn current_todos_recognize_legacy_adapter_markers_only_on_the_matching_harness() {
     let mut dom = seeded();
-    let root = NodeId(1);
     for (harness, marker, value) in [
         ("omp2", "x-omp2-handle", Value::Int(5)),
         ("acp", "x-acp-priority", Value::from("medium")),
         ("opencode", "x-status", Value::from("paused")),
         ("opencode", "x-priority", Value::from("low")),
     ] {
-        dom.commit(Draft::insert(root, ElementKind::Todo, [(marker, value)], harness), 0).unwrap();
+        dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(marker, value)], harness), 0).unwrap();
     }
     for (harness, expected) in [("omp2", 1), ("acp", 1), ("opencode", 2), ("codex", 0)] {
-        dom.commit(Draft::set(root, attr::HARNESS, harness), 0).unwrap();
+        dom.commit(Draft::set(ROOT, attr::HARNESS, harness), 0).unwrap();
         assert_eq!(current_todo_texts(&dom), vec![harness; expected]);
     }
 }
@@ -146,9 +146,9 @@ fn apply_cases() {
         ("index past end", prepare(insert_at(TURN, 9, ElementKind::Message, [(attr::ROLE, Role::User)], "")), Some(Errc::InvalidArgument)),
         ("seq gap", Patch { seq: before.seq() + 2, node: TURN, ts: 0, op: Op::Remove }, Some(Errc::Conflict)),
         ("missing node", prepare(Draft::append(NodeId(99), "x")), Some(Errc::NotFound)),
-        ("second root", prepare(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, Attrs::new(), "")), Some(Errc::AlreadyExists)),
+        ("second root", prepare(Draft::insert(DOCUMENT, ElementKind::Session, Attrs::new(), "")), Some(Errc::AlreadyExists)),
         ("id reused", Patch { node: MSG, ..prepare(Draft::insert(TURN, ElementKind::Todo, Attrs::new(), "")) }, Some(Errc::Conflict)),
-        ("bad parent", prepare(Draft::insert(NodeId(1), ElementKind::Input, Attrs::new(), "")), Some(Errc::InvalidArgument)),
+        ("bad parent", prepare(Draft::insert(ROOT, ElementKind::Input, Attrs::new(), "")), Some(Errc::InvalidArgument)),
         ("missing required", prepare(Draft::insert(TURN, ElementKind::Message, Attrs::new(), "")), Some(Errc::InvalidArgument)),
         ("bad enum", prepare(Draft::set(MSG, attr::ROLE, "robot")), Some(Errc::InvalidArgument)),
         ("bad type", prepare(Draft::set(TURN, attr::STARTED, "yesterday")), Some(Errc::InvalidArgument)),
@@ -170,29 +170,29 @@ fn apply_cases() {
     let mut dom = before;
     dom.commit(Draft::remove(TURN), 0).unwrap();
     assert_eq!((dom.len(), dom.contains(MSG)), (1, false));
-    assert!(dom.prepare(Draft::insert(NodeId(1), ElementKind::Turn, Attrs::new(), ""), 0).node > MSG);
+    assert!(dom.prepare(Draft::insert(ROOT, ElementKind::Turn, Attrs::new(), ""), 0).node > MSG);
 }
 
 #[test]
 fn from_parts_and_memory_sink_round_trip() {
     let dom = seeded();
-    let nodes: Vec<Node> = dom.iter().cloned().collect();
-    assert_eq!(Dom::from_parts(nodes.clone(), dom.next_id(), dom.seq()).unwrap(), dom);
-    assert_eq!(Dom::from_parts(nodes.clone(), MSG, 0).unwrap_err().code, Errc::Corrupt);
-    let mut detached = nodes.clone();
+    let nodes = || dom.iter().cloned();
+    assert_eq!(Dom::from_parts(nodes(), dom.next_id(), dom.seq()).unwrap(), dom);
+    assert_eq!(Dom::from_parts(nodes(), MSG, 0).unwrap_err().code, Errc::Corrupt);
+    let mut detached: Vec<_> = nodes().collect();
     detached[1].children.clear();
     assert_eq!(Dom::from_parts(detached, dom.next_id(), 0).unwrap_err().code, Errc::Corrupt);
 
     let sink = MemorySink::new();
     let w = DomWriter::new(&sink).at(7);
-    let s = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [(attr::ID, Value::from("s")), (attr::HARNESS, Value::from("h")), (attr::NODE, Value::from("k")), (attr::CREATED, Value::from(1i64))], "");
-    let turn = w.insert(s.unwrap(), ElementKind::Turn, [(attr::STATUS, Value::from(TurnStatus::Running))], "").unwrap();
+    let s = w.insert(DOCUMENT, ElementKind::Session, session("s", "h"), "").unwrap();
+    let turn = w.insert(s, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "").unwrap();
     w.close(turn, TurnStatus::Done).unwrap();
     assert!(w.append(NodeId(77), "x").is_err());
     let mut replayed = Dom::new();
     sink.patches().iter().for_each(|p| replayed.apply(p).unwrap());
     assert_eq!(replayed, sink.dom());
-    assert_eq!(sink.dom().get(turn).unwrap().int_attr(attr::ENDED), Some(7));
+    assert_eq!(replayed.get(turn).unwrap().int_attr(attr::ENDED), Some(7));
 }
 
 #[test]
@@ -200,10 +200,10 @@ fn xml_golden() {
     let sink = MemorySink::from_dom(seeded());
     let w = DomWriter::new(&sink);
     let call = w.insert(TURN, ElementKind::Call, [(attr::TOOL, Value::from("bash")), ("x-n", Value::from(1.0))], "").unwrap();
-    let d = w.insert(call, ElementKind::Decision, [(attr::KIND, Value::from(DecisionKind::Question))], "").unwrap();
+    let d = w.insert(call, ElementKind::Decision, [(attr::KIND, DecisionKind::Question)], "").unwrap();
     w.set(d, attr::OPTIONS, vec!["Yes".to_owned(), "It's \\ fine".to_owned()]).unwrap();
     let raw = [(attr::HARNESS, Value::from("c")), ("raw", Value::from(b"\x00\xffhi".to_vec())), ("weird name", Value::from("a")), ("_xA", Value::from("b")), ("x-l", Value::from(vec![Value::Int(1), Value::Bytes(vec![1, 2])]))];
-    w.insert(NodeId(1), ElementKind::Ext, raw, "a < b && \"d\"\r").unwrap();
+    w.insert(ROOT, ElementKind::Ext, raw, "a < b && \"d\"\r").unwrap();
     let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!-- omgui session dom: schema 1, seq 7, next nid 7 -->
 <session nid="1" created.int="1" harness="omp" id="s1" node="k">

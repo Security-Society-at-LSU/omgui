@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_codec::ledger::TurnLedger;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, attr, writer::DomWriter};
+use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, Value, attr, writer::DomWriter};
 use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState};
 use omgui_harness_runtime::qualification::{self, Qualification};
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
@@ -149,7 +149,7 @@ impl<M: Send + 'static> Shared<M> {
             let refusal = self.dialect.framing.response(id.clone(), method, Err(RpcError::Protocol(message.clone())));
             self.writer.send(&refusal).map_err(Error::from)
         });
-        let attrs = [(attr::HARNESS, self.dialect.harness), (attr::TYPE, kind), ("x-error", message.as_str())];
+        let attrs = [(attr::HARNESS, Value::from(self.dialect.harness)), (attr::TYPE, kind.into()), ("x-error", message.into())];
         let kept = self.with(|m, w| w.insert((self.dialect.ledger)(m).session, ElementKind::Ext, attrs, raw.to_string()).map(drop));
         self.report(answered.and(kept));
     }
@@ -350,14 +350,12 @@ impl<M: Send + 'static> EngineAdapter<M> {
         Self { dialect, program: program.into(), args: Vec::new(), missing: None, learned: Mutex::default(), guard: None, delegation: Arc::default(), hooks: None }
     }
 
-    pub fn with_guard(mut self, guard: Arc<dyn LaunchGuard>) -> Self {
-        self.guard = Some(guard);
-        self
+    pub fn with_guard(self, guard: Arc<dyn LaunchGuard>) -> Self {
+        Self { guard: Some(guard), ..self }
     }
 
-    pub fn with_hooks(mut self, hooks: &'static dyn DelegationHooks) -> Self {
-        self.hooks = Some(hooks);
-        self
+    pub fn with_hooks(self, hooks: &'static dyn DelegationHooks) -> Self {
+        Self { hooks: Some(hooks), ..self }
     }
 
     fn probes_support(&self) -> bool {

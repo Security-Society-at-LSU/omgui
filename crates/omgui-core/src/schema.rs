@@ -1,10 +1,6 @@
 use omgui_core_api::{Attrs, ElementKind, Value, schema::{ElementSpec, EXTENSION_PREFIX, TEXT}};
 use omgui_util_api::error::{Errc::InvalidArgument, Result, fail};
 
-fn required(kind: ElementKind, name: &str) -> Result<()> {
-    fail(InvalidArgument, format!("<{kind}> requires attribute `{name}`"))
-}
-
 pub fn validate_insert(parent: Option<ElementKind>, kind: ElementKind, attrs: &Attrs) -> Result<()> {
     let spec = kind.spec();
     if !parent.map_or(spec.parents.is_empty(), |p| spec.parents.contains(&p)) {
@@ -15,7 +11,7 @@ pub fn validate_insert(parent: Option<ElementKind>, kind: ElementKind, attrs: &A
         validate_attr(spec, name, Some(value))?;
     }
     spec.attrs.iter().find(|a| a.required && !attrs.contains_key(a.name))
-        .map_or(Ok(()), |a| required(kind, a.name))
+        .map_or(Ok(()), |a| validate_attr(spec, a.name, None))
 }
 
 pub fn validate_set(kind: ElementKind, name: &str, value: Option<&Value>) -> Result<()> {
@@ -34,7 +30,7 @@ fn validate_attr(spec: &ElementSpec, name: &str, value: Option<&Value>) -> Resul
         None => return fail(InvalidArgument, format!("<{kind}> has no attribute `{name}`")),
     };
     match value {
-        None if attr.required => required(kind, name),
+        None if attr.required => fail(InvalidArgument, format!("<{kind}> requires attribute `{name}`")),
         Some(value) if value.value_type() != attr.ty => {
             fail(InvalidArgument, format!("<{kind} {name}> expects {:?}, got {:?}", attr.ty, value.value_type()))
         }
