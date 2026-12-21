@@ -49,7 +49,7 @@ pub fn validate_file_name(name: &str) -> Result<(), &'static str> {
     if name.trim() != name {
         return Err("Attached file name must not have leading or trailing whitespace");
     }
-    if matches!(name, "." | "..") || name.ends_with('.') {
+    if name.ends_with('.') {
         return Err("Attached file name is invalid");
     }
     if name.chars().any(|ch| matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
@@ -59,44 +59,24 @@ pub fn validate_file_name(name: &str) -> Result<(), &'static str> {
         return Err("Attached file name contains disallowed control or formatting characters");
     }
     let stem = name.split('.').next().unwrap_or(name);
-    let is_reserved = matches!(
-        stem.to_ascii_lowercase().as_str(),
-        "aux" | "con" | "nul" | "prn"
-            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
-            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
-    );
-    if is_reserved {
-        return Err("Attached file name uses a reserved system device name");
-    }
+    let reserved = ["aux", "con", "nul", "prn"].iter().any(|s| stem.eq_ignore_ascii_case(s))
+        || stem.strip_suffix(|c| ('1'..='9').contains(&c)).is_some_and(|prefix| prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt"));
+    if reserved { return Err("Attached file name uses a reserved system device name"); }
     Ok(())
 }
 
 fn has_binary_magic(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xff\xd8\xff")
-        || bytes.starts_with(b"GIF87a")
-        || bytes.starts_with(b"GIF89a")
-        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
-    {
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         return Some("Image file");
     }
-    if bytes.starts_with(b"%PDF-") {
-        return Some("PDF document");
-    }
-    if bytes.starts_with(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1") {
-        return Some("OLE2 document");
-    }
-    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") || bytes.starts_with(b"PK\x07\x08") {
-        return Some("ZIP/OOXML archive");
-    }
-    if bytes.starts_with(b"\x7fELF")
-        || bytes.starts_with(b"\x1f\x8b")
-        || bytes.starts_with(b"SQLite format 3\0")
-        || bytes.starts_with(b"MZ")
-    {
-        return Some("Binary file");
-    }
-    None
+    const SIGNATURES: &[(&str, &[&[u8]])] = &[
+        ("Image file", &[crate::sent_images::PNG_SIGNATURE, b"\xff\xd8\xff", b"GIF87a", b"GIF89a"]),
+        ("PDF document", &[b"%PDF-"]),
+        ("OLE2 document", &[b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"]),
+        ("ZIP/OOXML archive", &[b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"]),
+        ("Binary file", &[b"\x7fELF", b"\x1f\x8b", b"SQLite format 3\0", b"MZ"]),
+    ];
+    SIGNATURES.iter().find_map(|&(kind, prefixes)| prefixes.iter().any(|prefix| bytes.starts_with(prefix)).then_some(kind))
 }
 
 fn decode_utf8_text(bytes: &[u8]) -> Option<&str> {
@@ -143,7 +123,7 @@ pub fn persist(session: &Path, files: Vec<RawPromptFile>) -> io::Result<(tempfil
     }
     let batch = crate::platform::private_batch(session, BATCH_PREFIX, BATCH_LEN)?;
     let mut manifest = String::from(MANIFEST_HEADER);
-    let mut inline_sections = Vec::new();
+    let mut sections = String::new();
     let mut inline_remaining = MAX_INLINE_TOTAL_BYTES;
 
     for (index, file) in files.into_iter().enumerate() {
@@ -171,36 +151,25 @@ pub fn persist(session: &Path, files: Vec<RawPromptFile>) -> io::Result<(tempfil
         if let Some(text) = inline && inline_remaining > 0 {
             let budget = MAX_INLINE_PER_FILE_BYTES.min(inline_remaining);
             let excerpt = clip(text, budget);
-            let truncated = excerpt.len() < text.len();
             inline_remaining = inline_remaining.saturating_sub(excerpt.len());
-            let mut section = format!("=== [{ordinal}] {} ===\n", file.name);
-            if text.is_empty() {
-                section.push_str("[empty file]");
-            } else {
-                section.push_str(&sanitize_inline_snippet(excerpt));
-                if truncated {
-                    section.push_str(&format!(
-                        "\n[truncated: showed {} of {} bytes; full file at {staged_path}]",
-                        excerpt.len(),
-                        text.len()
-                    ));
-                }
+            if sections.is_empty() {
+                sections.push_str("\n\n");
+                sections.push_str(INLINE_HEADER);
             }
-            inline_sections.push(section);
+            sections.push_str(&format!("\n=== [{ordinal}] {} ===\n", file.name));
+            if text.is_empty() {
+                sections.push_str("[empty file]");
+            } else {
+                sections.push_str(&sanitize_inline_snippet(excerpt));
+            }
+            if excerpt.len() < text.len() {
+                sections.push_str(&format!("\n[truncated: showed {} of {} bytes; full file at {staged_path}]", excerpt.len(), text.len()));
+            }
         }
     }
-
     sync_dir(batch.path())?;
     sync_dir(session)?;
-
-    if !inline_sections.is_empty() {
-        manifest.push_str("\n\n");
-        manifest.push_str(INLINE_HEADER);
-        for section in inline_sections {
-            manifest.push('\n');
-            manifest.push_str(&section);
-        }
-    }
+    manifest.push_str(&sections);
     Ok((batch, manifest))
 }
 
@@ -227,6 +196,8 @@ mod tests {
 
     #[test]
     fn reference_extensions_and_binary_signatures_override_inline_text() {
+        assert_eq!(classify("file.txt", b"RIFF1234WEBP"), ("Image file", None));
+        assert_eq!(classify("db.txt", b"SQLite format 3\0"), ("Binary file", None));
         assert_eq!(classify("file.PDF", b"plain"), ("PDF document", None));
         assert_eq!(classify(".pdf", b"plain"), ("Code / text", Some("plain")));
         assert_eq!(classify("report.TXT", b"%PDF-1.7"), ("PDF document", None));
@@ -234,14 +205,14 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_unix_and_windows_basenames() {
-        for valid in ["notes.txt", "Makefile", ".gitignore", ".env", "deck.ppt", "report (final) [2026].xlsx"] {
+        for valid in ["notes.txt", "Makefile", ".gitignore", ".env", "com0", "LPT10.txt", "deck.ppt", "report (final) [2026].xlsx"] {
             assert!(validate_file_name(valid).is_ok(), "expected valid name: {valid}");
         }
         for invalid in [
             "", ".", "..", "foo.", " leading.txt", "trailing.txt ",
             "a/b", "a\\b", "C:foo.txt", "notes.txt:stream", "bad<name>.txt", "bad|name",
             "bad\"name", "bad?name", "bad*name", "CON", "con.txt", "NUL.docx", "lpt1.ppt",
-            "COM9", "aux", "line\nbreak.txt", "nul\0byte.txt", "\u{202E}txt.exe",
+            "COM9", "lPt9.txt", "CoM1.zip", "aux", "line\nbreak.txt", "nul\0byte.txt", "\u{202E}txt.exe",
         ] {
             assert!(validate_file_name(invalid).is_err(), "expected invalid name: {invalid:?}");
         }

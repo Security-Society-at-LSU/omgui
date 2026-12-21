@@ -5,17 +5,17 @@ use std::time::Instant;
 use napi::{Error, Result};
 use napi_derive::napi;
 use crate::SessionHandle;
-use omgui_harness_api::SessionState;
+use omgui_harness_api::{SessionState, workspace::LaunchAdmissionStatus};
 use omgui_core_api::{CallStatus, Dom, ElementKind, MessageStatus, TurnStatus, attr};
 use omgui_session::rewind::recovery_block;
 use omgui_util_api::LockExt;
 use omgui_id::random_hex;
 use omgui_util_api::text::ellipsize;
 use omgui_workload::{
-    Control, Group, Limits, Owner, PressureReason, PressureScope, PressureState, PressureStatus,
+    Control, Group, Limits, Owner, PressureScope, PressureState, PressureStatus,
     Protection, Snapshot, Usage,
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use crate::Lease;
 use omgui_napi::{blocking, Operation, invalid, operation_error};
@@ -41,40 +41,6 @@ const STOP_TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 enum ExportProtection {
     Active { limits: Limits },
     Unavailable { reason: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportPressure {
-    available: bool,
-    state: PressureState,
-    enforce: bool,
-    sample_seq: u64,
-    sampled_at_unix_ms: Option<u64>,
-    host_headroom_pct: Option<f64>,
-    cgroup_headroom_pct: Option<f64>,
-    psi_scope: Option<PressureScope>,
-    memory_some_avg10_pct: Option<f64>,
-    memory_full_avg10_pct: Option<f64>,
-    memory_current_bytes: Option<u64>,
-    memory_high_bytes: Option<u64>,
-    swap_current_bytes: Option<u64>,
-    swap_max_bytes: Option<u64>,
-    memory_high_events: Option<u64>,
-    memory_high_delta: Option<u64>,
-    oom_kill_count: Option<u64>,
-    last_reason: Option<PressureReason>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ExportAdmission {
-    delegates: usize,
-    launch_reviews: usize,
-    jam_agents: usize,
-    jam_programs: usize,
-    recovering: bool,
-    shadow_would_defer: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -120,14 +86,16 @@ struct ExportGroup {
     usage: Usage,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkloadSnapshotReport {
     sampled_ms: u64,
     sampled_at_unix_ms: u64,
     protection: ExportProtection,
-    pressure: ExportPressure,
-    admission: Option<ExportAdmission>,
+    #[serde(serialize_with = "serialize_pressure")]
+    pressure: PressureStatus,
+    #[serde(serialize_with = "serialize_admission")]
+    admission: Option<LaunchAdmissionStatus>,
     largest_group_id: Option<String>,
     total: Usage,
     groups: Vec<ExportGroup>,
@@ -181,26 +149,18 @@ fn dom_activity(dom: &Dom) -> Option<(GroupStatus, String)> {
         Some(TurnStatus::Waiting) => return Some((GroupStatus::Waiting, "Waiting for input".into())),
         _ => return None,
     }
-    let label = turn.children.iter().rev().filter_map(|id| dom.get(*id)).find_map(|node| match node.kind {
-        ElementKind::Call
-            if node.str_attr(attr::STATUS).and_then(CallStatus::parse)
-                == Some(CallStatus::Running) =>
-        {
-            let title = node
-                .str_attr(attr::TITLE)
-                .and_then(|title| title.lines().next())
-                .map(str::trim)
-                .filter(|title| !title.is_empty());
-            let cut = ellipsize(title.or(node.str_attr(attr::TOOL)).unwrap_or_default(), MAX_TITLE_CHARS - 1);
-            Some(format!("{}…", cut.trim_end_matches(['…', '.', ' '])))
+    let label = turn.children.iter().rev().filter_map(|id| dom.get(*id)).find_map(|node| {
+        let status = node.str_attr(attr::STATUS)?;
+        match node.kind {
+            ElementKind::Call if status == CallStatus::Running.as_str() => {
+                let title = node.str_attr(attr::TITLE).and_then(|s| s.lines().next()).map(str::trim).filter(|s| !s.is_empty());
+                let cut = ellipsize(title.or(node.str_attr(attr::TOOL)).unwrap_or_default(), MAX_TITLE_CHARS - 1);
+                Some(format!("{}…", cut.trim_end_matches(['…', '.', ' '])))
+            }
+            ElementKind::Message if status == MessageStatus::Streaming.as_str() =>
+                Some(if node.is_thinking() { THINKING_LABEL } else { WORKING_LABEL }.to_owned()),
+            _ => None,
         }
-        ElementKind::Message
-            if node.str_attr(attr::STATUS).and_then(MessageStatus::parse)
-                == Some(MessageStatus::Streaming) =>
-        {
-            Some(if node.is_thinking() { THINKING_LABEL } else { WORKING_LABEL }.to_owned())
-        }
-        _ => None,
     });
     Some((GroupStatus::Working, label.unwrap_or_else(|| WORKING_LABEL.to_owned())))
 }
@@ -243,44 +203,54 @@ fn group_status(group: &Group, session: Option<&SessionMeta>) -> (GroupStatus, S
     session.and_then(|meta| meta.activity.clone()).unwrap_or_else(|| (GroupStatus::Running, "Running".into()))
 }
 
-fn finite(value: Option<f64>) -> Option<f64> {
-    value.filter(|number| number.is_finite())
+fn serialize_admission<S: Serializer>(status: &Option<LaunchAdmissionStatus>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let Some(status) = status else { return serializer.serialize_none() };
+    let mut out = serializer.serialize_struct("ExportAdmission", 6)?;
+    out.serialize_field("delegates", &status.queued.delegates)?;
+    out.serialize_field("launchReviews", &status.queued.launch_reviews)?;
+    out.serialize_field("jamAgents", &status.queued.extension_agents)?;
+    out.serialize_field("jamPrograms", &status.queued.extension_programs)?;
+    out.serialize_field("recovering", &status.recovering)?;
+    out.serialize_field("shadowWouldDefer", &status.shadow_would_defer)?;
+    out.end()
 }
 
-fn export_pressure(pressure: PressureStatus) -> ExportPressure {
+fn serialize_pressure<S: Serializer>(pressure: &PressureStatus, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    let finite = |value: Option<f64>| value.filter(|number| number.is_finite());
     let available = pressure.available || pressure.state != PressureState::Normal;
-    let psi = |readings: omgui_workload::PressureReadings| {
+    let psi = |readings: &omgui_workload::PressureReadings| {
         (finite(readings.memory_some_avg10_pct), finite(readings.memory_full_avg10_pct))
     };
-    let (some, full) = psi(pressure.signals.cgroup);
+    let (some, full) = psi(&pressure.signals.cgroup);
     let (psi_scope, some, full) = match pressure.signals.cgroup_scope {
         Some(scope) if some.is_some() || full.is_some() => (Some(scope), some, full),
         _ => {
-            let (some, full) = psi(pressure.signals.host);
+            let (some, full) = psi(&pressure.signals.host);
             let scope = (some.is_some() || full.is_some()).then_some(PressureScope::Host);
             (scope, some, full)
         }
     };
-    ExportPressure {
-        available,
-        state: pressure.state,
-        enforce: pressure.enforce,
-        sample_seq: pressure.sample_seq,
-        sampled_at_unix_ms: pressure.sampled_at_unix_ms,
-        host_headroom_pct: finite(pressure.signals.host.memory_headroom_pct),
-        cgroup_headroom_pct: finite(pressure.signals.cgroup.memory_headroom_pct),
-        psi_scope,
-        memory_some_avg10_pct: some,
-        memory_full_avg10_pct: full,
-        memory_current_bytes: pressure.signals.cgroup.memory_current_bytes,
-        memory_high_bytes: pressure.signals.cgroup.memory_high_bytes,
-        swap_current_bytes: pressure.signals.cgroup.swap_current_bytes,
-        swap_max_bytes: pressure.signals.cgroup.swap_max_bytes,
-        memory_high_events: pressure.signals.cgroup.memory_high_events,
-        memory_high_delta: pressure.signals.cgroup.memory_high_delta,
-        oom_kill_count: pressure.signals.cgroup.oom_kill_count,
-        last_reason: pressure.last_transition.map(|transition| transition.reason),
-    }
+    let cgroup = &pressure.signals.cgroup;
+    let mut out = serializer.serialize_struct("ExportPressure", 18)?;
+    out.serialize_field("available", &available)?;
+    out.serialize_field("state", &pressure.state)?;
+    out.serialize_field("enforce", &pressure.enforce)?;
+    out.serialize_field("sampleSeq", &pressure.sample_seq)?;
+    out.serialize_field("sampledAtUnixMs", &pressure.sampled_at_unix_ms)?;
+    out.serialize_field("hostHeadroomPct", &finite(pressure.signals.host.memory_headroom_pct))?;
+    out.serialize_field("cgroupHeadroomPct", &finite(cgroup.memory_headroom_pct))?;
+    out.serialize_field("psiScope", &psi_scope)?;
+    out.serialize_field("memorySomeAvg10Pct", &some)?;
+    out.serialize_field("memoryFullAvg10Pct", &full)?;
+    out.serialize_field("memoryCurrentBytes", &cgroup.memory_current_bytes)?;
+    out.serialize_field("memoryHighBytes", &cgroup.memory_high_bytes)?;
+    out.serialize_field("swapCurrentBytes", &cgroup.swap_current_bytes)?;
+    out.serialize_field("swapMaxBytes", &cgroup.swap_max_bytes)?;
+    out.serialize_field("memoryHighEvents", &cgroup.memory_high_events)?;
+    out.serialize_field("memoryHighDelta", &cgroup.memory_high_delta)?;
+    out.serialize_field("oomKillCount", &cgroup.oom_kill_count)?;
+    out.serialize_field("lastReason", &pressure.last_transition.map(|transition| transition.reason))?;
+    out.end()
 }
 
 fn index_sessions(groups: &[Group], mut lookup: impl FnMut(&str) -> SessionMeta) -> HashMap<String, SessionMeta> {
@@ -302,7 +272,7 @@ fn build_report(
     sampled_at_unix_ms: u64,
     mut snapshot: Snapshot,
     pressure: PressureStatus,
-    admission: Option<ExportAdmission>,
+    admission: Option<LaunchAdmissionStatus>,
     sessions: HashMap<String, SessionMeta>,
 ) -> WorkloadSnapshotReport {
     snapshot.groups.sort_unstable_by_key(|group| group.id);
@@ -358,7 +328,7 @@ fn build_report(
         sampled_ms,
         sampled_at_unix_ms,
         protection,
-        pressure: export_pressure(pressure),
+        pressure,
         admission,
         largest_group_id,
         total: snapshot.total,
@@ -389,17 +359,7 @@ pub(crate) async fn process_manager_snapshot(data_dir: String) -> Result<String>
         let snapshot = omgui_workload::snapshot();
         let pressure = omgui_workload::pressure_status();
         let sessions = app.as_ref().map(|app| index_sessions(&snapshot.groups, |id| session_meta(app, id))).unwrap_or_default();
-        let admission = app.as_ref().map(|app| {
-            let status = app.launch_admission_status();
-            ExportAdmission {
-                delegates: status.queued.delegates,
-                launch_reviews: status.queued.launch_reviews,
-                jam_agents: status.queued.extension_agents,
-                jam_programs: status.queued.extension_programs,
-                recovering: status.recovering,
-                shadow_would_defer: status.shadow_would_defer,
-            }
-        });
+        let admission = app.as_ref().map(|app| app.launch_admission_status());
         let report = build_report(
             sampled_ms,
             sampled_at_unix_ms,
@@ -567,7 +527,7 @@ mod tests {
     use omgui_core_api::writer::DomWriter;
     use omgui_core::MemorySink;
     use omgui_workload::{
-        PressureReadings, PressureSignals, PressureThresholds, PressureTransition,
+        PressureReason, PressureReadings, PressureSignals, PressureThresholds, PressureTransition,
     };
 
     fn sample_pressure(state: PressureState, enforce: bool, available: bool) -> PressureStatus {
@@ -618,7 +578,12 @@ mod tests {
         readings.memory_high_events = Some(2_312_276);
         readings.memory_high_delta = Some(81);
         readings.oom_kill_count = Some(0);
-        let json = serde_json::to_value(export_pressure(status)).unwrap();
+        let json = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        assert_eq!(json["sampleSeq"], 7);
+        assert_eq!(json["sampledAtUnixMs"], 1_700_000_000_000u64);
+        assert_eq!(json["enforce"], true);
+        assert_eq!(json["hostHeadroomPct"], 42.5);
+        assert_eq!(json["cgroupHeadroomPct"], 60.0);
         assert_eq!(json["lastReason"], "sustained_workload_reclaim");
         assert_eq!(json["psiScope"], "omgui");
         assert_eq!(json["memoryCurrentBytes"], 14_000);
@@ -634,16 +599,16 @@ mod tests {
     fn exports_psi_from_one_scope_even_when_a_reading_is_missing() {
         let mut status = sample_pressure(PressureState::Watch, true, true);
         status.signals.cgroup.memory_full_avg10_pct = None;
-        let partial = export_pressure(status);
-        assert_eq!(partial.psi_scope, Some(PressureScope::Omgui));
-        assert_eq!(partial.memory_some_avg10_pct, Some(2.0));
-        assert_eq!(partial.memory_full_avg10_pct, None);
+        let partial = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        assert_eq!(partial["psiScope"], "omgui");
+        assert_eq!(partial["memorySomeAvg10Pct"], 2.0);
+        assert_eq!(partial.get("memoryFullAvg10Pct"), Some(&serde_json::Value::Null));
 
         status.signals.cgroup.memory_some_avg10_pct = None;
-        let fallback = export_pressure(status);
-        assert_eq!(fallback.psi_scope, Some(PressureScope::Host));
-        assert_eq!(fallback.memory_some_avg10_pct, Some(1.5));
-        assert_eq!(fallback.memory_full_avg10_pct, Some(0.25));
+        let fallback = serialize_pressure(&status, serde_json::value::Serializer).unwrap();
+        assert_eq!(fallback["psiScope"], "host");
+        assert_eq!(fallback["memorySomeAvg10Pct"], 1.5);
+        assert_eq!(fallback["memoryFullAvg10Pct"], 0.25);
     }
 
     #[test]
@@ -722,6 +687,14 @@ mod tests {
         }
     }
 
+    fn report(snapshot: Snapshot, time: u64, pressure: PressureState, mut sessions: HashMap<&str, SessionMeta>) -> WorkloadSnapshotReport {
+        let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
+        let pressure = sample_pressure(pressure, false, pressure != PressureState::Normal);
+        let report = build_report(time, 1_700_000_000_000 + time, snapshot, pressure, None, metadata);
+        assert!(sessions.is_empty());
+        report
+    }
+
     #[test]
     fn maps_snapshot_groups_labels_controls_and_sorted_order() {
         let job = Usage {
@@ -753,17 +726,7 @@ mod tests {
             groups,
         };
         let active = session(Some("Fix parser"), GroupStatus::Working, "cargo test…");
-        let mut sessions = HashMap::from([("s1", active)]);
-        let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
-        let report = build_report(
-            2_500,
-            1_700_000_002_500,
-            snapshot,
-            sample_pressure(PressureState::Watch, false, true),
-            None,
-            metadata,
-        );
-        assert!(sessions.is_empty());
+        let report = report(snapshot, 2_500, PressureState::Watch, HashMap::from([("s1", active)]));
         let wire = serde_json::to_value(&report).unwrap();
         assert_eq!(wire["protection"], serde_json::json!({
             "kind": "active",
@@ -777,29 +740,25 @@ mod tests {
         assert_eq!(usage["memoryThrottles"], 1);
         assert_eq!(usage.get("memoryLimitHits").and_then(serde_json::Value::as_u64), cfg!(windows).then_some(2));
         assert_eq!(report.largest_group_id.as_deref(), Some("10"));
-        assert_eq!(
-            report.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
-            ["10", "20", "30"]
-        );
-        let s = &report.groups[0];
-        assert_eq!(s.label, "Session: Fix parser (s1)");
-        assert_eq!(s.state, GroupStatus::Working);
-        assert_eq!(s.state_detail, "cargo test…");
-        assert!(s.can_interrupt && s.can_stop && !s.can_pause && !s.can_resume);
-
-        let term = &report.groups[1];
-        assert_eq!(term.label, "Terminal 4: repo");
-        assert_eq!(term.state, GroupStatus::Paused);
-        assert_eq!(term.state_detail, "Paused");
-        assert!(!term.can_interrupt && !term.can_pause && term.can_resume == !cfg!(windows) && term.can_stop);
-
-        let job = &report.groups[2];
-        assert_eq!(job.label, "Job: MCP: git");
-        assert_eq!(job.state, GroupStatus::Running);
-        assert!(!job.can_interrupt && !job.can_pause && !job.can_resume && job.can_stop);
-        assert!(report.pressure.available);
-        assert_eq!(report.pressure.state, PressureState::Watch);
-        assert_eq!(report.pressure.memory_some_avg10_pct, Some(2.0));
+        let expected = [
+            ("10", "Session: Fix parser (s1)", GroupStatus::Working, "cargo test…", true, false),
+            ("20", "Terminal 4: repo", GroupStatus::Paused, "Paused", false, !cfg!(windows)),
+            ("30", "Job: MCP: git", GroupStatus::Running, "Running", false, false),
+        ];
+        assert_eq!(report.groups.len(), expected.len());
+        for (group, (id, label, state, detail, interrupt, resume)) in report.groups.iter().zip(expected) {
+            assert_eq!(group.id, id);
+            assert_eq!(group.label, label);
+            assert_eq!(group.state, state);
+            assert_eq!(group.state_detail, detail);
+            assert_eq!(group.can_interrupt, interrupt);
+            assert_eq!(group.can_resume, resume);
+            assert!(group.can_stop && !group.can_pause);
+        }
+        assert_eq!(wire.get("admission"), Some(&serde_json::Value::Null));
+        assert_eq!(wire["pressure"]["available"], true);
+        assert_eq!(wire["pressure"]["state"], "watch");
+        assert_eq!(wire["pressure"]["memorySomeAvg10Pct"], 2.0);
     }
 
     #[test]
@@ -810,7 +769,7 @@ mod tests {
             .collect();
         let mut blocked = session(Some("Rewinding"), GroupStatus::Idle, "Idle");
         blocked.rewind_blocked = true;
-        let mut sessions = HashMap::from([
+        let sessions = HashMap::from([
             ("dup", session(None, GroupStatus::Working, "Working…")),
             ("blocked", blocked),
         ]);
@@ -819,16 +778,7 @@ mod tests {
             total: Usage::default(),
             groups,
         };
-        let metadata = index_sessions(&snapshot.groups, |id| sessions.remove(id).unwrap());
-        let report = build_report(
-            100,
-            1_700_000_000_100,
-            snapshot,
-            sample_pressure(PressureState::Normal, false, false),
-            None,
-            metadata,
-        );
-        assert!(sessions.is_empty());
+        let report = report(snapshot, 100, PressureState::Normal, sessions);
         assert!(!report.groups[0].can_interrupt);
         assert_eq!(report.groups[0].state, GroupStatus::Running);
         assert!(!report.groups[2].can_interrupt);

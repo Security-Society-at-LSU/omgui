@@ -21,8 +21,8 @@ pub fn project(dom: &Dom) -> Value {
     project_transcript(dom, View::Transcript)
 }
 
-pub(crate) fn project_local_chat(dom: &Dom) -> Value {
-    project_transcript(dom, View::LocalChat)
+pub(crate) fn project_local_chat(dom: &Dom, bound: bool) -> Value {
+    project_transcript(dom, if bound { View::LocalChat } else { View::History })
 }
 
 pub fn preview(dom: &Dom) -> Value {
@@ -30,9 +30,11 @@ pub fn preview(dom: &Dom) -> Value {
 }
 
 #[derive(PartialEq, Eq)]
-enum View { Transcript, LocalChat, Preview }
+enum View { Transcript, LocalChat, History, Preview }
 
 fn project_transcript(dom: &Dom, view: View) -> Value {
+    let local = matches!(view, View::LocalChat | View::History);
+    let live = view != View::History;
     let root = dom.root();
     let latest_turn = crate::latest_turn(dom);
     let approvals = collect_approvals(dom);
@@ -55,17 +57,17 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         working |= active;
         let activity_parent = if is_turn { child.id } else { child.parent };
         for node in dom.descendants(child.id) {
-            if active && node.parent == activity_parent {
+            if live && active && node.parent == activity_parent {
                 consider_activity(dom, &approvals, &mut current_activity, node);
             }
             let row = match node.kind {
                 ElementKind::Decision if view != View::Preview => {
-                    decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id)));
+                    decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id), live));
                     continue;
                 }
                 ElementKind::Message => project_message(node),
                 ElementKind::Call => Some(project_call(dom, &approvals, node)),
-                ElementKind::Compaction if view == View::LocalChat && !node.text.trim().is_empty() =>
+                ElementKind::Compaction if local && !node.text.trim().is_empty() =>
                     Some(row(node, "system", format!("Context compacted\n\n{}", node.text))),
                 ElementKind::Job if !mirrors_shell_call(dom, node, &mut shells) => Some(project_job(node)),
                 ElementKind::Ext => project_notice(node),
@@ -90,7 +92,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
     let mut view = Map::from_iter([
         ("messages".into(), Value::Array(messages)),
         ("status".into(), Value::String(status.to_owned())),
-        ("working".into(), Value::Bool(working)),
+        ("working".into(), Value::Bool(live && working)),
         ("decisions".into(), Value::Array(decisions)),
     ]);
     let todos = current_todos(dom);
@@ -106,7 +108,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
         view.insert("composerActivity".into(), activity);
     }
     if let Some(root) = root {
-        for (name, attr) in [("cwd", attr::CWD), ("mode", attr::MODE)] {
+        for (name, attr) in [("cwd", attr::CWD), ("mode", attr::MODE)].into_iter().chain(local.then_some(("model", attr::MODEL))) {
             if let Some(value) = root.str_attr(attr) {
                 view.insert(name.into(), Value::String(value.to_owned()));
             }
@@ -343,18 +345,13 @@ fn project_message(node: &Node) -> Option<Value> {
         Some(MessageStatus::Cancelled) if role == Role::Assistant.as_str() => Some("[interrupted]"),
         _ => None,
     };
-    let mut projected = match marker {
-        Some(marker) if text.trim().is_empty() => row(node, role, marker),
-        Some(marker) => row(node, role, format!("{text}\n\n{marker}")),
+    let text = match marker {
+        Some(marker) if text.trim().is_empty() => marker.to_owned(),
+        Some(marker) => format!("{text}\n\n{marker}"),
         None if text.trim().is_empty() && images.is_empty() && files.is_empty() => return None,
-        None => row(node, role, text),
+        None => text.to_owned(),
     };
-    if !images.is_empty() {
-        projected["images"] = Value::Array(images);
-    }
-    if !files.is_empty() {
-        projected["files"] = serde_json::to_value(&files).unwrap_or_else(|_| Value::Array(Vec::new()));
-    }
+    let mut projected = message_row(node.id.to_string(), role, text, images, files);
     if role == "reasoning" {
         let label = if status == Some(MessageStatus::Streaming) { "Thinking…" } else { "Thought" };
         projected["activity"] = activity("thought", label, status.map(MessageStatus::as_str), None);
@@ -399,12 +396,34 @@ fn imported_omp_image_count(node: &Node) -> u32 {
     })
 }
 
+pub(crate) fn queued(sequence: u64, prompt: &omgui_harness_api::Prompt) -> Value {
+    let files = prompt.context.as_deref().map(sent_files::parse_manifest_files).unwrap_or_default();
+    let plural = |n| if n == 1 { "" } else { "s" };
+    let text = match (prompt.sent_images.len(), files.len()) {
+        (0, 0) => prompt.text.clone(),
+        _ if !prompt.text.trim().is_empty() => prompt.text.clone(),
+        (i, 0) => format!("{i} image attachment{}", plural(i)),
+        (0, f) => format!("{f} file attachment{}", plural(f)),
+        (i, f) => format!("{i} image{}, {f} file attachment{}", plural(i), plural(f)),
+    };
+    message_row(crate::queued_row_id(sequence), "queued", text, Vec::new(), files)
+}
+
 fn row(node: &Node, role: &str, text: impl Into<String>) -> Value {
-    Value::Object(Map::from_iter([
-        ("id".into(), Value::String(node.id.to_string())),
+    message_row(node.id.to_string(), role, text.into(), Vec::new(), Vec::new())
+}
+
+fn message_row(id: String, role: &str, text: String, images: Vec<Value>, files: Vec<sent_files::SentFileSummary>) -> Value {
+    let mut fields = Map::from_iter([
+        ("id".into(), Value::String(id)),
         ("role".into(), Value::String(role.into())),
-        ("text".into(), Value::String(text.into())),
-    ]))
+        ("text".into(), Value::String(text)),
+    ]);
+    if !images.is_empty() { fields.insert("images".into(), Value::Array(images)); }
+    if !files.is_empty() {
+        fields.insert("files".into(), serde_json::to_value(files).unwrap_or_else(|_| Value::Array(Vec::new())));
+    }
+    Value::Object(fields)
 }
 
 fn activity(kind: &str, label: &str, status: Option<&str>, duration_ms: Option<i64>) -> Value {
@@ -809,7 +828,7 @@ mod tests {
             {"id": message.to_string(), "role": "user", "text": "Continue"},
         ]));
         assert_eq!(sink.with_dom(preview), sink.with_dom(project)["messages"]);
-        assert_eq!(sink.with_dom(project_local_chat)["messages"], json!([
+        assert_eq!(sink.with_dom(|dom| project_local_chat(dom, true))["messages"], json!([
             {"id": first.to_string(), "role": "system", "text": "Context compacted\n\nFirst summary"},
             {"id": message.to_string(), "role": "user", "text": "Continue"},
             {"id": second.to_string(), "role": "system", "text": "Context compacted\n\nSecond summary"},
@@ -1004,6 +1023,29 @@ mod tests {
         assert_eq!(sink.with_dom(|dom| project_commands(dom, Some("claude"))), None, "a protocol without ACP advertisements reads nothing");
     }
 
+    fn start_bash(id: &str, command: &str) -> Value {
+        json!({"type":"tool_execution_start","toolCallId":id,"toolName":"bash","args":{"command":command}})
+    }
+
+    fn partial_output(id: &str, name: &str, text: &str) -> Value {
+        json!({"type":"tool_execution_update","toolCallId":id,"toolName":name,
+            "partialResult":{"content":[{"type":"text","text":text}]}
+        })
+    }
+
+    fn executed_command(command: &str, status: &str, output: &str, start: i64, duration: Option<i64>) -> Value {
+        json!({
+            "kind":"command","label":format!("Ran {command}"),"status":status,"durationMs":duration,
+            "preview":{"kind":"command","input":command,"output":output,"startedAt":start}
+        })
+    }
+
+    fn pending_tool(index: u32, id: &str, name: &str) -> Value {
+        tool_block(index, "toolcall_start", json!({
+            "block":{"id":id,"name":name,"arguments":{},"type":"toolCall"}
+        }))
+    }
+
     fn tool_block(index: u32, kind: &str, fields: Value) -> Value {
         let mut event = fields;
         event["type"] = kind.into();
@@ -1015,22 +1057,13 @@ mod tests {
     fn omp_live_preview_streams_command_snapshots_on_the_call_and_settles_with_real_duration() {
         let (sink, mut mapper) = omp_preview_fixture();
         let mut frame = |at, value| omp_frame(&sink, &mut mapper, at, value);
-        let pending = frame(10, tool_block(0, "toolcall_start", json!({
-            "block":{"id":"cmd","name":"bash","arguments":{},"type":"toolCall"}
-        })));
+        let pending = frame(10, pending_tool(0, "cmd", "bash"));
         let id = &pending["messages"][0]["id"];
-        let started = frame(250, json!({
-            "type":"tool_execution_start","toolCallId":"cmd","toolName":"bash","args":{"command":"printf 'one\\ntwo\\n'"}
-        }));
+        let started = frame(250, start_bash("cmd", "printf 'one\\ntwo\\n'"));
         assert_eq!(&started["messages"][0]["id"], id);
-        assert_eq!(started["messages"][0]["activity"], json!({
-            "kind":"command","label":"Ran printf 'one\\ntwo\\n'","status":"running","durationMs":null,
-            "preview":{"kind":"command","input":"printf 'one\\ntwo\\n'","output":"","startedAt":250}
-        }));
+        assert_eq!(started["messages"][0]["activity"], executed_command("printf 'one\\ntwo\\n'", "running", "", 250, None));
         for (at, output) in [(400, "one\n"), (900, "one\ntwo\n")] {
-            let tick = frame(at, json!({"type":"tool_execution_update","toolCallId":"cmd","toolName":"bash",
-                "partialResult":{"content":[{"type":"text","text":output}]}
-            }));
+            let tick = frame(at, partial_output("cmd", "bash", output));
             assert_eq!(tick["messages"].as_array().unwrap().len(), 1);
             assert_eq!(tick["messages"][0]["activity"]["preview"]["output"], output);
             assert_eq!(tick["messages"][0]["activity"]["preview"]["startedAt"], 250);
@@ -1045,9 +1078,7 @@ mod tests {
     }
 
     fn omp_bash_approval(sink: &MemorySink, mapper: &mut impl Transcript) -> Value {
-        omp_frame(sink, mapper, 100, json!({
-            "type":"tool_execution_start","toolCallId":"cmd","toolName":"bash","args":{"command":"pwd"}
-        }));
+        omp_frame(sink, mapper, 100, start_bash("cmd", "pwd"));
         omp_frame(sink, mapper, 120, json!({
             "type":"extension_ui_request","id":"approval","method":"select",
             "title":"Allow tool: bash\nArguments: {\"command\":\"pwd\"}",
@@ -1109,10 +1140,7 @@ mod tests {
             "type":"tool_execution_end","toolCallId":"cmd",
             "result":{"content":[{"type":"text","text":"/workspace\n"}]}
         }));
-        assert_eq!(settled["messages"][0]["activity"], json!({
-            "kind":"command","label":"Ran pwd","status":"done","durationMs":350,
-            "preview":{"kind":"command","input":"pwd","output":"/workspace\n","startedAt":100}
-        }));
+        assert_eq!(settled["messages"][0]["activity"], executed_command("pwd", "done", "/workspace\n", 100, Some(350)));
     }
 
     #[test]
@@ -1150,19 +1178,14 @@ mod tests {
         for (index, call) in [approved, unassociated].into_iter().enumerate() {
             let row = &failed["messages"][index];
             assert_eq!(row["id"], call.to_string());
-            assert_eq!(row["activity"], json!({
-                "kind":"command","label":"Ran cat notes.txt","status":"error","durationMs":30,
-                "preview":{"kind":"command","input":"cat notes.txt","output":"permission denied","startedAt":20}
-            }));
+            assert_eq!(row["activity"], executed_command("cat notes.txt", "error", "permission denied", 20, Some(30)));
         }
     }
 
     #[test]
     fn omp_ambiguous_approval_keeps_unconfirmed_calls_neutral() {
         let (sink, mut mapper) = omp_preview_fixture();
-        omp_frame(&sink, &mut mapper, 80, json!({
-            "type":"tool_execution_start","toolCallId":"confirmed","toolName":"bash","args":{"command":"pwd -P"}
-        }));
+        omp_frame(&sink, &mut mapper, 80, start_bash("confirmed", "pwd -P"));
         let waiting = omp_bash_approval(&sink, &mut mapper);
         assert_eq!(waiting["decisions"].as_array().unwrap().len(), 1);
         assert!(waiting.get("composerActivity").is_none());
@@ -1176,14 +1199,8 @@ mod tests {
         }));
         assert_eq!(failed["messages"][1]["activity"], unstarted_command("pwd", "error"));
         assert!(!failed["messages"][1]["text"].as_str().unwrap().contains("reviewer"));
-        let ran = omp_frame(&sink, &mut mapper, 400, json!({
-            "type":"tool_execution_update","toolCallId":"confirmed","toolName":"bash",
-            "partialResult":{"content":[{"type":"text","text":"/work\n"}]}
-        }));
-        assert_eq!(ran["messages"][0]["activity"], json!({
-            "kind":"command","label":"Ran pwd -P","status":"running","durationMs":null,
-            "preview":{"kind":"command","input":"pwd -P","output":"/work\n","startedAt":80}
-        }));
+        let ran = omp_frame(&sink, &mut mapper, 400, partial_output("confirmed", "bash", "/work\n"));
+        assert_eq!(ran["messages"][0]["activity"], executed_command("pwd -P", "running", "/work\n", 80, None));
     }
 
     #[test]
@@ -1205,9 +1222,7 @@ mod tests {
     fn omp_interruption_before_approval_or_execution_does_not_claim_commands_ran() {
         let (sink, mut mapper) = omp_preview_fixture();
         omp_bash_approval(&sink, &mut mapper);
-        omp_frame(&sink, &mut mapper, 130, tool_block(0, "toolcall_start", json!({
-            "block":{"id":"unfinished","name":"bash","arguments":{},"type":"toolCall"}
-        })));
+        omp_frame(&sink, &mut mapper, 130, pending_tool(0, "unfinished", "bash"));
         let pending = omp_frame(&sink, &mut mapper, 140, tool_block(0, "toolcall_delta", json!({
             "delta":"{\"command\":\"p"
         })));
@@ -1246,9 +1261,7 @@ mod tests {
         frame(80, json!({"type":"tool_execution_start","toolCallId":"write","toolName":"write",
             "intent":"Save the notes","args":{"path":"notes.txt","content":"ready 🚀\n"}
         }));
-        let writing = frame(90, json!({"type":"tool_execution_update","toolCallId":"write","toolName":"write",
-            "partialResult":{"content":[{"type":"text","text":"Writing 11 bytes to notes.txt..."}]}
-        }));
+        let writing = frame(90, partial_output("write", "write", "Writing 11 bytes to notes.txt..."));
         assert_eq!(writing["messages"][0]["activity"]["label"], "Wrote Save the notes");
         assert_eq!(&writing["messages"][0]["id"], &pending["messages"][0]["id"]);
         assert_eq!(writing["messages"][0]["activity"]["preview"], json!({
@@ -1280,9 +1293,7 @@ mod tests {
         }));
         assert_eq!(result["messages"][0]["activity"]["preview"]["output"], "@@ -1 +1 @@\n-old\n+new");
         assert!(result["messages"][0]["text"].as_str().unwrap().contains("Patched notes.txt"));
-        frame(60, tool_block(1, "toolcall_start", json!({
-            "block":{"id":"second","name":"edit","arguments":{},"type":"toolCall"}
-        })));
+        frame(60, pending_tool(1, "second", "edit"));
         frame(70, tool_block(1, "toolcall_delta", json!({"delta":r#""+different\nline"#})));
         let stopped = frame(80, json!({"type":"prompt_result","agentInvoked":true,"status":"aborted"}));
         assert_eq!(stopped["messages"][1]["activity"]["status"], "cancelled");

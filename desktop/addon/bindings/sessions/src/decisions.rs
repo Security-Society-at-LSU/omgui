@@ -156,11 +156,11 @@ impl<'a> Pending<'a> {
     }
 }
 
-pub(super) fn project_card(dom: &Dom, node: &Node, latest_turn: Option<NodeId>) -> Option<Value> {
+pub(super) fn project_card(dom: &Dom, node: &Node, latest_turn: Option<NodeId>, live: bool) -> Option<Value> {
     let settled = Some(node.parent) == latest_turn
         && node.str_attr(attr::STATUS) == Some(DecisionStatus::Cancelled.as_str())
         && node.str_attr(attr::REASON).is_some_and(|reason| !reason.trim().is_empty());
-    if !node.is_waiting_decision() && !settled { return None; }
+    if !(settled || live && node.is_waiting_decision()) { return None; }
     Some(Pending::read(dom, node)?.project(dom))
 }
 
@@ -493,6 +493,10 @@ mod tests {
         let dom = journal("omp", nodes);
         let cards = pending(&dom);
         assert!(cards.as_array().unwrap().iter().map(|card| card["id"].as_str().unwrap()).eq(["8", "2", "6"]));
+        let history = crate::transcript::project_local_chat(&dom, false);
+        assert_eq!(history["decisions"], json!([cards[1]]));
+        assert_eq!(history["working"], false);
+        assert!(history.get("composerActivity").is_none());
         let mut notices = Vec::new();
         project_notices("omp", &dom, &mut notices);
         assert!(notices.iter().map(|notice| notice.id.as_str()).eq(["8", "6"]));
