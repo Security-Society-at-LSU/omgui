@@ -20,8 +20,7 @@ const isLinux = process.platform === 'linux';
 const isWindows = process.platform === 'win32';
 const isMac = process.platform === 'darwin';
 const helper = fileURLToPath(new URL('../../../native/omgui-files', import.meta.url));
-if (isMac) process.env.OMGUI_FILES_HELPER ??= helper;
-const configuredHelper = process.env.OMGUI_FILES_HELPER;
+if (isMac) process.env.OMGUI_FILES_HELPER = helper;
 
 const {readProjectDiff: loadDiff} = await tsImport('../host/projectDiff.ts', import.meta.url);
 
@@ -511,10 +510,7 @@ async function withHelper(t, script) {
   t.after(() => rm(join(path, '..'), {force: true, recursive: true}));
   if (script) await writeFile(path, script, {mode: 0o755});
   process.env.OMGUI_FILES_HELPER = path;
-  t.after(() => {
-    if (configuredHelper === undefined) delete process.env.OMGUI_FILES_HELPER;
-    else process.env.OMGUI_FILES_HELPER = configuredHelper;
-  });
+  t.after(() => { process.env.OMGUI_FILES_HELPER = helper; });
   return path;
 }
 
