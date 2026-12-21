@@ -10,7 +10,7 @@ use omgui_projects::{FileSettingsStore, LiveSessions, ProjectService, ProjectSum
 use omgui_trust::{GrantStore, Resource};
 use serde::{Deserialize, Serialize};
 
-use crate::configuration::notes::{require_project, valid_project};
+use crate::configuration::notes::{require_project, require_session_project, valid_project};
 use crate::configuration::preferences::{digest, edit_sidebar_project};
 use crate::runtime::Lease;
 use omgui_napi::{Operation, operation_error, validate_session_id};
@@ -121,21 +121,19 @@ fn serialize_overview(overview: ProjectOverview) -> Result<String> {
 }
 
 fn apply_project_settings_edit(current: ProjectSettings, edit: ProjectSettingsEditDto) -> ProjectSettings {
+    let trimmed = |text: Option<&str>| text.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let mut seen = HashSet::new();
-    let mut pinned = Vec::new();
-    for item in edit.pinned {
+    let pinned = edit.pinned.iter().filter_map(|item| {
         let path = item.path.trim();
-        if path.is_empty() || !seen.insert(path.to_owned()) {
-            continue;
-        }
-        let note = item.note.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned);
-        pinned.push(PinnedFile { path: path.to_owned(), note });
-    }
-    let digest_model = edit.digest_model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned);
+        (!path.is_empty() && seen.insert(path)).then(|| PinnedFile {
+            path: path.to_owned(),
+            note: trimmed(item.note.as_deref()),
+        })
+    }).collect();
     ProjectSettings {
         instructions: edit.instructions.trim_end().to_owned(),
         pinned,
-        digest_model,
+        digest_model: trimmed(edit.digest_model.as_deref()),
         ..current
     }
 }
@@ -170,27 +168,25 @@ fn validate_project_folder(raw: &str) -> Result<PathBuf> {
 #[napi]
 async fn list_projects(data_dir: String) -> Result<String> {
     Lease::acquire(data_dir).await?.projects(|lease| {
-        lease.with_history(|app| {
-            let store = FileSettingsStore::in_data_dir(lease.data_dir());
-            let rows = if let Some(app) = app {
-                let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
-                let mut rows = service.projects().operation("List projects")?;
-                rows.retain(|summary| valid_project(&summary.name));
-                rows
-            } else {
-                let mut rows = Vec::new();
-                for name in store.note_projects().operation("List projects")? {
-                    if !valid_project(&name) {
-                        continue;
-                    }
-                    let cwd = store.load(&name).operation("Load project settings")?
-                        .folder.map(|dir| dir.to_string_lossy().into_owned());
-                    rows.push(ProjectSummary { name, cwd, sessions: 0, last_active: 0 });
+        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+        let rows = if let Some(app) = lease.application_history()? {
+            let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
+            let mut rows = service.projects().operation("List projects")?;
+            rows.retain(|summary| valid_project(&summary.name));
+            rows
+        } else {
+            let mut rows = Vec::new();
+            for name in store.note_projects().operation("List projects")? {
+                if !valid_project(&name) {
+                    continue;
                 }
-                rows
-            };
-            serde_json::to_string(&rows).operation("Serialize projects")
-        })
+                let cwd = store.load(&name).operation("Load project settings")?
+                    .folder.map(|dir| dir.to_string_lossy().into_owned());
+                rows.push(ProjectSummary { name, cwd, sessions: 0, last_active: 0 });
+            }
+            rows
+        };
+        serde_json::to_string(&rows).operation("Serialize projects")
     }).await
 }
 
@@ -198,32 +194,20 @@ async fn list_projects(data_dir: String) -> Result<String> {
 async fn project_overview(data_dir: String, project: String) -> Result<String> {
     validate_source(&project)?;
     Lease::acquire(data_dir).await?.projects(move |lease| {
-        lease.with_history(|app| {
-            let store = FileSettingsStore::in_data_dir(lease.data_dir());
-            let has_stored = store.has_project(&project).operation("Find project")?;
-            let overview = match app {
-                Some(app) => {
-                    if !has_stored {
-                        let has_session = app.list().operation("List session projects")?
-                            .into_iter().any(|row| row.project.as_deref() == Some(project.as_str()));
-                        if !has_session {
-                            return Err(Error::from_reason("Project not found"));
-                        }
-                    }
-                    let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
-                    service.overview(&project).operation("Load project overview")?
-                }
-                None => {
-                    if !has_stored {
-                        return Err(Error::from_reason("Project not found"));
-                    }
-                    let settings = store.load(&project).operation("Load project settings")?;
-                    let cwd = settings.folder.as_ref().map(|dir| dir.to_string_lossy().into_owned());
-                    ProjectOverview { name: project, cwd, settings, sessions: Vec::new() }
-                }
-            };
-            serialize_overview(overview)
-        })
+        let app = lease.application_history()?;
+        let store = FileSettingsStore::in_data_dir(lease.data_dir());
+        if !store.has_project(&project).operation("Find project")? {
+            require_session_project(app.as_ref(), &project)?;
+        }
+        let overview = if let Some(app) = app {
+            let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
+            service.overview(&project).operation("Load project overview")?
+        } else {
+            let settings = store.load(&project).operation("Load project settings")?;
+            let cwd = settings.folder.as_ref().map(|dir| dir.to_string_lossy().into_owned());
+            ProjectOverview { name: project, cwd, settings, sessions: Vec::new() }
+        };
+        serialize_overview(overview)
     }).await
 }
 

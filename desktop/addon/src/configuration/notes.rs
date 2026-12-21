@@ -9,7 +9,7 @@ use omgui_fs::Snapshot;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::runtime::Lease;
+use crate::runtime::{AppHandle, Lease};
 use omgui_napi::{Operation, operation_error};
 
 pub fn valid_project(project: &str) -> bool {
@@ -28,12 +28,19 @@ pub fn require_project(lease: &Lease, store: &FileSettingsStore, project: &str) 
     if !valid_project(project) {
         return Err(Error::new(Status::InvalidArg, "Invalid project name"));
     }
-    if !store.has_project(project).operation("Find project")?
-        && !session_projects(lease)?.contains(project)
-    {
-        return Err(Error::from_reason("Project not found"));
+    if store.has_project(project).operation("Find project")? {
+        return Ok(());
     }
-    Ok(())
+    lease.with_history(|app| require_session_project(app, project))
+}
+
+pub(super) fn require_session_project(app: Option<&AppHandle>, project: &str) -> Result<()> {
+    if let Some(app) = app
+        && app.list().operation("List session projects")?.into_iter().any(|row| row.project.as_deref() == Some(project))
+    {
+        return Ok(());
+    }
+    Err(Error::from_reason("Project not found"))
 }
 
 fn revision(project: &str, shared: bool, file: &Snapshot) -> String {
