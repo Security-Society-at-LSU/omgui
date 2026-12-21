@@ -326,6 +326,12 @@ fn listed_model(entry: &Json) -> Option<HarnessModel> {
     Some(HarnessModel { id, name, provider: "openai".to_owned(), efforts })
 }
 
+fn optional_string(params: &mut Json, key: &str, value: Option<&str>) {
+    if let Some(text) = value {
+        params[key] = text.into();
+    }
+}
+
 fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Preset) -> (&'static str, Json) {
     let mut params = json!({
         "cwd": config.cwd.to_string_lossy(),
@@ -336,12 +342,8 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
     if config.delegated_access.is_some() {
         params["runtimeWorkspaceRoots"] = json!([config.cwd]);
     }
-    if let Some(model) = &config.model {
-        params["model"] = model.as_str().into();
-    }
-    if let Some(context) = &config.context {
-        params["developerInstructions"] = context.as_str().into();
-    }
+    optional_string(&mut params, "model", config.model.as_deref());
+    optional_string(&mut params, "developerInstructions", config.context.as_deref());
     let (method, thread_id, last_turn_id) = match *open {
         Open::Start => {
             if !config.host_tools.is_empty() {
@@ -358,9 +360,7 @@ fn open_request(config: &SessionConfig, open: &Open<'_>, preset: &permission::Pr
     };
     params["threadId"] = thread_id.into();
     params["excludeTurns"] = true.into();
-    if let Some(turn) = last_turn_id {
-        params["lastTurnId"] = turn.into();
-    }
+    optional_string(&mut params, "lastTurnId", last_turn_id);
     (method, params)
 }
 
@@ -441,15 +441,11 @@ impl CodexSession {
         }
     }
 
-    async fn request_raw(&self, method: &str, params: Json) -> std::result::Result<Json, RpcError> {
-        if self.shared.approval.locked().lock_broken {
-            return Err(RpcError::Closed);
-        }
-        self.rpc.request_as(self.rpc.next_id().into(), method, params).await
-    }
-
     async fn request(&self, method: &str, params: Json) -> Result<Json> {
-        self.request_raw(method, params).await.map_err(|error| match error {
+        if self.shared.approval.locked().lock_broken {
+            return Err(RpcError::Closed.into());
+        }
+        self.rpc.request(method, params).await.map_err(|error| match error {
             RpcError::Command { message, .. } => omgui_util_api::error::err(Errc::Protocol, format!("{method}: {message}")),
             other => other.into(),
         })
@@ -459,12 +455,8 @@ impl CodexSession {
         let mut params = json!({ "threadId": self.thread_id.as_ref() });
         params["input"] = turn_input(prompt);
         let settings = self.settings.locked();
-        if let Some(model) = &settings.model {
-            params["model"] = model.as_str().into();
-        }
-        if let Some(effort) = &settings.effort {
-            params["effort"] = effort.as_str().into();
-        }
+        optional_string(&mut params, "model", settings.model.as_deref());
+        optional_string(&mut params, "effort", settings.effort.as_deref());
         if let (Some(mode), Some(model)) = (settings.mode, &settings.model) {
             params["collaborationMode"] = json!({
                 "mode": if mode == SessionMode::Plan { "plan" } else { "default" },

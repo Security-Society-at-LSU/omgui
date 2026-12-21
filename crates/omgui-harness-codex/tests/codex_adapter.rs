@@ -3,14 +3,14 @@ use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 #[cfg(any(target_os = "linux", windows))]
 use omgui_harness_runtime::LevelStatus;
 #[cfg(any(target_os = "linux", windows))]
-use omgui_harness::testing::{delegated, fixture_dir, fixture_file};
+use omgui_harness::testing::delegated;
 use omgui_harness_api::Prompt;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core::MemorySink;
 use omgui_core_api::{ElementKind, attr};
 use omgui_core_api::answer;
 use omgui_harness_codex::CodexAdapter;
-use omgui_harness::testing::{FakeProcess, WatchSink, temporary_path, startup_failures, vote};
+use omgui_harness::testing::{FakeProcess, WatchSink, fixture_dir, fixture_file, fixture_tree, temporary_path, startup_failures, vote};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
@@ -284,21 +284,20 @@ async fn reopen_requires_fresh_confirmation_for_the_right_thread() {
 #[test]
 fn review_includes_parent_codex_servers_and_local_hooks_but_not_instructions() {
     let (dir, cwd) = temporary_path("work");
-    let config = dir.path().join(".codex/config.toml");
-    std::fs::create_dir(dir.path().join(".codex")).unwrap();
-    std::fs::create_dir_all(cwd.join(".codex")).unwrap();
-    std::fs::write(&config, "[mcp_servers.example]").unwrap();
-    std::fs::write(cwd.join(".codex/hooks.json"), r#"{"hooks":{}}"#).unwrap();
-    std::fs::write(cwd.join("AGENTS.md"), "Context only").unwrap();
+    let parent = fixture_dir(dir.path().join(".codex"));
+    let local = fixture_tree(cwd.join(".codex"));
+    let config = fixture_file(parent.join("config.toml"), "[mcp_servers.example]");
+    let hooks = fixture_file(local.join("hooks.json"), r#"{"hooks":{}}"#);
+    fixture_file(cwd.join("AGENTS.md"), "Context only");
     let adapter = CodexAdapter::new("local");
     let review = adapter.launch_review(&cwd).unwrap();
     let entries: Vec<_> = review.iter().filter(|file| file.level <= 1)
         .map(|file| (file.level, file.path.file_name().unwrap().to_str().unwrap(), file.content.as_str())).collect();
     assert_eq!(entries, [(0, "hooks.json", r#"{"hooks":{}}"#), (1, "config.toml", "[mcp_servers.example]")]);
-    std::fs::remove_file(cwd.join(".codex/hooks.json")).unwrap();
-    std::fs::create_dir(cwd.join(".codex/hooks.json")).unwrap();
+    std::fs::remove_file(&hooks).unwrap();
+    std::fs::create_dir(&hooks).unwrap();
     assert_eq!(adapter.launch_review(&cwd).unwrap_err().code, Errc::InvalidArgument);
-    std::fs::remove_dir(cwd.join(".codex/hooks.json")).unwrap();
+    std::fs::remove_dir(hooks).unwrap();
     std::fs::write(&config, vec![b'x'; 64 * 1024 + 1]).unwrap();
     assert_eq!(adapter.launch_review(&cwd).unwrap_err().code, Errc::InvalidArgument);
     #[cfg(unix)]
