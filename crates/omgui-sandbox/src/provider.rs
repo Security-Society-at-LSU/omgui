@@ -298,8 +298,9 @@ fn docker(program: &Path) -> std::process::Command {
     cmd
 }
 
-async fn bounded_command(command: Command, label: &str) -> Result<String> {
-    let command = track_tokio(command, Owner::Job(label.to_owned()))?;
+async fn docker_output(mut command: std::process::Command, args: &[&str], label: &str) -> Result<String> {
+    command.args(args);
+    let command = track_tokio(command.into(), Owner::Job(label.to_owned()))?;
     command_deadline(command, label).await
 }
 
@@ -308,19 +309,13 @@ async fn command_deadline(command: impl Into<omgui_workload::Tracked>, label: &s
         .map_err(|_| omgui_util_api::error::err(Errc::Io, format!("{label} did not respond within 5 s")))?
 }
 
-async fn docker_cli(program: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::from(docker(program));
-    command.args(args);
-    bounded_command(command, "Docker").await
-}
-
 async fn docker_endpoint(program: &Path) -> Result<String> {
     let endpoint = if std::env::var_os("DOCKER_CONTEXT").is_none_or(|value| value.is_empty())
         && let Some(host) = std::env::var_os("DOCKER_HOST").filter(|value| !value.is_empty())
     {
         host.into_string().map_err(|_| omgui_util_api::error::err(Errc::InvalidArgument, "DOCKER_HOST must be UTF-8"))?
     } else {
-        docker_cli(program, &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).await?.trim().to_owned()
+        docker_output(docker(program), &["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], "Docker").await?.trim().to_owned()
     };
     if endpoint.strip_prefix("unix://").is_some_and(|path| Path::new(path).is_absolute()) { Ok(endpoint) }
     else { fail(Errc::Unsupported, "use a local Docker Unix socket; sandbox bind mounts cannot use a remote context") }
@@ -343,17 +338,15 @@ async fn docker_probe(m: &Machine) -> (Availability, String) {
     if !valid_image(&m.config.docker_image) { return (NotConfigured, "Set a valid Docker image name".into()); }
     let check = async {
         let endpoint = docker_endpoint(&program).await?;
-        let mut info = Command::from(docker_cmd(&program, &endpoint));
-        info.args(["info", "--format", "{{.OSType}} {{.Architecture}}"]);
-        let platform = bounded_command(info, "Docker daemon").await?;
+        let command = || docker_cmd(&program, &endpoint);
+        let platform = docker_output(command(), &["info", "--format", "{{.OSType}} {{.Architecture}}"], "Docker daemon").await?;
         let expected = match (std::env::consts::ARCH, platform.trim()) {
             ("aarch64", "linux aarch64" | "linux arm64") => "linux/arm64",
             ("x86_64", "linux x86_64" | "linux amd64") => "linux/amd64",
             _ => return Ok((Unavailable, format!("Docker reports {}; the Linux sandbox stub needs a matching native daemon", platform.trim()))),
         };
-        let mut image = Command::from(docker_cmd(&program, &endpoint));
-        image.args(["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", &m.config.docker_image]);
-        Ok(match bounded_command(image, "Docker image inspect").await {
+        let image = ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", "--", &m.config.docker_image];
+        Ok(match docker_output(command(), &image, "Docker image inspect").await {
             Ok(platform) if platform.trim() == expected => (Ready, format!("Local Linux daemon and image {} available; the stub starts when a run is requested", m.config.docker_image)),
             Ok(platform) => (NotConfigured, format!("Image {} is {}; use an image for {expected}", m.config.docker_image, platform.trim())),
             Err(error) => (NotConfigured, format!("Cannot inspect image {} locally: {error}. Make the image available before starting a sandbox.", m.config.docker_image)),
@@ -415,7 +408,7 @@ async fn docker_start(m: &Machine, spec: SandboxSpec) -> Result<Sandbox> {
     if !valid_image(image) { return fail(Errc::InvalidArgument, "invalid Docker image name"); }
     cmd.args(["--entrypoint", MOUNTED_STUB, "--", image, "/workspace"]);
     tokio::spawn(async move {
-        let created = bounded_command(cmd.into(), "Docker container creation").await?;
+        let created = docker_output(cmd, &[], "Docker container creation").await?;
         let id = created.trim();
         if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             command_deadline(Command::from(docker_rm_request(&program, &endpoint, &spec.name)), "Docker container cleanup").await?;

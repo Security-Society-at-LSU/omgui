@@ -8,7 +8,7 @@ use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft, ElementKind, Patch, PatchSink, SessionMode, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_sandbox::isolation::{apply_patch, patch_files};
-use omgui_sandbox::proto::ExecRequest;
+use omgui_sandbox::proto::{self, ExecRequest};
 use omgui_sandbox::{Admission, Approvals, Channel, Machine, OpenJournal, PeerLink, Sandbox, SandboxEvent, SandboxKind, SandboxService, SandboxSpec, SandboxTaskResult, StubClient};
 use omgui_util_api::error::{Errc, Result};
 use std::path::{Path, PathBuf};
@@ -56,14 +56,14 @@ const CHANGE_FILES: &str = "rm gone.txt && mkdir new && echo new > new/file";
 const CHANGE_FILES: &str = r"del gone.txt && mkdir new && echo new> new\file";
 
 #[cfg(unix)]
-const PRINT_HOST_KEY: &str = r#"{"command":"printf '%s' \"${HOST_API_KEY-unset}\""}"#;
+const PRINT_HOST_KEY: &str = r#"printf '%s' "${HOST_API_KEY-unset}""#;
 #[cfg(windows)]
-const PRINT_HOST_KEY: &str = r#"{"command":"if defined HOST_API_KEY (echo %HOST_API_KEY%) else (echo unset)"}"#;
+const PRINT_HOST_KEY: &str = "if defined HOST_API_KEY (echo %HOST_API_KEY%) else (echo unset)";
 
 #[cfg(unix)]
-const OVERWRITE_TRACKED: &str = r#"{"command":"printf 'changed\\n' > tracked.txt"}"#;
+const OVERWRITE_TRACKED: &str = r"printf 'changed\n' > tracked.txt";
 #[cfg(windows)]
-const OVERWRITE_TRACKED: &str = r#"{"command":"echo changed> tracked.txt"}"#;
+const OVERWRITE_TRACKED: &str = "echo changed> tracked.txt";
 
 struct NoPersist;
 impl Persist for NoPersist {
@@ -113,9 +113,25 @@ fn repository() -> tempfile::TempDir {
     dir
 }
 
+fn assert_checkout_removed(repo: &tempfile::TempDir) {
+    assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(), "original\n");
+    let worktrees = std::process::Command::new("git").args(["worktree", "list"]).current_dir(repo.path()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&worktrees.stdout).lines().count(), 1, "the isolated worktree was removed");
+}
+
+type ToolCall = (&'static str, serde_json::Value);
+
+fn read(path: &str) -> ToolCall {
+    ("sandbox_read", json!({ "path": path }))
+}
+
+fn write(path: &str, content: &str) -> ToolCall {
+    ("sandbox_write", json!({ "path": path, "content": content }))
+}
+
 #[derive(Clone, Default)]
 struct Scripted {
-    calls: &'static [(&'static str, &'static str)],
+    calls: Vec<ToolCall>,
     asks: bool,
     check: Option<fn(&SessionConfig)>,
     log: Arc<Mutex<Vec<String>>>,
@@ -137,8 +153,8 @@ struct Session {
 
 impl Session {
     async fn call(&self) -> Result<()> {
-        for (tool, args) in self.script.calls {
-            let output = call(&self.tools, CallCtx { session_id: self.id.clone(), ..Default::default() }, tool, serde_json::from_str(args)?).await?;
+        for (tool, args) in &self.script.calls {
+            let output = call(&self.tools, CallCtx { session_id: self.id.clone(), ..Default::default() }, tool, args.clone()).await?;
             self.script.log.lock().unwrap().push(output.joined_text());
         }
         self.script.called.notify_one();
@@ -211,6 +227,11 @@ fn admission() -> Admission {
     Admission { kinds: Some(vec![SandboxKind::Local]), lock_options: true, approvals: Approvals::Deny, check: None, cancel: None }
 }
 
+fn scripted_tool(service: &SandboxService, workspace: &tempfile::TempDir, calls: Vec<ToolCall>) -> (ToolSpec, Arc<Scripted>) {
+    let adapter = Arc::new(Scripted { calls, ..Scripted::default() });
+    (service.host_tool(adapter.clone(), &parent(workspace)).unwrap(), adapter)
+}
+
 async fn run_task(spec: ToolSpec, args: serde_json::Value) -> Result<SandboxTaskResult> {
     let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
     let run = call(std::slice::from_ref(&spec), ctx, "sandbox_task", args);
@@ -247,6 +268,15 @@ async fn cancellation_reaches_existing_and_late_listeners_when_the_admitter_clos
     timeout(Duration::from_secs(1), cancel.cancelled()).await.unwrap();
     assert!(late.is_cancelled());
     timeout(Duration::from_secs(1), late.cancelled()).await.unwrap();
+}
+
+#[test]
+fn protocol_frames_prefix_the_postcard_body_with_a_little_endian_length() {
+    let response = proto::Response::Stdout { id: 257, data: vec![42; 512] };
+    let frame = proto::frame(&response);
+    let body = postcard::to_stdvec(&response).unwrap();
+    assert_eq!(&frame[..4], &(body.len() as u32).to_le_bytes());
+    assert_eq!(frame[4..], body);
 }
 
 async fn connect(root: &Path) -> (StubClient, Sandbox) {
@@ -298,12 +328,12 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     let mut template = parent(&repo);
     template.env.insert("HOST_API_KEY".into(), "host-only-value".into());
     let adapter = Arc::new(Scripted {
-        calls: &[
-            ("sandbox_bash", PRINT_HOST_KEY),
-            ("sandbox_write", r#"{"path":"notes/hello.txt","content":"from the sandbox\n"}"#),
-            ("sandbox_bash", OVERWRITE_TRACKED),
-            ("sandbox_list", r#"{"path":"notes"}"#),
-            ("sandbox_read", r#"{"path":"notes/hello.txt","limit":4}"#),
+        calls: vec![
+            ("sandbox_bash", json!({ "command": PRINT_HOST_KEY })),
+            write("notes/hello.txt", "from the sandbox\n"),
+            ("sandbox_bash", json!({ "command": OVERWRITE_TRACKED })),
+            ("sandbox_list", json!({ "path": "notes" })),
+            ("sandbox_read", json!({ "path": "notes/hello.txt", "limit": 4 })),
         ],
         asks: true,
         check: Some(|config| {
@@ -331,9 +361,7 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     let files: Vec<_> = patch_files(&patch).into_iter().map(|file| file.path).collect();
     assert_eq!(files, ["notes/hello.txt", "tracked.txt"]);
     assert!(!repo.path().join("notes").exists());
-    assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(), "original\n");
-    let worktrees = std::process::Command::new("git").args(["worktree", "list"]).current_dir(repo.path()).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&worktrees.stdout).lines().count(), 1, "the isolated worktree was removed");
+    assert_checkout_removed(&repo);
 
     let SandboxEvent::Started(run) = events.recv().await.unwrap() else { panic!("a start first") };
     assert_eq!((run.parent.as_str(), run.kind, run.isolated, run.worker.as_str()), ("parent", SandboxKind::Local, true, result.session_id.as_str()));
@@ -382,9 +410,7 @@ async fn cancellation_stops_the_worker_and_waits_for_its_teardown() {
     let adapter = Arc::new(Scripted { hang: true, ..Scripted::default() });
     let args = json!({"task": "keep working", "kind": "local"});
     cancel_worker(&repo, service(), &adapter, &adapter.started, admission(), args).await;
-    assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(), "original\n", "the cancelled run changed the workspace");
-    let worktrees = std::process::Command::new("git").args(["worktree", "list"]).current_dir(repo.path()).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&worktrees.stdout).lines().count(), 1, "the isolated checkout is removed");
+    assert_checkout_removed(&repo);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -449,21 +475,16 @@ async fn omitted_isolation_uses_a_git_checkout_and_preserves_existing_edits() {
     std::fs::write(repo.path().join("draft.txt"), "untracked host\n").unwrap();
     let service = service();
     let mut events = service.subscribe();
-    let adapter = Arc::new(Scripted {
-        calls: &[
-            ("sandbox_read", r#"{"path":"tracked.txt"}"#),
-            ("sandbox_read", r#"{"path":"draft.txt"}"#),
-            ("sandbox_write", r#"{"path":"tracked.txt","content":"worker edit\n"}"#),
-            ("sandbox_write", r#"{"path":"new.txt","content":"worker file\n"}"#),
-        ],
-        ..Scripted::default()
-    });
-    let log = Arc::clone(&adapter.log);
-    let spec = service.host_tool(adapter, &parent(&repo)).unwrap();
+    let (spec, adapter) = scripted_tool(&service, &repo, vec![
+        read("tracked.txt"),
+        read("draft.txt"),
+        write("tracked.txt", "worker edit\n"),
+        write("new.txt", "worker file\n"),
+    ]);
     assert_eq!(spec.input_schema["properties"]["isolation"]["default"], true);
     let args = json!({"task": "Edit the notes", "kind": "local"});
     let result = run_task(spec, args).await.unwrap();
-    let log = log.lock().unwrap().clone();
+    let log = adapter.log.lock().unwrap().clone();
     assert_eq!(log[0], "host draft\n");
     assert_eq!(log[1], "untracked host\n");
     let patch = result.patch.expect("omitted isolation returns a patch");
@@ -482,31 +503,25 @@ async fn omitted_isolation_uses_a_git_checkout_and_preserves_existing_edits() {
 async fn explicit_direct_writes_change_git_and_non_git_workspaces_without_a_patch() {
     let repo = repository();
     let service = service();
-    let adapter = Arc::new(Scripted {
-        calls: &[("sandbox_write", r#"{"path":"tracked.txt","content":"direct\n"}"#)],
-        ..Scripted::default()
-    });
-    let spec = service.host_tool(adapter, &parent(&repo)).unwrap();
+    let (spec, _) = scripted_tool(&service, &repo, vec![write("tracked.txt", "direct\n")]);
     let result = run_task(spec, json!({"task": "Direct", "kind": "local", "isolation": false})).await.unwrap();
     assert!(result.patch.is_none());
     assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap().replace("\r\n", "\n"), "direct\n");
 
+    let args = json!({"task": "Direct plain", "kind": "local", "isolation": false});
+    direct_workspace(&service, "existing.txt", "keep\n", "new\n", args).await;
+}
+
+async fn direct_workspace(service: &SandboxService, path: &str, original: &str, content: &str, args: serde_json::Value) {
     let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("existing.txt"), "keep\n").unwrap();
-    let adapter = Arc::new(Scripted {
-        calls: &[
-            ("sandbox_read", r#"{"path":"existing.txt"}"#),
-            ("sandbox_write", r#"{"path":"new.txt","content":"new\n"}"#),
-        ],
-        ..Scripted::default()
-    });
-    let log = Arc::clone(&adapter.log);
-    let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
-    let result = run_task(spec, json!({"task": "Direct plain", "kind": "local", "isolation": false})).await.unwrap();
+    let existing = workspace.path().join(path);
+    std::fs::write(&existing, original).unwrap();
+    let (spec, adapter) = scripted_tool(service, &workspace, vec![read(path), write("new.txt", content)]);
+    let result = run_task(spec, args).await.unwrap();
     assert!(result.patch.is_none());
-    assert_eq!(log.lock().unwrap()[0], "keep\n");
-    assert_eq!(std::fs::read_to_string(workspace.path().join("existing.txt")).unwrap(), "keep\n");
-    assert_eq!(std::fs::read_to_string(workspace.path().join("new.txt")).unwrap().replace("\r\n", "\n"), "new\n");
+    assert_eq!(adapter.log.lock().unwrap()[0], original);
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(workspace.path().join("new.txt")).unwrap().replace("\r\n", "\n"), content);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -519,16 +534,11 @@ async fn omitted_isolation_refuses_non_git_workspaces_without_writing() {
     ] {
         let service = service();
         let mut events = service.subscribe();
-        let adapter = Arc::new(Scripted {
-            calls: &[("sandbox_write", r#"{"path":"kept.txt","content":"changed\n"}"#)],
-            ..Scripted::default()
-        });
-        let log = Arc::clone(&adapter.log);
-        let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
+        let (spec, adapter) = scripted_tool(&service, &workspace, vec![write("kept.txt", "changed\n")]);
         let error = run_task(spec, args).await.unwrap_err();
         assert_eq!(error.code, Errc::Unsupported);
         assert!(error.message.contains("isolation") && error.message.contains("false") && error.message.contains("OS containment"), "{}", error.message);
-        assert!(log.lock().unwrap().is_empty());
+        assert!(adapter.log.lock().unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(workspace.path().join("kept.txt")).unwrap(), "kept\n");
         assert!(matches!(events.recv().await.unwrap(), SandboxEvent::Started(run) if run.isolated));
         assert!(matches!(events.recv().await.unwrap(), SandboxEvent::Failed { .. }));
@@ -537,23 +547,8 @@ async fn omitted_isolation_refuses_non_git_workspaces_without_writing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn copied_sandboxes_copy_back_only_explicit_direct_changes() {
-    let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("kept.txt"), "host\n").unwrap();
-    let service = peer_service();
-    let adapter = Arc::new(Scripted {
-        calls: &[
-            ("sandbox_read", r#"{"path":"kept.txt"}"#),
-            ("sandbox_write", r#"{"path":"new.txt","content":"from peer\n"}"#),
-        ],
-        ..Scripted::default()
-    });
-    let log = Arc::clone(&adapter.log);
-    let spec = service.host_tool(adapter, &parent(&workspace)).unwrap();
-    let result = run_task(spec, json!({"task": "Copy back", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}})).await.unwrap();
-    assert!(result.patch.is_none());
-    assert_eq!(log.lock().unwrap()[0], "host\n");
-    assert_eq!(std::fs::read_to_string(workspace.path().join("kept.txt")).unwrap(), "host\n");
-    assert_eq!(std::fs::read_to_string(workspace.path().join("new.txt")).unwrap().replace("\r\n", "\n"), "from peer\n");
+    let args = json!({"task": "Copy back", "kind": "peer", "isolation": false, "options": {"peer": "peer-key"}});
+    direct_workspace(&peer_service(), "kept.txt", "host\n", "from peer\n", args).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -562,10 +557,7 @@ async fn copied_sandboxes_refuse_partial_copy_back_on_host_edits() {
     std::fs::write(workspace.path().join("tracked.txt"), "original\n").unwrap();
     let service = peer_service();
     let adapter = Arc::new(Scripted {
-        calls: &[
-            ("sandbox_write", r#"{"path":"tracked.txt","content":"sandbox\n"}"#),
-            ("sandbox_write", r#"{"path":"other.txt","content":"other\n"}"#),
-        ],
+        calls: vec![write("tracked.txt", "sandbox\n"), write("other.txt", "other\n")],
         edit: Some((workspace.path().join("tracked.txt"), "host edit\n")),
         ..Scripted::default()
     });
@@ -582,7 +574,7 @@ async fn cancellation_does_not_copy_back_a_copied_workspace() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("kept.txt"), "host\n").unwrap();
     let adapter = Arc::new(Scripted {
-        calls: &[("sandbox_write", r#"{"path":"guest.txt","content":"guest\n"}"#)],
+        calls: vec![write("guest.txt", "guest\n")],
         hang: true,
         ..Scripted::default()
     });
