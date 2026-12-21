@@ -255,9 +255,7 @@ pub(crate) async fn accounts_login(
     let key = provider_key(harness, provider)?;
     let (workspace, backend) = accounts_backend(data_dir).await?;
     let login = provider_entry(&workspace, &backend, &key, |entry| matches!(entry.auth, Auth::Login { .. })).await;
-    if login != Some(true) {
-        return Err(Error::from_reason("This provider does not support sign in."));
-    }
+    omgui_napi::fail_if(login != Some(true), "This provider does not support sign in.")?;
 
     let session_id = random_hex(16);
     let initial = LoginState::new(session_id.clone(), key.harness == omgui_models::service::OMP);
@@ -335,9 +333,7 @@ pub(crate) async fn accounts_login_input(
     validate_login_input(&text)?;
     let session = login_session(data_dir, &session_id).await?
         .ok_or_else(|| Error::from_reason("Sign in session is no longer active."))?;
-    if !session.tx.send_if_modified(LoginState::submit_input) {
-        return Err(Error::from_reason("No login prompt is waiting for input."));
-    }
+    omgui_napi::fail_if(!session.tx.send_if_modified(LoginState::submit_input), "No login prompt is waiting for input.")?;
     session.backend.submit_input(&session.key, text);
     Ok(())
 }

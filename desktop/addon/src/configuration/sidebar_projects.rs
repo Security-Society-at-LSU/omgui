@@ -267,9 +267,8 @@ async fn save_project_settings(data_dir: String, project: String, input_json: St
     super::with_projects(data_dir, move |lease, store| {
         require_project(lease, &store, &project)?;
         let current = store.load(&project).operation("Load project settings")?;
-        if settings_revision(&current) != edit.revision {
-            return Err(Error::from_reason("Project settings changed. Refresh and review them before saving."));
-        }
+        omgui_napi::fail_if(settings_revision(&current) != edit.revision,
+            "Project settings changed. Refresh and review them before saving.")?;
         let updated = apply_project_settings_edit(current, edit);
         let service = project_service(lease, store)?;
         service.save_settings(&project, updated).operation("Save project settings")?;

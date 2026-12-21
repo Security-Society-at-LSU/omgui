@@ -227,9 +227,7 @@ async fn remote_shell_open(data_dir: String, host: String) -> Result<String> {
     }
     let slot = lease.state().resource::<Slot>();
     let mut shells = slot.shells.locked();
-    if shells.open.len() >= MAX_SHELLS {
-        return Err(Error::from_reason("Close a remote shell before opening another"));
-    }
+    omgui_napi::fail_if(shells.open.len() >= MAX_SHELLS, "Close a remote shell before opening another")?;
     let entry = Arc::new(Entry { host, ..Default::default() });
     let running = Arc::clone(&entry);
     let task = tokio::spawn(async move {
@@ -294,9 +292,7 @@ async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: b
     let prompt: u64 = prompt.parse().map_err(|_| invalid("Invalid host key prompt"))?;
     let lease = Lease::acquire(data_dir).await?;
     let app = lease.load().await?;
-    if !host_keys(app).any(|(id, _)| id == prompt) {
-        return Err(Error::from_reason("This host key question is no longer waiting"));
-    }
+    omgui_napi::fail_if(!host_keys(app).any(|(id, _)| id == prompt), "This host key question is no longer waiting")?;
     let value = if trust { omgui_remote::host_prompts::TRUST } else { omgui_remote::host_prompts::REJECT };
     app.answer_host_prompt(prompt, value).await.operation("Answer host key")
 }

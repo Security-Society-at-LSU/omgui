@@ -59,9 +59,7 @@ fn reviewed_exec(host: &mut dyn Host, payload: Value) -> RpcResult {
 
 pub(crate) fn load(lease: &Lease, id: &str, revision: &str) -> Result<store::LoadedTile> {
     let loaded = store::load(lease.data_dir(), id).operation("Load user tile")?;
-    if loaded.revision() != revision {
-        return Err(Error::from_reason("The user tile definition changed. Waiting for the updated catalog."));
-    }
+    omgui_napi::fail_if(loaded.revision() != revision, "The user tile definition changed. Waiting for the updated catalog.")?;
     if loaded.definition.outdated || !extensions::enabled(lease.data_dir(), &loaded.definition.manifest, revision)? {
         return Err(Error::from_reason("Tile extension is disabled"));
     }
@@ -94,9 +92,8 @@ async fn retire_user_tile(data_dir: String, owner: String) -> Result<()> {
 async fn user_tile_rpc(data_dir: String, instance: String, revision: String, frame: String) -> Result<String> {
     if frame.len() > MAX_FRAME { return Err(Error::from_reason("RPC request too large")); }
     let request: Request<HostCall> = serde_json::from_str(&frame).map_err(|e| Error::from_reason(e.to_string()))?;
-    if matches!(request.call, HostCall::Exec { .. } | HostCall::Approval { .. } | HostCall::Answer { .. }) {
-        return Err(Error::from_reason("A reviewed gesture is required"));
-    }
+    omgui_napi::fail_if(matches!(request.call, HostCall::Exec { .. } | HostCall::Approval { .. } | HostCall::Answer { .. }),
+        "A reviewed gesture is required")?;
     dispatch(data_dir, instance, revision, |app, owner| app.extension_request(owner, request)).await
 }
 

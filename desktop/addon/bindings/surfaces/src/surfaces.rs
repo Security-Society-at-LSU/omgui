@@ -336,9 +336,7 @@ impl Surfaces {
     }
 
     fn ensure_running(&self) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::from_reason("The desktop workspace has shut down"));
-        }
+        omgui_napi::fail_if(self.closed.load(Ordering::Acquire), "The desktop workspace has shut down")?;
         Ok(())
     }
 
@@ -380,9 +378,7 @@ impl Surfaces {
     }
 
     fn opened_entry(&self, opened: &Opened, session: Option<&str>) -> Result<String> {
-        if !visible_to(opened.owner.as_deref(), session) {
-            return Err(Error::from_reason("That surface is open for another session"));
-        }
+        omgui_napi::fail_if(!visible_to(opened.owner.as_deref(), session), "That surface is open for another session")?;
         self.entry_json(opened)
     }
 
@@ -461,9 +457,7 @@ impl Surfaces {
             }
             _ => (0, cached(&self.remote_pages.locked(), opened)),
         };
-        if expected.is_some_and(|v| v != version) {
-            return Err(Error::from_reason("The document changed on disk; it is reloading"));
-        }
+        omgui_napi::fail_if(expected.is_some_and(|v| v != version), "The document changed on disk; it is reloading")?;
         if let Some(pages) = pages {
             return Ok((version, pages));
         }
@@ -699,9 +693,8 @@ async fn open_file_surface(surfaces: &Surfaces, session: Option<&str>, path: &Pa
         return Err(invalid(format!("{} isn't an absolute path to a file", path.display())));
     }
     let html = is_html(path);
-    if html && surfaces.hub.config().browser.is_none() {
-        return Err(Error::from_reason("HTML pages open in the browser, and no Chrome or Chromium is installed"));
-    }
+    omgui_napi::fail_if(html && surfaces.hub.config().browser.is_none(),
+        "HTML pages open in the browser, and no Chrome or Chromium is installed")?;
     if !html && Format::from_path(path).is_none() {
         return Err(invalid(format!("{} isn't a PDF, Office, image or HTML file", path.display())));
     }

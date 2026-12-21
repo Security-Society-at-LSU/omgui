@@ -445,9 +445,7 @@ pub(crate) async fn profiles_active_folder(data_dir: String) -> Result<String> {
         ensure_profile_for_edit(store, &config, &config.profile)?;
         let dir = store.dir(&config.profile);
         let meta = std::fs::symlink_metadata(&dir).operation("Locate profile folder")?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(Error::from_reason("Active profile folder is unsafe or missing"));
-        }
+        omgui_napi::fail_if(meta.file_type().is_symlink() || !meta.is_dir(), "Active profile folder is unsafe or missing")?;
         dir.into_os_string()
             .into_string()
             .map_err(|_| Error::from_reason("Profile folder path is not valid UTF-8"))

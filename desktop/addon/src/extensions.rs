@@ -113,9 +113,8 @@ enum Change { Get, Enable, Disable, Approve, Revoke }
 pub(crate) async fn extension_grant(data_dir: String, descriptor: String, revision: String, change: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let m: Manifest = serde_json::from_str(&descriptor).map_err(reason)?;
-    if m.trust == Trust::Bundled || m.entry.runtime != Runtime::Js || !valid_id(&m.id) {
-        return Err(Error::from_reason("Invalid dynamic extension"));
-    }
+    omgui_napi::fail_if(m.trust == Trust::Bundled || m.entry.runtime != Runtime::Js || !valid_id(&m.id),
+        "Invalid dynamic extension")?;
     let change = Change::deserialize(Value::String(change)).map_err(reason)?;
     blocking(move || {
         let data = lease.data_dir();

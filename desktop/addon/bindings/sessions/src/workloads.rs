@@ -310,9 +310,7 @@ fn build_report<'a>(
 }
 
 fn active_group_from_snapshot(snapshot: &Snapshot, id: u64) -> Result<&Group> {
-    if !matches!(snapshot.protection, Protection::Active(_)) {
-        return Err(Error::from_reason("Local process protection is not active"));
-    }
+    omgui_napi::fail_if(!matches!(snapshot.protection, Protection::Active(_)), "Local process protection is not active")?;
     snapshot
         .groups
         .iter()
@@ -354,9 +352,7 @@ pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String
     let (session_id, binding) = blocking(move || {
         let snapshot = omgui_workload::snapshot();
         let group = active_group_from_snapshot(&snapshot, id)?;
-        if group.paused {
-            return Err(Error::from_reason("Cannot interrupt a paused workload"));
-        }
+        omgui_napi::fail_if(group.paused, "Cannot interrupt a paused workload")?;
         let Owner::Session(session_id) = &group.owner else {
             return Err(Error::from_reason(
                 "Interrupt is only supported for active local sessions",

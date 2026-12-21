@@ -105,9 +105,8 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
         ModelChange::Model { id, enabled } => settings.models.iter_mut().find(|model| model.selector == id).ok_or_else(stale)?.enabled = enabled,
         ModelChange::Provider { id, enabled } => settings.providers.iter_mut().find(|provider| provider.id == id).ok_or_else(stale)?.enabled = enabled,
         ModelChange::Override { value } => {
-            if value.fields.keys().any(|key| !OVERRIDE_FIELDS.iter().any(|(field, _)| field == key)) {
-                return Err(Error::from_reason("Unknown model override field"));
-            }
+            omgui_napi::fail_if(value.fields.keys().any(|key| !OVERRIDE_FIELDS.iter().any(|(field, _)| field == key)),
+                "Unknown model override field")?;
             let mut fields = Vec::with_capacity(value.fields.len());
             for (key, value) in value.fields {
                 let value = match value {
@@ -124,9 +123,8 @@ fn apply_model_change(settings: &mut ModelSettings, change: ModelChange) -> Resu
         ModelChange::RemoveOverride { id } => settings.overrides.retain(|item| item.selector != id),
         ModelChange::CustomProvider { value } => {
             let current = settings.custom_providers.iter_mut().find(|item| item.id == value.id);
-            if value.auth != "apiKey" && !value.api_key_env.is_empty() {
-                return Err(Error::from_reason("API key variable requires API key authentication"));
-            }
+            omgui_napi::fail_if(value.auth != "apiKey" && !value.api_key_env.is_empty(),
+                "API key variable requires API key authentication")?;
             if value.auth == "keep" {
                 let current = current.ok_or_else(stale)?;
                 (current.base_url, current.api, current.models) = (value.base_url, value.api, value.models);
@@ -380,9 +378,8 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             let validation = agents::validate(&def, tools, &known);
             if !validation.is_empty() { return Err(Error::from_reason(validation.into_iter().map(|err| format!("{}: {}", err.field, err.message)).collect::<Vec<_>>().join("\n"))); }
             let clash = files.iter().find(|file| file.definition.name() == name && base.is_none_or(|base| base.path != file.path));
-            if clash.map(|file| &file.path) != replace.map(|file| &file.path) {
-                return Err(Error::from_reason("An agent with this name is already present. Reload the list before replacing it."));
-            }
+            omgui_napi::fail_if(clash.map(|file| &file.path) != replace.map(|file| &file.path),
+                "An agent with this name is already present. Reload the list before replacing it.")?;
             let target = replace.or(base);
             let folder = target.and_then(|file| file.path.parent().map(Path::to_path_buf)).unwrap_or_else(|| dir.join("agents"));
             let enabled_path = folder.join(format!("{name}.md"));

@@ -163,9 +163,7 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String,
     } else if let Some(reference) = transcript_ref(job) {
         if !history.library().ids().operation("List sessions")?.iter().any(|id| id == reference) {
             let path = PathBuf::from(reference);
-            if !path.is_file() {
-                return Err(Error::from_reason("The subagent's transcript isn't on this machine"));
-            }
+            omgui_napi::fail_if(!path.is_file(), "The subagent's transcript isn't on this machine")?;
             let app = lease.load().await?;
             let harness = parent.root().and_then(|root| root.str_attr(attr::HARNESS))
                 .ok_or_else(|| Error::from_reason("The parent session has no recorded harness"))?;
@@ -187,9 +185,7 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String,
             let caps = adapter.capabilities();
             caps.has(Feature::SubagentTranscripts) || caps.has(Feature::SubagentMessages)
         });
-        if !supported {
-            return Err(Error::from_reason("This harness does not expose subagent transcripts"));
-        }
+        omgui_napi::fail_if(!supported, "This harness does not expose subagent transcripts")?;
         let read = running.subagent_transcript(agent_id).await.operation("Read subagent transcript")?;
         return Ok(render(&read.dom));
     };

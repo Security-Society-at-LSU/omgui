@@ -1080,9 +1080,7 @@ pub(crate) async fn tools_plugin_run(data_dir: String, id: u32) -> Result<String
     if runtime.running.swap(true, Ordering::AcqRel) { return Err(Error::from_reason("Another plugin action is running")); }
     let _running = Running(&runtime.running);
     let cwd = plugin_cwd(&lease, &project)?;
-    if cwd != preview.cwd() {
-        return Err(Error::from_reason("The project folder changed. Plan the action again."));
-    }
+    omgui_napi::fail_if(cwd != preview.cwd(), "The project folder changed. Plan the action again.")?;
     let config = (preview.action().harness == AGY).then(|| load_config(lease.data_dir())).transpose()?;
     drop(lease);
     if let Some(config) = config

@@ -185,9 +185,8 @@ pub(crate) async fn voice_start(data_dir: String, session: String, token: String
     });
     {
         let mut current = CAPTURE.locked();
-        if current.as_ref().is_some_and(|c| *c.control.borrow() != Control::Finished) {
-            return Err(Error::from_reason("The microphone is in use by another session"));
-        }
+        omgui_napi::fail_if(current.as_ref().is_some_and(|c| *c.control.borrow() != Control::Finished),
+            "The microphone is in use by another session")?;
         *current = Some(capture.clone());
     }
     tokio::spawn(async move {
@@ -211,9 +210,8 @@ pub(crate) async fn voice_mute(data_dir: String, session: String, token: String,
     let lease = voice_lease(data_dir, &session, &token).await?;
     let capture = capture_for(lease.data_dir(), &session, &token).ok_or_else(|| Error::from_reason("Live voice has ended"))?;
     let mut status = capture.status.locked();
-    if status.voice.is_none() || *capture.control.borrow() != Control::Running {
-        return Err(Error::from_reason("Live voice is not connected"));
-    }
+    omgui_napi::fail_if(status.voice.is_none() || *capture.control.borrow() != Control::Running,
+        "Live voice is not connected")?;
     if !status.mute_pending && status.muted != muted {
         capture.mute.try_send(muted).map_err(|_| Error::from_reason("Live voice has ended"))?;
         status.mute_pending = true;

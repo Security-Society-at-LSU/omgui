@@ -92,9 +92,7 @@ fn encode<T: Serialize>(value: T) -> Result<String> {
 }
 
 fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
-    if json.len() > 6 * MAX_DOCUMENT + 2048 {
-        return Err(Error::from_reason("Preference request is too large"));
-    }
+    omgui_napi::fail_if(json.len() > 6 * MAX_DOCUMENT + 2048, "Preference request is too large")?;
     serde_json::from_str(json).operation("Read preference request")
 }
 
@@ -501,9 +499,7 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
             save(change(&["chat_text_size"], &mut config.chat_text_size, value, Some(CHAT_TEXT_SIZE_DEFAULT)))?;
         }
         Setting::ComposerGlow { value: glow } => {
-            if !glow.valid_colors() {
-                return Err(Error::from_reason("Composer glow requires three #RRGGBB colors"));
-            }
+            omgui_napi::fail_if(!glow.valid_colors(), "Composer glow requires three #RRGGBB colors")?;
             let current = &mut config.composer_glow;
             if *current == glow { return Ok(config); }
             let default = ComposerGlowSettings::default();
@@ -538,9 +534,8 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
         }
         Setting::InteropUnverified { harness, value: enabled } => {
             let support = support(&harness)?;
-            if enabled && support.interop_allow_unverified.is_none() {
-                return Err(Error::from_reason("This harness has no unverified access levels to allow."));
-            }
+            omgui_napi::fail_if(enabled && support.interop_allow_unverified.is_none(),
+                "This harness has no unverified access levels to allow.")?;
             if config.interop.allow_unverified_levels(&harness) != enabled {
                 config.interop.allow_unverified(&harness, enabled);
                 save_policy(snapshot, &harness, "allow_unverified_levels", enabled.then(|| value(true)))?;
@@ -570,9 +565,7 @@ fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) ->
         }
         Setting::AppRules { harness, value: enabled } => {
             let support = support(&harness)?;
-            if support.app_rules.is_none() {
-                return Err(Error::from_reason("This harness reads rules natively"));
-            }
+            omgui_napi::fail_if(support.app_rules.is_none(), "This harness reads rules natively")?;
             if config.interop.hook(&harness, SessionHook::Rules) != enabled {
                 config.set_session_hook(&harness, SessionHook::Rules, enabled);
                 let flag = config.interop.harness.get(&harness).and_then(|h| h.app_rules);
@@ -619,9 +612,7 @@ pub fn set_browser_capture(data_dir: &Path, capture: BrowserCapture) -> Result<(
 }
 
 pub fn set_harness_executable(data_dir: &Path, id: &str, executable: Option<&Path>) -> Result<()> {
-    if omgui_app::HARNESSES.find(id).is_none() {
-        return Err(Error::from_reason("Unknown harness"));
-    }
+    omgui_napi::fail_if(omgui_app::HARNESSES.find(id).is_none(), "Unknown harness")?;
     let _edit = omgui_napi::config_edit();
     let store = store(data_dir)?;
     let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
@@ -632,9 +623,7 @@ pub fn set_harness_executable(data_dir: &Path, id: &str, executable: Option<&Pat
 }
 
 pub fn set_active_profile(data_dir: &Path, slug: &str) -> Result<()> {
-    if !omgui_settings_api::theme::valid_slug(slug) || slug.len() > 128 {
-        return Err(Error::from_reason("Invalid profile slug"));
-    }
+    omgui_napi::fail_if(!omgui_settings_api::theme::valid_slug(slug) || slug.len() > 128, "Invalid profile slug")?;
     let _edit = omgui_napi::config_edit();
     let (snapshot, config) = config_snapshot(&store(data_dir)?)?;
     if config.profile == slug { return Ok(()); }
@@ -797,9 +786,8 @@ pub(crate) async fn preferences_edit_model_role(data_dir: String, input: String)
     if role.len() > 64 { return Err(Error::from_reason("Model role must be at most 64 bytes")); }
     let executable = omp_executable(&lease)?;
     let mut config = omp_config(&executable, OmpConfig::from_snapshot).await?;
-    if path_id(config.snapshot().path()) != target || role_candidates(&config, &role)? != before {
-        return Err(Error::from_reason("This model role changed on disk. Refresh it before editing."));
-    }
+    omgui_napi::fail_if(path_id(config.snapshot().path()) != target || role_candidates(&config, &role)? != before,
+        "This model role changed on disk. Refresh it before editing.")?;
     let parse = |selectors: &[String]| -> Result<Vec<Selector>> {
         if selectors.len() > 64 { return Err(Error::from_reason("Too many model selectors")); }
         selectors.iter().map(|s| Selector::parse_launch(s).operation("Validate model selector")).collect()

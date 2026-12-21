@@ -31,6 +31,10 @@ pub fn invalid_if(condition: bool, message: &'static str) -> Result<()> {
     if condition { Err(invalid(message)) } else { Ok(()) }
 }
 
+pub fn fail_if(condition: bool, reason: &'static str) -> Result<()> {
+    if condition { Err(Error::from_reason(reason)) } else { Ok(()) }
+}
+
 pub fn valid_identifier(id: &str) -> bool {
     (1..=128).contains(&id.len()) && !id.starts_with('.')
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))

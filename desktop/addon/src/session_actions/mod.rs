@@ -37,9 +37,8 @@ use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_sess
 fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(String, omgui_jam::board::Boards, omgui_jam::run::RunStore)>> {
     static JAM: std::sync::LazyLock<omgui_ext_api::Manifest> = std::sync::LazyLock::new(omgui_jam::extension::manifest);
     let config = app.config().load_shared().operation("Read Jam settings")?;
-    if !config.extensions.get(&JAM.id).and_then(|entry| entry.enabled).unwrap_or(JAM.enabled_by_default) {
-        return Err(Error::from_reason("unknown or disabled extension tile"));
-    }
+    omgui_napi::fail_if(!config.extensions.get(&JAM.id).and_then(|entry| entry.enabled).unwrap_or(JAM.enabled_by_default),
+        "unknown or disabled extension tile")?;
     let root = match app.delegation_ancestors(session) {
         Ok(mut ancestors) => ancestors.pop(),
         Err("parent_not_active") => None,
@@ -147,17 +146,15 @@ async fn session_project_root(
         let dom = app.snapshot(&id).map_err(|_| unavailable())?;
         let root = crate::owned_root(&dom, &id, app.node()).ok_or_else(unavailable)?;
         let registered = root.str_attr(attr::PROJECT).filter(|p| !p.is_empty()).ok_or_else(unavailable)?;
-        if project.as_deref().is_some_and(|selected| selected != registered) {
-            return Err(Error::from_reason("This chat no longer belongs to the selected project"));
-        }
+        omgui_napi::fail_if(project.as_deref().is_some_and(|selected| selected != registered),
+            "This chat no longer belongs to the selected project")?;
         let folder = FileSettingsStore::in_data_dir(app.data_dir()).load(registered)
             .map_err(|_| unavailable())?.folder.ok_or_else(unavailable)?;
         if !registered_folder_available(&folder) {
             return Err(unavailable());
         }
-        if root.str_attr(attr::CWD).map(Path::new) != Some(folder.as_path()) {
-            return Err(Error::from_reason("This chat's working folder no longer matches its registered project folder"));
-        }
+        omgui_napi::fail_if(root.str_attr(attr::CWD).map(Path::new) != Some(folder.as_path()),
+            "This chat's working folder no longer matches its registered project folder")?;
         if protect_data == Some(true) {
             let data = omgui_exec::paths::canonicalize(app.data_dir()).map_err(|_| unavailable())?;
             if data.starts_with(&folder) || folder.starts_with(&data) {

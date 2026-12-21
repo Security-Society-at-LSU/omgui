@@ -657,9 +657,7 @@ async fn peers_issue_grant(data_dir: String, input: String, chosen_folder: Optio
         "A grant lasts between 1 and 87600 hours")?;
     let peer = parse_peer(&input.peer)?;
     let (request, node) = with_node(data_dir).await?;
-    if !node.peers().iter().any(|known| known.key == peer) {
-        return Err(Error::from_reason("Add this peer before granting it access"));
-    }
+    omgui_napi::fail_if(!node.peers().iter().any(|known| known.key == peer), "Add this peer before granting it access")?;
     let resource = if input.resource == CHOSEN_FOLDER {
         Resource::Folder { path: chosen_folder.ok_or_else(|| invalid("Choose a folder to share first"))? }
     } else {
@@ -707,12 +705,9 @@ async fn apply_tailscale(data_dir: String, change: impl FnOnce(&mut TailscaleSet
     let (request, node) = with_node(data_dir).await?;
     let settings = {
         let mut inner = request.slot.inner.lock().await;
-        if inner.tailscale_applying {
-            return Err(Error::from_reason("A Tailscale change is still being applied"));
-        }
-        if (auth_key.is_some() || logout) && inner.tailscale.mode != TailscaleMode::Builtin {
-            return Err(Error::from_reason("Built-in Tailscale is not selected"));
-        }
+        omgui_napi::fail_if(inner.tailscale_applying, "A Tailscale change is still being applied")?;
+        omgui_napi::fail_if((auth_key.is_some() || logout) && inner.tailscale.mode != TailscaleMode::Builtin,
+            "Built-in Tailscale is not selected")?;
         inner.tailscale_applying = true;
         inner.tailscale_notice = None;
         inner.tailscale.clone()

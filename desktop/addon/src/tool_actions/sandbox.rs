@@ -452,9 +452,8 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
     blocking(move || {
         let _edit = omgui_napi::config_edit();
         let (mut snapshot, mut config) = preferences::config_snapshot(&preferences::store(lease.data_dir())?)?;
-        if revision(&config.sandbox)? != expected {
-            return Err(Error::from_reason("Sandbox settings changed. Discard changes and review the latest settings before saving."));
-        }
+        omgui_napi::fail_if(revision(&config.sandbox)? != expected,
+            "Sandbox settings changed. Discard changes and review the latest settings before saving.")?;
         let proposed = apply(edit).map_err(invalid)?;
         let old = std::mem::replace(&mut config.sandbox, proposed);
         config.validate().operation("Save app config")?;
