@@ -208,8 +208,6 @@ impl SandboxService {
 
     pub fn config(&self) -> &SandboxSettings { &self.machine.config }
 
-    pub fn set_config(&mut self, config: SandboxSettings) { self.machine.config = config; }
-
     pub fn stub(&self) -> Option<&Path> { self.machine.stub.as_deref() }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SandboxEvent> { self.events.subscribe() }

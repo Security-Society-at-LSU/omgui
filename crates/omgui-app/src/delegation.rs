@@ -702,7 +702,7 @@ pub(crate) fn select_level(support: &DelegationSupport, harness: &str, setting: 
 }
 
 pub(crate) fn targets(app: &Runtime, policy: &InteropSettings, access: AccessLevel) -> Json {
-    let targets: Vec<_> = app.available_targets().filter(|(id, _, _)| policy.target(id)).filter_map(|(id, models, adapter)| {
+    let targets: Vec<_> = app.available_targets().filter(|(id, _)| policy.target(id)).filter_map(|(id, adapter)| {
         let support = adapter.delegation_support();
         let setting = policy.allow_unverified_levels(id);
         let levels: Vec<_> = AccessLevel::ALL.into_iter()
@@ -715,7 +715,7 @@ pub(crate) fn targets(app: &Runtime, policy: &InteropSettings, access: AccessLev
         (!levels.is_empty()).then(|| json!({
             "harness": id, "access": levels, "allow_unverified": setting,
             "levels": statuses,
-            "models": models,
+            "models": [],
         }))
     }).collect();
     let unavailable: Vec<_> = app.unavailable_targets().into_iter().map(|(id, reason)| json!({

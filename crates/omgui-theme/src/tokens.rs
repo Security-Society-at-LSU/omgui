@@ -295,10 +295,6 @@ impl TokenSet {
         (spec, origin)
     }
 
-    pub fn spec_of(&self, key: StyleKey, state: StyleState) -> StyleSpec {
-        self.spec_with(key, state.into())
-    }
-
     pub fn spec_with(&self, key: StyleKey, interaction: Interaction) -> StyleSpec {
         self.resolve_spec(key, interaction).0
     }

@@ -32,7 +32,6 @@ struct TargetInfo {
     label: String,
     available: bool,
     executable: Option<PathBuf>,
-    models: Vec<String>,
     adapter: std::sync::Weak<dyn Adapter>,
 }
 
@@ -126,11 +125,11 @@ impl Runtime<'_> {
         self.target(id).and_then(|target| target.executable.clone())
             .or_else(|| self.handle.config().load_shared().ok()?.harness.executables.get(id).cloned())
     }
-    pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, &[String], Arc<dyn Adapter>)> + '_ {
+    pub(super) fn available_targets(&self) -> impl Iterator<Item = (&str, Arc<dyn Adapter>)> + '_ {
         self.state.targets.iter().filter(|(_, target)| target.available).filter_map(|(id, target)| {
             let adapter = self.handle.adapter(id)?;
             (target.is_current(&adapter) && probe_eligible(adapter.as_ref()))
-                .then_some((id.as_str(), target.models.as_slice(), adapter))
+                .then_some((id.as_str(), adapter))
         })
     }
     pub(super) fn unavailable_targets(&self) -> Vec<(&'static str, String)> {
@@ -251,15 +250,8 @@ impl Application {
             target.executable = executable;
         } else {
             state.targets.insert(id.to_owned(), TargetInfo {
-                label: label.to_owned(), available, executable, models: Vec::new(), adapter: Arc::downgrade(adapter),
+                label: label.to_owned(), available, executable, adapter: Arc::downgrade(adapter),
             });
-        }
-    }
-
-    pub fn set_delegation_models<'a>(&self, models: impl IntoIterator<Item = (&'a str, Vec<String>)>) {
-        let mut state = self.0.orchestration.state.locked();
-        for (id, models) in models {
-            if let Some(target) = state.targets.get_mut(id) { target.models = models; }
         }
     }
 
@@ -659,7 +651,7 @@ impl Application {
                 label: id.to_owned(),
                 available: availability.is_ready() || cli_probed,
                 executable: availability.executable.or(configured),
-                models: Vec::new(), adapter: Arc::downgrade(&adapter),
+                adapter: Arc::downgrade(&adapter),
             });
         }
         complete

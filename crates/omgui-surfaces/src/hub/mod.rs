@@ -279,10 +279,6 @@ impl SurfaceHub {
         }
     }
 
-    pub fn vm_uri(&self, address: &str) -> Result<SurfaceUri> {
-        self.vnc.uri(address)
-    }
-
     pub async fn open_vm(&self, address: &str, password: Option<String>, owner: Option<String>) -> Result<Opened> {
         let uri = self.vnc.uri(address)?;
         let slot = self.vm_slot(uri.name());
