@@ -8,7 +8,8 @@ mod session_activity;
 const NO_ATTRS: [(&str, Value); 0] = [];
 
 fn insert(dom: &mut Dom, parent: NodeId, kind: ElementKind, attrs: impl IntoAttrs, text: &str) -> NodeId {
-    dom.commit(Draft::insert(parent, kind, attrs, text), 0).unwrap().node
+    let at = dom.root().unwrap().created;
+    dom.commit(Draft::insert(parent, kind, attrs, text), at).unwrap().node
 }
 
 fn session_root(id: &str, harness: &str, node: &str, created: i64, at: i64) -> (Dom, NodeId) {

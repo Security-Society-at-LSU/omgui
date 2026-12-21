@@ -10,7 +10,8 @@ fn session(harness: &str) -> (Dom, NodeId) {
 }
 
 fn row(update: &TimelineUpdate, id: NodeId) -> &ActivityRow {
-    update.rows.iter().find(|row| row.id == id.to_string()).unwrap()
+    let id = id.to_string();
+    update.rows.iter().find(|row| row.id == id).unwrap()
 }
 
 #[test]
@@ -43,21 +44,21 @@ fn canonical_nesting_preserves_parallel_intervals_and_missing_relationships() {
     let update = snapshot(&dom);
     assert_eq!(row(&update, turn).chat, Some(user.to_string()));
     assert_eq!(row(&update, turn).status.as_deref(), Some("cancelled"));
-    assert_eq!(row(&update, failed).status.as_deref(), Some("error"));
-    assert_eq!(row(&update, second).status.as_deref(), Some("cancelled"));
-    assert_eq!((row(&update, failed).started, row(&update, failed).duration_ms), (Some(10), Some(14)));
-    assert_eq!((row(&update, second).started, row(&update, second).duration_ms), (Some(10), Some(20)));
+    for (id, status, duration) in [(failed, "error", 14), (second, "cancelled", 20)] {
+        let call = row(&update, id);
+        assert_eq!((call.status.as_deref(), call.started, call.duration_ms), (Some(status), Some(10), Some(duration)));
+    }
     assert_eq!(row(&update, waiting).status.as_deref(), Some("waiting"));
     assert_eq!(row(&update, waiting).chat, Some(failed.to_string()));
     assert_eq!(row(&update, waiting).started, None);
     assert_eq!(row(&update, waiting).ended, None);
     assert_eq!(row(&update, wrong_turn).parent, Some(other_turn.to_string()));
-    assert_eq!(row(&update, wrong_turn).chat, None);
-    assert_eq!(row(&update, nested).ancestors, [failed.to_string(), turn.to_string()]);
-    assert_eq!(row(&update, nested).chat, None);
-    assert_eq!(row(&update, linked).ancestors, [failed.to_string(), turn.to_string()]);
-    assert_eq!(row(&update, linked).chat, Some(linked.to_string()));
-    assert_eq!(row(&update, mirrored).chat, None);
+    for (id, chat) in [(nested, None), (linked, Some(linked.to_string()))] {
+        let child = row(&update, id);
+        assert_eq!(child.ancestors, [failed.to_string(), turn.to_string()]);
+        assert_eq!(child.chat, chat);
+    }
+    for id in [wrong_turn, mirrored] { assert_eq!(row(&update, id).chat, None); }
     assert_eq!(row(&update, unattached).turn, None);
     assert_eq!(row(&update, unattached).parent, None);
     assert_eq!(row(&update, unattached).chat, Some(unattached.to_string()));

@@ -60,16 +60,11 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
             return None;
         }
         let value = line[i + key.len()..].strip_prefix("\":\"")?;
-        let mut bytes = value.bytes().enumerate();
-        while let Some((index, byte)) = bytes.next() {
-            if byte == b'"' {
-                return Some(&value[..index]);
-            }
-            if byte == b'\\' {
-                bytes.next()?;
-            }
-        }
-        None
+        value.match_indices('"').find_map(|(at, _)| {
+            let encoded = &value[..at];
+            let escapes = encoded.bytes().rev().take_while(|&b| b == b'\\').count();
+            escapes.is_multiple_of(2).then_some(encoded)
+        })
     })
 }
 
@@ -130,18 +125,12 @@ enum StopMode {
     Rollback,
 }
 
-struct Recovery {
-    transcripts: PathBuf,
-    resume: String,
-    destination: String,
-    fork: bool,
-}
-
 #[derive(Default)]
-struct Fixture {
+struct Fixture<'a> {
     startup_kind: String,
     first_attempt: Option<bool>,
-    recovery: Option<Recovery>,
+    rollback_session: &'a str,
+    transcript: Option<PathBuf>,
     log_file: PathBuf,
     app_release: Option<PathBuf>,
     applied_effort: String,
@@ -151,7 +140,7 @@ struct Fixture {
     callback_accepted: bool,
     mcp_status: &'static str,
     app_call_id: String,
-    native_id: String,
+    native_id: &'a str,
     stop_mode: StopMode,
     stopped_uuid: String,
     stopped_request: String,
@@ -162,8 +151,27 @@ struct Fixture {
     resumed_run: bool,
 }
 
-impl Fixture {
-    fn new(args: &[OsString], startup_kind: String, first_attempt: Option<bool>, recovery: Option<Recovery>) -> Self {
+impl<'a> Fixture<'a> {
+    fn new(args: &'a [OsString], startup_kind: String, first_attempt: Option<bool>) -> Option<Self> {
+        let mut rollback_session = "11111111-aaaa-4333-8444-555555555555";
+        let transcript = if let Some(dir) = env_path("RECOVERY_TRANSCRIPTS") {
+            let flag = |prefix: &str| args.iter().rev().find_map(|arg| arg.to_str()?.strip_prefix(prefix));
+            let destination = flag("--session-id=").unwrap_or_default();
+            let fork = args.iter().any(|arg| arg == "--fork-session");
+            if fork && dir.join(destination).is_file() {
+                eprintln!("Error: Session ID {destination} is already in use.");
+                return None;
+            }
+            let alias = enabled("CLAUDE_TEST_RECOVERY_ALIAS");
+            rollback_session = if fork && !alias {
+                if destination.is_empty() { "99999999-bbbb-4333-8444-555555555555" } else { destination }
+            } else {
+                flag("--resume=").filter(|id| !id.is_empty()).unwrap_or(rollback_session)
+            };
+            (!alias).then(|| dir.join(rollback_session))
+        } else {
+            None
+        };
         let native_effort = setting("FAKE_NATIVE_EFFORT");
         let option = |name: &str| args.windows(2).rev()
             .find(|pair| pair[0] == name)
@@ -178,10 +186,11 @@ impl Fixture {
         if !init_mode.is_empty() {
             mode = &init_mode;
         }
-        Self {
+        Some(Self {
             startup_kind,
             first_attempt,
-            recovery,
+            rollback_session,
+            transcript,
             log_file: required_path("LOG_FILE"),
             app_release: env_path("APP_RELEASE_FILE"),
             applied_effort: effort.map_or_else(|| "null".into(), |effort| Quoted(effort).to_string()),
@@ -189,7 +198,7 @@ impl Fixture {
             mode: Quoted(mode).to_string(),
             mcp_status: "needs-auth",
             ..Self::default()
-        }
+        })
     }
 
     fn denied_mode(policy_source: &str, mode: &str) -> bool {
@@ -328,7 +337,7 @@ impl Fixture {
             "interrupt" => {
                 ok(id);
                 if self.stop_mode == StopMode::Rollback {
-                    self.stopped_result(&self.native_id);
+                    self.stopped_result(self.native_id);
                 } else if self.stopped_uuid.is_empty() {
                     emit(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"cc-fake"}"#);
                 }
@@ -368,10 +377,11 @@ impl Fixture {
         } else if setting("APP_NATIVE") == "deny" {
             app_denied(id);
         } else {
+            let request = r#"{"subtype":"can_use_tool","tool_name":"mcp__example__refresh_weather","mcp_server":{"name":"example"},"input":{"region":"TX","unit":"F"},"tool_use_id":"toolu_mcp_call_fixture","suppress_always_allow_rule":true}"#;
             if self.app_release.is_some() {
-                emit(r#"{"type":"control_request","session_id":"other-session","request_id":"foreign-permission","request":{"subtype":"can_use_tool","tool_name":"mcp__example__refresh_weather","mcp_server":{"name":"example"},"input":{"region":"TX","unit":"F"},"tool_use_id":"toolu_mcp_call_fixture","suppress_always_allow_rule":true}}"#);
+                emit(format_args!(r#"{{"type":"control_request","session_id":"other-session","request_id":"foreign-permission","request":{request}}}"#));
             }
-            emit(r#"{"type":"control_request","request_id":"app-permission","request":{"subtype":"can_use_tool","tool_name":"mcp__example__refresh_weather","mcp_server":{"name":"example"},"input":{"region":"TX","unit":"F"},"tool_use_id":"toolu_mcp_call_fixture","suppress_always_allow_rule":true}}"#);
+            emit(format_args!(r#"{{"type":"control_request","request_id":"app-permission","request":{request}}}"#));
             if self.app_release.is_some() {
                 emit(r#"{"type":"control_cancel_request","session_id":"other-session","request_id":"app-permission"}"#);
             }
@@ -405,7 +415,7 @@ impl Fixture {
                 }
             }
             Some("Offline title with lost reply") => {
-                emit(format_args!(r#"{{"type":"system","subtype":"session_title_changed","session_id":{},"title":"Newer native title"}}"#, Quoted(&self.native_id)));
+                emit(format_args!(r#"{{"type":"system","subtype":"session_title_changed","session_id":{},"title":"Newer native title"}}"#, Quoted(self.native_id)));
                 return Some(ExitCode::SUCCESS);
             }
             Some("Silent title") => return None,
@@ -544,14 +554,14 @@ impl Fixture {
     }
 
     fn native_init(&self) {
-        emit(format_args!(r#"{{"type":"system","subtype":"init","session_id":{},"model":"fake-model"}}"#, Quoted(&self.native_id)));
+        emit(format_args!(r#"{{"type":"system","subtype":"init","session_id":{},"model":"fake-model"}}"#, Quoted(self.native_id)));
     }
 
     fn delivery(&self, line: &str, uuid: &str) {
         let wrong_session = line.contains("wrong session");
         let uuid = if line.contains("wrong prompt") { "another-prompt" } else { uuid };
-        let session = Quoted(&self.native_id);
-        let dest = Quoted(if wrong_session { "another-session" } else { &self.native_id });
+        let session = Quoted(self.native_id);
+        let dest = Quoted(if wrong_session { "another-session" } else { self.native_id });
         emit(format_args!(r#"{{"type":"user","isReplay":true,"session_id":{dest},"uuid":"{uuid}","parent_tool_use_id":null,"message":{{"role":"user","content":"delivery fixture"}}}}"#));
         if wrong_session {
             emit(format_args!(r#"{{"type":"result","subtype":"success","session_id":{dest},"user_message_uuid":"{uuid}"}}"#));
@@ -568,27 +578,17 @@ impl Fixture {
         } else {
             "22222222-2222-4333-8444-555555555555"
         };
-        let alias = enabled("CLAUDE_TEST_RECOVERY_ALIAS");
-        let mut native = "11111111-aaaa-4333-8444-555555555555";
-        if let Some(recovery) = &self.recovery {
-            if recovery.fork && !alias {
-                native = if recovery.destination.is_empty() { "99999999-bbbb-4333-8444-555555555555" } else { &recovery.destination };
-            } else if !recovery.resume.is_empty() {
-                native = &recovery.resume;
-            }
-            if !alias {
-                let mut transcript = append(&recovery.transcripts.join(native))?;
-                writeln!(transcript, "{line}")?;
-            }
+        if let Some(path) = &self.transcript {
+            writeln!(append(path)?, "{line}")?;
         }
-        self.native_id = native.into();
+        self.native_id = self.rollback_session;
         if enabled("CLAUDE_TEST_NESTED_INIT") {
             emit(NESTED_INIT);
             emit(r#"{"type":"result","session_id":"child-session","parent_tool_use_id":"task","subtype":"success"}"#);
         }
         self.native_init();
         emit(format_args!(r#"{{"type":"assistant","parent_tool_use_id":null,"uuid":"{assistant}","message":{{"id":"msg_rollback","role":"assistant","content":[{{"type":"text","text":"Said."}}]}}}}"#));
-        emit(format_args!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":{},"user_message_uuid":"{uuid}"}}"#, Quoted(&self.native_id)));
+        emit(format_args!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":{},"user_message_uuid":"{uuid}"}}"#, Quoted(self.native_id)));
         Ok(())
     }
 
@@ -687,11 +687,9 @@ fn main() -> io::Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     write_args(File::create(required_path("ARGS_FILE"))?, &args, b"\n")?;
     if let Some(path) = env_path("ENV_FILE") {
-        let mut file = File::create(path)?;
-        for name in ["CLAUDE_CODE_RESUME_REASON", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"] {
-            file.write_all(env::var_os(name).unwrap_or_default().as_encoded_bytes())?;
-            file.write_all(b"\n")?;
-        }
+        let values = ["CLAUDE_CODE_RESUME_REASON", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN"]
+            .map(|name| env::var_os(name).unwrap_or_default());
+        write_args(File::create(path)?, &values, b"\n")?;
     }
     let first_attempt = if let Some(path) = env_path("STARTUP_ATTEMPTS") {
         let first = !path.is_file();
@@ -706,26 +704,9 @@ fn main() -> io::Result<ExitCode> {
         eprintln!("{message}");
         return Ok(ExitCode::from(code));
     }
-    let recovery = env_path("RECOVERY_TRANSCRIPTS").map(|transcripts| {
-        let value = |prefix: &str| args.iter().rev()
-            .find_map(|arg| arg.to_str()?.strip_prefix(prefix))
-            .unwrap_or_default().to_owned();
-        Recovery {
-            transcripts,
-            resume: value("--resume="),
-            destination: value("--session-id="),
-            fork: args.iter().any(|arg| arg == "--fork-session"),
-        }
-    });
-    if let Some(recovery) = &recovery
-        && recovery.fork
-        && recovery.transcripts.join(&recovery.destination).is_file()
-    {
-        eprintln!("Error: Session ID {} is already in use.", recovery.destination);
+    let Some(mut fixture) = Fixture::new(&args, startup_kind, first_attempt) else {
         return Ok(ExitCode::from(1));
-    }
-
-    let mut fixture = Fixture::new(&args, startup_kind, first_attempt, recovery);
+    };
     let mut stdin = io::stdin().lock();
     let mut line = String::new();
     while stdin.read_line(&mut line)? != 0 {

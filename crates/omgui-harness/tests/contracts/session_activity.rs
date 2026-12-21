@@ -1,12 +1,25 @@
 use omgui_session_view::session_activity::*;
 use super::{NO_ATTRS, insert};
-use omgui_core_api::{Dom, ElementKind, JobKind, NodeId, Value, attr, schema::native_attr};
+use omgui_core_api::{Dom, ElementKind, JobKind, Node, NodeId, Value, attr, schema::native_attr};
 use omgui_journal::agent_run::{Activity, RunDetails, RunResult, RunRetry, RunTool};
 
 fn session_dom() -> (Dom, NodeId, NodeId) {
     let (mut dom, root) = super::session_root("parent", "omp", "node", 0, 0);
     let turn = insert(&mut dom, root, ElementKind::Turn, NO_ATTRS, "");
     (dom, root, turn)
+}
+
+fn titles(jobs: Vec<&Node>) -> Vec<&str> {
+    jobs.into_iter().map(|n| n.str_attr(attr::TITLE).unwrap()).collect()
+}
+
+fn subagent(id: &str, title: &str, started: i64) -> [(&'static str, Value); 4] {
+    [
+        (attr::KIND, Value::from("subagent")),
+        (attr::ID, id.into()),
+        (attr::TITLE, title.into()),
+        (attr::STARTED, Value::Int(started)),
+    ]
 }
 
 #[test]
@@ -19,15 +32,11 @@ fn recent_jobs_orders_newest_started_first_with_unstarted_first_and_reverse_doc_
         ("c", Some(2)),
         ("d", Some(3)),
     ] {
-        let mut attrs: Vec<(&str, Value)> = vec![(attr::KIND, "shell".into()), (attr::TITLE, title.into())];
-        attrs.extend(started.map(|s| (attr::STARTED, Value::Int(s))));
+        let attrs = [(attr::KIND, Value::from("shell")), (attr::TITLE, title.into())]
+            .into_iter().chain(started.map(|s| (attr::STARTED, Value::Int(s))));
         insert(&mut dom, root, ElementKind::Job, attrs, "");
     }
-    let order: Vec<_> = recent_jobs(&dom, JobKind::Shell)
-        .into_iter()
-        .map(|n| n.str_attr(attr::TITLE).unwrap())
-        .collect();
-    assert_eq!(order, ["none", "d", "b", "c", "a"]);
+    assert_eq!(titles(recent_jobs(&dom, JobKind::Shell)), ["none", "d", "b", "c", "a"]);
 }
 
 #[test]
@@ -39,19 +48,9 @@ fn latest_subagent_jobs_deduplicates_resumed_runs_and_preserves_newest_first() {
         ("elm", "Elm", 200),
         ("oak", "Oak resumed", 300),
     ] {
-        insert(&mut dom, call, ElementKind::Job, [
-            (attr::KIND, Value::from("subagent")),
-            (attr::ID, id.into()),
-            (attr::TITLE, title.into()),
-            (attr::STARTED, Value::Int(started)),
-        ], "");
+        insert(&mut dom, call, ElementKind::Job, subagent(id, title, started), "");
     }
-
-    let titles: Vec<_> = latest_subagent_jobs(&dom)
-        .into_iter()
-        .map(|n| n.str_attr(attr::TITLE).unwrap())
-        .collect();
-    assert_eq!(titles, ["Oak resumed", "Elm"]);
+    assert_eq!(titles(latest_subagent_jobs(&dom)), ["Oak resumed", "Elm"]);
 }
 
 #[test]
@@ -63,18 +62,11 @@ fn presence_and_waiting_order_keep_running_before_waiting_for_input() {
         ("running", "Running", "read-only", "running", false, 100),
         ("idle", "Idle", "read-only", "done", false, 50),
     ] {
-        let mut attrs = vec![
-            (attr::KIND, Value::from("subagent")),
-            (attr::ID, id.into()),
-            (attr::TITLE, title.into()),
+        let attrs = subagent(id, title, started).into_iter().chain([
             (attr::DELEGATED_ACCESS, access.into()),
             (attr::SESSION, format!("child-{id}").into()),
             (attr::STATUS, status.into()),
-        ];
-        if waiting {
-            attrs.push((attr::WAITING_FOR_INPUT, true.into()));
-        }
-        attrs.push((attr::STARTED, Value::Int(started)));
+        ]).chain(waiting.then_some((attr::WAITING_FOR_INPUT, true.into())));
         insert(&mut dom, call, ElementKind::Job, attrs, "");
     }
 
@@ -140,16 +132,10 @@ fn finished_agent_details_keep_reported_zeros_omit_live_activity_and_hide_native
     assert!(item.child_session_id.is_none());
 
     let serialized = serde_json::to_string(item).unwrap();
-    assert!(!serialized.contains(path));
-    assert!(!serialized.contains("Pending"));
-    assert!(!serialized.contains("Running lookup"));
-    assert!(!serialized.contains("Current tool"));
-    assert!(!serialized.contains("attempt 1"));
-    assert!(!serialized.contains("Output tokens"));
-    assert!(serialized.contains("Requests"));
-    assert!(serialized.contains("Input tokens"));
-    assert!(serialized.contains("$0"));
-    assert!(serialized.contains("Oak.Elm"));
-    assert!(serialized.contains("Parent agent"));
-    assert!(serialized.contains("Review"));
+    for hidden in [path, "Pending", "Running lookup", "Current tool", "attempt 1", "Output tokens"] {
+        assert!(!serialized.contains(hidden), "{hidden}");
+    }
+    for visible in ["Requests", "Input tokens", "$0", "Oak.Elm", "Parent agent", "Review"] {
+        assert!(serialized.contains(visible), "{visible}");
+    }
 }
