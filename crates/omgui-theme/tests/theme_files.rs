@@ -46,6 +46,14 @@ fn scan(dir: &Path) -> ThemeCatalog {
 }
 
 #[track_caller]
+fn export_flat(dir: &Path, name: &str, set: &TokenSet) -> (String, ThemeCatalog, TokenSet) {
+    let id = export_theme(dir, name, set).unwrap();
+    let catalog = scan(dir);
+    let reloaded = resolve(&catalog, &appearance(&id, ""), Variant::Light);
+    (id, catalog, reloaded)
+}
+
+#[track_caller]
 fn round_trip(dir: &Path, name: &str, before: &Appearance, variant: Variant, sizing: bool) -> (ThemeCatalog, Appearance) {
     let catalog = scan(dir);
     let expected = resolve(&catalog, before, variant);
@@ -172,11 +180,9 @@ fn chat_thought_stream_persists_across_exports_and_saves() {
     assert_eq!(set_before.chat.thought_stream, ThoughtStreamMode::Claude);
 
     let dir = tempfile::tempdir().unwrap();
-    let id = export_theme(dir.path(), "Thought", &set_before).unwrap();
+    let (id, catalog, again) = export_flat(dir.path(), "Thought", &set_before);
     let saved = saved_table(dir.path(), &id);
     assert_eq!(override_value(&saved, "chat.thought_stream"), Some(&toml::Value::String("claude".into())));
-    let catalog = scan(dir.path());
-    let again = resolve(&catalog, &appearance(&id, ""), Variant::Light);
     assert_eq!(again.chat.thought_stream, ThoughtStreamMode::Claude, "an exported theme reloads its thought-stream mode");
     assert_eq!(again.export_table(), set_before.export_table());
 
@@ -489,9 +495,7 @@ fn field_alias_forms_apply() {
 #[test]
 fn saves_and_exports_from_folder_themes_carry_fonts() {
     let dir = tempfile::tempdir().unwrap();
-    let folder = folder_theme(dir.path(), "star", "name = \"Star\"\nbase = \"dark\"\ncolor.accent = \"#ff0000\"\nfont.ui = \"Star Sans\"\n");
-    fs::create_dir_all(folder.join("fonts")).unwrap();
-    fs::write(folder.join("fonts").join("StarSans.ttf"), b"font").unwrap();
+    folder_theme(dir.path(), "star", "name = \"Star\"\nbase = \"dark\"\ncolor.accent = \"#ff0000\"\nfont.ui = \"Star Sans\"\n", &[("fonts/StarSans.ttf", b"font")]);
     let catalog = scan(dir.path());
     let (slug, after) = catalog.save_as_theme(dir.path(), "Star Copy", &appearance("star", ""), Variant::Dark, false, false).unwrap();
     let check_fonts = |id: &str| {
@@ -546,9 +550,7 @@ fn save_removes_quoted_and_nested_override_forms() {
 fn export_preserves_resolved_colours() {
     let t = dark(r##"color.accent = "ok@0.5""##);
     let dir = tempfile::tempdir().unwrap();
-    let id = export_theme(dir.path(), "Semantic", &t).unwrap();
-    let catalog = scan(dir.path());
-    let again = resolve(&catalog, &appearance(&id, ""), Variant::Light);
+    let (_, _, again) = export_flat(dir.path(), "Semantic", &t);
     for role in ColorRole::ALL {
         let (a, b) = (again.color(*role), t.color(*role));
         assert_eq!(a, b, "{role}");
@@ -595,11 +597,9 @@ fn export_table_round_trips() {
     assert_eq!(override_value(&first, "style.meter.fill.base.bg"), Some(&toml::Value::String("ok@0.5".into())));
     assert_eq!(override_value(&first, "alpha.tint"), Some(&toml::Value::Float(0.3)));
     let dir = tempfile::tempdir().unwrap();
-    let id = export_theme(dir.path(), "Exported Look", &t).unwrap();
+    let (id, catalog, again) = export_flat(dir.path(), "Exported Look", &t);
     assert_eq!(id, "exported-look");
-    let catalog = scan(dir.path());
     assert!(catalog.user_themes().iter().any(|u| u.id == id && u.base == Variant::Dark));
-    let again = resolve(&catalog, &appearance(&id, ""), Variant::Light);
     assert_eq!(again.export_table(), first);
     assert_eq!(again.font(TextRole::Heading), t.font(TextRole::Heading));
     assert_eq!(again.look(key("button", "primary"), StyleState::Base), t.look(key("button", "primary"), StyleState::Base));
@@ -642,11 +642,8 @@ fn save_without_sizing_keeps_theme_sizing_and_profile_overrides() {
 #[test]
 fn folder_themes_scan_with_fonts_and_delete() {
     let dir = tempfile::tempdir().unwrap();
-    let folder = folder_theme(dir.path(), "space", "name = \"Space\"\nbase = \"dark\"\ncolor.accent = \"#ff0000\"\nfont.ui = \"Space Grotesk\"\n");
-    fs::create_dir_all(folder.join("fonts")).unwrap();
-    fs::write(folder.join("fonts").join("A.TTF"), b"font").unwrap();
-    fs::write(folder.join("fonts").join("b.otf"), b"font").unwrap();
-    fs::write(folder.join("fonts").join("readme.txt"), b"not a font").unwrap();
+    let files: &[(&str, &[u8])] = &[("fonts/A.TTF", b"font"), ("fonts/b.otf", b"font"), ("fonts/readme.txt", b"not a font")];
+    let folder = folder_theme(dir.path(), "space", "name = \"Space\"\nbase = \"dark\"\ncolor.accent = \"#ff0000\"\nfont.ui = \"Space Grotesk\"\n", files);
     fs::create_dir_all(dir.path().join("empty")).unwrap();
     let catalog = scan(dir.path());
     let want = vec![std::path::absolute(folder.join("fonts").join("A.TTF")).unwrap(), std::path::absolute(folder.join("fonts").join("b.otf")).unwrap()];
@@ -666,26 +663,26 @@ fn folder_themes_scan_with_fonts_and_delete() {
     let catalog = scan(dir.path());
     assert!(!catalog.user_themes().iter().any(|t| t.id == "space"));
     assert!(delete_theme(dir.path(), "../escape").is_err());
-    folder_theme(dir.path(), "twin", "base = \"light\"\n");
+    folder_theme(dir.path(), "twin", "base = \"light\"\n", &[]);
     write_theme(dir.path(), "twin", "base = \"dark\"\n");
     let (catalog, notices) = ThemeCatalog::scan(dir.path());
     assert!(notices.iter().any(|n| n.contains("twin") && n.contains("folder")), "{notices:?}");
     let twin_theme = catalog.user_themes().iter().find(|t| t.id == "twin").unwrap();
     assert_eq!(twin_theme.base, Variant::Dark, "the file wins over a same-id folder");
 }
-fn folder_theme(dir: &Path, id: &str, body: &str) -> std::path::PathBuf {
+
+const MEDIA: &[(&str, &[u8])] = &[("images/starfield.png", b"img"), ("icons/check.svg", b"<svg/>")];
+
+#[track_caller]
+fn folder_theme(dir: &Path, id: &str, body: &str, files: &[(&str, &[u8])]) -> std::path::PathBuf {
     let folder = dir.join(id);
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("theme.toml"), body).unwrap();
-    folder
-}
-
-fn asset_theme(dir: &Path, id: &str, body: &str) -> std::path::PathBuf {
-    let folder = folder_theme(dir, id, body);
-    fs::create_dir_all(folder.join("images")).unwrap();
-    fs::create_dir_all(folder.join("icons")).unwrap();
-    fs::write(folder.join("images").join("starfield.png"), b"img").unwrap();
-    fs::write(folder.join("icons").join("check.svg"), b"<svg/>").unwrap();
+    for &(path, contents) in files {
+        let file = folder.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
     folder
 }
 
@@ -717,10 +714,7 @@ fn ground_alias_normalises_and_canonical_wins_per_key() {
         [window.ground]
         fit = "contain"
         image = "images/other.png"
-    "##);
-    fs::create_dir_all(folder.join("images")).unwrap();
-    fs::write(folder.join("images").join("starfield.jpg"), b"img").unwrap();
-    fs::write(folder.join("images").join("other.png"), b"img").unwrap();
+    "##, &[("images/starfield.jpg", b"img"), ("images/other.png", b"img")]);
     let catalog = scan(dir.path());
     let (t, errors) = catalog.resolve(&appearance("alias", ""), Variant::Dark);
     assert_eq!(errors.len(), 1, "{errors:?}");
@@ -735,7 +729,7 @@ fn ground_alias_normalises_and_canonical_wins_per_key() {
 #[test]
 fn every_new_key_parses_and_applies() {
     let dir = tempfile::tempdir().unwrap();
-    let folder = asset_theme(dir.path(), "rich", r##"
+    let folder = folder_theme(dir.path(), "rich", r##"
         name = "Rich"
         base = "dark"
         [window]
@@ -771,7 +765,7 @@ fn every_new_key_parses_and_applies() {
         shimmer.band = 3.0
         spinner.turns = 2.0
         frame = 90
-    "##);
+    "##, MEDIA);
     let catalog = scan(dir.path());
     let t = resolve(&catalog, &appearance("rich", ""), Variant::Dark);
     assert_eq!(t.window.opacity, 0.8);
@@ -876,12 +870,12 @@ fn extends_child_changes_only_accent() {
         color.accent = "#123456"
         color.side = "#abcdef"
         window.opacity = 0.9
-    "##);
+    "##, &[]);
     folder_theme(dir.path(), "child", r##"
         name = "Child"
         extends = "parent"
         color.accent = "#ff0000"
-    "##);
+    "##, &[]);
     let catalog = scan(dir.path());
     let child_set = resolve(&catalog, &appearance("child", ""), Variant::Dark);
     let parent_set = resolve(&catalog, &appearance("parent", ""), Variant::Light);
@@ -955,9 +949,8 @@ fn ground_image_paths_escape_refused() {
         ("missing", "images/nope.png"),
     ];
     for (id, rel) in cases {
-        folder_theme(dir.path(), id, &format!("name = \"X\"\nbase = \"dark\"\n[window.ground]\nimage = '{rel}'\n"));
-        let (catalog, notices) = ThemeCatalog::scan(dir.path());
-        assert!(notices.is_empty(), "{notices:?}");
+        folder_theme(dir.path(), id, &format!("name = \"X\"\nbase = \"dark\"\n[window.ground]\nimage = '{rel}'\n"), &[]);
+        let catalog = scan(dir.path());
         let (t, errors) = catalog.resolve(&appearance(id, ""), Variant::Dark);
         assert_eq!(errors.len(), 1, "{id}: {errors:?}");
         assert!(errors[0].message.contains("window.ground.image"), "{id}: {errors:?}");
@@ -970,7 +963,7 @@ fn container_ground_transparent_only_while_ground_active() {
     let plain = dark("");
     assert_eq!(plain.look(key("container", "ground"), StyleState::Base).bg, Some(plain.color(ColorRole::Ground)));
     let dir = tempfile::tempdir().unwrap();
-    folder_theme(dir.path(), "g", "name = \"G\"\nbase = \"dark\"\n[window.ground]\nfit = \"cover\"\n");
+    folder_theme(dir.path(), "g", "name = \"G\"\nbase = \"dark\"\n[window.ground]\nfit = \"cover\"\n", &[]);
     let catalog = scan(dir.path());
     let with = resolve(&catalog, &appearance("g", ""), Variant::Dark);
     assert_eq!(with.look(key("container", "ground"), StyleState::Base).bg, None, "built-in ground bg becomes transparent while a ground is active");
@@ -1012,14 +1005,14 @@ fn assert_assets(dir: &Path, id: &str, profile: &Appearance, expected: &TokenSet
 #[test]
 fn save_and_export_copy_images_and_icons() {
     let dir = tempfile::tempdir().unwrap();
-    asset_theme(dir.path(), "src", r##"
+    folder_theme(dir.path(), "src", r##"
         name = "Src"
         base = "dark"
         [window.ground]
         image = "images/starfield.png"
         [icon]
         set = "custom"
-    "##);
+    "##, MEDIA);
     let catalog = scan(dir.path());
     let before = appearance("src", "");
     let set_before = resolve(&catalog, &before, Variant::Dark);
@@ -1051,7 +1044,7 @@ fn save_and_export_copy_images_and_icons() {
 #[test]
 fn export_table_covers_new_keys_round_trip() {
     let dir = tempfile::tempdir().unwrap();
-    asset_theme(dir.path(), "tbl", r##"
+    folder_theme(dir.path(), "tbl", r##"
         name = "Tbl"
         base = "dark"
         [window]
@@ -1083,7 +1076,7 @@ fn export_table_covers_new_keys_round_trip() {
         shimmer.band = 5.0
         spinner.turns = 3.0
         frame = 60
-    "##);
+    "##, MEDIA);
     let catalog = scan(dir.path());
     let set = resolve(&catalog, &appearance("tbl", ""), Variant::Dark);
     let table = set.export_table();

@@ -5,11 +5,8 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-fn store() -> (tempfile::TempDir, ProfileStore) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = ProfileStore::new(dir.path().join("profiles"));
-    (dir, store)
-}
+mod fixtures;
+use fixtures::{store, store_with, write_asset};
 
 fn themes_dir(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("themes")
@@ -25,41 +22,53 @@ fn rejected_archive(dir: &tempfile::TempDir, store: &ProfileStore, archive: Vec<
     err.code
 }
 
-fn write_asset(path: PathBuf, data: impl AsRef<[u8]>) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, data).unwrap();
+fn profile_with_theme(id: &str) -> Profile {
+    Profile { appearance: Appearance { theme: ThemeRef(id.into()), overrides: toml::Table::new() }, ..Profile::default() }
 }
 
 fn portable_profile(name: &str) -> Profile {
     Profile {
         name: name.to_owned(),
-        appearance: Appearance { theme: ThemeRef("nord".to_owned()), overrides: toml::Table::new() },
         bars: vec![Bar { id: "main".to_owned(), place: Place::Topbar, buttons: vec!["run".to_owned()] }],
         buttons: vec![button("run", "Run")],
-        ..Profile::default()
+        ..profile_with_theme("nord")
     }
 }
 
 fn themed_store(name: &str) -> (tempfile::TempDir, ProfileStore, String) {
-    let (dir, store) = store();
-    let mut profile = Profile::default();
-    profile.appearance.theme = ThemeRef("nord".into());
-    let slug = store.create(name, &profile).unwrap();
-    (dir, store, slug)
+    store_with(name, &profile_with_theme("nord"))
 }
 
+#[track_caller]
 fn import_clean(store: &ProfileStore, path: &Path) -> String {
     let (slug, notices) = store.import(path).unwrap();
     assert!(notices.is_empty(), "{notices:?}");
     slug
 }
 
+#[track_caller]
+fn import_theme(store: &ProfileStore, archive: &Path, expected: &str) -> String {
+    let slug = import_clean(store, archive);
+    assert_eq!(store.load(&slug).unwrap().appearance.theme.0, expected, "{archive:?}");
+    slug
+}
+
+#[track_caller]
 fn export_clean(store: &ProfileStore, slug: &str, path: &Path) {
     let notices = store.export(slug, path).unwrap();
     assert!(notices.is_empty(), "{notices:?}");
 }
 
-fn write_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+type Assets<'a> = &'a [(&'a str, &'a [u8])];
+
+#[track_caller]
+fn archive(dir: &tempfile::TempDir, name: &str, entries: Assets<'_>) -> PathBuf {
+    let path = dir.path().join(format!("{name}.omgui-profile"));
+    fs::write(&path, write_archive(entries)).unwrap();
+    path
+}
+
+fn write_archive(entries: Assets<'_>) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (name, bytes) in entries {
         let options = zip::write::SimpleFileOptions::default();
@@ -83,7 +92,6 @@ fn button(id: &str, label: &str) -> Button {
 #[test]
 fn import_migrates_v1_buttons_without_installing_executable_files() {
     let (dir, store) = store();
-    let path = dir.path().join("old.omgui-profile");
     let profile = br#"version = 1
 name = "Old"
 origin = "local"
@@ -104,7 +112,7 @@ id = "missing"
 label = "Missing"
 file = 'absent.rhai'
 "#;
-    fs::write(&path, write_archive(&[("profile.toml", profile), ("scripts/sub/helper.rhai", b"print(2)")])).unwrap();
+    let path = archive(&dir, "old", &[("profile.toml", profile), ("scripts/sub/helper.rhai", b"print(2)")]);
     let slug = import_clean(&store, &path);
     let migrated = store.load(&slug).unwrap();
     assert_eq!(migrated.origin, Origin::Imported);
@@ -127,8 +135,7 @@ file = 'absent.rhai'
 
 #[test]
 fn export_import_round_trips_profile_fonts_without_unreferenced_scripts() {
-    let (tmp_a, store_a) = store();
-    let slug = store_a.create("Portable", &portable_profile("Portable")).unwrap();
+    let (tmp_a, store_a, slug) = store_with("Portable", &portable_profile("Portable"));
     let dir = store_a.dir(&slug);
     write_asset(dir.join("scripts/play.rhai"), "notify(\"play\");");
     write_asset(dir.join("scripts/sub/helper.rhai"), "fn helper() {}");
@@ -158,7 +165,6 @@ fn export_import_round_trips_profile_fonts_without_unreferenced_scripts() {
 
 #[test]
 fn tile_defs_and_scripts_travel_but_instances_stay_home() {
-    let (tmp_a, store_a) = store();
     let tile = TileDef {
         id: "gh".into(), api: 2, title: "GitHub".into(), file: "tiles/gh.ts".into(),
         icon: None, instances: Default::default(), params: Default::default(), capabilities: vec!["shell".into()],
@@ -166,8 +172,8 @@ fn tile_defs_and_scripts_travel_but_instances_stay_home() {
     let mut missing = tile.clone();
     missing.id = "gone".into();
     missing.file = "gone.js".into();
-    let profile = Profile { tiles: vec![tile.clone(), missing], ..Profile::default() };
-    let slug = store_a.create("Tiled", &profile).unwrap();
+    let profile = Profile { tiles: vec![tile, missing], ..Profile::default() };
+    let (tmp_a, store_a, slug) = store_with("Tiled", &profile);
     let dir = store_a.dir(&slug);
     write_asset(dir.join("scripts/tiles/gh.ts"), "function init() { return 0 }");
     store_a.save_tile_instance(&slug, "tile.gh", &TileInstance { saved: Some(1.into()), ..Default::default() }).unwrap();
@@ -207,14 +213,12 @@ fn import_rejects_unsafe_entries_and_writes_nothing() {
 #[test]
 fn import_twice_gives_suffixed_slugs() {
     let (tmp, store) = store();
-    let zip_path = tmp.path().join("twice.omgui-profile");
-    fs::write(&zip_path, write_archive(&[
+    let zip_path = archive(&tmp, "twice", &[
         ("profile.toml", b"name = \"Portable\"\nversion = 1\n"),
-    ])).unwrap();
-    let (first, _) = store.import(&zip_path).unwrap();
-    let (second, _) = store.import(&zip_path).unwrap();
-    assert_eq!(first, "portable");
-    assert_eq!(second, "portable-2");
+    ]);
+    for expected in ["portable", "portable-2"] {
+        assert_eq!(store.import(&zip_path).unwrap().0, expected);
+    }
 }
 
 #[test]
@@ -236,15 +240,11 @@ fn import_theme_collisions_rename_or_reuse() {
                 None => fs::create_dir(themes.join(name)).unwrap(),
             }
         }
-        let zip_path = tmp.path().join("theme.omgui-profile");
-        fs::write(&zip_path, write_archive(&[
+        let zip_path = archive(&tmp, "theme", &[
             ("profile.toml", b"name = \"Portable\"\nversion = 1\n[theme]\nname = \"nord\"\n"),
             ("themes/nord.toml", archive_theme.as_bytes()),
-        ])).unwrap();
-        let slug = import_clean(&store, &zip_path);
-        assert_eq!(slug, "portable");
-        let profile = store.load(&slug).unwrap();
-        assert_eq!(profile.appearance.theme.0, expected_ref);
+        ]);
+        assert_eq!(import_theme(&store, &zip_path, expected_ref), "portable");
         assert_eq!(fs::read(themes.join(format!("{expected_ref}.toml"))).unwrap(), archive_theme.as_bytes());
         assert_eq!(fs::read_dir(&themes).unwrap().count(), want_files);
         for (name, contents) in kept {
@@ -283,8 +283,7 @@ fn export_charges_only_written_entries_across_the_profile_and_theme() {
     folder_theme(&tmp, "nord", b"name='Nord'", &[("tail.ttf", b"font")]);
     let theme = themes_dir(&tmp).join("nord");
     for name in ["images", "icons"] {
-        fs::create_dir(theme.join(name)).unwrap();
-        fs::write(theme.join(name).join("last.png"), b"last").unwrap();
+        write_asset(theme.join(name).join("last.png"), b"last");
     }
     let dest = tmp.path().join("budget.omgui-profile");
     let notices = store.export(&slug, &dest).unwrap();
@@ -302,14 +301,13 @@ fn export_charges_only_written_entries_across_the_profile_and_theme() {
 #[test]
 fn import_ignores_unknown_entries_with_notices() {
     let (tmp, store) = store();
-    let zip_path = tmp.path().join("clean.omgui-profile");
-    fs::write(&zip_path, write_archive(&[
+    let zip_path = archive(&tmp, "clean", &[
         ("profile.toml", b"name = \"Clean\"\nversion = 1\n"),
         ("README.md", b"docs"),
         ("extra/", b""),
         ("scripts/notes.txt", b"not a script"),
         ("themes/nord.toml", b"theme"),
-    ])).unwrap();
+    ]);
     let (slug, notices) = store.import(&zip_path).unwrap();
     assert_eq!(slug, "clean");
     assert_eq!(notices.len(), 4, "{notices:?}");
@@ -344,9 +342,8 @@ fn export_skips_missing_or_unreadable_assets_with_warnings() {
         ("Warny", "scripts", "present.rhai", "gone.rhai"),
         ("Linked", "real-scripts", "play.rhai", "play.rhai"),
     ] {
-        let (src, exporter) = store();
         p.tiles[0].file = file.into();
-        let slug = exporter.create(name, &p).unwrap();
+        let (src, exporter, slug) = store_with(name, &p);
         let dir = exporter.dir(&slug);
         write_asset(dir.join(scripts).join(file), b"print(1);");
         if scripts != "scripts" && link_scripts(dir.join(scripts), dir.join("scripts")).is_err() {
@@ -367,8 +364,7 @@ fn export_skips_missing_or_unreadable_assets_with_warnings() {
 
 #[test]
 fn export_snapshot_archives_the_live_profile() {
-    let (tmp_a, store_a) = store();
-    let slug = store_a.create("Disk", &portable_profile("Disk")).unwrap();
+    let (tmp_a, store_a, slug) = store_with("Disk", &portable_profile("Disk"));
     let live = Profile {
         name: "Live".to_owned(),
         transcript_style: TilePresentation::Detailed,
@@ -392,7 +388,7 @@ fn export_snapshot_archives_the_live_profile() {
     assert_eq!(store_b.load(&slug2).unwrap(), Profile { origin: Origin::Imported, ..live });
 }
 
-fn folder_theme(tmp: &tempfile::TempDir, id: &str, toml: &[u8], fonts: &[(&str, &[u8])]) {
+fn folder_theme(tmp: &tempfile::TempDir, id: &str, toml: &[u8], fonts: Assets<'_>) {
     let folder = themes_dir(tmp).join(id);
     fs::create_dir_all(folder.join("fonts")).unwrap();
     fs::write(folder.join("theme.toml"), toml).unwrap();
@@ -419,9 +415,8 @@ fn folder_theme_with_fonts_round_trips() {
     assert_eq!(archive_names(&zip_path), ["fonts/Nord.TTF", "profile.toml", "themes/nord.toml"]);
 
     let (tmp_b, store_b) = store();
-    let slug2 = import_clean(&store_b, &zip_path);
+    let slug2 = import_theme(&store_b, &zip_path, "nord");
     assert_eq!(fs::read(themes_dir(&tmp_b).join("nord.toml")).unwrap(), theme);
-    assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord");
     assert_eq!(fs::read(store_b.dir(&slug2).join("fonts/Nord.TTF")).unwrap(), b"nord-font");
 }
 
@@ -429,8 +424,7 @@ fn folder_theme_with_fonts_round_trips() {
 fn folder_theme_font_clashes_rename_the_theme_font() {
     let (tmp_a, store_a, slug) = themed_store("Clash");
     let fonts = store_a.dir(&slug).join("fonts");
-    fs::create_dir_all(&fonts).unwrap();
-    fs::write(fonts.join("mine.ttf"), b"profile-font").unwrap();
+    write_asset(fonts.join("mine.ttf"), b"profile-font");
     fs::write(fonts.join("same.otf"), b"shared-font").unwrap();
     folder_theme(&tmp_a, "nord", b"name = \"Nord\"\n", &[
         ("mine.ttf", b"theme-font"),
@@ -461,8 +455,7 @@ fn folder_theme_font_clashes_rename_the_theme_font() {
 fn folder_theme_font_rename_avoids_taken_names() {
     let (tmp_a, store_a, slug) = themed_store("Clash2");
     let fonts = store_a.dir(&slug).join("fonts");
-    fs::create_dir_all(&fonts).unwrap();
-    fs::write(fonts.join("mine.ttf"), b"profile-font").unwrap();
+    write_asset(fonts.join("mine.ttf"), b"profile-font");
     fs::write(fonts.join("mine-2.ttf"), b"taken-name").unwrap();
     fs::write(fonts.join("mine-3.ttf"), b"taken-name-3").unwrap();
     folder_theme(&tmp_a, "nord", b"name = \"Nord\"\n", &[("MINE.TTF", b"theme-font")]);
@@ -484,8 +477,7 @@ fn folder_theme_import_respects_an_installed_folder_theme() {
 
     let (tmp_b, store_b) = store();
     folder_theme(&tmp_b, "nord", b"folder kept = true\nbase = \"dark\"\n", &[("local.ttf", b"local-font")]);
-    let slug2 = import_clean(&store_b, &zip_path);
-    assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord-folderdest");
+    import_theme(&store_b, &zip_path, "nord-folderdest");
     assert_eq!(fs::read(themes_dir(&tmp_b).join("nord-folderdest.toml")).unwrap(), theme);
     assert_eq!(fs::read(themes_dir(&tmp_b).join("nord/theme.toml")).unwrap(), b"folder kept = true\nbase = \"dark\"\n");
     assert_eq!(fs::read(themes_dir(&tmp_b).join("nord/fonts/local.ttf")).unwrap(), b"local-font");
@@ -513,26 +505,19 @@ fn flat_theme_file_exports_as_before_and_wins_over_a_folder() {
 #[test]
 fn builtin_themes_are_never_exported_or_imported() {
     for id in ["dark", "omgui-aurora-glass"] {
-        let (tmp_a, store_a) = store();
-        let p = Profile {
-            name: "Builtin".to_owned(),
-            appearance: Appearance { theme: ThemeRef(id.to_owned()), overrides: toml::Table::new() },
-            ..Profile::default()
-        };
-        let slug = store_a.create("Builtin", &p).unwrap();
+        let p = Profile { name: "Builtin".into(), ..profile_with_theme(id) };
+        let (tmp_a, store_a, slug) = store_with("Builtin", &p);
         write_asset(themes_dir(&tmp_a).join(format!("{id}.toml")), b"shadow");
         let zip_path = tmp_a.path().join("builtin.omgui-profile");
         export_clean(&store_a, &slug, &zip_path);
 
         let (tmp_b, store_b) = store();
-        let imported = import_clean(&store_b, &zip_path);
-        assert_eq!(store_b.load(&imported).unwrap().appearance.theme.0, id);
+        import_theme(&store_b, &zip_path, id);
 
-        let evil_zip = tmp_b.path().join("evil.omgui-profile");
-        fs::write(&evil_zip, write_archive(&[
+        let evil_zip = archive(&tmp_b, "evil", &[
             ("profile.toml", format!("name = \"Shadow\"\nversion = 1\n[theme]\nname = \"{id}\"\n").as_bytes()),
             (&format!("themes/{id}.toml"), b"shadow"),
-        ])).unwrap();
+        ]);
         let (imported, notices) = store_b.import(&evil_zip).unwrap();
         assert!(notices.iter().any(|n| n.contains(id)), "{notices:?}");
         assert!(!themes_dir(&tmp_b).exists());
@@ -561,8 +546,7 @@ fn folder_theme_with_images_and_icons_round_trips() {
     assert_eq!(archive_names(&zip_path), expected);
 
     let (tmp_b, store_b) = store();
-    let slug2 = import_clean(&store_b, &zip_path);
-    assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord");
+    let slug2 = import_theme(&store_b, &zip_path, "nord");
     let installed = themes_dir(&tmp_b).join("nord");
     assert_eq!(fs::read(installed.join("theme.toml")).unwrap(), theme);
     for (path, bytes) in media {
@@ -582,20 +566,29 @@ fn install_parent(dir: &tempfile::TempDir) {
     write_asset(themes_dir(dir).join("base-dark/images/base.png"), b"base-img");
 }
 
-fn install_child(dir: &tempfile::TempDir) {
-    folder_theme(dir, "nord", CHILD, &[]);
-    write_asset(themes_dir(dir).join("nord/icons/check.svg"), b"<svg/>");
+fn export_chain(name: &str, file: &str) -> (tempfile::TempDir, PathBuf) {
+    let (dir, store, slug) = themed_store(name);
+    install_parent(&dir);
+    folder_theme(&dir, "nord", CHILD, &[]);
+    write_asset(themes_dir(&dir).join("nord/icons/check.svg"), b"<svg/>");
+    let archive = dir.path().join(format!("{file}.omgui-profile"));
+    export_clean(&store, &slug, &archive);
+    (dir, archive)
+}
+
+#[track_caller]
+fn assert_chain(themes: &Path, parent: &str, child: &str, child_toml: &[u8]) {
+    let base = themes.join(parent);
+    assert_eq!(fs::read(base.join("theme.toml")).unwrap(), PARENT);
+    assert_eq!(fs::read(base.join("images/base.png")).unwrap(), b"base-img");
+    let folder = themes.join(child);
+    assert_eq!(fs::read(folder.join("theme.toml")).unwrap(), child_toml);
+    assert_eq!(fs::read(folder.join("icons/check.svg")).unwrap(), b"<svg/>");
 }
 
 #[test]
 fn folder_theme_chain_round_trips() {
-    let (tmp_a, store_a, slug) = themed_store("Chain");
-
-    install_parent(&tmp_a);
-    install_child(&tmp_a);
-
-    let zip_path = tmp_a.path().join("chain.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let (_source, zip_path) = export_chain("Chain", "chain");
     assert_eq!(archive_names(&zip_path), [
         "profile.toml",
         "themes/base-dark/images/base.png",
@@ -605,38 +598,22 @@ fn folder_theme_chain_round_trips() {
     ]);
 
     let (tmp_b, store_b) = store();
-    let slug2 = import_clean(&store_b, &zip_path);
-    assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord");
-    let parent_dir = themes_dir(&tmp_b).join("base-dark");
-    assert_eq!(fs::read(parent_dir.join("theme.toml")).unwrap(), PARENT);
-    assert_eq!(fs::read(parent_dir.join("images/base.png")).unwrap(), b"base-img");
-    let child_dir = themes_dir(&tmp_b).join("nord");
-    assert_eq!(fs::read(child_dir.join("theme.toml")).unwrap(), CHILD);
-    assert_eq!(fs::read(child_dir.join("icons/check.svg")).unwrap(), b"<svg/>");
+    import_theme(&store_b, &zip_path, "nord");
+    assert_chain(&themes_dir(&tmp_b), "base-dark", "nord", CHILD);
 }
 
 #[test]
 fn folder_theme_chain_collision_suffixes_and_rewrites() {
-    let (tmp_a, store_a, slug) = themed_store("Portable");
-    install_parent(&tmp_a);
-    install_child(&tmp_a);
-    let zip_path = tmp_a.path().join("collide.omgui-profile");
-    export_clean(&store_a, &slug, &zip_path);
+    let (_source, zip_path) = export_chain("Portable", "collide");
 
     let (tmp_b, store_b) = store();
     folder_theme(&tmp_b, "nord", b"name = \"Other Nord\"\nbase = \"dark\"\n", &[]);
     folder_theme(&tmp_b, "base-dark", b"name = \"Other Base\"\nbase = \"dark\"\n", &[]);
     fs::write(themes_dir(&tmp_b).join("base-dark/other.png"), b"other").unwrap();
 
-    let slug2 = import_clean(&store_b, &zip_path);
-    assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord-portable");
+    import_theme(&store_b, &zip_path, "nord-portable");
     let themes = themes_dir(&tmp_b);
-    let child_dir = themes.join("nord-portable");
-    assert_eq!(fs::read(child_dir.join("theme.toml")).unwrap(), b"name = \"Nord\"\nextends = \"base-dark-portable\"\n[icon]\nset = \"custom\"\n");
-    assert_eq!(fs::read(child_dir.join("icons/check.svg")).unwrap(), b"<svg/>");
-    let parent_dir = themes.join("base-dark-portable");
-    assert_eq!(fs::read(parent_dir.join("theme.toml")).unwrap(), PARENT);
-    assert_eq!(fs::read(parent_dir.join("images/base.png")).unwrap(), b"base-img");
+    assert_chain(&themes, "base-dark-portable", "nord-portable", b"name = \"Nord\"\nextends = \"base-dark-portable\"\n[icon]\nset = \"custom\"\n");
     assert_eq!(fs::read(themes.join("nord/theme.toml")).unwrap(), b"name = \"Other Nord\"\nbase = \"dark\"\n");
     assert_eq!(fs::read(themes.join("base-dark/theme.toml")).unwrap(), b"name = \"Other Base\"\nbase = \"dark\"\n");
 }
@@ -696,8 +673,7 @@ fn folder_theme_chain_reuses_identical_parents() {
     install_parent(&tmp_b);
     folder_theme(&tmp_b, "nord", b"name = \"Other Nord\"\nbase = \"dark\"\n", &[]);
 
-    let slug2 = import_clean(&store_b, &zip_path);
-    assert_eq!(store_b.load(&slug2).unwrap().appearance.theme.0, "nord-reuse");
+    import_theme(&store_b, &zip_path, "nord-reuse");
     assert_eq!(fs::read(themes_dir(&tmp_b).join("nord-reuse.toml")).unwrap(), child);
     assert!(themes_dir(&tmp_b).join("base-dark/theme.toml").is_file());
 }
@@ -705,14 +681,12 @@ fn folder_theme_chain_reuses_identical_parents() {
 #[test]
 fn old_flat_archive_with_chain_still_imports() {
     let (tmp, store) = store();
-    let zip_path = tmp.path().join("old.omgui-profile");
-    fs::write(&zip_path, write_archive(&[
+    let zip_path = archive(&tmp, "old", &[
         ("profile.toml", b"name = \"Old\"\nversion = 1\n[theme]\nname = \"child\"\n"),
         ("themes/child.toml", b"extends = \"parent\"\n[color]\naccent = \"#ff0000\"\n"),
         ("themes/parent.toml", b"base = \"dark\"\n"),
-    ])).unwrap();
-    let slug = import_clean(&store, &zip_path);
-    assert_eq!(store.load(&slug).unwrap().appearance.theme.0, "child");
+    ]);
+    import_theme(&store, &zip_path, "child");
     let themes = themes_dir(&tmp);
     assert_eq!(fs::read(themes.join("child.toml")).unwrap(), b"extends = \"parent\"\n[color]\naccent = \"#ff0000\"\n");
     assert_eq!(fs::read(themes.join("parent.toml")).unwrap(), b"base = \"dark\"\n");
