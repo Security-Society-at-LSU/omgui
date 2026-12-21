@@ -225,11 +225,11 @@ async fn unavailable_browser_and_invalid_desktop_requests_leave_the_tile_unchang
         let capture = surfaces_set_capture(dir.into(), "virtualDisplay".into()).await.unwrap_err();
         assert!(capture.reason.contains(before["virtualDisplayUnavailable"].as_str().unwrap()));
         let address = surfaces_open_url(dir.into(), None, "file:///private".into()).await.unwrap_err();
-        assert_eq!(address.status, Status::InvalidArg);
+        assert_eq!(address.status, napi::Status::InvalidArg);
         let browser = surfaces_open_url(dir.into(), None, "https://example.invalid".into()).await.unwrap_err();
         assert!(browser.reason.contains("no Chrome or Chromium"));
         let desktop = surfaces_connect(dir.into(), None, "missing port".into(), None).await.unwrap_err();
-        assert_eq!(desktop.status, Status::InvalidArg);
+        assert_eq!(desktop.status, napi::Status::InvalidArg);
         assert!(desktop.reason.contains("host:port"));
         assert_eq!(tile_snapshot(dir, None).await, before);
     }).await;
@@ -271,7 +271,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert_eq!(doc, json!({"version":0, "format":"png", "pages":[{"width":3.0, "height":2.0, "links":[]}]}));
         assert_eq!(surfaces_link_url(dir.into(), owner.clone(), uri.into(), 0, 0, 0).await.unwrap(), None);
         let missing = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 1, 1.0).await;
-        assert!(matches!(missing, Err(error) if error.status == Status::InvalidArg));
+        assert!(matches!(missing, Err(error) if error.status == napi::Status::InvalidArg));
         let page = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 0, 1.0).await.unwrap();
         let pixels = image::load_from_memory(&page).unwrap().into_rgba8();
         assert_eq!(pixels.get_pixel(0, 0).0, [10, 20, 30, 255]);
