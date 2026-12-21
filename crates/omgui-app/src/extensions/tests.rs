@@ -74,7 +74,7 @@ fn aliases_collide_at_registration_and_commands_only_match_at_the_start() {
     assert!(install(&app, other, Arc::default()).unwrap_err().contains("paint"));
     for (text, expected) in [("  /paint red", "draw:red"), ("DRAW x", "draw:x"), ("please draw", "please draw"), ("draw_more", "draw_more")] {
         let mut prompt = Prompt { text: text.into(), by: "user".into(), ..Default::default() };
-        app.with_orchestration(|runtime| prepare_send(runtime, &SessionId::from("mine"), &mut prompt));
+        app.with_orchestration(|runtime| prepare_send(runtime, "mine", &mut prompt));
         assert_eq!(prompt.text, expected);
     }
     let tool = app.interop_tools().into_iter().find(|tool| tool.name == "draw_shape").unwrap();
@@ -128,14 +128,22 @@ fn settings_are_validated_before_persisting_and_disable_stops_delivery() {
     let (_dir, app) = Application::test_local("fixture");
     let events = Arc::default();
     install(&app, manifest("sample"), Arc::clone(&events)).unwrap();
-    let event = |session: &str| app.with_orchestration(|runtime| changed(runtime, &SessionId::from(session), Change::DecisionAnswered));
+    let event = |session: &str| app.with_orchestration(|runtime| changed(runtime, session, Change::DecisionAnswered));
     event("other");
     event("mine");
     let denied = app.extension_rpc("sample", json!({"jsonrpc":"2.0","id":2,"method":"storage.kv.get","params":{"key":"x"}})).unwrap();
     assert!(denied.get("error").is_some());
     assert!(app.configure_extension("sample", true, json!({"size":0})).is_err());
     app.configure_extension("sample", true, json!({"size":3})).unwrap();
+    let entry = app.with_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap();
+    let (job, mut stopped) = tokio::sync::oneshot::channel();
+    let (worker, mut closed) = tokio::sync::oneshot::channel();
+    entry.activation.locked().jobs.insert("attempt".into(), job);
+    entry.activation.locked().workers.insert("attempt".into(), worker);
     app.configure_extension("sample", false, json!({"size":3})).unwrap();
+    for receiver in [&mut stopped, &mut closed] {
+        assert_eq!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
     event("mine");
     assert_eq!(*events.locked(), ["mine", r#"{"size":3}"#, "disabled"]);
     let loaded = ConfigStore::in_dir(app.data_dir()).load().unwrap();

@@ -1,9 +1,9 @@
 use std::{collections::HashSet, path::Path, sync::Arc};
-use omgui_ext_api::{Capability, CommandMatch, Manifest, Trust, ViewKind};
+use omgui_ext_api::{Capability, CommandMatch, Manifest, Transport, Trust, ViewKind};
 use omgui_tools_api::ToolSpec;
 use tokio::sync::mpsc;
 use crate::delegation::Request;
-use super::{Extension, Installed};
+use super::Installed;
 
 #[derive(Clone, Debug)]
 pub struct Approval {
@@ -86,9 +86,8 @@ impl Registry {
         self.entries.iter().find(|entry| entry.manifest.id == id).cloned().ok_or_else(|| format!("unknown extension: {id}"))
     }
 
-    pub(crate) fn register(&mut self, data: &Path, extension: Extension, reserved: &[ToolSpec]) -> Result<Arc<Installed>, String> {
-        let manifest = &extension.manifest;
-        validate(manifest, &extension.grants)?;
+    pub(super) fn register(&mut self, data: &Path, manifest: Manifest, grants: Vec<Capability>, transport: Box<dyn Transport>, reserved: &[ToolSpec]) -> Result<Arc<Installed>, String> {
+        validate(&manifest, &grants)?;
         if self.entries.iter().any(|entry| entry.manifest.id == manifest.id) {
             return Err(format!("duplicate extension: {}", manifest.id));
         }
@@ -96,7 +95,7 @@ impl Registry {
         tools.insert("task_question");
         let mut actions = HashSet::new();
         let mut commands = HashSet::new();
-        for other in self.entries.iter().map(|entry| &entry.manifest).chain([manifest]) {
+        for other in self.entries.iter().map(|entry| &entry.manifest).chain([&manifest]) {
             for gate in &other.contributes.gated_actions {
                 if gate.action.is_empty() || !actions.insert(&gate.action)
                     || gate.tiles.iter().any(|id| !other.contributes.tiles.iter().any(|tile| tile.id == *id)) {
@@ -115,7 +114,7 @@ impl Registry {
                 }
             }
         }
-        let installed = Arc::new(Installed::new(data, extension)?);
+        let installed = Arc::new(Installed::new(data, manifest, grants, transport)?);
         self.entries.push(installed.clone());
         Ok(installed)
     }

@@ -189,7 +189,7 @@ pub struct Descendant {
 }
 
 pub(crate) fn with_local_dom<T>(app: &Runtime, id: &str, read: impl FnOnce(&Dom) -> T) -> Option<T> {
-    match app.sessions().writer(id) {
+    match app.writer(id) {
         Some(writer) => Some(writer.with_dom(read)),
         None => app.handle.library().load(id).ok().map(|dom| read(&dom)),
     }
@@ -217,14 +217,14 @@ impl Descendant {
     }
 
     fn binding(&self, app: &Runtime) -> Option<Arc<dyn HarnessSession>> {
-        let harness = app.sessions().get(&self.id)?.live_harness()?;
+        let harness = app.session(&self.id)?.live_harness()?;
         self.with_transcript(app, |_| ()).map(|()| harness)
     }
 
     fn status(&self, app: &Runtime) -> &'static str {
         let live = app.state.interop.live.get(&self.id).is_some_and(|child| child.parent == self.parent);
         let idle = if live { "working" } else { self.status };
-        let Some(session) = app.sessions().get(&self.id).filter(|session| session.live_harness().is_some()) else { return idle };
+        let Some(session) = app.session(&self.id).filter(|session| session.live_harness().is_some()) else { return idle };
         self.with_transcript(app, |dom| {
             let turn = sessions::turns(dom).next_back();
             let status = turn.and_then(|turn| turn.str_attr(attr::STATUS)).and_then(TurnStatus::parse);
@@ -303,34 +303,34 @@ pub(crate) fn handle(app: &mut Runtime, caller: &str, operation: &Operation, acc
                 target.check_access(app, access)?;
             }
             app.state.interop.session_tools.queues.remove(id);
-            sessions::interrupt(app, &SessionId::from(id.as_str()), harness);
+            sessions::interrupt(app, id, harness);
             Ok(Answer::Output(response(json!({"id":id,"status":"interrupt_requested"}))))
         }
     }
 }
 
 pub(crate) fn busy(app: &Runtime, id: &str) -> bool {
-    app.sessions().get(id).is_some_and(|session| session.sent || session.with_journal(sessions::dom_busy))
+    app.session(id).is_some_and(|session| session.sent || session.with_journal(sessions::dom_busy))
 }
 
 pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, args: &SendArgs, access: AccessLevel) -> Result<Answer, &'static str> {
     child.check_access(app, access)?;
     let harness = child.binding(app).ok_or("session_not_active")?;
     if args.text.trim().is_empty() || args.text.len() > 128 * 1024 { return Err("invalid_text"); }
-    let id = SessionId::from(child.id.as_str());
+    let id = child.id.as_str();
     let status = match args.mode {
-        SendMode::Queue if busy(app, id.as_str()) => {
+        SendMode::Queue if busy(app, id) => {
             let queue = app.state.interop.session_tools.queues.entry(child.id.clone()).or_default();
             if queue.len() >= MAX_QUEUE { return Err("session_queue_full"); }
             queue.push_back(QueuedPrompt { caller: caller.to_owned(), text: args.text.clone() });
             "queued"
         }
-        SendMode::Steer if busy(app, id.as_str()) && !sessions::steerable(app, Some(&id)) => {
+        SendMode::Steer if busy(app, id) && !app.steerable(id) => {
             return Err("session_steering_unsupported");
         }
         _ => {
-            super::reserve_turn(app, id.as_str())?;
-            sessions::send(app, id, prompt(args.text.clone()), harness);
+            super::reserve_turn(app, id)?;
+            app.send(id, prompt(args.text.clone()), sessions::Dispatch::Bound(harness));
             "sent"
         }
     };
@@ -339,22 +339,22 @@ pub(crate) fn send_prompt(app: &mut Runtime, caller: &str, child: &Descendant, a
 
 pub fn prompt(text: String) -> Prompt { Prompt { text, by: "delegate".into(), ..Default::default() } }
 
-pub(crate) fn release(app: &mut Runtime, id: &SessionId) {
-    if busy(app, id.as_str()) { return; }
-    let Some(mut queue) = app.state.interop.session_tools.queues.remove(id.as_str()) else { return };
+pub(crate) fn release(app: &mut Runtime, id: &str) {
+    if busy(app, id) { return; }
+    let Some(mut queue) = app.state.interop.session_tools.queues.remove(id) else { return };
     while let Some(QueuedPrompt { caller, text }) = queue.pop_front() {
         let config = app.handle.config().load().ok();
         let Ok(access) = super::caller_access(app, &caller, config.as_ref()) else { continue };
         let children = descendants(app, &caller);
-        let Some(harness) = children.iter().find(|child| child.id == id.as_str() && child.check_access(app, access).is_ok())
+        let Some(harness) = children.iter().find(|child| child.id == id && child.check_access(app, access).is_ok())
             .and_then(|child| child.binding(app)) else { continue };
-        if super::reserve_turn(app, id.as_str()).is_err() {
+        if super::reserve_turn(app, id).is_err() {
             queue.push_front(QueuedPrompt { caller, text });
-            app.state.interop.session_tools.queues.insert(id.as_str().to_owned(), queue);
+            app.state.interop.session_tools.queues.insert(id.to_owned(), queue);
             return;
         }
-        if !queue.is_empty() { app.state.interop.session_tools.queues.insert(id.as_str().to_owned(), queue); }
-        return sessions::send(app, id.clone(), prompt(text), harness);
+        if !queue.is_empty() { app.state.interop.session_tools.queues.insert(id.to_owned(), queue); }
+        return app.send(id, prompt(text), sessions::Dispatch::Bound(harness));
     }
 }
 

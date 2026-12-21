@@ -1,4 +1,4 @@
-use omgui_bus::{SessionId, SessionWriter};
+use omgui_bus::SessionWriter;
 use omgui_harness_api::{Answer, LaunchReviewFile, Prompt, same_launch_review};
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{DecisionStatus, Draft, ElementKind, JobStatus, PatchSink, Value, attr};
@@ -29,7 +29,7 @@ pub(super) struct Pending {
 }
 
 pub(super) fn raise(app: &Runtime, writer: &ParentJournal, parent: &str, harness: &str, files: &[LaunchReviewFile]) -> Result<NodeId, &'static str> {
-    if app.sessions().writer(parent).is_none() { return Err("parent_not_active"); }
+    if app.writer(parent).is_none() { return Err("parent_not_active"); }
     let label = app.target_label(harness).unwrap_or(harness);
     let timeout = i64::try_from(timeout(app).as_millis()).unwrap_or(i64::MAX);
     let owner = writer.with_dom(|dom| sessions::turns(dom).next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id)
@@ -56,26 +56,19 @@ fn body(label: &str, files: &[LaunchReviewFile]) -> String {
     body
 }
 
-pub(crate) fn answer_card(app: &mut Runtime, id: &SessionId, decision: NodeId, reply: &Answer) -> Option<Result<(), String>> {
-    let writer = app.sessions().writer(id.as_str())?;
-    let owned = writer.with_dom(|dom| dom.get(decision).is_some_and(|node|
-        node.kind == ElementKind::Decision && node.str_attr(attr::REQUEST_ID) == Some(REQUEST)));
-    if !owned { return None; }
-    let result = (|| {
-        let interop = &mut app.state.interop;
-        let (child, pending) = interop.launches.iter_mut()
-            .find(|(_, pending)| pending.spawn.parent == id.as_str() && pending.decision == decision)
-            .ok_or("The launch review is no longer waiting")?;
-        if pending.approved.is_some() { return Err(ANSWERED); }
-        let open = writer.with_dom(|dom| dom.get(decision).is_some_and(|node| node.str_attr(attr::STATUS) == Some(DecisionStatus::Waiting.as_str())));
-        if !open { return Err("The launch review is no longer waiting"); }
-        Request::notify(&interop.send, child.clone(), Operation::LaunchReview(child.clone()))?;
-        DomWriter::new(writer.as_ref()).answer(decision, reply.values.clone(), &reply.by, reply.reason.as_deref())
-            .map_err(|_| "The answer could not be saved")?;
-        pending.approved = Some(matches!(reply.values.as_slice(), [value] if *value == answer::ALLOW_ONCE || *value == answer::ALLOW_SESSION));
-        Ok(())
-    })();
-    Some(result.map_err(str::to_owned))
+pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, decision: NodeId, reply: &Answer) -> Result<(), &'static str> {
+    let interop = &mut app.state.interop;
+    let (child, pending) = interop.launches.iter_mut()
+        .find(|(_, pending)| pending.spawn.parent == id && pending.decision == decision)
+        .ok_or("The launch review is no longer waiting")?;
+    if pending.approved.is_some() { return Err(ANSWERED); }
+    let open = writer.with_dom(|dom| dom.get(decision).is_some_and(|node| node.str_attr(attr::STATUS) == Some(DecisionStatus::Waiting.as_str())));
+    if !open { return Err("The launch review is no longer waiting"); }
+    Request::notify(&interop.send, child.clone(), Operation::LaunchReview(child.clone()))?;
+    DomWriter::new(writer).answer(decision, reply.values.clone(), &reply.by, reply.reason.as_deref())
+        .map_err(|_| "The answer could not be saved")?;
+    pending.approved = Some(matches!(reply.values.as_slice(), [value] if *value == answer::ALLOW_ONCE || *value == answer::ALLOW_SESSION));
+    Ok(())
 }
 
 pub(crate) fn settle(app: &mut Runtime, id: &str) {
@@ -153,7 +146,7 @@ fn fail_launch(app: &mut Runtime, id: &str, code: &str) {
 pub(super) fn cancel(app: &mut Runtime, parent: &str, id: &str, writer: Option<&SessionWriter>) -> bool {
     if !app.state.interop.launches.get(id).is_some_and(|pending| pending.spawn.parent == parent) { return false; }
     let Some(pending) = app.state.interop.launches.remove(id) else { return false };
-    let live = if writer.is_none() { app.sessions().writer(parent) } else { None };
+    let live = if writer.is_none() { app.writer(parent) } else { None };
     if pending.approved.is_none() && let Some(writer) = writer.or(live.as_deref()) {
         let _ = writer.commit(Draft::set(pending.decision, attr::STATUS, DecisionStatus::Cancelled));
     }

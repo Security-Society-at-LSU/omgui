@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicU64, Ordering}};
 
 use futures::FutureExt;
-use omgui_bus::{SessionId, SessionWriter};
+use omgui_bus::SessionWriter;
 use omgui_tools_api::{CallCtx, ToolSpec};
 use omgui_tools::{interop_tool, supports_session_subagent};
 use omgui_harness_runtime::{Adapter, SessionConfig};
@@ -20,12 +20,11 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::{AppEvent, Application};
 use super::{AccessLevel, Delegate, DelegatedSend, Interop, InteropSettings, Operation, Outcome, Reply, Request, admission, child_decisions, launch_review, sessions};
-use sessions::{Change, Sessions};
+use sessions::Change;
 
 #[derive(Clone, Debug)]
 pub enum OrchestrationEvent {
     Notice(String),
-    ProgramStatus { root: String, run: String, path: String },
     Detached(String),
 }
 
@@ -96,7 +95,6 @@ pub(crate) struct Runtime<'a> {
 }
 
 impl Runtime<'_> {
-    pub(crate) fn sessions(&self) -> Sessions<'_> { Sessions { handle: self.handle, sent: &self.state.sent } }
     pub(super) fn observed_working(&self, id: &str, session: &sessions::Session, dom: &Dom) -> bool {
         self.state.observed.get(id).is_some_and(|cursor| {
             cursor.seq == Some(dom.seq())
@@ -304,11 +302,10 @@ impl Application {
         });
     }
 
-    pub fn interop_tools(&self) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.tools() }
-    pub fn session_interop_tools(&self, harness: &str) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.session_tools(harness) }
+    pub fn interop_tools(&self) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.tools(None, false) }
+    pub fn session_interop_tools(&self, harness: &str) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.tools(Some(harness), false) }
     pub fn interop_server(&self) -> ToolServer {
-        let mut tools = self.interop_tools();
-        tools.push(child_decisions::question_spec(&self.0.orchestration.state.locked().interop.send));
+        let tools = self.0.orchestration.state.locked().interop.tools(None, true);
         let app = Arc::downgrade(&self.0);
         ToolServer::new(tools, "loa").with_tool_filter(move |name, ctx| {
             let (Some(ctx), Some(app)) = (ctx, app.upgrade()) else { return false };
@@ -344,7 +341,7 @@ impl Application {
         Ok(())
     }
 
-    pub fn delegated_interop_tools(&self, harness: &str) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.delegated_tools(harness) }
+    pub fn delegated_interop_tools(&self, harness: &str) -> Vec<ToolSpec> { self.0.orchestration.state.locked().interop.tools(Some(harness), true) }
 
     pub fn interop_injects(&self, harness: &str) -> bool {
         self.adapter(harness).is_some_and(|adapter| adapter.caller_restriction().is_none())
@@ -410,9 +407,8 @@ impl Application {
             config.allowed_tools.retain(|name| !interop_tool_disabled(&project, &disabled, name));
         }
         if caps.host_tools && !use_mcp {
-            let mut tools = if delegated && state.interop.live.contains_key(&config.session_id) {
-                state.interop.delegated_tools(harness)
-            } else { state.interop.session_tools(harness) };
+            let questions = delegated && state.interop.live.contains_key(&config.session_id);
+            let mut tools = state.interop.tools(Some(harness), questions);
             tools.retain(|tool| !interop_tool_disabled(&project, &disabled, &tool.name));
             for tool in &mut tools {
                 scope_interop_tool(tool, self, &config.session_id, config.project.clone());
@@ -475,10 +471,18 @@ impl Application {
 
     pub fn answer_delegation_card(&self, id: &str, decision: NodeId, answer: &Answer) -> Option<Result<(), String>> {
         self.with_orchestration(|runtime| {
-            let id = SessionId::from(id);
-            launch_review::answer_card(runtime, &id, decision, answer)
-                .or_else(|| child_decisions::answer_card(runtime, &id, decision, answer))
-                .or_else(|| crate::extensions::answer_card(runtime, &id, decision, answer))
+            let writer = runtime.writer(id)?;
+            let (kind, request) = writer.with_dom(|dom| {
+                let node = dom.get(decision)?;
+                Some((node.kind, node.str_attr(attr::REQUEST_ID)?.to_owned()))
+            })?;
+            match (kind, request.as_str()) {
+                (omgui_core_api::ElementKind::Decision, launch_review::REQUEST) =>
+                    Some(launch_review::answer_card(runtime, &writer, id, decision, answer).map_err(str::to_owned)),
+                (omgui_core_api::ElementKind::Decision, child_decisions::QUESTION_REQUEST) =>
+                    Some(child_decisions::answer_card(runtime, &writer, id, decision, answer).map_err(str::to_owned)),
+                _ => crate::extensions::answer_card(runtime, id, decision, answer, &request),
+            }
         })
     }
 
@@ -506,12 +510,12 @@ impl Application {
             if status == JobStatus::Error { crate::extensions::hooks(runtime, id, "sendFailed", serde_json::Value::Null); }
         });
     }
-    pub fn release_orchestration(&self, id: &str) { self.with_orchestration(|runtime| release(runtime, &SessionId::from(id))); }
+    pub fn release_orchestration(&self, id: &str) { self.with_orchestration(|runtime| release(runtime, id)); }
 
     fn orchestration_closed(&self, session: &str) {
         self.with_orchestration(|runtime| {
             if self.binding(session).is_some() { return; }
-            changed(runtime, &SessionId::from(session), Change::Closed);
+            changed(runtime, session, Change::Closed);
         });
     }
 
@@ -571,39 +575,38 @@ impl Application {
             {
                 runtime.state.sent.remove(session);
             }
-            let id = SessionId::from(session);
-            for change in changes { runtime.batch(|runtime| changed(runtime, &id, change)); }
+            for change in changes { runtime.batch(|runtime| changed(runtime, session, change)); }
             if !first { runtime.batch(|runtime| child_decisions::changed(runtime, session)); }
-            release(runtime, &id);
+            release(runtime, session);
         });
     }
 
     pub fn prepare_orchestrated_prompt(&self, id: &str, prompt: &mut Prompt) {
         self.start_orchestration();
-        self.with_orchestration(|runtime| crate::extensions::prepare_send(runtime, &SessionId::from(id), prompt));
+        self.with_orchestration(|runtime| crate::extensions::prepare_send(runtime, id, prompt));
     }
 }
 
-fn changed(runtime: &mut Runtime<'_>, id: &SessionId, change: Change) {
+fn changed(runtime: &mut Runtime<'_>, id: &str, change: Change) {
     crate::extensions::changed(runtime, id, change);
-    if matches!(change, Change::Loaded) { child_decisions::changed(runtime, id.as_str()); }
+    if matches!(change, Change::Loaded) { child_decisions::changed(runtime, id); }
     runtime.state.interop.session_tools.notify();
     match change {
-        Change::Loaded => super::finish_turn(runtime, id.as_str(), None),
-        Change::TurnEnded { turn, .. } => super::finish_turn(runtime, id.as_str(), Some(turn)),
+        Change::Loaded => super::finish_turn(runtime, id, None),
+        Change::TurnEnded { turn, .. } => super::finish_turn(runtime, id, Some(turn)),
         Change::Closed => super::release_ready(runtime),
         _ => {}
     }
 }
 
-fn release(runtime: &mut Runtime<'_>, id: &SessionId) {
+fn release(runtime: &mut Runtime<'_>, id: &str) {
     crate::extensions::ready(runtime, id);
     super::release_ready(runtime);
 }
 
 impl Application {
     pub fn track_orchestration_send(&self, id: &str) {
-        self.with_orchestration(|runtime| sessions::mark_sent(runtime, id));
+        self.with_orchestration(|runtime| runtime.mark_sent(id));
     }
 
     pub fn clear_orchestration_send(&self, id: &str) {

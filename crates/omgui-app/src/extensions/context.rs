@@ -63,7 +63,7 @@ pub(super) fn agents(app: &Runtime, session: &str, source: Option<String>) -> Rp
 
 pub(super) fn card(app: &Runtime, owner: &str, session: &str, request: &str, card: Value) -> RpcResult {
     if card_owner(request) != Some(owner) { return Err("unowned card".into()); }
-    let Some(writer) = app.sessions().writer(session) else { return Ok(Value::Null) };
+    let Some(writer) = app.writer(session) else { return Ok(Value::Null) };
     let (existing, root) = writer.with_dom(|dom| {
         let existing = dom.iter().find(|node| node.is_waiting_decision() && node.str_attr(attr::REQUEST_ID) == Some(request)).map(|n| n.id);
         (existing, dom.root().map(|n| n.id))
@@ -108,7 +108,7 @@ pub(super) fn app_approval(dom: &Dom, decision: &Node, entry: &Installed) -> boo
 }
 
 pub(super) fn allow(app: &Runtime, entry: &Installed, session: &str, decision: u64) -> RpcResult {
-    let Some(open) = app.sessions().get(session) else { return Ok(Value::Null); };
+    let Some(open) = app.session(session) else { return Ok(Value::Null); };
     let Some(binding) = open.live_harness() else { return Ok(Value::Null); };
     let decisions = open.with_journal(|dom| dom.iter().filter(|node| (decision == 0 || decision == node.id.0)
         && app_approval(dom, node, entry)).map(|node| node.id).collect::<Vec<_>>());

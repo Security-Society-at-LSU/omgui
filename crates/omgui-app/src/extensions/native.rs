@@ -20,8 +20,8 @@ fn tools(app: &Application, entry: &Installed, session: &str, member: &str, atte
                     let app = Application(app.upgrade().ok_or("worker owner closed")?);
                     app.with_orchestration(|runtime| {
                         let entry = runtime.state.interop.extensions.lookup(&id)?;
-                        let live = runtime.sessions().get(&session).and_then(|s| s.live_harness()).ok_or("worker owner closed")?;
-                        if !harness.ptr_eq(&Arc::downgrade(&live)) || !entry.workers.locked().contains_key(&attempt) { return Err("stale worker".to_owned()); }
+                        let live = runtime.session(&session).and_then(|s| s.live_harness()).ok_or("worker owner closed")?;
+                        if !harness.ptr_eq(&Arc::downgrade(&live)) || !entry.activation.locked().workers.contains_key(&attempt) { return Err("stale worker".to_owned()); }
                         let call = ToolCall { name: name.clone(), args, ctx: ToolContext { session: member.clone(), caller: None, parent: Some(session.clone()) } };
                         Ok(super::tool(runtime, &id, &member, call))
                     })
@@ -36,11 +36,11 @@ pub(super) fn call(app: &Runtime, entry: &Installed, session: &str, op: &str, mu
     let id = entry.manifest.id.clone();
     let attempt = args["attempt"].as_str().unwrap_or_default().to_owned();
     if op == "cancel" {
-        entry.workers.locked().remove(&attempt);
+        entry.activation.locked().workers.remove(&attempt);
         return Ok(Value::Null);
     }
     let (owner, launch) = if op == "recover" {
-        let owner = app.sessions().get(session).and_then(|s| s.live_harness()).ok_or("native_worker_owner_lost")?;
+        let owner = app.session(session).and_then(|s| s.live_harness()).ok_or("native_worker_owner_lost")?;
         (owner, None)
     } else {
         let config = app.handle.config().load().map_err(|e| e.to_string())?;
@@ -50,7 +50,7 @@ pub(super) fn call(app: &Runtime, entry: &Installed, session: &str, op: &str, mu
         if access > app.state.interop.extensions.access(&id, session)? { return Err("access_escalation_denied".into()); }
         if owner.native_worker_access().is_empty() { return Err("native_worker_runtime_unsupported".into()); }
         if !owner.native_worker_access().contains(&access) { return Err("native_worker_access_unsupported".into()); }
-        delegation::native_run_capacity(app, session, &config.interop)?;
+        delegation::check_capacity(app, session, "", &config.interop, true)?;
         if op == "probe" { return Ok(Value::Null); }
         if op != "start" { return Err("invalid native operation".into()); }
         let tools = tools(app.handle, entry, session, args["member"].as_str().ok_or("missing member")?, &attempt, &owner, &args["tools"]);
@@ -58,8 +58,8 @@ pub(super) fn call(app: &Runtime, entry: &Installed, session: &str, op: &str, mu
         (owner, Some((config, tools)))
     };
     let (lease, mut closed) = oneshot::channel();
-    if attempt.is_empty() || entry.workers.locked().contains_key(&attempt) { return Err("invalid attempt".into()); }
-    entry.workers.locked().insert(attempt.clone(), lease);
+    if attempt.is_empty() || entry.activation.locked().workers.contains_key(&attempt) { return Err("invalid attempt".into()); }
+    entry.activation.locked().workers.insert(attempt.clone(), lease);
     let session = session.to_owned();
     let worker = args["worker"].as_str().map(str::to_owned);
     app.spawn(move |app| async move {
@@ -94,7 +94,7 @@ async fn observe(
                 } else {
                     let accepted = app.with_orchestration(|runtime| {
                         let entry = runtime.state.interop.extensions.lookup(&id).ok()?;
-                        if !entry.workers.locked().contains_key(&attempt) { return None; }
+                        if !entry.activation.locked().workers.contains_key(&attempt) { return None; }
                         entry.hook(runtime, &session, "worker", json!({"attempt":attempt,"worker":status.worker_id})).ok()?.as_bool()
                     }).unwrap_or(false);
                     if !accepted { break (End::Failed("native_worker_identity_unavailable"), true); }
@@ -123,7 +123,7 @@ async fn observe(
     };
     app.with_orchestration(|app| {
         let Ok(entry) = app.state.interop.extensions.lookup(&id) else { return; };
-        if entry.workers.locked().remove(&attempt).is_none() { return; }
+        if entry.activation.locked().workers.remove(&attempt).is_none() { return; }
         let error = match end { End::Completed => None, End::Failed(reason) => Some(reason) };
         owner_event(app, &id, &session, EventKind::NativeWorker { attempt: attempt.clone(), status: json!({"error":error}) });
     });

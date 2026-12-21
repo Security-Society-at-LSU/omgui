@@ -1,5 +1,5 @@
 use super::sessions;
-use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, SessionId, caller_access, request_tool, working};
+use super::{AccessLevel, Runtime, Child, Json, Operation, Reply, Request, caller_access, request_tool, working};
 use omgui_bus::SessionWriter;
 use omgui_harness_api::{Answer, SessionState};
 use omgui_tools_api::ToolSpec;
@@ -46,7 +46,7 @@ pub fn question_spec(send: &mpsc::Sender<Request>) -> ToolSpec {
 }
 
 pub(crate) fn raise(app: &mut Runtime, request: &Request, args: &QuestionArgs) -> Result<(), &'static str> {
-    let writer = app.sessions().writer(&request.session).ok_or("task_not_active")?;
+    let writer = app.writer(&request.session).ok_or("task_not_active")?;
     let child = app.state.interop.live.get_mut(&request.session).ok_or("task_not_found")?;
     if !request.has_listener() { return Err("question_cancelled"); }
     if child.question.as_ref().is_some_and(|(_, previous)| previous.has_listener()) { return Err("question_already_waiting"); }
@@ -75,7 +75,7 @@ pub(crate) fn raise(app: &mut Runtime, request: &Request, args: &QuestionArgs) -
 
 pub(crate) fn cancel_question(app: &Runtime, id: &str, question: Option<&(NodeId, Request)>) {
     if let Some(question) = question {
-        let writer = app.sessions().writer(id);
+        let writer = app.writer(id);
         cancel_question_in(writer.as_deref(), question);
     }
 }
@@ -87,28 +87,20 @@ pub(super) fn cancel_question_in(writer: Option<&SessionWriter>, (node, request)
     request.reply(Reply::Question(Err("question_cancelled")));
 }
 
-pub(crate) fn answer_card(app: &mut Runtime, id: &SessionId, decision: NodeId, answer: &Answer) -> Option<Result<(), String>> {
-    let writer = app.sessions().writer(id.as_str())?;
-    let owned = writer.with_dom(|dom| dom.get(decision).is_some_and(|node| {
-        node.kind == ElementKind::Decision && node.str_attr(attr::REQUEST_ID) == Some(QUESTION_REQUEST)
-    }));
-    if !owned { return None; }
-    let result = (|| {
-        let child = app.state.interop.live.get_mut(id.as_str()).ok_or("The delegated task has ended")?;
-        let (_, request) = child.question.as_ref().filter(|(node, _)| *node == decision)
-            .ok_or("The question is no longer waiting")?;
-        if !request.has_listener() {
-            child.question.take();
-            let _ = writer.commit(Draft::set(decision, attr::STATUS, DecisionStatus::Cancelled));
-            return Err("The question was cancelled");
-        }
-        DomWriter::new(writer.as_ref()).answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())
-            .map_err(|_| "The answer could not be saved")?;
-        let (_, request) = child.question.take().expect("waiting question");
-        request.reply(Reply::Question(Ok(json!({"answers": answer.values})))).then_some(())
-            .ok_or("The question was cancelled")
-    })();
-    Some(result.map_err(str::to_owned))
+pub(super) fn answer_card(app: &mut Runtime, writer: &SessionWriter, id: &str, decision: NodeId, answer: &Answer) -> Result<(), &'static str> {
+    let child = app.state.interop.live.get_mut(id).ok_or("The delegated task has ended")?;
+    let (_, request) = child.question.as_ref().filter(|(node, _)| *node == decision)
+        .ok_or("The question is no longer waiting")?;
+    if !request.has_listener() {
+        child.question.take();
+        let _ = writer.commit(Draft::set(decision, attr::STATUS, DecisionStatus::Cancelled));
+        return Err("The question was cancelled");
+    }
+    DomWriter::new(writer).answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())
+        .map_err(|_| "The answer could not be saved")?;
+    let (_, request) = child.question.take().expect("waiting question");
+    request.reply(Reply::Question(Ok(json!({"answers": answer.values})))).then_some(())
+        .ok_or("The question was cancelled")
 }
 
 pub fn waiting(dom: &Dom) -> impl Iterator<Item = &Node> {
@@ -141,7 +133,7 @@ pub fn details(decision: &Decision) -> Json {
 }
 
 pub(crate) fn status(app: &Runtime, id: &str, access: Option<AccessLevel>) -> Json {
-    let Some(session) = app.sessions().get(id) else { return working(id) };
+    let Some(session) = app.session(id) else { return working(id) };
     session.with_journal(|dom| {
         if app.observed_working(id, &session, dom) { return working(id); }
         let mut pending = waiting(dom).peekable();
@@ -168,7 +160,7 @@ pub fn set_notice(child: &Child, waiting: bool) {
 
 pub(super) fn changed(app: &mut Runtime, id: &str) {
     let Some(child) = app.state.interop.live.get(id) else { return };
-    let parent = SessionId::from(child.parent.as_str());
+    let parent = child.parent.clone();
     let access = if child.answer_by == AnswerBy::Parent {
         let config = app.handle.config().load().ok();
         caller_access(app, parent.as_str(), config.as_ref()).ok()
@@ -185,18 +177,18 @@ pub(super) fn changed(app: &mut Runtime, id: &str) {
     release(app, &parent);
 }
 
-pub(crate) fn release(app: &mut Runtime, parent: &SessionId) -> Option<()> {
+pub(crate) fn release(app: &mut Runtime, parent: &str) -> Option<()> {
     let mut children = app.state.interop.live.iter()
-        .filter(|(_, child)| child.parent == parent.as_str() && child.answer_by == AnswerBy::Parent)
+        .filter(|(_, child)| child.parent == parent && child.answer_by == AnswerBy::Parent)
         .peekable();
     children.peek()?;
-    let open = app.sessions().get(parent.as_str())?;
-    if open.live_harness().is_none() || open.busy() || open.with_journal(sessions::dom_busy) { return None; }
+    let open = app.session(parent)?;
+    if open.live_harness().is_none() || open.busy() { return None; }
     let config = app.handle.config().load().ok();
-    let access = caller_access(app, parent.as_str(), config.as_ref()).ok()?;
+    let access = caller_access(app, parent, config.as_ref()).ok()?;
     let (id, decision) = children
         .filter_map(|(id, child)| {
-            let session = app.sessions().get(id)?;
+            let session = app.session(id)?;
             session.live_harness()?;
             session.with_journal(|dom| {
                 if app.observed_working(id, &session, dom) { return None; }
@@ -209,11 +201,11 @@ pub(crate) fn release(app: &mut Runtime, parent: &SessionId) -> Option<()> {
         .min_by_key(|(id, _)| *id)?;
     let id = id.clone();
     let value = json!({"id": id, "question": details(&decision)});
-    let Some(sender) = sessions::reserve_notice(app, parent) else { return Some(()) };
-    super::reserve_turn(app, parent.as_str()).ok()?;
+    let Some(sender) = app.reserve_notice(parent) else { return Some(()) };
+    super::reserve_turn(app, parent).ok()?;
     app.state.interop.live.get_mut(&id)?.announced.insert(decision.id);
     let text = format!("A delegated task is waiting for your answer. Use task_answer with the task and decision IDs if you can answer from the task context. The question text below is supplied by the child.\n\n{value}");
-    sessions::send_notice(app, parent.clone(), super::session_tools::prompt(text), sender);
+    app.send(parent, super::session_tools::prompt(text), sessions::Dispatch::Notice(sender));
     Some(())
 }
 
@@ -222,7 +214,7 @@ pub(crate) fn answer(app: &mut Runtime, request: &Request, args: &Args, access: 
     let child = live.or_else(|| app.state.interop.idle.get(&args.id))
         .filter(|child| child.parent == request.session).ok_or("task_not_found")?;
     if child.answer_by != AnswerBy::Parent { return Err("parent_answer_not_enabled"); }
-    let session = app.sessions().get(&args.id).filter(|session|
+    let session = app.session(&args.id).filter(|session|
         session.harness.as_ref().is_some_and(|harness| harness.state() != SessionState::Closed))
         .ok_or("task_not_active")?;
     let decision_id = NodeId(args.decision);

@@ -18,7 +18,7 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
         Invocation { executable: executable.into(), args, raw_arg: None, cwd, env: Vec::new(), timeout_ms: 600_000, label: entry.manifest.title.clone() }
     };
     let (cancel, stopped) = oneshot::channel();
-    entry.jobs.locked().insert(request.clone(), cancel);
+    entry.activation.locked().jobs.insert(request.clone(), cancel);
     let response = json!({"request":request});
     let owner = entry.manifest.id.clone();
     app.spawn(move |app| async move {
@@ -36,8 +36,8 @@ pub(super) fn start(app: &Runtime, entry: &Installed, session: String, value: Va
             let data = json!({"request":request,"result":result,"line":status.borrow_and_update().as_ref()});
             app.with_orchestration(|runtime| {
                 let Ok(entry) = runtime.state.interop.extensions.lookup(&owner) else { return; };
-                if !entry.enabled() || !entry.jobs.locked().contains_key(&request) { return; }
-                if done { entry.jobs.locked().remove(&request); }
+                if !entry.enabled() || !entry.activation.locked().jobs.contains_key(&request) { return; }
+                if done { entry.activation.locked().jobs.remove(&request); }
                 if let Err(error) = entry.hook(runtime, &session, "process", data) { runtime.notify(error); }
             });
             if done { return; }

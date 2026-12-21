@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use omgui_bus::{SessionId, SessionWriter};
+use omgui_bus::SessionWriter;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::delegation::mode_access;
 use omgui_harness_runtime::{DelegationSupport, LevelStatus, SessionConfig};
@@ -387,10 +387,7 @@ fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
             let timeout = wait_timeout(args.timeout_ms);
             let parent = ctx.session_id;
             Ok(match submit(send.clone(), parent.clone(), Operation::Observe(args.id.clone())).await {
-                Some(Reply::Observe(Ok((status, delivery)))) => match task_wait(send, parent, args.id, status, delivery, timeout).await {
-                    Ok(value) => response(value),
-                    Err(code) => problem(code),
-                },
+                Some(Reply::Observe(Ok((status, delivery)))) => task_wait(send, parent, args.id, status, delivery, timeout).await.map_or_else(problem, response),
                 Some(Reply::Observe(Err(code))) => problem(code),
                 _ => problem("interop_busy"),
             })
@@ -414,21 +411,13 @@ fn tool_specs(requests: &mpsc::Sender<Request>) -> Vec<ToolSpec> {
 impl Interop {
     pub(crate) fn core_tools(&self) -> Vec<ToolSpec> { tool_specs(&self.send) }
 
-    pub fn tools(&self) -> Vec<ToolSpec> {
+    fn tools(&self, harness: Option<&str>, questions: bool) -> Vec<ToolSpec> {
         let mut tools = self.core_tools();
         self.extensions.tools(&self.send, &mut tools);
-        tools
-    }
-
-    pub fn session_tools(&self, harness: &str) -> Vec<ToolSpec> {
-        let mut tools = self.tools();
-        if !supports_session_subagent(harness) { tools.retain(|tool| tool.name != "subagent"); }
-        tools
-    }
-
-    pub fn delegated_tools(&self, harness: &str) -> Vec<ToolSpec> {
-        let mut tools = self.session_tools(harness);
-        tools.push(child_decisions::question_spec(&self.send));
+        if harness.is_some_and(|name| !supports_session_subagent(name)) {
+            tools.retain(|tool| tool.name != "subagent");
+        }
+        if questions { tools.push(child_decisions::question_spec(&self.send)); }
         tools
     }
 
@@ -447,7 +436,7 @@ impl Interop {
         let Some(host) = self.host.as_ref().filter(|_| mcp) else { return false };
         host.forget(&config.session_id);
         config.mcp_servers.push(host.spec("loa", "loa", &host.token(caller.get().ctx.clone())));
-        config.allowed_tools.extend(self.tools().into_iter()
+        config.allowed_tools.extend(self.tools(None, false).into_iter()
             .filter(|tool| tool.read_only)
             .map(|tool| format!("mcp__loa__{}", tool.name)));
         true
@@ -491,7 +480,7 @@ pub fn source_access(mode: Option<&str>, harness: &str, dom: &Dom) -> AccessLeve
 pub(crate) fn caller_access(app: &Runtime, id: &str, config: Option<&omgui_settings::app::Config>) -> Result<AccessLevel, &'static str> {
     let caller = app.state.interop.caller(id).ok_or("parent_not_active")?;
     let harness = caller.harness.as_deref().ok_or("parent_not_active")?;
-    let session = app.sessions().get(id).ok_or("parent_not_active")?;
+    let session = app.session(id).ok_or("parent_not_active")?;
     let live = session.live_harness().filter(|live| live.harness() == harness).ok_or("parent_not_active")?;
     let policy = &config.filter(|config| config.interop.inject(harness)).ok_or("interop_disabled")?.interop;
     if app.handle.adapter(harness).is_none_or(|adapter| adapter.caller_restriction().is_some()) {
@@ -598,7 +587,7 @@ pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: boo
     let reply = match &request.operation {
         Operation::Info => Reply::Info(caller.and_then(|(access, _)| {
             let caller = app.state.interop.caller(session).ok_or("parent_not_active")?;
-            let open = app.sessions().get(session);
+            let open = app.session(session);
             let live_mode = open.as_ref().and_then(|session| session.live_harness()).and_then(|live| live.effective_approval_mode());
             let approval_mode = match caller.harness.as_deref() {
                 Some("antigravity" | "claude-code" | "codex") => live_mode,
@@ -640,7 +629,7 @@ pub(crate) fn handle(app: &mut Runtime, mut request: Request, probe_targets: boo
 }
 
 fn start(app: &mut Runtime, parent_id: &str, args: &Delegate, tool: &'static str, policy: &InteropSettings, caller_access: AccessLevel) -> Outcome {
-    let writer = app.sessions().writer(parent_id).ok_or("parent_not_active")?;
+    let writer = app.writer(parent_id).ok_or("parent_not_active")?;
     if let Some(session) = args.request_id.as_deref().and_then(|id| writer.with_dom(|dom| prior_request(dom, id, tool))) {
         let (updates, delivery) = match app.state.interop.live.get(&session).filter(|child| !child.follow_up && child.parent == parent_id) {
             Some(child) => (child.status.subscribe(), child.delivery.clone()),
@@ -651,8 +640,7 @@ fn start(app: &mut Runtime, parent_id: &str, args: &Delegate, tool: &'static str
         };
         return Ok((session, updates, delivery));
     }
-    start_job(app, parent_id, ParentJournal::Open(writer), Launch::Call(tool), args, (policy, caller_access),
-        |app, _, role| Ok(delegate_prompt(app, parent_id, args, role)))
+    start_job(app, parent_id, ParentJournal::Open(writer), Launch::Call(tool), args, policy, caller_access)
 }
 
 fn delegate_prompt(app: &mut Runtime, parent: &str, args: &Delegate, role: &str) -> String {
@@ -740,10 +728,9 @@ pub(crate) fn spawn_extension(app: &mut Runtime, owner: &str, spawn: omgui_ext_a
     let (writer, launch) = if graph {
         (ParentJournal::Stored(Arc::clone(app.handle.library()), spawn.session.clone()), Launch::Graph(owner))
     } else {
-        (ParentJournal::Open(app.sessions().writer(&spawn.session).ok_or("parent_not_active")?), Launch::Extension(owner))
+        (ParentJournal::Open(app.writer(&spawn.session).ok_or("parent_not_active")?), Launch::Extension(owner))
     };
-    let (id, _, _) = start_job(app, &spawn.session, writer, launch, &args, (policy, access),
-        |_, _, _| Ok(args.task.clone()))?;
+    let (id, _, _) = start_job(app, &spawn.session, writer, launch, &args, policy, access)?;
     app.state.interop.live.get_mut(&id).unwrap().extension = Some((owner.to_owned(), spawn.board_join));
     Ok(id)
 }
@@ -759,7 +746,7 @@ pub(super) fn native_run_owner(
     let access_text = args.access.as_deref().unwrap_or("read-only");
     let access = AccessLevel::parse(access_text).map_err(|_| "unknown_access_level")?;
     if access.as_str() != access_text { return Err("unknown_access_level"); }
-    let Some(session) = app.sessions().get(root) else { return Ok(None) };
+    let Some(session) = app.session(root) else { return Ok(None) };
     let Some(owner) = session.live_harness().filter(|live| live.harness() == "omp") else { return Ok(None) };
     if let Some(reason) = session.binding_send_block() { return Err(reason); }
     session.with_journal(|dom| {
@@ -773,14 +760,10 @@ pub(super) fn native_run_owner(
     })
 }
 
-pub(super) fn native_run_capacity(app: &Runtime, root: &str, policy: &InteropSettings) -> Result<(), &'static str> {
-    check_capacity(app, root, "", policy, true)
-}
-
 fn run_native_mode(app: &Runtime, parent: &str, policy: &InteropSettings) -> Option<String> {
     let caller = app.state.interop.caller(parent)?;
     if caller.harness.as_deref() == Some("omp") { return None; }
-    let live = app.sessions().get(parent)?.live_harness()?;
+    let live = app.session(parent)?.live_harness()?;
     live_caller_mode(live.as_ref(), caller, policy)
 }
 
@@ -789,7 +772,7 @@ fn run_source_access(app: &Runtime, id: &str, dom: &Dom, root: &Node, native_mod
     if harness != "omp" { return source_access(native_mode, harness, dom); }
     let configured = app.configured_access(harness);
     let configured = source_access(configured.as_deref(), harness, dom);
-    let Some(live) = app.sessions().get(id).and_then(|session| session.live_harness()) else {
+    let Some(live) = app.session(id).and_then(|session| session.live_harness()) else {
         return configured;
     };
     if live.harness() != harness { return AccessLevel::ReadOnly; }
@@ -829,8 +812,7 @@ impl ParentJournal {
 
 fn start_job(
     app: &mut Runtime, parent_id: &str, writer: ParentJournal, launch: Launch<'_>, args: &Delegate,
-    (policy, access_cap): (&omgui_settings::app::InteropSettings, AccessLevel),
-    make_prompt: impl FnOnce(&mut Runtime, &str, &str) -> Result<String, &'static str>,
+    policy: &InteropSettings, access_cap: AccessLevel,
 ) -> Outcome {
     let origin = match launch { Launch::Graph(owner) | Launch::Extension(owner) => Some(owner), _ => None };
     let graph = matches!(launch, Launch::Graph(_));
@@ -885,7 +867,7 @@ fn start_job(
     let wait = if !graph && resume.is_none() { launch_wait_reason(app) } else { None };
     if let Some(reason) = wait && origin.is_some() { return Err(reason); }
     if wait.is_none() && app.state.interop.starting.is_some() { return Err("session_starting"); }
-    let id = resume.map_or_else(sessions::new_session_id, str::to_owned);
+    let id = resume.map_or_else(|| omgui_id::unique("omgui"), str::to_owned);
     if let Err(code) = check_capacity(app, parent_id, &id, policy, graph)
         && !(wait.is_some() && code == "too_many_children")
     {
@@ -921,7 +903,7 @@ fn start_job(
     {
         config.env.insert("TOKIO_WORKER_THREADS".into(), "4".into());
     }
-    let mut text = make_prompt(app, &id, role)?;
+    let mut text = if origin.is_some() { args.task.clone() } else { delegate_prompt(app, parent_id, args, role) };
     append_target_tool_rules(&mut text, &args.harness, access, config.delegated_commands.as_deref());
     let prompt = Prompt { text, by: origin.unwrap_or("delegate").into(), ..Default::default() };
     let review = child_launch_review(adapter.as_ref(), &config.cwd, access)?;
@@ -987,7 +969,7 @@ fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args
     let Some(child) = app.state.interop.live.get(id).filter(|child| child.queued_delegate && child.parent == parent) else {
         return Attempt::Done;
     };
-    let active = app.sessions().writer(parent)
+    let active = app.writer(parent)
         .filter(|writer| matches!(&child.writer, ParentJournal::Open(original) if Arc::ptr_eq(writer, original)));
     let result = (|| {
         let writer = active.ok_or("parent_not_active")?;
@@ -995,8 +977,7 @@ fn resume_delegate(app: &mut Runtime, id: &str, parent: &str, call: NodeId, args
         let access = caller_access(app, parent, Some(&config))?;
         if config.interop.max_live == 0 || config.interop.max_children == 0 { return Err("too_many_children_disabled"); }
         if !app.state.admission.has_task_room(admission::SESSION_TASKS) { return Err(HOST_CAPACITY); }
-        start_job(app, parent, ParentJournal::Open(writer), Launch::Resume(id, call), args, (&config.interop, access),
-            |app, _, role| Ok(delegate_prompt(app, parent, args, role)))
+        start_job(app, parent, ParentJournal::Open(writer), Launch::Resume(id, call), args, &config.interop, access)
     })();
     match result {
         Ok(_) if app.state.interop.starting.is_some() => Attempt::Launched,
@@ -1046,7 +1027,7 @@ pub(crate) fn running_counts(app: &Runtime, parent_id: &str, id: &str) -> (usize
         if child.parent == parent_id && !runner_child_live(child) { siblings += 1; }
     }
     let count_queued = !app.state.interop.extensions.awaiting(id);
-    for (session_id, session) in app.sessions().open() {
+    for (session_id, session) in app.open_sessions() {
         if session_id.as_str() == id || live.contains_key(session_id.as_str()) { continue; }
         if count_queued && app.state.interop.extensions.awaiting(session_id.as_str()) {
             total += 1;
@@ -1072,7 +1053,7 @@ pub(crate) fn check_capacity(app: &Runtime, parent_id: &str, id: &str, policy: &
 
 #[doc(hidden)]
 pub(crate) fn reserve_turn(app: &mut Runtime, id: &str) -> Result<(), &'static str> {
-    let Some(session) = app.sessions().get(id) else { return Ok(()) };
+    let Some(session) = app.session(id) else { return Ok(()) };
     if let Some(reason) = session.binding_send_block() { return Err(reason); }
     if app.state.interop.live.contains_key(id) { return Ok(()) }
     if !session.with_journal(|dom| dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some())) { return Ok(()) }
@@ -1383,7 +1364,7 @@ pub(crate) fn finish(app: &mut Runtime, id: &str, status: JobStatus, mut text: S
     child.status.send_replace(result(id, status, text, cut.is_some()));
     app.state.interop.session_tools.notify();
     let wake = queue_result(app, &child.parent, id, &child.delivery);
-    if app.sessions().writer(id).is_some() { app.state.interop.idle.insert(id.to_owned(), child); }
+    if app.writer(id).is_some() { app.state.interop.idle.insert(id.to_owned(), child); }
     if let Some(parent) = wake { release_results(app, &parent); }
 }
 
@@ -1396,10 +1377,10 @@ fn wake_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<D
     if let Some(parent) = queue_result(app, parent, id, delivery) { release_results(app, &parent); }
 }
 
-fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) -> Option<SessionId> {
+fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<Delivery>>) -> Option<String> {
     if *delivery.locked() != Delivery::Wake || app.state.interop.live.get(id).is_some_and(|child| !child.follow_up)
         || !app.state.interop.owns_opening(parent, id, delivery)
-        || app.sessions().writer(parent).is_none()
+        || app.writer(parent).is_none()
     {
         return None;
     }
@@ -1408,26 +1389,25 @@ fn queue_result(app: &mut Runtime, parent: &str, id: &str, delivery: &Arc<Mutex<
         None => app.state.interop.pending.entry(parent.to_owned()).or_default(),
     };
     pending.push_back(PendingResult { id: id.to_owned(), delivery: delivery.clone() });
-    Some(SessionId::from(parent))
+    Some(parent.to_owned())
 }
 
 #[doc(hidden)]
-pub(crate) fn release_results(app: &mut Runtime, parent: &SessionId) {
+pub(crate) fn release_results(app: &mut Runtime, parent: &str) {
     if child_decisions::release(app, parent).is_some() { return; }
-    let key = parent.as_str();
-    if !app.state.interop.pending.contains_key(key) { return; }
-    let Some(session) = app.sessions().get(key) else { return };
-    if session.live_harness().is_none() || session.busy() || session.with_journal(sessions::dom_busy) { return; }
+    if !app.state.interop.pending.contains_key(parent) { return; }
+    let Some(session) = app.session(parent) else { return };
+    if session.live_harness().is_none() || session.busy() { return; }
     let writer = session.writer;
-    let mut pending = std::mem::take(app.state.interop.pending.get_mut(key).unwrap());
+    let mut pending = std::mem::take(app.state.interop.pending.get_mut(parent).unwrap());
     for _ in 0..pending.len() {
         let Some(result) = pending.pop_front() else { break };
         let PendingResult { id, delivery } = &result;
         let mut state = delivery.locked();
         if *state != Delivery::Wake { continue; }
         let interop = &app.state.interop;
-        if !interop.owns_opening(key, id, delivery) { continue; }
-        let Some((job, value)) = interop.with_job(&writer, key, id, |dom, job| {
+        if !interop.owns_opening(parent, id, delivery) { continue; }
+        let Some((job, value)) = interop.with_job(&writer, parent, id, |dom, job| {
             if job.bool_attr(attr::DELEGATION_DETACHED) == Some(true) || job.bool_attr(attr::RESULT_ACKNOWLEDGED) == Some(true) { return None; }
             let worker_running = job.int_attr(attr::CALL).and_then(|call| dom.get(NodeId(call as u64)))
                 .and_then(|call| call.int_attr(native_attr::OMP_WORKER)).and_then(|worker| dom.get(NodeId(worker as u64)))
@@ -1439,8 +1419,8 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &SessionId) {
             pending.push_back(result);
             continue;
         };
-        let sender = sessions::reserve_notice(app, parent).filter(|_| {
-            reserve_turn(app, key).is_ok() && writer.commit(Draft::set(job, attr::RESULT_ACKNOWLEDGED, true)).is_ok()
+        let sender = app.reserve_notice(parent).filter(|_| {
+            reserve_turn(app, parent).is_ok() && writer.commit(Draft::set(job, attr::RESULT_ACKNOWLEDGED, true)).is_ok()
         });
         let Some(sender) = sender else {
             drop(state);
@@ -1451,25 +1431,25 @@ pub(crate) fn release_results(app: &mut Runtime, parent: &SessionId) {
         drop(state);
         let text = format!("Delegated task result from the app. The `text` field contains the child's output.\n\n{value}");
         let prompt = session_tools::prompt(text);
-        sessions::send_notice(app, parent.clone(), prompt, sender);
+        app.send(parent, prompt, sessions::Dispatch::Notice(sender));
         break;
     }
-    if pending.is_empty() { app.state.interop.pending.remove(key); }
-    else { *app.state.interop.pending.get_mut(key).unwrap() = pending; }
+    if pending.is_empty() { app.state.interop.pending.remove(parent); }
+    else { *app.state.interop.pending.get_mut(parent).unwrap() = pending; }
 }
 
 pub(crate) fn release_ready(app: &mut Runtime) {
     let interop = &app.state.interop;
     let parents: std::collections::BTreeSet<_> = interop.pending.keys()
         .chain(interop.live.values().filter(|child| child.answer_by == child_decisions::AnswerBy::Parent)
-            .map(|child| &child.parent)).map(|key| SessionId::from(key.as_str())).collect();
+            .map(|child| &child.parent)).cloned().collect();
     for parent in parents { release_results(app, &parent); }
-    let queued: Vec<_> = app.state.interop.session_tools.queued_sessions().map(|id| SessionId::from(id.as_str())).collect();
+    let queued: Vec<_> = app.state.interop.session_tools.queued_sessions().cloned().collect();
     for id in queued { session_tools::release(app, &id); }
 }
 
 pub(crate) fn task_status(app: &mut Runtime, parent: &str, id: &str, access: AccessLevel) -> Result<Json, &'static str> {
-    let writer = app.sessions().writer(parent).ok_or("parent_not_active")?;
+    let writer = app.writer(parent).ok_or("parent_not_active")?;
     if let Some(child) = app.state.interop.live.get(id).filter(|child| child.parent == parent) {
         app.state.interop.with_job(&writer, parent, id, |_, job| {
             (job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).then_some(())
@@ -1483,7 +1463,7 @@ pub(crate) fn task_status(app: &mut Runtime, parent: &str, id: &str, access: Acc
 }
 
 pub(crate) fn observe(app: &mut Runtime, parent: &str, id: &str) -> Result<Observation, &'static str> {
-    let writer = app.sessions().writer(parent).ok_or("parent_not_active")?;
+    let writer = app.writer(parent).ok_or("parent_not_active")?;
     let interop = &app.state.interop;
     let live = interop.live.get(id).or_else(|| interop.idle.get(id).filter(|child| child.follow_up))
         .filter(|child| child.parent == parent);
@@ -1501,7 +1481,7 @@ pub(crate) fn observe(app: &mut Runtime, parent: &str, id: &str) -> Result<Obser
 
 pub(crate) fn acknowledge_result(app: &mut Runtime, parent: &str, id: &str, snapshot: &Json, status: &watch::Receiver<Json>, delivery: &Arc<Mutex<Delivery>>) {
     if status.has_changed().unwrap_or(false) { return; }
-    let Some(writer) = app.sessions().writer(parent) else { return };
+    let Some(writer) = app.writer(parent) else { return };
     let interop = &app.state.interop;
     let child = interop.child(id);
     if child.is_some_and(|child| child.parent != parent || !Arc::ptr_eq(&child.delivery, delivery)) { return; }
@@ -1534,7 +1514,7 @@ pub(crate) fn acknowledge_opening_result(app: &mut Runtime, writer: &SessionWrit
 
 fn finish_turn(app: &mut Runtime, id: &str, ended: Option<NodeId>) {
     let Some(child) = app.state.interop.live.get(id) else { return };
-    let terminal = app.sessions().get(id).and_then(|session| session.with_journal(|dom| {
+    let terminal = app.session(id).and_then(|session| session.with_journal(|dom| {
         let turn = match ended {
             Some(turn) => dom.get(turn)?,
             None => sessions::turns(dom).next_back()?,
@@ -1558,8 +1538,8 @@ fn finish_turn(app: &mut Runtime, id: &str, ended: Option<NodeId>) {
 
 pub(crate) fn detach(app: &mut Runtime, parent: &str, id: &str) {
     if !active_lineage(app, parent, id) { return; }
-    let Some(child_writer) = app.sessions().writer(id) else { return };
-    let Some(writer) = app.sessions().writer(parent) else { return };
+    let Some(child_writer) = app.writer(id) else { return };
+    let Some(writer) = app.writer(parent) else { return };
     let Some(job) = app.state.interop.with_job(&writer, parent, id, |_, job| {
         (job.bool_attr(attr::DELEGATION_DETACHED) != Some(true)).then_some(job.id)
     }) else { return };
@@ -1615,7 +1595,7 @@ fn cancel_child(app: &mut Runtime, parent: &str, id: &str, writer: Option<&Sessi
 }
 
 pub(crate) fn is_active_child(app: &Runtime, parent: &str, id: &str) -> bool {
-    if let Some(writer) = app.sessions().writer(parent)
+    if let Some(writer) = app.writer(parent)
         && app.state.interop.with_job(&writer, parent, id, |_, job| job.bool_attr(attr::DELEGATION_DETACHED)) == Some(true)
     {
         return false;
@@ -1625,14 +1605,14 @@ pub(crate) fn is_active_child(app: &Runtime, parent: &str, id: &str) -> bool {
 
 fn active_lineage(app: &Runtime, parent: &str, id: &str) -> bool {
     app.state.interop.live.get(id).is_some_and(|child| child.parent == parent)
-        || app.sessions().writer(id).is_some_and(|writer| writer.with_dom(|dom| {
+        || app.writer(id).is_some_and(|writer| writer.with_dom(|dom| {
             dom.root().is_some_and(|root| root.bool_attr(attr::DELEGATION_DETACHED) != Some(true) && root.str_attr(attr::PARENT_SESSION) == Some(parent)
                 && root.str_attr(attr::DELEGATED_ACCESS).is_some())
         }))
 }
 
 pub(crate) fn active_children(app: &Runtime, parent: &str) -> Vec<String> {
-    let Some(writer) = app.sessions().writer(parent) else { return Vec::new() };
+    let Some(writer) = app.writer(parent) else { return Vec::new() };
     active_children_in(app, parent, &writer)
 }
 
@@ -1651,7 +1631,7 @@ pub(crate) fn task_cancel(app: &mut Runtime, parent: &str, id: &str, caller_acce
     let mut seen = HashSet::from([parent.to_owned()]);
     while let Some((parent, child)) = tasks.pop() {
         if !seen.insert(child.clone()) { return Err("ancestor_loop"); }
-        let access = app.sessions().get(&parent).and_then(|session| session.with_journal(|dom| {
+        let access = app.session(&parent).and_then(|session| session.with_journal(|dom| {
             let job = task_job(dom, &child)?;
             if job.bool_attr(attr::DELEGATION_DETACHED) == Some(true) { return None; }
             AccessLevel::parse(job.str_attr(attr::DELEGATED_ACCESS)?).ok()
