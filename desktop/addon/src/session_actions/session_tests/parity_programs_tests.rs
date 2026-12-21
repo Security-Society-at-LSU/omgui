@@ -77,7 +77,7 @@ async fn cancel_kills_a_running_program() {
     with_workspace(async |dir| {
         let app = desktop(dir).await;
         let id = launch(dir).await;
-        crate::runtime::Lease::acquire(dir.into()).await.unwrap().load_application().await.unwrap()
+        crate::runtime::Lease::acquire(dir.into()).await.unwrap().load().await.unwrap()
             .extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
         let library = async |request: serde_json::Value| {
             response(jam_library(dir.into(), id.clone(), request.to_string()).await)

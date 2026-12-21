@@ -63,7 +63,7 @@ impl State {
         Ok(app)
     }
 
-    async fn load(&self, lease: &workspace::Lease) -> Result<&Arc<Application>> {
+    async fn load(&self, lease: &workspace::Lease) -> Result<&AppHandle> {
         let app = self.app.get_or_try_init(|| async {
             let path = lease.data_dir().to_owned();
             let app = blocking(move || Application::load(path).map(Arc::new)
@@ -111,33 +111,26 @@ impl Lease {
 
     pub fn netd(&self) -> &omgui_p2p::NetdSlot { &self.state.netd }
 
-    pub async fn load(&self) -> Result<&SessionHandle> {
-        self.state.load(self).await?;
-        Ok(self.app().expect("sessions attached on load"))
-    }
-
     pub async fn load_hosts(&self) -> Result<Arc<dyn HostPrompts>> {
-        Ok(self.state.load(self).await?.clone())
+        Ok(self.load().await?.clone())
     }
 
-    pub async fn load_application(&self) -> Result<&AppHandle> { self.state.load(self).await }
+    pub async fn load(&self) -> Result<&AppHandle> { self.state.load(self).await }
 
     pub fn application_history(&self) -> Result<Option<AppHandle>> { self.state.history(self) }
 
     pub async fn history<T: Send + 'static>(
         self,
-        read: impl FnOnce(Option<&SessionHandle>) -> Result<T> + Send + 'static,
+        read: impl FnOnce(Option<&AppHandle>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         blocking(move || self.with_history(read)).await
     }
 
-    pub fn with_history<T>(&self, read: impl FnOnce(Option<&SessionHandle>) -> Result<T>) -> Result<T> {
-        read(self.history_app()?.as_ref())
+    pub fn with_history<T>(&self, read: impl FnOnce(Option<&AppHandle>) -> Result<T>) -> Result<T> {
+        read(self.application_history()?.as_ref())
     }
 
-    pub fn history_app(&self) -> Result<Option<SessionHandle>> { history(self) }
-
-    pub fn open_history(&self) -> Result<SessionHandle> { Ok(self.state.open_history(self)?) }
+    pub fn open_history(&self) -> Result<AppHandle> { self.state.open_history(self) }
 
     pub fn observe_theme_system(&self, dark: bool) {
         self.state.theme_system.store(if dark { 1 } else { 2 }, Ordering::Relaxed);
@@ -177,9 +170,9 @@ impl Lease {
 
 pub async fn exclusive<T, F: Future<Output = Result<T>>>(
     data_dir: String,
-    run: impl FnOnce(PathBuf, Option<SessionHandle>, &workspace::State) -> F,
+    run: impl FnOnce(PathBuf, Option<AppHandle>, &workspace::State) -> F,
 ) -> Result<T> {
     workspace::exclusive(data_dir, move |path, workspace| {
-        run(path, omgui_node_sessions::loaded(workspace), workspace)
+        run(path, workspace.resource::<State>().app.get().cloned(), workspace)
     }).await
 }

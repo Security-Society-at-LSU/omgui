@@ -17,8 +17,14 @@ async fn contribute_tools(lease: &Lease, app: &AppHandle, harness: &str, config:
     session_tools::contribute(lease, app, harness, &capabilities, config).await
 }
 
-pub(crate) async fn start(lease: &Lease, harness: &str, config: SessionConfig) -> Result<()> {
-    let app = lease.load_application().await?;
+pub(super) async fn refresh(lease: &Lease) -> Result<&AppHandle> {
+    let app = lease.load().await?;
+    let loaded = app.clone();
+    blocking(move || loaded.refresh_harnesses().map_err(|error| operation_error("Load harness settings", error))).await?;
+    Ok(app)
+}
+
+pub(super) async fn start(lease: &Lease, app: &AppHandle, harness: &str, config: SessionConfig) -> Result<()> {
     launch(installation(lease, harness).await?, config, |mut config| async move {
         let tools = contribute_tools(lease, app, harness, &mut config).await;
         sandbox::contribute(app, harness, None, &mut config).await;
@@ -30,7 +36,7 @@ pub(crate) async fn start(lease: &Lease, harness: &str, config: SessionConfig) -
 }
 
 pub(crate) async fn resume(lease: &Lease, id: &str, config: SessionConfig) -> Result<()> {
-    let app = lease.load_application().await?;
+    let app = lease.load().await?;
     let target = blocking({
         let id = id.to_owned();
         let app = app.clone();

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use omgui_node_sessions::SessionHandle;
 use omgui_harness_api::{AudioCommand, AudioEvent, AudioRequest, AudioResponse, Feature, LivePhase, LiveRole, SessionState};
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{ElementKind, attr};
@@ -16,7 +15,7 @@ use omgui_util_api::error::Errc;
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use crate::runtime::Lease;
+use crate::runtime::{AppHandle, Lease};
 use omgui_napi::{blocking, operation_error, validate_session_id};
 
 static CAPTURE: Mutex<Option<Arc<Capture>>> = Mutex::new(None);
@@ -132,7 +131,7 @@ impl VoiceStatus {
     }
 }
 
-fn available(app: Option<&SessionHandle>, id: &str) -> Result<bool> {
+fn available(app: Option<&AppHandle>, id: &str) -> Result<bool> {
     let Some(app) = app else { return Ok(false) };
     if let Some(binding) = app.binding(id) {
         return Ok(binding.supports_live_voice());
@@ -237,7 +236,7 @@ pub(crate) async fn voice_stop(data_dir: String, session: String, token: String)
     capture.status.locked().drain().map(Some)
 }
 
-async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(SessionHandle, Arc<dyn HarnessSession>)>> {
+async fn bind(lease: &Lease, capture: &Capture) -> Result<Option<(AppHandle, Arc<dyn HarnessSession>)>> {
     let id = &capture.session;
     let app = lease.load().await?;
     let binding = match app.binding(id) {
@@ -343,7 +342,7 @@ async fn audio_reply(request: &mut Option<AudioRequest>) -> omgui_util_api::erro
 }
 
 async fn stop(
-    app: &SessionHandle, id: &str, running: &Arc<dyn HarnessSession>, events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceStatus>,
+    app: &AppHandle, id: &str, running: &Arc<dyn HarnessSession>, events: &mut broadcast::Receiver<AudioEvent>, status: &Mutex<VoiceStatus>,
 ) -> Option<String> {
     let error = match running.audio_request(AudioCommand::StopLive) {
         Ok(request) => match tokio::time::timeout(STOP_TIMEOUT, async {

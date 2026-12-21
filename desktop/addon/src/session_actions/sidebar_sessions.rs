@@ -20,7 +20,7 @@ async fn rename_session(data_dir: String, id: String, title: String) -> Result<(
         return Err(Error::new(Status::InvalidArg, "Invalid session title"));
     }
     let lease = Lease::acquire(data_dir).await?;
-    let binding = lease.app().and_then(|app| app.binding(&id));
+    let binding = lease.application().and_then(|app| app.binding(&id));
     if let Some(native) = binding.as_ref().filter(|binding| binding.publishes_rename()) {
         return native.rename(title).await.map_err(|error| operation_error("Rename session", error));
     }
@@ -91,10 +91,10 @@ async fn delete_session(data_dir: String, id: String) -> Result<()> {
     let closing = blocking({
         let app = app.clone();
         let id = id.clone();
-        move || app.request_delete(&id).map_err(|error| operation_error("Close session", error))
+        move || app.request_close(&id).map_err(|error| operation_error("Close session", error))
     }).await?;
     lease.tools().forget_session(&id);
-    if let Err(error) = closing.await {
+    if let Err(error) = closing.finish(true, false).await {
         let app = app.clone();
         let session = id.clone();
         let deleted = blocking(move || Ok(app.snapshot(&session).is_err_and(|error| error.code == Errc::NotFound))).await?;

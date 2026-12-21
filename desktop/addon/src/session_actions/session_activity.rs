@@ -7,6 +7,7 @@ use omgui_journal::agent_run::transcript_ref;
 use omgui_session_view::session_activity::{attr_of, job_kind, job_label};
 use omgui_session_view::activity_timeline::TimelineUpdate;
 use omgui_harness_api::{Availability, AvailabilityStatus, Feature};
+use omgui_app::Application;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, JobKind, attr};
 use omgui_core_api::NodeId;
@@ -129,7 +130,7 @@ fn recovery_hint(entry: &Harness, availability: &Availability, omp_ready: bool) 
 }
 
 async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
-    let app = lease.app().cloned();
+    let app = lease.application().cloned();
     let data_dir = lease.data_dir().to_owned();
     let (default_id, targets) = blocking(move || {
         let settings = ConfigStore::in_dir(&data_dir)
@@ -205,20 +206,23 @@ async fn probe_harnesses_overview(lease: &Lease) -> Result<HarnessesOverview> {
     })
 }
 
+async fn read_snapshot<T: Serialize>(
+    data_dir: String,
+    session_id: String,
+    name: &'static str,
+    read: impl FnOnce(&Application, &str) -> omgui_util_api::error::Result<T> + Send + 'static,
+) -> Result<String> {
+    validate_session_id(&session_id)?;
+    Lease::acquire(data_dir).await?.history(move |app| {
+        let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
+        let snapshot = read(app, &session_id).map_err(|error| operation_error(&format!("Read {name}"), error))?;
+        serde_json::to_string(&snapshot).map_err(|error| operation_error(&format!("Serialize {name}"), error))
+    }).await
+}
+
 #[napi]
 pub(crate) async fn session_activity(data_dir: String, session_id: String) -> Result<String> {
-    validate_session_id(&session_id)?;
-    Lease::acquire(data_dir)
-        .await?
-        .history(move |app| {
-            let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
-            let snapshot = app
-                .activity().session_activity(&session_id)
-                .map_err(|error| operation_error("Read session activity", error.message))?;
-            serde_json::to_string(&snapshot)
-                .map_err(|error| operation_error("Serialize session activity", error))
-        })
-        .await
+    read_snapshot(data_dir, session_id, "session activity", Application::session_activity).await
 }
 
 async fn agent_transcript(data_dir: String, session_id: String, node_id: String) -> Result<(String, Arc<Dom>)> {
@@ -226,7 +230,7 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String)
     let node_id = parse_node_id(&node_id)?;
     let lease = Lease::acquire(data_dir).await?;
     let history = lease
-        .history_app()?
+        .application_history()?
         .ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
     let snapshot = |id: String| {
         let app = history.clone();
@@ -283,7 +287,7 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String)
         }
     } else if let Some(agent_id) = attr_of(job, attr::ID) {
         let app = lease
-            .app()
+            .application()
             .ok_or_else(|| Error::from_reason("No transcript is available for this subagent"))?;
         let running = app
             .binding(&session_id)
@@ -360,9 +364,9 @@ pub(crate) async fn session_agent_detach(
     validate_session_id(&session_id)?;
     let node_id = parse_node_id(&node_id)?;
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.app().ok_or_else(|| not_running(&session_id))?.clone();
+    let app = lease.application().ok_or_else(|| not_running(&session_id))?.clone();
     blocking(move || {
-        app.activity().detach_session_agent(&session_id, node_id)
+        app.detach_session_agent(&session_id, node_id)
             .map_err(|error| operation_error("Detach subagent", error.message))
     })
     .await
@@ -377,26 +381,15 @@ pub(crate) async fn session_job_stop(
     validate_session_id(&session_id)?;
     let node_id = parse_node_id(&node_id)?;
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.app().ok_or_else(|| not_running(&session_id))?;
-    app.activity().stop_session_job(&session_id, node_id)
+    let app = lease.application().ok_or_else(|| not_running(&session_id))?;
+    app.stop_session_job(&session_id, node_id)
         .await
         .map_err(|error| operation_error("Stop job", error.message))
 }
 
 #[napi]
 pub(crate) async fn session_tree(data_dir: String, session_id: String) -> Result<String> {
-    validate_session_id(&session_id)?;
-    Lease::acquire(data_dir)
-        .await?
-        .history(move |app| {
-            let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
-            let snapshot = app
-                .activity().session_tree(&session_id, harness_label)
-                .map_err(|error| operation_error("Read session tree", error.message))?;
-            serde_json::to_string(&snapshot)
-                .map_err(|error| operation_error("Serialize session tree", error))
-        })
-        .await
+    read_snapshot(data_dir, session_id, "session tree", |app, id| app.session_tree(id, harness_label)).await
 }
 
 #[napi]
@@ -409,17 +402,8 @@ pub(crate) async fn session_tree_fork(
     let node_id = parse_node_id(&node_id)?;
     let lease = Lease::acquire(data_dir).await?;
     let _projects = lease.lock_projects().await;
-    let app = lease.load().await?;
-    blocking({
-        let app = app.clone();
-        move || {
-            app.refresh_harnesses()
-                .map_err(|error| operation_error("Load harness settings", error.message))
-                .map(drop)
-        }
-    })
-    .await?;
-    app.activity().fork_at_turn(&session_id, node_id)
+    let app = super::launch::refresh(&lease).await?;
+    app.fork_at_turn(&session_id, node_id)
         .await
         .map_err(|error| operation_error("Fork session", error.message))
 }
@@ -434,18 +418,9 @@ pub(crate) async fn session_tree_rewind(
     let node_id = parse_node_id(&node_id)?;
     let lease = Lease::acquire(data_dir).await?;
     let _projects = lease.lock_projects().await;
-    let app = lease.load().await?;
-    blocking({
-        let app = app.clone();
-        move || {
-            app.refresh_harnesses()
-                .map_err(|error| operation_error("Load harness settings", error.message))
-                .map(drop)
-        }
-    })
-    .await?;
+    let app = super::launch::refresh(&lease).await?;
     let outcome = app
-        .activity().rewind_to_turn(&session_id, node_id)
+        .rewind_to_turn(&session_id, node_id)
         .await
         .map_err(|error| operation_error("Rewind session", error.message))?;
     serde_json::to_string(&outcome)
@@ -454,18 +429,7 @@ pub(crate) async fn session_tree_rewind(
 
 #[napi]
 pub(crate) async fn session_btw(data_dir: String, session_id: String) -> Result<String> {
-    validate_session_id(&session_id)?;
-    Lease::acquire(data_dir)
-        .await?
-        .history(move |app| {
-            let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
-            let snapshot = app
-                .activity().btw_snapshot(&session_id)
-                .map_err(|error| operation_error("Read side questions", error.message))?;
-            serde_json::to_string(&snapshot)
-                .map_err(|error| operation_error("Serialize side questions", error))
-        })
-        .await
+    read_snapshot(data_dir, session_id, "side questions", Application::btw_snapshot).await
 }
 
 #[napi]
@@ -482,10 +446,10 @@ pub(crate) async fn session_btw_ask(
     }
     let lease = Lease::acquire(data_dir).await?;
     let app = lease
-        .app()
+        .application()
         .ok_or_else(|| Error::from_reason("Send a message first to start this session"))?;
     let record = app
-        .activity().btw_ask(&session_id, question, record_id)
+        .btw_ask(&session_id, question, record_id)
         .await
         .map_err(|error| operation_error("Ask side question", error.message))?;
     serde_json::to_string(&record)
@@ -501,8 +465,8 @@ pub(crate) async fn session_btw_cancel(
     validate_session_id(&session_id)?;
     validate_btw_record_id(record_id.as_deref())?;
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.app().ok_or_else(|| not_running(&session_id))?;
-    app.activity().btw_cancel(&session_id, record_id)
+    let app = lease.application().ok_or_else(|| not_running(&session_id))?;
+    app.btw_cancel(&session_id, record_id)
         .await
         .map_err(|error| operation_error("Cancel side question", error.message))
 }
@@ -520,7 +484,7 @@ pub(crate) async fn harnesses_set_default(data_dir: String, id: String) -> Resul
     let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
     let lease = Lease::acquire(data_dir.clone()).await?;
     let data_for_probe = lease.data_dir().to_owned();
-    let app_for_probe = lease.app().cloned();
+    let app_for_probe = lease.application().cloned();
     let adapter = blocking(move || {
         if let Some(app) = &app_for_probe {
             app.refresh_harnesses()
@@ -541,24 +505,20 @@ pub(crate) async fn harnesses_set_default(data_dir: String, id: String) -> Resul
     }
     drop(lease);
 
-    let id_for_edit = id.clone();
-    exclusive(data_dir.clone(), move |path, app, _| async move {
+    edit_harness(data_dir, move |path| preferences::set_harness_default(path, &id)).await
+}
+
+async fn edit_harness(data_dir: String, edit: impl FnOnce(&Path) -> Result<()> + Send + 'static) -> Result<String> {
+    exclusive(data_dir.clone(), move |path, app, _| {
         blocking(move || {
-            preferences::set_harness_default(&path, &id_for_edit)?;
+            edit(&path)?;
             if let Some(app) = app {
-                app.refresh_harnesses()
-                    .map_err(|error| operation_error("Reload harness settings", error.message))?;
+                app.refresh_harnesses().map_err(|error| operation_error("Reload harness settings", error))?;
             }
             Ok(())
         })
-        .await
-    })
-    .await?;
-
-    let lease = Lease::acquire(data_dir).await?;
-    let overview = probe_harnesses_overview(&lease).await?;
-    serde_json::to_string(&overview)
-        .map_err(|error| operation_error("Serialize harnesses", error))
+    }).await?;
+    harnesses_overview(data_dir).await
 }
 
 #[napi]
@@ -577,32 +537,28 @@ pub(crate) async fn harnesses_set_executable(
     {
         return Err(invalid("Choose an existing program file"));
     }
-    let path_value = executable.map(PathBuf::from);
-    let id_for_edit = id.clone();
-    exclusive(data_dir.clone(), move |path, app, _| async move {
-        blocking(move || {
-            preferences::set_harness_executable(&path, &id_for_edit, path_value.as_deref())?;
-            if let Some(app) = app {
-                app.refresh_harnesses()
-                    .map_err(|error| operation_error("Reload harness settings", error.message))?;
-            }
-            Ok(())
-        })
-        .await
-    })
-    .await?;
-
-    let lease = Lease::acquire(data_dir).await?;
-    let overview = probe_harnesses_overview(&lease).await?;
-    serde_json::to_string(&overview)
-        .map_err(|error| operation_error("Serialize harnesses", error))
+    edit_harness(data_dir, move |path| preferences::set_harness_executable(path, &id, executable.as_deref().map(Path::new))).await
 }
 
 #[cfg(test)]
 mod tests {
-    use omgui_core::DomEdit;
+    use omgui_core_api::writer::DomWriter;
     use super::*;
     use omgui_core_api::{Draft, ElementKind};
+
+    #[tokio::test]
+    async fn reading_snapshots_does_not_initialize_missing_session_storage() {
+        omgui_napi::test_host::with_workspace(async |dir| {
+            for read in [
+                session_activity(dir.into(), "missing".into()).await,
+                session_tree(dir.into(), "missing".into()).await,
+                session_btw(dir.into(), "missing".into()).await,
+            ] {
+                assert_eq!(read.unwrap_err().reason, "Session missing doesn't exist");
+            }
+            assert!(!Path::new(dir).join("sessions").exists());
+        }).await;
+    }
 
     #[tokio::test]
     async fn session_timeline_rejects_grant_only_session_ids() {
@@ -610,7 +566,7 @@ mod tests {
         let data_dir = dir.path().to_str().unwrap().to_owned();
         let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
         let journal = app.library().create("shared").unwrap();
-        let w = omgui_core_api::writer::DomWriter::new(&*journal.writer).at(1);
+        let w = DomWriter::new(&*journal.writer).at(1);
         let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
             (attr::ID, "shared".into()), (attr::HARNESS, "omp".into()),
             (attr::NODE, "local".into()), (attr::CREATED, omgui_core_api::Value::Int(1)),
@@ -633,7 +589,7 @@ mod tests {
         let data_dir = dir.path().to_str().unwrap().to_owned();
         let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
         let journal = app.library().create("source").unwrap();
-        let w = omgui_core_api::writer::DomWriter::new(&*journal.writer).at(10);
+        let w = DomWriter::new(&*journal.writer).at(10);
         let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
             (attr::ID, "source".into()), (attr::HARNESS, "codex".into()),
             (attr::NODE, "local".into()), (attr::CREATED, omgui_core_api::Value::Int(1)),
@@ -704,38 +660,16 @@ mod tests {
 
     #[test]
     fn sanitize_readonly_transcript_clears_working_decisions_and_composer_activity() {
-        let mut dom = Dom::new();
-        let root = dom
-            .commit(
-                Draft::insert(
-                    omgui_core_api::DOCUMENT,
-                    ElementKind::Session,
-                    [
-                        (attr::ID, omgui_core_api::Value::from("child")),
-                        (attr::HARNESS, "omp".into()),
-                        (attr::NODE, "n".into()),
-                        (attr::CREATED, 1_i64.into()),
-                    ],
-                    "",
-                ),
-                0,
-            )
-            .unwrap()
-            .node;
-        let turn = dom
-            .commit(
-                Draft::insert(root, ElementKind::Turn, [(attr::STATUS, "running")], ""),
-                0,
-            )
-            .unwrap()
-            .node;
-        dom.commit(
-            Draft::insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello"),
-            0,
-        )
-        .unwrap();
+        let sink = MemorySink::new();
+        let w = DomWriter::new(&sink).at(0);
+        let root = w.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
+            (attr::ID, omgui_core_api::Value::from("child")), (attr::HARNESS, "omp".into()),
+            (attr::NODE, "n".into()), (attr::CREATED, 1_i64.into()),
+        ], "").unwrap();
+        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
+        w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello").unwrap();
 
-        let projected = sanitize_readonly_transcript(&dom);
+        let projected = sink.with_dom(sanitize_readonly_transcript);
         assert_eq!(projected["working"], Value::Bool(false));
         assert_eq!(projected["decisions"], Value::Array(Vec::new()));
         assert!(projected.get("composerActivity").is_none());

@@ -187,7 +187,7 @@ async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
     let only_omp2 = target == Some("omp2");
     let lease = Lease::acquire(data_dir).await?;
     let (default, adapters) = blocking(move || {
-        let (default, mut adapters): (_, Vec<_>) = if let Some(app) = lease.app() {
+        let (default, mut adapters): (_, Vec<_>) = if let Some(app) = lease.application() {
             let default = app.refresh_harnesses().map_err(|error| operation_error("Load harness settings", error))?;
             (default, omgui_app::HARNESSES.entries.iter()
                 .filter(|entry| !only_omp2 || entry.id == "omp2")
@@ -283,18 +283,14 @@ async fn start_session(data_dir: String, harness: String, cwd: String, choices: 
         Ok((lease, cwd, project))
     }).await?;
     let id = omgui_id::unique("omgui");
-    let app = lease.load().await?;
-    blocking({
-        let app = app.clone();
-        move || app.refresh_harnesses().map_err(|error| operation_error("Load harness settings", error))
-    }).await?;
+    let app = launch::refresh(&lease).await?;
     let config = session_controls::launch_config(app, &harness, choices, SessionConfig {
         session_id: id.clone(),
         cwd,
         project,
         ..SessionConfig::default()
     }).await?;
-    launch::start(&lease, &harness, config).await?;
+    launch::start(&lease, app, &harness, config).await?;
     Ok(id)
 }
 
@@ -343,7 +339,7 @@ async fn withdraw_queued_message(data_dir: String, id: String, row_id: String) -
     let sequence = row_id.strip_prefix(QUEUED_ROW_PREFIX).and_then(|value| value.parse().ok())
         .ok_or_else(|| Error::new(Status::InvalidArg, "Invalid queued message ID"))?;
     let lease = Lease::acquire(data_dir).await?;
-    if lease.app().is_some_and(|app| app.withdraw_queued_message(&id, sequence)) {
+    if lease.application().is_some_and(|app| app.withdraw_queued_message(&id, sequence)) {
         Ok(())
     } else {
         Err(Error::from_reason("Queued message can no longer be withdrawn"))

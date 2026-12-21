@@ -1,5 +1,6 @@
 use super::*;
-use omgui_node_sessions::{SessionHandle, transcript};
+use omgui_node_sessions::transcript;
+use crate::runtime::AppHandle;
 #[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
 use crate::maintenance::updates;
 use crate::runtime::test_host::{install_local, response, with_workspace};
@@ -13,7 +14,7 @@ use serde_json::json;
 use std::sync::Arc;
 mod parity_programs_tests;
 
-async fn desktop(dir: &str) -> SessionHandle {
+async fn desktop(dir: &str) -> AppHandle {
     let app = install_local(dir, &omgui_trust::NodeIdentity::generate().unwrap()).await;
     ConfigStore::in_dir(app.data_dir()).edit(|config| {
         for entry in omgui_app::HARNESSES.entries.iter().filter(|entry| !entry.traits.server_url) {

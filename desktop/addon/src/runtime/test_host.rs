@@ -17,7 +17,7 @@ pub fn sessions(library: Arc<omgui_session::library::Library>, data: PathBuf, no
     Arc::new(Application::new(library, data, node))
 }
 
-pub async fn install_local(dir: &str, identity: &NodeIdentity) -> SessionHandle {
+pub async fn install_local(dir: &str, identity: &NodeIdentity) -> AppHandle {
     let lease = Lease::acquire(dir.into()).await.unwrap();
     let key = identity.public_key();
     let app = Arc::new(Application::open_local(lease.data_dir().into(), key.into(), key.to_string()).unwrap());
@@ -37,8 +37,6 @@ pub async fn offline_peers(dir: &str) -> Arc<dyn Peers> {
     let config = NodeConfig::new(data_dir(app.data_dir()), "local", env!("CARGO_PKG_VERSION"));
     let node = Node::open(config, KeySource::Memory { reason: "test".into() },
         app.library().clone(), grants.authority(&identity)).unwrap();
-    let lease = Lease::acquire(dir.into()).await.unwrap();
-    let app: Arc<dyn Peers> = lease.application().unwrap().clone();
     app.peer_slot().set(Some(node));
     app
 }
