@@ -92,126 +92,112 @@ pub struct AgentFile {
     pub enabled: bool,
 }
 
-struct Candidate {
-    path: PathBuf,
-    source: AgentSource,
-    enabled: bool,
-}
-
 pub struct AgentSummary {
     pub name: String,
     pub path: PathBuf,
     pub enabled: bool,
 }
 
-type Listing<T> = (Vec<T>, Vec<(PathBuf, Error)>);
+type Broken = Vec<(PathBuf, Error)>;
+type Listing<T> = (Vec<T>, Broken);
 
 fn read(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| path.display())
 }
 
-fn ordered<T>((mut files, mut broken): Listing<T>, key: impl Fn(&T) -> (&str, &Path)) -> Listing<T> {
-    files.sort_by(|a, b| {
-        let (a, path_a) = key(a);
-        let (b, path_b) = key(b);
-        a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| path_a.cmp(path_b))
-    });
+fn by_name<T>((mut files, mut broken): Listing<T>, name: impl Fn(&T) -> &str) -> Listing<T> {
+    files.sort_by_cached_key(|item| name(item).to_lowercase());
     broken.sort_by(|a, b| a.0.cmp(&b.0));
     (files, broken)
 }
 
-fn scan<T>(
+fn scan(
     agent_dir: &Path,
     project: Option<&Path>,
-    listing: &mut Listing<T>,
     mut select: Option<&mut dyn FnMut(&Path) -> bool>,
-    mut visit: impl FnMut(Candidate, std::fs::Metadata, &mut Listing<T>),
-) -> Option<Vec<PathBuf>> {
-    let mut deferred = Vec::new();
-    let mut complete = true;
+    mut visit: impl FnMut(PathBuf, AgentSource, bool, std::fs::Metadata, &mut Broken),
+) -> (Broken, Option<Vec<PathBuf>>) {
+    let mut broken = Vec::new();
+    let mut deferred = Some(Vec::new());
+    let mut matched = false;
     let dirs = [(agent_dir.join("agents"), AgentSource::User)].into_iter().chain(project.map(|p| (p.join(".omp").join("agents"), AgentSource::Project)));
     for (dir, source) in dirs {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                listing.1.push((dir, Error::from(e)));
-                complete = false;
+                broken.push((dir, Error::from(e)));
+                deferred = None;
                 continue;
             }
         };
         for entry in entries {
-            let Ok(entry) = entry else { complete = false; continue };
+            let Ok(entry) = entry else { deferred = None; continue };
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
             let enabled = name.ends_with(".md");
             if !(enabled || name.ends_with(".md.disabled")) { continue }
             if let Some(matches) = &mut select {
                 if entry.file_type().is_ok_and(|kind| !kind.is_file()) {
-                    if complete && path.symlink_metadata().is_err() { complete = false; }
+                    if deferred.is_some() && path.symlink_metadata().is_err() { deferred = None; }
                     continue;
                 }
-                if !matches(&path) {
-                    if complete { deferred.push(path); }
+                if matched || !matches(&path) {
+                    if let Some(paths) = &mut deferred { paths.push(path); }
                     continue;
                 }
+                matched = true;
             }
-            let Ok(meta) = path.symlink_metadata() else { complete = false; continue };
-            if meta.is_file() { visit(Candidate { path, source, enabled }, meta, listing); }
+            let Ok(meta) = path.symlink_metadata() else { deferred = None; continue };
+            if meta.is_file() { visit(path, source, enabled, meta, &mut broken); }
         }
     }
-    complete.then_some(deferred)
+    (broken, deferred)
 }
 
 pub fn find_path(
     agent_dir: &Path, project: Option<&Path>, mut matches: impl FnMut(&Path) -> bool,
 ) -> Option<(PathBuf, impl FnOnce() -> bool)> {
-    let mut listing = Listing::<()>::default();
     let mut selected = None;
-    let mut matched = false;
-    let deferred = scan(agent_dir, project, &mut listing, Some(&mut |path| {
-        if matched { return false }
-        matched = matches(path);
-        matched
-    }), |file, _, _| selected = Some(file.path));
+    let (_, deferred) = scan(agent_dir, project, Some(&mut matches), |path, _, _, _, _| selected = Some(path));
     let complete = move || deferred.is_some_and(|paths| paths.iter().all(|path| path.symlink_metadata().is_ok()));
     Some((selected?, complete))
 }
 
 pub fn list(agent_dir: &Path, project: Option<&Path>) -> Listing<AgentFile> {
-    let mut listing = Listing::default();
-    let _ = scan(agent_dir, project, &mut listing, None, |candidate, _, (files, broken)| {
-        let Candidate { path, source, enabled } = candidate;
+    let mut files = Vec::new();
+    let (broken, _) = scan(agent_dir, project, None, |path, source, enabled, _, broken| {
         match read(&path).and_then(|text| parse(&text)) {
             Ok(definition) => files.push(AgentFile { definition, path, source, enabled }),
             Err(e) => broken.push((path, e)),
         }
     });
-    ordered(listing, |file| (file.definition.name(), &file.path))
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    by_name((files, broken), |file| file.definition.name())
 }
 
 pub struct Discovery {
-    entries: Vec<(Candidate, std::fs::Metadata)>,
-    listing: Listing<AgentSummary>,
+    entries: Vec<(PathBuf, bool, std::fs::Metadata)>,
+    broken: Broken,
     complete: bool,
 }
 
 pub fn discover(agent_dir: &Path, project: Option<&Path>) -> Discovery {
     let mut entries = Vec::new();
-    let mut listing = Listing::default();
-    let complete = scan(agent_dir, project, &mut listing, None, |file, meta, _| entries.push((file, meta))).is_some();
-    entries.sort_unstable_by(|a, b| a.0.path.cmp(&b.0.path));
-    Discovery { entries, listing, complete }
+    let (broken, deferred) = scan(agent_dir, project, None, |path, _, enabled, meta, _| entries.push((path, enabled, meta)));
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Discovery { entries, broken, complete: deferred.is_some() }
 }
 
 impl Discovery {
     pub fn metadata(&self) -> Option<impl Iterator<Item = (&Path, &std::fs::Metadata)>> {
-        self.complete.then(|| self.entries.iter().map(|(file, meta)| (file.path.as_path(), meta)))
+        self.complete.then(|| self.entries.iter().map(|(path, _, meta)| (path.as_path(), meta)))
     }
 
     pub fn load(self) -> Listing<AgentSummary> {
-        let (mut files, mut broken) = self.listing;
-        for (Candidate { path, enabled, .. }, _) in self.entries {
+        let mut broken = self.broken;
+        let mut files = Vec::with_capacity(self.entries.len());
+        for (path, enabled, _) in self.entries {
             let name = match path.symlink_metadata() {
                 Ok(meta) if meta.is_file() => read(&path).and_then(|text| {
                     let root = load_root(&split_front_matter(&text)?.front, FRONT)?;
@@ -225,7 +211,7 @@ impl Discovery {
                 Err(e) => broken.push((path, e)),
             }
         }
-        ordered((files, broken), |file| (&file.name, &file.path))
+        by_name((files, broken), |file| &file.name)
     }
 }
 

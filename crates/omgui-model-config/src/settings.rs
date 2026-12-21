@@ -93,7 +93,7 @@ fn tried(errors: &mut Vec<ValidationError>, location: &str, edit: Result<bool>) 
 
 fn pattern_matches(pattern: &str, selector: &str, id: &str) -> bool {
     let glob = |text: &str| omgui_util_api::text::wildcard_match(pattern, text);
-    pattern == selector || pattern == id || glob(selector) || (!pattern.contains('/') && glob(id))
+    pattern == selector || pattern == id || (pattern.contains(['*', '?']) && (glob(selector) || (!pattern.contains('/') && glob(id))))
 }
 
 pub fn settings(config: &OmpConfig, models: &ModelsYml, available: &[RpcModel], provider_names: &HashMap<String, String>, section: Section) -> ModelSettings {
@@ -173,7 +173,7 @@ pub fn apply_settings(config: &mut OmpConfig, models: &mut ModelsYml, before: &M
     let config_edited = (before.models != after.models && tried(e, "Enabled models", apply_enabled_models(config, &after.models)))
         | (before.providers != after.providers && tried(e, "Providers", apply_providers(config, &before.providers, &after.providers)));
     let models_edited = apply_custom_providers(models, &before.custom_providers, &after.custom_providers, e)
-        | apply_overrides(models, &before.overrides, &after.overrides, e);
+        | (before.overrides != after.overrides && apply_overrides(models, &before.overrides, &after.overrides, e));
     if errors.is_empty() { Ok(Edited { config: config_edited, models: models_edited }) } else { Err(errors) }
 }
 
@@ -184,7 +184,7 @@ fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Resu
     if toggles.iter().any(|t| !t.enabled) {
         let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(_, id)| pattern_matches(pattern, &t.selector, id));
         let mut kept = config.globals(ENABLED);
-        kept.retain(|p| !toggles.iter().any(|t| t.selector == *p) && toggles.iter().filter(|t| matched(p, t)).all(|t| t.enabled));
+        kept.retain(|p| !toggles.iter().any(|t| t.selector == *p || (!t.enabled && matched(p, t))));
         let listed = toggles.iter().filter(|t| t.enabled && !kept.iter().any(|p| matched(p, t))).map(|t| t.selector.as_str());
         for pattern in kept.iter().copied().chain(listed) {
             list.push(global(ENABLED, pattern)?);
@@ -237,12 +237,10 @@ fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[Mo
         list.iter().map(|o| (o.selector.as_str(), o.fields.as_slice())).collect()
     }
     let (old, new) = (fields(before), fields(after));
+    let updated = old.iter().map(|(&s, &fields)| (s, Some(fields), new.get(s).copied()));
+    let added = new.iter().filter(|(s, _)| !old.contains_key(*s)).map(|(&s, &fields)| (s, None, Some(fields)));
     let mut changed = false;
-    for &selector in old.keys().chain(new.keys().filter(|s| !old.contains_key(*s))) {
-        let (old_fields, new_fields) = (old.get(selector).copied(), new.get(selector).copied());
-        if old_fields == new_fields {
-            continue;
-        }
+    for (selector, old_fields, new_fields) in updated.chain(added).filter(|(_, a, b)| a != b) {
         let at = format!("Model overrides › {selector}");
         let Some((provider, model)) = split_model(selector).filter(|(provider, _)| is_provider_id(provider)) else {
             errors.push(error(&at, "write the model as provider/model"));
@@ -309,10 +307,10 @@ fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, n
     if old.is_none_or(|old| old.models != new.models) {
         invalid.reject_if(new.models.iter().any(|m| m.trim().is_empty() || m.contains(char::is_control)),
             "model ids must not be empty")?;
-        let kept = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec).map_or(&[][..], Vec::as_slice);
-        let entry = |id: &String| kept.iter().find(|m| m["id"].as_str() == Some(id.as_str())).cloned().unwrap_or_else(|| ymap([("id", ystr(id.as_str()))]));
-        let list: Vec<Yaml> = new.models.iter().map(entry).collect();
-        edits.push(("models", (!list.is_empty()).then_some(Yaml::Array(list))));
+        let entries = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec);
+        let kept: HashMap<_, _> = entries.into_iter().flatten().rev().filter_map(|m| Some((m["id"].as_str()?, m))).collect();
+        let list = new.models.iter().map(|id| kept.get(id.as_str()).copied().cloned().unwrap_or_else(|| ymap([("id", ystr(id.as_str()))])));
+        edits.push(("models", (!new.models.is_empty()).then(|| Yaml::Array(list.collect()))));
     }
     let mut doc = models.doc.clone();
     for (key, value) in edits {

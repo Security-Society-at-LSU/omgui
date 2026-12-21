@@ -74,8 +74,7 @@ pub fn role_for(name: &str) -> Result<String> {
         if !role.is_empty() { role.push('_'); }
         role.push_str(word);
     }
-    role.make_ascii_uppercase();
-    let role = role.trim_matches('_').to_owned();
+    let role = role.trim_matches('_').to_ascii_uppercase();
     validate_role_name(&role).map_err(|_| invalid("workflow name", "must contain letters or digits"))?;
     Ok(role)
 }
@@ -115,25 +114,23 @@ fn structured_tail(lines: &[&str]) -> Option<(String, ManagedFields)> {
         let ([title, "", body @ ..], next) = rest.split_at(section(rest)) else { return None };
         let heading = title.strip_prefix("### ")?;
         tail = next;
-        let content = match body {
-            [rest @ .., ""] if !tail.is_empty() => rest,
-            _ => body,
-        }.join("\n");
+        let body = if tail.is_empty() { body } else { body.strip_suffix(&[""]).unwrap_or(body) };
+        let lines = body.strip_suffix(&[""]).unwrap_or(body);
         match heading {
-            "When to use" if fields.description.is_empty() => fields.description = content,
+            "When to use" if fields.description.is_empty() => fields.description = body.join("\n"),
             "Routing" if fields.routing.is_empty() => {
-                for line in content.lines() {
+                for line in lines {
                     let (agent, note) = line.strip_prefix("- `")?.split_once("`: ")?;
                     fields.routing.push(RoutingNote { agent: agent.to_owned(), note: note.to_owned() });
                 }
             }
             "Steps" if fields.steps.is_empty() => {
-                for (index, line) in content.lines().enumerate() {
+                for (index, line) in lines.iter().enumerate() {
                     fields.steps.push(line.strip_prefix(&format!("{}. ", index + 1))?.to_owned());
                 }
             }
             "When to use" | "Routing" | "Steps" => return None,
-            _ => fields.blocks.push(RuleBlock { heading: heading.to_owned(), text: content }),
+            _ => fields.blocks.push(RuleBlock { heading: heading.to_owned(), text: body.join("\n") }),
         }
     }
     Some((notes, fields))
@@ -313,7 +310,7 @@ impl WorkflowFiles {
     }
 
     fn read_for_edit<'a>(&self, snapshot: &'a WorkflowSnapshot) -> Result<(&'a str, Parsed, OmpConfig)> {
-        let text = std::str::from_utf8(snapshot.rules.contents().unwrap_or_default()).map_err(|e| invalid("RULES.md", e.to_string()))?;
+        let text = snapshot.rules.text()?;
         let parsed = parse(text)?;
         let config = OmpConfig::from_snapshot(snapshot.config.clone())?;
         self.check_snapshot(snapshot)?;

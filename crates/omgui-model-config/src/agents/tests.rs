@@ -129,8 +129,13 @@ fn draft_selection_only_matches_regular_files() {
 
     let (selected, complete) = find_path(tmp.path(), Some(&project), |_| true).unwrap();
     assert_eq!(selected, draft);
-    std::fs::remove_dir(ignored).unwrap();
+    std::fs::remove_dir(&ignored).unwrap();
     assert!(complete());
+
+    std::fs::write(&ignored, PLAN).unwrap();
+    let (_, complete) = find_path(tmp.path(), Some(&project), |p| p == draft).unwrap();
+    std::fs::remove_file(ignored).unwrap();
+    assert!(!complete());
 }
 
 fn discover_scout() -> (tempfile::TempDir, PathBuf, Discovery) {
