@@ -89,8 +89,9 @@ function unmappableCommandReason(id: string): string {
 const PROFILE_BAR_TAB = /^bar\.[a-z0-9-]+$/;
 
 function mapTile(rawTile: string, method: 'openTile' | 'closeTile' | 'focusTile'): Effect | string {
+  const isBar = PROFILE_BAR_TAB.test(rawTile);
   if (method !== 'closeTile') {
-    if (PROFILE_BAR_TAB.test(rawTile)) return host => host.openWorkspace('buttons');
+    if (isBar) return host => host.openWorkspace('buttons');
     if (rawTile === 'appearance' || rawTile === 'profiles' || rawTile === 'buttons') return host => host.openWorkspace(rawTile);
     if (rawTile === 'diff') return host => host.openDiff();
     if (rawTile === 'screen.projects') return host => host.openPage('Projects');
@@ -98,7 +99,7 @@ function mapTile(rawTile: string, method: 'openTile' | 'closeTile' | 'focusTile'
     if (rawTile === 'harnesses') return host => host.openPage('Harnesses');
     if (rawTile === 'screen.updates') return host => host.openPage('Updates');
   }
-  const tile = PROFILE_BAR_TAB.test(rawTile) ? 'profiles' : resolveTileId(rawTile);
+  const tile = isBar ? 'profiles' : resolveTileId(rawTile);
   return tile ? host => host[method](tile) : `Tile \`${rawTile}\` does not exist in Electron.`;
 }
 
@@ -123,11 +124,6 @@ function mapCommand(id: string): Effect | string {
     case 'sidebar.pin': return host => host.toggleSessionPin();
     case 'keymap.show': return host => host.showKeymap();
     case 'panel.toggle': return host => host.runLayoutCommand('sidebar.toggle');
-    case 'profile.new':
-    case 'profile.import':
-    case 'profile.export':
-    case 'profile.preview-chat-first':
-      return `Command \`${id}\` is available in Workspace manager.`;
     case 'tile.close': return host => host.closeActiveTile();
     case 'tile.maximize': return host => host.maximizeActivePane();
     case 'layout.reset': return host => host.resetLayout();
@@ -146,9 +142,11 @@ function mapCommand(id: string): Effect | string {
   if (id.startsWith('panel.reveal.')) return mapTile(id.slice('panel.reveal.'.length), 'openTile');
   if (id.startsWith('theme.')) return mapTheme(id.slice('theme.'.length));
   if (id.startsWith('profile.')) {
-    const rest = id.slice('profile.'.length);
-    const slug = rest.startsWith('switch.') ? rest.slice('switch.'.length) : rest;
-    return mapProfile(slug);
+    const name = id.slice('profile.'.length);
+    if (['new', 'import', 'export', 'preview-chat-first'].includes(name)) {
+      return `Command \`${id}\` is available in Workspace manager.`;
+    }
+    return mapProfile(name.replace(/^switch\./, ''));
   }
   return id ? unmappableCommandReason(id) : 'Command step is empty.';
 }
@@ -181,16 +179,12 @@ function mapAction(action: ButtonAction, index: number): Effect | string {
 }
 
 export function mapButtonStep(action: ButtonAction, index: number, origin: ProfileOrigin): Step {
-  if (origin === 'imported') {
-    const reason = importedPolicyViolation(action);
-    if (reason) return {reason};
-  }
-  if (action.kind === 'prompt' && !action.value.trim()) return emptyStep;
+  const reason = origin === 'imported' && importedPolicyViolation(action);
+  if (reason) return {reason};
   const shell = action.kind === 'shell';
-  if (shell && !action.value.trim()) return emptyStep;
+  if ((shell || action.kind === 'prompt') && !action.value.trim()) return emptyStep;
   const run = mapAction(action, index);
-  if (typeof run === 'string') return {reason: run};
-  return {run, shell};
+  return typeof run === 'string' ? {reason: run} : {run, shell};
 }
 
 function checkSteps(steps: readonly ButtonAction[], origin: ProfileOrigin, actions?: Effect[]) {

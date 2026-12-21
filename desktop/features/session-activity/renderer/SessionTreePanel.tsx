@@ -1,14 +1,15 @@
 import {client} from './client';
 import {useState, type CSSProperties} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {RewindResult, SessionTreeRow} from '../shared/api';
-import {errorMessage} from '../../../app/shared/errorMessage';
-import {toggleSessionCollapsed, usePanelNavigationGuard, useSessionSnapshot, visibleTreeRows} from './sessionActivityModel';
+import {
+  toggleSessionCollapsed, usePanelActions, usePanelNavigationGuard, useSessionSnapshot, visibleTreeRows,
+} from './sessionActivityModel';
 import './sessionActivity.css';
 
 const loadTree = (id: string) => client().sessionTree(id);
@@ -29,7 +30,7 @@ export function SessionTreePanel(props: SessionTreeProps) {
 function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewound, onClose}: SessionTreeProps) {
   const {current, refresh} = useSessionSnapshot(sessionId, shown, loadTree, 'all');
   const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
-  const {busyRowId, forkAt, setConfirmRewind, dialog, actionError, statusMessage} =
+  const {busyRowId, turnActions, dialog, actionError, statusMessage} =
     useTurnActions({sessionId, onForked, onRewound}, refresh);
   if (!sessionId) {
     return (
@@ -109,24 +110,10 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
                       onClick={() => onSelectSession(row.sessionId)}
                     />
                   )}
-                  {row.kind === 'turn' && row.turnNodeId !== undefined && (
-                    <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label={busyRowId === row.rowId ? 'Working…' : 'Fork'}
-                        isDisabled={busy}
-                        onClick={() => void forkAt(row)}
-                      />
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label="Rewind"
-                        isDisabled={busy}
-                        onClick={() => setConfirmRewind(row)}
-                      />
-                    </>
-                  )}
+                  {row.kind === 'turn' && row.turnNodeId !== undefined &&
+                    turnActions(row, 'tree').map((action, index) => (
+                      <Button key={index} size="sm" variant="ghost" {...action} />
+                    ))}
                 </HStack>
               </section>
             );
@@ -144,22 +131,19 @@ type TurnTarget = Pick<SessionTreeRow, 'turnNodeId' | 'rowId' | 'label'>;
 export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTreeProps, 'sessionId' | 'onForked' | 'onRewound'>,
   refresh: () => void) {
   const canNavigate = usePanelNavigationGuard();
-  const [busyRowId, setBusyRowId] = useState<string>();
+  const {pending: {busyRowId}, error: actionError, run} = usePanelActions<{busyRowId: string}>();
   const [confirmRewind, setConfirmRewind] = useState<TurnTarget>();
   const [statusMessage, setStatusMessage] = useState<string>();
-  const [actionError, setActionError] = useState<string>();
 
-  async function run(row: TurnTarget, action: 'fork' | 'rewind') {
-    if (!sessionId || row.turnNodeId === undefined) return;
-    setActionError(undefined);
+  function runTurn({rowId, turnNodeId}: TurnTarget, action: 'fork' | 'rewind') {
+    if (!sessionId || turnNodeId === undefined) return;
     setStatusMessage(undefined);
-    setBusyRowId(row.rowId);
-    try {
+    return run('busyRowId', rowId, async () => {
       if (action === 'fork') {
-        const forkedId = await client().sessionTreeFork(sessionId, row.turnNodeId);
+        const forkedId = await client().sessionTreeFork(sessionId, turnNodeId);
         if (canNavigate.current) onForked(forkedId);
       } else {
-        const result = await client().sessionTreeRewind(sessionId, row.turnNodeId);
+        const result = await client().sessionTreeRewind(sessionId, turnNodeId);
         setConfirmRewind(undefined);
         if (canNavigate.current) onRewound(sessionId, result);
         setStatusMessage(result.message ?? (result.status === 'recovery'
@@ -167,48 +151,33 @@ export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTre
           : 'Rewound session to selected turn.'));
       }
       refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setBusyRowId(undefined);
-    }
+    });
   }
 
-  const forkAt = (row: TurnTarget) => run(row, 'fork');
   const busy = Boolean(busyRowId);
-  function onOpenChange(open: boolean) {
-    if (!open && !busy) setConfirmRewind(undefined);
+  function turnActions(row: TurnTarget, view: 'tree' | 'timeline') {
+    const isDisabled = view === 'tree' ? busyRowId !== undefined : busy;
+    const forkLabel = view === 'tree' && busyRowId === row.rowId ? 'Working…' : 'Fork';
+    return [
+      {label: forkLabel, isDisabled, onClick: () => void runTurn(row, 'fork')},
+      {label: 'Rewind', isDisabled, onClick: () => setConfirmRewind(row)},
+    ];
   }
 
   const dialog = confirmRewind && (
-    <Dialog
-      isOpen
-      aria-label="Rewind session"
-      purpose="info"
-      width="min(90vw, 27rem)"
-      onOpenChange={onOpenChange}>
-      <DialogHeader title="Rewind session" onOpenChange={onOpenChange} />
-      <VStack gap={3}>
-        <Text>
-          Rewind to turn “{confirmRewind.label}”? Turns after this point will be discarded and that prompt restored to your composer.
-        </Text>
-        <HStack gap={2} hAlign="end">
-          <Button
-            size="sm"
-            label="Cancel"
-            isDisabled={busy}
-            onClick={() => setConfirmRewind(undefined)}
-          />
-          <Button
-            size="sm"
-            variant="destructive"
-            label={busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind'}
-            isDisabled={busy}
-            onClick={() => void run(confirmRewind, 'rewind')}
-          />
-        </HStack>
-      </VStack>
-    </Dialog>
+    <ActionDialog title="Rewind session" purpose="info" width="min(90vw, 27rem)" showClose busy={busy}
+      onCancel={() => setConfirmRewind(undefined)} cancel={{variant: 'secondary'}}
+      confirm={{
+        label: busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind',
+        variant: 'destructive',
+        size: 'sm',
+        isDisabled: busy,
+        onClick: () => void runTurn(confirmRewind, 'rewind'),
+      }}>
+      <Text>
+        Rewind to turn “{confirmRewind.label}”? Turns after this point will be discarded and that prompt restored to your composer.
+      </Text>
+    </ActionDialog>
   );
-  return {busyRowId, forkAt, setConfirmRewind, dialog, actionError, statusMessage};
+  return {busyRowId, turnActions, dialog, actionError, statusMessage};
 }

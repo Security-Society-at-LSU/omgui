@@ -2,7 +2,7 @@ import {client} from './client';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Popover} from '@astryxdesign/core/Popover';
 import {Selector} from '@astryxdesign/core/Selector';
@@ -481,21 +481,19 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
         <HStack gap={1} vAlign="center" wrap="wrap" className="session-controls-fields" aria-busy={disabled}>
           {modeControl}
         </HStack>, settingsHost)}
-      {confirmFull && <Dialog aria-label="Allow Full access for Codex?" isOpen purpose="info" width="min(90vw, 28rem)"
-        onOpenChange={setConfirmFull}>
-        <VStack gap={3}>
-          <DialogHeader title="Allow Full access for Codex?" />
-          <Text as="p">Codex can edit files outside the workspace and run commands without a sandbox or your approval.
-            Only allow this if you trust the project and its instructions.</Text>
-          <HStack gap={2} hAlign="end">
-            <Button label="Cancel" variant="ghost" onClick={() => setConfirmFull(false)} />
-            <Button label="Allow Full access" isDisabled={disabled || lockedPreset} onClick={() => {
-              setConfirmFull(false);
-              void commitChange('permission', 'full');
-            }} />
-          </HStack>
-        </VStack>
-      </Dialog>}
+      {confirmFull && <ActionDialog title="Allow Full access for Codex?" purpose="info" width="min(90vw, 28rem)"
+        onCancel={() => setConfirmFull(false)}
+        confirm={{
+          label: 'Allow Full access',
+          isDisabled: disabled || lockedPreset,
+          onClick: () => {
+            setConfirmFull(false);
+            void commitChange('permission', 'full');
+          },
+        }}>
+        <Text as="p">Codex can edit files outside the workspace and run commands without a sandbox or your approval.
+          Only allow this if you trust the project and its instructions.</Text>
+      </ActionDialog>}
       <HStack key="fields" gap={3} vAlign="center" wrap="wrap" className="session-controls-fields">
         {modelControls()}
       </HStack>

@@ -35,27 +35,17 @@ function reedSolomon(data: number[], degree: number): number[] {
 
 function encodeCodewords(bytes: Uint8Array, version: number): number[] {
   const [total, ecLen, blocks] = SPECS[version - 1];
-  const bits: number[] = [];
-  const push = (value: number, count: number) => {
-    for (let i = count - 1; i >= 0; i--) bits.push((value >>> i) & 1);
-  };
-  push(4, 4);
-  push(bytes.length, version >= 10 ? 16 : 8);
-  for (const byte of bytes) push(byte, 8);
-  push(0, Math.min(4, total * 8 - bits.length));
-  push(0, (8 - (bits.length % 8)) % 8);
-  const data: number[] = [];
-  for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  const payload = [bytes.length & 0xff, ...bytes];
+  if (version >= 10) payload.unshift(bytes.length >>> 8);
+  const data = [0x40];
+  for (const byte of payload) {
+    data[data.length - 1] |= byte >>> 4;
+    data.push((byte & 0xf) << 4);
+  }
   for (let pad = 0xec; data.length < total; pad ^= 0xec ^ 0x11) data.push(pad);
   const base = Math.floor(total / blocks);
   const longFrom = blocks - (total % blocks);
-  const dataBlocks: number[][] = [];
-  let offset = 0;
-  for (let b = 0; b < blocks; b++) {
-    const len = base + (b >= longFrom ? 1 : 0);
-    dataBlocks.push(data.slice(offset, offset + len));
-    offset += len;
-  }
+  const dataBlocks = Array.from({length: blocks}, (_, b) => data.splice(0, b < longFrom ? base : base + 1));
   const ecBlocks = dataBlocks.map(block => reedSolomon(block, ecLen));
   const out: number[] = [];
   for (let i = 0; i <= base; i++) for (const block of dataBlocks) if (i < block.length) out.push(block[i]);
@@ -172,20 +162,19 @@ function buildMatrix(codewords: number[], version: number): boolean[][] {
       }
     }
   }
-  let best: boolean[][] = base;
+  const applyMask = (mask: number) => base.map((row, y) =>
+    row.map((dark, x) => fn[y][x] ? dark : dark !== masked(mask, x, y)));
   let bestScore = Infinity;
   let bestMask = 0;
   for (let mask = 0; mask < 8; mask++) {
-    const candidate = base.map((row, y) => row.map((v, x) => (fn[y][x] ? v : v !== masked(mask, x, y))));
-    const score = penalty(candidate);
+    const score = penalty(applyMask(mask));
     if (score < bestScore) {
-      best = candidate;
       bestScore = score;
       bestMask = mask;
     }
   }
   drawFormat(bestMask);
-  return best.map((row, y) => row.map((v, x) => (fn[y][x] ? base[y][x] : v)));
+  return applyMask(bestMask);
 }
 
 export function qrPath(url: string): {path: string; size: number} {

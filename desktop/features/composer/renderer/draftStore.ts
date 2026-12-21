@@ -5,18 +5,9 @@ type Snapshot = {draft: Draft; error?: string};
 type Listener = () => void;
 const emptySnapshot: Snapshot = {draft: emptyDraft};
 
-export interface DraftStore {
-  getSnapshot(session: SessionKey): Snapshot;
-  subscribe(session: SessionKey, listener: Listener): () => void;
-  setDraft(session: SessionKey, draft: Draft): void;
-  setError(session: SessionKey, error: string | undefined): void;
-  clear(session: string): void;
-  take(session: SessionKey, submitted: Draft): void;
-  restore(session: SessionKey, submitted: Draft): void;
-  moveNewDraft(session: string, initial: Draft, stillHere: boolean): void;
-}
+export type DraftStore = ReturnType<typeof createDraftStore>;
 
-export function createDraftStore(): DraftStore {
+export function createDraftStore() {
   const drafts = new Map<SessionKey, Snapshot>();
   const listeners = new Map<SessionKey, Set<Listener>>();
   const getSnapshot = (session: SessionKey) => drafts.get(session) ?? emptySnapshot;
@@ -41,7 +32,7 @@ export function createDraftStore(): DraftStore {
 
   return {
     getSnapshot,
-    subscribe(session, listener) {
+    subscribe(session: SessionKey, listener: Listener) {
       let subscribers = listeners.get(session);
       if (!subscribers) listeners.set(session, subscribers = new Set());
       subscribers.add(listener);
@@ -49,24 +40,24 @@ export function createDraftStore(): DraftStore {
         if (subscribers.delete(listener) && !subscribers.size) listeners.delete(session);
       };
     },
-    setDraft(session, draft) {
+    setDraft(session: SessionKey, draft: Draft) {
       set(session, draft, getSnapshot(session).error);
     },
-    setError(session, error) {
+    setError(session: SessionKey, error: string | undefined) {
       set(session, getSnapshot(session).draft, error);
     },
-    clear(session) {
+    clear(session: string) {
       set(session, emptyDraft);
     },
-    take(session, submitted) {
+    take(session: SessionKey, submitted: Draft) {
       const {draft, error} = getSnapshot(session);
       if (draft === submitted) set(session, emptyDraft, error);
     },
-    restore(session, submitted) {
+    restore(session: SessionKey, submitted: Draft) {
       const {draft, error} = getSnapshot(session);
       set(session, restoreDraft(submitted, draft === emptyDraft ? undefined : draft), error);
     },
-    moveNewDraft(session, initial, stillHere) {
+    moveNewDraft(session: string, initial: Draft, stillHere: boolean) {
       const {draft, error} = getSnapshot(null);
       if (draft === emptyDraft || (!stillHere && draft !== initial)) return;
       replace(null, emptyDraft, error);

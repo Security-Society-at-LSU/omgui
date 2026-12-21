@@ -9,12 +9,9 @@ export interface ProjectChoice {
 export const projectChoice = createStore<ProjectChoice | null>(null);
 
 const LAYOUT_KEY = 'omgui:web:layout';
-interface WebChannels {
+interface WebActions<NotesCloseAnswer> {
   requests: Record<'listNoteProjects' | 'copyFullOutput' | 'loadLayout' | 'saveLayout' | 'answerNotesClose' | 'startSession', {channel: string}>;
   bridgeRequests: {authorizeTileWindow: {channel: string}};
-}
-
-interface WebActions<NotesCloseAnswer> extends WebChannels {
   allowsDetachedGesture(tile: string, action: string): boolean;
   answerNotesClose(id: number, answer: NotesCloseAnswer): void;
 }

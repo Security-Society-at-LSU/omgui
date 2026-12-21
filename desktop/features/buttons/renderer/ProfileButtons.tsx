@@ -1,7 +1,7 @@
 import {client} from './client';
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {Icon, type IconName} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
@@ -111,7 +111,6 @@ export function useButtonRunner(
   const {button, prepared, answer} = pending;
   const imported = prepared.origin === 'imported';
   const title = imported ? 'Run imported button' : 'Run shell command';
-  const onOpenChange = (open: boolean) => { if (!open) answer(false); };
   const commands: string[] = [];
   const effects: string[] = [];
   for (const action of prepared.actions) {
@@ -120,34 +119,29 @@ export function useButtonRunner(
   }
   const codeLine = (line: string, index: number) => <Text key={index} type="code">{line}</Text>;
   const dialog: ReactNode = (
-    <Dialog aria-label={title} isOpen width="min(90vw, 30rem)" onOpenChange={onOpenChange}>
-      <VStack gap={3}>
-        <DialogHeader title={`${title}?`} onOpenChange={onOpenChange} />
-        <Text as="p">
-          {imported
-            ? `“${button.label}” comes from an imported profile. Review exactly what it will do before it runs.`
-            : `“${button.label}” runs shell commands outside Oh My GUI.`}
-        </Text>
-        {commands.length > 0 && (
-          <VStack gap={1}>
-            <Text weight="semibold">Shell command{commands.length === 1 ? '' : 's'}</Text>
-            {commands.map(codeLine)}
-            <Text type="supporting">Working folder</Text>
-            <Text type="code">{prepared.shellCwd}</Text>
-          </VStack>
-        )}
-        {effects.length > 0 && (
-          <VStack gap={1}>
-            <Text weight="semibold">Other effects from this imported button</Text>
-            {effects.map(codeLine)}
-          </VStack>
-        )}
-        <HStack gap={2} hAlign="end">
-          <Button label="Cancel" size="sm" variant="ghost" onClick={() => answer(false)} />
-          <Button label="Run once" size="sm" variant="primary" onClick={() => answer(true)} />
-        </HStack>
-      </VStack>
-    </Dialog>
+    <ActionDialog title={title + '?'} aria-label={title} showClose width="min(90vw, 30rem)"
+      onCancel={() => answer(false)}
+      confirm={{label: 'Run once', size: 'sm', variant: 'primary', onClick: () => answer(true)}}>
+      <Text as="p">
+        {imported
+          ? `“${button.label}” comes from an imported profile. Review exactly what it will do before it runs.`
+          : `“${button.label}” runs shell commands outside Oh My GUI.`}
+      </Text>
+      {commands.length > 0 && (
+        <VStack gap={1}>
+          <Text weight="semibold">Shell command{commands.length === 1 ? '' : 's'}</Text>
+          {commands.map(codeLine)}
+          <Text type="supporting">Working folder</Text>
+          <Text type="code">{prepared.shellCwd}</Text>
+        </VStack>
+      )}
+      {effects.length > 0 && (
+        <VStack gap={1}>
+          <Text weight="semibold">Other effects from this imported button</Text>
+          {effects.map(codeLine)}
+        </VStack>
+      )}
+    </ActionDialog>
   );
   return {run, dialog};
 }

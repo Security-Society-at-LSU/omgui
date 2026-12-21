@@ -7,6 +7,7 @@ import {Text} from '@astryxdesign/core/Text';
 import type {DetailedJamRun, JamAction, JamNode} from '../shared/api';
 import {NodeDefinition, NodeIncidents, NodePreview, stateLabel} from './JamNodeInfo';
 import {COLUMN_PITCH, layoutJamGraph, NODE_HEIGHT, NODE_WIDTH, positionJamGraph, ROW_PITCH, type GraphLayout} from './jamGraphLayout';
+import {useJamActions} from './jamSession';
 import './jamGraph.css';
 
 type Route = GraphLayout['edges'][number];
@@ -423,15 +424,18 @@ export function JamGraph({run: snapshot, act}: {run: DetailedJamRun; act: (actio
     [hidden, showHistory, snapshot, compact]);
   const [selection, choose] = useState<string | null>(null);
   const [camera, setCamera] = useState<Camera | null>(null);
-  const [pending, setPending] = useState<LayoutAction[]>([]);
-  const [layoutError, setLayoutError] = useState<string>();
   const writes = useRef(Promise.resolve());
+  const {run: saveLayout, pending, error: layoutError} = useJamActions<LayoutAction>(change => {
+    const write = () => act(change);
+    writes.current = writes.current.then(write, write);
+    return writes.current;
+  });
   const automatic = useMemo(() => layoutJamGraph(run.nodes, run.edges), [run.nodes, run.edges]);
   const positions = useMemo(() => {
     const placed = new Map<string, Point>();
     const add = (id: string, [x, y]: [number, number]) => placed.set(id, {x: x * COLUMN_PITCH, y: y * ROW_PITCH});
     for (const [id, point] of Object.entries(run.positions)) add(id, point);
-    for (const change of pending) {
+    for (const change of pending.values()) {
       if (change.kind === 'place') add(change.node, change.position);
       else placed.clear();
     }
@@ -445,22 +449,8 @@ export function JamGraph({run: snapshot, act}: {run: DetailedJamRun; act: (actio
     : automatic, [automatic, run.nodes, positions]);
   const layout = useMemo(() => position(), [position]);
 
-  function saveLayout(change: LayoutAction) {
-    setLayoutError(undefined);
-    setPending(queue => [...queue, change]);
-    writes.current = writes.current.then(async () => {
-      try {
-        await act(change);
-      } catch (reason) {
-        setLayoutError(reason instanceof Error ? reason.message : String(reason));
-      } finally {
-        setPending(queue => queue.filter(item => item !== change));
-      }
-    });
-  }
-
   function place({id, x, y}: Placement) {
-    saveLayout({kind: 'place', run: run.id, node: id, position: [x / COLUMN_PITCH, y / ROW_PITCH]});
+    void saveLayout({kind: 'place', run: run.id, node: id, position: [x / COLUMN_PITCH, y / ROW_PITCH]});
   }
   const view = mode ?? (narrow ? 'outline' : 'canvas');
   const selectedIndex = useMemo(() => selection === null ? -1 : run.nodes.findIndex(node => node.id === selection),
@@ -495,7 +485,7 @@ export function JamGraph({run: snapshot, act}: {run: DetailedJamRun; act: (actio
         }} />}
       <Button label="Reset layout" size="sm" variant="ghost" isDisabled={!positions.size} onClick={() => {
         setCamera(null);
-        saveLayout({kind: 'resetLayout', run: run.id});
+        void saveLayout({kind: 'resetLayout', run: run.id});
       }} />
       {layoutError && <span className="jam-graph-layout-error" role="alert">Couldn’t save layout: {layoutError}</span>}
     </header>

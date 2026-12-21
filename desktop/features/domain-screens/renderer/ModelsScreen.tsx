@@ -1,6 +1,6 @@
 import {useFormAction} from '../../../ui/useFormAction';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Activity, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {Activity, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -13,7 +13,7 @@ import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {defaultOptions, Feedback, ResourceStatus, submit, textFields} from './domainScreenControls';
+import {defaultOptions, Feedback, ResourceStatus, submit, textFields, useModelSuggestions} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
 import {PlusIcon} from 'lucide-react';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
@@ -31,11 +31,7 @@ const apiName = (api: string) => api === 'openai-completions' ? 'OpenAI compatib
 function Overrides({settings, busy, change}: SettingsProps) {
   const [draft, setDraft] = useState<ModelOverride & {revision: string; existing: boolean}>();
   const cancel = () => setDraft(undefined);
-  const selectorsId = useId();
-  const editing = draft !== undefined;
-  const selectors = useMemo(() => editing && <datalist id={selectorsId}>
-    {settings.models.map(model => <option key={model.selector} value={model.selector} />)}
-  </datalist>, [selectorsId, settings.models, editing]);
+  const {id, suggestions} = useModelSuggestions(draft && settings.models);
   return <VStack gap={2}>
     {!draft && <HStack gap={1} wrap="wrap">
       {settings.overrides.map(item => <Button key={item.selector} label={`Edit ${item.selector}`} size="sm" variant="ghost"
@@ -47,8 +43,12 @@ function Overrides({settings, busy, change}: SettingsProps) {
     </HStack>}
     {draft && <form className="preferences-fields" onSubmit={submit(() =>
       change({kind: 'override', value: {selector: draft.selector, fields: draft.fields}}, draft.revision, cancel))}>
-      <label>Model selector<input placeholder="Choose or enter provider/model" list={selectorsId} value={draft.selector} required disabled={busy || draft.existing} onChange={event => setDraft({...draft, selector: event.currentTarget.value})} /></label>
-      {selectors}
+      <label>Model selector
+        <input placeholder="Choose or enter provider/model" list={id} value={draft.selector}
+          required disabled={busy || draft.existing}
+          onChange={event => setDraft({...draft, selector: event.currentTarget.value})} />
+      </label>
+      {suggestions}
       <VStack className="models-fields" gap={2}>{settings.overrideFields.map(({key, kind}) => {
         const field = draft.fields[key];
         const update = (value?: string | number | boolean) => {
@@ -352,18 +352,21 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
   </>;
 }
 
-const sections = ['Providers', 'Model settings', 'Agent definitions', 'Workflows'] as const;
-type Section = typeof sections[number];
-const shortLabel: Record<Section, string> = {Providers: 'Providers', 'Model settings': 'Models', 'Agent definitions': 'Agents', Workflows: 'Workflows'};
 type EditorRequest = {tab: 'roles' | 'agents'; nonce: number};
-const requestedSection = (request?: EditorRequest): Section =>
-  request?.tab === 'agents' ? 'Agent definitions' : request?.tab === 'roles' ? 'Model settings' : 'Providers';
 
 export function ModelsScreen({session = null, sessionProject, harness = null, project, request}: {
   session?: string | null; sessionProject?: string | null; harness?: string | null; project?: string | null; request?: EditorRequest;
 } = {}) {
   const screen = useRef<HTMLElement>(null);
-  const [page, setPage] = useState<Section>(() => requestedSection(request));
+  const sections = [
+    {label: 'Providers', short: 'Providers', panel: <Settings screen={screen} providers />},
+    {label: 'Model settings', short: 'Models', panel: <Settings screen={screen} />},
+    {label: 'Agent definitions', short: 'Agents', panel: <AgentDefinitionsScreen session={session} sessionProject={sessionProject} />},
+    {label: 'Workflows', short: 'Workflows', panel: <WorkflowsScreen session={session} project={project} harness={harness} />},
+  ] as const;
+  type Section = typeof sections[number]['label'];
+  const requested: Section = request?.tab === 'agents' ? 'Agent definitions' : request?.tab === 'roles' ? 'Model settings' : 'Providers';
+  const [page, setPage] = useState<Section>(requested);
   const handled = useRef(request?.nonce);
   const navigate = (next: Section) => {
     screen.current?.scrollTo(0, 0);
@@ -372,23 +375,14 @@ export function ModelsScreen({session = null, sessionProject, harness = null, pr
   useLayoutEffect(() => {
     if (!request || handled.current === request.nonce) return;
     handled.current = request.nonce;
-    navigate(requestedSection(request));
-  }, [request]);
+    navigate(requested);
+  }, [request, requested]);
   const title = 'OMP editor';
   return <VStack ref={screen} width="100%" className="preferences-panel standalone-domain models-screen" gap={3} role="region" aria-label={title}>
     <TileTabs className="models-nav" label={title + ' sections'} value={page} onChange={navigate}
-      options={sections.map(section => ({value: section, label: section, short: shortLabel[section]}))} />
-    <Activity mode={page === 'Providers' ? 'visible' : 'hidden'}>
-      <Settings screen={screen} providers />
-    </Activity>
-    <Activity mode={page === 'Model settings' ? 'visible' : 'hidden'}>
-      <Settings screen={screen} />
-    </Activity>
-    <Activity mode={page === 'Agent definitions' ? 'visible' : 'hidden'}>
-      <AgentDefinitionsScreen session={session} sessionProject={sessionProject} />
-    </Activity>
-    <Activity mode={page === 'Workflows' ? 'visible' : 'hidden'}>
-      <WorkflowsScreen session={session} project={project} harness={harness} />
-    </Activity>
+      options={sections.map(({label, short}) => ({value: label, label, short}))} />
+    {sections.map(({label, panel}) => <Activity key={label} mode={page === label ? 'visible' : 'hidden'}>
+      {panel}
+    </Activity>)}
   </VStack>;
 }

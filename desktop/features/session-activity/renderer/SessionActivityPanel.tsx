@@ -219,7 +219,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
   tree: ActivityTree;
   metrics: ActivitySummary;
 }) {
-  const {busyRowId, forkAt, setConfirmRewind, dialog, actionError, statusMessage} =
+  const {turnActions, dialog, actionError, statusMessage} =
     useTurnActions({sessionId: actions.sessionId, onForked, onRewound}, refresh);
   const {entries, byId} = tree;
   const count = entries.length;
@@ -436,8 +436,7 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
               style={{'--activity-index': index, '--activity-indent': Math.min(depth - 1, 4)} as CSSProperties}
               aria-haspopup={turn ? 'menu' : undefined}>
               {turn ? <ContextMenu label={turn.label + ' actions'} size="sm" items={[
-                {label: 'Fork', isDisabled: !!busyRowId, onClick: () => void forkAt(turn)},
-                {label: 'Rewind', isDisabled: !!busyRowId, onClick: () => setConfirmRewind(turn)},
+                ...turnActions(turn, 'timeline'),
                 {label: 'Session tree', onClick: onTree},
               ]}>{content}</ContextMenu> : content}
             </VStack>;

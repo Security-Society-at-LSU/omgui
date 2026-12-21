@@ -40,7 +40,6 @@ interface SidebarProps {
   projectListError: boolean;
   onRetryProjects: () => void;
   onNewProject: () => void;
-  projectMenu?: ReactNode;
   onOpenProjects: () => void;
   onNewInProject: (project: string) => void;
   onMoveSession: (session: string, project: string | null) => Promise<void>;
@@ -117,7 +116,7 @@ function SessionAge({updated}: {updated: number}) {
 }
 
 function SidebarRow({
-  label, kind, status, active, expanded, isDisabled, onClick, children, actions, observe, updated, shortcut, dragSession,
+  label, kind, status, active, expanded, isDisabled, onClick, children, actions, observe, trailing, dragSession,
   target = label, pinned, onPin, onAction,
 }: {
   target?: string;
@@ -135,8 +134,7 @@ function SidebarRow({
   children: ReactNode;
   actions: ReactNode;
   observe: ObserveRow;
-  updated?: number;
-  shortcut?: ReactNode;
+  trailing?: ReactNode;
 }) {
   const [showActions, setShowActions] = useState(false);
   const [nearby, setNearby] = useState(false);
@@ -145,7 +143,7 @@ function SidebarRow({
     if (row) return observe(row, setNearby);
   }, [observe]);
   const actionsId = useId();
-  const noun = kind === 'Session' ? 'session' : 'project';
+  const noun = kind.toLowerCase();
   return (
     <HStack ref={attach} className="session-entry" data-active={active ? 'true' : undefined}
       onFocus={() => setFocused(true)}
@@ -158,8 +156,7 @@ function SidebarRow({
         {children}
       </Button>
       {(nearby || focused || showActions) && <>
-        {!showActions && updated && updated > 0 ? <SessionAge updated={updated} /> : null}
-        {!showActions && shortcut}
+        {!showActions && trailing}
         <Button label={`${kind} actions: ${label}`} aria-expanded={showActions} aria-controls={actionsId}
           variant="ghost" size="sm" isIconOnly icon={<Icon icon="moreHorizontal" size="sm" />}
           className="sidebar-row-action sidebar-action-toggle" onClick={() => setShowActions(open => !open)} />
@@ -192,7 +189,8 @@ const SessionEntry = memo(function SessionEntry({row, active, pinned, onSelect, 
   const label = project ? `${title} · ${project}` : title;
   const status = row.waiting ? 'Needs you' : row.working ? 'Running' : row.done ? 'Done' : pinned ? 'Pinned' : undefined;
   return (
-    <SidebarRow label={label} kind="Session" status={status} active={active} observe={observe} updated={mobile ? row.updated : undefined}
+    <SidebarRow label={label} kind="Session" status={status} active={active} observe={observe}
+      trailing={mobile && row.updated > 0 && <SessionAge updated={row.updated} />}
       dragSession={mobile ? undefined : event => startDrag(row, event)}
       onClick={() => onSelect(row.id)} target={title} pinned={pinned} onPin={() => onPin(row.id, !pinned)}
       onAction={kind => onAction({kind, row})}
@@ -291,7 +289,7 @@ export const Sidebar = memo(function Sidebar({
   history, sections: {pinned, projects, recent}, search, searching, onSearch, onSetProjectExpanded,
   hasDelegated, showDelegated, onShowDelegated,
   pins, pinError, onPin, onRetryPins, projectPins, onPinProject, projectListError, onRetryProjects,
-  onNewProject, projectMenu, onOpenProjects, onNewInProject, onSessionChanged, onMoveSession, onProjectChanged,
+  onNewProject, onOpenProjects, onNewInProject, onSessionChanged, onMoveSession, onProjectChanged,
   selection, newSessionIcon, onSelect, onRetry, onOpenPage, onClose, searchFocusRequest, mobile,
 }: SidebarProps) {
   const {SessionActionDialog, ProjectActionDialog, NotesPanel, UsageSummary, UpdatesButton} = useSlots();
@@ -438,9 +436,9 @@ export const Sidebar = memo(function Sidebar({
               else if (projects.length === 1) onNewInProject(projects[0]!.project);
             }} />
         </label>
-        {projectMenu ?? <Button label="Manage projects" tooltip="Manage projects" size="sm" variant="ghost"
+        <Button label="Manage projects" tooltip="Manage projects" size="sm" variant="ghost"
           width="100%" className="sidebar-action" icon={<Icon icon={FolderIcon} size="sm" />}
-          aria-haspopup="dialog" onClick={onOpenProjects}>Projects</Button>}
+          aria-haspopup="dialog" onClick={onOpenProjects}>Projects</Button>
       </VStack>
       {drag && <SessionDragPill drag={drag} onTarget={setTarget} onCancel={cancelDrag} />}
       <SessionTimes enabled={!!mobile}>
@@ -490,7 +488,7 @@ export const Sidebar = memo(function Sidebar({
                   expanded={rows.length ? open : undefined} isDisabled={searching && rows.length > 0}
                   onClick={rows.length ? () => onSetProjectExpanded(project, !open) : create}
                   pinned={isPinned} onPin={() => onPinProject(project, !isPinned)} onAction={kind => setAction({kind, project})}
-                  shortcut={mobile && newSession}
+                  trailing={mobile && newSession}
                   actions={<>
                     {!mobile && newSession}
                     <RowAction label="Project notes" target={project} icon={<Icon icon={NotebookPen} size="xsm" />}

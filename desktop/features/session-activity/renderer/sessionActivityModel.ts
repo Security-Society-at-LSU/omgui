@@ -165,6 +165,29 @@ export function useDelegatedChildren({session, visible}: {session: string | null
   return {children, stop, error: current.error};
 }
 
+export function usePanelActions<Pending extends object>() {
+  const [pending, setPending] = useState<Partial<Pending>>({});
+  const [error, setError] = useState<string>();
+
+  const run = useCallback(async <Key extends keyof Pending>(key: Key, target: Pending[Key], action: () => Promise<void>) => {
+    setError(undefined);
+    setPending(previous => ({...previous, [key]: target}));
+    try {
+      await action();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setPending(previous => {
+        const next = {...previous};
+        delete next[key];
+        return next;
+      });
+    }
+  }, []);
+
+  return {pending, error, run};
+}
+
 export function usePanelNavigationGuard() {
   const active = useRef(false);
   useLayoutEffect(() => {

@@ -52,12 +52,8 @@ export function serverToolState(server: ServerRow): 'on' | 'off' | 'mixed' {
 }
 
 export function serverStatus(server: ServerRow): {label: string; tone: Tone} {
-  switch (server.status) {
-    case 'running': return {label: 'running', tone: 'ok'};
-    case 'starting': return {label: 'starting', tone: 'muted'};
-    case 'stopped': return {label: 'stopped', tone: 'muted'};
-    case 'error': return {label: `error: ${server.error ?? 'unknown'}`, tone: 'danger'};
-  }
+  if (server.status === 'error') return {label: `error: ${server.error ?? 'unknown'}`, tone: 'danger'};
+  return {label: server.status, tone: server.status === 'running' ? 'ok' : 'muted'};
 }
 
 export function availabilityTone(availability: Availability): Tone {
@@ -136,23 +132,20 @@ export function hasComponent(details: PluginDetails | null | undefined, kind: st
   return details?.components?.some(component => component.kind === kind);
 }
 
-function pluginMatch(row: PluginRow, filters: PluginFilters, query: string, details?: PluginDetails): boolean | undefined {
-  if (filters.state === 'installed' && (row.installed === 'no' || row.installed === 'configured')) return false;
-  if (filters.state === 'configured' && row.installed !== 'configured') return false;
-  if (filters.state === 'missing' && row.installed !== 'no') return false;
-  if (filters.catalog !== null && row.catalog !== filters.catalog) return false;
-  if (!hit(query, row.name, row.id, row.publisher, row.description, row.catalog)) return false;
-  return filters.component === null || hasComponent(row.details ?? details, filters.component);
-}
-
 export function shownPlugins(
   harness: PluginHarness, installed: PluginRow[], available: PluginRow[], filters: PluginFilters, query: string,
   details: Record<string, {value?: PluginDetails}>,
 ) {
   let uninspected = 0;
   function matches(row: PluginRow) {
-    const inspected = filters.component && !row.details ? details[detailKey(harness, row)]?.value : undefined;
-    const match = pluginMatch(row, filters, query, inspected);
+    if (filters.state === 'installed' && (row.installed === 'no' || row.installed === 'configured')) return false;
+    if (filters.state === 'configured' && row.installed !== 'configured') return false;
+    if (filters.state === 'missing' && row.installed !== 'no') return false;
+    if (filters.catalog !== null && row.catalog !== filters.catalog) return false;
+    if (!hit(query, row.name, row.id, row.publisher, row.description, row.catalog)) return false;
+    if (filters.component === null) return true;
+    const inspected = row.details ?? (filters.component ? details[detailKey(harness, row)]?.value : undefined);
+    const match = hasComponent(inspected, filters.component);
     if (match === undefined) uninspected++;
     return match;
   }

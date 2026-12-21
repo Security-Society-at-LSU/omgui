@@ -1,5 +1,6 @@
 import {TileTabs} from '../../../ui/TileTabs';
 import {useDomainResource} from '../../../ui/useDomainResource';
+import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {client} from './client';
 import {usePluginPreview} from './usePluginPreview';
 import type {ToolsPanelProps} from './api';
@@ -147,32 +148,14 @@ function watchTools(load: (quiet: boolean) => Promise<void>, initial = true) {
   };
 }
 
-function useOperation(setError: (value?: string) => void, setNotice: (value?: string) => void) {
-  const pending = useRef(false);
-  const [busy, setBusy] = useState(false);
-
-  async function run(operation: () => Promise<void>) {
-    if (pending.current) return;
-    pending.current = true;
-    setBusy(true);
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      await operation();
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      pending.current = false;
-      setBusy(false);
-    }
-  }
-  return {busy, run};
-}
-
 function useToolChange() {
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
-  const {busy, run} = useOperation(setError, setNotice);
+  function report({error, notice}: SaveFeedback) {
+    setError(error);
+    if (error === undefined) setNotice(notice);
+  }
+  const {busy, run} = useFormSubmission(report);
 
   function change(commit: () => Promise<void | 'unchanged'>) {
     return run(async () => {
@@ -181,7 +164,7 @@ function useToolChange() {
       await Promise.all(Array.from(toolsViews, refresh => refresh(batch)));
     });
   }
-  return {busy, error, notice, setError, setNotice, run, change};
+  return {busy, error, notice, setError, setNotice, run, report, change};
 }
 
 type ToolControls = {onToggle: (tools: ToolId[], enabled: boolean) => void; busy: boolean};
@@ -285,9 +268,9 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
   const draft = proposal?.settings;
   const [host, setHost] = useState('');
   const [pathError, setPathError] = useState<string>();
-  const {busy, notice, error, setNotice, setError, run} = useToolChange();
+  const {busy, notice, error, setNotice, report, run} = useToolChange();
   const [selected, setSelected] = useState<number>();
-  const {busy: applying, run: apply} = useOperation(setError, setNotice);
+  const {busy: applying, run: apply} = useFormSubmission(report);
 
   function update(fields: Partial<SandboxSettings>) {
     if (proposal) setEdit({revision: proposal.revision, settings: {...proposal.settings, ...fields}});
@@ -925,7 +908,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
   const details = usePluginReads<PluginDetails>();
   const requested = useRef(new Set<PluginHarness>());
   const [filters, setFilters] = useState<PluginFilters>(NO_FILTERS);
-  const [shownCatalogs, setShownCatalogs] = useState<Record<string, number>>({});
+  const [shownCatalogs, setShownCatalogs] = useState<Record<string, number | undefined>>({});
   const [openDetail, setOpenDetail] = useState<string | null>(null);
   const actions = usePluginPreview(project, outcome => refreshPlugins([outcome.harness]));
   const [marketplace, setMarketplace] = useState<{harness: PluginHarness; source: string} | null>(null);
@@ -987,10 +970,8 @@ function PluginsSection({project, query}: {project: string; query: string}) {
 
   const catalogNames = useMemo(() => {
     const names = new Set<string>();
-    for (const id of PLUGIN_HARNESSES) {
-      for (const listing of [installed.entries[id], catalogs.entries[id]]) {
-        for (const row of listing?.value?.rows ?? []) if (row.catalog) names.add(row.catalog);
-      }
+    for (const listing of [...Object.values(installed.entries), ...Object.values(catalogs.entries)]) {
+      for (const row of listing.value?.rows ?? []) if (row.catalog) names.add(row.catalog);
     }
     return [...names].sort();
   }, [installed.entries, catalogs.entries]);
@@ -1059,19 +1040,16 @@ function PluginsSection({project, query}: {project: string; query: string}) {
           const matched = group.rows.length;
           const open = filterNarrowing || shownCatalogs[key] !== undefined;
           const limit = shownCatalogs[key] ?? CATALOG_PAGE;
+          const setLimit = (count?: number) => setShownCatalogs(current => ({...current, [key]: count}));
           return <Stack key={group.name} className="tools-catalog" style={{display: 'grid'}}>
             <ToolButton label={`${open ? '▾' : '▸'} ${group.name} · ${matched} ${matched === 1 ? 'plugin' : 'plugins'}`}
-              onClick={() => setShownCatalogs(current => {
-                const next = {...current};
-                if (open) delete next[key]; else next[key] = CATALOG_PAGE;
-                return next;
-              })} />
+              onClick={() => setLimit(open ? undefined : CATALOG_PAGE)} />
             {open && <>
               <ul className="tools-list">
                 {(matched > limit ? group.rows.slice(0, limit) : group.rows).map(row => pluginRow(id, row, Boolean(available?.pending)))}
               </ul>
               {matched > limit && <ToolButton label={`Show ${Math.min(CATALOG_PAGE, matched - limit)} more (${matched - limit} left)`}
-                onClick={() => setShownCatalogs(current => ({...current, [key]: limit + CATALOG_PAGE}))} />}
+                onClick={() => setLimit(limit + CATALOG_PAGE)} />}
             </>}
           </Stack>;
         })}

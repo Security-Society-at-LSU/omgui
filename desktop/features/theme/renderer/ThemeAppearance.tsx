@@ -2,7 +2,7 @@ import {useMemo, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {TileTabs} from '../../../ui/TileTabs';
@@ -11,11 +11,14 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ThemeEdit, ThemeSnapshot} from '../shared/api';
+import {errorMessage} from '../../../app/shared/errorMessage';
+import {useFormAction} from '../../../ui/useFormAction';
+import {hex} from './themeRecipes';
 import {useLiveTheme} from './liveTheme';
 import {thoughtStreamKey, thoughtStreamMode, type ThoughtStreamMode} from './thoughtStream';
 import {availableThemeId, contrastRatio, dependentThemes, isUserTheme, keyGroups, recipeKeys, recipeStates} from './themeAppearanceModel';
 
-type Apply = (edit: ThemeEdit, message?: string) => Promise<boolean>;
+type Apply = (edit: ThemeEdit, message?: string, onSuccess?: () => void) => Promise<void>;
 type Choice = ThemeSnapshot['choices'][number];
 type ThemeControls = {snapshot: ThemeSnapshot; busy: boolean; apply: Apply};
 const thoughtStreams: Record<ThoughtStreamMode, {label: string; description: string}> = {
@@ -38,9 +41,9 @@ function ValueEditor({snapshot, token, busy, apply}: ThemeControls & {token: str
   const editable = token !== 'window.ground.image';
   const candidate = input.trim();
   const canApply = editable && !busy && !!candidate && draft !== undefined && candidate !== override;
-  const saveOverride = async (value: string | null) => {
+  const saveOverride = (value: string | null) => {
     const message = value === null ? 'Override reset.' : 'Override applied.';
-    if (await apply({kind: 'override', key: token, value}, message)) setDraft(undefined);
+    return apply({kind: 'override', key: token, value}, message, () => setDraft(undefined));
   };
   const submit = () => {
     if (canApply) void saveOverride(candidate);
@@ -49,7 +52,7 @@ function ValueEditor({snapshot, token, busy, apply}: ThemeControls & {token: str
     <VStack as="dl" gap={1} style={{margin: 0, overflowWrap: 'anywhere'}}>
       <VStack as="dt"><Text type="label">Effective value</Text></VStack>
       <HStack as="dd" gap={2} style={{margin: 0}}>
-        {resolved !== undefined && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(resolved) &&
+        {hex(resolved) &&
           <VStack as="span" aria-hidden="true" width="1em" height="1em"
             style={{backgroundColor: resolved, border: 'thin solid var(--color-border)', flexShrink: 0}} />}
         <Text type="code">{resolved ?? 'Not set'}</Text>
@@ -249,48 +252,30 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
             isDisabled={busy} onClick={() => setDeletingId(choice.id)} />} />)}
       </List>}
     </Collapsible>
-    {deleting && <Dialog aria-label="Delete theme" isOpen purpose="info" width="min(90vw, 27rem)"
-      onOpenChange={open => {if (!open && !busy) setDeletingId(undefined);}}>
-      <VStack gap={3}>
-        <DialogHeader title="Delete theme" />
-        <Text as="p">Delete “{deleting.name}” ({deleting.id}) and its bundled assets?</Text>
-        {dependents.length > 0 && <Text as="p">These themes extend it and will no longer load: {dependents.map(choice => `${choice.name} (${choice.id})`).join(', ')}.</Text>}
-        <HStack gap={2} hAlign="end">
-          <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => setDeletingId(undefined)} />
-          <Button label="Delete theme" variant="destructive" isLoading={busy} onClick={() => {
-            void apply({kind: 'delete', id: deleting.id}, `Deleted “${deleting.name}”.`).then(() => setDeletingId(undefined));
-          }} />
-        </HStack>
-      </VStack>
-    </Dialog>}
+    {deleting && <ActionDialog title="Delete theme" purpose="info" width="min(90vw, 27rem)" onCancel={() => setDeletingId(undefined)}
+      confirm={{
+        label: 'Delete theme',
+        variant: 'destructive',
+        isLoading: busy,
+        onClick: () => {
+          void apply({kind: 'delete', id: deleting.id}, `Deleted “${deleting.name}”.`).then(() => setDeletingId(undefined));
+        },
+      }}>
+      <Text as="p">Delete “{deleting.name}” ({deleting.id}) and its bundled assets?</Text>
+      {dependents.length > 0 && <Text as="p">These themes extend it and will no longer load: {dependents.map(choice => `${choice.name} (${choice.id})`).join(', ')}.</Text>}
+    </ActionDialog>}
   </>;
 }
 
 export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} = {}) {
   const {snapshot, error, edit} = useLiveTheme();
-  const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{message: string; error: boolean; activeTheme?: string}>();
-  if (feedback?.activeTheme !== undefined && feedback.activeTheme !== snapshot?.active) {
-    setFeedback(undefined);
-  }
-  const apply: Apply = async (action, message) => {
-    if (busy) return false;
-    setBusy(true);
-    setFeedback(undefined);
-    try {
-      await edit(action);
-      if (message) setFeedback({
-        message, error: false,
-        activeTheme: action.kind === 'select' || action.kind === 'save' ? action.id : undefined,
-      });
-      return true;
-    } catch (cause) {
-      setFeedback({message: cause instanceof Error ? cause.message : String(cause), error: true});
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  };
+  const {busy, feedback, clear, run} = useFormAction(errorMessage);
+  if (feedback.notice && feedback.field !== undefined && feedback.field !== snapshot?.active) clear();
+  const apply: Apply = (action, message, onSuccess) => run(async () => {
+    await edit(action);
+    onSuccess?.();
+    return message;
+  }, action.kind === 'select' || action.kind === 'save' ? action.id : undefined);
   return <VStack gap={3}>
     {error && <p className="preferences-error" role="alert">{error}</p>}
     {!snapshot ? !error && <Text type="supporting" role="status">Loading themes…</Text> : <>
@@ -314,7 +299,7 @@ export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} =
       <ThemeFiles snapshot={snapshot} busy={busy} apply={apply} />
       </>}
     </>}
-    {feedback && <p className={feedback.error ? 'preferences-error' : undefined}
-      role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
+    {feedback.error && <p className="preferences-error" role="alert">{feedback.error}</p>}
+    {feedback.notice && <p role="status">{feedback.notice}</p>}
   </VStack>;
 }

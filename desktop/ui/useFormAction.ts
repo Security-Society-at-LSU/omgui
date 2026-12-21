@@ -3,12 +3,18 @@ import {useCallback, useRef, useState} from 'react';
 export type SaveFeedback = {field?: string; notice?: string; error?: string};
 
 export function useFormAction(describeError: (cause: unknown) => string = String) {
-  const pending = useRef(false);
-  const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<SaveFeedback>({});
   const clear = useCallback(() => setFeedback({}), []);
 
   const reportError = useCallback((cause: unknown) => setFeedback({error: describeError(cause)}), [describeError]);
+
+  const submission = useFormSubmission(setFeedback, describeError);
+  return {...submission, feedback, clear, reportError};
+}
+
+export function useFormSubmission(setFeedback: (next: SaveFeedback) => void, describeError: (cause: unknown) => string = String) {
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
 
   async function run(action: () => Promise<string | void>, field?: string) {
     if (pending.current) return;
@@ -25,5 +31,5 @@ export function useFormAction(describeError: (cause: unknown) => string = String
       setBusy(false);
     }
   }
-  return {busy, feedback, clear, run, reportError};
+  return {busy, run};
 }

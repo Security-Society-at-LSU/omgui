@@ -15,7 +15,7 @@ function ProgramCard({program, snapshot, feed, onReview, dismiss}: {
   function answer(allow: boolean) {
     if (!run || !token || disabled) return;
     onReview();
-    void submit('review', {kind: 'review', run, path, token, allow});
+    void submit({kind: 'review', run, path, token, allow}, 'review');
   }
   const held = state === 'held';
   return <VStack as="section" gap={2} padding={3} aria-label={`Jam program ${path}`}

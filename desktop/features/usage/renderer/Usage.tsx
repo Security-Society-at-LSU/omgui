@@ -9,7 +9,7 @@ import {USAGE_REFRESH_MS} from '../shared/usage';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import type {UsageAccount, UsageLimit, UsageMode, UsageProvider, UsageReport} from '../shared/api';
 import {
-  isStale, percent, reportedAge, resetCaption, selectedAccount, usageAccounts, usagePeaks, usageWindows,
+  isStale, percent, reportedAge, resetCaption, selectedAccount, usagePeaks, usageWindows,
   type UsagePeaks,
 } from './usageModel';
 import type {UsageSelection, UsageSummaryProps} from './api';
@@ -161,7 +161,7 @@ export function UsageSummary({onOpen, compact}: UsageSummaryProps) {
   const error = history.current?.reportError;
   const stale = !showLive && (!!error || (!history.lastGood && !!live.lastGood));
   const showMeters = (live.receivedAt ?? 0) > (history.receivedAt ?? 0) ? live.current?.showSummary : history.current?.showSummary;
-  const peaks = usagePeaks(usageAccounts(report), now);
+  const peaks = usagePeaks(providers?.flatMap(provider => provider.accounts) ?? [], now);
   const anyStale = peaks['5h']?.stale || peaks['7d']?.stale;
   const caption = stale && providers?.length ? 'Last reported usage' : !showLive && error ? 'Usage unavailable'
     : !report ? 'Reading usage…' : !providers?.length ? 'No reported subscriptions'
@@ -212,14 +212,14 @@ function LimitRow({limit, now, stale}: {limit: UsageLimit; now: number; stale: b
   </VStack>;
 }
 
-function AccountRow({account, now, spending, stale, recorded, selected = false}: {
-  account: UsageAccount; now: number; spending?: string; stale: boolean; recorded: boolean; selected?: boolean;
+function AccountRow({account, now, spending, recorded, selected = false}: {
+  account: UsageAccount; now: number; spending?: string; recorded: boolean; selected?: boolean;
 }) {
   const {status, savedResets, usableResets, resetTarget, resetExpiresAt, resetUnavailable} = account;
   const reported = status === 'report' || status === 'unlinked-report';
   const resetLabel = savedResets === 0 ? 'No saved resets' : `${savedResets} saved ${savedResets === 1 ? 'reset' : 'resets'}${usableResets ? `, ${usableResets} usable now` : ''}`;
-  const canRedeem = usableResets > 0 && !stale && !recorded && !!resetTarget && resetExpiresAt !== undefined && now < resetExpiresAt;
-  const reason = usableResets === 0 ? null : stale || recorded || resetUnavailable === 'refresh-required' ||
+  const canRedeem = usableResets > 0 && !recorded && !!resetTarget && resetExpiresAt !== undefined && now < resetExpiresAt;
+  const reason = usableResets === 0 ? null : recorded || resetUnavailable === 'refresh-required' ||
     (resetExpiresAt !== undefined && now >= resetExpiresAt) ? 'Refresh usage to check whether this reset is still available.'
     : !canRedeem ? 'This report has no valid credential ID for a reset. Refresh usage or sign in again.' : null;
   const busy = canRedeem && resetTarget === spending;
@@ -237,12 +237,12 @@ function AccountRow({account, now, spending, stale, recorded, selected = false}:
         isDisabled={!!spending && !busy} clickAction={() => redeem(resetTarget)} />}
     </HStack>
     {account.limits.length === 0 && <Text type="supporting">Quota not reported</Text>}
-    {account.limits.map((limit, index) => <LimitRow key={index} limit={limit} now={now} stale={stale} />)}
+    {account.limits.map((limit, index) => <LimitRow key={index} limit={limit} now={now} stale={recorded} />)}
   </VStack>;
 }
 
-function Providers({providers, now, spending, stale = false, recorded = false, selection, selected}: {
-  providers: UsageProvider[]; now: number; spending?: string; stale?: boolean; recorded?: boolean;
+function Providers({providers, now, spending, recorded = false, selection, selected}: {
+  providers: UsageProvider[]; now: number; spending?: string; recorded?: boolean;
   selection?: UsageSelection; selected?: UsageAccount;
 }) {
   return <VStack gap={2}>
@@ -251,7 +251,7 @@ function Providers({providers, now, spending, stale = false, recorded = false, s
       const count = provider.accounts.length;
       return <details key={provider.id} className="usage-provider" open={!selection || selection.provider.id === provider.id}>
         <summary><Text>{provider.name} · {unlinked ? 'accounts and unlinked entries' : `${count} ${count === 1 ? 'account' : 'accounts'}`}</Text></summary>
-        {provider.accounts.map((account, index) => <AccountRow key={index} account={account} selected={account === selected} now={now} spending={spending} stale={stale} recorded={recorded} />)}
+        {provider.accounts.map((account, index) => <AccountRow key={index} account={account} selected={account === selected} now={now} spending={spending} recorded={recorded} />)}
         {provider.capacity && <Text type="supporting" className="usage-capacity">Pooled capacity: {provider.capacity}</Text>}
       </details>;
     })}
@@ -307,13 +307,13 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
     {unmatched && <section aria-label="Selected recorded account" className="usage-recorded">
       <Text>{selection.provider.name} · Last reported usage</Text>
       <Text type="supporting">This account could not be identified in the current report.</Text>
-      <AccountRow account={selection.account} now={now} stale recorded selected />
+      <AccountRow account={selection.account} now={now} recorded selected />
     </section>}
     {report && <Providers providers={report.providers} now={now} spending={spending} selection={selection} selected={!fallback ? selected : undefined} />}
     {fallback && fallback.providers.length > 0 && <section aria-label="Last reported usage" className="usage-recorded">
       <VStack gap={2}>
         <Text as="h3">Last reported usage</Text>
-        <Providers providers={fallback.providers} now={now} selection={selection} selected={selected} stale recorded />
+        <Providers providers={fallback.providers} now={now} selection={selection} selected={selected} recorded />
       </VStack>
     </section>}
   </VStack>;

@@ -229,9 +229,9 @@ function isNearBottom(scroller: HTMLElement) {
 
 const messagePageSize = 32;
 type ReadingPosition = {first: number; top: number};
-type PrependMode = 'page' | 'fill' | 'all' | 'home';
+type HistoryInput = 'page' | 'all' | 'home' | number;
 type PrependAnchor = 'top' | 'bottom' | {bottomOffset: number; row: Element | null; top: number};
-type RestoreInput = Exclude<PrependMode, 'fill'> | number;
+type ScrollRestore = {input?: HistoryInput; gesture?: boolean};
 
 function isNearHistoryEdge(scroller: HTMLElement) {
   return scroller.scrollTop <= scroller.clientHeight / 2;
@@ -276,10 +276,10 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
   const ref = useRef<HTMLDivElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
-  const restoringRef = useRef(false);
+  const restore = useRef<ScrollRestore>(null);
   const lastTopRef = useRef(0);
   const viewportHeight = useRef(0);
-  const composerAttachedRef = useRef<{id: string | null; ready: boolean; hasComposer: boolean} | null>(null);
+  const awaitingComposer = useRef<string | null>(null);
   const [start, setStart] = useState(() => id ? positions.get(id)?.first : undefined);
   const count = messages?.length ?? 0;
   const first = messages ? activityPageStart(messages, Math.min(start ?? Infinity, Math.max(0, count - messagePageSize))) : 0;
@@ -287,7 +287,6 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
   const firstRef = useRef(first);
   const earlier = useRef<HTMLButtonElement>(null);
   const anchorRef = useRef<PrependAnchor | undefined>(undefined);
-  const afterRestore = useRef<RestoreInput | undefined>(undefined);
 
   const rememberPosition = useCallback((top: number, follow: boolean) => {
     lastTopRef.current = top;
@@ -297,46 +296,36 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     else positions.set(id, {first: firstRef.current, top});
   }, [id, positions]);
 
-  const prepend = useCallback((mode: PrependMode) => {
+  const prepend = useCallback((input: HistoryInput | 'fill') => {
     const scroller = ref.current;
-    if (!scroller?.clientHeight) return;
-    if (restoringRef.current) {
-      if (mode !== 'fill' && (mode !== 'page' || typeof afterRestore.current !== 'string')) afterRestore.current = mode;
-      return;
+    if (!scroller?.clientHeight) return false;
+    const pending = restore.current;
+    if (pending) {
+      if (input === 'home' || input === 'all') pending.input = input;
+      else if (input !== 'fill' && typeof pending.input !== 'string') {
+        pending.input = input === 'page' ? input : (pending.input ?? 0) + input;
+      }
+      return true;
     }
-    const onePage = mode === 'page' || mode === 'fill';
-    if (!firstRef.current || (onePage && anchorRef.current !== undefined)) return;
-    if (mode === 'home') {
-      anchorRef.current = 'top';
-    } else if (mode === 'fill') {
-      anchorRef.current = 'bottom';
+    if (!firstRef.current || (typeof input === 'number' && scroller.scrollTop >= 1)) return false;
+    const onePage = input !== 'all' && input !== 'home';
+    if (onePage && anchorRef.current !== undefined) return true;
+    if (input === 'home' || input === 'fill') {
+      anchorRef.current = input === 'home' ? 'top' : 'bottom';
     } else {
       const row = visibleRow(scroller, earlier.current);
       anchorRef.current = {bottomOffset: scroller.scrollHeight - scroller.scrollTop, row, top: row?.getBoundingClientRect().top ?? 0};
     }
     setStart(onePage ? Math.max(0, firstRef.current - messagePageSize) : 0);
+    return true;
   }, []);
   const fillHistory = useCallback(() => {
     if (!firstRef.current) return;
     const scroller = ref.current;
-    if (scroller?.clientHeight && followingRef.current && !restoringRef.current &&
+    if (scroller?.clientHeight && followingRef.current && !restore.current &&
         scroller.scrollHeight - scroller.clientHeight <= followThreshold &&
         scroller.ownerDocument.activeElement !== earlier.current) prepend('fill');
   }, [prepend]);
-  const queueUp = useCallback((pixels: number) => {
-    if (typeof afterRestore.current !== 'string') afterRestore.current = (afterRestore.current ?? 0) + pixels;
-  }, []);
-  const upwardInput = useCallback((pixels: number) => {
-    const scroller = ref.current;
-    if (!scroller?.clientHeight) return false;
-    if (restoringRef.current) {
-      queueUp(pixels);
-      return true;
-    }
-    if (!firstRef.current || scroller.scrollTop >= 1) return false;
-    prepend('page');
-    return true;
-  }, [prepend, queueUp]);
   const revealHistory = useCallback(() => prepend('all'), [prepend]);
   const showEarlier = useCallback(() => {
     transcript.current?.focus({preventScroll: true});
@@ -351,7 +340,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     }
   }, []);
   const onTranscriptKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
-    if ((!firstRef.current && !restoringRef.current) || event.defaultPrevented || event.shiftKey || event.altKey || event.metaKey ||
+    if ((!firstRef.current && !restore.current) || event.defaultPrevented || event.shiftKey || event.altKey || event.metaKey ||
         (event.target !== event.currentTarget && event.target !== earlier.current)) return;
     if (event.key === 'Home') {
       event.preventDefault();
@@ -360,9 +349,9 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     } else if (!event.ctrlKey && (event.key === 'PageUp' || event.key === 'ArrowUp')) {
       if (event.target === earlier.current) event.currentTarget.focus({preventScroll: true});
       const pixels = event.key === 'PageUp' ? (ref.current?.clientHeight ?? 0) * 0.875 : 40;
-      if (upwardInput(pixels)) event.preventDefault();
+      if (prepend(pixels)) event.preventDefault();
     }
-  }, [prepend, upwardInput]);
+  }, [prepend]);
 
   useLayoutEffect(() => {
     firstRef.current = first;
@@ -404,8 +393,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
         `[data-activity-chat-anchor="${CSS.escape(jump.anchor)}"]`);
       if (!target) return;
       completedJump.current = jump;
-      restoringRef.current = false;
-      afterRestore.current = undefined;
+      restore.current = null;
       target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
       target.focus({preventScroll: true});
       rememberPosition(scroller.scrollTop, false);
@@ -418,11 +406,10 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     const saved = positions.get(id);
     lastTopRef.current = scroller.scrollTop;
     followingRef.current = saved === undefined;
-    restoringRef.current = true;
+    restore.current = {};
     const view = scroller.ownerDocument.defaultView!;
     let focusingEarlier = false;
     let touch: Touch | undefined;
-    let queuedGesture = false;
     const clearButtonFocusScroll = () => { focusingEarlier = false; };
     const remember = () => {
       const {clientHeight, scrollTop} = scroller;
@@ -437,8 +424,8 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       const remaining = bottom - scrollTop;
       const movedTowardHistory = movement < 0 && !focusingEarlier && remaining >= 1;
       clearButtonFocusScroll();
-      if (restoringRef.current) {
-        if (movedTowardHistory && !queuedGesture) queueUp(-movement);
+      if (restore.current) {
+        if (movedTowardHistory && !restore.current.gesture) prepend(-movement);
         return;
       }
       const towardHistory = firstRef.current > 0 && movedTowardHistory && isNearHistoryEdge(scroller);
@@ -453,11 +440,11 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       !(event.target as Element).closest('.composer-area, dialog, .transcript-activity-preview');
     const requestUp = (pixels: number) => {
       clearButtonFocusScroll();
-      if (restoringRef.current) queuedGesture = true;
-      upwardInput(pixels);
+      if (restore.current) restore.current.gesture = true;
+      prepend(pixels);
     };
     const onWheel = (event: WheelEvent) => {
-      if (!firstRef.current && !restoringRef.current) return;
+      if (!firstRef.current && !restore.current) return;
       const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? scroller.clientHeight : 1;
       if (!event.ctrlKey && event.deltaY < 0 &&
           -event.deltaY >= Math.abs(event.deltaX) && overHistory(event)) requestUp(-event.deltaY * unit);
@@ -471,7 +458,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     scroller.addEventListener('pointerdown', clearButtonFocusScroll, passive);
     scroller.addEventListener('wheel', onWheel, passive);
     scroller.addEventListener('touchstart', event => {
-      touch = (firstRef.current || restoringRef.current) && event.touches.length === 1 && overHistory(event)
+      touch = (firstRef.current || restore.current) && event.touches.length === 1 && overHistory(event)
         ? event.touches[0] : undefined;
     }, passive);
     scroller.addEventListener('touchmove', event => {
@@ -484,21 +471,19 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     scroller.addEventListener('click', event => {
       if (!(event.target as Element).closest('.astryx-chat-layout-scroll-button button')) return;
       stopRestore();
-      restoringRef.current = false;
-      afterRestore.current = undefined;
+      restore.current = null;
       rememberPosition(scroller.scrollTop, true);
     }, {capture: true, signal});
     const stopRestore = afterScrollFrame(scroller, () => {
-      if (!restoringRef.current) return;
-      const requested = afterRestore.current;
-      afterRestore.current = undefined;
+      if (!restore.current) return;
+      const requested = restore.current.input;
       const up = typeof requested === 'number' ? requested : 0;
       const move = up || requested === 'home';
       if (saved || move) {
         const top = requested === 'home' ? 0 : (saved?.top ?? scroller.scrollHeight - scroller.clientHeight) - up;
         scroller.scrollTo({top, behavior: 'instant'});
       }
-      restoringRef.current = false;
+      restore.current = null;
       rememberPosition(scroller.scrollTop, !saved && (!move || isNearBottom(scroller)));
       if (typeof requested === 'string') prepend(requested);
       else if (requested === undefined) fillHistory();
@@ -507,10 +492,9 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     return () => {
       listeners.abort();
       stopRestore();
-      restoringRef.current = false;
-      afterRestore.current = undefined;
+      restore.current = null;
     };
-  }, [id, ready, positions, rememberPosition, prepend, upwardInput, queueUp, fillHistory]);
+  }, [id, ready, positions, rememberPosition, prepend, fillHistory]);
 
   const hasEarlier = first > 0;
   useEffect(() => {
@@ -524,14 +508,13 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
   }, [ready, hasEarlier, fillHistory]);
 
   useEffect(() => {
-    const previousAttachment = composerAttachedRef.current;
-    composerAttachedRef.current = {id, ready, hasComposer};
+    const reattached = awaitingComposer.current === id;
+    awaitingComposer.current = ready && !hasComposer ? id : null;
     const scroller = ref.current;
     if (!id || !ready || !hasComposer || !scroller) return;
     const composer = scroller.querySelector('.composer-area');
     if (!composer) return;
-    const reattached = previousAttachment?.id === id && previousAttachment.ready === true && !previousAttachment.hasComposer;
-    if (reattached && !restoringRef.current && followingRef.current && scroller.clientHeight) {
+    if (reattached && !restore.current && followingRef.current && scroller.clientHeight) {
       scroller.scrollTo({top: scroller.scrollHeight, behavior: 'instant'});
       rememberPosition(scroller.scrollTop, true);
     }
@@ -546,7 +529,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       viewportHeight.current = height;
       const growth = composerHeight - previousComposerHeight;
       previousComposerHeight = composerHeight;
-      if (!height || (!resized && growth <= 0) || restoringRef.current || !followingRef.current) return;
+      if (!height || (!resized && growth <= 0) || restore.current || !followingRef.current) return;
 
       const start = scroller.scrollTop;
       const bottom = scroller.scrollHeight - height;
@@ -556,7 +539,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       view.cancelAnimationFrame(frame);
       frame = view.requestAnimationFrame(() => {
         frame = view.requestAnimationFrame(() => {
-          if (restoringRef.current || !followingRef.current || scroller.scrollTop !== start) return;
+          if (restore.current || !followingRef.current || scroller.scrollTop !== start) return;
           if (scroller.scrollHeight - scroller.clientHeight !== bottom) return;
           scroller.scrollTo({top: bottom, behavior: 'instant'});
           rememberPosition(scroller.scrollTop, true);

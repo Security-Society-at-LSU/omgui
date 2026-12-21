@@ -78,8 +78,7 @@ function oneOf<T extends string>(value: string | undefined, options: readonly T[
   return options.find(option => option === value);
 }
 function weight(value: string | undefined) {
-  const n = number(value, 100, 900);
-  return n === undefined ? undefined : String(n);
+  return number(value, 100, 900)?.toString();
 }
 function family(value: string | undefined) {
   if (value && value.length <= 128 && !/[\u0000-\u001f\u007f]/.test(value)) return value;
@@ -101,6 +100,8 @@ function dataImageOrFont(asset: Asset) {
 function tokens(values: Values) {
   const out: Declarations = {};
   const put = (name: string, value: string | undefined) => { if (value !== undefined) out[name] = value; };
+  const putNumber = (key: string, min: number, max: number) =>
+    put(`--omgui-${cssKey(key)}`, number(values[key], min, max)?.toString());
   for (const [role, names] of Object.entries(colorTokens)) {
     const paint = hex(values[`color.${role}`]);
     for (const name of names) put(`--color-${name}`, paint);
@@ -113,16 +114,10 @@ function tokens(values: Values) {
     const px = length(values[`radius.${role}`]);
     for (const name of names) put(`--radius-${name}`, px);
   }
-  for (const name of ['muted', 'disabled', 'tint']) {
-    const n = number(values[`alpha.${name}`], 0, 1);
-    if (n !== undefined) put(`--omgui-alpha-${name}`, String(n));
-  }
+  for (const name of ['muted', 'disabled', 'tint']) putNumber(`alpha.${name}`, 0, 1);
   const layoutBounds: Record<string, [number, number]> = {'scrollbar.width': [2, 24]};
   for (const name of layouts) put(`--omgui-layout-${cssKey(name)}`, length(values[`layout.${name}`], ...(layoutBounds[name] ?? [0, 16384] as const)));
-  for (const name of ['height', 'prose', 'code', 'terminal']) {
-    const n = number(values[`line.${name}`], 0.8, 3);
-    if (n !== undefined) put(`--omgui-line-${name}`, String(n));
-  }
+  for (const name of ['height', 'prose', 'code', 'terminal']) putNumber(`line.${name}`, 0.8, 3);
   const scale = number(values['scale.space'], 0.5, 3) ?? 1;
   const spacing = spacingStops.map(([, role]) => role ? number(values[`space.${role}`], 0, 4096) ?? spacingDefaults[role] * scale : 0);
   if (spacing.some((n, i) => i && n !== spacingDefaults[spacingStops[i][1]])) {
@@ -167,10 +162,8 @@ function tokens(values: Values) {
   if (turns === 0) put('--omgui-motion-rotor', 'none');
   const band = number(values['motion.shimmer.band'], 0.5, 10);
   if (band !== undefined) put('--omgui-motion-band', `${band}ch`);
-  const stroke = number(values['icon.stroke'], 0.5, 4);
-  const iconScale = number(values['icon.scale'], 0.5, 2);
-  if (stroke !== undefined) put('--omgui-icon-stroke', String(stroke));
-  if (iconScale !== undefined) put('--omgui-icon-scale', String(iconScale));
+  putNumber('icon.stroke', 0.5, 4);
+  putNumber('icon.scale', 0.5, 2);
   return out;
 }
 
@@ -191,8 +184,7 @@ function gradient(angle: string | undefined, json: string | undefined) {
   } catch {  }
 }
 
-const alignments: Record<string, string> = {center: 'center', top: 'top', bottom: 'bottom', left: 'left', right: 'right',
-  'top-left': 'top left', 'top-right': 'top right', 'bottom-left': 'bottom left', 'bottom-right': 'bottom right'};
+const alignments = ['center', 'top', 'bottom', 'left', 'right', 'top-left', 'top-right', 'bottom-left', 'bottom-right'];
 const sizes: Record<string, string> = {cover: 'cover', contain: 'contain', fill: '100% 100%', tile: 'auto', center: 'auto'};
 
 function ground(values: Values, assets: ThemeSnapshot['assets'], out: Declarations) {
@@ -210,8 +202,7 @@ function ground(values: Values, assets: ThemeSnapshot['assets'], out: Declaratio
     out['--omgui-ground-image'] = imageUrl;
     const fit = values[key + 'fit'];
     out['--omgui-ground-size'] = Object.hasOwn(sizes, fit) ? sizes[fit] : 'cover';
-    const align = values[key + 'align'];
-    out['--omgui-ground-align'] = Object.hasOwn(alignments, align) ? alignments[align] : 'center';
+    out['--omgui-ground-align'] = oneOf(values[key + 'align'], alignments)?.replace('-', ' ') ?? 'center';
     if (fit === 'tile') out['--omgui-ground-repeat'] = 'repeat';
     out['--omgui-ground-opacity'] = String(number(values[key + 'opacity'], 0, 1) ?? 1);
   }

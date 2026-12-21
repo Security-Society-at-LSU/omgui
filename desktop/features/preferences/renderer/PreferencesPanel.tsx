@@ -3,9 +3,9 @@ import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {client} from './client';
 import {useSlots} from './slots';
 import {useDomainResource} from '../../../ui/useDomainResource';
-import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode, type RefObject} from 'react';
+import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader, PopupSettings} from '../../../ui/TileDialog';
+import {ActionDialog, PopupSettings} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
@@ -100,17 +100,20 @@ function Choice<T extends string>({value, label, options, includeMissing, onChan
   return label ? <label>{label}{control}</label> : control;
 }
 
-function submission(label: string, save: (() => void) | undefined, size: 'sm' | 'md' = 'md') {
-  return {
-    form: {
-      className: 'preferences-fields',
-      onSubmit(event: FormEvent<HTMLFormElement>) {
-        event.preventDefault();
-        save?.();
-      },
-    },
-    button: <Button type="submit" variant="primary" size={size} label={label} isDisabled={!save} />,
-  };
+function PreferenceForm({label, save, children, actions, status, size = 'md'}: {
+  label: string; save?: () => void; children: ReactNode; actions?: ReactNode; status?: ReactNode; size?: 'sm' | 'md';
+}) {
+  return <form className="preferences-fields" onSubmit={event => {
+    event.preventDefault();
+    save?.();
+  }}>
+    {children}
+    <Actions>
+      <Button type="submit" variant="primary" size={size} label={label} isDisabled={!save} />
+      {actions}
+    </Actions>
+    {status}
+  </form>;
 }
 
 function Actions({children}: {children: ReactNode}) {
@@ -174,8 +177,11 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
     return next === null ? 'Rule deleted.' : 'Rule saved.';
   });
 
-  const submit = submission('Save rule', canSave ? () => edit(text) : undefined);
-  return <form {...submit.form}>
+  return <PreferenceForm label="Save rule" save={canSave ? () => edit(text) : undefined} actions={<>
+    {document.revision && <Button label="Delete rule" isDisabled={busy || dirty} onClick={() => void edit(null)} />}
+    {dirty && <Button variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => setDraft(undefined)} />}
+    <Button variant="ghost" label="Back to rules" isDisabled={busy || dirty} onClick={onBack} />
+  </>}>
     <Text type="supporting" className="preferences-path">{scopeName[documentKey.scope]} · {path}</Text>
     <label>Rule Markdown
       <textarea autoFocus spellCheck={false} className="preferences-code" value={text} disabled={busy}
@@ -185,13 +191,7 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
         }} />
     </label>
     <Notice error={tooLarge ? 'Rule text must be at most 256 KiB.' : feedback.error} notice={feedback.notice} />
-    <Actions>
-      {submit.button}
-      {document.revision && <Button label="Delete rule" isDisabled={busy || dirty} onClick={() => void edit(null)} />}
-      {dirty && <Button variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => setDraft(undefined)} />}
-      <Button variant="ghost" label="Back to rules" isDisabled={busy || dirty} onClick={onBack} />
-    </Actions>
-  </form>;
+  </PreferenceForm>;
 }
 
 function OpenDocument({selection, project, onChanged, onBack}: {
@@ -221,21 +221,17 @@ function NewRule({project, onSelect, onBack}: {
   const [scope, setScope] = useState<DocumentKey['scope']>(project ? 'project' : 'global');
   useDraftGuard(name.length > 0);
   const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name);
-  const submit = submission('Edit rule', valid ? () => {
+  const edit = valid ? () => {
     const filename = `${name}.md`;
     const prefix = scope === 'global' ? '~/.omp/agent/rules' : `${project?.label}/.omp/rules`;
     onSelect({key: {kind: 'rules', scope, name: filename}, path: `${prefix}/${filename}`, exists: false});
-  } : undefined);
-  return <form {...submit.form}>
+  } : undefined;
+  return <PreferenceForm label="Edit rule" save={edit} actions={<Button label="Cancel" variant="ghost" onClick={onBack} />}>
     <label>Rule name<input autoFocus autoComplete="off" value={name} maxLength={64}
       onChange={event => setName(event.currentTarget.value)} /></label>
     <Choice label="Scope" value={scope} onChange={setScope}
       options={project ? [['global', scopeName.global], ['project', scopeName.project]] : [['global', scopeName.global]]} />
-    <Actions>
-      {submit.button}
-      <Button label="Cancel" variant="ghost" onClick={onBack} />
-    </Actions>
-  </form>;
+  </PreferenceForm>;
 }
 
 function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRulesContext}) {
@@ -318,7 +314,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
     setDraft(custom && value ? newRoleDraft(value.target) : undefined);
     clear();
   }
-  const submit = submission('Save model role', canSave ? () => run(async () => {
+  const save = canSave ? () => run(async () => {
     const after = {candidates: splitSelectors(draft.candidates), fallbacks: splitSelectors(draft.fallbacks)};
     await client().preferencesEditModelRole({target: draft.target, role, before: draft.before, after});
     setValue(undefined);
@@ -326,7 +322,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
     setDraft(undefined);
     setCreating(false);
     return 'Model role saved.';
-  }) : undefined);
+  }) : undefined;
   const newRole = <Button size={inEditor ? 'sm' : 'md'} label={creating ? 'Cancel new role' : 'New role'}
     isDisabled={busy || !!(inEditor && !creating && draft)} onClick={() => select(creating ? 'default' : '', !creating)} />;
   if (inEditor && !settingsStamp && (!value || error)) return null;
@@ -335,7 +331,12 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
       <Heading level={2}>Model roles</Heading>
       {onOpenEditor && <Button label="Open OMP editor" size="sm" onClick={onOpenEditor} />}
     </HStack>}
-    {!value || error ? <LoadState error={error} reload={rolesFeed.refresh} /> : <form {...submit.form}>
+    {!value || error ? <LoadState error={error} reload={rolesFeed.refresh} /> :
+    <PreferenceForm label="Save model role" save={save} actions={<>
+      {!inEditor && newRole}
+      {(!inEditor || draft && !creating) && <Button variant="ghost" label={inEditor ? 'Discard role edits' : 'Refresh'}
+        isDisabled={busy} onClick={() => {setDraft(undefined); clear(); void rolesFeed.refresh();}} />}
+    </>}>
       {inEditor && <HStack hAlign="between" width="100%" gap={2} vAlign="center">
         <Heading level={3}>Model roles</Heading>
         {newRole}
@@ -358,13 +359,7 @@ export function ModelRoles({settingsStamp, inEditor, onOpenEditor}: ModelRolesPr
         {inEditor && <Text type="supporting">Separate selectors with commas. Clear a field to reset it.</Text>}
       </>}
       <Notice {...feedback} />
-      <Actions>
-        {submit.button}
-        {!inEditor && newRole}
-        {(!inEditor || draft && !creating) && <Button variant="ghost" label={inEditor ? 'Discard role edits' : 'Refresh'}
-          isDisabled={busy} onClick={() => {setDraft(undefined); clear(); void rolesFeed.refresh();}} />}
-      </Actions>
-    </form>}
+    </PreferenceForm>}
   </>;
 }
 
@@ -497,30 +492,22 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
 
   useDraftGuard(lengthPending, proceed => setLeaving(current => current ?? proceed));
 
-  useEffect(() => {
-    if (leaving && !lengthPending) {
-      setLeaving(null);
-      leaving();
-    }
+  useLayoutEffect(() => {
+    if (!leaving || lengthPending) return;
+    setLeaving(null);
+    leaving();
   }, [leaving, lengthPending]);
 
   if (!value) {
     return <div className="preferences-panel appearance-settings"><LoadState error={error} reload={reload} /></div>;
   }
   const lengthHint = `Enter a whole number from ${CHAT_LINE_LENGTH_MIN} to ${CHAT_LINE_LENGTH_MAX}, or leave it empty.`;
-  const finishLengthEdit = () => {
-    setLengthDraft(undefined);
-    if (leaving) {
-      setLeaving(null);
-      leaving();
-    }
-  };
+  const clearLengthDraft = () => setLengthDraft(undefined);
   const applyLength = (next: number | null) => void save({kind: 'chatLineLength', value: next}, {
-    onSaved: finishLengthEdit,
+    onSaved: clearLengthDraft,
     saved: next === null ? 'Chat line length reset to theme default.' : `Chat line length applied: ${next}.`,
   });
   const applyPending = !busy && lengthPending && validLength ? () => applyLength(lengthValue) : undefined;
-  const submit = submission('Apply line length', applyPending, 'sm');
   const continueEditing = () => {
     setLeaving(null);
     requestAnimationFrame(() => lengthRef.current?.focus());
@@ -561,7 +548,9 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
             }} /></Actions>
           {textSizeFeedback.content}
         </div>
-        <form {...submit.form}>
+        <PreferenceForm label="Apply line length" save={applyPending} size="sm" status={lengthFeedback.content}
+          actions={<Button size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
+            onClick={() => applyLength(null)} />}>
           <label>Chat line length<input ref={lengthRef} inputMode="numeric" value={length} placeholder="Theme default" readOnly={busy}
             onChange={event => setLengthDraft(event.currentTarget.value)} aria-invalid={!validLength}
             aria-describedby={`${lengthHelpId} ${lengthPendingId} ${lengthFeedback.descriptionId}`} /></label>
@@ -570,33 +559,21 @@ function AppearanceSettings({onAdvanced}: {onAdvanced?: () => void}) {
             role="status">{lengthPending ? (validLength
               ? 'Unapplied change. Select Apply line length to save it.'
               : `Not applied. ${lengthHint}`) : null}</p>
-          <Actions>
-            {submit.button}
-            <Button size="sm" variant="ghost" label="Reset line length" isDisabled={busy || lengthValue === null && savedLength === null}
-              onClick={() => applyLength(null)} />
-          </Actions>
-          {lengthFeedback.content}
-        </form>
+        </PreferenceForm>
       </div>
 
     </div>
-    {leaving && lengthPending && <Dialog aria-label="Apply chat line length?" isOpen purpose="form" width="min(90vw, 28rem)"
-      onOpenChange={open => { if (!open && !busy) continueEditing(); }}>
-      <VStack gap={3}>
-        <DialogHeader title="Apply chat line length?" />
-        <Text as="p">{validLength
-          ? `Chat line length has an unapplied change: ${lengthValue ?? 'theme default'}.`
-          : `Chat line length “${length}” isn’t valid. ${lengthHint}`}</Text>
-        <Text as="p" type="supporting">Discard keeps the saved line length. Other saved settings don’t change.</Text>
-        {lengthFeedback.error &&
-          <p className="preferences-error" role="alert">Couldn’t apply chat line length. {lengthFeedback.error}</p>}
-        <HStack gap={2} hAlign="end" wrap="wrap">
-          <Button label="Continue editing" variant="ghost" isDisabled={busy} onClick={continueEditing} />
-          <Button label="Discard" isDisabled={busy} onClick={finishLengthEdit} />
-          <Button label="Apply" variant="primary" isLoading={busy} isDisabled={!applyPending} onClick={applyPending} />
-        </HStack>
-      </VStack>
-    </Dialog>}
+    {leaving && lengthPending && <ActionDialog title="Apply chat line length?" purpose="form" width="min(90vw, 28rem)"
+      onCancel={continueEditing} cancel={{label: 'Continue editing'}}
+      extraAction={<Button label="Discard" isDisabled={busy} onClick={clearLengthDraft} />}
+      confirm={{label: 'Apply', variant: 'primary', isLoading: busy, isDisabled: !applyPending, onClick: applyPending}}>
+      <Text as="p">{validLength
+        ? `Chat line length has an unapplied change: ${lengthValue ?? 'theme default'}.`
+        : `Chat line length “${length}” isn’t valid. ${lengthHint}`}</Text>
+      <Text as="p" type="supporting">Discard keeps the saved line length. Other saved settings don’t change.</Text>
+      {lengthFeedback.error &&
+        <p className="preferences-error" role="alert">Couldn’t apply chat line length. {lengthFeedback.error}</p>}
+    </ActionDialog>}
   </div>;
 }
 
@@ -658,16 +635,24 @@ function SettingGroup({title, children}: {title: string; children: ReactNode}) {
   </VStack>;
 }
 
-function SettingRow({label, help, helpId, children}: {
-  label: ReactNode; help: string; helpId?: string; children: ReactNode;
+function SettingRow({title, label, help, children, native, feedback}: {
+  title: string; label: string; help: string; native?: boolean; feedback?: SaveFeedback;
+  children: ReactNode | ((labelId: string, helpId: string) => ReactNode);
 }) {
-  return <VStack className="preferences-setting-row">
-    <VStack gap={1} className="preferences-setting-copy">
-      {label}
-      <Text as="p" id={helpId} type="supporting">{help}</Text>
+  const id = useId();
+  const helpId = useId();
+  return <SettingGroup title={title}>
+    <VStack className="preferences-setting-row">
+      <VStack gap={1} className="preferences-setting-copy">
+        {native ? <label htmlFor={id}>{label}</label> : <Text as="p" id={id} type="label">{label}</Text>}
+        <Text as="p" id={helpId} type="supporting">{help}</Text>
+      </VStack>
+      {typeof children === 'function'
+        ? <VStack className="preferences-setting-control">{children(id, helpId)}</VStack>
+        : children}
     </VStack>
-    {children}
-  </VStack>;
+    {feedback && <Notice {...feedback} />}
+  </SettingGroup>;
 }
 
 function InteropControls({value, busy, save}: {
@@ -675,15 +660,14 @@ function InteropControls({value, busy, save}: {
 }) {
   const [draft, setDraft] = useState<Partial<InteropLimits>>({});
   const limits = {...value.interopLimits, ...draft};
-  const depth = parseInteropLimit(limits.depth);
-  const children = parseInteropLimit(limits.children);
-  const live = parseInteropLimit(limits.live);
-  const invalid = depth === null || children === null || live === null;
-  const changed = depth !== value.interopLimits.depth || children !== value.interopLimits.children || live !== value.interopLimits.live;
+  const parsed = {...limits};
+  for (const [key] of interopLimitFields) parsed[key] = parseInteropLimit(limits[key]) ?? '';
+  const invalid = interopLimitFields.some(([key]) => !parsed[key]);
+  const changed = interopLimitFields.some(([key]) => parsed[key] !== value.interopLimits[key]);
   const disabled = busy || !value.interopEnabled;
-  const submit = submission('Save limits', !disabled && changed && !invalid
-    ? () => save({kind: 'interopLimits', value: {depth, children, live}}, {onSaved: () => setDraft({})})
-    : undefined, 'sm');
+  const saveLimits = !disabled && changed && !invalid
+    ? () => save({kind: 'interopLimits', value: parsed}, {onSaved: () => setDraft({})})
+    : undefined;
   const appRules = value.harnesses.filter(harness => harness.appRules !== null);
   return <>
     <SettingGroup title="Delegation">
@@ -702,18 +686,17 @@ function InteropControls({value, busy, save}: {
       <Text as="p" type="supporting">
         Zero blocks new delegations.
       </Text>
-      <form {...submit.form}>
+      <PreferenceForm label="Save limits" save={saveLimits} size="sm">
         {interopLimitFields.map(([field, label]) => (
           <label key={field}>{label}<input inputMode="numeric" value={limits[field]} disabled={disabled}
-            aria-invalid={parseInteropLimit(limits[field]) === null}
+            aria-invalid={!parsed[field]}
             onChange={event => {
               const text = event.currentTarget.value;
               setDraft(current => ({...current, [field]: text}));
             }} /></label>
         ))}
         {invalid && <Text as="p" type="supporting">Each limit must be a non-negative whole number in range.</Text>}
-        <Actions>{submit.button}</Actions>
-      </form>
+      </PreferenceForm>
     </SettingGroup>
     <SettingGroup title="App rules">
       <Text as="p" type="supporting">Let the app provide rules to harnesses without native rules integration.</Text>
@@ -754,22 +737,15 @@ function FastRefreshSettings({busy}: {busy: boolean}) {
   const refresh = client().fastRefresh;
   const {busy: switching, feedback, run} = useFormAction();
   if (!refresh) return null;
-  return <SettingGroup title="Developer">
-    <SettingRow label={<Text as="p" type="label">Fast Refresh is {refresh.enabled ? 'on' : 'off'}</Text>}
-      help={refresh.enabled ? 'Reloads UI edits on save.' : 'Reload UI edits until quit.'}>
-      <Button size="sm" label={refresh.enabled ? 'Disable Fast Refresh' : 'Enable Fast Refresh'}
-        isDisabled={busy} isLoading={switching} onClick={() => void run(() => refresh.toggle())} />
-    </SettingRow>
-    <Notice {...feedback} />
-  </SettingGroup>;
+  return <SettingRow title="Developer" label={`Fast Refresh is ${refresh.enabled ? 'on' : 'off'}`} feedback={feedback}
+    help={refresh.enabled ? 'Reloads UI edits on save.' : 'Reload UI edits until quit.'}>
+    <Button size="sm" label={refresh.enabled ? 'Disable Fast Refresh' : 'Enable Fast Refresh'}
+      isDisabled={busy} isLoading={switching} onClick={() => void run(() => refresh.toggle())} />
+  </SettingRow>;
 }
 
 function GeneralOrInteropSettings({tab}: {tab: 'General' | 'Interop'}) {
   const {value, error, reload, busy, feedback, save} = useSettingsEditor();
-  const defaultHarnessId = useId();
-  const defaultHarnessHelpId = useId();
-  const busyModeLabelId = useId();
-  const busyModeHelpId = useId();
   if (!value) return <LoadState error={error} reload={reload} />;
 
   return <>
@@ -777,30 +753,22 @@ function GeneralOrInteropSettings({tab}: {tab: 'General' | 'Interop'}) {
     <VStack gap={3} width="100%" className="preferences-groups" aria-busy={busy}>
       {tab === 'General' ? <>
         {client().host === 'desktop' && <WindowSettings />}
-        <SettingGroup title="Sessions">
-          <SettingRow label={<label htmlFor={defaultHarnessId}>Default harness</label>} help="For new chats." helpId={defaultHarnessHelpId}>
-            <VStack className="preferences-setting-control">
-              <Choice includeMissing id={defaultHarnessId} aria-describedby={defaultHarnessHelpId} value={value.defaultHarness} disabled={busy}
-                options={value.harnesses.map(h => [h.id, h.label])}
-                onChange={next => void save({kind: 'defaultHarness', value: next})} />
-            </VStack>
-          </SettingRow>
-        </SettingGroup>
-        <SettingGroup title="Composer">
-          <SettingRow label={<Text as="p" id={busyModeLabelId} type="label">Messages while busy</Text>} helpId={busyModeHelpId}
-            help="Queue waits for the next turn. Steer joins the current turn. Ctrl+Enter switches once.">
-            <VStack className="preferences-setting-control">
-              <SegmentedControl label="Messages while busy" aria-labelledby={busyModeLabelId}
-                aria-describedby={busyModeHelpId} value={value.busyMessageMode} size="sm" isDisabled={busy}
-                onChange={mode => {
-                  if (mode === 'queue' || mode === 'steer') void save({kind: 'busyMessageMode', value: mode});
-                }}>
-                <SegmentedControlItem value="queue" label="Queue" />
-                <SegmentedControlItem value="steer" label="Steer" />
-              </SegmentedControl>
-            </VStack>
-          </SettingRow>
-        </SettingGroup>
+        <SettingRow title="Sessions" native label="Default harness" help="For new chats.">
+          {(id, helpId) => <Choice includeMissing id={id} aria-describedby={helpId} value={value.defaultHarness} disabled={busy}
+            options={value.harnesses.map(h => [h.id, h.label])}
+            onChange={next => void save({kind: 'defaultHarness', value: next})} />}
+        </SettingRow>
+        <SettingRow title="Composer" label="Messages while busy"
+          help="Queue waits for the next turn. Steer joins the current turn. Ctrl+Enter switches once.">
+          {(id, helpId) => <SegmentedControl label="Messages while busy" aria-labelledby={id}
+            aria-describedby={helpId} value={value.busyMessageMode} size="sm" isDisabled={busy}
+            onChange={mode => {
+              if (mode === 'queue' || mode === 'steer') void save({kind: 'busyMessageMode', value: mode});
+            }}>
+            <SegmentedControlItem value="queue" label="Queue" />
+            <SegmentedControlItem value="steer" label="Steer" />
+          </SegmentedControl>}
+        </SettingRow>
         <FastRefreshSettings busy={busy} />
       </> : <InteropControls value={value} busy={busy} save={save} />}
     </VStack>
@@ -956,15 +924,18 @@ export function PreferencesPanel({page, initialConfig, initialSettings = 'Genera
           </section>
         </>}
     </ActiveDraft.Provider>
-    {discard && <Dialog isOpen aria-label="Discard configuration changes?" purpose="form" onOpenChange={open => {if (!open) setDiscard(null);}}>
-      <VStack gap={3}>
-        <DialogHeader title="Discard configuration changes?" />
-        <Text as="p">You have unsaved changes in {config}.</Text>
-        <HStack gap={2} hAlign="end">
-          <Button label="Continue editing" onClick={() => setDiscard(null)} />
-          <Button label="Discard" variant="destructive" onClick={() => {activeDraft.current = null; setDiscard(null); discard();}} />
-        </HStack>
-      </VStack>
-    </Dialog>}
+    {discard && <ActionDialog title="Discard configuration changes?" purpose="form"
+      onCancel={() => setDiscard(null)} cancel={{label: 'Continue editing', variant: 'secondary'}}
+      confirm={{
+        label: 'Discard',
+        variant: 'destructive',
+        onClick: () => {
+          activeDraft.current = null;
+          setDiscard(null);
+          discard();
+        },
+      }}>
+      <Text as="p">You have unsaved changes in {config}.</Text>
+    </ActionDialog>}
   </VStack>;
 }

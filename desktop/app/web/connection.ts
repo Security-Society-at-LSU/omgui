@@ -181,11 +181,9 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
       if (run !== generation) return;
       if (state === 'approved') listen();
       else if (state === 'pending') {
-        if (connection.get().code === undefined) void pair();
-        else {
-          update({phase: 'pending'});
-          listen();
-        }
+        if (connection.get().code === undefined) return void pair();
+        update({phase: 'pending'});
+        listen();
       } else if (state === 'unknown') {
         failures = 0;
         update({phase: connection.get().workspace ? 'revoked' : 'unpaired', code: undefined, workspace: false});

@@ -103,16 +103,17 @@ function useFeed<T extends {revision: string}>(id: string, feeds: Map<string, Ja
   return {state, act: session.act, refresh: session.refresh, setDetail: session.setDetail};
 }
 
-export function useJamActions(act: (action: JamAction) => Promise<void>, onError?: () => Promise<void>) {
-  const inFlight = useRef<Set<string>>(null);
-  const [pending, setPending] = useState<Set<string>>(() => new Set());
+export function useJamActions<T extends JamAction>(act: (action: T) => Promise<void>, onError?: () => Promise<void>) {
+  type Pending = Map<string | T, T>;
+  const inFlight = useRef<Pending>(null);
+  const [pending, setPending] = useState<Pending>(() => new Map());
   const [error, setError] = useState<string>();
 
-  async function run(key: string, action: JamAction, after?: () => void) {
-    const active = inFlight.current ??= new Set<string>();
+  async function run(action: T, key: string | T = action, after?: () => void) {
+    const active = inFlight.current ??= new Map<string | T, T>();
     if (active.has(key)) return;
-    active.add(key);
-    setPending(new Set(active));
+    active.set(key, action);
+    setPending(new Map(active));
     setError(undefined);
     try {
       await act(action);
@@ -122,7 +123,7 @@ export function useJamActions(act: (action: JamAction) => Promise<void>, onError
       if (onError) await onError();
     } finally {
       active.delete(key);
-      setPending(new Set(active));
+      setPending(new Map(active));
     }
   }
 

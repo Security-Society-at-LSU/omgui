@@ -8,6 +8,7 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import type {AccountLoginPrompt, AccountLoginState, AccountProviderEntry} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
+import {useFormAction} from '../../../ui/useFormAction';
 import {
   AccountsStore, groupProviders, providerKeyId, providerPresentation,
   removalActionLabel, reviewingSignOut, signInActionLabel, type AccountFlow,
@@ -22,27 +23,19 @@ function loginError(message?: string) {
 
 function LoginPrompt({prompt, sessionId}: {prompt: AccountLoginPrompt; sessionId: string}) {
   const [draft, setDraft] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string>();
-  const canSubmit = !submitting && draft.trim().length > 0;
+  const {busy, feedback: {error}, run} = useFormAction(errorMessage);
+  const canSubmit = !busy && draft.trim().length > 0;
 
-  async function submit() {
-    if (!canSubmit) return;
-    setSubmitting(true);
-    setError(undefined);
-    try {
+  function submit() {
+    if (canSubmit) void run(async () => {
       await client().accountsLoginInput(sessionId, draft);
       setDraft('');
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setSubmitting(false);
-    }
+    });
   }
 
   return <form onSubmit={event => {
     event.preventDefault();
-    void submit();
+    submit();
   }}>
     <VStack gap={1}>
       <Text type="label">{prompt.message}</Text>
@@ -50,7 +43,7 @@ function LoginPrompt({prompt, sessionId}: {prompt: AccountLoginPrompt; sessionId
       <HStack gap={2} align="center" wrap="wrap">
         <StackItem size="fill">
           <TextInput label={prompt.message} isLabelHidden placeholder={prompt.placeholder ?? ''} width="100%"
-            value={draft} isDisabled={submitting} onChange={setDraft} onEnter={() => void submit()} />
+            value={draft} isDisabled={busy} onChange={setDraft} onEnter={submit} />
         </StackItem>
         <Button type="submit" label="Submit" size="sm" variant="primary" isDisabled={!canSubmit} />
       </HStack>

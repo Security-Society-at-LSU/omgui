@@ -23,6 +23,7 @@ import {
   runningJobCount,
   tailLines,
   toneClassName,
+  usePanelActions,
   usePanelNavigationGuard,
   useSessionActivity,
 } from './sessionActivityModel';
@@ -58,15 +59,12 @@ function useActivityPanel({sessionId, shown}: PanelProps, view: 'agents' | 'jobs
   const {current: {snapshot, error}, refresh} = useSessionActivity(sessionId, shown, view);
   const expanded = useExpandedNodes();
   const showAll = useExpandedNodes();
-  const [busy, setBusy] = useState<Partial<Record<number, NodeAction>>>({});
-  const [actionError, setActionError] = useState<string>();
+  const {pending: busy, error: actionError, run: runAction} = usePanelActions<Record<number, NodeAction>>();
   const canNavigate = usePanelNavigationGuard();
 
-  async function run(nodeId: number, kind: NodeAction, onDetach?: (id: string) => void) {
+  function run(nodeId: number, kind: NodeAction, onDetach?: (id: string) => void) {
     if (!sessionId) return;
-    setActionError(undefined);
-    setBusy(prev => ({...prev, [nodeId]: kind}));
-    try {
+    return runAction(nodeId, kind, async () => {
       if (kind === 'stop') {
         await client().sessionJobStop(sessionId, nodeId);
       } else {
@@ -74,15 +72,7 @@ function useActivityPanel({sessionId, shown}: PanelProps, view: 'agents' | 'jobs
         if (id && canNavigate.current) onDetach?.(id);
       }
       refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setBusy(prev => {
-        const next = {...prev};
-        delete next[nodeId];
-        return next;
-      });
-    }
+    });
   }
 
   return {
@@ -327,19 +317,16 @@ function AgentCard({
   const busy = Boolean(action);
   const summary = formatAgentSummary(agent);
 
+  function actionButton(label: string, onClick: () => void) {
+    return <Button size="sm" label={label} isDisabled={busy} onClick={onClick} />;
+  }
+
   return (
     <VStack as="article" gap={2} padding={2} className="agent-row" data-wait-blocked={agent.waitingOn ? 'true' : undefined}>
       <ItemHeader item={agent} panel={panel} />
       {summary && <Text type="supporting" className="activity-summary-line">{summary}</Text>}
       <HStack gap={1} wrap="wrap" vAlign="center" className="agent-actions">
-        {agent.canOpenSession && childSessionId && (
-          <Button
-            size="sm"
-            label="Open"
-            isDisabled={busy}
-            onClick={() => onSelectSession(childSessionId)}
-          />
-        )}
+        {agent.canOpenSession && childSessionId && actionButton('Open', () => onSelectSession(childSessionId))}
         <Button
           size="sm"
           variant="ghost"
@@ -349,14 +336,7 @@ function AgentCard({
           aria-expanded={previewOpen}
           onClick={() => previews.toggle(nodeId)}
         />
-        {agent.hasTranscript && (
-          <Button
-            size="sm"
-            label="Transcript"
-            isDisabled={busy}
-            onClick={() => openTranscript(agent)}
-          />
-        )}
+        {agent.hasTranscript && actionButton('Transcript', () => openTranscript(agent))}
         {agent.details && agent.details.sections.length > 0 && (
           <Button
             size="sm"
@@ -366,9 +346,9 @@ function AgentCard({
             onClick={() => details.toggle(nodeId)}
           />
         )}
-        {agent.canDetach && (
-          <Button size="sm" label={action === 'detach' ? 'Detaching…' : 'Detach'}
-            isDisabled={busy} onClick={() => void panel.run(nodeId, 'detach', onSelectSession)} />
+        {agent.canDetach && actionButton(
+          action === 'detach' ? 'Detaching…' : 'Detach',
+          () => void panel.run(nodeId, 'detach', onSelectSession),
         )}
         <StopButton item={agent} panel={panel} />
       </HStack>
@@ -419,8 +399,8 @@ function LiveAgentsContent(props: LiveAgentsProps) {
   const {MessageContent} = useSlots();
   const panel = useActivityPanel(props, 'agents');
   const {snapshot, refresh} = panel;
-  const [presence, setPresence] = useState<AgentPresence>('live');
-  const pickedPresenceRef = useRef(false);
+  const [selectedPresence, setPresence] = useState<AgentPresence>();
+  const presence = selectedPresence ?? 'live';
   const previews = useExpandedNodes();
   const details = useExpandedNodes();
   const [refreshVersion, setRefreshVersion] = useState(0);
@@ -447,11 +427,10 @@ function LiveAgentsContent(props: LiveAgentsProps) {
   }
 
   useEffect(() => {
-    if (snapshot && !pickedPresenceRef.current) {
-      pickedPresenceRef.current = true;
-      setPresence(chooseInitialAgentPresence(snapshot.agents));
+    if (snapshot && !selectedPresence) {
+      setPresence(previous => previous ?? chooseInitialAgentPresence(snapshot.agents));
     }
-  }, [snapshot]);
+  }, [snapshot, selectedPresence]);
 
   const agents = snapshot?.agents ?? [];
   const counts = agentCountsByPresence(agents);
@@ -461,7 +440,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
   return (
     <section className="activity-tile agents-tile" aria-label="Agents">
       <header className="agents-toolbar">
-        <TileTabs label="Agent presence" value={presence} onChange={next => { pickedPresenceRef.current = true; setPresence(next); }} options={[
+        <TileTabs label="Agent presence" value={presence} onChange={setPresence} options={[
           {value: 'live', label: `Live (${counts.live})`}, {value: 'idle', label: `Idle (${counts.idle})`},
           {value: 'asleep', label: `Asleep (${counts.asleep})`},
         ]} />

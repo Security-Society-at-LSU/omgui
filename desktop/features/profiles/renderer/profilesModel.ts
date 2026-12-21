@@ -10,16 +10,6 @@ export function placedButtons(bars: readonly ProfileBar[], buttons: readonly Pro
   const byId = new Map(buttons.map(button => [button.id, button]));
   const placed = bars.filter(bar => bar.place === place);
   if (place === 'composer') placed.sort((a, b) => Number(b.id === PINNED_COMPOSER_BAR) - Number(a.id === PINNED_COMPOSER_BAR));
-  const seen = new Set<string>();
-  const result: ProfileButton[] = [];
-  for (const bar of placed) {
-    for (const id of bar.buttons) {
-      const button = byId.get(id);
-      if (button && !seen.has(id)) {
-        seen.add(id);
-        result.push(button);
-      }
-    }
-  }
-  return result;
+  const ids = new Set(placed.flatMap(bar => bar.buttons));
+  return Array.from(ids, id => byId.get(id)).filter(button => button !== undefined);
 }

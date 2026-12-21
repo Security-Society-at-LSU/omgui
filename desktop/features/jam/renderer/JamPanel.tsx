@@ -24,7 +24,7 @@ function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; 
   const {run: submit, pending, error} = useJamActions(act);
   function apply(kind: RunCommand) {
     setConfirm(undefined);
-    void submit('control', {kind, run: run.id});
+    void submit({kind, run: run.id}, 'control');
   }
   function button(kind: RunCommand, ask = false) {
     return <Button size="sm" label={commands[kind]} isDisabled={pending.size > 0}
@@ -50,10 +50,10 @@ function RunControls({run, hasLiveRun, act}: {run: JamRun; hasLiveRun: boolean; 
 function IncidentCallout({run, incident, act}: {run: string; incident: JamIncident; act: (action: JamAction) => Promise<void>}) {
   const {run: submit, pending, error} = useJamActions(act);
   function apply(option: string) {
-    if (option === 'Cancel run') return void submit('incident', {kind: 'cancel', run});
+    if (option === 'Cancel run') return void submit({kind: 'cancel', run}, 'incident');
     const action = option === 'Retry' ? 'retry' : option === 'Fail node' ? 'fail' : 'skip';
     const resolution = {kind: 'resolve', run, incident: incident.id, action} as const;
-    void submit('incident', action === 'skip' ? {...resolution, outcome: option.slice('Skip as '.length)} : resolution);
+    void submit(action === 'skip' ? {...resolution, outcome: option.slice('Skip as '.length)} : resolution, 'incident');
   }
 
   return <Banner status="error" container="section" role="alert" title={`Jam node ${incident.path} is on hold`}

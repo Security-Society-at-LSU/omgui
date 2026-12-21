@@ -48,11 +48,20 @@ export function ResourceStatus({error, reload, loading}: {error?: string; reload
   return loading ? <Text as="p" role="status">Loading…</Text> : null;
 }
 
+export function useModelSuggestions(models?: {selector: string}[], roles?: ModelCatalog['roles']) {
+  const id = useId();
+  const suggestions = useMemo(() => <datalist id={id}>
+    {roles?.map(({role}) => <option key={`@${role}`} value={`@${role}`} />)}
+    {models?.map(({selector}) => <option key={selector} value={selector} />)}
+  </datalist>, [id, models, roles]);
+  return {id, suggestions};
+}
+
 export function ModelSelectors({value, placeholder, onChange}: {
   value: string; placeholder: string; onChange: (event: ChangeEvent<HTMLInputElement>) => void;
 }) {
-  const id = useId();
   const [catalog, setCatalog] = useState<ModelCatalog>();
+  const {id, suggestions} = useModelSuggestions(catalog?.models, catalog?.roles);
   const requested = useRef(false);
   const openOnArrival = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
@@ -62,10 +71,6 @@ export function ModelSelectors({value, placeholder, onChange}: {
       input.showPicker();
     }
   }, [catalog]);
-  const suggestions = useMemo(() => <datalist id={id}>
-    {catalog?.roles.map(({role}) => <option key={`@${role}`} value={`@${role}`} />)}
-    {catalog?.models.map(({selector}) => <option key={selector} value={selector} />)}
-  </datalist>, [catalog, id]);
   return <>
     <label>Model selectors<input value={value} list={id} placeholder={placeholder}
       onFocus={() => {

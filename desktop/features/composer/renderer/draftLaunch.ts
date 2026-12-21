@@ -67,7 +67,7 @@ export function draftLaunchReadiness({harness, harnesses, loadFailed, starting, 
   return {cliReady, ready: false, block};
 }
 
-interface HarnessProbeUpdate {
+export interface HarnessProbeUpdate {
   harnesses: HarnessChoice[] | null;
   harnessCheck?: DraftHarnessCheck;
 }

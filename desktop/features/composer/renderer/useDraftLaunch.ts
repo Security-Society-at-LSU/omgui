@@ -1,10 +1,10 @@
 import {client} from './client';
 import type {SessionLaunchChoices} from '../../sessions/shared/api';
 import {useCallback, useEffect, useMemo, useRef, useState, type RefObject} from 'react';
-import type {HarnessChoice, SessionRow} from '../../../app/shared/api';
+import type {SessionRow} from '../../../app/shared/api';
 import {
   applyHarnessProbe, draftHarness, draftLaunchReadiness, draftModelReady, recordDraftModelReady,
-  type DraftHarnessCheck, type DraftModelReady, type DraftScope,
+  type DraftModelReady, type DraftScope, type HarnessProbeUpdate,
 } from './draftLaunch';
 import type {DraftStore} from './draftStore';
 import {outgoingMessage} from './outgoing';
@@ -12,6 +12,13 @@ import {hasDraftContent} from './promptDraft';
 import {explain, type createSessionOperations} from './sessionOperations';
 
 type Choices = SessionLaunchChoices | undefined;
+
+function probeHarness(id: string) {
+  return client().harnesses(id === 'omp2' ? 'omp2' : undefined).then(
+    rows => ({rows, failure: undefined}),
+    error => ({rows: null, failure: error instanceof Error ? error.message : String(error)}),
+  );
+}
 
 export function useDraftLaunch({newProject, projectsRevision, historyLoading, drafts, operations, navigation,
   didSelectInitial, select, setCreated, focusEditor, invalidateHistory, projectRepaired, sessionLaunchChoices, clearSessionLaunchChoices}: {
@@ -32,21 +39,14 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
 }) {
   const {launch, send} = operations;
   const launching = useRef(false);
-  const [harnesses, setHarnesses] = useState<HarnessChoice[] | null>(null);
+  const [{harnesses, harnessCheck}, setCatalog] = useState<HarnessProbeUpdate>({harnesses: null});
   const [preferredHarness, setHarness] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
   const [harnessRequest, requestHarnesses] = useState(0);
   const harnessLoadRequest = useRef(-1);
   const harnessCheckRequest = useRef(0);
-  const [harnessCheck, setHarnessCheck] = useState<DraftHarnessCheck>();
   const [starting, setStarting] = useState(false);
   const harness = draftHarness(harnesses, preferredHarness);
-  const harnessRef = useRef(harness);
-  harnessRef.current = harness;
-  const preferredHarnessRef = useRef(preferredHarness);
-  preferredHarnessRef.current = preferredHarness;
-  const harnessesRef = useRef(harnesses);
-  harnessesRef.current = harnesses;
   const draftScope = useMemo<DraftScope>(() => ({
     harness,
     project: newProject ?? null,
@@ -65,65 +65,36 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
   const readinessRef = useRef(readiness);
   readinessRef.current = readiness;
 
-  useEffect(() => {
-    const reload = () => {
-      harnessCheckRequest.current++;
-      setHarnessCheck(undefined);
-      setHarness('');
-      requestHarnesses(value => value + 1);
-    };
-    return client().onHarnessesChanged(reload);
+  const retryHarnesses = useCallback(() => {
+    harnessCheckRequest.current++;
+    setCatalog(({harnesses}) => ({harnesses}));
+    requestHarnesses(request => request + 1);
   }, []);
+  useEffect(() => client().onHarnessesChanged(() => {
+    setHarness('');
+    retryHarnesses();
+  }), [retryHarnesses]);
 
   useEffect(() => {
     if (historyLoading || harnessLoadRequest.current === harnessRequest) return;
     harnessLoadRequest.current = harnessRequest;
     harnessCheckRequest.current++;
-    const probe = (preferredHarnessRef.current || harnessRef.current) === 'omp2' ? 'omp2' : undefined;
-    setHarnessCheck(probe ? {id: probe, status: 'checking'} : undefined);
-    setHarnesses(null);
+    const probe = (preferredHarness || harness) === 'omp2' ? 'omp2' : undefined;
+    setCatalog({harnesses: null, harnessCheck: probe ? {id: probe, status: 'checking'} : undefined});
     setLoadFailed(false);
-    const probeRequest = probe ? client().harnesses(probe).then(
-      rows => ({rows}),
-      error => ({error: error instanceof Error ? error.message : String(error)}),
-    ) : Promise.resolve(undefined);
+    const probeRequest = probe && probeHarness(probe);
     Promise.all([client().harnesses(), probeRequest]).then(([available, probed]) => {
       if (harnessLoadRequest.current !== harnessRequest) return;
-      if (!probe || !probed) {
-        setHarnesses(available);
-        setHarnessCheck(undefined);
-        return;
-      }
-      if ('error' in probed) {
-        setHarnesses(available);
-        setHarnessCheck({id: probe, status: 'failed', message: probed.error});
-        return;
-      }
-      const update = applyHarnessProbe(available, probe, probed.rows);
-      setHarnesses(update.harnesses);
-      setHarnessCheck(update.harnessCheck);
+      setCatalog(probe && probed
+        ? applyHarnessProbe(available, probe, probed.rows, probed.failure)
+        : {harnesses: available});
     }, () => {
       if (harnessLoadRequest.current !== harnessRequest) return;
-      setHarnesses(null);
-      setHarnessCheck(undefined);
+      setCatalog({harnesses: null});
       setLoadFailed(true);
     });
-  }, [historyLoading, harnessRequest]);
+  }, [historyLoading, harnessRequest, preferredHarness, harness]);
 
-  const probeHarness = useCallback((choice: string) => {
-    const request = ++harnessCheckRequest.current;
-    setHarnessCheck({id: choice, status: 'checking'});
-    client().harnesses(choice === 'omp2' ? 'omp2' : undefined).then(rows => {
-      if (request !== harnessCheckRequest.current) return;
-      const update = applyHarnessProbe(harnessesRef.current, choice, rows);
-      harnessesRef.current = update.harnesses;
-      setHarnesses(update.harnesses);
-      setHarnessCheck(update.harnessCheck);
-    }, error => {
-      if (request !== harnessCheckRequest.current) return;
-      setHarnessCheck({id: choice, status: 'failed', message: error instanceof Error ? error.message : String(error)});
-    });
-  }, []);
   const chooseHarness = useCallback((choice: string) => {
     didSelectInitial.current = true;
     setHarness(choice);
@@ -131,18 +102,18 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, dr
     if (row?.deferred !== true) {
       if (harnessCheck && harnessCheck.id !== choice) {
         harnessCheckRequest.current++;
-        setHarnessCheck(undefined);
+        setCatalog(({harnesses}) => ({harnesses}));
       }
       return;
     }
     if (harnessCheck?.id === choice && harnessCheck.status === 'checking') return;
-    probeHarness(choice);
-  }, [harnesses, harnessCheck, probeHarness]);
-  const retryHarnesses = useCallback(() => {
-    harnessCheckRequest.current++;
-    setHarnessCheck(undefined);
-    requestHarnesses(request => request + 1);
-  }, []);
+    const request = ++harnessCheckRequest.current;
+    setCatalog(({harnesses}) => ({harnesses, harnessCheck: {id: choice, status: 'checking'}}));
+    probeHarness(choice).then(({rows, failure}) => {
+      if (request !== harnessCheckRequest.current) return;
+      setCatalog(({harnesses}) => applyHarnessProbe(harnesses, choice, rows, failure));
+    });
+  }, [harnesses, harnessCheck, didSelectInitial]);
 
   const start = useCallback(async (sendDraft: boolean) => {
     if (launching.current) return;

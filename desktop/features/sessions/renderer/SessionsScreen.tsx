@@ -1,4 +1,5 @@
 import {client} from './client';
+import {useFormAction} from '../../../ui/useFormAction';
 import {useMemo, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
@@ -29,9 +30,7 @@ interface SessionsScreenProps {
   onRefresh: () => void;
 }
 
-type TransferNotice = {message: string; error?: boolean};
-
-export function transferFailure(operation: 'import' | 'export', error: unknown): TransferNotice {
+export function transferFailure(operation: 'import' | 'export', error: unknown) {
   return {message: `Can't ${operation}: ${errorMessage(error)}`, error: true};
 }
 
@@ -52,33 +51,22 @@ export function SessionsScreen({
   const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions);
   const [action, setAction] = useState<SessionAction>();
   const [exportTargetId, setExportTargetId] = useState<string | null>(null);
-  const [transfer, setTransfer] = useState<'import' | SessionExportFormat | null>(null);
-  const [notice, setNotice] = useState<TransferNotice>();
+  const {busy: transferBusy, feedback, run} = useFormAction(errorMessage);
+  const transfer = transferBusy ? feedback.field : undefined;
+  const notice = feedback.error !== undefined
+    ? transferFailure(feedback.field === 'import' ? 'import' : 'export', feedback.error)
+    : {message: feedback.notice, error: false};
   const exportTarget = useMemo(() => resolveExportTarget(rows, activeSessionId, exportTargetId),
     [activeSessionId, exportTargetId, rows]);
-  const transferBusy = transfer !== null;
 
-  async function handleTransfer(target?: {id: string; format: SessionExportFormat}) {
-    if (transferBusy) return;
-    if (target) setExportTargetId(target.id);
-    setTransfer(target?.format ?? 'import');
-    setNotice(undefined);
-    try {
-      if (target) {
-        const result = await client().exportSession(target.id, target.format);
-        if (result) setNotice({message: `Exported to ${result.path}`});
-        return;
-      }
+  function importSession() {
+    return run(async () => {
       const result = await client().importSession();
       if (!result) return;
-      setNotice({message: `Imported session ${result.id}.`});
       onRefresh();
       onSelectSession(result.id);
-    } catch (error) {
-      setNotice(transferFailure(target ? 'export' : 'import', error));
-    } finally {
-      setTransfer(null);
-    }
+      return `Imported session ${result.id}.`;
+    }, 'import');
   }
 
   function exportButton(row: SessionRow, format: SessionExportFormat, placement: 'row' | 'card') {
@@ -86,7 +74,11 @@ export function SessionsScreen({
     const label = format === 'native' ? 'Export native file…' : 'Export XML (debug)…';
     return <Button label={inCard ? label : 'Export…'} size="sm" variant={inCard ? 'secondary' : 'ghost'}
       isLoading={inCard && transfer === format} isDisabled={transferBusy || (format === 'native' && !canExportNativeSession(row))}
-      onClick={() => void handleTransfer({id: row.id, format})} />;
+      onClick={() => void run(async () => {
+        setExportTargetId(row.id);
+        const result = await client().exportSession(row.id, format);
+        if (result) return `Exported to ${result.path}`;
+      }, format)} />;
   }
 
   return (
@@ -94,7 +86,7 @@ export function SessionsScreen({
       <ListHeader title="Sessions" count={rows.length} onRefresh={onRefresh}>
         <Button label="New session" size="sm" onClick={onNewSession} />
         <Button label="Import native session…" size="sm" variant="primary"
-          isLoading={transfer === 'import'} isDisabled={transferBusy} onClick={() => void handleTransfer()} />
+          isLoading={transfer === 'import'} isDisabled={transferBusy} onClick={importSession} />
       </ListHeader>
 
       <Card>
@@ -121,7 +113,7 @@ export function SessionsScreen({
               Open a session or choose Export on a row below to export it.
             </Text>
           )}
-          {notice && <ListNotice error={notice.error}>{notice.message}</ListNotice>}
+          {notice.message && <ListNotice error={notice.error}>{notice.message}</ListNotice>}
         </VStack>
       </Card>
 

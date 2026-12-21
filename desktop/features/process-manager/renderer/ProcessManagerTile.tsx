@@ -4,7 +4,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
@@ -520,36 +520,18 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
       )}
 
       {stopConfirm && (
-        <Dialog
-          aria-label="Stop this workload?"
-          isOpen
-          purpose="required"
-          width="min(90vw, 27rem)"
-          onOpenChange={open => {
-            if (!open && !stopping) setStopConfirm(null);
+        <ActionDialog title="Stop this workload?" purpose="required" width="min(90vw, 27rem)" onCancel={() => setStopConfirm(null)}
+          confirm={{
+            label: 'Force Stop',
+            variant: 'destructive',
+            isLoading: stopping,
+            onClick: () => void runControl(stopConfirm),
           }}>
-          <VStack gap={3}>
-            <DialogHeader title="Stop this workload?" />
-            <Text as="p" wordBreak="break-word">
-              Force stopping {stopConfirm.label} (group #{stopConfirm.groupId}) ends all processes in this group.
-              Unsaved work or session state may be lost.
-            </Text>
-            <HStack gap={2} hAlign="end" wrap="wrap">
-              <Button
-                label="Cancel"
-                variant="ghost"
-                isDisabled={stopping}
-                onClick={() => setStopConfirm(null)}
-              />
-              <Button
-                label="Force Stop"
-                variant="destructive"
-                isLoading={stopping}
-                onClick={() => void runControl(stopConfirm)}
-              />
-            </HStack>
-          </VStack>
-        </Dialog>
+          <Text as="p" wordBreak="break-word">
+            Force stopping {stopConfirm.label} (group #{stopConfirm.groupId}) ends all processes in this group.
+            Unsaved work or session state may be lost.
+          </Text>
+        </ActionDialog>
       )}
     </VStack>
   );

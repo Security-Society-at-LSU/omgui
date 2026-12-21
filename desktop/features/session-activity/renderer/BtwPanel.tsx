@@ -14,9 +14,9 @@ import {
   isBtwBusy,
   isBtwRecordRunning,
   upsertBtwRecord,
+  usePanelActions,
   useSessionSnapshot,
 } from './sessionActivityModel';
-import {errorMessage} from '../../../app/shared/errorMessage';
 import './sessionActivity.css';
 
 const loadBtw = (id: string) => client().sessionBtw(id);
@@ -57,9 +57,7 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
   const {current: {snapshot, error}, refresh, updateSnapshot} =
     useSessionSnapshot(sessionId, shown, loadBtw, 'selected', pollBtw);
   const [drafts, setDrafts] = useState(() => new Map<string | null, string>());
-  const [askingTarget, setAskingTarget] = useState<string | null>();
-  const [cancellingId, setCancellingId] = useState<string>();
-  const [actionError, setActionError] = useState<string>();
+  const {pending, error: actionError, run} = usePanelActions<{ask: string | null; cancel: string}>();
   const asking = useRef(false);
 
   function setDraft(id: string | null, value: string) {
@@ -74,36 +72,25 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
   async function askQuestion(prompt: string, recordId: string | null) {
     if (!sessionId || asking.current || isBtwBusy(snapshot) || !canAskBtw(snapshot, prompt)) return;
     asking.current = true;
-    setActionError(undefined);
-    setAskingTarget(recordId);
-    try {
+    await run('ask', recordId, async () => {
       const record = await client().sessionBtwAsk(sessionId, prompt.trim(), recordId);
       setDraft(recordId, '');
       updateSnapshot(previous => {
         const records = upsertBtwRecord(previous.records, record);
         return {...previous, records, running: records.some(isBtwRecordRunning)};
       });
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
+    }).finally(() => {
       asking.current = false;
-      setAskingTarget(undefined);
-    }
+    });
   }
 
-  const cancelRecord = async (record: BtwRecord) => {
+  function cancelRecord(record: BtwRecord) {
     if (!sessionId) return;
-    setActionError(undefined);
-    setCancellingId(record.id);
-    try {
+    return run('cancel', record.id, async () => {
       await client().sessionBtwCancel(sessionId, record.id);
       refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setCancellingId(undefined);
-    }
-  };
+    });
+  }
 
   if (!sessionId) {
     return (
@@ -120,13 +107,13 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
   }
 
   const ready = snapshot?.available && snapshot.bound;
-  const busy = askingTarget !== undefined || isBtwBusy(snapshot);
+  const busy = pending.ask !== undefined || isBtwBusy(snapshot);
   const records = snapshot?.records ?? [];
 
   function renderComposer(record?: BtwRecord) {
     const id = record?.id ?? null;
     const prompt = drafts.get(id) ?? '';
-    const sending = askingTarget === id;
+    const sending = pending.ask === id;
     const submit = () => void askQuestion(prompt, id);
     return (
       <HStack gap={2} vAlign="center" className="btw-compose">
@@ -168,7 +155,7 @@ function SideQuestionsContent({sessionId, shown, onFindSession}: SideQuestionsPr
         <VStack gap={2} className="activity-list btw-history">
           {records.map(record => {
             const running = isBtwRecordRunning(record);
-            const cancelling = cancellingId === record.id;
+            const cancelling = pending.cancel === record.id;
             return (
               <article key={record.id} className="btw-thread">
                 <HStack gap={2} vAlign="center" hAlign="between">

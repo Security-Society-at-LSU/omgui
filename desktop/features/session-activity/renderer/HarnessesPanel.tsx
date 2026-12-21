@@ -6,31 +6,23 @@ import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {HarnessesOverview} from '../shared/api';
-import {errorMessage} from '../../../app/shared/errorMessage';
-import {harnessStatusPresentation, toneClassName} from './sessionActivityModel';
+import {harnessStatusPresentation, toneClassName, usePanelActions} from './sessionActivityModel';
 import './sessionActivity.css';
 
 export function HarnessesPanel({shown}: {shown: boolean}) {
   const [overview, setOverview] = useState<HarnessesOverview>();
-  const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<string>();
-  const [error, setError] = useState<string>();
+  const {pending: {loading, busyId}, error, run} = usePanelActions<{loading: boolean; busyId: string}>();
 
-  const update = useCallback(async (request: () => Promise<HarnessesOverview>, id?: string) => {
-    if (id === undefined) setLoading(true);
-    else setBusyId(id);
-    setError(undefined);
-    try {
+  const recheck = useCallback(() => run('loading', true, async () => {
+    setOverview(await client().harnessesOverview());
+  }), [run]);
+
+  function update(request: () => Promise<HarnessesOverview>, id: string) {
+    return run('busyId', id, async () => {
       setOverview(await request());
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      if (id === undefined) setLoading(false);
-      else setBusyId(undefined);
-    }
-  }, []);
+    });
+  }
 
-  const recheck = useCallback(() => update(() => client().harnessesOverview()), [update]);
   useEffect(() => {
     if (shown) void recheck();
   }, [shown, recheck]);
@@ -58,7 +50,7 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
           {overview.harnesses.map(harness => {
             const {id, label, version, isDefault, detail, executable, recoveryHint} = harness;
             const status = harnessStatusPresentation(harness.status);
-            const busy = busyId === id || loading;
+            const busy = busyId === id || Boolean(loading);
             return (
               <Card
                 key={id}

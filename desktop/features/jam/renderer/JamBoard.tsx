@@ -269,13 +269,13 @@ export function JamBoard({snapshot, act}: Props) {
   function toggle(post: Post) {
     if (open === post.id) { setOpen(undefined); return; }
     setOpen(post.id);
-    if (post.unread) void run(`read:${post.id}`, {kind: 'read', ids: readIds(post)});
+    if (post.unread) void run({kind: 'read', ids: readIds(post)}, `read:${post.id}`);
   }
 
   function markRead() {
     if (!channel || !data) return;
     const ids = data.posts.flatMap(post => post.unread ? readIds(post) : []);
-    if (ids.length) void run(`mark:${channel.name}`, {kind: 'read', ids});
+    if (ids.length) void run({kind: 'read', ids}, `mark:${channel.name}`);
   }
 
   function mention(label: string) {
@@ -347,11 +347,11 @@ export function JamBoard({snapshot, act}: Props) {
         </HStack>}
         <StackItem ref={feed} className="jam-board-scroll jam-board-feed" size="fill" isScrollable aria-label="Threads">
           {creating && <CreateChannel snapshot={snapshot} busy={pending.has('channel')} cancel={() => setCreating(false)}
-            create={(name, memberIds) => void run('channel', {kind: 'channel', name, members: memberIds}, () => { setCreating(false); choose(name); })} />}
+            create={(name, memberIds) => void run({kind: 'channel', name, members: memberIds}, 'channel', () => { setCreating(false); choose(name); })} />}
           {channel && (composing === channel.name ? <Composer key={channel.name} draft={draft} busy={pending.has(`post:${channel.name}`)}
             onChange={next => setDrafts(current => ({...current, [channel.name]: next}))}
             cancel={() => setComposing(undefined)}
-            send={() => void run(`post:${channel.name}`, {kind: 'post', channel: channel.name, ...draft}, () => {
+            send={() => void run({kind: 'post', channel: channel.name, ...draft}, `post:${channel.name}`, () => {
               setDrafts(current => { const next = {...current}; delete next[channel.name]; return next; });
               setComposing(current => current === channel.name ? undefined : current);
             })} /> : <Button className="jam-board-row jam-board-compose" label={`New post in ${channel.name}…`}
@@ -361,7 +361,7 @@ export function JamBoard({snapshot, act}: Props) {
             : `Nothing in ${channel.name} yet. Agents post here when they plan, get blocked or finish.`}</p>}
           {visible?.map(post => <Thread key={post.id} post={post} open={post.id === open} toggle={() => toggle(post)}
             reply={replies[post.id] ?? ''} editReply={body => setReplies(current => ({...current, [post.id]: body}))}
-            busy={pending.has(`reply:${post.id}`)} send={() => void run(`reply:${post.id}`, {kind: 'reply', post: post.id, body: replies[post.id]}, () => {
+            busy={pending.has(`reply:${post.id}`)} send={() => void run({kind: 'reply', post: post.id, body: replies[post.id]}, `reply:${post.id}`, () => {
               setReplies(current => { const next = {...current}; delete next[post.id]; return next; });
             })} />)}
         </StackItem>

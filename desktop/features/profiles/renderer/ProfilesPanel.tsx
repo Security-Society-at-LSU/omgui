@@ -4,7 +4,7 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
-import {Dialog, DialogHeader} from '../../../ui/TileDialog';
+import {ActionDialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
@@ -38,7 +38,6 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
   const deleting = editing?.kind === 'delete' && profile(editing.slug);
   const title = editing && (editing.kind !== 'delete' || deleting) && titles[editing.kind];
   const close = () => setEditing(undefined);
-  const onOpenChange = (open: boolean) => { if (!open && !busy) close(); };
 
   const switchTo = (slug: string) => void mutate(async () => {
     await switchProfile(slug);
@@ -157,20 +156,20 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
       )}
 
       {editing && title && (
-        <Dialog aria-label={title} isOpen width="min(90vw, 26rem)" onOpenChange={onOpenChange}>
-          <VStack gap={3}>
-            <DialogHeader title={title} onOpenChange={onOpenChange} />
-            {deleting ? <Text as="p">Delete profile {deleting.name}?</Text> :
-              <TextInput label="Profile name" value={editing.draft} hasAutoFocus isDisabled={busy}
-                onChange={draft => setEditing({...editing, draft})} onEnter={submit} />}
-            {error && <Text role="alert" className="preferences-error">{error}</Text>}
-            <HStack gap={2} hAlign="end">
-              <Button label="Cancel" size="sm" variant="ghost" isDisabled={busy} onClick={close} />
-              <Button label={deleting ? 'Delete' : 'Save'} size="sm" variant={deleting ? 'destructive' : 'primary'}
-                isLoading={busy} isDisabled={!deleting && !editing.draft.trim()} onClick={submit} />
-            </HStack>
-          </VStack>
-        </Dialog>
+        <ActionDialog title={title} width="min(90vw, 26rem)" onCancel={close} showClose
+          confirm={{
+            label: deleting ? 'Delete' : 'Save',
+            variant: deleting ? 'destructive' : 'primary',
+            size: 'sm',
+            isLoading: busy,
+            isDisabled: !deleting && !editing.draft.trim(),
+            onClick: submit,
+          }}>
+          {deleting ? <Text as="p">Delete profile {deleting.name}?</Text> :
+            <TextInput label="Profile name" value={editing.draft} hasAutoFocus isDisabled={busy}
+              onChange={draft => setEditing({...editing, draft})} onEnter={submit} />}
+          {error && <Text role="alert" className="preferences-error">{error}</Text>}
+        </ActionDialog>
       )}
     </VStack>
   );

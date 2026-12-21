@@ -1,7 +1,7 @@
 import {useFormAction} from './useFormAction';
 import {useEffect, useMemo, useState, type ReactNode} from 'react';
 import {errorMessage} from '../app/shared/errorMessage';
-import {Dialog, DialogHeader} from './TileDialog';
+import {ActionDialog} from './TileDialog';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -109,19 +109,17 @@ export function HistoryActionDialog(props: HistoryAction) {
     });
   }
 
-  return <Dialog aria-label={title} isOpen width="min(90vw, 27rem)" purpose={deleting ? 'info' : 'form'}
-    onOpenChange={open => { if (!open && !pending) onClose(); }}>
-    <VStack gap={3}>
-      <DialogHeader title={title} />
-      {props.kind === 'rename'
-        ? <TextInput label={props.label} value={name} onChange={setName} isReadOnly={pending} hasAutoFocus onEnter={submit} />
-        : deleting ? <Text as="p">{props.children}</Text> : props.children(pending)}
-      {error && <Text type="supporting" role="alert">{error}</Text>}
-      <HStack gap={2} hAlign="end">
-        <Button label="Cancel" variant="ghost" isDisabled={pending} onClick={onClose} />
-        <Button label={props.kind === 'move' ? props.confirm : title} isLoading={pending} isDisabled={!valid && !pending}
-          variant={deleting ? 'destructive' : 'primary'} onClick={submit} />
-      </HStack>
-    </VStack>
-  </Dialog>;
+  return <ActionDialog title={title} width="min(90vw, 27rem)" purpose={deleting ? 'info' : 'form'} onCancel={onClose}
+    confirm={{
+      label: props.kind === 'move' ? props.confirm : title,
+      variant: deleting ? 'destructive' : 'primary',
+      isLoading: pending,
+      isDisabled: !valid && !pending,
+      onClick: submit,
+    }}>
+    {props.kind === 'rename'
+      ? <TextInput label={props.label} value={name} onChange={setName} isReadOnly={pending} hasAutoFocus onEnter={submit} />
+      : deleting ? <Text as="p">{props.children}</Text> : props.children(pending)}
+    {error && <Text type="supporting" role="alert">{error}</Text>}
+  </ActionDialog>;
 }

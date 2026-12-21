@@ -9,7 +9,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../../sessions/shared/api';
-import {FolderIcon} from 'lucide-react';
+import {FolderIcon, GitBranch} from 'lucide-react';
 
 export const WebConnected = createContext(false);
 
@@ -68,19 +68,12 @@ export function MobileNav({id, title, actions, openProjects, find, children}: {
   </>;
 }
 
-function BranchIcon(props: React.SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" {...props}>
-    <circle cx="6" cy="18" r="3" /><circle cx="18" cy="6" r="3" />
-    <path d="M6 15V3m12 6c0 5-4 6-9 8" />
-  </svg>;
-}
-
 export function MobileChanges({session, project, branch}: {session: string; project: string; branch?: string}) {
   const {DiffPanel} = useSlots();
   const [open, setOpen] = useState(false);
   return <>
     <Button label="Project changes" className="mobile-branch" size="sm" variant="ghost" aria-haspopup="dialog" aria-expanded={open}
-      icon={<Icon icon={BranchIcon} size="sm" />} endContent={<Icon icon="chevronDown" size="xsm" />}
+      icon={<Icon icon={GitBranch} size="sm" strokeWidth={1.8} />} endContent={<Icon icon="chevronDown" size="xsm" />}
       onClick={() => setOpen(true)}>{branch || 'Changes'}</Button>
     {open && <BottomSheet label="Project changes" height="tall" isOpen onOpenChange={setOpen}>
       <SheetTitle title="Project changes" close={() => setOpen(false)} />
