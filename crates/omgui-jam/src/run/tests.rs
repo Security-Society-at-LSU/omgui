@@ -1241,7 +1241,7 @@ fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_ja
 
 #[test]
 fn legacy_record_without_metadata_can_finish_a_live_visit() {
-    let (mut run, _) = started_check(check_run());
+    let (run, _) = started_check(check_run());
     let mut json = run.legacy_record();
     omit(&mut json, &["config", "started", "ended", "paused", "cancelled_by", "failure", "activity",
         "clock", "initial_author", "terminal_failure"]);

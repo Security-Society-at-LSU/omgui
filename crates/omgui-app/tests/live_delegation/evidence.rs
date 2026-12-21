@@ -127,30 +127,6 @@ pub async fn cli_version(exe: &Path, harness: &Harness) -> Option<String> {
     Some(sanitize_version_line(line, harness))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_lines_must_match_the_cli_format() {
-        use super::super::cases::{ANTIGRAVITY, CLAUDE, CODEX, OMP, OPEN_CODE};
-        for (harness, line) in [
-            (OMP, "omp/19.5.0"), (CLAUDE, "2.1.346 (Claude Code)"), (CODEX, "codex-cli 0.177.3"),
-            (ANTIGRAVITY, "1.5.25"), (OPEN_CODE, "0.3.10"),
-        ] {
-            assert_eq!(sanitize_version_line(line, harness), line);
-        }
-        for (harness, line) in [
-            (CLAUDE, "/tmp/evil 1.2.3"), (ACP, "/tmp/evil 1.2.3"), (OMP, "no version here"),
-            (OMP, "2.1.346 (Claude Code)"), (CLAUDE, "codex-cli 0.177.3"), (CODEX, "omp/19.5.0"),
-            (ANTIGRAVITY, "user@example.com 1.2.3"), (CLAUDE, "1.2 (Claude Code)"),
-            (OPEN_CODE, "1.2.3 extra"), (OMP, "omp/19.5.0-rc1"),
-        ] {
-            assert_eq!(sanitize_version_line(line, harness), "unrecognized", "{harness:?} {line}");
-        }
-    }
-}
-
 pub async fn acp_version(exe: &Path) -> Option<String> {
     let mut child = tokio::process::Command::new(exe)
         .arg("acp")
@@ -224,4 +200,28 @@ fn markdown(rows: &[CaseEvidence]) -> String {
         ).unwrap();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_lines_must_match_the_cli_format() {
+        use super::super::cases::{ANTIGRAVITY, CLAUDE, CODEX, OMP, OPEN_CODE};
+        for (harness, line) in [
+            (OMP, "omp/19.5.0"), (CLAUDE, "2.1.346 (Claude Code)"), (CODEX, "codex-cli 0.177.3"),
+            (ANTIGRAVITY, "1.5.25"), (OPEN_CODE, "0.3.10"),
+        ] {
+            assert_eq!(sanitize_version_line(line, harness), line);
+        }
+        for (harness, line) in [
+            (CLAUDE, "/tmp/evil 1.2.3"), (ACP, "/tmp/evil 1.2.3"), (OMP, "no version here"),
+            (OMP, "2.1.346 (Claude Code)"), (CLAUDE, "codex-cli 0.177.3"), (CODEX, "omp/19.5.0"),
+            (ANTIGRAVITY, "user@example.com 1.2.3"), (CLAUDE, "1.2 (Claude Code)"),
+            (OPEN_CODE, "1.2.3 extra"), (OMP, "omp/19.5.0-rc1"),
+        ] {
+            assert_eq!(sanitize_version_line(line, harness), "unrecognized", "{harness:?} {line}");
+        }
+    }
 }

@@ -47,7 +47,7 @@ impl BrowserServer {
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let uri = SurfaceUri::new(SERVER_NAME, &format!("tab{id}"))?;
-        let log: Arc<_> = Arc::default();
+        let log = Arc::<Mutex<crate::feed::InputLog>>::default();
         let (page, capture) = match &self.shared {
             Some(instance) => instance.open_screencast(log.clone()).await?,
             None => platform::open_display_tab(&self.config, log.clone()).await?,
