@@ -12,7 +12,7 @@ fn accepts_uppercase_invocations_without_lowercasing_arguments() {
 use super::*;
 use omgui_ext_api::{SessionEvent, ToolContext};
 use std::{cell::RefCell, collections::VecDeque, path::{Path, PathBuf}};
-use crate::{board::Boards, run::{Run, RunStore}};
+use crate::{tests as source, board::Boards, run::{Run, RunStore}};
 
 mod jam_access;
 mod jam_actions;
@@ -124,7 +124,41 @@ pub(super) struct Fixture {
     pub(super) host: RefCell<TestHost>,
 }
 
+const ROOT: &str = "lead";
+
+fn chain() -> String {
+    [
+        source::agent("first", "First step.", &["ok"]),
+        source::agent("next", "Next step.", &["ok"]),
+        source::edge("first", "ok", "next"),
+    ].concat()
+}
+
+fn single(command: &str) -> String { source::program("gate", command, &["pass", "fail"]) }
+
 impl Fixture {
+    pub(super) fn temporary() -> (tempfile::TempDir, Self) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Self::new(dir.path());
+        (dir, app)
+    }
+
+    fn opened() -> (tempfile::TempDir, Self) {
+        let (dir, app) = Self::temporary();
+        app.open();
+        (dir, app)
+    }
+
+    fn runtime<T>(&self, f: impl FnOnce(&mut Runtime) -> T) -> T {
+        let mut jam = self.jam.borrow_mut();
+        let (services, state) = jam.active.as_mut().unwrap();
+        let mut host = self.host.borrow_mut();
+        let mut runtime = Runtime { host: RefCell::new(&mut *host), services, state };
+        let result = f(&mut runtime);
+        runtime.flush();
+        result
+    }
+
     fn initialized(dir: &Path) -> Self {
         std::fs::create_dir_all(dir).unwrap();
         let app = Self { jam: RefCell::default(), host: RefCell::new(TestHost {

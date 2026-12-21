@@ -2,22 +2,6 @@ use super::*;
 use crate::{USER, graph, run::{NodeState, RunStatus}, settings::JamOverrides};
 use std::fs;
 
-const ROOT: &str = "lead";
-const CHAIN: &str = r#"
-[[node]]
-id = 'first'
-prompt = 'First step.'
-outcomes = ['ok']
-[[node]]
-id = 'next'
-prompt = 'Next step.'
-outcomes = ['ok']
-[[edge]]
-from = 'first'
-on = 'ok'
-to = 'next'
-"#;
-
 fn file(path: PathBuf, text: &str) -> PathBuf {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, text).unwrap();
@@ -108,8 +92,7 @@ fn summary(app: &Fixture, expected: &str) -> String {
 
 #[test]
 fn incident_card_survives_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     start(&app, "incident", "[[node]]\nid='worker'\nprompt='Check the result.'\noutcomes=['pass']");
     let child = worker(&app, "worker");
     let id = app.latest().id;
@@ -138,8 +121,7 @@ fn incident_card_survives_restart() {
 
 #[test]
 fn invocation_starts_a_read_only_child_with_the_agent_and_board_prompt() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     file(dir.path().join(".omp/agents/planner.md"), "---\nname: planner\ndescription: Plans verification\nmodel: [test/planner, test/fallback]\nthinkingLevel: medium\n---\nDraft the verification checklist.");
     file(dir.path().join(".omp/jams/check.toml"), r#"
 args = { block = 'required' }
@@ -185,8 +167,7 @@ outcomes = ['ready', 'blocked']
 
 #[test]
 fn node_model_role_and_effort_override_agent_defaults() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     file(dir.path().join(".omp/agents/reviewer.md"), "---\nname: reviewer\ndescription: Checks work\nmodel: test/fallback\nthinkingLevel: low\n---\nReview the change.");
     app.host.borrow_mut().roles = Some(vec!["slow".into(), "local-check".into()]);
     start(&app, "check", r#"
@@ -220,8 +201,7 @@ fn invalid_graphs_report_the_source_line_without_starting_a_child() {
         ("[[edge]]\nfrom = 'a'\non = 'ok'\nto = 'a'\n", 5, "requires max_visits"),
         ("model = '@unknown-jam-role'\n", 5, "unknown model role @unknown-jam-role"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Fixture::new(dir.path());
+        let (dir, app) = Fixture::temporary();
         app.host.borrow_mut().roles = Some(vec!["slow".into()]);
         let graph = format!("[[node]]\nid = 'a'\nprompt = 'Start'\noutcomes = ['ok']\n{body}");
         let path = file(dir.path().join(".omp/jams/invalid.toml"), &graph);
@@ -238,30 +218,14 @@ fn invalid_graphs_report_the_source_line_without_starting_a_child() {
 #[test]
 fn outcome_edges_wait_for_the_turn_to_end_and_choose_only_one_branch() {
     for (outcome, branch, other) in [("ready", "build", "review"), ("blocked", "review", "build")] {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Fixture::new(dir.path());
-        file(dir.path().join("jams/branch.toml"), r#"
-[[node]]
-id = 'choose'
-prompt = 'Choose a route.'
-outcomes = ['ready', 'blocked']
-[[node]]
-id = 'build'
-prompt = 'Build it.'
-outcomes = ['complete']
-[[node]]
-id = 'review'
-prompt = 'Review the blockage.'
-outcomes = ['complete']
-[[edge]]
-from = 'choose'
-on = 'ready'
-to = 'build'
-[[edge]]
-from = 'choose'
-on = 'blocked'
-to = 'review'
-"#);
+        let (dir, app) = Fixture::temporary();
+        file(dir.path().join("jams/branch.toml"), &[
+            source::agent("choose", "Choose a route.", &["ready", "blocked"]),
+            source::agent("build", "Build it.", &["complete"]),
+            source::agent("review", "Review the blockage.", &["complete"]),
+            source::edge("choose", "ready", "build"),
+            source::edge("choose", "blocked", "review"),
+        ].concat());
         command(&app, ROOT, "branch");
         let choose = worker(&app, "choose");
         app.tool(&choose, "jam_done", json!({"outcome":outcome,"summary":"Selected a route","items":[]})).unwrap();
@@ -278,38 +242,16 @@ to = 'review'
 
 #[test]
 fn fanout_respects_concurrency_joins_and_loop_limits() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    start(&app, "work", r#"
-concurrency = 2
-[[node]]
-id = 'plan'
-prompt = 'Identify work items.'
-outcomes = ['ready']
-[[node]]
-id = 'watch'
-prompt = 'Watch the run.'
-outcomes = ['ok']
-[[node]]
-id = 'impl'
-for_each = 'plan.items'
-prompt = 'Implement {{item}}.'
-outcomes = ['done']
-[[node]]
-id = 'review'
-after = ['impl']
-prompt = 'Review all work.'
-outcomes = ['changes']
-[[edge]]
-from = 'plan'
-on = 'ready'
-to = 'impl'
-[[edge]]
-from = 'review'
-on = 'changes'
-to = 'impl'
-max_visits = 1
-"#);
+    let (_dir, app) = Fixture::temporary();
+    start(&app, "work", &[
+        "concurrency = 2\n".into(),
+        source::agent("plan", "Identify work items.", &["ready"]),
+        source::agent("watch", "Watch the run.", &["ok"]),
+        source::agent("impl", "Implement {{item}}.", &["done"]) + "for_each = 'plan.items'\n",
+        source::agent("review", "Review all work.", &["changes"]) + "after = ['impl']\n",
+        source::edge("plan", "ready", "impl"),
+        source::edge("review", "changes", "impl") + "max_visits = 1\n",
+    ].concat());
     let count = |prefix: &str| app.host.borrow().launches.iter().filter(|l| l["task"].as_str().unwrap().starts_with(prefix)).count();
     let plan = worker(&app, "plan");
     let watch = worker(&app, "watch");
@@ -340,8 +282,7 @@ max_visits = 1
 
 #[test]
 fn graph_instances_scope_channels_and_export_outcomes_and_outputs() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     file(dir.path().join("jams/child.toml"), r#"
 [interface]
 args = { block = 'required' }
@@ -405,24 +346,13 @@ to = 'integrate'
 
 #[test]
 fn long_loop_keeps_the_board_journal_small() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
-    let graph = format!("{CHAIN}{}", r#"
-[[node]]
-id = 'seed'
-prompt = 'Enter the loop.'
-outcomes = ['ok']
-[[edge]]
-from = 'seed'
-on = 'ok'
-to = 'first'
-[[edge]]
-from = 'next'
-on = 'ok'
-to = 'first'
-max_visits = 40
-"#);
+    let (dir, app) = Fixture::opened();
+    let graph = [
+        chain(),
+        source::agent("seed", "Enter the loop.", &["ok"]),
+        source::edge("seed", "ok", "first"),
+        source::edge("next", "ok", "first") + "max_visits = 40\n",
+    ].concat();
     let data = dir.path().join("extensions/jam");
     let journal = data.join("boards").join(ROOT).join("journal.loaj");
     let before = fs::metadata(&journal).unwrap().len();
@@ -462,12 +392,10 @@ fn legacy_board_runs_migrate_on_boot() {
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, app) = Fixture::opened();
     let data = dir.path().join("extensions/jam");
-    let app = Fixture::new(dir.path());
-    app.open();
     app.request(ExtensionCall::Deactivate {}).unwrap();
-    let loaded = graph::load_source_at(CHAIN, Path::new("migration.toml"), &graph::Roots::default(), Default::default()).unwrap();
+    let loaded = graph::load_source_at(&chain(), Path::new("migration.toml"), &graph::Roots::default(), Default::default()).unwrap();
     let mut legacy = Run::new("legacy-run", loaded, 1);
     legacy.start();
     legacy.started("first", "legacy-first", None, None);
@@ -525,8 +453,7 @@ fn legacy_board_runs_migrate_on_boot() {
 
 #[test]
 fn sessions_in_the_same_project_choose_independent_jam_defaults_and_keep_live_runs_after_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     let cwd = dir.path().join(".");
     app.host.borrow_mut().cwd = cwd.clone();
     let (alpha, beta) = ("alpha", "beta");
@@ -545,13 +472,7 @@ fn sessions_in_the_same_project_choose_independent_jam_defaults_and_keep_live_ru
     let catalog = |root| app.action(root, "jamLibrary", json!({"request":{"kind":"catalog"}}), true).unwrap();
     for (root, directory, label) in [(alpha, "alpha-jams", "alpha"), (beta, "project-jams", "project")] {
         let graph = graph::parse(Path::new("build.toml"), &source(label)).unwrap();
-        {
-            let mut jam = app.jam.borrow_mut();
-            let (services, state) = jam.active.as_mut().unwrap();
-            let mut host = app.host.borrow_mut();
-            let runtime = Runtime { host: RefCell::new(&mut *host), services, state };
-            runner::save_config(&runtime, root, "build", &graph, false).unwrap();
-        }
+        app.runtime(|runtime| runner::save_config(runtime, root, "build", &graph, false)).unwrap();
         let listed = catalog(root);
         let path = |name: &str| listed["configs"].as_array().unwrap().iter().find(|info| info["name"] == name).unwrap()["path"].clone();
         assert_eq!(path("build"), json!(cwd.join(directory).join("build.toml")));
@@ -589,9 +510,8 @@ fn sessions_in_the_same_project_choose_independent_jam_defaults_and_keep_live_ru
 
 #[test]
 fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    start(&app, "background", CHAIN);
+    let (_dir, app) = Fixture::temporary();
+    start(&app, "background", &chain());
     let first = worker(&app, "first");
     app.event(ROOT, EventKind::Closed);
     assert!(app.host.borrow().closed.is_empty(), "closing the lead does not stop workers");
@@ -608,8 +528,7 @@ fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
 #[cfg(unix)]
 #[test]
 fn run_again_keeps_saved_folder_graph_args_and_bundled_outputs() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     app.boards().create(ROOT, "lead", "full").unwrap();
     let folder = dir.path().join(".omp/jams/repeat");
     let source = file(folder.join("repeat.jam"), r#"

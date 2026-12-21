@@ -1,8 +1,6 @@
 use super::*;
 use crate::{graph::NodeKind, run::{NodeState, Source}};
 
-const ROOT: &str = "lead";
-
 struct Access {
     app: Fixture,
     dir: tempfile::TempDir,
@@ -10,8 +8,7 @@ struct Access {
 
 impl Access {
     fn new(mode: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Fixture::new(dir.path());
+        let (dir, app) = Fixture::temporary();
         app.boards().create(ROOT, "lead", mode).unwrap();
         Self { app, dir }
     }
@@ -162,28 +159,13 @@ fn retained_worker_restart_keeps_original_bundle_role() {
         ("a", "test/a", "high", "Bundle A instructions.", "Review bundle A."),
         ("b", "test/b", "low", "Bundle B instructions.", "Review bundle B."),
     ] {
-        let source = format!(r#"
-[interface]
-outcomes = ['ok']
-[[node]]
-id = 'prepare'
-prompt = 'Prepare the review.'
-outcomes = ['ready']
-[[node]]
-id = 'review'
-agent = 'test-folder-scope-reviewer'
-prompt = '{prompt}'
-outcomes = ['ok']
-[[edge]]
-from = 'prepare'
-on = 'ready'
-to = 'review'
-[[edge]]
-from = 'review'
-on = 'ok'
-to = 'review'
-max_visits = 1
-"#);
+        let source = [
+            "[interface]\noutcomes = ['ok']\n".into(),
+            source::agent("prepare", "Prepare the review.", &["ready"]),
+            source::agent("review", prompt, &["ok"]) + "agent = 'test-folder-scope-reviewer'\n",
+            source::edge("prepare", "ready", "review"),
+            source::edge("review", "ok", "review") + "max_visits = 1\n",
+        ].concat();
         let dir = format!("jams/{bundle}");
         test.project_file(&format!("{dir}/{bundle}.jam"), &source);
         bundle_agent(&test, &dir, model, effort, body);

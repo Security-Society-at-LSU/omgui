@@ -4,8 +4,7 @@ use super::*;
 fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     use crate::{USER, board::AutoState, graph::{Roots, load_source}, run::{Action, Run}};
 
-    let directory = tempfile::tempdir().unwrap();
-    let app = Fixture::new(directory.path());
+    let (directory, app) = Fixture::temporary();
     let root = app.open();
     let boards = app.boards();
     let runs = app.runs();
@@ -24,26 +23,12 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
 
     let global = directory.path().join("jams");
     std::fs::create_dir(&global).unwrap();
-    std::fs::write(global.join("checks.toml"), r#"
-[interface]
-outcomes = ["clear"]
-
-[[node]]
-id = "inspect"
-prompt = "Inspect the draft"
-outcomes = ["ready"]
-
-[[node]]
-id = "report"
-description = "Record the inspection result"
-prompt = "Report your findings"
-outcomes = ["clear"]
-
-[[edge]]
-from = "inspect"
-on = "ready"
-to = "report"
-"#).unwrap();
+    std::fs::write(global.join("checks.toml"), [
+        "[interface]\noutcomes = ['clear']\n".into(),
+        source::agent("inspect", "Inspect the draft", &["ready"]),
+        source::agent("report", "Report your findings", &["clear"]) + "description = 'Record the inspection result'\n",
+        source::edge("inspect", "ready", "report"),
+    ].concat()).unwrap();
     let loaded = load_source(r#"
 args = { release = "required" }
 
@@ -105,25 +90,12 @@ max_visits = 2
     boards.index_run(&root, &run.id, "Release review", run.status.as_str()).unwrap();
     runs.save_layout(&root, &run.id, r#"{"review":[17.5,-25],"checks/report":[100,200]}"#).unwrap();
 
-    let loaded = load_source(r#"
-[[node]]
-id = "ship"
-prompt = "Ship the draft"
-outcomes = ["released"]
-
-[[node]]
-id = "notify"
-description = "Notify release recipients"
-for_each = "ship.items"
-run = ["printf", "%s", "{{item}}"]
-outcomes = ["sent"]
-
-[[node]]
-id = "verify"
-after = ["notify"]
-run = ["printf", "%s", "Verified"]
-outcomes = ["released"]
-"#, &Roots::default(), Default::default()).unwrap();
+    let loaded = load_source(&[
+        source::agent("ship", "Ship the draft", &["released"]),
+        source::program("notify", "['printf', '%s', '{{item}}']", &["sent"])
+            + "description = 'Notify release recipients'\nfor_each = 'ship.items'\n",
+        source::program("verify", "['printf', '%s', 'Verified']", &["released"]) + "after = ['notify']\n",
+    ].concat(), &Roots::default(), Default::default()).unwrap();
     let mut finished = Run::new("finished-run", loaded, 1);
     finished.set_clock(2000);
     finished.start();
@@ -325,8 +297,7 @@ outcomes = ["released"]
 fn jam_snapshot_updates_after_run_only_save_and_defaults_to_the_newest_without_a_live_run() {
     use crate::{USER, graph::{Roots, load_source}, run::{Control, Run}};
 
-    let directory = tempfile::tempdir().unwrap();
-    let app = Fixture::new(directory.path());
+    let (_dir, app) = Fixture::temporary();
     let root = app.open();
     let boards = app.boards();
     let runs = app.runs();

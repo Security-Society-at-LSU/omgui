@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests as source;
 
 const NODE: &str = "[[node]]\nid = 'a'\nprompt = 'run'\noutcomes = ['ok']\n";
 const INSTANCE: &str = "[[node]]\nid = 'instance'\ngraph = 'child'\n";
@@ -31,6 +32,13 @@ impl Jams {
 fn location(errors: Vec<LoadError>, file: &Path, line: usize, message: &str) {
     assert!(errors.iter().any(|error| error.file == file && error.line == line && error.message.contains(message)),
         "expected {}:{line}: {message}, got {errors:?}", file.display());
+}
+
+fn root_error(text: &str, child: Option<&str>, line: usize, message: &str) {
+    let jams = Jams::new();
+    if let Some(child) = child { jams.put("child", child); }
+    let file = jams.put("root", text);
+    location(jams.load("root").unwrap_err(), &file, line, message);
 }
 
 fn parse_error(text: &str, line: usize, message: &str) {
@@ -98,9 +106,7 @@ fn unknown_edge_outcome() {
 
 #[test]
 fn unknown_agent() {
-    let jams = Jams::new();
-    let file = jams.put("root", &format!("{NODE}agent = 'ghost'\n"));
-    location(jams.load("root").unwrap_err(), &file, 5, "unknown agent \"ghost\"");
+    root_error(&format!("{NODE}agent = 'ghost'\n"), None, 5, "unknown agent \"ghost\"");
 }
 
 #[test]
@@ -202,56 +208,37 @@ fn duplicate_node_id() {
 
 #[test]
 fn root_required_arg() {
-    let jams = Jams::new();
-    let file = jams.put("root", &format!("# root\nargs = {{ x = 'required' }}\n{NODE}"));
-    location(jams.load("root").unwrap_err(), &file, 2, "required argument \"x\"");
+    root_error(&format!("# root\nargs = {{ x = 'required' }}\n{NODE}"), None, 2, "required argument \"x\"");
 }
 
 #[test]
 fn interface_required_arg_at_root() {
-    let jams = Jams::new();
-    let file = jams.put("root", CHILD);
-    location(jams.load("root").unwrap_err(), &file, 2, "required argument \"x\"");
+    root_error(CHILD, None, 2, "required argument \"x\"");
 }
 
 #[test]
 fn instance_required_arg() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("{INSTANCE}args = {{}}\n"));
-    location(jams.load("root").unwrap_err(), &file, 4, "required argument \"x\"");
+    root_error(&format!("{INSTANCE}args = {{}}\n"), Some(CHILD), 4, "required argument \"x\"");
 }
 
 #[test]
 fn instance_without_args_points_to_its_table() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("# comment\n\n{INSTANCE}"));
-    location(jams.load("root").unwrap_err(), &file, 3, "required argument \"x\"");
+    root_error(&format!("# comment\n\n{INSTANCE}"), Some(CHILD), 3, "required argument \"x\"");
 }
 
 #[test]
 fn instance_outcome_not_exported() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("{INSTANCE}args = {{ x = '123' }}\noutcomes = ['ghost']\n"));
-    location(jams.load("root").unwrap_err(), &file, 5, "outcome \"ghost\" is not");
+    root_error(&format!("{INSTANCE}args = {{ x = '123' }}\noutcomes = ['ghost']\n"), Some(CHILD), 5, "outcome \"ghost\" is not");
 }
 
 #[test]
 fn instance_edge_outcome_not_exported() {
-    let jams = Jams::new();
-    jams.put("child", CHILD);
-    let file = jams.put("root", &format!("{NODE}{INSTANCE}args = {{ x = '123' }}\n[[edge]]\nfrom = 'instance'\non = 'ghost'\nto = 'a'\n"));
-    location(jams.load("root").unwrap_err(), &file, 11, "edge outcome \"ghost\" is not");
+    root_error(&format!("{NODE}{INSTANCE}args = {{ x = '123' }}\n[[edge]]\nfrom = 'instance'\non = 'ghost'\nto = 'a'\n"), Some(CHILD), 11, "edge outcome \"ghost\" is not");
 }
 
 #[test]
 fn instance_requires_interface() {
-    let jams = Jams::new();
-    jams.put("child", NODE);
-    let file = jams.put("root", INSTANCE);
-    location(jams.load("root").unwrap_err(), &file, 3, "has no [interface]");
+    root_error(INSTANCE, Some(NODE), 3, "has no [interface]");
 }
 
 #[test]
@@ -302,9 +289,7 @@ fn depth_is_checked_even_when_child_was_already_loaded() {
 
 #[test]
 fn unknown_instance_graph() {
-    let jams = Jams::new();
-    let file = jams.put("root", INSTANCE);
-    location(jams.load("root").unwrap_err(), &file, 3, "unknown graph \"child\"");
+    root_error(INSTANCE, None, 3, "unknown graph \"child\"");
 }
 
 #[test]
@@ -444,30 +429,14 @@ fn source_diagnostics_point_at_session_lines() {
 
 #[test]
 fn layout_ranks_a_diamond_and_ignores_indirect_back_edge() {
-    let graph = parse(Path::new("diamond.toml"), &format!("{NODE}{}", r#"
-[[node]]
-id = "c"
-prompt = ""
-after = ["a"]
-[[node]]
-id = "b"
-prompt = ""
-[[node]]
-id = "d"
-prompt = ""
-outcomes = ["retry"]
-after = ["b", "c"]
-[[edge]]
-from = "d"
-on = "retry"
-to = "a"
-max_visits = 1
-[[edge]]
-from = "a"
-on = "ok"
-to = "b"
-max_visits = 1
-"#)).unwrap();
+    let graph = parse(Path::new("diamond.toml"), &[
+        NODE.into(),
+        source::agent("c", "", &[]) + "after = ['a']\n",
+        source::agent("b", "", &[]),
+        source::agent("d", "", &["retry"]) + "after = ['b', 'c']\n",
+        source::edge("d", "retry", "a") + "max_visits = 1\n",
+        source::edge("a", "ok", "b") + "max_visits = 1\n",
+    ].concat()).unwrap();
     assert_eq!(layout(&graph), BTreeMap::from([
         ("a".into(), (0., 0.)), ("c".into(), (1., 0.)), ("b".into(), (1., 1.)), ("d".into(), (2., 0.)),
     ]));

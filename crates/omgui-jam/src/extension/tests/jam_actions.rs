@@ -5,8 +5,7 @@ use std::fs;
 
 #[test]
 fn human_board_actions_follow_archived_lineage_and_check_visibility() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     let boards = app.boards();
     boards.create("lead", "lead", "ask").unwrap();
     boards.create("other", "lead", "ask").unwrap();
@@ -129,8 +128,7 @@ outcomes = ['pass']
 
 #[test]
 fn dragging_nodes_persists_only_the_target_runs_layout() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     let boards = app.boards();
     boards.create("lead", "lead", "ask").unwrap();
     let graph = crate::graph::load_source(
@@ -168,9 +166,7 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
 
 #[test]
 fn rerun_uses_the_saved_graph_and_rejects_a_second_live_instance() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     app.graph("[[node]]\nid='saved'\nprompt='record me'\noutcomes=['ok']");
     let run = app.latest().id;
     let rerun = || app.update("lead", JamAction::Rerun { run:run.clone() });

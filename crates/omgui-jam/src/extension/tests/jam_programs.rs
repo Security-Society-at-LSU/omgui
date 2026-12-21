@@ -1,7 +1,6 @@
 use super::*;
 use crate::run::{FaultKind, NodeState, RunStatus};
 
-fn single(command: &str) -> String { format!("[[node]]\nid='gate'\nrun={command}\noutcomes=['pass','fail']") }
 fn reviews(app: &Fixture) -> Value {
     let read = app.action("lead", "reviews", json!({}), false).unwrap();
     let text = read.as_str().unwrap();
@@ -15,9 +14,7 @@ fn review(app: &Fixture, read: &Value, allow: bool, gesture: bool) -> RpcResult 
 
 #[test]
 fn deny_does_not_run_and_approval_is_bound_to_one_invocation() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     app.graph(&single("['missing-test-executable']"));
     assert_eq!(app.latest().nodes[0].state, NodeState::Held);
     let read = reviews(&app);
@@ -32,8 +29,7 @@ fn deny_does_not_run_and_approval_is_bound_to_one_invocation() {
 #[cfg(unix)]
 #[test]
 fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     let cwd = dir.path().join("current");
     let first = dir.path().join("first");
     let second = dir.path().join("second");
@@ -64,9 +60,7 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
 
 #[test]
 fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     app.boards().set_permissions("lead","full").unwrap();
     app.graph(&single("['./missing-jam-program']"));
     app.boards().set_permissions("lead","ask").unwrap();
@@ -85,9 +79,7 @@ fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
 #[test]
 fn deferred_program_that_cannot_start_holds_its_run() {
     for missing_directory in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Fixture::new(dir.path());
-        app.open();
+        let (_dir, app) = Fixture::opened();
         app.boards().set_permissions("lead", "full").unwrap();
         app.graph(&single("['./missing-jam-program']"));
         assert_eq!(app.admit(false), "retry");
@@ -110,9 +102,7 @@ fn deferred_program_that_cannot_start_holds_its_run() {
 #[cfg(unix)]
 #[test]
 fn cancel_revokes_a_live_program_and_ignores_late_completion() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     app.boards().set_permissions("lead","full").unwrap();
     app.graph(&single("['/bin/sh','-c','sleep 100']"));
     app.admit(true);

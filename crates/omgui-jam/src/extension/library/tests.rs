@@ -13,8 +13,7 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Fixture::new(dir.path());
+        let (dir, app) = Fixture::temporary();
         let cwd = dir.path().join("project");
         fs::create_dir(&cwd).unwrap();
         app.host.borrow_mut().cwd = cwd;

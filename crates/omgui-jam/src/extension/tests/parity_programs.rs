@@ -5,8 +5,6 @@ use crate::{graph, run::{NodeState, ResolvedInvocation, RunStatus}};
 use omgui_ext_api::{Invocation, ProcessResult};
 use std::{os::unix::fs::PermissionsExt as _, process::{Command, Stdio}};
 
-const ROOT: &str = "lead";
-
 struct Programs {
     app: Fixture,
     directory: tempfile::TempDir,
@@ -14,9 +12,7 @@ struct Programs {
 
 impl Programs {
     fn new(mode: &str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let app = Fixture::new(directory.path());
-        app.open();
+        let (directory, app) = Fixture::opened();
         app.boards().set_permissions(ROOT, mode).unwrap();
         Self { app, directory }
     }
@@ -37,24 +33,15 @@ impl Programs {
         self.library(json!({"kind":"permissions", "mode":mode})).unwrap();
     }
 
-    fn runtime<T>(&self, f: impl FnOnce(&mut Runtime) -> T) -> T {
-        let mut jam = self.app.jam.borrow_mut();
-        let (services, state) = jam.active.as_mut().unwrap();
-        let mut host = self.app.host.borrow_mut();
-        let mut runtime = Runtime { host: RefCell::new(&mut *host), services, state };
-        let result = f(&mut runtime);
-        runtime.flush();
-        result
-    }
     fn apply_graph(&self, id: Option<&str>, source: &str, keys: Option<&[String]>) {
-        self.runtime(|app| {
+        self.app.runtime(|app| {
             let (_, effects) = runner::apply_graph(app, ROOT, id, source, false, keys).unwrap();
             app.launch(effects);
         });
     }
     fn apply(&self, source: &str) { self.apply_graph(None, source, None); }
     fn start(&self, name: &str, replace: bool) -> Result<(), String> {
-        self.runtime(|app| {
+        self.app.runtime(|app| {
             let effects = runner::start_config(app, ROOT, name, Default::default(), replace)?;
             app.launch(effects);
             Ok(())
@@ -103,8 +90,6 @@ impl Programs {
         assert!(self.record().nodes.iter().all(|n| n.state != NodeState::Running));
     }
 }
-
-fn single(command: &str) -> String { format!("[[node]]\nid = 'gate'\nrun = {command}\noutcomes = ['pass', 'fail']\n") }
 
 #[test]
 fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory() {
@@ -176,25 +161,13 @@ fn exit_and_last_stdout_json_choose_the_branch() {
         ("['sh', '-c', 'exit 1']", "fail", None),
         (r#"'''echo '{"outcome":"fail","summary":"from JSON","items":["one","two"]}'; echo; echo '{"outcome":"pass"}' >&2'''"#, "fail", Some("from JSON")),
     ] {
-        let mut source = single(command);
-        source.push_str(r#"
-[[node]]
-id = 'success'
-run = ['true']
-outcomes = ['good']
-[[node]]
-id = 'failure'
-run = ['true']
-outcomes = ['bad']
-[[edge]]
-from = 'gate'
-on = 'pass'
-to = 'success'
-[[edge]]
-from = 'gate'
-on = 'fail'
-to = 'failure'
-"#);
+        let source = [
+            single(command),
+            source::program("success", "['true']", &["good"]),
+            source::program("failure", "['true']", &["bad"]),
+            source::edge("gate", "pass", "success"),
+            source::edge("gate", "fail", "failure"),
+        ].concat();
         jam.apply(&source);
         jam.settle_programs();
         let run = jam.record();
@@ -273,16 +246,11 @@ fn tools_mode_holds_programs_and_full_access_releases_them_without_trusting_the_
 #[test]
 fn deny_fires_its_edge_without_running_the_rejected_command() {
     let jam = Programs::new("ask");
-    let source = single("['touch', 'rejected']") + r#"
-[[node]]
-id = 'fallback'
-run = ['true']
-outcomes = ['recovered']
-[[edge]]
-from = 'gate'
-on = 'denied'
-to = 'fallback'
-"#;
+    let source = [
+        single("['touch', 'rejected']"),
+        source::program("fallback", "['true']", &["recovered"]),
+        source::edge("gate", "denied", "fallback"),
+    ].concat();
     jam.app.graph(&source);
     jam.approve("gate", false);
     let branched = jam.record();
@@ -321,7 +289,7 @@ fn lead_cannot_start_another_live_run_but_user_can_replace_it() {
     let refused = jam.app.tool(ROOT, "jam_graph_write", json!({"toml":next})).unwrap_err();
     assert!(refused.contains("Original check"), "{refused}");
     let next = graph::parse(Path::new("next.toml"), &next).unwrap();
-    jam.runtime(|app| runner::save_config(app, ROOT, "next", &next, false)).unwrap();
+    jam.app.runtime(|app| runner::save_config(app, ROOT, "next", &next, false)).unwrap();
     let refused = jam.start("next", false).unwrap_err();
     assert!(refused.contains("Original check"), "{refused}");
     assert!(jam.start("missing", true).is_err());

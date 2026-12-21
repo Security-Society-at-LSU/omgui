@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests as source;
 use crate::graph::{AgentNode, Edge, Interface, Node};
 use std::path::Path;
 
@@ -29,6 +30,12 @@ fn run(top: Graph, children: Vec<Graph>, limit: u32) -> Run {
     let root = top.name.as_str().into();
     let graphs = std::iter::once(top).chain(children).map(|graph| (graph.name.as_str().into(), graph)).collect();
     Run::new("run", Loaded { root, graphs, targets: BTreeMap::new(), args: BTreeMap::new() }, limit)
+}
+
+fn run_store() -> (tempfile::TempDir, RunStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = RunStore::open(dir.path()).unwrap();
+    (dir, store)
 }
 
 fn round_trip(run: &Run) -> Run {
@@ -67,8 +74,7 @@ fn legacy_record_splits() {
 
 #[test]
 fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     let other = RunStore::open(dir.path().join(".")).unwrap();
     let mut changes = other.changes();
     let top = graph("top", vec![agent("review", "old prompt", &["ok"])], vec![]);
@@ -114,8 +120,7 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
 
 #[test]
 fn run_store_invalidates_live_readers_if_only_the_revision_write_fails() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     let mut run = run(graph("top", vec![agent("review", "Review", &["ok"])], vec![]), vec![], 1);
     store.save("lead", &run).unwrap();
     let previous = store.revision("lead");
@@ -143,8 +148,7 @@ fn run_store_invalidates_live_readers_if_only_the_revision_write_fails() {
 fn run_store_invalidates_visible_writes_even_when_directory_sync_fails() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     let mut run = run(graph("top", vec![agent("review", "Review", &["ok"])], vec![]), vec![], 1);
     store.save("lead", &run).unwrap();
     let run_dir = dir.path().join("lead/run");
@@ -168,8 +172,7 @@ fn run_store_invalidates_visible_writes_even_when_directory_sync_fails() {
 
 #[test]
 fn run_store_does_not_publish_a_failed_layout_rename() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     std::fs::create_dir_all(dir.path().join("lead/run/layout.json")).unwrap();
     let changes = store.changes();
     assert!(store.save_layout("lead", "run", "{}").is_err());
@@ -179,8 +182,7 @@ fn run_store_does_not_publish_a_failed_layout_rename() {
 
 #[test]
 fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (dir, store) = run_store();
     let top = graph("top", vec![agent("review", "Review this.", &["ok"])], vec![]);
     let mut run = run(top, vec![], 1);
     store.save("lead", &run).unwrap();
@@ -201,8 +203,7 @@ fn run_store_leaves_state_unchanged_if_the_new_graph_cannot_be_written() {
 fn run_store_rejects_invalid_path_components() {
     use omgui_util_api::error::Errc;
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = RunStore::open(dir.path()).unwrap();
+    let (_dir, store) = run_store();
     let too_long = "a".repeat(129);
     for invalid in ["", ".", "..", "../outside", r"root\run", "é", too_long.as_str()] {
         assert_eq!(store.read_state(invalid, "run").unwrap_err().code, Errc::InvalidArgument);
@@ -542,14 +543,8 @@ fn unhandled_fault_frees_a_slot_without_finishing_its_run_or_child_scope() {
 
 #[test]
 fn cancelling_faulted_rows_resolves_incidents_without_stopping_old_workers() {
-    let mut run = program_run(r#"
-[[node]]
-id = "worker"
-prompt = ""
-[[node]]
-id = "check"
-run = ["check"]
-"#, &[], 2);
+    let source = source::agent("worker", "", &[]) + &source::program("check", "['check']", &[]);
+    let mut run = program_run(&source, &[], 2);
     run.start();
     run.started("worker", "old-session", None, None);
     assert_eq!(run.fault("worker", FaultKind::Exited, "worker closed"), [Action::Incident { id: 1 }]);
@@ -694,25 +689,12 @@ outcomes = ["ok"]
 id = "step"
 graph = "step"
 "#).unwrap();
-        std::fs::write(folder.join("step.jam"), format!(r#"
-[interface]
-outcomes = ["ok"]
-
-[[node]]
-id = "first"
-prompt = "{bundle}: first"
-outcomes = ["next"]
-
-[[node]]
-id = "last"
-prompt = "{bundle}: last"
-outcomes = ["ok"]
-
-[[edge]]
-from = "first"
-on = "next"
-to = "last"
-"#)).unwrap();
+        std::fs::write(folder.join("step.jam"), [
+            "[interface]\noutcomes = ['ok']\n".into(),
+            source::agent("first", &format!("{bundle}: first"), &["next"]),
+            source::agent("last", &format!("{bundle}: last"), &["ok"]),
+            source::edge("first", "next", "last"),
+        ].concat()).unwrap();
     }
     let load = |order: [&str; 2]| {
         let source = order.map(|bundle| format!("[[node]]\nid = '{bundle}'\ngraph = '{bundle}'\n")).concat();
@@ -929,32 +911,19 @@ fn only_exec(actions: &[Action]) -> &Exec {
     exec
 }
 
-const CHECK: &str = r#"
-[[node]]
-id = "check"
-run = ["check-tool"]
-outcomes = ["pass", "fail", "failed"]
-exit = { "7" = "pass", "*" = "fail" }
-[[node]]
-id = "ok"
-prompt = "Continue"
-outcomes = ["done"]
-[[node]]
-id = "fix"
-prompt = "Repair"
-[[edge]]
-from = "check"
-on = "pass"
-to = "ok"
-[[edge]]
-from = "check"
-on = "fail"
-to = "fix"
-"#;
+fn check_graph() -> String {
+    [
+        source::program("check", "['check-tool']", &["pass", "fail", "failed"]) + "exit = { '7' = 'pass', '*' = 'fail' }\n",
+        source::agent("ok", "Continue", &["done"]),
+        source::agent("fix", "Repair", &[]),
+        source::edge("check", "pass", "ok"),
+        source::edge("check", "fail", "fix"),
+    ].concat()
+}
 
 #[test]
 fn skipping_a_faulted_program_routes_the_chosen_outcome() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     assert_eq!(only_exec(&run.start()).path, "check");
     assert_eq!(run.fault("check", FaultKind::ProgramDidNotStart, "missing executable"), [Action::Incident { id: 1 }]);
     for invalid in ["unknown", "failed"] {
@@ -972,7 +941,7 @@ fn skipping_a_faulted_program_routes_the_chosen_outcome() {
 
 #[test]
 fn skipping_a_faulted_program_keeps_the_siblings_slot_occupied() {
-    let source = format!("{CHECK}\n[[node]]\nid = 'sibling'\nprompt = ''\noutcomes = ['done']\n");
+    let source = check_graph() + &source::agent("sibling", "", &["done"]);
     let mut run = program_run(&source, &[], 1);
     assert_eq!(only_exec(&run.start()).path, "check");
     assert!(matches!(&run.fault("check", FaultKind::ProgramDidNotStart, "missing")[..],
@@ -986,24 +955,13 @@ fn skipping_a_faulted_program_keeps_the_siblings_slot_occupied() {
 
 #[test]
 fn restart_does_not_relaunch_or_recover_faulted_rows() {
-    let mut run = program_run(r#"
-[[node]]
-id = "worker"
-prompt = ""
-execution = "session"
-[[node]]
-id = "native"
-prompt = ""
-execution = "native"
-[[node]]
-id = "check"
-run = ["check"]
-[[node]]
-id = "healthy"
-prompt = ""
-outcomes = ["done"]
-execution = "session"
-"#, &[], 4);
+    let source = [
+        source::agent("worker", "", &[]) + "execution = 'session'\n",
+        source::agent("native", "", &[]) + "execution = 'native'\n",
+        source::program("check", "['check']", &[]),
+        source::agent("healthy", "", &["done"]) + "execution = 'session'\n",
+    ].concat();
+    let mut run = program_run(&source, &[], 4);
     run.start();
     run.started("worker", "old-session", None, None);
     assert!(run.native_intent("native", "lead", "attempt"));
@@ -1031,7 +989,7 @@ fn program_output_branches_on_exact_exit_wildcard_or_stdout_json() {
             "stderr", "ok", "pass", "checked"),
         (1, "ordinary", "{\"outcome\":\"pass\"}", "fix", "fail", "ordinary\n{\"outcome\":\"pass\"}"),
     ] {
-        let mut run = program_run(CHECK, &[], 1);
+        let mut run = program_run(&check_graph(), &[], 1);
         assert_eq!(only_exec(&run.start()).timeout_ms, 600_000);
         assert_eq!(paths(&run.exited_with_stderr("check", Some(code), stdout, stderr)), [follow]);
         assert_eq!(run.nodes[0].outcome.as_deref(), Some(outcome));
@@ -1040,23 +998,18 @@ fn program_output_branches_on_exact_exit_wildcard_or_stdout_json() {
     }
 }
 
-const CHECK_WITH_RECOVERY: &str = r#"
-[[node]]
-id = "check"
-run = "check"
-outcomes = ["pass"]
-[[node]]
-id = "recover"
-prompt = ""
-[[edge]]
-from = "check"
-on = "failed"
-to = "recover"
-"#;
+fn recovery_run() -> Run {
+    let source = [
+        source::program("check", "'check'", &["pass"]),
+        source::agent("recover", "", &[]),
+        source::edge("check", "failed", "recover"),
+    ].concat();
+    program_run(&source, &[], 1)
+}
 
 #[test]
 fn a_program_fault_routes_a_failed_edge_and_keeps_the_diagnostic() {
-    let mut run = program_run(CHECK_WITH_RECOVERY, &[], 1);
+    let mut run = recovery_run();
     assert_eq!(only_exec(&run.start()).path, "check");
     assert_eq!(paths(&run.fault("check", FaultKind::ProgramDidNotStart, "missing executable")), ["recover"]);
     let node = &run.nodes[0];
@@ -1068,7 +1021,7 @@ fn a_program_fault_routes_a_failed_edge_and_keeps_the_diagnostic() {
 
 #[test]
 fn program_timeout_uses_failed_even_if_stdout_looks_successful() {
-    let mut run = program_run(CHECK_WITH_RECOVERY, &[], 1);
+    let mut run = recovery_run();
     run.start();
     let stderr = format!("{}\n{}", "x\n".repeat(30), "é".repeat(2500));
     assert_eq!(paths(&run.exited_with_stderr("check", None, r#"{"outcome":"pass"}"#, &stderr)), ["recover"]);
@@ -1080,7 +1033,7 @@ fn program_timeout_uses_failed_even_if_stdout_looks_successful() {
 
 #[test]
 fn held_program_survives_restart_and_keeps_exact_command_on_release() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     let initial = only_exec(&run.start()).clone();
     run.hold("check", &initial.resolve(Path::new("/project")));
     assert_eq!(run.nodes[0].state, NodeState::Held);
@@ -1098,23 +1051,14 @@ fn held_program_survives_restart_and_keeps_exact_command_on_release() {
 
 #[test]
 fn program_fanout_templates_argv_and_env_without_splitting_args() {
-    let mut run = program_run(r#"
-args = { "suite-id" = "required" }
-[[node]]
-id = "make-items"
-prompt = ""
-outcomes = ["ready"]
-[[node]]
-id = "check"
-run = ["test-tool", "{{args.suite-id}}", "{{item}}", "{{make-items.summary}}"]
-outcomes = ["pass", "fail"]
-timeout_ms = 42
-for_each = "make-items.items"
-[[node]]
-id = "follow"
-prompt = ""
-after = ["check"]
-"#, &[("suite-id", "one suite")], 1);
+    let source = [
+        "args = { 'suite-id' = 'required' }\n".into(),
+        source::agent("make-items", "", &["ready"]),
+        source::program("check", "['test-tool', '{{args.suite-id}}', '{{item}}', '{{make-items.summary}}']", &["pass", "fail"])
+            + "timeout_ms = 42\nfor_each = 'make-items.items'\n",
+        source::agent("follow", "", &[]) + "after = ['check']\n",
+    ].concat();
+    let mut run = program_run(&source, &[("suite-id", "one suite")], 1);
     assert_eq!(paths(&run.start()), ["make-items"]);
     let actions = finish(&mut run, "make-items", "ready", "check each", &["first row", "second row"]);
     let first = only_exec(&actions);
@@ -1156,7 +1100,7 @@ fn reconfigure_stops_removed_instance_and_refills_under_new_limit() {
 
 #[test]
 fn removing_a_held_program_cancels_approval_without_reexecuting_it() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     let actions = run.start();
     run.hold("check", &only_exec(&actions).resolve(Path::new("/project")));
     let loaded = revised(&run, |g| {
@@ -1172,25 +1116,13 @@ fn removing_a_held_program_cancels_approval_without_reexecuting_it() {
 
 #[test]
 fn program_visits_keep_exit_and_output_across_a_loop() {
-    let mut run = program_run(r#"
-[[node]]
-id = "seed"
-prompt = ""
-outcomes = ["ok"]
-[[node]]
-id = "check"
-run = ["check"]
-outcomes = ["pass", "retry"]
-[[edge]]
-from = "seed"
-on = "ok"
-to = "check"
-[[edge]]
-from = "check"
-on = "retry"
-to = "check"
-max_visits = 1
-"#, &[], 1);
+    let source = [
+        source::agent("seed", "", &["ok"]),
+        source::program("check", "['check']", &["pass", "retry"]),
+        source::edge("seed", "ok", "check"),
+        source::edge("check", "retry", "check") + "max_visits = 1\n",
+    ].concat();
+    let mut run = program_run(&source, &[], 1);
     run.set_clock(100);
     assert_eq!(paths(&run.start()), ["seed"]);
     assert_eq!(only_exec(&finish(&mut run, "seed", "ok", "", &[])).path, "check");
@@ -1210,7 +1142,7 @@ max_visits = 1
 
 #[test]
 fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     run.set_clock(10);
     let loaded = run.loaded.clone();
     let actions = run.reconfigure_by(loaded, "lead").unwrap();
@@ -1251,7 +1183,7 @@ fn activity_tracks_holds_edits_and_controls_with_the_injected_clock() {
 
 #[test]
 fn activity_keeps_only_the_newest_two_hundred_entries() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     run.start();
     for at in 1..=120 {
         run.set_clock(at);
@@ -1265,23 +1197,13 @@ fn activity_keeps_only_the_newest_two_hundred_entries() {
 
 #[test]
 fn denied_program_starts_its_branch_and_releases_a_join() {
-    let mut run = program_run(r#"
-[[node]]
-id = "check"
-run = ["check"]
-outcomes = ["pass"]
-[[node]]
-id = "recover"
-prompt = ""
-[[node]]
-id = "join"
-prompt = ""
-after = ["check"]
-[[edge]]
-from = "check"
-on = "denied"
-to = "recover"
-"#, &[], 2);
+    let source = [
+        source::program("check", "['check']", &["pass"]),
+        source::agent("recover", "", &[]),
+        source::agent("join", "", &[]) + "after = ['check']\n",
+        source::edge("check", "denied", "recover"),
+    ].concat();
+    let mut run = program_run(&source, &[], 2);
     let actions = run.start();
     run.set_clock(10);
     run.hold("check", &only_exec(&actions).resolve(Path::new("/work")));
@@ -1299,7 +1221,7 @@ to = "recover"
 
 #[test]
 fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_jam_outputs() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     let mut exec = only_exec(&run.start()).clone();
     exec.argv = Some(strings(&["check", "two words"]));
     let approval_key = |exec: &Exec, cwd: &str| exec.resolve(Path::new(cwd)).approval_key().to_owned();
@@ -1321,7 +1243,7 @@ fn approval_key_tracks_argument_boundaries_and_distinguishes_environment_from_ja
 
 #[test]
 fn legacy_record_without_metadata_can_finish_a_live_visit() {
-    let mut run = program_run(CHECK, &[], 1);
+    let mut run = program_run(&check_graph(), &[], 1);
     run.start();
     let mut json = legacy_record(&run);
     let object = json.as_object_mut().unwrap();

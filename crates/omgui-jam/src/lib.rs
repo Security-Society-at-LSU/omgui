@@ -6,6 +6,9 @@ pub mod folder;
 pub mod graph;
 pub mod run;
 
+#[cfg(test)]
+mod tests;
+
 pub const USER: &str = "user";
 pub const MAIN: &str = "#main";
 

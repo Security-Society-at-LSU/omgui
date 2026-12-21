@@ -24,8 +24,7 @@ fn posted(text: &str) -> &str { text.strip_prefix("Posted ").unwrap().split_whit
 
 #[test]
 fn jammin_attaches_the_board_and_second_send_keeps_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     assert!(command(&app, "jammin").as_str().unwrap().contains("board_titles"));
     assert_eq!(app.snapshot(LEAD, None, None).unwrap()["root"], LEAD);
     let boards = app.boards();
@@ -42,8 +41,7 @@ fn jammin_attaches_the_board_and_second_send_keeps_it() {
 
 #[test]
 fn authored_text_survives_jam_context() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     command(&app, "jammin");
     let titles = ["Review brief", "Release checklist", "Test report"];
     let boards = app.boards();
@@ -59,8 +57,7 @@ fn authored_text_survives_jam_context() {
 
 #[test]
 fn omp_board_tools_respect_private_channels_and_persist_threads_and_unread() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (dir, app) = Fixture::temporary();
     let refused = app.tool("outsider", "board_titles", json!({})).unwrap_err();
     assert!(refused.contains("sending jammin"));
     command(&app, "jammin");
@@ -161,9 +158,7 @@ impl Answers {
 
 #[test]
 fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     let mut answers = Answers::default();
     answers.waiting(&app);
     assert!(answers.lead.is_empty());
@@ -175,9 +170,7 @@ fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
 #[test]
 fn agent_modes_auto_answer_new_app_tool_approvals() {
     for mode in ["tools", "full"] {
-        let dir = tempfile::tempdir().unwrap();
-        let app = Fixture::new(dir.path());
-        app.open();
+        let (_dir, app) = Fixture::opened();
         app.request(permissions(mode)).unwrap();
         let mut answers = Answers::default();
         answers.waiting(&app);
@@ -187,9 +180,7 @@ fn agent_modes_auto_answer_new_app_tool_approvals() {
 
 #[test]
 fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (dir, app) = Fixture::opened();
     app.action("second", "open", json!({}), false).unwrap();
     app.request(permissions("tools")).unwrap();
     let saved = serde_json::from_str(&app.host.borrow().prompts[0]).unwrap();
@@ -234,8 +225,7 @@ channel = '#contract'
 
 #[test]
 fn unfiltered_titles_include_every_visible_channel_for_scoped_workers() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     let child = scoped_graph_member(&app);
     let child = child.as_str();
     let boards = app.boards();
@@ -271,8 +261,7 @@ fn delivered(app: &Fixture) {
 
 #[test]
 fn pings_do_not_restart_a_finished_scoped_graph_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     let child = scoped_graph_member(&app);
     let boards = app.boards();
     boards.post(LEAD, USER, None, "Queued during the node turn", "@review/worker @lead").unwrap();
@@ -306,9 +295,7 @@ fn pings_do_not_restart_a_finished_scoped_graph_node() {
 
 #[test]
 fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     let boards = app.boards();
     let first = board_call(&app, LEAD, "board_post", json!({"title":"Initial proposal", "content":"Proposal"}), 0);
     boards.join(LEAD, "worker", "reviewer").unwrap();
@@ -351,9 +338,7 @@ fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
 
 #[test]
 fn mention_steers_busy_lead() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     app.boards().join(LEAD, "worker", "reviewer").unwrap();
     app.event(LEAD, EventKind::TurnStarted);
     let post = board_call(&app, "worker", "board_post", json!({"title":"Worker update", "content":"Ready for @lead."}), 0);

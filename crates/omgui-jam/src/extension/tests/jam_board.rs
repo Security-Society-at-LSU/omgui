@@ -11,8 +11,7 @@ fn command(app: &Fixture) -> String {
 
 #[test]
 fn jammin_keeps_authored_text_and_respects_board_overrides_and_digest_interval() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
+    let (_dir, app) = Fixture::temporary();
     assert!(command(&app).contains("Skim with board_titles"));
     let boards = app.boards();
     boards.set_settings("lead", &JamOverrides { digest_items: Some(2), program_timeout_secs: Some(17), ..Default::default() }).unwrap();
@@ -31,9 +30,7 @@ fn jammin_keeps_authored_text_and_respects_board_overrides_and_digest_interval()
 
 #[test]
 fn private_threads_are_scoped_and_blocked_or_rejected_mentions_retry_in_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     let boards = app.boards();
     boards.join("lead", "member", "worker").unwrap();
     boards.join("lead", "worker", "other").unwrap();
@@ -57,9 +54,7 @@ fn private_threads_are_scoped_and_blocked_or_rejected_mentions_retry_in_order() 
 
 #[test]
 fn only_lead_can_write_and_decision_answers_require_board_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = Fixture::new(dir.path());
-    app.open();
+    let (_dir, app) = Fixture::opened();
     assert!(app.tool("worker","jam_graph_write",json!({"toml":""})).unwrap_err().contains("Only the jam lead"));
     app.event("worker",EventKind::DecisionWaiting { decision: 4 });
     assert!(app.host.borrow().prompts.is_empty());
