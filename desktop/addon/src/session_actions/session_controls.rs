@@ -1,24 +1,15 @@
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use omgui_harness_api::workspace::{LaunchChoices, Selection};
-use omgui_harness_runtime::SessionConfig;
+use omgui_harness_api::workspace::Selection;
 use serde::de::DeserializeOwned;
 
-use crate::runtime::{AppHandle, Lease};
+use crate::runtime::Lease;
 use crate::configuration::sidebar_projects::resolve_project_session_folder;
 use omgui_napi::{blocking, Operation, validate_session_id};
 
-fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
+pub(super) fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
     if input.len() > 65536 { return Err(Error::new(Status::InvalidArg, "Session selection is too long")); }
     serde_json::from_str(input).map_err(|error| Error::new(Status::InvalidArg, format!("Invalid session selection: {error}")))
-}
-
-pub(crate) async fn launch_config(app: &AppHandle, harness: &str, choices: Option<String>, mut config: SessionConfig) -> Result<SessionConfig> {
-    if let Some(choices) = choices {
-        app.configure_session_launch(harness, &mut config, parse::<LaunchChoices>(&choices)?).await
-            .operation("Choose session settings")?;
-    }
-    Ok(config)
 }
 
 #[napi]

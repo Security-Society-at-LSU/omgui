@@ -25,16 +25,20 @@ pub(crate) fn project_local_chat(dom: &Dom, bound: bool) -> Value {
     project_transcript(dom, if bound { View::LocalChat } else { View::History })
 }
 
+pub fn project_agent(dom: &Dom) -> Value {
+    project_transcript(dom, View::Agent)
+}
+
 pub fn preview(dom: &Dom) -> Value {
     project_transcript(dom, View::Preview)
 }
 
 #[derive(PartialEq, Eq)]
-enum View { Transcript, LocalChat, History, Preview }
+enum View { Transcript, LocalChat, History, Agent, Preview }
 
 fn project_transcript(dom: &Dom, view: View) -> Value {
     let local = matches!(view, View::LocalChat | View::History);
-    let live = view != View::History;
+    let live = matches!(view, View::Transcript | View::LocalChat);
     let root = dom.root();
     let latest_turn = crate::latest_turn(dom);
     let approvals = collect_approvals(dom);
@@ -61,7 +65,7 @@ fn project_transcript(dom: &Dom, view: View) -> Value {
                 consider_activity(dom, &approvals, &mut current_activity, node);
             }
             let row = match node.kind {
-                ElementKind::Decision if view != View::Preview => {
+                ElementKind::Decision if !matches!(view, View::Agent | View::Preview) => {
                     decisions.extend(crate::decisions::project_card(dom, node, latest_turn.map(|turn| turn.id), live));
                     continue;
                 }

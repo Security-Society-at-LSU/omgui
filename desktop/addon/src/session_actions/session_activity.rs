@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use napi::{Error, Result};
 use napi_derive::napi;
@@ -18,19 +17,14 @@ use serde_json::Value;
 
 use crate::runtime::{Lease, exclusive};
 use crate::configuration::preferences;
-use omgui_node_sessions::{not_running, transcript};
+use omgui_node_sessions::{decimal_id, not_running, transcript};
 use omgui_napi::{Operation, blocking, invalid, operation_error, validate_session_id};
 
 const MAX_QUESTION_BYTES: usize = 65_536;
 const MAX_EXECUTABLE_BYTES: usize = 4_096;
 
 fn parse_node_id(text: &str) -> Result<u64> {
-    if text.len() <= 20 && matches!(text.as_bytes().first(), Some(b'1'..=b'9'))
-        && let Ok(id) = text.parse()
-    {
-        return Ok(id);
-    }
-    Err(invalid("Node ID must be a positive unsigned 64-bit integer"))
+    decimal_id(text).filter(|id| *id != 0).ok_or_else(|| invalid("Node ID must be a positive unsigned 64-bit integer"))
 }
 
 async fn node_request(data_dir: String, session: &str, node: &str) -> Result<(Lease, u64)> {
@@ -46,16 +40,6 @@ fn validate_btw_record_id(record_id: Option<&str>) -> Result<()> {
         return Err(invalid("Invalid side question record ID"));
     }
     Ok(())
-}
-
-fn sanitize_readonly_transcript(dom: &Dom) -> Value {
-    let mut projected = transcript::project(dom);
-    projected["working"] = Value::Bool(false);
-    projected["decisions"] = Value::Array(Vec::new());
-    if let Some(map) = projected.as_object_mut() {
-        map.remove("composerActivity");
-    }
-    projected
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -143,7 +127,6 @@ async fn read_snapshot<T: Serialize>(
     name: &'static str,
     read: impl FnOnce(&Application, &str) -> omgui_util_api::error::Result<T> + Send + 'static,
 ) -> Result<String> {
-    validate_session_id(&session_id)?;
     Lease::acquire(data_dir).await?.history(move |app| {
         let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
         let snapshot = read(app, &session_id).map_err(|error| operation_error(&format!("Read {name}"), error))?;
@@ -153,58 +136,52 @@ async fn read_snapshot<T: Serialize>(
 
 #[napi]
 pub(crate) async fn session_activity(data_dir: String, session_id: String) -> Result<String> {
+    validate_session_id(&session_id)?;
     read_snapshot(data_dir, session_id, "session activity", Application::session_activity).await
 }
 
-async fn agent_transcript(data_dir: String, session_id: String, node_id: String) -> Result<(String, Arc<Dom>)> {
+async fn agent_transcript(data_dir: String, session_id: String, node_id: String, preview: bool) -> Result<String> {
     let (lease, node_id) = node_request(data_dir, &session_id, &node_id).await?;
-    let history = lease
-        .application_history()?
+    let history = lease.application_history()?
         .ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
     let snapshot = |id: String| {
         let app = history.clone();
         blocking(move || app.snapshot(&id).operation("Read subagent transcript"))
     };
     let parent = snapshot(session_id.clone()).await?;
-    let job = parent
-        .get(NodeId(node_id))
-        .filter(|node| job_kind(node) == Some(JobKind::Subagent))
+    let job = parent.get(NodeId(node_id)).filter(|node| job_kind(node) == Some(JobKind::Subagent))
         .ok_or_else(|| Error::from_reason("Subagent job not found"))?;
-    let title = job_label(job).to_owned();
-    let dom = if job.attr(attr::DELEGATED_ACCESS).is_some() {
+    let title = (!preview).then(|| job_label(job).to_owned());
+    let render = move |dom: &Dom| match title {
+        None => transcript::preview(dom).to_string(),
+        Some(title) => Value::Object(serde_json::Map::from_iter([
+            ("title".into(), Value::String(title)),
+            ("transcript".into(), transcript::project_agent(dom)),
+        ])).to_string(),
+    };
+    let child = if job.attr(attr::DELEGATED_ACCESS).is_some() {
         let child = attr_of(job, attr::SESSION)
             .ok_or_else(|| Error::from_reason("Delegated subagent session is unavailable"))?;
         validate_session_id(child)?;
-        snapshot(child.to_owned()).await?
+        child
     } else if let Some(reference) = transcript_ref(job) {
-        let known = history
-            .library()
-            .ids().operation("List sessions")?
-            .iter()
-            .any(|id| id == reference);
-        if known {
-            snapshot(reference.to_owned()).await?
-        } else {
+        if !history.library().ids().operation("List sessions")?.iter().any(|id| id == reference) {
             let path = PathBuf::from(reference);
             if !path.is_file() {
                 return Err(Error::from_reason("The subagent's transcript isn't on this machine"));
             }
             let app = lease.load().await?;
-            let harness = parent
-                .root()
-                .and_then(|root| root.str_attr(attr::HARNESS))
+            let harness = parent.root().and_then(|root| root.str_attr(attr::HARNESS))
                 .ok_or_else(|| Error::from_reason("The parent session has no recorded harness"))?;
-            let adapter = app
-                .adapter(harness)
+            let adapter = app.adapter(harness)
                 .ok_or_else(|| Error::from_reason("The parent session's harness isn't supported here"))?;
-            blocking(move || {
+            return blocking(move || {
                 let sink = MemorySink::new();
-                adapter
-                    .import(&path, &sink).operation("Read subagent transcript")?;
-                Ok(Arc::new(sink.dom()))
-            })
-            .await?
+                adapter.import(&path, &sink).operation("Read subagent transcript")?;
+                Ok(sink.with_dom(render))
+            }).await;
         }
+        reference
     } else {
         let unavailable = || Error::from_reason("No transcript is available for this subagent");
         let agent_id = attr_of(job, attr::ID).ok_or_else(unavailable)?;
@@ -217,12 +194,11 @@ async fn agent_transcript(data_dir: String, session_id: String, node_id: String)
         if !supported {
             return Err(Error::from_reason("This harness does not expose subagent transcripts"));
         }
-        let read = running
-            .subagent_transcript(agent_id)
-            .await.operation("Read subagent transcript")?;
-        Arc::new(read.dom)
+        let read = running.subagent_transcript(agent_id).await.operation("Read subagent transcript")?;
+        return Ok(render(&read.dom));
     };
-    Ok((title, dom))
+    let dom = snapshot(child.to_owned()).await?;
+    Ok(render(&dom))
 }
 
 #[derive(Serialize)]
@@ -239,14 +215,10 @@ pub(crate) async fn session_timeline(data_dir: String, session_id: String, revis
         "0" => Ok(0),
         other => parse_node_id(other),
     }).transpose()?;
-    Lease::acquire(data_dir).await?.history(move |app| {
-        let app = app.ok_or_else(|| Error::from_reason(format!("Session {session_id} doesn't exist")))?;
-        let update = app.library().activity_timeline(&session_id, after)
-            .operation("Read session activity timeline")?;
-        let live = app.binding(&session_id).is_some_and(|binding|
-            binding.state() != omgui_harness_api::SessionState::Closed);
-        serde_json::to_string(&TimelineResponse { update, live })
-            .operation("Serialize session activity timeline")
+    read_snapshot(data_dir, session_id, "session activity timeline", move |app, id| {
+        let update = app.library().activity_timeline(id, after)?;
+        let live = app.binding(id).is_some_and(|binding| binding.state() != omgui_harness_api::SessionState::Closed);
+        Ok(TimelineResponse { update, live })
     }).await
 }
 
@@ -256,8 +228,7 @@ pub(crate) async fn session_agent_transcript(
     session_id: String,
     node_id: String,
 ) -> Result<String> {
-    let (title, dom) = agent_transcript(data_dir, session_id, node_id).await?;
-    Ok(serde_json::json!({ "title": title, "transcript": sanitize_readonly_transcript(&dom) }).to_string())
+    agent_transcript(data_dir, session_id, node_id, false).await
 }
 
 #[napi]
@@ -266,8 +237,7 @@ pub(crate) async fn session_agent_transcript_preview(
     session_id: String,
     node_id: String,
 ) -> Result<String> {
-    let (_, dom) = agent_transcript(data_dir, session_id, node_id).await?;
-    Ok(transcript::preview(&dom).to_string())
+    agent_transcript(data_dir, session_id, node_id, true).await
 }
 
 #[napi]
@@ -298,6 +268,7 @@ pub(crate) async fn session_job_stop(
 
 #[napi]
 pub(crate) async fn session_tree(data_dir: String, session_id: String) -> Result<String> {
+    validate_session_id(&session_id)?;
     read_snapshot(data_dir, session_id, "session tree", |app, id| app.session_tree(id, |harness| harness_label(harness).to_owned())).await
 }
 
@@ -331,6 +302,7 @@ pub(crate) async fn session_tree_rewind(
 
 #[napi]
 pub(crate) async fn session_btw(data_dir: String, session_id: String) -> Result<String> {
+    validate_session_id(&session_id)?;
     read_snapshot(data_dir, session_id, "side questions", Application::btw_snapshot).await
 }
 
@@ -433,6 +405,7 @@ mod tests {
         omgui_napi::test_host::with_workspace(async |dir| {
             for read in [
                 session_activity(dir.into(), "missing".into()).await,
+                session_timeline(dir.into(), "missing".into(), None).await,
                 session_tree(dir.into(), "missing".into()).await,
                 session_btw(dir.into(), "missing".into()).await,
             ] {
@@ -537,7 +510,11 @@ mod tests {
         let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
         w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "Hello").unwrap();
 
-        let projected = sink.with_dom(sanitize_readonly_transcript);
+        w.insert(turn, ElementKind::Decision, [(attr::KIND, "question"), (attr::STATUS, "waiting")], "Choose").unwrap();
+        let live = sink.with_dom(transcript::project);
+        assert_eq!(live["decisions"].as_array().unwrap().len(), 1);
+        let projected = sink.with_dom(transcript::project_agent);
+        assert_eq!(projected["status"], live["status"]);
         assert_eq!(projected["working"], Value::Bool(false));
         assert_eq!(projected["decisions"], Value::Array(Vec::new()));
         assert!(projected.get("composerActivity").is_none());

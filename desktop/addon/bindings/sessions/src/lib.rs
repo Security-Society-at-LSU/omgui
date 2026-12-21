@@ -18,15 +18,18 @@ use session_changes::SessionResources;
 use omgui_core_api::{Dom, ElementKind, Node, attr};
 use omgui_session::library::Library;
 
+pub fn with_session_dom<T>(library: &Library, id: &str, read: impl FnOnce(&Dom) -> T) -> omgui_util_api::error::Result<T> {
+    match library.live_for_read(id) {
+        Some(live) => Ok(live.writer.with_dom(read)),
+        None => library.load(id).map(|dom| read(&dom)),
+    }
+}
+
 fn recorded_attachment(library: &Library, session: &str, references: impl Fn(&Node) -> bool) -> Option<bool> {
-    let recorded = |dom: &Dom| {
+    with_session_dom(library, session, |dom| {
         dom.root().and_then(|root| root.str_attr(attr::ID)) == Some(session)
             && dom.iter().any(|node| node.is_user_message() && references(node))
-    };
-    match library.live(session) {
-        Some(live) => Some(live.writer.with_dom(recorded)),
-        None => library.load(session).ok().map(|dom| recorded(&dom)),
-    }
+    }).ok()
 }
 
 fn latest_turn(dom: &Dom) -> Option<&Node> {
@@ -100,7 +103,7 @@ async fn with_loaded_app<T: Send + 'static>(
     }).await
 }
 
-fn decimal_id(raw: &str) -> Option<u64> {
+pub fn decimal_id(raw: &str) -> Option<u64> {
     if raw.len() > 20 || (raw.len() > 1 && raw.starts_with('0')) || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

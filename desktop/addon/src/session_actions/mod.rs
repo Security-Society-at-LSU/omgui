@@ -29,7 +29,7 @@ use omgui_projects::FileSettingsStore;
 use omgui_settings::app::ConfigStore;
 use crate::runtime::{AppHandle, Lease};
 use crate::configuration::{notes, sidebar_projects::{configured_folder, is_local_absolute, registered_folder_available}};
-use omgui_node_sessions::{QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
+use omgui_node_sessions::{with_session_dom, QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
 use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
 
 async fn with_application<T: Send + 'static>(
@@ -301,12 +301,16 @@ async fn start_session(data_dir: String, harness: String, cwd: String, choices: 
     }).await?;
     let id = omgui_id::unique("omgui");
     let app = launch::refresh(&lease).await?;
-    let config = session_controls::launch_config(app, &harness, choices, SessionConfig {
+    let mut config = SessionConfig {
         session_id: id.clone(),
         cwd,
         project,
         ..SessionConfig::default()
-    }).await?;
+    };
+    if let Some(choices) = choices {
+        app.configure_session_launch(&harness, &mut config, session_controls::parse(&choices)?).await
+            .operation("Choose session settings")?;
+    }
     launch::start(&lease, app, &harness, config).await?;
     Ok(id)
 }
@@ -377,8 +381,9 @@ fn local_root<'a>(dom: &'a omgui_core_api::Dom, app: &omgui_app::Application, id
 async fn local_session(app: &AppHandle, id: &str, harness: Option<&'static str>) -> Result<bool> {
     let (app, id) = (app.clone(), id.to_owned());
     blocking(move || {
-        let dom = app.snapshot(&id).operation("Inspect session")?;
-        Ok(local_root(&dom, &app, &id).is_some_and(|root| harness.is_none_or(|name| root.str_attr(attr::HARNESS) == Some(name))))
+        with_session_dom(app.library(), &id, |dom| {
+            local_root(dom, &app, &id).is_some_and(|root| harness.is_none_or(|name| root.str_attr(attr::HARNESS) == Some(name)))
+        }).operation("Inspect session")
     }).await
 }
 

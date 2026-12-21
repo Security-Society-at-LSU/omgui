@@ -166,20 +166,17 @@ fn dom_activity(dom: &Dom) -> Option<(GroupStatus, String)> {
 }
 
 fn session_meta(app: &SessionHandle, id: &str) -> SessionMeta {
-    let dom = app.snapshot(id).ok();
+    let (title, activity, rewind_blocked) = crate::with_session_dom(app.library(), id, |dom| {
+        (clean_title(dom, id), dom_activity(dom), recovery_block(dom).ok().flatten().is_some())
+    }).unwrap_or_default();
     let activity = app.binding(id).and_then(|session| {
         let state = session.state();
         if state == SessionState::Closed { return None; }
         let busy = state == SessionState::Running || session.has_pending_input();
-        if let Some(activity) = dom.as_deref().and_then(dom_activity) { return Some(activity); }
+        if activity.is_some() { return activity; }
         Some(if busy { (GroupStatus::Working, "Working".into()) } else { (GroupStatus::Idle, "Idle".into()) })
     });
-    SessionMeta {
-        title: dom.as_deref().and_then(|dom| clean_title(dom, id)),
-        rewind_blocked: activity.is_some() && dom.as_deref().is_some_and(|dom| recovery_block(dom).ok().flatten().is_some()),
-        activity,
-        active_groups: 0,
-    }
+    SessionMeta { title, rewind_blocked: activity.is_some() && rewind_blocked, activity, active_groups: 0 }
 }
 
 fn group_label(owner: &Owner, session_title: Option<&str>) -> String {
@@ -396,9 +393,7 @@ pub(crate) async fn process_manager_interrupt(data_dir: String, group_id: String
                 "Multiple workload groups share this session; interrupt it from chat or stop a specific group",
             ));
         }
-        if let Ok(dom) = running_app.snapshot(session_id)
-            && recovery_block(&dom).ok().flatten().is_some()
-        {
+        if let Ok(Ok(Some(_))) = crate::with_session_dom(running_app.library(), session_id, recovery_block) {
             return Err(Error::from_reason(
                 "Resolve the pending recovery on this session before interrupting",
             ));
@@ -462,7 +457,7 @@ pub(crate) async fn process_manager_request_stop(
         let group = active_group_from_snapshot(&snapshot, id)?;
         let title = match (&group.owner, app.as_ref()) {
             (Owner::Session(session_id), Some(app)) => {
-                app.snapshot(session_id).ok().and_then(|dom| clean_title(&dom, session_id))
+                crate::with_session_dom(app.library(), session_id, |dom| clean_title(dom, session_id)).ok().flatten()
             }
             _ => None,
         };

@@ -40,14 +40,14 @@ pub(super) async fn resume(lease: &Lease, id: &str) -> Result<()> {
     let target = blocking({
         let id = id.to_owned();
         let app = app.clone();
-        move || Ok(app.snapshot(&id).ok().and_then(|dom| {
+        move || Ok(super::with_session_dom(app.library(), &id, |dom| {
             let root = dom.root()?;
             Some((
                 root.str_attr(attr::HARNESS).map(str::to_owned)?,
                 root.str_attr(attr::PROJECT).map(str::to_owned),
                 root.attr(attr::DELEGATED_ACCESS).is_some(),
             ))
-        }))
+        }).ok().flatten())
     }).await?;
     let managed = match target.as_ref() {
         Some((harness, _, _)) => installation(lease, harness).await?,
