@@ -1,7 +1,7 @@
 mod support;
 use support::{adapter_for, failure, fake_adapter, ready_script, session_script, setup_script};
 use omgui_journal::editor_files::MessageAttachments;
-use omgui_journal::agent_run::{Activity, RunDetails};
+use omgui_journal::agent_run::{Activity, RunDetails, RunRetry, RunTool};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{ToolOutput, ToolSpec};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
@@ -28,6 +28,11 @@ use std::time::Duration;
 
 fn prompt(text: impl Into<String>, by: &str) -> Prompt {
     Prompt { text: text.into(), by: by.into(), ..Default::default() }
+}
+
+fn file_prompt(text: &str, by: &str, file: &str) -> Prompt {
+    let editor_files = DraftAttachments { files: vec![file.into()], ..Default::default() };
+    Prompt { editor_files, ..prompt(text, by) }
 }
 
 fn project(lines: impl IntoIterator<Item = Value>) -> Dom {
@@ -61,8 +66,12 @@ fn turn(status: &str) -> Vec<Value> {
     vec![json!({"$": "send", "id": "p", "text": "read a.rs"}), json!({"type": "agent_start"}), prompt_result("p", status)]
 }
 
+fn jobs(dom: &Dom) -> impl Iterator<Item = &Node> {
+    dom.iter().filter(|n| n.kind == ElementKind::Job)
+}
+
 fn job<'a>(dom: &'a Dom, id: &str) -> &'a Node {
-    dom.iter().find(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID) == Some(id)).expect("job card")
+    jobs(dom).find(|n| n.str_attr(attr::ID) == Some(id)).expect("job card")
 }
 
 fn details<'a>(dom: &'a Dom, id: &str) -> (&'a Node, RunDetails) {
@@ -89,25 +98,24 @@ fn agent_lifecycle(status: &str) -> Value {
     json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": status}})
 }
 
-fn lifecycle(id: &str, status: &str, owner: &[(&str, Value)]) -> Value {
-    let mut frame = json!({"type": "subagent_lifecycle", "payload": {"id": id, "agent": "builder", "index": 0, "status": status}});
+fn with_owner(mut frame: Value, owner: &[(&str, Value)]) -> Value {
     for (key, value) in owner {
         frame["payload"][key] = value.clone();
     }
     frame
 }
 
+fn lifecycle(id: &str, status: &str, owner: &[(&str, Value)]) -> Value {
+    with_owner(json!({"type": "subagent_lifecycle", "payload": {"id": id, "agent": "builder", "index": 0, "status": status}}), owner)
+}
+
 fn progress(index: i64, id: &str, status: &str, owner: &[(&str, Value)], fields: Value) -> Value {
-    let mut frame = json!({"type": "subagent_progress", "payload": {
+    let mut frame = with_owner(json!({"type": "subagent_progress", "payload": {
         "index": index, "agent": "builder", "agentSource": "bundled", "task": "",
         "progress": {"id": id, "agent": "builder", "status": status},
-    }});
-    let payload = &mut frame["payload"];
-    for (key, value) in owner {
-        payload[key] = value.clone();
-    }
+    }}), owner);
     let Value::Object(fields) = fields else { panic!("expected progress fields") };
-    payload["progress"].as_object_mut().unwrap().extend(fields);
+    frame["payload"]["progress"].as_object_mut().unwrap().extend(fields);
     frame
 }
 
@@ -142,7 +150,7 @@ fn a_cancelled_turn_keeps_running_subagents_and_late_lifecycles_update_the_same_
     for (late, expected) in std::iter::once((None, "running")).chain(TERMINAL_STATUSES.map(|(wire, status)| (Some(wire), status))) {
         let finish = late.map(|status| [lifecycle("sub-a", status), json!({"type": "session_settled"})]);
         let dom = project(start.iter().cloned().chain(finish.into_iter().flatten()));
-        let cards = dom.iter().filter(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID).is_some());
+        let cards = jobs(&dom).filter(|n| n.str_attr(attr::ID).is_some());
         let actual = exactly::<_, 2>(cards).map(|n| (n.str_attr(attr::ID), n.str_attr(attr::STATUS), n.text.as_str()));
         assert_eq!(actual, [(Some("sub-a"), Some(expected), "build it"), (Some("sub-b"), Some("running"), "build it")], "{late:?}");
         turns::<1>(&dom);
@@ -171,7 +179,7 @@ fn background_subagent_progress_updates_the_original_job() {
     assert_eq!(mapper.state(), SessionState::Idle);
 
     let dom = feed(&mut mapper, &sink, [agent_lifecycle("completed"), json!({"type": "session_settled"}), agent_lifecycle("completed")]).dom();
-    let [closed] = exactly(dom.iter().filter(|n| n.kind == ElementKind::Job));
+    let [closed] = exactly(jobs(&dom));
     assert_eq!(closed.id, original.id);
     assert_eq!(closed.parent, original.parent);
     assert_eq!(closed.str_attr(attr::STATUS), Some("done"));
@@ -682,18 +690,20 @@ fn sandbox_script(state: &str) -> String {
 }
 
 #[cfg(unix)]
+const SANDBOX_TOOLS: [&str; 4] = ["sandbox_bash", "sandbox_read", "sandbox_write", "sandbox_list"];
+
+#[cfg(unix)]
 fn sandbox_config(dir: &Path) -> SessionConfig {
     SessionConfig {
         session_id: "worker".into(), cwd: dir.to_owned(), sandbox_only: true, approval_mode: Some("yolo".into()),
-        host_tools: ["sandbox_bash", "sandbox_read", "sandbox_write", "sandbox_list"].map(|name| fixture_tool(name, "A sandbox tool", |_| "")).to_vec(),
+        host_tools: SANDBOX_TOOLS.into_iter().map(|name| fixture_tool(name, "A sandbox tool", |_| "")).collect(),
         ..Default::default()
     }
 }
 
 #[tokio::test]
 async fn goal_continuation_defaults_to_rpc_without_overriding_explicit_omp_config() {
-    let state = json!({"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false});
-    let fake = FakeProcess::scripted(&session_script(&state.to_string()));
+    let fake = FakeProcess::scripted(&session_script(SAVED));
     let program = fake.executable().to_owned();
     std::fs::write(fake.dir().join("help"), DELEGATION_HELP).unwrap();
     let adapter = OmpAdapter::new(OmpAdapterConfig::new("owner", fake.dir().join("state")));
@@ -787,6 +797,7 @@ async fn launch_args(adapter: &OmpAdapter, config: SessionConfig, fake: &FakePro
 }
 
 const PARENT: &str = r#"{"sessionId":"parent","isStreaming":false}"#;
+const SAVED: &str = r#"{"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false}"#;
 const NATIVE: &str = r#"{"sessionId":"native-1","isStreaming":false}"#;
 const EMPTY_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[]}"#;
 const READ_ROSTER: &str = r#"{"sessionId":"native-1","isStreaming":false,"dumpTools":[{"name":"read"},{"name":"grep"},{"name":"glob"},{"name":"find"}]}"#;
@@ -902,9 +913,7 @@ async fn delegated_omp_read_only_accepts_read_tools_it_could_not_pin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_only_omp_launch_offers_only_the_explicit_host_tools() {
-    let dumped = json!([
-        {"name": "sandbox_bash"}, {"name": "sandbox_read"}, {"name": "sandbox_write"}, {"name": "sandbox_list"},
-    ]);
+    let dumped = SANDBOX_TOOLS.map(|name| json!({"name": name}));
     let state = json!({"sessionId": "native-1", "isStreaming": false, "dumpTools": dumped}).to_string();
     let (adapter, fake) = delegated_fake(&sandbox_script(&state), isolation::HELP);
     assert!(adapter.capabilities().sandbox_only, "OMP implements the sandbox-only launch");
@@ -915,11 +924,9 @@ async fn sandbox_only_omp_launch_offers_only_the_explicit_host_tools() {
     ]);
     let overlay = config_overlay(&args);
     assert_eq!((overlay["extensions"].clone(), overlay["mcp"]["enableProjectConfig"].clone()), (json!([]), json!(false)), "{overlay}");
-    let approvals = overlay["tools"]["approval"].as_object().unwrap();
-    let mut names: Vec<_> = approvals.keys().cloned().collect();
-    names.sort();
-    assert_eq!(names, ["sandbox_bash", "sandbox_list", "sandbox_read", "sandbox_write"], "only registered host tools are pre-approved");
-    assert!(approvals.values().all(|value| value == "allow"));
+    assert_eq!(overlay["tools"]["approval"], json!({
+        "sandbox_bash":"allow", "sandbox_read":"allow", "sandbox_write":"allow", "sandbox_list":"allow"
+    }), "only registered host tools are pre-approved");
     session.shutdown().await.unwrap();
 }
 
@@ -1368,7 +1375,7 @@ async fn omp_reopens_pending_calls_for_inspection_and_accepts_an_explicit_new_tu
 < host_tool_result
 > {"type":"response","id":"{{tools}}","command":"set_host_tools","success":true,"data":{}}
 "#);
-    script = ready_script(script, r#"{"sessionId":"native-1","sessionFile":"native.jsonl","isStreaming":false}"#, false);
+    script = ready_script(script, SAVED, false);
     script.push_str(r#"< prompt fresh
 > {"type":"response","id":"{{fresh}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"host_tool_call","id":"fresh-tool","toolName":"fixture_tool","arguments":{"path":"new-work"}}
@@ -1641,15 +1648,6 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
     assert_eq!(wire[1]["images"], json!([{"type":"image","data":pngs[1],"mimeType":"image/png"}]));
 }
 
-fn received_count(fake: &FakeProcess, command: &str) -> usize {
-    fake.received().iter().filter(|frame| frame["type"] == command).count()
-}
-
-async fn wait_for_omp_command(fake: &FakeProcess, command: &str, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), poll_until(10, || received_count(fake, command) >= count))
-        .await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
-}
-
 const AGENT_START: &str = "> {\"type\":\"agent_start\"}\n";
 const SETTLED: &str = "> {\"type\":\"session_settled\"}\n";
 
@@ -1723,19 +1721,42 @@ impl OmpCase {
         self.session.shutdown().await.unwrap();
     }
 
+    fn received_count(&self, command: &str) -> usize {
+        self.fake.received().iter().filter(|frame| frame["type"] == command).count()
+    }
+
+    async fn wait_for_command(&self, command: &str, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), poll_until(10, || self.received_count(command) >= count))
+            .await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
+    }
+
+    async fn detach_command<T: std::fmt::Debug>(&self, command: &str, count: usize, request: impl Future<Output = T>) {
+        pending(request, &format!("{command} returned before detachment"), self.wait_for_command(command, count)).await;
+    }
+
+    async fn finish_shell(&self, expected: &[ShellRow<'_>], aborts: usize) {
+        self.session.shutdown().await.unwrap();
+        check_shell(&self.sink, expected);
+        assert_eq!(self.received_count("abort_bash"), aborts);
+    }
+
     async fn shell_while(&self, command: &str, count: usize, during: impl Future<Output = ()>) {
         let (result, ()) = tokio::join!(self.session.shell(command.into(), false), async {
-            wait_for_omp_command(&self.fake, "bash", count).await;
+            self.wait_for_command("bash", count).await;
             during.await;
         });
         result.unwrap();
     }
 
-    async fn detach(&self, count: usize, text: &str, by: &str, file: &str) -> Prompt {
-        let editor_files = DraftAttachments { files: vec![file.into()], ..Default::default() };
-        let prompt = Prompt { editor_files, ..prompt(text, by) };
-        detach_command(&self.fake, "prompt", count, self.session.send(prompt.clone())).await;
-        prompt
+    async fn start_detached(script: &str, sent: Prompt, gate: &str, output: &str) -> (Self, Prompt) {
+        let case = Self::start(script, true).await;
+        case.detach(1, &sent).await;
+        case.to_text(gate, output).await;
+        (case, sent)
+    }
+
+    async fn detach(&self, count: usize, prompt: &Prompt) {
+        self.detach_command("prompt", count, self.session.send(prompt.clone())).await;
     }
 }
 
@@ -1786,7 +1807,8 @@ await-file acknowledge-third
 > {"type":"response","id":"{{after}}","command":"prompt","success":true,"data":{"agentInvoked":false}}
 "#, true).await;
     let detached = String::from("/test ") + &"x".repeat(256 * 1024);
-    let sent = case.detach(1, &detached, "original author", "notes.txt").await;
+    let sent = file_prompt(&detached, "original author", "notes.txt");
+    case.detach(1, &sent).await;
 
     for _ in 1..8 {
         expect_busy(case.session.send(prompt("y".repeat(256 * 1024), ""))).await;
@@ -1832,10 +1854,8 @@ async fn cancelled_prompt_rejected_after_unrelated_anonymous_start_is_not_journa
         + &assistant_text("unrelated", "Unrelated work")
         + &gate_with_effort("reject", rejection, "low")
         + "await-file settle-unrelated\n" + SETTLED;
-    let case = OmpCase::start(&script, true).await;
-    case.detach(1, "rejected text", "rejected author", "rejected.txt").await;
-
-    case.to_text("start-unrelated", "Unrelated work").await;
+    let (case, _) = OmpCase::start_detached(&script, file_prompt("rejected text", "rejected author", "rejected.txt"),
+        "start-unrelated", "Unrelated work").await;
     assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
     case.to_effort("reject", "low").await;
     assert_eq!(case.session.state(), SessionState::Running);
@@ -1873,10 +1893,8 @@ async fn check_cancelled_prompt_result_target(before_reply: &str, after_reply: &
         + r#"> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":true}
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 "#;
-    let case = OmpCase::start(&script, true).await;
-    let sent = case.detach(1, "detached text", "detached author", "detached.txt").await;
-
-    case.to_text("start-turns", "Detached reply").await;
+    let (case, sent) = OmpCase::start_detached(&script, file_prompt("detached text", "detached author", "detached.txt"),
+        "start-turns", "Detached reply").await;
     assert!(case.sink.inner.with_dom(|dom| dom.iter().all(|n| !n.is_user_message())));
     case.to_effort("complete-detached", "low").await;
 
@@ -1892,10 +1910,6 @@ async fn expect_busy(request: impl Future<Output = omgui_util_api::error::Result
     assert_eq!(error.code, Errc::Busy);
 }
 
-async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, count: usize, request: impl Future<Output = T>) {
-    pending(request, &format!("{command} returned before detachment"), wait_for_omp_command(fake, command, count)).await;
-}
-
 #[tokio::test]
 async fn cancelled_slash_command_without_agent_invoked_ack_keeps_its_early_output() {
     let ack = json!({"type":"response","id":"{{detached}}","command":"prompt","success":true,"data":{}});
@@ -1904,10 +1918,8 @@ async fn cancelled_slash_command_without_agent_invoked_ack_keeps_its_early_outpu
         + "> {\"type\":\"command_output\",\"text\":\"Early command output\"}\n"
         + &gate_with_effort("acknowledge-command", ack, "low")
         + &gate_with_effort("complete-command", done, "high");
-    let case = OmpCase::start(&script, true).await;
-    let sent = case.detach(1, "/test", "command author", "notes.txt").await;
-
-    case.to_text("emit-command-output", "Early command output").await;
+    let (case, sent) = OmpCase::start_detached(&script, file_prompt("/test", "command author", "notes.txt"),
+        "emit-command-output", "Early command output").await;
     case.to_effort("acknowledge-command", "low").await;
     case.to_effort("complete-command", "high").await;
 
@@ -1927,7 +1939,8 @@ async fn cancelled_prompt_keeps_running_after_prior_turns_late_result() {
     case.sink.until("the prior turn to settle", turn_done).await;
     case.idle().await;
 
-    let sent = case.detach(2, "Detached prompt", "detached author", "detached.txt").await;
+    let sent = file_prompt("Detached prompt", "detached author", "detached.txt");
+    case.detach(2, &sent).await;
     let frames = case.fake.received();
     let [prior, detached] = prompts::<2>(&frames).map(|frame| frame["id"].as_str().unwrap());
     assert_ne!(prior, detached);
@@ -1975,11 +1988,9 @@ async fn check_cancelled_steer_echo_position(ack_first: bool) {
     case.session.send(prompt("Inspect the project", "")).await.unwrap();
     case.sink.until("the reply before the steer", |dom| dom.iter().any(|n| n.text == "Before steering")).await;
 
-    let editor_files = DraftAttachments { files: vec!["parser.rs".into()], ..Default::default() };
+    let steer = file_prompt("Use the parser", "steering author", "parser.rs");
     let target = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
-    detach_command(&case.fake, "prompt", 2, case.session.steer_with_delivery(target, Prompt {
-        editor_files: editor_files.clone(), ..prompt("Use the parser", "steering author")
-    })).await;
+    case.detach_command("prompt", 2, case.session.steer_with_delivery(target, steer.clone())).await;
     case.to_text("echo-steer", "After steering").await;
     case.to_effort("complete-primary", "low").await;
     case.to_effort("settle-steer", "medium").await;
@@ -1989,7 +2000,7 @@ async fn check_cancelled_steer_echo_position(ack_first: bool) {
             ("user", "Use the parser"), ("assistant", "After steering"),
         ]);
         assert_eq!(rows[2].str_attr(attr::BY), Some("steering author"));
-        assert_eq!(DraftAttachments::from_message(rows[2]).unwrap(), editor_files);
+        assert_eq!(DraftAttachments::from_message(rows[2]).unwrap(), steer.editor_files);
         turn.id
     });
     case.idle().await;
@@ -2039,7 +2050,7 @@ async fn check_cancelled_prompt_result_after_settlement(wire_status: &str, journ
     let script = format!("< prompt detached\nawait-file run-detached\n{AGENT_START}> {start}\n> {delta}\n{SETTLED}")
         + &gate_with_effort("send-result", prompt_result("{{detached}}", wire_status), "low");
     let case = OmpCase::start(&script, true).await;
-    detach_command(&case.fake, "prompt", 1, case.session.send(prompt("Detached prompt", ""))).await;
+    case.detach(1, &prompt("Detached prompt", "")).await;
     case.release("run-detached");
     case.sink.until("the anonymous settlement", turn_done).await;
     let settled = case.sink.inner.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
@@ -2175,15 +2186,18 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
     }
 }
 
+type ShellRow<'a> = (&'a str, &'a str, Option<&'a str>, Option<i64>);
+
 #[track_caller]
-fn check_shell(sink: &WatchSink, expected: &[(&str, &str, Option<&str>)]) {
+fn check_shell(sink: &WatchSink, expected: &[ShellRow<'_>]) {
     sink.inner.with_dom(|dom| {
-        for &(command, status, output) in expected {
+        for &(command, status, output, exit_code) in expected {
             let row = dom.iter().find(|node| node.str_attr(attr::COMMAND) == Some(command))
                 .unwrap_or_else(|| panic!("missing shell job {command}"));
             assert_eq!(row.str_attr(attr::STATUS), Some(status), "{command}");
             assert_eq!(row.int_attr(attr::ENDED).is_some(), status != "running", "{command}");
             if let Some(text) = output { assert_eq!(row.text, text, "{command}"); }
+            if let Some(code) = exit_code { assert_eq!(row.int_attr("exit_code"), Some(code), "{command}"); }
         }
     });
 }
@@ -2196,7 +2210,7 @@ async fn closing_omp_settles_an_in_flight_shell_job() {
     let (interrupted, ()) = tokio::join!(case.session.shell("second".into(), false), async {
         case.sink.until("a pending shell job", |dom| dom.iter().any(|node| node.str_attr(attr::COMMAND) == Some("second"))).await;
         case.session.shutdown().await.unwrap();
-        check_shell(&case.sink, &[("first", "done", Some("finished")), ("second", "cancelled", Some(""))]);
+        check_shell(&case.sink, &[("first", "done", Some("finished"), None), ("second", "cancelled", Some(""), None)]);
     });
     assert_eq!(interrupted.unwrap_err().code, Errc::Closed);
 }
@@ -2211,28 +2225,20 @@ await-file finish-bash
 < bash no_response
 "#, false).await;
 
-    detach_command(&case.fake, "bash", 1, case.session.shell("running".into(), false)).await;
-    let status = |command, expected| check_shell(&case.sink, &[(command, expected, None)]);
-    status("running", "running");
+    case.detach_command("bash", 1, case.session.shell("running".into(), false)).await;
+    check_shell(&case.sink, &[("running", "running", None, None)]);
     expect_busy(case.session.shell("overlap".into(), false)).await;
-    detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
+    case.detach_command("abort_bash", 1, case.session.interrupt()).await;
     for _ in 0..3 {
         tokio::time::timeout(Duration::from_secs(1), case.session.interrupt()).await.unwrap().unwrap();
     }
     case.release("finish-bash");
     case.sink.until("the real bash result", |dom| dom.iter().any(|row| row.str_attr(attr::COMMAND) == Some("running") && row.int_attr(attr::ENDED).is_some())).await;
-    status("running", "error");
-    case.sink.inner.with_dom(|dom| {
-        let row = dom.iter().find(|n| n.str_attr(attr::COMMAND) == Some("running")).unwrap();
-        assert_eq!((row.text.as_str(), row.int_attr("exit_code")), ("actual output", Some(17)));
-    });
+    check_shell(&case.sink, &[("running", "error", Some("actual output"), Some(17))]);
 
-    detach_command(&case.fake, "bash", 2, case.session.shell("no response".into(), false)).await;
-    status("no response", "running");
-    case.session.shutdown().await.unwrap();
-    status("no response", "cancelled");
-    status("running", "error");
-    assert_eq!(received_count(&case.fake, "abort_bash"), 1);
+    case.detach_command("bash", 2, case.session.shell("no response".into(), false)).await;
+    check_shell(&case.sink, &[("no response", "running", None, None)]);
+    case.finish_shell(&[("no response", "cancelled", None, None), ("running", "error", None, None)], 1).await;
 }
 
 #[tokio::test]
@@ -2248,13 +2254,13 @@ await-file finish-bash
 "#, false).await;
 
     tokio::time::timeout(Duration::from_secs(5), case.shell_while("running", 1, async {
-        detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
+        case.detach_command("abort_bash", 1, case.session.interrupt()).await;
         case.session.interrupt().await.unwrap();
         case.release("reject-abort");
 
         loop {
             case.session.interrupt().await.unwrap();
-            if received_count(&case.fake, "abort_bash") == 2 {
+            if case.received_count("abort_bash") == 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2262,9 +2268,7 @@ await-file finish-bash
         case.session.interrupt().await.unwrap();
         case.release("finish-bash");
     })).await.expect("the rejected abort should be retried and the shell should finish");
-    case.session.shutdown().await.unwrap();
-    check_shell(&case.sink, &[("running", "cancelled", Some("partial output"))]);
-    assert_eq!(received_count(&case.fake, "abort_bash"), 2);
+    case.finish_shell(&[("running", "cancelled", Some("partial output"), None)], 2).await;
 }
 
 #[tokio::test]
@@ -2283,7 +2287,7 @@ await-file finish-bash
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut stale = case.session.interrupt();
-        case.shell_while("first", 1, detach_command(&case.fake, "abort_bash", 1, &mut stale)).await;
+        case.shell_while("first", 1, case.detach_command("abort_bash", 1, &mut stale)).await;
 
         case.shell_while("second", 2, async {
             case.session.interrupt().await.unwrap();
@@ -2294,9 +2298,7 @@ await-file finish-bash
         }).await;
         case.session.interrupt().await.unwrap();
     }).await.expect("a stale rejection should not block or repeat the newer abort");
-    case.session.shutdown().await.unwrap();
-    check_shell(&case.sink, &[("first", "done", Some("finished naturally")), ("second", "cancelled", Some("partial output"))]);
-    assert_eq!(received_count(&case.fake, "abort_bash"), 2);
+    case.finish_shell(&[("first", "done", Some("finished naturally"), None), ("second", "cancelled", Some("partial output"), None)], 2).await;
 }
 
 #[tokio::test]
@@ -2507,25 +2509,15 @@ fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
         })),
     ]);
     let (node, d) = details(&dom, "sub-a");
-    assert_eq!(d.index, Some(3));
-    assert_eq!(d.task.as_deref(), Some("refactor bench"));
-    assert_eq!(d.assignment.as_deref(), Some("Rewrite the bench harness"));
-    assert_eq!(d.source.as_deref(), Some("project"));
-    assert_eq!(d.description.as_deref(), Some("bench builder"));
-    assert_eq!(d.last_intent.as_deref(), Some("tune hyperfine"));
-    assert_eq!(d.stage.as_deref(), Some("editing cargo-bench"));
-    assert_eq!(d.completion_percent, Some(42));
-    assert_eq!(d.model_role.as_deref(), Some("default"));
-    assert_eq!(d.thinking_level.as_deref(), Some("medium"));
-    assert_eq!(d.model_route.as_deref(), Some("pool:fallback"));
-    assert_eq!(d.model_fallback, Some(true));
-    assert_eq!(d.advisor, Some(true));
-    assert_eq!(d.model_override, ["a/m1", "b/m2"]);
-    assert_eq!(d.background, Some(true));
-    assert_eq!(d.transcript_available, Some(true));
-    assert_eq!(d.requests, Some(3));
-    assert_eq!(d.tool_count, Some(5));
-    assert_eq!(d.pending, Some(true));
+    assert_eq!(d, RunDetails {
+        index: Some(3), task: Some("refactor bench".into()), assignment: Some("Rewrite the bench harness".into()),
+        source: Some("project".into()), description: Some("bench builder".into()),
+        last_intent: Some("tune hyperfine".into()), stage: Some("editing cargo-bench".into()), completion_percent: Some(42),
+        model_role: Some("default".into()), thinking_level: Some("medium".into()), model_route: Some("pool:fallback".into()),
+        model_fallback: Some(true), advisor: Some(true), model_override: vec!["a/m1".into(), "b/m2".into()],
+        background: Some(true), transcript_available: Some(true), requests: Some(3), tool_count: Some(5),
+        pending: Some(true), last_update_ms: d.last_update_ms, ..RunDetails::default()
+    });
     check_usage(&dom, node, 900, 1200);
     assert_private(node, &["sessions/A.jsonl"]);
 }
@@ -2572,9 +2564,9 @@ fn run_details_tool_starts_and_clears_with_a_bounded_preview() {
         "streaming": {"kind": "call", "tool": "grep", "args": "TODO", "argsKey": "pattern", "intent": "find TODO"},
     }));
     assert_eq!(d.activity, Some(Activity::WritingCall), "writing a call is its own activity");
-    let writing = d.current_tool.expect("tool being written");
-    assert_eq!(writing.name, "grep");
-    assert_eq!(writing.started_ms, None);
+    assert_eq!(d.current_tool, Some(RunTool {
+        name: "grep".into(), intent: Some("find TODO".into()), preview: Some("TODO".into()), ..Default::default()
+    }));
     let (current_tool, d) = tick("running", json!({
         "currentTool": "grep",
         "currentToolIntent": "find TODO",
@@ -2603,19 +2595,15 @@ fn run_details_retry_backoff_and_failure_are_reported_then_cleared() {
         "retryState": {"attempt": 2, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "503 rate limited", "startedAtMs": 99000},
     }));
     assert_eq!(d.activity, Some(Activity::Retrying));
-    let retry = d.retry.unwrap();
-    assert_eq!(retry.attempt, Some(2));
-    assert_eq!(retry.max_attempts, Some(3));
-    assert_eq!(retry.delay_ms, Some(2000));
-    assert_eq!(retry.reason.as_deref(), Some("503 rate limited"));
+    assert_eq!(d.retry, Some(RunRetry {
+        attempt: Some(2), max_attempts: Some(3), delay_ms: Some(2000), reason: Some("503 rate limited".into()),
+    }));
     assert!(d.retry_failure.is_none());
     let (_, d) = tick("running", json!({"streaming": {"kind": "text"}}));
     assert_eq!(d.activity, Some(Activity::WritingResponse), "backoff clears when the retry resolves");
     assert!(d.retry.is_none(), "transient retry state does not linger");
     let (_, d) = tick("failed", json!({"retryFailure": {"attempt": 3, "errorMessage": "exhausted"}}));
-    let failure = d.retry_failure.as_ref().expect("retry failure");
-    assert_eq!(failure.attempt, Some(3));
-    assert_eq!(failure.reason.as_deref(), Some("exhausted"));
+    assert_eq!(d.retry_failure, Some(RunRetry { attempt: Some(3), reason: Some("exhausted".into()), ..Default::default() }));
 }
 
 #[test]
@@ -2641,7 +2629,7 @@ fn run_details_terminal_lifecycles_close_the_card_and_clear_transient_activity()
             assert!(d.activity.is_none() && d.current_tool.is_none() && d.retry.is_none(), "{end}: transients clear and stay cleared");
             assert!(d.pending != Some(true), "{end}: a closed card is never pending");
             assert_eq!(only_usage(&dom, node.id).int_attr(attr::TOTAL_TOKENS), Some(tokens), "{end}");
-            assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "{end}: one card");
+            assert_eq!(jobs(&dom).count(), 1, "{end}: one card");
         }
     }
 }
@@ -2667,7 +2655,7 @@ fn run_details_concurrent_runs_share_the_parent_call_and_keep_distinct_index() {
     ]);
     check_task_run(&dom, "sub-a", 0, "left", 100);
     check_task_run(&dom, "sub-b", 1, "right", 200);
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2);
+    assert_eq!(jobs(&dom).count(), 2);
 }
 
 fn task_start(id: &str) -> Value {
@@ -2679,7 +2667,7 @@ fn reported_run(index: i64, owner: &[(&str, Value)], description: &str, tokens: 
 }
 
 fn card<'a>(dom: &'a Dom, status: &str) -> &'a Node {
-    dom.iter().find(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID) == Some("sub-a") && n.str_attr(attr::STATUS) == Some(status)).unwrap()
+    jobs(dom).find(|n| n.str_attr(attr::ID) == Some("sub-a") && n.str_attr(attr::STATUS) == Some(status)).unwrap()
 }
 
 #[test]
@@ -2693,13 +2681,13 @@ fn run_details_a_restarted_id_with_a_new_owner_blocks_late_progress_and_old_resu
         lifecycle("sub-a", "completed", original),
     ]);
     let dom = sink.dom();
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
+    assert_eq!(jobs(&dom).count(), 1);
     assert!(card(&dom, "done").int_attr(attr::ENDED).is_some());
     let dom = feed(&mut mapper, &sink, [
         task_start("t2"),
         lifecycle("sub-a", "started", new_owner),
     ]).dom();
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2, "a restart opens a second card");
+    assert_eq!(jobs(&dom).count(), 2, "a restart opens a second card");
     let restarted = card(&dom, "running");
     let dom = feed(&mut mapper, &sink, [
         progress(0, "sub-a", "running", original, json!({"tokens": 999, "description": "old run"})),
@@ -2766,7 +2754,7 @@ fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_l
         }
     }});
     let dom = feed(&mut mapper, &sink, [result]).dom();
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "enrichment reuses the card");
+    assert_eq!(jobs(&dom).count(), 1, "enrichment reuses the card");
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(node.str_attr(attr::STATUS), Some("done"), "lifecycle is unchanged");
     assert_eq!(node.id, original.id);
@@ -2816,13 +2804,10 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "availability is shown, not a path");
     assert_private(node, &[secret, host_path, "/private/etc/passwd", "https://private.example", "internalSchema", "apiKey", "debugPayload", "diff --git", "context line repeated"]);
-    assert_eq!(d.recent_tools.len(), 1);
-    let tool = &d.recent_tools[0];
-    assert_eq!(tool.preview, None);
-    assert_eq!(tool.added, Some(12));
-    assert_eq!(tool.removed, Some(0));
-    assert_eq!(tool.error, Some(false));
-    assert_eq!(tool.end_ms, Some(4500));
+    assert_eq!(d.recent_tools, [RunTool {
+        name: "apply_patch".into(), added: Some(12), removed: Some(0), error: Some(false), end_ms: Some(4500),
+        ..Default::default()
+    }]);
     for n in dom.iter() {
         assert!(!n.text.contains(secret), "credentials never enter journal text");
         assert!(!n.text.contains(host_path), "host session paths never enter journal text");
@@ -2843,7 +2828,7 @@ fn run_details_restarted_id_without_parent_call_blocks_stale_transcript_progress
         })),
         lifecycle("sub-a", "failed", original),
     ]);
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2, "the restart keeps its own card");
+    assert_eq!(jobs(&dom).count(), 2, "the restart keeps its own card");
     let older = card(&dom, "done");
     let old_d = RunDetails::from_job(older).expect("old snapshot");
     assert_eq!(old_d.description.as_deref(), Some("old run"));
@@ -2864,7 +2849,7 @@ fn run_details_stray_progress_with_a_mismatched_owner_after_start_opens_no_secon
         lifecycle("sub-a", "started", &[("parentToolCallId", json!("task-1"))]),
         reported_run(0, &[("parentToolCallId", json!("task-9"))], "intruder", 9),
     ]);
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "a contradictory owner never spawns a duplicate row");
+    assert_eq!(jobs(&dom).count(), 1, "a contradictory owner never spawns a duplicate row");
     let (node, d) = details(&dom, "sub-a");
     assert!(d.description.is_none(), "the stray progress does not enrich the known run");
     assert_eq!(dom.children_of_kind(node.id, ElementKind::Usage).count(), 0);
@@ -2880,7 +2865,7 @@ fn run_details_contradictory_call_batch_index_progress_does_not_retarget_the_car
         reported_run(3, owner, "real run", 500),
         reported_run(0, owner, "impostor", 1),
     ]);
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
+    assert_eq!(jobs(&dom).count(), 1);
     check_task_run(&dom, "sub-a", 3, "real run", 500);
 }
 
@@ -2922,7 +2907,7 @@ fn run_details_unrelated_tool_end_enriches_nothing_and_opens_no_turn() {
             ]},
         }}),
     ]);
-    assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 0, "no run matches, so nothing to enrich");
+    assert_eq!(jobs(&dom).count(), 0, "no run matches, so nothing to enrich");
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Turn).count(), 0, "an unrelated result must not synthesize a blank turn");
 }
 
