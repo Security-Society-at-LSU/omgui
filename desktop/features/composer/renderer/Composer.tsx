@@ -135,6 +135,10 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
 
   const scope = id ?? newSession.scope;
   const [goalScope, setGoalScope] = useState<DraftScope | string>();
+  const onComposeGoal = useCallback((enabled: boolean) => {
+    setGoalScope(enabled ? scope : undefined);
+    if (enabled) requestAnimationFrame(() => editor.current?.focus());
+  }, [scope, editor]);
   const composingGoal = goalScope === scope && ompSession && controlAccess?.state.goalStatus !== 'active';
   const [draftBlock, setDraftBlock] = useState<{scope: DraftScope | string; reason: string}>();
   useEffect(() => { setDraftBlock(undefined); }, [scope, sendBlock]);
@@ -156,8 +160,9 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   useEffect(() => {
     if (applicableControls?.state.goalStatus === 'active' && goalScope === scope) setGoalScope(undefined);
   }, [applicableControls?.state.goalStatus, goalScope, scope]);
-  const localRole = Boolean(applicableControls?.state.bound &&
-    !commands?.some(command => command.name === 'role' || command.aliases?.includes('role')));
+  const localRole = useMemo(() => Boolean(applicableControls?.state.bound &&
+    !commands?.some(command => command.name === 'role' || command.aliases?.includes('role'))),
+    [applicableControls?.state.bound, commands]);
   const availableCommands = useMemo(() => !ompSession ? (id ? commands : undefined)
     : !id ? draftModelCommands
     : localRole ? [...(commands ?? []), modelRoleCommand] : commands, [ompSession, id, localRole, commands]);
@@ -262,9 +267,8 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const shortcuts = useId();
   const promptHarness = harness && (id ? harness : harnessNames[harness] ?? harness);
   const hasSubmittableDraft = hasDraftContent(draft) && !sending && (id !== null || !newSession.starting);
-  const localModelCommand = effectiveHarness === 'omp' && !id && !isNonlocal && Boolean(applicableControls) &&
-    draftModelCommand(draft.text) !== undefined;
-  const canSubmit = hasSubmittableDraft && (id !== null || canStart || localModelCommand);
+  const canSubmit = hasSubmittableDraft && (id !== null || canStart ||
+    (ompSession && !!applicableControls && draftModelCommand(draft.text) !== undefined));
   const images = useMemo(() => activeImages(draft), [draft]);
   const attachedFiles = draft.files;
 
@@ -576,10 +580,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
           project={project ?? null} onControlAccess={publishControls}
           workspaceRevision={id ? undefined : newSession.scope.workspaceRevision}
           resume={id ? reconnect : undefined} resuming={reconnecting} sending={sending}
-          composingGoal={composingGoal} onComposeGoal={enabled => {
-            setGoalScope(enabled ? scope : undefined);
-            if (enabled) requestAnimationFrame(() => editor.current?.focus());
-          }}
+          composingGoal={composingGoal} onComposeGoal={onComposeGoal}
           onModelReady={onModelReady}
           settingsHost={chatSettings.host} feedbackHost={controlFeedback.host} />
       </HStack>

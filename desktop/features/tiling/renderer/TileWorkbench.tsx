@@ -111,13 +111,12 @@ function resetMenuScroll(event: React.ToggleEvent<HTMLElement>) {
   if (event.newState === 'closed') event.currentTarget.scrollTop = 0;
 }
 
-function MenuContents({isOpen, filter, children}: {isOpen: boolean; filter?: ReactNode; children: ReactNode}) {
+function MenuContents({filter, children}: {filter?: ReactNode; children: ReactNode}) {
   const [query, setQuery] = useState('');
   const search = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
-    if (isOpen) search.current?.focus({preventScroll: true});
-    else setQuery('');
-  }, [isOpen]);
+    search.current?.focus({preventScroll: true});
+  }, []);
   const terms = useMemo(() => query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [query]);
   function navigate(event: KeyboardEvent<HTMLElement>) {
     if (event.defaultPrevented || event.nativeEvent.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -150,7 +149,7 @@ function MenuContents({isOpen, filter, children}: {isOpen: boolean; filter?: Rea
         <TextInput ref={search} label="Search menu" isLabelHidden startIcon="search" size="sm" width="100%" hasClear
           autoComplete="off" hasSpellCheck={false} placeholder="Search menu…" value={query} onChange={setQuery} />
       </VStack>
-      {isOpen && filter && <VStack style={{flexShrink: 0}}>{filter}</VStack>}
+      {filter && <VStack style={{flexShrink: 0}}>{filter}</VStack>}
     </HStack>
     <MenuQuery.Provider value={terms}>{children}</MenuQuery.Provider>
     {terms.length > 0 && <Text className="tile-menu-empty" role="status" color="secondary">No matches</Text>}
@@ -201,8 +200,8 @@ function AddMenu({id, pane, filter, available, reveal, hidden, canAdd, titleFor,
 }) {
   const popover = useRef<HTMLElement>(null);
   const [isOpen, setOpen] = useState(false);
-  const hiddenChoices = hidden.map(other => ({id: other.id, active: other.active, title: titleFor(other.active)}))
-    .sort((a, b) => a.title.localeCompare(b.title));
+  const hiddenChoices = isOpen ? hidden.map(other => ({id: other.id, active: other.active, title: titleFor(other.active)}))
+    .sort((a, b) => a.title.localeCompare(b.title)) : [];
   function open(choice: TileChoice) {
     popover.current?.hidePopover();
     dispatch({type: 'open', pane: pane.id, tile: makeTile(choice)});
@@ -210,23 +209,23 @@ function AddMenu({id, pane, filter, available, reveal, hidden, canAdd, titleFor,
   }
   return <section ref={popover} id={id} className="tile-popover" popover="auto" role="dialog" aria-label="Add tile"
     onBeforeToggle={resetMenuScroll} onToggle={event => setOpen(event.newState === 'open')}>
-    <MenuContents isOpen={isOpen} filter={filter}>
+    {isOpen && <MenuContents filter={filter}>
       {retry && <MenuItem label="Retry loading user tiles" onClick={() => {
         popover.current?.hidePopover();
         retry();
         refocusTab();
       }} />}
       {!canAdd && <Text className="tile-menu-caption">Tile limit reached. Close a tile or replace it in Arrange layout.</Text>}
-      {isOpen && <TileMenuChoices choices={[...(canAdd ? available : []), ...reveal].sort((a, b) => a.label.localeCompare(b.label))}
+      <TileMenuChoices choices={[...(canAdd ? available : []), ...reveal].sort((a, b) => a.label.localeCompare(b.label))}
         render={choice => <MenuItem key={choice.key} label={choice.label} icon={choice.icon} tile={choice.value}
-          switchTo={choice.switchTo} onClick={() => open(choice)} />} />}
+          switchTo={choice.switchTo} onClick={() => open(choice)} />} />
       {hidden.length > 0 && <Text className="tile-menu-caption">Hidden panes</Text>}
       {hiddenChoices.map(other => <MenuItem key={other.id} tile={other.active} label={`Restore ${other.title} pane`} onClick={() => {
         popover.current?.hidePopover();
         dispatch({type: 'restore', pane: other.id});
         refocusTab();
       }} />)}
-    </MenuContents>
+    </MenuContents>}
   </section>;
 }
 
@@ -305,7 +304,7 @@ function ArrangeMenu({id, pane, panes, filter, hideOpen, available, reveal, hidd
       setOpen(event.newState === 'open');
       if (event.newState === 'closed') setMode(null);
     }}>
-    <MenuContents isOpen={isOpen} key={mode} filter={selecting && filter}>
+    {isOpen && <MenuContents key={mode} filter={selecting && filter}>
       {locked ? <MenuItem label="Unlock layout" onClick={() => apply({type: 'lock'})} /> : mode === null ? <>
         <section className="tile-arrange-small">
           <MenuItem label="Add or reveal tile" disabled={!hideOpen && !(canAdd && available.length || reveal.length)} onClick={() => setMode('add')} />
@@ -370,7 +369,7 @@ function ArrangeMenu({id, pane, panes, filter, hideOpen, available, reveal, hidd
           refocusTab();
         }} />
       </>}
-    </MenuContents>
+    </MenuContents>}
   </section>;
 }
 
@@ -608,8 +607,11 @@ export interface TileWorkbenchCommands {
   readonly snapshot: LayoutSnapshot | undefined;
 }
 
-export type TileView = {instance: BuiltinInstance; host: HTMLElement; shown: boolean; visible: ReadonlySet<Tile>; detached: boolean};
-export type TileRenderers = {readonly [T in Exclude<CoreTile, 'blank'>]: (view: TileView) => ReactNode} & {
+export type TileView = {instance: BuiltinInstance; host: HTMLElement; shown: boolean; detached: boolean};
+type SharedSlotView = TileView & {visible: ReadonlySet<Tile>};
+export type TileRenderers = {
+  readonly [T in Exclude<CoreTile, 'blank'>]: (view: T extends 'chat' | 'session' ? SharedSlotView : TileView) => ReactNode;
+} & {
   extensionTile(tile: string): ReactNode;
 };
 
@@ -631,6 +633,14 @@ type WorkbenchProps = {
   commandsRef?: RefObject<TileWorkbenchCommands | null>;
 };
 
+function sameVisibleOrder(previous: ReadonlySet<Tile>, next: ReadonlySet<Tile>) {
+  if (previous === next) return true;
+  if (previous.size !== next.size) return false;
+  const order = previous.values();
+  for (const tile of next) if (order.next().value !== tile) return false;
+  return true;
+}
+
 const BuiltinTileContent = memo(function BuiltinTileContent({instance, host, tile, shown, visible, detached, tiles}: {
   instance: BuiltinInstance; host: HTMLElement;
   tile: Exclude<BuiltinTile, 'blank'>; shown: boolean; visible: ReadonlySet<Tile>; detached: boolean; tiles: TileRenderers;
@@ -649,7 +659,8 @@ const BuiltinTileContent = memo(function BuiltinTileContent({instance, host, til
   if (!previous.shown && !next.shown) return true;
   const renderer = isCoreTile(next.tile) ? next.tile : 'extensionTile';
   return previous.shown === next.shown && previous.detached === next.detached &&
-    previous.visible === next.visible && previous.tiles[renderer] === next.tiles[renderer];
+    previous.tiles[renderer] === next.tiles[renderer] &&
+    ((renderer !== 'chat' && renderer !== 'session') || sameVisibleOrder(previous.visible, next.visible));
 });
 
 export function TileWorkbench({tiles, renderUserTile, definitions, unavailable, author, compact, initialSessionReady,

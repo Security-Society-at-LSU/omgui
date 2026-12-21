@@ -712,14 +712,15 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
   const current = useLiveTranscript();
   const live = current.id === id ? current : read;
   const messages = useOutgoing(live.data?.messages);
+  const layoutMessages = messages === live.data?.messages ? data?.messages : messages;
   const streamingId = live.streamingId;
   const {children, stop: stopChild} = useDelegatedChildren({session: id, visible: shown});
   const [childTab, setChildTab] = useState('parent');
   const selectedChild = children?.find(child => child.childSessionId === childTab);
   const jump = options.activityChatJump?.sessionId === id ? options.activityChatJump : undefined;
   useLayoutEffect(() => { if (jump) setChildTab('parent'); }, [jump]);
-  const jumpIndex = useMemo(() => jump && messages ? messages.findIndex(row => row.id === jump.anchor) : -1,
-    [jump, messages]);
+  const jumpIndex = useMemo(() => jump && layoutMessages ? layoutMessages.findIndex(row => row.id === jump.anchor) : -1,
+    [jump, layoutMessages]);
   const parentVisible = shown && !selectedChild;
   const voiceHistory = useVoiceHistory(id);
   const working = data?.working ?? false;
@@ -760,19 +761,21 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
     return () => document.removeEventListener('copy', copy);
   }, [detached, scroll, parentVisible]);
   const cwd = live.data?.cwd ?? data?.cwd;
+  const galleryMessages = working ? layoutMessages : messages;
   const previousGalleries = useRef<{id: string; map: ReadonlyMap<string, readonly SurfaceReferenceItem[]>}>(undefined);
   const galleries = useMemo(() => {
-    if (!id || id.startsWith('peer:') || !messages) return emptyGalleries;
+    if (!id || id.startsWith('peer:') || !galleryMessages) return emptyGalleries;
     const previous = previousGalleries.current?.id === id ? previousGalleries.current.map : undefined;
-    const next = turnSurfaceReferences(messages, {working, cwd, previous});
+    const next = turnSurfaceReferences(galleryMessages, {working, cwd, previous});
     previousGalleries.current = {id, map: next};
     return next;
-  }, [id, messages, working, cwd]);
+  }, [id, galleryMessages, working, cwd, turnSurfaceReferences]);
+  const anchors = useMemo(() => transcriptReady && voiceHistory.length ? voiceAnchors(layoutMessages, voiceHistory) : undefined,
+    [transcriptReady, voiceHistory, layoutMessages, voiceAnchors]);
   const messageRows = useMemo(() => {
     if (!messages) return;
     const latest = thoughtStream.expandLatest ? latestToolIndex(messages) : -1;
     const groupHistory = thoughtStream.groupHistory;
-    const anchors = transcriptReady && voiceHistory.length ? voiceAnchors(messages, voiceHistory) : undefined;
     const rows: ReactNode[] = [];
     const appendVoice = (start: number, end = start) => {
       if (!anchors) return;
@@ -807,7 +810,7 @@ function Conversation({options, read, shown, detached, positions, needsInput, st
       appendVoice(index);
     }
     return rows;
-  }, [id, first, messages, streamingId, working, PendingMessage, transcriptReady, voiceHistory, jump, jumpIndex, galleries, thoughtStream]);
+  }, [id, first, messages, streamingId, working, PendingMessage, anchors, jump, jumpIndex, galleries, thoughtStream]);
 
   const toast = useToast();
   const bindChatZoom = useCallback((node: HTMLDivElement | null) => {

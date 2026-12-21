@@ -1,12 +1,18 @@
 export function historyFilter<T>(key: (row: T) => string, searchable: (row: T) => string) {
   return (rows: readonly T[], query: string, pins: ReadonlySet<string> | null): T[] => {
     const terms = query.toLocaleLowerCase().match(/\S+/g);
-    const matching = terms ? rows.filter(row => {
-      const text = searchable(row).toLocaleLowerCase();
-      return terms.every(term => text.includes(term));
-    }) : rows.slice();
-    if (pins?.size) matching.sort((a, b) => Number(pins.has(key(b))) - Number(pins.has(key(a))));
-    return matching;
+    if (!terms && !pins?.size) return rows.slice();
+    const pinned: T[] = [];
+    const matching: T[] = [];
+    for (const row of rows) {
+      if (terms) {
+        const text = searchable(row).toLocaleLowerCase();
+        if (!terms.every(term => text.includes(term))) continue;
+      }
+      if (pins?.size && pins.has(key(row))) pinned.push(row);
+      else matching.push(row);
+    }
+    return pinned.length ? pinned.concat(matching) : matching;
   };
 }
 

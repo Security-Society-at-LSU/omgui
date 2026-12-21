@@ -1,6 +1,6 @@
 import {client} from './client';
 import type {DiffPanelProps} from './api';
-import {useEffect, useState} from 'react';
+import {memo, useEffect, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {CodeBlock} from '@astryxdesign/core/CodeBlock';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -34,7 +34,7 @@ function ChangedFiles({files, untracked}: {files?: ProjectDiffFile[]; untracked?
   </VStack>;
 }
 
-export function DiffPanel({session, project, mobile}: DiffPanelProps) {
+export const DiffPanel = memo(function DiffPanel({session, project, mobile}: DiffPanelProps) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<ProjectDiff | {status: 'error'; message: string}>();
 
@@ -83,4 +83,4 @@ export function DiffPanel({session, project, mobile}: DiffPanelProps) {
         })}
       </VStack>}
   </VStack>;
-}
+});

@@ -459,7 +459,8 @@ function RunGraph({run: snapshot, act}: {run: DetailedJamRun; act: (action: JamA
     node.state !== 'done' || (node.definition !== null && !/@\d+$/.test(node.id))
   ), [snapshot.nodes]);
   const hidden = compact.length ? snapshot.nodes.length - compact.length : 0;
-  const run = !hidden || showHistory ? snapshot : {...snapshot, nodes: compact};
+  const run = useMemo(() => !hidden || showHistory ? snapshot : {...snapshot, nodes: compact},
+    [hidden, showHistory, snapshot, compact]);
   const [selection, choose] = useState<string | null>(null);
   const [camera, setCamera] = useState<Camera | null>(null);
   const [pending, setPending] = useState<LayoutAction[]>([]);

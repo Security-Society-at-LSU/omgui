@@ -76,6 +76,7 @@ type ActiveStream = {
   token: string;
   next: number;
   insert: number;
+  turnStart: number;
   rows: Record<MessageDelta['role'], Map<string, number>>;
   assistant?: string;
   output?: {since: number; last: number; bytes: number; rate?: number};
@@ -109,7 +110,9 @@ function startStream(token: string, messages: Messages): ActiveStream {
   const rows = {assistant: new Map<string, number>(), reasoning: new Map<string, number>()};
   let insert = messages.length;
   while (insert && messages[insert - 1].role === 'queued') insert--;
-  return {token, next: 0, insert, rows};
+  let turnStart = insert;
+  while (turnStart && messages[turnStart - 1].role !== 'user') turnStart--;
+  return {token, next: 0, insert, turnStart, rows};
 }
 
 const outputIdleMs = 2000;
@@ -321,9 +324,13 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
         if (entry !== selected || stream !== entry.stream) return;
         stream.frame = undefined;
         const before = entry.read.data!;
+        let currentTurnOnly = true;
+        if (stream.appends) for (const index of stream.appends.keys()) {
+          if (index < stream.turnStart) currentTurnOnly = false;
+        }
         const data = flushAppends(before, stream);
         entry.read = {...entry.read, data, streamingId: stream.assistant};
-        publish(entry.read, data.composerActivity === before.composerActivity);
+        publish(entry.read, currentTurnOnly && data.composerActivity === before.composerActivity);
       });
     }
     if (data !== previous) {

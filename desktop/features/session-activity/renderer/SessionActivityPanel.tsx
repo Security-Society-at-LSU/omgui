@@ -1,4 +1,4 @@
-import {useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
+import {memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
 import {ContextMenu} from '@astryxdesign/core/ContextMenu';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -161,7 +161,7 @@ function Stat({icon, label, value, partial, children}: {
   </VStack>;
 }
 
-function Overview({tree, readings}: {tree: ActivityTree; readings: ActivityMetrics}) {
+const Overview = memo(function Overview({tree, readings}: {tree: ActivityTree; readings: ActivityMetrics}) {
   const {wallMs, stepMs, tokens, inputTokens, outputTokens, failures, calls} = readings;
   const source = tree.context;
   const context = source?.context;
@@ -186,7 +186,24 @@ function Overview({tree, readings}: {tree: ActivityTree; readings: ActivityMetri
       {calls.value === undefined ? notRecorded : `${formatCount(calls.value)} tool call${calls.value === 1 ? '' : 's'}`}
     </Stat>
   </HStack>;
-}
+});
+
+const RowLabel = memo(function RowLabel({row, label}: {row: ActivityRow; label: string}) {
+  return <>
+    <HStack className="activity-name" vAlign="center" gap={2}>
+      <Glyph name={row.kind} />
+      <Text weight={row.kind === 'turn' ? 'bold' : 'medium'} maxLines={1} hasTruncateTooltip={false}>
+        {label}
+      </Text>
+      {row.kind === 'model' && row.usage?.total !== undefined &&
+        <Text className="activity-model-tokens" color="secondary">{formatCount(row.usage.total)} tokens</Text>}
+    </HStack>
+    <HStack className="activity-state" gap={1.5} vAlign="center">
+      <Glyph name={stateIcon(row.status)} /><Text color="inherit" weight="medium" maxLines={1}
+        hasTruncateTooltip={false}>{stateLabel(row)}</Text>
+    </HStack>
+  </>;
+});
 
 function Track({row, range}: {row: ActivityRow; range: NonNullable<ActivityTree['range']>}) {
   const {started, ended} = row;
@@ -412,21 +429,11 @@ function ActivityTimeline({tree, metrics, onForked, onRewound, refresh, onTree, 
         <VStack ref={canvas} className="activity-timeline-canvas" role="presentation">
           {entries.slice(start, end).map(entry => {
             const {row, index, depth, position, siblingCount} = entry;
+            const label = recordName(entry);
             const turn = row.kind === 'turn' && Number.isSafeInteger(Number(row.id))
-              ? {turnNodeId: Number(row.id), rowId: row.id, label: recordName(entry)} : undefined;
+              ? {turnNodeId: Number(row.id), rowId: row.id, label} : undefined;
             const content = <HStack className="activity-grid" height="100%" onClick={() => select(entry, true)}>
-              <HStack className="activity-name" vAlign="center" gap={2}>
-                <Glyph name={row.kind} />
-                <Text weight={row.kind === 'turn' ? 'bold' : 'medium'} maxLines={1} hasTruncateTooltip={false}>
-                  {recordName(entry)}
-                </Text>
-                {row.kind === 'model' && row.usage?.total !== undefined &&
-                  <Text className="activity-model-tokens" color="secondary">{formatCount(row.usage.total)} tokens</Text>}
-              </HStack>
-              <HStack className="activity-state" gap={1.5} vAlign="center">
-                <Glyph name={stateIcon(row.status)} /><Text color="inherit" weight="medium" maxLines={1}
-                  hasTruncateTooltip={false}>{stateLabel(row)}</Text>
-              </HStack>
+              <RowLabel row={row} label={label} />
               {range && <Track row={row} range={range} />}
               <Text className="activity-duration" justify="end" hasTabularNumbers maxLines={1} hasTruncateTooltip={false}>
                 {row.durationMs === undefined ? '—' : duration(row.durationMs)}
@@ -577,7 +584,7 @@ function formatMetric(metric: ActivityMetric, format: (value: number) => string)
   return metric.coverage === 'partial' ? `${value} (partial)` : value;
 }
 
-function Metrics({readings}: {readings: ActivityMetrics}) {
+const Metrics = memo(function Metrics({readings}: {readings: ActivityMetrics}) {
   return <VStack as="dl" className="activity-timeline-readings">
     <Reading label="Elapsed wall time" value={formatMetric(readings.wallMs, duration)} />
     <Reading label="Summed step time" value={formatMetric(readings.stepMs, duration)} />
@@ -591,4 +598,4 @@ function Metrics({readings}: {readings: ActivityMetrics}) {
     <Reading label="Cache read tokens" value={formatMetric(readings.cacheReadTokens, formatCount)} />
     <Reading label="Cache write tokens" value={formatMetric(readings.cacheWriteTokens, formatCount)} />
   </VStack>;
-}
+});

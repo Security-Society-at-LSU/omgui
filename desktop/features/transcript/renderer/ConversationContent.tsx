@@ -274,17 +274,22 @@ const MarkdownSection = memo(function MarkdownSection({text}: {text: string}) {
     plugins={useMessagePlugins(text, session)}>{text}</Markdown>;
 });
 
+const minSectionLength = 1024;
+
 function StreamingMarkdown({text, sessionId}: {text: string; sessionId?: string}) {
-  const [parser] = useState(() => createIncrementalState<true>());
-  const completeLines = text.slice(0, text.lastIndexOf('\n') + 1);
+  const completeEnd = text.length > minSectionLength ? text.lastIndexOf('\n') + 1 : 0;
+  const canSplit = completeEnd > minSectionLength;
+  const parser = useMemo(() => canSplit ? createIncrementalState<true>() : undefined, [canSplit]);
+  const completeLines = canSplit ? text.slice(0, completeEnd) : '';
   const sections = useMemo(() => {
+    if (!parser) return {parts: [], start: 0};
     parseMarkdownIncremental(completeLines, parser, {math: true, sourceRanges: true});
     const settled = parser.settledBlocks;
     const parts: ReactNode[] = [];
     let start = 0;
     for (let i = 1; i < settled.length; i++) {
       const end = settled[i].range?.start;
-      if (end === undefined || end - start < 1024) continue;
+      if (end === undefined || end - start < minSectionLength) continue;
       if (isSettledPreview(settled[i - 1]) && isSettledPreview(settled[i])) continue;
       parts.push(<MarkdownSection key={start} text={completeLines.slice(start, end)} />);
       start = end;

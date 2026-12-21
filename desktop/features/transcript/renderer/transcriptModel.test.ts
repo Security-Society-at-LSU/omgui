@@ -248,6 +248,18 @@ test('switching back can reuse a recent transcript, but not after that session c
   assert.equal(reads[4].id, 'a');
 });
 
+test('late text in a completed turn refreshes the layout used by chat galleries', async () => {
+  const {store, reads, flushFrame} = transcripts();
+  store.select('a');
+  const data = transcript('earlier');
+  data.messages.push({id: 'prompt', role: 'user', text: 'Next turn'});
+  reads[0].resolve({...data, working: true, stream: 'live'});
+  await Promise.resolve();
+  push(store, append('live', 0, ' link'));
+  flushFrame();
+  assert.equal(store.getLayoutSnapshot().data!.messages[0].text, 'earlier link');
+});
+
 test('a queued delivery invalidates its session without replacing the active stream', async () => {
   const {store, reads, flushFrame} = transcripts();
   store.select('b');

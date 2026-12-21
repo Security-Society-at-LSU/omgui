@@ -8,7 +8,7 @@ import {Popover} from '@astryxdesign/core/Popover';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
-import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps} from 'react';
+import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps} from 'react';
 import {createPortal} from 'react-dom';
 import type {ComposerControlAccess, ControlKind, SessionControlsProps, SessionControlSelection, SessionControlState} from '../shared/api';
 import type {SessionChatMode, SessionLaunchChoices} from '../../sessions/shared/api';
@@ -169,11 +169,11 @@ function permissionOption(id: string, harness: string, isDraft: boolean) {
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
 const noEfforts: readonly string[] = [];
 
-export function SessionControls(props: SessionControlsProps) {
+export const SessionControls = memo(function SessionControls(props: SessionControlsProps) {
   const {session, harness, project} = props;
   if (session?.startsWith('peer:') || (!session && !harness)) return null;
   return <Controls key={JSON.stringify([session, harness, session ? null : project, props.workspaceRevision])} {...props} />;
-}
+});
 
 function Controls({session, harness, project = null, workspaceRevision, onControlAccess, onModelReady,
   resume, resuming, sending, settingsHost, feedbackHost, composingGoal, onComposeGoal}: SessionControlsProps) {

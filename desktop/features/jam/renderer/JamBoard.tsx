@@ -314,7 +314,10 @@ function Board({snapshot, act}: Props) {
     if (feed.current) feed.current.scrollTop = 0;
   }
 
-  const visible = data?.posts.filter(post => (!unreadOnly || post.unread || post.id === open) && (!mentionsOnly || post.mentioned));
+  const visible = useMemo(() => {
+    if (!unreadOnly && !mentionsOnly) return data?.posts;
+    return data?.posts.filter(post => (!unreadOnly || post.unread || post.id === open) && (!mentionsOnly || post.mentioned));
+  }, [data, unreadOnly, mentionsOnly, open]);
   return <StackItem className="jam-board" size="fill">
     <StackItem className="jam-board-layout">
       <nav className="jam-board-channels" aria-label="Channels" data-expanded={picker}>

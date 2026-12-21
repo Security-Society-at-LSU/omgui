@@ -1,5 +1,5 @@
 import {client} from './client';
-import {useEffect, useState, type CSSProperties, type ReactNode} from 'react';
+import {memo, useCallback, useEffect, useState, type CSSProperties, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
@@ -40,7 +40,7 @@ function Folder({name, parent, ...browse}: Browse & {name: string; parent: strin
   </>;
 }
 
-function Directory({session, project, path, onOpen}: Browse & {path: string[]}) {
+const Directory = memo(function Directory({session, project, path, onOpen}: Browse & {path: string[]}) {
   const [listing, setListing] = useState<ProjectDirectoryResult>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -70,7 +70,7 @@ function Directory({session, project, path, onOpen}: Browse & {path: string[]}) 
     </VStack> : !listing.truncated && <FileMessage>No browsable entries.</FileMessage>}
     {listing.truncated && <FileMessage>This folder has more entries than can be shown.</FileMessage>}
   </>;
-}
+});
 
 function FileRow({name, directory, parent, session, project, onOpen}: Browse & {name: string; directory: boolean; parent: string[]}) {
   return <li>{directory
@@ -109,12 +109,14 @@ export function ProjectFilePreview({session, path, project}: {session: string; p
 
 export function FilesPanel({session, project}: {session: string; project: string}) {
   const [selection, setSelection] = useState<{path: string[]; version: number}>();
+  const onOpen = useCallback((path: string[]) => {
+    setSelection(previous => ({path, version: (previous?.version ?? 0) + 1}));
+  }, []);
   return <VStack as="section" aria-label="Project files" className="files-browser" data-preview={!!selection}
     width="100%" height="100%" minHeight={0} isScrollable padding={3} gap={2}>
     <Text as="p" type="supporting" color="secondary" maxLines={1}>Files for {project}</Text>
     <VStack isScrollable className="files-tree">
-      <Directory session={session} project={project} path={rootPath}
-        onOpen={path => setSelection(previous => ({path, version: (previous?.version ?? 0) + 1}))} />
+      <Directory session={session} project={project} path={rootPath} onOpen={onOpen} />
     </VStack>
     {selection ? <ProjectFilePreview key={selection.version} session={session} project={project} path={selection.path} />
       : <Text as="p" type="supporting" color="secondary">Select a file to preview its text.</Text>}

@@ -6,7 +6,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {useSlots} from './slots';
 import {client} from './client';
-import {groupModels} from './groupModels';
+import {filterGroups, groupModels} from './groupModels';
 import {WorkflowsScreen} from './WorkflowsScreen';
 import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
@@ -30,6 +30,10 @@ const apiName = (api: string) => api === 'openai-completions' ? 'OpenAI compatib
 function Overrides({settings, busy, change}: {settings: ModelSettings; busy: boolean; change: EditModel}) {
   const [draft, setDraft] = useState<ModelOverride & {revision: string; existing: boolean}>();
   const selectorsId = useId();
+  const editing = draft !== undefined;
+  const selectors = useMemo(() => editing && <datalist id={selectorsId}>
+    {settings.models.map(model => <option key={model.selector} value={model.selector} />)}
+  </datalist>, [selectorsId, settings.models, editing]);
   return <VStack gap={2}>
     {!draft && <HStack gap={1} wrap="wrap">
       {settings.overrides.map(item => <Button key={item.selector} label={`Edit ${item.selector}`} size="sm" variant="ghost"
@@ -45,7 +49,7 @@ function Overrides({settings, busy, change}: {settings: ModelSettings; busy: boo
       void change({kind: 'override', value: {selector, fields}}, revision).then(saved => {if (saved) setDraft(undefined);});
     }}>
       <label>Model selector<input placeholder="Choose or enter provider/model" list={selectorsId} value={draft.selector} required disabled={busy || draft.existing} onChange={event => setDraft({...draft, selector: event.currentTarget.value})} /></label>
-      <datalist id={selectorsId}>{settings.models.map(model => <option key={model.selector} value={model.selector} />)}</datalist>
+      {selectors}
       <VStack className="models-fields" gap={2}>{settings.overrideFields.map(({key, kind}) => {
         const field = draft.fields[key];
         const update = (value?: string | number | boolean) => {
@@ -77,9 +81,12 @@ type SettingsProps = {settings: ModelSettings; busy: boolean; change: EditModel}
 
 function EnabledModels({settings, busy, change}: SettingsProps) {
   const [query, setQuery] = useState('');
-  const groups = useMemo(() => groupModels(settings.models, settings.providers, query), [settings, query]);
+  const catalog = useMemo(() => groupModels(settings.models, settings.providers), [settings.models, settings.providers]);
+  const groups = useMemo(() => filterGroups(catalog, query), [catalog, query]);
+  const enabled = useMemo(() => settings.models.filter(item => item.enabled).length, [settings.models]);
+  const expand = groups.length === 1 || !!query.trim();
   return <details className="models-section">
-    <summary>Enabled models · {settings.models.filter(item => item.enabled).length} of {settings.models.length}</summary>
+    <summary>Enabled models · {enabled} of {settings.models.length}</summary>
     {settings.models.length === 0 ? <Text type="supporting">No models reported by OMP.</Text> :
       <VStack gap={1} className="models-groups">
         <VStack className="preferences-fields" gap={1}>
@@ -87,7 +94,7 @@ function EnabledModels({settings, busy, change}: SettingsProps) {
             onChange={event => setQuery(event.currentTarget.value)} />
         </VStack>
         {!groups.length && <Text type="supporting" role="status">No matching models.</Text>}
-        {groups.map(group => <details className="models-section" key={group.id} open={groups.length === 1 || !!query.trim()}>
+        {groups.map(group => <details className="models-section" key={group.id} open={expand}>
           <summary title={group.id}>{group.name} · {group.models.filter(item => item.enabled).length} of {group.models.length}</summary>
           <ul className="preferences-list models-checks">{group.models.map(model => <li key={model.selector}>
             <label title={model.selector}><input type="checkbox" checked={model.enabled} disabled={busy}

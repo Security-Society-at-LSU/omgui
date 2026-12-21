@@ -98,7 +98,8 @@ export function useProfileManagement() {
   const [notice, setNotice] = useState<string>();
 
   useEffect(() => {
-    void profilesStore().refresh();
+    const store = profilesStore();
+    if (!store.getState().loading) void store.refresh();
   }, []);
 
   async function mutate(work: (commit: ProfilesStore['set']) => Promise<string | undefined>) {
