@@ -68,12 +68,12 @@ impl Node {
         self.children.iter().find_map(|c| if c.name == name { Some(c) } else { c.find(name) })
     }
 
-    pub fn descendants<'a>(&'a self, name: &'a str, out: &mut Vec<&'a Node>) {
+    pub fn descendants(&self, name: &str, visit: &mut impl FnMut(&Node)) {
         for c in &self.children {
             if c.name == name {
-                out.push(c);
+                visit(c);
             }
-            c.descendants(name, out);
+            c.descendants(name, visit);
         }
     }
 }

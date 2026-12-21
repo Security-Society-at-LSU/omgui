@@ -41,6 +41,10 @@ fn text_in_flipped_groups_is_not_mirrored() {
     let page = render(vec![flipped(true, false, false)], &identity);
     let (b, r) = (ink_x(&page, 0, 40, black), ink_x(&page, 0, 40, red));
     assert!(b > 100.0 && b < r, "black {b} red {r}");
+    let faded = Frame::single(2, None, ShapeState { opacity: 0.9, ..ShapeState::default() });
+    let layer = render(vec![flipped(true, false, false)], &faded);
+    assert!((ink_x(&layer, 0, 40, black) - b).abs() < 1.0);
+    assert!((ink_x(&layer, 0, 40, red) - r).abs() < 1.0);
     let page = render(vec![flipped(false, true, false)], &identity);
     let (b, r) = (ink_x(&page, 60, 100, black), ink_x(&page, 60, 100, red));
     assert!(b > r, "black {b} red {r}");
@@ -77,7 +81,7 @@ fn translucency_and_reveal_layers_cover_only_the_element() {
     let fonts = Fonts::none();
     let ctx = Ctx { pres: &pres, fonts: &fonts, scale: 2.0, frame: &Frame::default() };
     let small = shape(1, xf(10.0, 10.0, 20.0, 20.0), Fill::Solid(RED), None);
-    let b = element_bounds(&ctx, &small, &small.xfrm, Transform::from_scale(2.0, 2.0)).unwrap();
+    let b = element_bounds(&ctx, &small, &small.xfrm, Transform::from_scale(2.0, 2.0), &mut None).unwrap();
     assert!(b.left() >= 15.0 && b.right() <= 65.0 && b.width() < 50.0 && b.height() < 50.0, "{b:?}");
     let children = vec![shape(2, xf(10.0, 10.0, 40.0, 40.0), Fill::Solid(RED), None), shape(3, xf(30.0, 10.0, 40.0, 40.0), Fill::Solid(RED), None)];
     let faded = Frame::single(1, None, ShapeState { opacity: 0.5, ..ShapeState::default() });

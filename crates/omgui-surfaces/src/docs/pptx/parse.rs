@@ -73,20 +73,14 @@ pub(crate) struct Layout {
     pub master: Rc<Master>,
 }
 
-struct ShapeContext<'a> {
-    sources: [Option<&'a Node>; 2],
-    placeholder: Option<&'a Placeholder>,
-    map: &'a Map,
-    extent: (f64, f64),
-    group_fill: &'a Fill,
-}
-
 pub(crate) struct Scope<'a> {
     pub rels: &'a Rels,
     pub colors: Colors<'a>,
     pub origin: Origin,
     pub layout: &'a Layout,
     pub index: usize,
+    map: &'a Map,
+    group_fill: &'a Fill,
     depth: usize,
 }
 
@@ -370,14 +364,15 @@ impl Loader<'_, '_> {
         ];
         let map = [&root, &layout.root].into_iter().find_map(|node| node.path(&["clrMapOvr", "overrideClrMapping"])).map(ClrMap::parse);
         let colors = Colors { theme: &master.theme, map: map.as_ref().unwrap_or(&master.clr_map), placeholder: None };
-        let scope = |rels, origin| Scope { rels, colors, origin, layout: &layout, index, depth: 0 };
+        let clear = Fill::None;
+        let scope = |rels, origin| Scope { rels, colors, origin, layout: &layout, index, map: &Map::ROOT, group_fill: &clear, depth: 0 };
         let mut elements = Vec::new();
         let show_master = root.flag("showMasterSp").unwrap_or(true);
         for (node, rels, origin) in layers {
             if origin != Origin::Slide && !show_master { continue; }
             if origin == Origin::Master && layout.root.flag("showMasterSp") == Some(false) { continue; }
             if let Some(tree) = node.path(&["cSld", "spTree"]) {
-                elements.extend(self.tree(&scope(rels, origin), tree, &Map::ROOT, &Fill::None)?);
+                elements.extend(self.tree(&scope(rels, origin), tree)?);
             }
         }
         let background = layers.into_iter().rev().find_map(|(node, rels, _)| self.background(&scope(rels, Origin::Slide), node));
@@ -414,7 +409,7 @@ impl Loader<'_, '_> {
         self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &Fill::None)
     }
 
-    pub fn tree(&mut self, s: &Scope<'_>, tree: &Node, map: &Map, group_fill: &Fill) -> Result<Vec<Element>> {
+    pub fn tree(&mut self, s: &Scope<'_>, tree: &Node) -> Result<Vec<Element>> {
         if s.depth > MAX_GROUP_DEPTH {
             self.notice(format!("groups nested deeper than {MAX_GROUP_DEPTH} levels are not shown"));
             return Ok(Vec::new());
@@ -423,13 +418,13 @@ impl Loader<'_, '_> {
         let mut out = Vec::new();
         for child in &tree.children {
             if s.origin == Origin::Slide || placeholder_of(child).is_none() {
-                out.extend(self.element(&child_scope, child, map, group_fill)?);
+                out.extend(self.element(&child_scope, child)?);
             }
         }
         Ok(out)
     }
 
-    fn element(&mut self, s: &Scope<'_>, node: &Node, map: &Map, group_fill: &Fill) -> Result<Option<Element>> {
+    fn element(&mut self, s: &Scope<'_>, node: &Node) -> Result<Option<Element>> {
         match node.name.as_str() {
             "sp" | "cxnSp" | "pic" | "graphicFrame" | "grpSp" => {}
             "contentPart" => return self.skip("ink (p:contentPart) is not drawn".to_owned()),
@@ -446,22 +441,19 @@ impl Loader<'_, '_> {
             _ => node.path(&["spPr", "xfrm"]),
         };
         let xfrm = own_xfrm.or_else(|| sources.iter().rev().flatten().find_map(|n| n.path(&["spPr", "xfrm"])));
-        let placement = map.place(xfrm, node.name == "grpSp");
+        let placement = s.map.place(xfrm, node.name == "grpSp");
         let name = c_nv.and_then(|c| c.attr("name")).unwrap_or_default().to_owned();
         let kind = match node.name.as_str() {
             "grpSp" => {
-                let pr = node.child("grpSpPr");
-                let fill = pr.and_then(|p| self.fill_in(s, s.colors, p, group_fill)).unwrap_or_else(|| group_fill.clone());
-                ElementKind::Group(self.tree(s, node, &placement.children, &fill)?)
+                let fill = node.child("grpSpPr").and_then(|p| self.fill_in(s, s.colors, p, s.group_fill));
+                let group = Scope { map: &placement.children, group_fill: fill.as_ref().unwrap_or(s.group_fill), ..*s };
+                ElementKind::Group(self.tree(&group, node)?)
             }
-            "graphicFrame" => match self.graphic_frame(s, node, map, &placement, &name)? {
+            "graphicFrame" => match self.graphic_frame(s, node, &placement, &name)? {
                 Some(kind) => kind,
                 None => return Ok(None),
             },
-            _ => {
-                let context = ShapeContext { sources, placeholder: placeholder.as_ref(), map, extent: placement.extent, group_fill };
-                self.shape(s, node, context)
-            }
+            _ => self.shape(s, node, sources, placeholder.as_ref(), placement.extent),
         };
         Ok(Some(Element {
             id: c_nv.and_then(|c| c.uint("id")).unwrap_or(0),
@@ -475,8 +467,7 @@ impl Loader<'_, '_> {
         }))
     }
 
-    fn shape(&mut self, s: &Scope<'_>, node: &Node, context: ShapeContext<'_>) -> ElementKind {
-        let ShapeContext { sources, placeholder, map, extent, group_fill } = context;
+    fn shape(&mut self, s: &Scope<'_>, node: &Node, sources: [Option<&Node>; 2], placeholder: Option<&Placeholder>, extent: (f64, f64)) -> ElementKind {
         let props = [sources[0], sources[1], Some(node)].map(|n| n?.child("spPr"));
         let style = node.child("style");
         let appearance = |loader: &mut Self| {
@@ -500,7 +491,7 @@ impl Loader<'_, '_> {
             return ElementKind::Picture(Picture { fill, geometry, line, shadow, media });
         }
         let fill = props.iter().rev().flatten()
-            .find_map(|p| self.fill_in(s, s.colors, p, group_fill))
+            .find_map(|p| self.fill_in(s, s.colors, p, s.group_fill))
             .or_else(|| self.fill_ref(s, style?.child("fillRef")?))
             .unwrap_or_default();
         let (geometry, line, shadow) = appearance(self);
@@ -517,7 +508,7 @@ impl Loader<'_, '_> {
                 color: font.and_then(|r| s.colors.color_in(r)),
                 ..Default::default()
             });
-            body.rect = node.child("txXfrm").map(|t| map.place(Some(t), false).xfrm);
+            body.rect = node.child("txXfrm").map(|t| s.map.place(Some(t), false).xfrm);
             body
         });
         ElementKind::Shape(ShapeElement { geometry, fill, line, shadow, text, connector: node.name == "cxnSp" })
@@ -525,11 +516,8 @@ impl Loader<'_, '_> {
 
     pub fn line<'n>(&mut self, s: &Scope<'_>, style: Option<&Node>, lines: impl IntoIterator<Item = &'n Node>) -> Option<Line> {
         let mut line = Line::new(0.75, Fill::None);
-        if let Some(r) = style.and_then(|st| st.child("lnRef"))
-            && let Some(idx) = r.int("idx").filter(|i| *i > 0)
-            && let Some(entry) = s.colors.theme.lines.get((idx - 1) as usize)
-        {
-            self.apply_line(s, s.colors.with_placeholder(s.colors.color_in(r)), &mut line, entry);
+        if let Some((colors, entry)) = style.and_then(|st| s.colors.reference(st.child("lnRef")?, &s.colors.theme.lines)) {
+            self.apply_line(s, colors, &mut line, entry);
         }
         for ln in lines {
             self.apply_line(s, s.colors, &mut line, ln);
@@ -583,11 +571,8 @@ impl Loader<'_, '_> {
         if let Some(effects) = props.iter().rev().flatten().find_map(|p| p.child("effectLst")) {
             return effects.child("outerShdw").map(|o| outer_shadow(s.colors, o));
         }
-        let r = style?.child("effectRef")?;
-        let idx = r.int("idx").filter(|i| *i > 0)?;
-        let entry = s.colors.theme.effects.get((idx - 1) as usize)?;
-        let o = entry.path(&["effectLst", "outerShdw"])?;
-        Some(outer_shadow(s.colors.with_placeholder(s.colors.color_in(r)), o))
+        let (colors, entry) = s.colors.reference(style?.child("effectRef")?, &s.colors.theme.effects)?;
+        Some(outer_shadow(colors, entry.path(&["effectLst", "outerShdw"])?))
     }
 
     pub fn fill_in(&mut self, s: &Scope<'_>, colors: Colors<'_>, parent: &Node, group_fill: &Fill) -> Option<Fill> {
@@ -651,7 +636,7 @@ impl Loader<'_, '_> {
         }
     }
 
-    fn graphic_frame(&mut self, s: &Scope<'_>, node: &Node, map: &Map, placement: &Placement, name: &str) -> Result<Option<ElementKind>> {
+    fn graphic_frame(&mut self, s: &Scope<'_>, node: &Node, placement: &Placement, name: &str) -> Result<Option<ElementKind>> {
         let Some(data) = node.path(&["graphic", "graphicData"]) else { return Ok(None) };
         if let Some(tbl) = data.child("tbl") {
             return Ok(Some(ElementKind::Table(self.table(s, tbl))));
@@ -674,9 +659,7 @@ impl Loader<'_, '_> {
                 return self.skip(format!("OLE object {name} ({prog}) has no preview picture and is not drawn"));
             };
             self.notice(format!("OLE object {name} ({prog}) is shown as its preview picture"));
-            return Ok(Some(self.shape(s, pic, ShapeContext {
-                sources: [None, None], placeholder: None, map, extent: placement.extent, group_fill: &Fill::default(),
-            })));
+            return Ok(Some(self.shape(s, pic, [None; 2], None, placement.extent)));
         }
         let uri = data.attr("uri").unwrap_or("unknown");
         self.skip(format!("{name}: graphic {uri} is not drawn"))
@@ -697,10 +680,10 @@ impl Loader<'_, '_> {
             return self.skip(format!("SmartArt drawing {part} is missing"));
         };
         let rels = read_rels(&mut self.pkg, part)?;
-        let inner = Scope { rels: &rels, ..*s };
+        let inner = Scope { rels: &rels, map, group_fill: &Fill::None, ..*s };
         let empty = Node::default();
         let tree = root.find("spTree").unwrap_or(&empty);
-        Ok(Some(ElementKind::Group(self.tree(&inner, tree, map, &Fill::None)?)))
+        Ok(Some(ElementKind::Group(self.tree(&inner, tree)?)))
     }
 
     pub fn link(&self, s: &Scope<'_>, h: &Node) -> Option<LinkTarget> {

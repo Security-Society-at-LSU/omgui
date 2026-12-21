@@ -20,16 +20,7 @@ pub(crate) struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        let colors = SCHEME_NAMES.iter().zip(OFFICE_COLORS).map(|(n, c)| ((*n).to_owned(), rgb_of(c))).collect();
-        Self {
-            colors,
-            major: "Calibri Light".into(),
-            minor: "Calibri".into(),
-            fills: Vec::new(),
-            lines: Vec::new(),
-            effects: Vec::new(),
-            bg_fills: Vec::new(),
-        }
+        Self::parse(Node::default())
     }
 }
 
@@ -52,36 +43,30 @@ fn source_rgb(node: &Node) -> Option<[u8; 3]> {
 
 impl Theme {
     pub fn parse(root: Node) -> Self {
-        let mut theme = Self::default();
-        let Some(elements) = root.children.into_iter().find(|node| node.name == "themeElements") else { return theme };
+        let elements = root.children.into_iter().find(|n| n.name == "themeElements").unwrap_or_default();
+        let mut colors: HashMap<_, _> = SCHEME_NAMES.into_iter().zip(OFFICE_COLORS).map(|(n, c)| (n.to_owned(), rgb_of(c))).collect();
         if let Some(scheme) = elements.child("clrScheme") {
-            for entry in &scheme.children {
-                if let Some(rgb) = entry.children.iter().find_map(source_rgb) {
-                    theme.colors.insert(entry.name.clone(), rgb);
-                }
-            }
+            colors.extend(scheme.children.iter().filter_map(|entry| {
+                entry.children.iter().find_map(source_rgb).map(|rgb| (entry.name.clone(), rgb))
+            }));
         }
-        if let Some(fonts) = elements.child("fontScheme") {
-            let latin = |name| fonts.path(&[name, "latin"]).and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty());
-            if let Some(major) = latin("majorFont") {
-                theme.major = major.to_owned();
-            }
-            if let Some(minor) = latin("minorFont") {
-                theme.minor = minor.to_owned();
-            }
+        let fonts = elements.child("fontScheme");
+        let latin = |name, default| fonts.and_then(|f| f.path(&[name, "latin"]))
+            .and_then(|l| l.attr("typeface")).filter(|t| !t.is_empty()).unwrap_or(default).to_owned();
+        let major = latin("majorFont", "Calibri Light");
+        let minor = latin("minorFont", "Calibri");
+        let mut fmt = elements.children.into_iter().find(|n| n.name == "fmtScheme").unwrap_or_default();
+        let mut list = |name: &str| fmt.children.iter_mut().find(|n| n.name == name)
+            .map(|n| std::mem::take(&mut n.children)).unwrap_or_default();
+        Self {
+            colors,
+            major,
+            minor,
+            fills: list("fillStyleLst"),
+            lines: list("lnStyleLst"),
+            effects: list("effectStyleLst"),
+            bg_fills: list("bgFillStyleLst"),
         }
-        if let Some(fmt) = elements.children.into_iter().find(|node| node.name == "fmtScheme") {
-            for list in fmt.children.into_iter().rev() {
-                match list.name.as_str() {
-                    "fillStyleLst" => theme.fills = list.children,
-                    "lnStyleLst" => theme.lines = list.children,
-                    "effectStyleLst" => theme.effects = list.children,
-                    "bgFillStyleLst" => theme.bg_fills = list.children,
-                    _ => {}
-                }
-            }
-        }
-        theme
     }
 
     pub fn font_ref(&self, reference: &Node) -> Option<&str> {
@@ -113,25 +98,12 @@ fn system_color(name: &str) -> Option<[u8; 3]> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ClrMap(pub HashMap<String, String>);
-
-impl Default for ClrMap {
-    fn default() -> Self {
-        let pairs = [("bg1", "lt1"), ("tx1", "dk1"), ("bg2", "lt2"), ("tx2", "dk2")];
-        Self(pairs.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect())
-    }
-}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ClrMap(HashMap<String, String>);
 
 impl ClrMap {
     pub fn parse(node: &Node) -> Self {
-        let mut map = Self::default();
-        for (k, v) in &node.attrs {
-            if !k.contains(':') {
-                map.0.insert(k.clone(), v.clone());
-            }
-        }
-        map
+        Self(node.attrs.iter().filter(|(key, _)| !key.contains(':')).cloned().collect())
     }
 }
 
@@ -147,8 +119,20 @@ impl<'a> Colors<'a> {
         Self { placeholder, ..self }
     }
 
+    pub fn reference(self, node: &Node, entries: &'a [Node]) -> Option<(Self, &'a Node)> {
+        let index = node.int("idx").filter(|i| *i > 0)?;
+        let entry = entries.get((index - 1) as usize)?;
+        Some((self.with_placeholder(self.color_in(node)), entry))
+    }
+
     pub fn scheme(&self, name: &str) -> Color {
-        let slot = self.map.0.get(name).map_or(name, String::as_str);
+        let slot = self.map.0.get(name).map(String::as_str).unwrap_or_else(|| match name {
+            "bg1" => "lt1",
+            "tx1" => "dk1",
+            "bg2" => "lt2",
+            "tx2" => "dk2",
+            _ => name,
+        });
         let [r, g, b] = self.theme.colors.get(slot).copied().unwrap_or([0, 0, 0]);
         Color([r, g, b, 255])
     }

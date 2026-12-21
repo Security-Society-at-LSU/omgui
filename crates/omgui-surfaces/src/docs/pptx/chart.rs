@@ -41,9 +41,9 @@ pub(crate) fn parse_chart(root: &Node, colors: Colors<'_>) -> Chart {
 fn rich_text(title: &Node) -> String {
     let Some(rich) = title.path(&["tx", "rich"]) else { return String::new() };
     let paragraphs = rich.all("p").map(|p| {
-        let mut ts = Vec::new();
-        p.descendants("t", &mut ts);
-        ts.iter().map(|t| t.text.as_str()).collect::<String>()
+        let mut text = String::new();
+        p.descendants("t", &mut |run| text.push_str(&run.text));
+        text
     });
     super::join_text(paragraphs.filter(|s| !s.is_empty()), " ")
 }

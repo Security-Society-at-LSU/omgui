@@ -4,33 +4,15 @@ use super::text::{TextDefaults, anchor};
 use super::theme::tinted;
 use super::xml::Node;
 
-const MEDIUM_STYLE_2: [(&str, &str); 7] = [
-    ("{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "dk1"),
-    ("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", "accent1"),
-    ("{21E4AEA4-8DFA-4A89-87EB-49C32662AFE8}", "accent2"),
-    ("{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}", "accent3"),
-    ("{00A15C55-8517-42AA-B614-E9B94910E393}", "accent4"),
-    ("{7DF18680-E054-41AD-8BC1-D1AEF772440D}", "accent5"),
-    ("{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "accent6"),
+const MEDIUM_STYLES: [(&str, &str, &str); 7] = [
+    ("dk1", "{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "{8EC20E35-A176-4012-BC5E-935CFFF8708E}"),
+    ("accent1", "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", "{6E25E649-3F16-4E02-A733-19D2CDBF48F0}"),
+    ("accent2", "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE8}", "{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}"),
+    ("accent3", "{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}", "{EB344D84-9AFB-497E-A393-DC336BA19D2E}"),
+    ("accent4", "{00A15C55-8517-42AA-B614-E9B94910E393}", "{EB9631B5-78F2-41C9-869B-9F39066F8104}"),
+    ("accent5", "{7DF18680-E054-41AD-8BC1-D1AEF772440D}", "{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}"),
+    ("accent6", "{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "{2A488322-F2BA-4B5B-9748-0D474271808F}"),
 ];
-
-const MEDIUM_STYLE_3: [(&str, &str); 7] = [
-    ("{8EC20E35-A176-4012-BC5E-935CFFF8708E}", "dk1"),
-    ("{6E25E649-3F16-4E02-A733-19D2CDBF48F0}", "accent1"),
-    ("{85BE263C-DBD7-4A20-BB59-AAB30ACAA65A}", "accent2"),
-    ("{EB344D84-9AFB-497E-A393-DC336BA19D2E}", "accent3"),
-    ("{EB9631B5-78F2-41C9-869B-9F39066F8104}", "accent4"),
-    ("{74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6}", "accent5"),
-    ("{2A488322-F2BA-4B5B-9748-0D474271808F}", "accent6"),
-];
-
-#[derive(Clone, Copy)]
-struct AxisStyle {
-    count: usize,
-    first: bool,
-    last: bool,
-    banded: bool,
-}
 
 #[derive(Clone, Copy)]
 struct Position {
@@ -39,15 +21,6 @@ struct Position {
     first: bool,
     last: bool,
     band: Option<usize>,
-}
-
-impl AxisStyle {
-    fn at(self, index: usize) -> Position {
-        let (start, end) = (index == 0, index + 1 == self.count);
-        let (first, last) = (start && self.first, end && self.last);
-        let band = (self.banded && !first && !last).then(|| (index - usize::from(self.first)) % 2);
-        Position { start, end, first, last, band }
-    }
 }
 
 enum Style<'a> {
@@ -75,17 +48,14 @@ impl Loader<'_, '_> {
             });
         }
         let id = id?;
-        for (third, styles) in [(false, &MEDIUM_STYLE_2), (true, &MEDIUM_STYLE_3)] {
-            if let Some((_, name)) = styles.iter().find(|(key, _)| key.eq_ignore_ascii_case(id)) {
-                let accent = s.colors.scheme(name);
-                let light = s.colors.scheme("lt1");
-                let dark = s.colors.scheme("dk1");
-                let base = if third { light } else { tinted(accent, 0.2) };
-                let band = if third { tinted(dark, 0.2) } else { tinted(accent, 0.4) };
-                return Some(Style::Medium { accent, base, band, light, dark, third });
-            }
-        }
-        None
+        let &(name, _, medium3) = MEDIUM_STYLES.iter().find(|(_, a, b)| a.eq_ignore_ascii_case(id) || b.eq_ignore_ascii_case(id))?;
+        let third = medium3.eq_ignore_ascii_case(id);
+        let accent = s.colors.scheme(name);
+        let light = s.colors.scheme("lt1");
+        let dark = s.colors.scheme("dk1");
+        let base = if third { light } else { tinted(accent, 0.2) };
+        let band = if third { tinted(dark, 0.2) } else { tinted(accent, 0.4) };
+        Some(Style::Medium { accent, base, band, light, dark, third })
     }
 
     pub(crate) fn table(&mut self, s: &Scope<'_>, tbl: &Node) -> Table {
@@ -95,15 +65,24 @@ impl Loader<'_, '_> {
         let style = Self::table_style(self.table_styles, s, pr);
         let rows_xml = tbl.all("tr");
         let (n, m) = rows_xml.clone().fold((0, columns.len()), |(n, m), row| (n + 1, m.max(row.all("tc").count())));
-        let rows = AxisStyle { count: n, first: flag("firstRow"), last: flag("lastRow"), banded: flag("bandRow") };
-        let cols = AxisStyle { count: m, first: flag("firstCol"), last: flag("lastCol"), banded: flag("bandCol") };
-        let rows = rows_xml
-            .enumerate()
-            .map(|(r, tr)| TableRow {
+        let axis = |count: usize, first, last, banded| {
+            let (header, footer, bands) = (flag(first), flag(last), flag(banded));
+            move |index: usize| {
+                let (start, end) = (index == 0, index + 1 == count);
+                let (first, last) = (start && header, end && footer);
+                let band = (bands && !first && !last).then(|| (index - usize::from(header)) % 2);
+                Position { start, end, first, last, band }
+            }
+        };
+        let row = axis(n, "firstRow", "lastRow", "bandRow");
+        let col = axis(m, "firstCol", "lastCol", "bandCol");
+        let rows = rows_xml.enumerate().map(|(r, tr)| {
+            let row = row(r);
+            TableRow {
                 height: emu_attr(tr, "h").unwrap_or(0.0),
-                cells: tr.all("tc").enumerate().map(|(c, tc)| self.cell(s, tc, style.as_ref(), rows.at(r), cols.at(c))).collect(),
-            })
-            .collect();
+                cells: tr.all("tc").enumerate().map(|(c, tc)| self.cell(s, tc, style.as_ref(), row, col(c))).collect(),
+            }
+        }).collect();
         Table { columns, rows }
     }
 
@@ -151,10 +130,8 @@ impl Loader<'_, '_> {
                     if let Some(f) = st.child("fill") {
                         return self.fill_in(s, s.colors, f, &Fill::None);
                     }
-                    let r = st.child("fillRef")?;
-                    let idx = r.int("idx").filter(|i| *i > 0)?;
-                    let entry = s.colors.theme.fills.get((idx - 1) as usize)?;
-                    self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &Fill::None)
+                    let (colors, entry) = s.colors.reference(st.child("fillRef")?, &s.colors.theme.fills)?;
+                    self.fill_node(s, colors, entry, &Fill::None)
                 });
                 let fill = direct_fill(self).or(inherited).unwrap_or_default();
                 for (region, horizontal, vertical) in applies {

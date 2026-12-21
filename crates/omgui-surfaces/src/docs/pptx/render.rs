@@ -77,17 +77,15 @@ pub(crate) fn text_boxes(pres: &Presentation, slide: &SlideModel, fonts: &Fonts)
 
 pub(crate) fn notices(slide: &SlideModel) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     super::visit_elements(&slide.elements, false, &mut |e| {
         let geometry = match &e.kind {
             ElementKind::Shape(s) => &s.geometry,
             ElementKind::Picture(p) => &p.geometry,
             _ => return,
         };
-        if let Geometry::Preset { name, .. } = geometry && !geometry::is_known(name) {
-            let notice = format!("shape geometry \"{name}\" is drawn as a rectangle");
-            if !out.contains(&notice) {
-                out.push(notice);
-            }
+        if let Geometry::Preset { name, .. } = geometry && seen.insert(name.as_str()) && !geometry::is_known(name) {
+            out.push(format!("shape geometry \"{name}\" is drawn as a rectangle"));
         }
     });
     out
@@ -272,7 +270,9 @@ fn placement(ctx: &Ctx, e: &Element, parent: Transform) -> Option<(ShapeState, X
     Some((st, xf, ts))
 }
 
-fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Option<Rect> {
+type ShapeText = Option<(bool, TextLayout)>;
+
+fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform, cache: &mut ShapeText) -> Option<Rect> {
     let (w, h) = (xf.width, xf.height);
     let ts = slide_ts.pre_concat(element_transform(xf, false));
     let dev = device_scale(&ts);
@@ -289,7 +289,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
             let group_ts = slide_ts.pre_concat(element_transform(xf, true));
             for c in children {
                 let Some((_, cxf, cts)) = placement(ctx, c, group_ts) else { continue };
-                bounds = union(bounds, element_bounds(ctx, c, &cxf, cts));
+                bounds = union(bounds, element_bounds(ctx, c, &cxf, cts, &mut None));
             }
         }
         ElementKind::Shape(shape) => {
@@ -300,6 +300,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
                 let (text_ts, mirrored) = text_space(ts, w);
                 let layout = text_layout::layout(text, text_rect(text, xf, mirrored, || rect), ctx.fonts);
                 bounds = union(bounds, text_bounds_on_slide(&layout, text_ts));
+                *cache = Some((mirrored, layout));
             }
         }
         ElementKind::Picture(pic) => {
@@ -328,17 +329,18 @@ fn draw_elements(ctx: &Ctx, px: &mut PixmapMut, elements: &[Element], parent: Tr
         if translucent || st.reveal.is_some() {
             let clip = st.reveal.as_ref().map(|reveal| Clip { rect: (xf.x, xf.y, xf.width, xf.height), reveal, ts: slide_ts });
             let (inner, outer) = if translucent { (1.0, alpha) } else { (alpha, 1.0) };
-            draw_layered(px, element_bounds(ctx, e, &xf, slide_ts), outer, clip, |layer, shift| {
-                text = draw_element(ctx, layer, e, &xf, shift.pre_concat(slide_ts), inner);
+            let bounds = element_bounds(ctx, e, &xf, slide_ts, &mut text);
+            draw_layered(px, bounds, outer, clip, |layer, shift| {
+                draw_element(ctx, layer, e, &xf, shift.pre_concat(slide_ts), inner, &mut text);
             });
         } else {
-            text = draw_element(ctx, px, e, &xf, slide_ts, alpha);
+            draw_element(ctx, px, e, &xf, slide_ts, alpha, &mut text);
         }
         draw_animated_paragraphs(ctx, px, e, &xf, parent, text);
     }
 }
 
-fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, parent: Transform, mut cached: Option<(bool, TextLayout)>) {
+fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, parent: Transform, mut cached: ShapeText) {
     let ElementKind::Shape(shape) = &e.kind else { return };
     let Some(text) = &shape.text else { return };
     let mut layout = None;
@@ -379,7 +381,7 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
     }
 }
 
-fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32) -> Option<(bool, TextLayout)> {
+fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32, cache: &mut ShapeText) {
     let (w, h) = (xf.width, xf.height);
     let ts = slide_ts.pre_concat(element_transform(xf, matches!(e.kind, ElementKind::Group(_))));
     let space = PaintSpace { size: (w, h), ts, alpha };
@@ -390,12 +392,14 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
             draw_outline(ctx, px, &outline, style, shape.shadow.as_ref(), xf.rotation, space);
             if let Some(text) = &shape.text {
                 let (text_ts, mirrored) = text_space(ts, w);
-                let layout = text_layout::layout(text, text_rect(text, xf, mirrored, || outline.text), ctx.fonts);
+                let (_, layout) = cache.get_or_insert_with(|| {
+                    let rect = text_rect(text, xf, mirrored, || outline.text);
+                    (mirrored, text_layout::layout(text, rect, ctx.fonts))
+                });
                 let layout_ts = text_ts.pre_concat(layout.to_local);
                 for line in layout.lines.iter().filter(|l| ctx.frame.paragraph(e.id, l.para).is_none()) {
                     draw_text_line(ctx, px, line, layout_ts, alpha);
                 }
-                return Some((mirrored, layout));
             }
         }
         ElementKind::Picture(pic) => {
@@ -411,7 +415,6 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
         ElementKind::Chart(chart) => draw_chart::draw(px, chart, w, h, ctx.fonts, ts, alpha),
         ElementKind::Group(children) => draw_elements(ctx, px, children, ts),
     }
-    None
 }
 
 fn outline(geometry: &Geometry, w: f32, h: f32) -> Outline {
