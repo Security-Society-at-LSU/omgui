@@ -220,6 +220,8 @@ impl Plugin {
     }
 }
 
+fn canonical(path: &Path) -> PathBuf { omgui_exec::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned()) }
+
 fn proven_dir(path: &Path) -> Option<PathBuf> {
     let path = omgui_exec::paths::canonicalize(path).ok()?;
     path.is_dir().then_some(path)

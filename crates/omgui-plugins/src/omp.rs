@@ -1,4 +1,4 @@
-use super::{Installed, Inventory, Listing, Plugin, Source, catalog, proven_dir, read_json};
+use super::{Installed, Inventory, Listing, Plugin, Source, canonical, catalog, proven_dir, read_json};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -75,11 +75,7 @@ pub(super) fn marketplace_paths(home: &Path) -> Result<MarketplacePaths, String>
 }
 
 pub(super) fn marketplace_names(paths: &MarketplacePaths) -> Result<BTreeSet<String>, String> {
-    let mut result = read_json::<Marketplaces>(&paths.root.join("marketplaces.json"));
-    if matches!(result, Ok(None)) && paths.root != paths.base {
-        result = read_json(&paths.base.join("marketplaces.json"));
-    }
-    match result {
+    match registry(&paths.base, &paths.root.join("marketplaces.json")) {
         Ok(None) => Ok(BTreeSet::new()),
         Ok(Some(registry)) if registry.version.as_u64() == Some(1) => {
             Ok(registry.marketplaces.into_iter().map(|marketplace| marketplace.name).filter(|name| !name.is_empty()).collect())
@@ -180,13 +176,16 @@ fn package_name(name: &str) -> bool {
     }
 }
 
+fn registry(base: &Path, path: &Path) -> omgui_util_api::error::Result<Option<Marketplaces>> {
+    match read_json(path) {
+        Ok(None) if path.parent() != Some(base) => read_json(&base.join("marketplaces.json")),
+        result => result,
+    }
+}
+
 fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: &Path) {
     let path = root.join("marketplaces.json");
-    let mut result = read_json::<Marketplaces>(&path);
-    if matches!(result, Ok(None)) && root != base {
-        result = read_json(&base.join("marketplaces.json"));
-    }
-    let registry = match result {
+    let registry = match registry(base, &path) {
         Ok(Some(registry)) => registry,
         Ok(None) => return inventory.available.notices.push("No omp plugin marketplaces are configured.".into()),
         Err(err) => {
@@ -215,8 +214,7 @@ fn read_marketplaces(inventory: &mut Inventory, home: &Path, base: &Path, root: 
             inventory.available.notices.push(format!("Invalid catalog path for marketplace {}.", marketplace.name));
             continue;
         }
-        let checkout = catalog_path.parent().map(Path::to_owned);
-        catalog(&mut inventory.available, &catalog_path, &marketplace.name, &mut inventory.installed.rows, checkout.as_deref());
+        catalog(&mut inventory.available, &catalog_path, &marketplace.name, &mut inventory.installed.rows, catalog_path.parent());
     }
 }
 
@@ -252,8 +250,6 @@ fn xdg_root(base: &Path, profile: Option<&str>) -> Option<PathBuf> {
     let root = profiled(data.join("omp"), profile);
     root.is_dir().then_some(root)
 }
-
-fn canonical(path: &Path) -> PathBuf { omgui_exec::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned()) }
 
 fn project_plugins(cwd: &Path, home: &Path, user_config: &Path, legacy: &Path) -> Option<PathBuf> {
     let cwd = canonical(cwd);

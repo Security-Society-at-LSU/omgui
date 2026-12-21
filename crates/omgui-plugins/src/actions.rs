@@ -111,13 +111,15 @@ fn verb(harness: &str, kind: ActionKind) -> &'static str {
 fn observed(entry: Option<&Value>) -> &'static str {
     match entry {
         None => "not installed",
-        Some(entry) if enabled(entry) == Some(false) => "disabled",
+        Some(entry) if entry["enabled"] == false => "disabled",
         Some(_) => "enabled",
     }
 }
 
 fn plugin_scope(action: &Action) -> Result<&str, String> {
     match (action.harness.as_str(), action.scope.as_deref()) {
+        ("codex", Some("user")) => Ok("user"),
+        ("codex", _) => Err(CODEX_SCOPE.into()),
         (_, Some(scope @ ("user" | "project"))) | ("claude", Some(scope @ "local")) => Ok(scope),
         ("claude", _) => Err("Choose user, project or local scope.".into()),
         _ => Err("Choose user or project scope.".into()),
@@ -204,7 +206,7 @@ pub fn preview(action: Action, program: &Path, cwd: &Path) -> Result<Preview, St
         }
         ("codex", ActionKind::Install | ActionKind::Remove) => {
             let id = plugin_id(&action.target)?;
-            if action.scope.as_deref() != Some("user") { return Err(CODEX_SCOPE.into()) }
+            plugin_scope(&action)?;
             let verb = if kind == ActionKind::Install {
                 effects.push(format!("Installs {id} for Codex for your user (every project)."));
                 effects.push(format!("Adds `[plugins.\"{id}\"] enabled = true` to Codex's config.toml through the Codex CLI."));
@@ -339,11 +341,10 @@ pub async fn run(preview: Preview) -> Outcome {
     let mut outcome = outcome_of(&preview);
     let result = match preview.action().harness.as_str() {
         "omp" if preview.action().kind == ActionKind::AddMarketplace => verify_marketplace(&preview, None, &mut outcome).await,
-        "omp" => verify_scoped(&preview, &mut outcome).await,
-        "codex" => verify_codex(&preview, &mut outcome).await,
+        "omp" | "codex" => verify_plugin(&preview, None, &mut outcome).await,
         "claude" => {
             let config = omgui_exec::paths::home().map(|home| omgui_exec::paths::tool_home("CLAUDE_CONFIG_DIR", &home, ".claude"));
-            verify_claude(&preview, config.as_deref(), &mut outcome).await
+            verify_plugin(&preview, config.as_deref(), &mut outcome).await
         }
         _ => {
             outcome.reload = None;
@@ -375,9 +376,9 @@ impl Preview {
         }
     }
 
-    async fn list_output(&self) -> Result<String, String> {
+    async fn plugin_list(&self) -> Result<Value, String> {
         let args = ["plugin".to_owned(), "list".to_owned(), "--json".to_owned()];
-        let executed = execute(self.program(), &args, self.cwd(), LIST_TIMEOUT).await;
+        let executed = execute_native(self.program(), &args, self.cwd(), LIST_TIMEOUT, false).await;
         let harness = &self.action().harness;
         if let Some(error) = executed.error {
             return Err(format!("could not run {}: {error}", self.manager()));
@@ -392,7 +393,18 @@ impl Preview {
             let code = executed.code.map_or_else(|| "unknown".into(), |code| code.to_string());
             return Err(format!("`{harness} plugin list --json` exited {code}.{}", first_line(&executed.stderr)));
         }
-        Ok(executed.stdout)
+        let unreadable = |err: String| format!("`{harness} plugin list --json` printed unreadable JSON: {err}");
+        if harness == "codex" {
+            return super::codex_json(executed.stdout.as_bytes()).map_err(|err| match err.as_str() {
+                "no JSON document" => "`codex plugin list --json` printed no JSON.".into(),
+                _ => unreadable(err),
+            });
+        }
+        let list: Value = serde_json::from_str(executed.stdout.trim()).map_err(|err| unreadable(err.to_string()))?;
+        if harness == "claude" && !list.as_array().is_some_and(|rows| rows.iter().all(claude_list_row)) {
+            return Err("Unrecognized Claude Code plugin list output.".into());
+        }
+        Ok(list)
     }
 
     fn unverified(&self, message: String) -> String {
@@ -410,8 +422,8 @@ impl Outcome {
     }
 
     async fn execute_action(&mut self, preview: &Preview) -> Result<(String, Option<Value>), String> {
-        let executed = execute(preview.program(), preview.args(), preview.cwd(), TIMEOUT).await;
-        let truncated = executed.truncated();
+        let executed = execute_native(preview.program(), preview.args(), preview.cwd(), TIMEOUT, false).await;
+        let truncated = executed.stdout_truncated || executed.stderr_truncated;
         self.code = executed.code;
         self.stdout = executed.stdout;
         self.stderr = executed.stderr;
@@ -429,9 +441,7 @@ impl Outcome {
         let kind = self.action.kind;
         let result = if self.action.harness == "claude" {
             let result = last_result(&self.stdout)?;
-            if let Some(row) = &result
-                && row.get("outcome").and_then(Value::as_str) != Some("ok")
-            {
+            if let Some(row) = &result && row["outcome"] != "ok" {
                 let message = row.get("message").and_then(Value::as_str).unwrap_or("no message");
                 let code = row.get("failureCode").and_then(Value::as_str).map_or_else(String::new, |code| format!(" ({code})"));
                 return Err(format!("Claude Code could not {} {id}: {message}{code}", verb("claude", kind)));
@@ -448,6 +458,9 @@ impl Outcome {
                 _ => format!("{} {id}", preview.args()[1]),
             };
             return Err(format!("{name} could not {operation} (exit {code}).{}", first_line(&self.stderr)));
+        }
+        if self.action.harness == "claude" && result.is_none() {
+            return Err("Claude Code reported no result.".into());
         }
         let note = if truncated { format!(" {name}'s output exceeded 1 MiB and was truncated.") } else { String::new() };
         Ok((note, result))
@@ -471,59 +484,6 @@ fn verified(
     }
 }
 
-async fn verify_codex(preview: &Preview, outcome: &mut Outcome) -> Result<String, String> {
-    let action = preview.action();
-    if action.scope.as_deref() != Some("user") {
-        return Err(CODEX_SCOPE.into());
-    }
-    let (id, kind) = (action.target.as_str(), action.kind);
-    let before = codex_list(preview).await.map_err(not_run)?;
-    let before_target = codex_row(&before, id).map_err(not_run)?;
-    match kind {
-        ActionKind::Install if before_target.is_some() => return Err(format!("{id} is already installed in Codex.")),
-        ActionKind::Remove if before_target.is_none() => return Err(format!("{id} is not installed in Codex.")),
-        _ => {}
-    }
-    let (note, _) = outcome.execute_action(preview).await?;
-    let after = codex_list(preview).await.map_err(|e| preview.unverified(e))?;
-    let target = codex_row(&after, id).map_err(|e| preview.unverified(e))?;
-    if !verified(kind, before_target, target, None, false) {
-        return Err(match kind {
-            ActionKind::Remove => format!("Codex reported success but {id} was still installed.{note}"),
-            _ => format!("Codex reported success but {id} was not installed.{note}"),
-        });
-    }
-    Ok(match kind {
-        ActionKind::Install => {
-            let version = target.and_then(|row| row.get("version")).and_then(Value::as_str);
-            match version {
-                Some(version) => format!("Installed {id} for Codex ({version}).{note}"),
-                None => format!("Installed {id} for Codex.{note}"),
-            }
-        }
-        ActionKind::Remove => format!("Removed {id} from Codex.{note}"),
-        _ => unreachable!(),
-    })
-}
-
-async fn codex_list(preview: &Preview) -> Result<Value, String> {
-    let stdout = preview.list_output().await?;
-    match super::codex_json(stdout.as_bytes()) {
-        Ok(list) => Ok(list),
-        Err(err) if err == "no JSON document" => Err("`codex plugin list --json` printed no JSON.".into()),
-        Err(err) => Err(format!("`codex plugin list --json` printed unreadable JSON: {err}")),
-    }
-}
-
-fn codex_row<'a>(list: &'a Value, id: &str) -> Result<Option<&'a Value>, String> {
-    let mut matches = super::codex_installed_rows(list)?.iter().filter(|row| row["installed"] == true && row["pluginId"] == id);
-    let Some(first) = matches.next() else { return Ok(None) };
-    if matches.next().is_some() {
-        return Err(format!("`codex plugin list --json` lists {id} more than once."));
-    }
-    Ok(Some(first))
-}
-
 async fn verify_marketplace(
     preview: &Preview, paths: Option<super::omp::MarketplacePaths>, outcome: &mut Outcome,
 ) -> Result<String, String> {
@@ -540,62 +500,120 @@ async fn verify_marketplace(
     }
 }
 
-async fn verify_scoped(preview: &Preview, outcome: &mut Outcome) -> Result<String, String> {
+async fn verify_plugin(preview: &Preview, config: Option<&Path>, outcome: &mut Outcome) -> Result<String, String> {
     let action = preview.action();
+    let (id, kind, harness) = (action.target.as_str(), action.kind, action.harness.as_str());
     let scope = plugin_scope(action)?;
-    let (id, kind) = (action.target.as_str(), action.kind);
-    let before = plugin_list(preview).await.map_err(not_run)?;
-    let (before_target, other) = omp_entries(&before, id, scope).map_err(not_run)?;
-    let (note, _) = outcome.execute_action(preview).await?;
-    let after = plugin_list(preview).await.map_err(|e| preview.unverified(e))?;
-    let (target, remaining) = omp_entries(&after, id, scope).map_err(|e| preview.unverified(e))?;
+    let cwd = preview.cwd();
+    let before = preview.plugin_list().await.map_err(not_run)?;
+    let (old, other) = plugin_entries(&before, harness, id, scope, cwd).map_err(not_run)?;
+    let settings = || claude_other_settings(scope, cwd, config, id);
+    let scope_enabled = || super::claude::scope_enabled(scope, cwd, config, id);
+
+    let previous_settings = if harness == "claude" {
+        let enabled = scope_enabled();
+        match kind {
+            ActionKind::Install if old.is_some() => return Err(format!("{id} is already installed at {scope} scope.")),
+            ActionKind::Install => {}
+            _ if old.is_none() => return Err(format!("{id} is not installed at {scope} scope.")),
+            ActionKind::Enable if enabled.is_none() =>
+                return Err(format!("Claude Code does not report whether {id} is enabled at {scope} scope.")),
+            ActionKind::Enable if enabled == Some(true) => return Err(format!("{id} is already enabled at {scope} scope.")),
+            ActionKind::Disable if enabled == Some(false) => return Err(format!("{id} is already disabled at {scope} scope.")),
+            _ => {}
+        }
+        Some(settings())
+    } else {
+        match (harness, kind) {
+            ("codex", ActionKind::Install) if old.is_some() => return Err(format!("{id} is already installed in Codex.")),
+            ("codex", ActionKind::Remove) if old.is_none() => return Err(format!("{id} is not installed in Codex.")),
+            _ => None,
+        }
+    };
+
+    let (note, result) = outcome.execute_action(preview).await?;
+    let after = preview.plugin_list().await.map_err(|e| preview.unverified(e))?;
+    if let Some(previous) = previous_settings
+        && (claude_other_scopes(&before, id, scope, cwd) != claude_other_scopes(&after, id, scope, cwd) || previous != settings())
+    {
+        return Err(format!("Claude Code reported success but {id} at another scope changed unexpectedly."));
+    }
+    let (target, remaining) = plugin_entries(&after, harness, id, scope, cwd).map_err(|e| preview.unverified(e))?;
     if other != remaining {
         return Err(format!("omp reported success but {id} at the other scope changed unexpectedly."));
     }
-    let toggle = match kind {
-        ActionKind::Enable | ActionKind::Disable => before_target.zip(target).and_then(|(old, new)| {
-            let was = enabled(old) != Some(false);
-            let now = enabled(new) != Some(false);
+
+    let toggle = match (harness, kind) {
+        ("claude", _) => scope_enabled(),
+        ("omp", ActionKind::Enable | ActionKind::Disable) => old.zip(target).and_then(|(old, new)| {
+            let was = old["enabled"] != false;
+            let now = new["enabled"] != false;
             (was != now).then_some(now)
         }),
         _ => None,
     };
-    if !verified(kind, before_target, target, toggle, false) {
+    let current = kind == ActionKind::Update && result.as_ref().is_some_and(|row| row["updateOutcome"] == "up_to_date");
+    if !verified(kind, old, target, toggle, current) {
+        if harness == "codex" {
+            let state = if kind == ActionKind::Remove { "still installed" } else { "not installed" };
+            return Err(format!("Codex reported success but {id} was {state}.{note}"));
+        }
         let state = match kind {
             ActionKind::Remove => "installed",
-            ActionKind::Update if before_target.is_none() => "not installed",
-            ActionKind::Update => "unchanged",
-            _ => observed(target),
+            ActionKind::Update if old.is_some() && (target.is_some() || harness == "omp") => "unchanged",
+            _ if harness == "omp" && kind != ActionKind::Update => observed(target),
+            ActionKind::Enable => "disabled",
+            ActionKind::Disable => "enabled",
+            _ => "not installed",
         };
-        return Err(format!(
-            "omp reported success but {id} is still {state} at {scope} scope.{}{note}",
-            first_output(&outcome.stdout, &outcome.stderr),
-        ));
+        let detail = if harness == "omp" { first_output(&outcome.stdout, &outcome.stderr) } else { String::new() };
+        return Err(format!("{} reported success but {id} is still {state} at {scope} scope.{detail}{note}", preview.manager()));
     }
-    Ok(scoped_summary(preview, scope, target, &note))
-}
 
-fn scoped_summary(preview: &Preview, scope: &str, target: Option<&Value>, note: &str) -> String {
-    let Action { target: id, kind, .. } = preview.action();
-    match kind {
+    let version = target.and_then(|row| row["version"].as_str());
+    if current {
+        let version = version.or_else(|| result.as_ref()?["newVersion"].as_str());
+        return Ok(with_version(format_args!("Already at the latest version"), version, &note));
+    }
+    Ok(match kind {
+        ActionKind::Install if harness == "codex" => with_version(format_args!("Installed {id} for Codex"), version, &note),
         ActionKind::Install | ActionKind::Update => {
-            let done = if *kind == ActionKind::Install { "Installed" } else { "Updated" };
-            let manager = if preview.action().harness == "claude" { " for Claude Code" } else { "" };
-            match target.and_then(|entry| entry.get("version")).and_then(Value::as_str) {
-                Some(version) => format!("{done} {id}{manager} at {scope} scope ({version}).{note}"),
-                None => format!("{done} {id}{manager} at {scope} scope.{note}"),
-            }
+            let done = if kind == ActionKind::Install { "Installed" } else { "Updated" };
+            let manager = if harness == "claude" { " for Claude Code" } else { "" };
+            with_version(format_args!("{done} {id}{manager} at {scope} scope"), version, &note)
         }
+        ActionKind::Remove if harness == "codex" => format!("Removed {id} from Codex.{note}"),
         ActionKind::Remove => format!("Removed {id} from {} at {scope} scope.{note}", preview.manager()),
         ActionKind::Enable => format!("Enabled {id} at {scope} scope.{note}"),
         ActionKind::Disable => format!("Disabled {id} at {scope} scope.{note}"),
         ActionKind::AddMarketplace => unreachable!(),
+    })
+}
+
+fn with_version(event: std::fmt::Arguments<'_>, version: Option<&str>, note: &str) -> String {
+    match version {
+        Some(version) => format!("{event} ({version}).{note}"),
+        None => format!("{event}.{note}"),
     }
 }
 
-async fn plugin_list(preview: &Preview) -> Result<Value, String> {
-    let stdout = preview.list_output().await?;
-    serde_json::from_str(stdout.trim()).map_err(|err| format!("`omp plugin list --json` printed unreadable JSON: {err}"))
+fn plugin_entries<'a>(list: &'a Value, harness: &str, id: &str, scope: &str, cwd: &Path) -> Result<(Option<&'a Value>, Vec<&'a Value>), String> {
+    if harness == "omp" { return omp_entries(list, id, scope) }
+    let mut target = None;
+    let codex = harness == "codex";
+    let rows: &[Value] = if codex { super::codex_installed_rows(list)? } else { list.as_array().expect("validated Claude inventory") };
+    let project = (!codex).then(|| super::canonical(cwd));
+    for row in rows {
+        let selected = match &project {
+            Some(cwd) => claude_is_match(row, id, scope, cwd),
+            None => row["installed"] == true && row["pluginId"] == id,
+        };
+        if selected && target.replace(row).is_some() {
+            let at = if codex { String::new() } else { format!(" at {scope} scope") };
+            return Err(format!("`{harness} plugin list --json` lists {id} more than once{at}."));
+        }
+    }
+    Ok((target, Vec::new()))
 }
 
 fn omp_entries<'a>(list: &'a Value, id: &str, scope: &str) -> Result<(Option<&'a Value>, Vec<&'a Value>), String> {
@@ -619,72 +637,6 @@ fn omp_entries<'a>(list: &'a Value, id: &str, scope: &str) -> Result<(Option<&'a
     Ok((target, other))
 }
 
-fn enabled(entry: &Value) -> Option<bool> {
-    entry.get("enabled").and_then(Value::as_bool)
-}
-
-async fn verify_claude(preview: &Preview, config: Option<&Path>, outcome: &mut Outcome) -> Result<String, String> {
-    let action = preview.action();
-    let scope = plugin_scope(action)?;
-    let (id, kind) = (action.target.as_str(), action.kind);
-    let before = claude_list(preview).await.map_err(not_run)?;
-    let before_target = claude_entry(&before, id, scope, preview.cwd()).map_err(not_run)?;
-    let before_enabled = super::claude::scope_enabled(scope, preview.cwd(), config, id);
-    match kind {
-        ActionKind::Install if before_target.is_some() => return Err(format!("{id} is already installed at {scope} scope.")),
-        ActionKind::Install => {}
-        _ if before_target.is_none() => return Err(format!("{id} is not installed at {scope} scope.")),
-        ActionKind::Enable if before_enabled.is_none() =>
-            return Err(format!("Claude Code does not report whether {id} is enabled at {scope} scope.")),
-        ActionKind::Enable if before_enabled == Some(true) => return Err(format!("{id} is already enabled at {scope} scope.")),
-        ActionKind::Disable if before_enabled == Some(false) => return Err(format!("{id} is already disabled at {scope} scope.")),
-        _ => {}
-    }
-    let before_other_settings = claude_other_settings(scope, preview.cwd(), config, id);
-    let (note, result) = outcome.execute_action(preview).await?;
-    let result = result.ok_or("Claude Code reported no result.")?;
-    let after = claude_list(preview).await.map_err(|e| preview.unverified(e))?;
-    if claude_other_scopes(&before, id, scope, preview.cwd()) != claude_other_scopes(&after, id, scope, preview.cwd())
-        || before_other_settings != claude_other_settings(scope, preview.cwd(), config, id)
-    {
-        return Err(format!("Claude Code reported success but {id} at another scope changed unexpectedly."));
-    }
-    let target = claude_entry(&after, id, scope, preview.cwd()).map_err(|e| preview.unverified(e))?;
-    let after_enabled = super::claude::scope_enabled(scope, preview.cwd(), config, id);
-    let up_to_date = kind == ActionKind::Update
-        && before_target.is_some()
-        && target.is_some()
-        && result.get("updateOutcome").and_then(Value::as_str) == Some("up_to_date");
-    if !verified(kind, before_target, target, after_enabled, up_to_date) {
-        let state = match kind {
-            ActionKind::Remove => "installed",
-            ActionKind::Enable => "disabled",
-            ActionKind::Disable => "enabled",
-            ActionKind::Update if target.is_some() => "unchanged",
-            _ => "not installed",
-        };
-        return Err(format!("Claude Code reported success but {id} is still {state} at {scope} scope.{note}"));
-    }
-    if up_to_date {
-        let version = target.and_then(|entry| entry["version"].as_str()).or_else(|| result["newVersion"].as_str());
-        return Ok(match version {
-            Some(version) => format!("Already at the latest version ({version}).{note}"),
-            None => format!("Already at the latest version.{note}"),
-        });
-    }
-    Ok(scoped_summary(preview, scope, target, &note))
-}
-
-async fn claude_list(preview: &Preview) -> Result<Value, String> {
-    let stdout = preview.list_output().await?;
-    let list: Value = serde_json::from_str(stdout.trim())
-        .map_err(|err| format!("`claude plugin list --json` printed unreadable JSON: {err}"))?;
-    if !list.as_array().is_some_and(|rows| rows.iter().all(claude_list_row)) {
-        return Err("Unrecognized Claude Code plugin list output.".into());
-    }
-    Ok(list)
-}
-
 fn claude_list_row(entry: &Value) -> bool {
     let Some(id) = entry.get("id").and_then(Value::as_str) else { return false };
     if id.ends_with("@builtin") {
@@ -705,25 +657,9 @@ fn last_result(stdout: &str) -> Result<Option<Value>, String> {
 }
 
 fn claude_is_match(entry: &Value, id: &str, scope: &str, cwd: &Path) -> bool {
-    entry.get("id").and_then(Value::as_str) == Some(id)
-        && entry.get("scope").and_then(Value::as_str) == Some(scope)
-        && (!matches!(scope, "project" | "local") || claude_project(entry, cwd))
-}
-
-fn claude_project(entry: &Value, cwd: &Path) -> bool {
-    let Some(project) = entry.get("projectPath").and_then(Value::as_str) else { return false };
-    let project = Path::new(project);
-    omgui_exec::paths::canonicalize(project).unwrap_or_else(|_| project.to_owned()) == cwd
-}
-
-fn claude_entry<'a>(list: &'a Value, id: &str, scope: &str, cwd: &Path) -> Result<Option<&'a Value>, String> {
-    let cwd = omgui_exec::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    let mut matches = list.as_array().into_iter().flatten().filter(|entry| claude_is_match(entry, id, scope, &cwd));
-    let Some(first) = matches.next() else { return Ok(None) };
-    if matches.next().is_some() {
-        return Err(format!("`claude plugin list --json` lists {id} more than once at {scope} scope."));
-    }
-    Ok(Some(first))
+    entry["id"] == id && entry["scope"] == scope
+        && (!matches!(scope, "project" | "local")
+            || entry["projectPath"].as_str().is_some_and(|path| super::canonical(Path::new(path)) == cwd))
 }
 
 fn install_owned(entry: &Value) -> String {
@@ -732,7 +668,7 @@ fn install_owned(entry: &Value) -> String {
 }
 
 fn claude_other_scopes(list: &Value, id: &str, scope: &str, cwd: &Path) -> Vec<String> {
-    let cwd = omgui_exec::paths::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let cwd = super::canonical(cwd);
     let mut rows: Vec<String> = list.as_array().into_iter().flatten().filter(|entry| {
         entry.get("id").and_then(Value::as_str) == Some(id) && !claude_is_match(entry, id, scope, &cwd)
     }).map(install_owned).collect();
@@ -768,24 +704,14 @@ struct Executed {
     error: Option<String>,
 }
 
-impl Executed {
-    fn truncated(&self) -> bool {
-        self.stdout_truncated || self.stderr_truncated
-    }
-}
-
-async fn execute(program: &Path, args: &[String], cwd: &Path, timeout: Duration) -> Executed {
-    execute_native(program, args, cwd, timeout, false).await
-}
-
 async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Duration, agy: bool) -> Executed {
     let mut child = match spawn_child(program, args, cwd, agy) {
         Ok(child) => child,
         Err(err) => return Executed { error: Some(err.to_string()), ..Executed::default() },
     };
-    let (mut stdout, mut stderr) = take_output(&mut child);
+    let (stdout, stderr) = take_output(&mut child);
     let collected = tokio::time::timeout(timeout, async {
-        let (stdout, stderr) = tokio::join!(drain(stdout.take()), drain(stderr.take()));
+        let (stdout, stderr) = tokio::join!(drain(stdout), drain(stderr));
         (stdout, stderr, child.wait().await)
     })
     .await;

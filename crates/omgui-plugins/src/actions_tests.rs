@@ -68,24 +68,51 @@ fn only_omp_marketplace_actions_are_native() {
     assert!(matches!(capabilities("claude", Some(&available))[0], Capability::Handoff(ActionKind::Install, _)));
 }
 
+fn catalog_row(installed: Installed, policy: Option<&str>) -> Plugin {
+    Plugin {
+        id: "review@team".into(), name: "review".into(), catalog: Some("team".into()),
+        install_policy: policy.map(str::to_owned), installed, ..Plugin::default()
+    }
+}
+
+fn check_marketplace(harness: &str, unknown_toggle: Option<ActionKind>) {
+    let actions = |state| capabilities(harness, Some(&catalog_row(state, None)));
+    assert_eq!(actions(Installed::No), vec![Capability::Native(ActionKind::Install)]);
+    for (enabled, toggle) in [(None, unknown_toggle), (Some(true), Some(ActionKind::Disable)), (Some(false), Some(ActionKind::Enable))] {
+        let mut expected = vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove)];
+        expected.extend(toggle.map(Capability::Native));
+        assert_eq!(actions(Installed::Yes { enabled }), expected, "{harness} {enabled:?}");
+    }
+}
+
 #[test]
 fn omp_marketplace_plugins_get_native_lifecycle_actions() {
-    let row = |installed: Installed| Plugin { id: "review@team".into(), name: "review".into(), catalog: Some("team".into()), installed, ..Plugin::default() };
-    assert_eq!(capabilities("omp", Some(&row(Installed::No))), vec![Capability::Native(ActionKind::Install)]);
-    assert_eq!(
-        capabilities("omp", Some(&row(Installed::Yes { enabled: None }))),
-        vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove), Capability::Native(ActionKind::Disable)]
-    );
-    assert_eq!(
-        capabilities("omp", Some(&row(Installed::Yes { enabled: Some(false) }))),
-        vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove), Capability::Native(ActionKind::Enable)]
-    );
+    check_marketplace("omp", Some(ActionKind::Disable));
     let npm = Plugin { id: "dev-link".into(), name: "dev-link".into(), installed: Installed::Yes { enabled: Some(true) }, ..Plugin::default() };
     assert!(capabilities("omp", Some(&npm)).iter().all(|capability| matches!(capability, Capability::Handoff(_, _))));
 }
 
-fn scoped(kind: ActionKind, target: &str, scope: Option<&str>, cwd: &Path) -> Result<Preview, String> {
-    preview(Action { harness: "omp".into(), kind, target: target.into(), scope: scope.map(str::to_owned) }, Path::new("/opt/omp"), cwd)
+fn scoped(harness: &str, kind: ActionKind, target: &str, scope: Option<&str>, cwd: &Path) -> Result<Preview, String> {
+    let action = Action { harness: harness.into(), kind, target: target.into(), scope: scope.map(str::to_owned) };
+    preview(action, Path::new(&format!("/opt/{harness}")), cwd)
+}
+
+fn check_ids(harness: &str, scope: &str, cwd: &Path) {
+    for target in ["", "review", "@team", "review@", "review@team@x", "re view@team", "-review@team", "review@-team", "review/team@x", "review@te am"] {
+        assert!(scoped(harness, ActionKind::Install, target, Some(scope), cwd).is_err(), "{target}");
+    }
+}
+
+#[test]
+fn duplicate_native_rows_cannot_be_confused_with_installed_plugins() {
+    for harness in ["codex", "claude"] {
+        let cwd = Path::new(".");
+        let cli = Manager { harness, scope: "user" };
+        let raw = cli.inventory(cwd, &[USER, USER]);
+        let list = if harness == "codex" { super::super::codex_json(raw.as_bytes()).unwrap() } else { serde_json::from_str(&raw).unwrap() };
+        let error = plugin_entries(&list, harness, "code-review@team", "user", cwd).unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+    }
 }
 
 #[test]
@@ -98,8 +125,8 @@ fn plugin_preview_builds_the_exact_scoped_command() {
         (ActionKind::Enable, "enable"),
         (ActionKind::Disable, "disable"),
     ] {
-        let planned = scoped(kind, "code-review@team", Some("project"), dir.path()).unwrap();
-        assert_eq!(planned.args(), ["plugin".to_owned(), verb.to_owned(), "code-review@team".to_owned(), "--scope".to_owned(), "project".to_owned()].as_slice());
+        let planned = scoped("omp", kind, "code-review@team", Some("project"), dir.path()).unwrap();
+        assert_eq!(planned.args(), ["plugin", verb, "code-review@team", "--scope", "project"]);
         assert_eq!((planned.cwd(), planned.action().kind), (dir.path(), kind));
         assert!(planned.reload().is_some());
         if kind == ActionKind::Install {
@@ -108,7 +135,7 @@ fn plugin_preview_builds_the_exact_scoped_command() {
             assert!(planned.effects().iter().any(|line| line.contains("other scope")));
         }
     }
-    let user = scoped(ActionKind::Install, "code-review@team", Some("user"), dir.path()).unwrap();
+    let user = scoped("omp", ActionKind::Install, "code-review@team", Some("user"), dir.path()).unwrap();
     assert_eq!(user.effects()[0], "Installs code-review@team for omp at user scope (every project).");
     assert_eq!(user.warnings().len(), 1);
 }
@@ -116,34 +143,15 @@ fn plugin_preview_builds_the_exact_scoped_command() {
 #[test]
 fn plugin_preview_rejects_bad_ids_and_scopes() {
     let dir = tempfile::tempdir().unwrap();
-    for target in ["", "review", "@team", "review@", "review@team@x", "re view@team", "-review@team", "review@-team", "review/team@x", "review@te am"] {
-        assert!(scoped(ActionKind::Install, target, Some("project"), dir.path()).is_err(), "{target}");
-    }
+    check_ids("omp", "project", dir.path());
     for scope in [None, Some(""), Some("global"), Some("User"), Some("user ")] {
-        assert_eq!(scoped(ActionKind::Install, "review@team", scope, dir.path()).unwrap_err(), "Choose user or project scope.");
+        assert_eq!(scoped("omp", ActionKind::Install, "review@team", scope, dir.path()).unwrap_err(), "Choose user or project scope.");
     }
-}
-
-fn claude_scoped(kind: ActionKind, target: &str, scope: Option<&str>, cwd: &Path) -> Result<Preview, String> {
-    preview(Action { harness: "claude".into(), kind, target: target.into(), scope: scope.map(str::to_owned) }, Path::new("/opt/claude"), cwd)
 }
 
 #[test]
 fn claude_catalog_plugins_get_native_lifecycle_actions() {
-    let row = |installed: Installed| Plugin { id: "review@team".into(), name: "review".into(), catalog: Some("team".into()), installed, ..Plugin::default() };
-    assert_eq!(capabilities("claude", Some(&row(Installed::No))), vec![Capability::Native(ActionKind::Install)]);
-    assert_eq!(
-        capabilities("claude", Some(&row(Installed::Yes { enabled: Some(true) }))),
-        vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove), Capability::Native(ActionKind::Disable)]
-    );
-    assert_eq!(
-        capabilities("claude", Some(&row(Installed::Yes { enabled: Some(false) }))),
-        vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove), Capability::Native(ActionKind::Enable)]
-    );
-    assert_eq!(
-        capabilities("claude", Some(&row(Installed::Yes { enabled: None }))),
-        vec![Capability::Native(ActionKind::Update), Capability::Native(ActionKind::Remove)]
-    );
+    check_marketplace("claude", None);
     let builtin = Plugin { id: "tool@builtin".into(), name: "tool".into(), catalog: Some("builtin".into()), installed: Installed::Yes { enabled: Some(true) }, ..Plugin::default() };
     assert!(capabilities("claude", Some(&builtin)).iter().all(|capability| !matches!(capability, Capability::Native(_))));
 }
@@ -159,19 +167,19 @@ fn claude_preview_builds_the_exact_scoped_command() {
         (ActionKind::Enable, "enable"),
         (ActionKind::Disable, "disable"),
     ] {
-        let planned = claude_scoped(kind, "code-review@team", Some("project"), dir.path()).unwrap();
+        let planned = scoped("claude", kind, "code-review@team", Some("project"), dir.path()).unwrap();
         let mut expected = vec!["plugin", verb, "code-review@team", "-s", "project"];
         if kind == ActionKind::Remove {
             expected.push("-y");
         }
         expected.push("--json");
-        assert_eq!(planned.args(), expected.iter().map(|word| word.to_string()).collect::<Vec<_>>().as_slice());
+        assert_eq!(planned.args(), expected.as_slice());
         assert!(!planned.command().contains("--accept-command"));
         assert!(!planned.command().contains("--yes"));
         assert_eq!(planned.reload(), Some(RELOAD_CLAUDE));
         assert_eq!(planned.program(), omgui_exec::program::resolve(program));
     }
-    let install = claude_scoped(ActionKind::Install, "code-review@team", Some("project"), dir.path()).unwrap();
+    let install = scoped("claude", ActionKind::Install, "code-review@team", Some("project"), dir.path()).unwrap();
     let settings = dir.path().join(".claude").join("settings.json");
     assert!(install.effects().contains(&format!("Writes enabledPlugins to {}, which is usually committed and shared with your team.", settings.display())));
     assert!(install.effects().iter().any(|line| line.contains("Claude Code at project scope")));
@@ -179,22 +187,20 @@ fn claude_preview_builds_the_exact_scoped_command() {
     assert!(install.effects().iter().any(|line| line.contains("another scope is not changed")));
     assert!(install.warnings().iter().any(|line| line.contains("trusted code")));
     assert!(install.warnings().iter().any(|line| line.contains("not what it can do")));
-    let user = claude_scoped(ActionKind::Install, "code-review@team", Some("user"), dir.path()).unwrap();
+    let user = scoped("claude", ActionKind::Install, "code-review@team", Some("user"), dir.path()).unwrap();
     assert_eq!(user.warnings().len(), 1);
-    let local = claude_scoped(ActionKind::Disable, "code-review@team", Some("local"), dir.path()).unwrap();
+    let local = scoped("claude", ActionKind::Disable, "code-review@team", Some("local"), dir.path()).unwrap();
     assert!(local.effects().iter().any(|line| line.contains("settings.local.json (not committed)")));
 }
 
 #[test]
 fn claude_preview_rejects_bad_ids_and_scopes() {
     let dir = tempfile::tempdir().unwrap();
-    for target in ["", "review", "@team", "review@", "review@team@x", "re view@team", "-review@team", "review@-team", "review/team@x"] {
-        assert!(claude_scoped(ActionKind::Install, target, Some("project"), dir.path()).is_err(), "{target}");
-    }
+    check_ids("claude", "project", dir.path());
     for scope in [None, Some(""), Some("global"), Some("User"), Some("project ")] {
-        assert_eq!(claude_scoped(ActionKind::Install, "review@team", scope, dir.path()).unwrap_err(), "Choose user, project or local scope.");
+        assert_eq!(scoped("claude", ActionKind::Install, "review@team", scope, dir.path()).unwrap_err(), "Choose user, project or local scope.");
     }
-    assert!(claude_scoped(ActionKind::Install, "tool@builtin", Some("project"), dir.path()).unwrap_err().contains("builtin"));
+    assert!(scoped("claude", ActionKind::Install, "tool@builtin", Some("project"), dir.path()).unwrap_err().contains("builtin"));
 }
 
 #[tokio::test]
@@ -317,6 +323,14 @@ impl Manager {
         self.script(dir.path(), ActionKind::Install, &script).await
     }
 
+    async fn blocked(&self, kind: ActionKind, rows: &[Row], expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = self.run_at(dir.path(), kind, rows, rows, "touch spawned").await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.summary, expected);
+        assert!(!dir.path().join("spawned").exists());
+    }
+
     async fn script(&self, dir: &Path, kind: ActionKind, body: &str) -> Outcome {
         let program = omgui_backend::account_support::fake_program(dir, "fake-manager", body);
         let action = Action { harness: self.harness.into(), kind, target: "code-review@team".into(), scope: Some(self.scope.into()) };
@@ -324,7 +338,7 @@ impl Manager {
         if self.harness != "claude" { return run(plan).await }
         let config = (self.scope == "user").then(|| dir.join("config"));
         let mut outcome = outcome_of(&plan);
-        let result = verify_claude(&plan, config.as_deref(), &mut outcome).await;
+        let result = verify_plugin(&plan, config.as_deref(), &mut outcome).await;
         outcome.finish(result)
     }
 }
@@ -547,11 +561,7 @@ printf '%s\n' '{success}'"#);
         assert!(!marker.exists());
 
         for kind in [ActionKind::Remove, ActionKind::Enable] {
-            let dir = tempfile::tempdir().unwrap();
-            let outcome = CLI.run_at(dir.path(), kind, &[], &[], "touch spawned").await;
-            assert!(!outcome.ok);
-            assert_eq!(outcome.summary, "code-review@team is not installed at project scope.");
-            assert!(!dir.path().join("spawned").exists());
+            CLI.blocked(kind, &[], "code-review@team is not installed at project scope.").await;
         }
     }
 
@@ -630,27 +640,15 @@ mod codex_run {
 
     const CLI: Manager = Manager { harness: "codex", scope: "user" };
 
-    fn codex_planned(kind: ActionKind, target: &str, scope: Option<&str>, cwd: &Path) -> Result<Preview, String> {
-        preview(Action { harness: "codex".into(), kind, target: target.into(), scope: scope.map(str::to_owned) }, Path::new("/opt/codex"), cwd)
-    }
-
     #[test]
     fn catalog_plugins_offer_install_or_remove_and_nothing_else() {
-        let row = |installed: Installed, policy: Option<&str>| Plugin {
-            id: "review@team".into(),
-            name: "review".into(),
-            catalog: Some("team".into()),
-            install_policy: policy.map(str::to_owned),
-            installed,
-            ..Plugin::default()
-        };
-        assert_eq!(capabilities("codex", Some(&row(Installed::No, None))), vec![Capability::Native(ActionKind::Install)]);
-        assert_eq!(capabilities("codex", Some(&row(Installed::No, Some("AVAILABLE")))), vec![Capability::Native(ActionKind::Install)]);
-        let blocked = capabilities("codex", Some(&row(Installed::No, Some("NOT_AVAILABLE"))));
+        assert_eq!(capabilities("codex", Some(&catalog_row(Installed::No, None))), vec![Capability::Native(ActionKind::Install)]);
+        assert_eq!(capabilities("codex", Some(&catalog_row(Installed::No, Some("AVAILABLE")))), vec![Capability::Native(ActionKind::Install)]);
+        let blocked = capabilities("codex", Some(&catalog_row(Installed::No, Some("NOT_AVAILABLE"))));
         assert_eq!(blocked, vec![Capability::Unavailable(ActionKind::Install, "Codex reports this plugin as NOT_AVAILABLE.".into())]);
         for (enabled, toggle) in [(Some(true), ActionKind::Disable), (Some(false), ActionKind::Enable), (None, ActionKind::Disable)] {
             assert_eq!(
-                capabilities("codex", Some(&row(Installed::Yes { enabled }, Some("AVAILABLE")))),
+                capabilities("codex", Some(&catalog_row(Installed::Yes { enabled }, Some("AVAILABLE")))),
                 vec![
                     Capability::Native(ActionKind::Remove),
                     Capability::Unavailable(ActionKind::Update, CODEX_UPDATE.into()),
@@ -664,9 +662,8 @@ mod codex_run {
     #[test]
     fn preview_builds_the_user_wide_command() {
         let dir = tempfile::tempdir().unwrap();
-        let install = codex_planned(ActionKind::Install, "code-review@team", Some("user"), dir.path()).unwrap();
-        let expected: Vec<String> = ["plugin", "add", "code-review@team", "--json"].iter().map(|word| word.to_string()).collect();
-        assert_eq!(install.args(), expected.as_slice());
+        let install = scoped("codex", ActionKind::Install, "code-review@team", Some("user"), dir.path()).unwrap();
+        assert_eq!(install.args(), ["plugin", "add", "code-review@team", "--json"]);
         assert_eq!(install.effects()[0], "Installs code-review@team for Codex for your user (every project).");
         assert_eq!(install.effects()[1], "Adds `[plugins.\"code-review@team\"] enabled = true` to Codex's config.toml through the Codex CLI.");
         assert_eq!(install.effects()[2], "omp, Claude Code and other harnesses are not changed.");
@@ -674,9 +671,8 @@ mod codex_run {
         assert_eq!(install.reload(), Some(RELOAD_CODEX));
         assert_eq!(install.program(), omgui_exec::program::resolve(Path::new("/opt/codex")));
 
-        let remove = codex_planned(ActionKind::Remove, "code-review@team", Some("user"), dir.path()).unwrap();
-        let expected: Vec<String> = ["plugin", "remove", "code-review@team", "--json"].iter().map(|word| word.to_string()).collect();
-        assert_eq!(remove.args(), expected.as_slice());
+        let remove = scoped("codex", ActionKind::Remove, "code-review@team", Some("user"), dir.path()).unwrap();
+        assert_eq!(remove.args(), ["plugin", "remove", "code-review@team", "--json"]);
         assert_eq!(remove.effects(), ["Uninstalls code-review@team from Codex and removes its local cache.".to_owned()].as_slice());
         assert!(remove.warnings().is_empty());
     }
@@ -685,14 +681,12 @@ mod codex_run {
     fn preview_refuses_anything_but_user_scope_and_bad_ids() {
         let dir = tempfile::tempdir().unwrap();
         for scope in [None, Some(""), Some("project"), Some("local"), Some("User")] {
-            assert_eq!(codex_planned(ActionKind::Install, "review@team", scope, dir.path()).unwrap_err(), CODEX_SCOPE, "{scope:?}");
+            assert_eq!(scoped("codex", ActionKind::Install, "review@team", scope, dir.path()).unwrap_err(), CODEX_SCOPE, "{scope:?}");
         }
-        for target in ["", "review", "@team", "review@", "review@team@x", "re view@team", "-review@team", "review@-team", "review/team@x"] {
-            assert!(codex_planned(ActionKind::Install, target, Some("user"), dir.path()).is_err(), "{target}");
-        }
-        assert!(codex_planned(ActionKind::Update, "review@team", Some("user"), dir.path()).is_err());
-        assert!(codex_planned(ActionKind::Enable, "review@team", Some("user"), dir.path()).is_err());
-        assert!(codex_planned(ActionKind::Disable, "review@team", Some("user"), dir.path()).is_err());
+        check_ids("codex", "user", dir.path());
+        assert!(scoped("codex", ActionKind::Update, "review@team", Some("user"), dir.path()).is_err());
+        assert!(scoped("codex", ActionKind::Enable, "review@team", Some("user"), dir.path()).is_err());
+        assert!(scoped("codex", ActionKind::Disable, "review@team", Some("user"), dir.path()).is_err());
     }
 
     #[tokio::test]
@@ -712,24 +706,12 @@ mod codex_run {
 
     #[tokio::test]
     async fn removing_an_absent_plugin_stops_before_running_codex() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("spawned");
-        let body = "touch spawned";
-        let outcome = CLI.run_at(dir.path(), ActionKind::Remove, &[], &[], body).await;
-        assert!(!outcome.ok);
-        assert_eq!(outcome.summary, "code-review@team is not installed in Codex.");
-        assert!(!marker.exists());
+        CLI.blocked(ActionKind::Remove, &[], "code-review@team is not installed in Codex.").await;
     }
 
     #[tokio::test]
     async fn installing_an_installed_plugin_stops_before_running_codex() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("spawned");
-        let body = "touch spawned";
-        let outcome = CLI.run_at(dir.path(), ActionKind::Install, &[USER], &[USER], body).await;
-        assert!(!outcome.ok);
-        assert_eq!(outcome.summary, "code-review@team is already installed in Codex.");
-        assert!(!marker.exists());
+        CLI.blocked(ActionKind::Install, &[USER], "code-review@team is already installed in Codex.").await;
     }
 
     #[tokio::test]
