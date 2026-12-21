@@ -29,5 +29,5 @@ const motionNotUsed = () => false;
 
 export function useReducedMotion(active: boolean) {
   return useSyncExternalStore(active ? motion.subscribe : ignoreMotionChanges,
-    active ? readReducedMotion : motionNotUsed);
+    active ? readReducedMotion : motionNotUsed, motionNotUsed);
 }

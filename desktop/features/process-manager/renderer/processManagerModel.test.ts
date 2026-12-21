@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {WorkloadGroup, WorkloadPressure, WorkloadSnapshot} from '../shared/api';
 import {
+  activeStop,
   computeCpuPercent,
   cpuByGroup,
   defaultSortDirection,
@@ -15,6 +16,7 @@ import {
   formatPressureSummary,
   groupStateTone,
   ownerKindLabel,
+  readWorkloads,
   sortWorkloadRows,
   type WorkloadRow,
 } from './processManagerModel';
@@ -172,6 +174,31 @@ test('uses the active cgroup charge leader, not RSS or an exited group, and only
   for (const memory of [0, 512]) {
     assert.equal(formatLargestWorkload({...sample, total: {...sample.total, memory}}), 'Largest cgroup charge: Build · 1.0 KB');
   }
+});
+
+test('keeps workload readings when sharing fails and drops tickets for vanished or exited groups', async () => {
+  const group = makeGroup('8', 'Build');
+  const sample: WorkloadSnapshot = {
+    sampledMs: 1000, sampledAtUnixMs: 1000, pressure: basePressure, admission: null,
+    protection: {kind: 'active', limits: {tasks: 100, memoryHigh: 1800, memoryMax: 2000, cpuPercent: 400}},
+    largestGroupId: null, total: group.usage, groups: [group],
+  };
+  const failure = new Error('sharing unavailable');
+  assert.deepEqual(await readWorkloads({
+    processManagerSnapshot: async () => sample,
+    processManagerRustStatus() { throw failure; },
+  }), [{status: 'fulfilled', value: sample}, {status: 'rejected', reason: failure}]);
+  const rust = {state: 'off' as const, executable: null, workspaces: [], servers: 0, consumers: 0, reason: '', environmentOverride: false};
+  const snapshotError = new Error('snapshot unavailable');
+  assert.deepEqual(await readWorkloads({
+    processManagerSnapshot: () => Promise.reject(snapshotError),
+    processManagerRustStatus: async () => rust,
+  }), [{status: 'rejected', reason: snapshotError}, {status: 'fulfilled', value: rust}]);
+  const ticket = {groupId: group.id, label: group.label, ticket: 'abc'};
+  assert.equal(activeStop(sample, ticket), ticket);
+  assert.equal(activeStop({...sample, groups: []}, ticket), undefined);
+  assert.equal(activeStop({...sample, protection: {kind: 'unavailable', reason: 'offline'}}, ticket), undefined);
+  assert.equal(activeStop({...sample, groups: [{...group, usage: {...group.usage, tasks: 0}}]}, ticket), undefined);
 });
 
 test('computes total and per-group CPU percent across active snapshots', () => {

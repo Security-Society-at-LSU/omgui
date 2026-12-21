@@ -15,7 +15,7 @@ import {
   PLUGIN_HARNESSES, type Capability, type FormResult, type HostForm, type HostLimits,
   type HostPrompt, type ImportResult, type ImportRow, type PluginActionKind,
   type PluginDetails, type PluginHarness, type PluginListing,
-  type PluginRow, type ProviderStatus, type RemoteHostRow, type SandboxRunDetail, type SandboxSettings,
+  type PluginRow, type ProviderStatus, type RemoteHostRow, type SandboxRunDetail,
   type SandboxSnapshot, type ServerAction, type ServerForm, type ServerRow, type ToolId, type ToolRow,
   type ToolsSnapshot,
 } from '../shared/api';
@@ -130,11 +130,9 @@ function useToolChange() {
   }
   const {busy, run} = useFormSubmission(report);
 
-  function change(commit: () => Promise<void | 'unchanged'>) {
-    return run(async () => {
-      if (await commit() !== 'unchanged') await toolsFeed.refresh(true);
-    });
-  }
+  const change = (commit: () => Promise<void | 'unchanged'>) => run(async () => {
+    if (await commit() !== 'unchanged') await toolsFeed.refresh(true);
+  });
   return {busy, error, notice, setError, setNotice, run, report, change};
 }
 
@@ -213,8 +211,15 @@ function RunDetailCard({detail, applying, onApply}: {detail: SandboxRunDetail; a
   </>;
 }
 
-function Chips({items, paths, busy, input, setInput, onChange, onError}: {
-  items: string[]; paths?: boolean; busy: boolean; input: string; setInput: (input: string) => void;
+function bindFields<T>(form: T, update: (edit: (current: T) => T) => void, isDisabled = false, errors?: Record<string, string>) {
+  return <K extends keyof T & string>(key: K) => ({
+    value: form[key], isDisabled, ...(errors && {error: errors[key]}),
+    onChange: (value: T[K]) => update(current => ({...current, [key]: value})),
+  });
+}
+
+function Chips({value: items, paths, isDisabled: busy, input, setInput, onChange, onError}: {
+  value: string[]; paths?: boolean; isDisabled: boolean; input: string; setInput: (input: string) => void;
   onChange: (items: string[]) => void; onError: (error?: string) => void;
 }) {
   function add() {
@@ -267,16 +272,11 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
   const snapshot = useSandbox(detached);
   const [edit, setEdit] = useState<Pick<SandboxSnapshot, 'settings' | 'revision'>>();
   const proposal = edit ?? snapshot.value;
-  const draft = proposal?.settings;
   const [host, setHost] = useState('');
   const [pathError, setPathError] = useState<string>();
   const {busy, notice, error, setNotice, report, run} = useToolChange();
   const [selected, setSelected] = useState<number>();
   const {busy: applying, run: apply} = useFormSubmission(report);
-
-  function update(fields: Partial<SandboxSettings>) {
-    if (proposal) setEdit({revision: proposal.revision, settings: {...proposal.settings, ...fields}});
-  }
 
   const detailRevision = useRef(0);
   const selectedRun = snapshot.value?.runs.find(item => item.run === selected);
@@ -299,21 +299,19 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
     });
   }
 
-  function save() {
-    if (!proposal) return;
-    const {settings, revision} = proposal;
-    void run(async () => {
-      if (!await client().sandboxSave({...settings, dockerImage: settings.dockerImage.trim()}, revision)) {
-        setNotice('Sandbox settings were not saved.');
-        return;
-      }
-      setNotice('Sandbox settings saved.');
+  if (!proposal) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>{sandboxEmptyText(null)}</Note>}</Card>;
+  const {settings, revision} = proposal;
+  const field = bindFields(settings, update => setEdit(current => ({
+    revision, settings: update(current?.settings ?? settings),
+  })), busy);
+  const save = () => run(async () => {
+    const saved = await client().sandboxSave({...settings, dockerImage: settings.dockerImage.trim()}, revision);
+    setNotice(saved ? 'Sandbox settings saved.' : 'Sandbox settings were not saved.');
+    if (saved) {
       await fetchSandbox('recheck');
       setEdit(undefined);
-    });
-  }
-
-  if (!draft) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>{sandboxEmptyText(null)}</Note>}</Card>;
+    }
+  });
   return <Card title="Sandbox" actions={
     <ToolButton variant="secondary" label="Check again" isDisabled={busy} onClick={() => void run(async () => {
       await fetchSandbox('recheck');
@@ -356,20 +354,16 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
     <ToolForm onSubmit={save}>
       <Heading level={4}>Provider settings</Heading>
       <Note>Changes apply across the app. Start or reconnect your session after saving.</Note>
-      <FormField label="Docker image" value={draft.dockerImage} isDisabled={busy} placeholder={snapshot.value?.defaultImage ?? 'image'}
-        onChange={dockerImage => update({dockerImage})} />
-      <Switch label="Give the container network access" value={draft.dockerNetwork} isDisabled={busy}
-        onChange={dockerNetwork => update({dockerNetwork})} />
+      <FormField {...field('dockerImage')} label="Docker image" placeholder={snapshot.value?.defaultImage ?? 'image'} />
+      <Switch {...field('dockerNetwork')} label="Give the container network access" />
       <Note>Docker needs a local Linux daemon, a compatible image already on the machine, and the sandbox stub.</Note>
       <Inline className="tools-field-label">Virtual machines</Inline>
       <Note>Use trusted guest files and absolute paths. The Linux guest must run the sandbox stub on its first serial port. Firecracker requires KVM; desktop virtual machines run without network access.</Note>
       {GUEST_FIELDS.map(([key, label]) => <TextInput key={key} htmlName={key} label={label} width="100%"
-        value={draft[key]} isDisabled={busy} autoComplete="off"
-        onChange={value => update({[key]: value})} />)}
+        autoComplete="off" {...field(key)} />)}
       <Inline className="tools-field-label">Saved SSH hosts</Inline>
       <Note>These aliases are saved in your configuration. Desktop sessions cannot run sandbox workers over SSH.</Note>
-      <Chips items={draft.sshHosts} busy={busy} input={host} setInput={setHost} onError={setPathError}
-        onChange={sshHosts => update({sshHosts})} />
+      <Chips {...field('sshHosts')} input={host} setInput={setHost} onError={setPathError} />
       <Alert>{pathError}</Alert>
       <ActionPair label="Save sandbox settings" cancelLabel="Discard changes" size="sm" busy={busy}
         onCancel={() => void run(async () => {
@@ -405,27 +399,19 @@ function useAddForm<T extends HostForm | ServerForm>(
   const [errors, setErrors] = useState<Record<string, string>>({});
   const {busy, error, notice, setNotice, change} = useToolChange();
 
-  function submit() {
-    void change(async () => {
-      setErrors({});
-      const result = await add(form);
-      if (!result || result.errors) {
-        if (result?.errors) setErrors(result.errors);
-        else setNotice('Server not added.');
-        return 'unchanged';
-      }
+  const submit = () => change(async () => {
+    setErrors({});
+    const result = await add(form);
+    if (!result) setNotice('Server not added.');
+    else if (result.errors) setErrors(result.errors);
+    else {
       setNotice(result.notice ?? success(form));
-      onAdded?.();
-    });
-  }
+      return onAdded?.();
+    }
+    return 'unchanged';
+  });
 
-  function field<K extends keyof T & string>(key: K) {
-    return {
-      value: form[key], error: errors[key], isDisabled: busy,
-      onChange: (value: T[K]) => setForm(current => ({...current, [key]: value})),
-    };
-  }
-  return {form, field, busy, error, notice, submit};
+  return {form, field: bindFields(form, setForm, busy, errors), busy, error, notice, submit};
 }
 
 function ActionPair({label, cancelLabel = 'Cancel', busy, isDisabled, onAction, onCancel, size}: {
@@ -500,14 +486,11 @@ function ImportPanel({project, onClose}: {project: string; onClose: () => void})
     return next;
   }, [project]));
 
-  function submit() {
-    const source = scan.value;
-    if (!source || picked.size === 0) return;
-    void change(async () => {
-      const rows = await client().toolsImportSubmit(source.scan, [...picked]);
-      setResults(Object.fromEntries(rows.map(row => [row.index, row])));
-    });
-  }
+  const {value: source} = scan;
+  const submit = () => source && picked.size > 0 && change(async () => {
+    const rows = await client().toolsImportSubmit(source.scan, [...picked]);
+    setResults(Object.fromEntries(rows.map(row => [row.index, row])));
+  });
 
   function outcome(entry: ImportRow): ReactNode {
     const result = results[entry.index];
@@ -521,10 +504,10 @@ function ImportPanel({project, onClose}: {project: string; onClose: () => void})
 
   return <Card title="Import from .claude, .cursor, .codex" actions={<ToolButton label="Close" onClick={onClose} />}>
     <Alert>{scan.error}</Alert>
-    {!scan.value && !scan.error && <Note>Scanning…</Note>}
-    {scan.value && <>
-      {scan.value.entries.length === 0 && <Note>No server configs found</Note>}
-      <ul className="tools-list">{scan.value.entries.map(entry => <li key={entry.index}>
+    {!source && !scan.error && <Note>Scanning…</Note>}
+    {source && <>
+      {source.entries.length === 0 && <Note>No server configs found</Note>}
+      <ul className="tools-list">{source.entries.map(entry => <li key={entry.index}>
         <CheckboxInput label={entry.name} size="sm" value={picked.has(entry.index)} isDisabled={busy}
           onChange={checked => setPicked(current => {
             const next = new Set(current);
@@ -534,7 +517,7 @@ function ImportPanel({project, onClose}: {project: string; onClose: () => void})
         <Supporting>{entry.app} · {entry.file}</Supporting>
         {outcome(entry)}
       </li>)}</ul>
-      {scan.value.errors.map(note => <Supporting key={note} tone="warn">{note}</Supporting>)}
+      {source.errors.map(note => <Supporting key={note} tone="warn">{note}</Supporting>)}
       <Supporting>Imported servers start disabled. Open MCP servers and press Start on one to confirm before its local program runs.</Supporting>
       <ActionPair label="Import selected" busy={busy} isDisabled={!picked.size} onAction={submit} onCancel={onClose} />
     </>}
@@ -579,12 +562,8 @@ function ServersSection({servers, serversError, project, query, ...controls}: Se
 }) {
   type Panel = {kind: 'add' | 'import'};
   const [panel, setPanel] = useState<Panel>();
-  function open(kind: Panel['kind']) {
-    setPanel(current => current?.kind === kind ? current : {kind});
-  }
-  function close() {
-    setPanel(current => current === panel ? undefined : current);
-  }
+  const open = (kind: Panel['kind']) => setPanel(current => current?.kind === kind ? current : {kind});
+  const close = () => setPanel(current => current === panel ? undefined : current);
   const shown = shownServers(servers, query);
   return <>
     <Toolbar>
@@ -615,23 +594,17 @@ function HostCard({host, visible, busy}: {host: RemoteHostRow; visible: boolean;
 
   if (!visible) return null;
 
-  function save() {
-    if (!limits) return;
-    void change(async () => {
-      const next = await client().toolsSaveLimits(host.alias, limits);
-      if (next.status === 'canceled') {
-        setNotice('Limits were not changed.');
-        return 'unchanged';
-      }
-      setNotice(next.notice ? `Saved ${host.alias}. ${next.notice}` : `Saved ${host.alias}.`);
-      setLimits(undefined);
-    });
-  }
+  const save = () => limits && change(async () => {
+    const next = await client().toolsSaveLimits(host.alias, limits);
+    if (next.status === 'canceled') {
+      setNotice('Limits were not changed.');
+      return 'unchanged';
+    }
+    setNotice(`Saved ${host.alias}.${next.notice ? ' ' + next.notice : ''}`);
+    setLimits(undefined);
+  });
 
-  function editLimits(change: Partial<HostLimits>) {
-    if (limits) setLimits({...limits, ...change});
-  }
-
+  const field = limits && bindFields(limits, edit => setLimits(current => current && edit(current)), working);
   return <Card title={host.alias} actions={<>
     <ToolButton variant="secondary" label="Limits" isDisabled={busy || working}
       onClick={() => {
@@ -644,12 +617,10 @@ function HostCard({host, visible, busy}: {host: RemoteHostRow; visible: boolean;
   </>}>
     <Supporting className="tools-mono">{hostTarget(host)}</Supporting>
     <Supporting>{hostSummary(host)}</Supporting>
-    {limits && <ToolForm onSubmit={save}>
-      {LIMIT_SWITCHES.map(([key, label]) => <Switch key={key} label={label} value={limits[key]} isDisabled={working}
-        onChange={value => editLimits({[key]: value})} />)}
+    {field && <ToolForm onSubmit={save}>
+      {LIMIT_SWITCHES.map(([key, label]) => <Switch key={key} label={label} {...field(key)} />)}
       <Inline className="tools-field-label">Allowed paths</Inline>
-      <Chips paths items={limits.allowedPaths} busy={working} input={input} setInput={setInput} onError={setError}
-        onChange={allowedPaths => editLimits({allowedPaths})} />
+      <Chips paths {...field('allowedPaths')} input={input} setInput={setInput} onError={setError} />
       <ActionPair label="Save limits" busy={working} onCancel={() => {setLimits(undefined); setError(undefined);}} />
     </ToolForm>}
     {auditRequest > 0 && <Grid className="tools-audit" gap={1}>
@@ -705,9 +676,7 @@ function HostsSection({hosts, query, busy}: {hosts: RemoteHostRow[]; query: stri
 function HostPrompts({prompts, busy}: {prompts: HostPrompt[]; busy: boolean}) {
   const {busy: working, error, change} = useToolChange();
 
-  function answer(prompt: HostPrompt, value: 'Trust' | 'Reject') {
-    void change(() => client().toolsAnswerHostPrompt(prompt.id, value));
-  }
+  const answer = (prompt: HostPrompt, value: 'Trust' | 'Reject') => change(() => client().toolsAnswerHostPrompt(prompt.id, value));
 
   return <>
     <Card title="SSH host keys">
@@ -866,7 +835,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
   const catalogs = usePluginReads<PluginListing>();
   const details = usePluginReads<PluginDetails>();
   const requested = useRef(new Set<PluginHarness>());
-  const [filters, setFilters] = useState<PluginFilters>(NO_FILTERS);
+  const [filters, setFilters] = useState(NO_FILTERS);
   const [shownCatalogs, setShownCatalogs] = useState<Record<string, number | undefined>>({});
   const [openDetail, setOpenDetail] = useState<string | null>(null);
   const actions = usePluginPreview(project, outcome => refreshPlugins([outcome.harness]));
@@ -943,25 +912,25 @@ function PluginsSection({project, query}: {project: string; query: string}) {
     .filter(({id}) => id !== 'antigravity' && id !== 'opencode' && !catalogs.entries[id]?.value && !catalogs.entries[id]?.pending)
     .map(({id}) => HARNESS_LABELS[id]) : [];
 
-  function capabilityRow(id: PluginHarness, capability: Capability) {
-    const {kind, mode} = capability;
-    if (mode === 'native' && kind === 'addMarketplace' && id === 'omp') {
-      return <ToolButton key={kind} variant="secondary" label="Add marketplace"
-        isDisabled={actionBusy} onClick={() => setMarketplace({harness: id, source: ''})} />;
-    }
-    if (mode === 'native' && kind === 'install' && id === 'opencode') {
-      return <ToolButton key={kind} variant="secondary" label="Install by exact source"
-        isDisabled={actionBusy || Boolean(installed.entries[id]?.pending)}
-        onClick={() => actions.onPending({harness: id, kind, scope: null, target: ''})} />;
-    }
-    return capabilityNote(id, capability);
-  }
-
   const cards = results.map(({id, rows, groups}) => {
     const local = installed.entries[id];
     const available = catalogs.entries[id];
     const listing = local?.value;
     const catalog = available?.value;
+    const byId = id === 'antigravity';
+    const sourceLabel = byId ? 'Install by catalog ID' : 'Add marketplace';
+    const addSource = <ToolButton key="addMarketplace" variant="secondary" label={sourceLabel}
+      isDisabled={actionBusy} onClick={() => setMarketplace({harness: id, source: ''})} />;
+    function capabilityRow(capability: Capability) {
+      const {kind, mode} = capability;
+      if (mode === 'native' && kind === 'addMarketplace' && id === 'omp') return addSource;
+      if (mode !== 'native' || kind !== 'install' || id !== 'opencode') return capabilityNote(id, capability);
+      return <ToolButton key={kind} variant="secondary" label="Install by exact source"
+        isDisabled={actionBusy || Boolean(local?.pending)}
+        onClick={() => actions.onPending({harness: id, kind, scope: null, target: ''})} />;
+    }
+    const pluginList = (items: PluginRow[], pending?: Promise<PluginListing>) =>
+      <ul className="tools-list">{items.map(row => pluginRow(id, row, !!pending))}</ul>;
     return <Card key={id} title={label(id)} count={listing?.rows.length}>
       {listing?.cwd && <Supporting className="tools-mono">{listing.cwd}</Supporting>}
       {local?.pending && !listing && <Note>Reading plugins…</Note>}
@@ -970,16 +939,15 @@ function PluginsSection({project, query}: {project: string; query: string}) {
         <Heading level={4}>{id === 'opencode' ? 'Configured' : 'Installed'}</Heading>
         {!local.pending && listing.rows.length === 0 && listing.notices.length === 0
           && <Note>{id === 'opencode' ? 'No plugins configured' : 'No plugins installed'}</Note>}
-        <ul className="tools-list">{rows.map(row => pluginRow(id, row, Boolean(local.pending)))}</ul>
+        {pluginList(rows, local.pending)}
         {listing.notices.map(note => <Note key={note}>{note}</Note>)}
       </>}
       <Heading level={4}>Available</Heading>
-      {id === 'antigravity' ? <>
+      {byId ? <>
         <Note>Browse Google&apos;s and partners&apos; catalogs on the official Marketplace.</Note>
         <Actions>
           <ToolButton variant="secondary" label="Open official Marketplace" onClick={() => void client().toolsOpenAgyMarketplace()} />
-          <ToolButton variant="secondary" label="Install by catalog ID" isDisabled={actionBusy}
-            onClick={() => setMarketplace({harness: id, source: ''})} />
+          {addSource}
         </Actions>
       </> : id === 'opencode' ? (
         <Note>OpenCode does not provide a browsable catalog here. Use an exact source you trust.</Note>
@@ -1000,9 +968,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
             <ToolButton label={`${open ? '▾' : '▸'} ${group.name} · ${matched} ${matched === 1 ? 'plugin' : 'plugins'}`}
               onClick={() => setLimit(open ? undefined : CATALOG_PAGE)} />
             {open && <>
-              <ul className="tools-list">
-                {(matched > limit ? group.rows.slice(0, limit) : group.rows).map(row => pluginRow(id, row, Boolean(available?.pending)))}
-              </ul>
+              {pluginList(group.rows.slice(0, limit), available?.pending)}
               {matched > limit && <ToolButton label={`Show ${Math.min(CATALOG_PAGE, matched - limit)} more (${matched - limit} left)`}
                 onClick={() => setLimit(limit + CATALOG_PAGE)} />}
             </>}
@@ -1012,18 +978,18 @@ function PluginsSection({project, query}: {project: string; query: string}) {
         {catalog?.notices.map(note => <Note key={note}>{note}</Note>)}
       </>}
       <Actions>
-        {(listing?.capabilities ?? catalog?.capabilities)?.map(capability => capabilityRow(id, capability))}
+        {(listing?.capabilities ?? catalog?.capabilities)?.map(capabilityRow)}
       </Actions>
       {marketplace?.harness === id && <ToolForm onSubmit={() => {
         const source = marketplace.source.trim();
         if (!source) return;
-        void actions.onPreview({harness: id, kind: id === 'antigravity' ? 'install' : 'addMarketplace', target: source, scope: id === 'antigravity' ? 'user' : null});
+        void actions.onPreview({harness: id, kind: byId ? 'install' : 'addMarketplace', target: source, scope: byId ? 'user' : null});
         setMarketplace(null);
       }}>
-        <FormField autoFocus label={id === 'antigravity' ? 'Install by catalog ID' : 'Add marketplace'}
+        <FormField autoFocus label={sourceLabel}
           value={marketplace.source} maxLength={1024} onChange={source => setMarketplace({harness: id, source})}
-          placeholder={id === 'antigravity' ? 'name@antigravity-plugins-official' : 'owner/repo, git URL, .json URL or local path'} />
-        {id === 'antigravity' && <Note>Use the exact ID from Copy CLI, without the command.</Note>}
+          placeholder={byId ? 'name@antigravity-plugins-official' : 'owner/repo, git URL, .json URL or local path'} />
+        {byId && <Note>Use the exact ID from Copy CLI, without the command.</Note>}
         {id === 'omp' && <Note>{OMP_MARKETPLACE_NOTE}</Note>}
         <ActionPair label="Preview" size="sm" isDisabled={!marketplace.source.trim()} onCancel={() => setMarketplace(null)} />
       </ToolForm>}
@@ -1032,10 +998,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
     </Card>;
   });
 
-  function filter<K extends keyof PluginFilters>(key: K) {
-    return {value: filters[key], onChange: (value: PluginFilters[K]) => setFilters(current => ({...current, [key]: value}))};
-  }
-
+  const filter = bindFields(filters, setFilters);
   return <>
     <Toolbar>
       <ToolButton variant="secondary" label="Refresh plugins" isDisabled={actionBusy} onClick={() => refreshPlugins(PLUGIN_HARNESSES)} />
@@ -1082,9 +1045,11 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
     setSnapshot(previous => ({...previous, error}));
   }), [detached, project, harness]);
 
-  function toggle(tools: ToolId[], enabled: boolean) {
-    void change(() => client().toolsSetEnabled(project, tools, enabled));
-  }
+  const controls: ServerControls = {
+    busy: busy || !!snapshot.error,
+    onToggle: (tools, enabled) => change(() => client().toolsSetEnabled(project, tools, enabled)),
+    onAction: (name, action) => change(() => client().toolsServerAction(name, action)),
+  };
 
   const hostPrompts = prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />;
   if (!snapshot.value || snapshot.value.project !== project) return <>
@@ -1126,10 +1091,8 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
     <Alert>{snapshot.error}</Alert>
     <Alert>{error}</Alert>
     {hostPrompts}
-    {section === 'builtin' && <BuiltinSection groups={value.groups} query={query} detached={detached}
-      onToggle={toggle} busy={busy || !!snapshot.error} />}
-    {section === 'servers' && <ServersSection servers={value.servers} serversError={value.serversError} project={project} query={query}
-      busy={busy || !!snapshot.error} onToggle={toggle} onAction={(name, action) => void change(() => client().toolsServerAction(name, action))} />}
+    {section === 'builtin' && <BuiltinSection {...controls} groups={value.groups} query={query} detached={detached} />}
+    {section === 'servers' && <ServersSection {...controls} servers={value.servers} serversError={value.serversError} project={project} query={query} />}
     {section === 'plugins' && <PluginsSection key={project} project={project} query={query} />}
     {section === 'hosts' && <HostsSection hosts={value.hosts} query={query} busy={busy} />}
     {section === 'peers' && <PeersSection snapshot={value} query={query} />}

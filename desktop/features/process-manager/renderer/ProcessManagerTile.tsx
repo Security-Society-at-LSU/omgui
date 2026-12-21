@@ -10,6 +10,7 @@ import type {
   ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket,
 } from '../shared/api';
 import {
+  activeStop,
   cpuByGroup,
   defaultSortDirection,
   formatAdmission,
@@ -22,6 +23,7 @@ import {
   formatPressureSummary,
   groupStateTone,
   ownerKindLabel,
+  readWorkloads,
   sortWorkloadRows,
   type OwnerFilter,
   type ProcessSortKey,
@@ -33,14 +35,6 @@ import './processManager.css';
 function toneClass(tone: WorkloadTone) {
   return `process-manager-tone-${tone === 'normal' ? 'ok' : tone}`;
 }
-
-const commands = {
-  interrupt: 'processManagerInterrupt',
-  pause: 'processManagerPause',
-  resume: 'processManagerResume',
-} as const;
-type GroupAction = keyof typeof commands | 'requestStop';
-type Control = {groupId: string; action: GroupAction} | WorkloadStopTicket;
 
 const sortOptions: {value: ProcessSortKey; label: string}[] = [
   {value: 'cpu', label: 'CPU'},
@@ -167,92 +161,64 @@ function RecentMemory({samples}: {samples: WorkloadMemorySample[]}) {
   );
 }
 
-export function ProcessManagerTile({isVisible, isDetached, api: backend = client()}: {
+export function ProcessManagerTile({isVisible, isDetached, api = client()}: {
   isVisible: boolean;
   isDetached: boolean;
   api?: ProcessManagerApi;
 }) {
-  const [sample, setSample] = useState<WorkloadSnapshot & {cpu: ReturnType<typeof cpuByGroup>}>();
-  const [rust, setRust] = useState<PromiseSettledResult<RustSharingStatus> | null>(null);
-  const [sampleError, setSampleError] = useState<string | null>(null);
-  const [controlError, setControlError] = useState<string | null>(null);
+  const [sample, setSample] = useState<WorkloadSnapshot & {cpu: ReturnType<typeof cpuByGroup>; ticket?: WorkloadStopTicket}>();
+  const [rust, setRust] = useState<PromiseSettledResult<RustSharingStatus>>();
+  const [sampleError, setSampleError] = useState<string>();
   const [refreshing, setRefreshing] = useState(false);
-  const [pending, setPending] = useState<Control | null>(null);
-  const [stopConfirm, setStopConfirm] = useState<WorkloadStopTicket | null>(null);
-  const stopping = pending !== null && 'ticket' in pending;
+  const {busy, feedback: {field, error: controlError}, run} = useFormAction(errorMessage);
+  const stopping = busy && field === 'stop';
+  const stopConfirm = sample?.ticket;
   const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>('all');
   const [sortBy, setSortBy] = useState<ProcessSortKey>('cpu');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
 
-  const mounted = useRef(true);
-  const inFlight = useRef<symbol>(undefined);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
+  const root = useRef<HTMLElement>(null);
+  const inFlight = useRef<ReturnType<typeof readWorkloads>>(undefined);
   const refresh = useCallback(async (force = false) => {
-    if (inFlight.current && !force) return;
-    const request = Symbol();
+    if (!root.current || (inFlight.current && !force)) return;
+    const request = readWorkloads(api);
     inFlight.current = request;
     setRefreshing(true);
-    try {
-      const [snapshot, sharing] = await Promise.allSettled([
-        backend.processManagerSnapshot(), backend.processManagerRustStatus(),
-      ]);
-      if (!mounted.current || request !== inFlight.current) return;
-      setRust(sharing);
-      if (snapshot.status === 'rejected') throw snapshot.reason;
+    const [snapshot, sharing] = await request;
+    if (request !== inFlight.current || !root.current) return;
+    inFlight.current = undefined;
+    setRefreshing(false);
+    setRust(sharing);
+    setSampleError(snapshot.status === 'rejected' ? errorMessage(snapshot.reason) : undefined);
+    if (snapshot.status === 'fulfilled') {
       const next = snapshot.value;
-      setSample(previous => ({...next, cpu: cpuByGroup(next, previous)}));
-      setSampleError(null);
-      setStopConfirm(ticket => ticket && next.protection.kind === 'active' &&
-        next.groups.some(group => group.id === ticket.groupId && group.usage.tasks > 0) ? ticket : null);
-    } catch (error) {
-      if (!mounted.current || request !== inFlight.current) return;
-      setSampleError(errorMessage(error));
-    } finally {
-      if (request === inFlight.current) {
-        inFlight.current = undefined;
-        if (mounted.current) setRefreshing(false);
-      }
+      setSample(previous => ({...next, cpu: cpuByGroup(next, previous), ticket: activeStop(next, previous?.ticket)}));
     }
-  }, [backend]);
+  }, [api]);
 
-  const root = useRef<HTMLElement>(null);
   useEffect(() => {
     if (!isVisible || !root.current) return;
     return pollVisible(root.current.ownerDocument, PROCESS_MANAGER_REFRESH_MS, quiet => refresh(!quiet));
   }, [isVisible, isDetached, refresh]);
 
-  async function runControl(control: Control) {
-    if (pending) return;
-    const {groupId} = control;
-    setPending(control);
-    setControlError(null);
-    try {
-      if ('ticket' in control) {
-        await backend.processManagerConfirmStop(groupId, control.ticket);
-        if (mounted.current) setStopConfirm(null);
-      } else if (control.action === 'requestStop') {
-        const ticket = await backend.processManagerRequestStop(groupId);
-        if (mounted.current) setStopConfirm(ticket);
-        return;
-      } else {
-        await backend[commands[control.action]](groupId);
+  function setStopConfirm(ticket?: WorkloadStopTicket) {
+    setSample(current => current && {...current, ticket: activeStop(current, ticket)});
+  }
+
+  function stop(target: string | WorkloadStopTicket) {
+    const confirming = typeof target !== 'string';
+    return run(async () => {
+      try {
+        if (!confirming) return setStopConfirm(await api.processManagerRequestStop(target));
+        await api.processManagerConfirmStop(target.groupId, target.ticket);
+      } catch (error) {
+        void refresh(true);
+        throw error;
+      } finally {
+        if (confirming) setStopConfirm();
       }
       await refresh(true);
-    } catch (error) {
-      if (!mounted.current) return;
-      setControlError(errorMessage(error));
-      if ('ticket' in control) setStopConfirm(null);
-      if ('ticket' in control || control.action === 'requestStop') void refresh(true);
-    } finally {
-      if (mounted.current) setPending(null);
-    }
+    }, confirming ? 'stop' : target);
   }
 
   const visibleRows = useMemo(() => {
@@ -271,17 +237,17 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
     : 0;
 
   function controls({id, owner, paused, canPause, canResume, canInterrupt, canStop}: WorkloadGroup) {
-    const button = (action: GroupAction, label: string, allowed: boolean) => (
-      <Button label={label} size="sm" variant={action === 'requestStop' ? 'ghost' : 'secondary'}
-        isDisabled={!allowed || pending !== null} onClick={() => void runControl({groupId: id, action})} />
+    const button = (label: string, allowed: boolean, action: () => Promise<void>) => (
+      <Button label={label} size="sm" variant="secondary" isDisabled={!allowed || busy}
+        onClick={() => void run(() => action().then(() => refresh(true)), id)} />
     );
     return (
       <HStack gap={1} align="center" wrap="wrap">
-        {owner.kind === 'session' && button('interrupt', 'Interrupt', canInterrupt)}
-        {!windows && owner.kind === 'terminal' && (
-          paused ? button('resume', 'Resume', canResume) : button('pause', 'Pause', canPause)
-        )}
-        {button('requestStop', 'Force Stop…', canStop)}
+        {owner.kind === 'session' && button('Interrupt', canInterrupt, () => api.processManagerInterrupt(id))}
+        {!windows && owner.kind === 'terminal' && (paused
+          ? button('Resume', canResume, () => api.processManagerResume(id))
+          : button('Pause', canPause, () => api.processManagerPause(id)))}
+        <Button label="Force Stop…" size="sm" variant="ghost" isDisabled={!canStop || busy} onClick={() => void stop(id)} />
       </HStack>
     );
   }
@@ -390,7 +356,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
         </VStack>
       )}
 
-      {rust && <RustSharing result={rust} api={backend} refresh={refresh} />}
+      {rust && <RustSharing result={rust} api={api} refresh={refresh} />}
 
       {sample?.recentMemory && sample.recentMemory.length > 0 && <RecentMemory samples={sample.recentMemory} />}
 
@@ -439,7 +405,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
               {visibleRows.map(({group, cpuPercent}) => {
                 const {tasks, memory, resident} = group.usage;
                 const unit = windows ? (tasks === 1 ? 'process' : 'processes') : (tasks === 1 ? 'task' : 'tasks');
-                const isRowPending = !stopping && pending?.groupId === group.id;
+                const isRowPending = busy && field === group.id;
                 const statusText = isRowPending ? 'Applying control…' : group.stateDetail;
                 const statusTone = isRowPending ? 'muted' : groupStateTone(group);
                 return (
@@ -451,7 +417,7 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
                         {group.id === sample.largestGroupId && (
                           <Text type="supporting" color="accent" weight="semibold">Largest charge</Text>
                         )}
-                        <Text type="supporting" className={toneClass(statusTone)}>
+                        <Text type="supporting" role="status" className={toneClass(statusTone)}>
                           {statusText}
                         </Text>
                       </HStack>
@@ -479,12 +445,12 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
       )}
 
       {stopConfirm && (
-        <ActionDialog title="Stop this workload?" purpose="required" width="min(90vw, 27rem)" onCancel={() => setStopConfirm(null)}
+        <ActionDialog title="Stop this workload?" purpose="required" width="min(90vw, 27rem)" onCancel={() => setStopConfirm()}
           confirm={{
             label: 'Force Stop',
             variant: 'destructive',
             isLoading: stopping,
-            onClick: () => void runControl(stopConfirm),
+            onClick: () => void stop(stopConfirm),
           }}>
           <Text as="p" wordBreak="break-word">
             Force stopping {stopConfirm.label} (group #{stopConfirm.groupId}) ends all processes in this group.

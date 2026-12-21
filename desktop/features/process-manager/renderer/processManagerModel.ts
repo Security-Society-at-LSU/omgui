@@ -1,4 +1,4 @@
-import type {WorkloadGroup, WorkloadOwner, WorkloadPressure, WorkloadSnapshot, WorkloadUsage} from '../shared/api';
+import type {ProcessManagerApi, WorkloadGroup, WorkloadOwner, WorkloadPressure, WorkloadSnapshot, WorkloadStopTicket, WorkloadUsage} from '../shared/api';
 
 export type ProcessSortKey = 'cpu' | 'memory' | 'tasks' | 'group' | 'label';
 export type SortDirection = 'asc' | 'desc';
@@ -8,6 +8,18 @@ export type WorkloadTone = 'normal' | 'warn' | 'danger' | 'muted';
 export interface WorkloadRow {
   group: WorkloadGroup;
   cpuPercent: number | null;
+}
+
+export function readWorkloads(api: Pick<ProcessManagerApi, 'processManagerSnapshot' | 'processManagerRustStatus'>) {
+  return Promise.allSettled([
+    Promise.resolve().then(() => api.processManagerSnapshot()),
+    Promise.resolve().then(() => api.processManagerRustStatus()),
+  ]);
+}
+
+export function activeStop(sample: WorkloadSnapshot, ticket?: WorkloadStopTicket) {
+  return ticket && sample.protection.kind === 'active' &&
+    sample.groups.some(group => group.id === ticket.groupId && group.usage.tasks > 0) ? ticket : undefined;
 }
 
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB'] as const;
