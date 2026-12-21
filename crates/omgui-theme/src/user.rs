@@ -15,7 +15,7 @@ const LOOK_KINDS: &[&str] = &["color", "radius", "alpha", "style", "chat"];
 pub const SIZING_KINDS: &[&str] = &["font", "text", "space", "scale", "layout", "line"];
 
 const FOLDER_FILE: &str = "theme.toml";
-const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+pub(super) const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
 const MAX_THEME_BYTES: u64 = 256 * 1024;
 const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_ASSETS: usize = 128;
@@ -321,10 +321,7 @@ fn write_theme(dir: &Path, id: &str, name: &str, set: &TokenSet, mut table: toml
             omgui_fs::write_atomic(&folder.join(FOLDER_FILE), text.as_bytes(), None).context(folder.display())?;
             Ok(())
         };
-        if let Err(e) = publish() {
-            let _ = fs::remove_dir_all(&folder);
-            return Err(e);
-        }
+        publish().inspect_err(|_| { let _ = fs::remove_dir_all(&folder); })?;
     }
     Ok(())
 }

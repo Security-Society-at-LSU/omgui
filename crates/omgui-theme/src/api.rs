@@ -158,12 +158,8 @@ fn optional_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn preferred(config: &Config, dark: bool) -> Variant {
-    match config.color_scheme {
-        Some(ColorScheme::Dark) => Variant::Dark,
-        Some(ColorScheme::Light) => Variant::Light,
-        None if dark => Variant::Dark,
-        None => Variant::Light,
-    }
+    let dark = config.color_scheme.map_or(dark, |scheme| scheme == ColorScheme::Dark);
+    if dark { Variant::Dark } else { Variant::Light }
 }
 
 fn revision<C: ThemeCodec<toml::Table>>(data: &Path, dark: bool, cfg: &io::Result<Option<Vec<u8>>>, profile: &io::Result<ProfileSource<'_, C>>, themes: &Path) -> String {
@@ -181,16 +177,11 @@ fn revision<C: ThemeCodec<toml::Table>>(data: &Path, dark: bool, cfg: &io::Resul
         Err(e) => e.to_string().hash(&mut hash),
     }
     stamp(themes, &mut hash);
-    if let Ok(entries) = crate::local_paths(themes, crate::MAX_THEMES) {
-        for entry in entries {
-            match stamp(&entry, &mut hash) {
-                Some(meta) if meta.is_dir() => {
-                    stamp(&entry.join("theme.toml"), &mut hash);
-                    stamp_tree(&entry.join("fonts"), 1, &mut 128, &mut hash);
-                    stamp_tree(&entry.join("icons"), 1, &mut 128, &mut hash);
-                    stamp_tree(&entry.join("images"), 8, &mut 512, &mut hash);
-                }
-                _ => {}
+    for entry in crate::local_paths(themes, crate::MAX_THEMES).unwrap_or_default() {
+        if stamp(&entry, &mut hash).is_some_and(|meta| meta.is_dir()) {
+            stamp(&entry.join("theme.toml"), &mut hash);
+            for (name, depth, mut budget) in [("fonts", 1, 128), ("icons", 1, 128), ("images", 8, 512)] {
+                stamp_tree(&entry.join(name), depth, &mut budget, &mut hash);
             }
         }
     }
@@ -218,20 +209,16 @@ fn stamp_tree(path: &Path, depth: usize, remaining: &mut usize, hash: &mut Defau
 
 fn checked_value(key: &str, input: &str) -> Result<Value> {
     let input = input.trim();
-    if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
-        return fail(Errc::InvalidArgument, "An override must be nonempty and at most 4096 bytes");
-    }
+    Errc::InvalidArgument.reject_if(input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control),
+        "An override must be nonempty and at most 4096 bytes")?;
     let family = key.strip_prefix("font.").is_some_and(|key| !key.contains('.') || key.ends_with(".family"));
-    let authored = if family && !input.starts_with(['"', '\'']) {
-        Value::String(input.to_owned())
-    } else {
-        match format!("value = {input}").parse::<toml::Table>() {
-            Ok(mut table) if table.len() == 1 && !matches!(table.get("value"), Some(Value::Table(_) | Value::Datetime(_))) => {
-                table.remove("value").unwrap_or_else(|| Value::String(input.to_owned()))
-            }
-            _ => Value::String(input.to_owned()),
-        }
-    };
+    let authored = if (!family || input.starts_with(['"', '\'']))
+        && let Ok(mut table) = format!("value = {input}").parse::<toml::Table>()
+        && table.len() == 1 && let Some(value) = table.remove("value")
+        && !matches!(value, Value::Table(_) | Value::Datetime(_))
+    {
+        value
+    } else { Value::String(input.to_owned()) };
     let mut trial = (*crate::builtin_tokens(Variant::Dark)).clone();
     if let Some(err) = trial.apply_table_traced([(key, &authored)], None, |_, _| {}).first() {
         return fail(Errc::InvalidArgument, format!("Invalid theme override: {err}"));
@@ -245,8 +232,8 @@ fn validate_id(id: &str) -> Result<()> {
 
 fn validate_name(name: &str) -> Result<&str> {
     let name = name.trim();
-    if crate::valid_name(name) { Ok(name) }
-    else { fail(Errc::InvalidArgument, "A theme name must be nonempty and at most 256 bytes") }
+    Errc::InvalidArgument.reject_if(!crate::valid_name(name), "A theme name must be nonempty and at most 256 bytes")?;
+    Ok(name)
 }
 
 impl<'a, C: ThemeCodec<toml::Table>> ThemeService<'a, C> {

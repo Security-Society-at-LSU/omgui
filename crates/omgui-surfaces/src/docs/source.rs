@@ -60,7 +60,17 @@ impl Package<'_> {
         for entry in &mut entries {
             entry.page = pages.get(entry.name.as_str()).copied();
         }
-        entries.sort_by_cached_key(|e| (rank(&e.name, e.page), e.page, natural(&e.name)));
+        entries.sort_by_cached_key(|e| {
+            let group = match e.name.as_str() {
+                _ if e.page.is_some() => 0,
+                name if name.ends_with(".rels") => 4,
+                name if name.contains("Layouts/") => 1,
+                name if name.contains("Masters/") => 2,
+                name if name.rsplit('/').next().is_some_and(|file| file.starts_with("theme")) => 3,
+                _ => 5,
+            };
+            (group, e.page, natural(&e.name))
+        });
         Ok(entries)
     }
 
@@ -123,23 +133,6 @@ fn page_parts(package: &mut Package<'_>) -> Result<Vec<Rc<str>>> {
         Ok(())
     })?;
     Ok(pages)
-}
-
-fn rank(name: &str, page: Option<usize>) -> u8 {
-    let file = name.rsplit('/').next().unwrap_or(name);
-    if page.is_some() {
-        0
-    } else if name.ends_with(".rels") {
-        4
-    } else if name.contains("Layouts/") {
-        1
-    } else if name.contains("Masters/") {
-        2
-    } else if file.starts_with("theme") {
-        3
-    } else {
-        5
-    }
 }
 
 fn natural(name: &str) -> Vec<(String, u64)> {

@@ -183,18 +183,15 @@ fn extract_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
         if line_start > 0 {
             out.push('\n');
         }
-        let mut prev: Option<&PlacedGlyph> = None;
-        for glyph in line.iter() {
+        out.push_str(&text[line[0].text.clone()]);
+        for (prev, glyph) in line.iter().zip(&line[1..]) {
             let glyph_text = &text[glyph.text.clone()];
-            if prev.is_some_and(|prev| {
-                glyph.origin.x - prev.end.x > SPACE_GAP * prev.size.max(glyph.size)
-                    && !out.ends_with(char::is_whitespace)
-                    && !glyph_text.starts_with(char::is_whitespace)
-            }) {
+            if glyph.origin.x - prev.end.x > SPACE_GAP * prev.size.max(glyph.size)
+                && !out.ends_with(char::is_whitespace) && !glyph_text.starts_with(char::is_whitespace)
+            {
                 out.push(' ');
             }
             out.push_str(glyph_text);
-            prev = Some(glyph);
         }
         out.truncate(out.trim_end().len().max(line_start));
         start = end;
