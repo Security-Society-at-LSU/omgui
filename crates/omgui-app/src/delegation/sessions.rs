@@ -182,7 +182,7 @@ async fn dispatch(app: &Application, id: String, prompt: Prompt, send: Dispatch,
         Dispatch::Bound(harness) => app.send_bound(&id, &harness, prompt, None).await,
     };
     if let Err(error) = output {
-        app.clear_orchestration_send(&id);
+        app.with_orchestration(|runtime| { runtime.state.sent.remove(&id); });
         if delegated.as_ref().is_some_and(|send| app.opens_delegated_turn(send, &id)) {
             app.finish_delegation(&id, JobStatus::Error, error.to_string());
         } else { app.orchestration_notice(error.to_string()); }
