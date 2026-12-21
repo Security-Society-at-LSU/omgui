@@ -1,8 +1,7 @@
-use super::{Launch, LspConnection, LspMuxStrategy, router::Router};
+use super::LspConnection;
 use std::collections::BTreeMap;
 
 mod identity;
-use futures::future::BoxFuture;
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
 use omgui_workload::process::NoWindow;
 use omgui_exec::exec::retry_busy;
@@ -18,25 +17,22 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
+#[derive(Eq, PartialEq, Hash)]
+pub struct Launch {
+    pub root: PathBuf,
+    pub executable: PathBuf,
+    revision: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+    env: BTreeMap<String, String>,
+    init: Value,
+}
+
 pub struct OmpLspMux {
     omp: PathBuf,
     analyzer: PathBuf,
 }
 
-impl LspMuxStrategy for OmpLspMux {
-    fn harness(&self) -> &'static str { crate::bridge::SERVER_NAME }
-    fn launch_variable(&self, name: &str) -> bool { identity::ENV.contains(&name) }
-
-    fn launch(&self, root: &Path, env: &BTreeMap<String, String>, init: Value) -> Result<Launch> {
-        identity::launch(&self.analyzer, root, env, init)
-    }
-
-    fn acquire<'a>(&'a self, launch: &'a Launch) -> BoxFuture<'a, Result<Box<dyn LspConnection>>> {
-        Box::pin(self.connect(launch, None))
-    }
-}
-
-struct Daemon(Option<(BufReader<Socket>, Worker)>);
+#[derive(Default)]
+pub(super) struct Daemon(Option<(BufReader<Socket>, Worker)>);
 
 struct Worker {
     child: Box<dyn ChildWrapper>,
@@ -68,15 +64,16 @@ impl Drop for Daemon {
 impl OmpLspMux {
     pub fn new(omp: PathBuf, analyzer: PathBuf) -> Self { Self { omp, analyzer } }
 
-    pub async fn acquire_verified(&self, launch: &Launch, file: std::fs::File) -> Result<Box<dyn LspConnection>> {
-        self.connect(launch, Some(file)).await
+    pub fn launch_variable(name: &str) -> bool { identity::ENV.contains(&name) }
+
+    pub fn launch(&self, root: &Path, env: &BTreeMap<String, String>, init: Value) -> Result<Launch> {
+        identity::launch(&self.analyzer, root, env, init)
     }
 
-    async fn connect(&self, launch: &Launch, file: Option<std::fs::File>) -> Result<Box<dyn LspConnection>> {
+    pub async fn acquire(&self, launch: &Launch, file: Option<std::fs::File>) -> Result<LspConnection> {
         let connect = async {
             let (stream, daemon) = self.attach(launch, file).await?;
-            let router = Router::start(stream, launch.root.clone(), launch.init.clone(), daemon).await?;
-            Ok(Box::new(router) as Box<dyn LspConnection>)
+            LspConnection::start(stream, launch.root.clone(), launch.init.clone(), daemon).await
         };
         timeout(Duration::from_secs(30), connect).await
             .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "OMP LSP mux startup timed out"))?
@@ -112,7 +109,7 @@ impl OmpLspMux {
         let mut control = handshake(socket, &hello).await?;
         let mut stream = handshake(connect(&endpoint).await?, &hello).await?;
         let command = crate::platform::analyzer_command(&self.analyzer, worker._verified.as_ref());
-        let mut params = json!({"command":command, "args":launch.args, "cwd":launch.root,
+        let mut params = json!({"command":command, "args":[], "cwd":launch.root,
             "initializationOptions":launch.init["initializationOptions"]});
         let reservation = call(&mut control, json!({"id":"reserve", "op":"call", "module":"lsp", "method":"acquire", "params":params})).await?;
         let reservation = &reservation["result"];

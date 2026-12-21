@@ -70,31 +70,25 @@ async fn only_the_registered_harness_can_attach_even_with_full_access() {
     let mut config = config(dir.path(), "one", "yolo");
     let mut ctx = CallCtx { session_id: "one".into(), harness: Some("omp".into()), approval_mode: Some("yolo".into()), ..Default::default() };
     let _binding = resources.register(&app, &mut config, Some(&ctx), None).unwrap();
-    let mut stream = socket(config.lsp_broker.as_ref().unwrap()).await;
-    ctx.harness = Some("antigravity".into());
-    ctx.approval_mode = Some("auto".into());
-    assert!(resources.register(&app, &mut config, Some(&ctx), None).is_none());
-    config.disabled_tools.clear();
-    assert_eq!(timeout(Duration::from_secs(2), stream.read(&mut [0])).await.unwrap().unwrap(), 0);
-    ctx.harness = Some("omp".into());
-    ctx.approval_mode = Some("yolo".into());
-    config.disabled_tools.push("read".into());
-    assert!(resources.register(&app, &mut config, Some(&ctx), None).is_none());
-    assert!(config.disabled_tools.iter().any(|tool| tool == "lsp"));
-    config.disabled_tools.clear();
+    let stream = socket(config.lsp_broker.as_ref().unwrap()).await;
+    let mut reject = |mut candidate: SessionConfig, caller: &CallCtx| {
+        assert!(resources.register(&app, &mut candidate, Some(caller), None).is_none());
+        assert!(candidate.lsp_broker.is_none() && candidate.disabled_tools.iter().any(|tool| tool == "lsp"));
+    };
+    reject(config.clone(), &CallCtx { harness: Some("antigravity".into()), approval_mode: Some("auto".into()), ..ctx.clone() });
+    expect_closed(stream).await;
+    reject(SessionConfig { disabled_tools: vec!["read".into()], ..config.clone() }, &ctx);
+    reject(SessionConfig { sandbox_only: true, ..config.clone() }, &ctx);
     ctx.parent = Some("parent".into());
-    assert!(resources.register(&app, &mut config, Some(&ctx), None).is_none());
-    config.disabled_tools.clear();
-    ctx.parent = None;
-    config.sandbox_only = true;
-    assert!(resources.register(&app, &mut config, Some(&ctx), None).is_none());
-    config.disabled_tools.clear();
-    config.sandbox_only = false;
+    reject(config.clone(), &ctx);
     config.delegated_access = Some(AccessLevel::Full);
-    ctx.approval_mode = Some("full".into());
-    ctx.parent = Some("parent".into());
     config.delegation_source_cwd = Some(dir.path().into());
-    assert!(resources.register(&app, &mut config, Some(&ctx), None).is_none());
+    ctx.approval_mode = Some("full".into());
+    reject(config, &ctx);
+}
+
+async fn expect_closed(mut stream: impl tokio::io::AsyncRead + Unpin) {
+    assert_eq!(timeout(Duration::from_secs(2), stream.read(&mut [0])).await.unwrap().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -106,13 +100,13 @@ async fn a_resumed_fork_owns_a_new_route_and_a_project_move_revokes_it() {
     let config = config(dir.path(), id, "yolo");
     let binding = app.start("omp", config.clone()).await.unwrap();
     let first = adapter.seen().configs[0].lsp_broker.clone().unwrap();
-    let mut stream = socket(&first).await;
+    let stream = socket(&first).await;
     let writer = app.library().live(id).unwrap().writer.clone();
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
     writer.commit(Draft::set(root, attr::PARENT_SESSION, "parent")).unwrap();
     writer.commit(Draft::set(root, attr::FORKED_AT, 1_i64)).unwrap();
     app.retire(id, &binding).unwrap().await.unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), stream.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(stream).await;
     app.resume(id, config).await.unwrap();
     let next = adapter.seen().configs[1].lsp_broker.clone().unwrap();
     assert!(first.token != next.token);
@@ -132,10 +126,10 @@ async fn plan_transitions_never_restore_a_previous_full_access_route() {
     let id = "planning";
     app.start("omp", config(dir.path(), id, "yolo")).await.unwrap();
     let first = adapter.seen().configs[0].lsp_broker.clone().unwrap();
-    let mut peer = socket(&first).await;
+    let peer = socket(&first).await;
     assert_eq!(app.set_mode(id, SessionMode::Plan).await.unwrap_err().code, Errc::PermissionDenied);
     app.set_session_control(id, Selection::Permission("always-ask".into())).await.unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(peer).await;
     app.resume(id, SessionConfig::default()).await.unwrap();
     app.set_mode(id, SessionMode::Plan).await.unwrap();
     app.set_mode(id, SessionMode::Normal).await.unwrap();
@@ -166,8 +160,8 @@ async fn authenticated_full_session_only_and_revocation_closes_live_transport() 
     assert_eq!(duplicate.err().unwrap().code, Errc::AlreadyExists);
     let mut invalid = TcpStream::connect(route.endpoint).await.unwrap();
     invalid.write_all(&[0; 32]).await.unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), invalid.read(&mut [0])).await.unwrap().unwrap(), 0);
-    let mut peer = socket(route).await;
+    expect_closed(invalid).await;
+    let peer = socket(route).await;
     let mut foreign = socket(route).await;
     let init = json!({"jsonrpc":"2.0","method":"initialize","id":4,"params":{"rootUri":"file:///","capabilities":{}}});
     write_frame(&mut foreign, &init).await.unwrap();
@@ -177,7 +171,7 @@ async fn authenticated_full_session_only_and_revocation_closes_live_transport() 
     let status = to_output(manager.call_tool("full", "workload_status", None, &allow_all).await.unwrap());
     assert_eq!(serde_json::from_str::<Value>(&status.joined_text()).unwrap()["resources"]["rust_analyzer"]["allocated"], 0);
     app.forget_interop_caller("full");
-    assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(peer).await;
     app.shutdown().await.unwrap();
 }
 

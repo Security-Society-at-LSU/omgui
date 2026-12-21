@@ -71,7 +71,7 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     assert!(unavailable.lsp_broker.is_none() && unavailable.disabled_tools.iter().any(|name| name == "lsp"));
     let service = enable_bridge(&app);
     let eligible = session(&app, &adapter, &alias, "routed").await;
-    let mut peer = socket(eligible.lsp_broker.as_ref().unwrap()).await;
+    let peer = socket(eligible.lsp_broker.as_ref().unwrap()).await;
     let routed = client(&app, "routed");
     let nested = root.join("nested");
     fs::create_dir(&nested).unwrap();
@@ -84,7 +84,7 @@ async fn desktop_trust_is_local_persistent_and_bound_to_the_exact_executable() {
     assert_eq!(err.code, Errc::PermissionDenied);
     assert_eq!(app.rust_sharing_status()["state"], "unavailable");
     app.revoke_rust_analyzer(&root).unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(peer).await;
     assert_eq!(routed.authorize().unwrap_err().code, Errc::PermissionDenied);
     assert_eq!(app.rust_sharing_status()["state"], "off");
     assert!(!data.join("rust-sharing.json").exists());
@@ -121,7 +121,7 @@ async fn trusted_extension_has_its_own_authority_and_shares_only_the_leads_index
     assert!(app.rust_sharing_status()["reason"].as_str().unwrap().contains("checkout"));
     app.trust_rust_analyzer(&other, &exe, &digest).unwrap();
     let other_route = session(&app, &adapter, &other, "other").await.lsp_broker.unwrap();
-    let mut peer = socket(&other_route).await;
+    let peer = socket(&other_route).await;
     let separate = service.key(&client(&app, "other"), params(&other)).unwrap();
     assert!(index != separate);
     let refused = service.acquire(separate, || check_budget(true, None)).await.err().unwrap();
@@ -130,7 +130,7 @@ async fn trusted_extension_has_its_own_authority_and_shares_only_the_leads_index
     assert_eq!(status["servers"], 0);
     assert!(status["reason"].as_str().unwrap().contains("Memory pressure"));
     app.revoke_rust_analyzer(&other).unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), peer.read(&mut [0])).await.unwrap().unwrap(), 0);
+    expect_closed(peer).await;
     parent.authorize().unwrap();
     child.authorize().unwrap();
     let writer = app.library().live(&worker).unwrap().writer;

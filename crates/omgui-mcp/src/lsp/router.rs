@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::{StreamExt, future::BoxFuture, stream};
+use futures::{StreamExt, stream};
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use omgui_task::OwnedTask;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{LspConnection, read_frame, write_frame};
+use super::{omp::Daemon, read_frame, write_frame};
 
 mod documents;
 mod requests;
@@ -27,10 +27,10 @@ use server::Replay;
 const DEADLINE: Duration = Duration::from_secs(30);
 type Id = u64;
 
-pub(super) struct Router<G> {
+pub struct LspConnection {
     task: OwnedTask,
     join: mpsc::Sender<Join>,
-    _guard: G,
+    _daemon: Daemon,
 }
 
 struct Join {
@@ -57,8 +57,8 @@ impl Peer {
 }
 
 
-impl<G> Router<G> {
-    pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value, guard: G) -> Result<Self>
+impl LspConnection {
+    pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value, daemon: Daemon) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -72,23 +72,19 @@ impl<G> Router<G> {
                 tracing::debug!(%error, "OMP LSP tunnel closed");
             }
         });
-        Ok(Self { task: OwnedTask::new(task), join, _guard: guard })
+        Ok(Self { task: OwnedTask::new(task), join, _daemon: daemon })
     }
-}
 
-impl<G: Send + Sync> LspConnection for Router<G> {
-    fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
+    pub fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
 
-    fn serve(&self, init_id: Value, incoming: mpsc::Receiver<Value>, outgoing: mpsc::Sender<Value>) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            let (done, wait) = oneshot::channel();
-            let sender = outgoing.clone();
-            self.join.send(Join { init_id, incoming, outgoing, done }).await.map_err(|_| closed())?;
-            tokio::select! {
-                result = wait => result.map_err(|_| closed())?,
-                _ = sender.closed() => Ok(()),
-            }
-        })
+    pub async fn serve(&self, init_id: Value, incoming: mpsc::Receiver<Value>, outgoing: mpsc::Sender<Value>) -> Result<()> {
+        let (done, wait) = oneshot::channel();
+        let sender = outgoing.clone();
+        self.join.send(Join { init_id, incoming, outgoing, done }).await.map_err(|_| closed())?;
+        tokio::select! {
+            result = wait => result.map_err(|_| closed())?,
+            _ = sender.closed() => Ok(()),
+        }
     }
 }
 

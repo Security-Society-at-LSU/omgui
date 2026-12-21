@@ -63,7 +63,7 @@ pub(super) fn launch(executable: &Path, session: &Path, overrides: &BTreeMap<Str
             revision.sort_unstable();
         }
     }
-    Ok(Launch { root, executable: executable.into(), revision, env, args: Vec::new(), init })
+    Ok(Launch { root, executable: executable.into(), revision, env, init })
 }
 
 #[cfg(test)]

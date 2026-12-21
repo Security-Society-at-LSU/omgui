@@ -33,7 +33,7 @@ struct Document {
 
 impl Document {
     fn current(&self, peer: Id) -> bool {
-        self.views.get(&peer).is_none_or(|view| view.content == self.content)
+        self.author.is_none_or(|author| author == peer) && self.views.get(&peer).is_none_or(|view| view.content == self.content)
     }
 
     fn close(&self) -> Value {
@@ -152,7 +152,8 @@ impl Documents {
         Some(())
     }
 
-    pub(super) async fn sync(&mut self, peer: Id, mut frame: Value, upstream: &mut Vec<Value>) -> Option<()> {
+    pub(super) async fn sync(&mut self, client: &mut Peer, mut frame: Value, upstream: &mut Vec<Value>) -> Option<()> {
+        let peer = client.id;
         let method = frame["method"].as_str()?;
         let params = &frame["params"];
         let item = &params["textDocument"];
@@ -195,12 +196,15 @@ impl Documents {
         } else {
             self.refresh(&file, upstream).await?;
             let doc = self.open.get_mut(&file)?;
-            if let Some(previous) = doc.views.get(&peer) {
-                if version <= previous.version { return Some(()); }
-            } else if !opening { return None; }
-            let can_change = !opening && doc.current(peer) && doc.author.is_none_or(|author| author == peer);
-            doc.views.insert(peer, view);
-            if content == doc.content || !can_change { return Some(()); }
+            let previous = doc.views.get(&peer);
+            if previous.is_none() && !opening { return None; }
+            let fresh = previous.is_none_or(|old| version > old.version);
+            let changed = fresh && !opening && content != doc.content && doc.current(peer);
+            if fresh { doc.views.insert(peer, view); }
+            if !changed {
+                self.replay(client, Some(&item["uri"]));
+                return Some(());
+            }
             doc.content = content;
             doc.author = (doc.disk != Some(content)).then_some(peer);
             self.version += 1;
@@ -258,7 +262,7 @@ impl Documents {
         let file = item["uri"].as_str().and_then(path).ok_or(Rejection::Outside)?;
         self.refresh(&file, upstream).await.ok_or(Rejection::Stale)?;
         let Some(doc) = self.open.get(&file) else { return Ok(None) };
-        if !doc.current(peer) || doc.author.is_some_and(|author| author != peer) { return Err(Rejection::Stale); }
+        if !doc.current(peer) { return Err(Rejection::Stale); }
         if let Some(version) = item["version"].as_i64() {
             if doc.views.get(&peer).is_none_or(|view| view.version != version) { return Err(Rejection::Stale); }
             item["version"] = Value::from(doc.version);
@@ -343,7 +347,7 @@ impl Documents {
 
     fn map_version(&self, peer: Id, uri: &str, version: Option<&Value>) -> Option<Option<i64>> {
         let Some(doc) = self.open.get(&path(uri)?) else { return version.is_none().then_some(None) };
-        if !doc.current(peer) || doc.author.is_some_and(|author| author != peer)
+        if !doc.current(peer)
             || version.and_then(Value::as_i64).is_some_and(|version| version != doc.version)
         {
             return None;

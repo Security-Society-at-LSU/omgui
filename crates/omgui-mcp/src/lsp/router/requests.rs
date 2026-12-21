@@ -70,31 +70,27 @@ impl State {
         let params = &message["params"];
         match method {
             "$/cancelRequest" => {
-                if let Some(wire) = self.wire(peer, &params["id"]) { self.cancel(wire, true); }
+                let wire = self.requests(peer).find_map(|(id, r)| (r.original == params["id"]).then_some(id));
+                if let Some(wire) = wire { self.cancel(wire, true); }
             }
             "window/workDoneProgress/cancel" => {
-                if let Some((&wire, _)) = self.pending.iter().find(|(_, request)| {
-                    request.peer == peer && request.tokens[0].as_ref() == Some(&params["token"])
-                }) {
+                let wire = self.requests(peer).find_map(|(id, r)| (r.tokens[0].as_ref() == Some(&params["token"])).then_some(id));
+                if let Some(wire) = wire {
                     message["params"]["token"] = token(wire, 0);
                     self.upstream.push(message);
                 }
             }
             "workspace/didChangeConfiguration" => {
                 if let Some(settings) = &self.settings {
-                    if settings != &params["settings"] { self.peer(peer).failed = true; }
+                    if settings != &params["settings"] { client.failed = true; }
                 } else {
                     self.settings = Some(params["settings"].clone());
                     self.upstream.push(message);
                 }
             }
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" | "textDocument/didClose" => {
-                let replay = matches!(method, "textDocument/didOpen" | "textDocument/didChange")
-                    .then(|| params["textDocument"]["uri"].clone());
-                if self.documents.sync(peer, message, &mut self.upstream).await.is_none() {
+                if self.documents.sync(client, message, &mut self.upstream).await.is_none() {
                     client.failed = true;
-                } else if let Some(uri) = replay {
-                    self.documents.replay(client, Some(&uri));
                 }
                 if self.documents.dirty() {
                     self.cancel_matching(|state, owner| !state.documents.visible(owner), true);
@@ -109,15 +105,13 @@ impl State {
         }
     }
 
-    fn wire(&self, peer: Id, original: &Value) -> Option<Id> {
-        self.pending.iter().find_map(|(&wire, request)| {
-            (request.peer == peer && &request.original == original).then_some(wire)
-        })
+    fn requests(&self, peer: Id) -> impl Iterator<Item = (Id, &Request)> {
+        self.pending.iter().filter_map(move |(&wire, request)| (request.peer == peer).then_some((wire, request)))
     }
 
     async fn request(&mut self, peer: Id, mut message: Value) {
         let original = message["id"].take();
-        if self.wire(peer, &original).is_some() || self.pending.values().filter(|r| r.peer == peer).count() >= MAX_PENDING {
+        if self.requests(peer).enumerate().any(|(index, (_, r))| index == MAX_PENDING - 1 || r.original == original) {
             self.peer(peer).failed = true;
             return;
         }

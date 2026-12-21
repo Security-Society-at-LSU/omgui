@@ -10,6 +10,12 @@ fn request(id: impl Into<Value>, method: &str, params: Value) -> Value {
     message
 }
 
+fn open(uri: &str, version: i64, text: &str) -> Value {
+    notification("textDocument/didOpen", json!({"textDocument":{
+        "uri":uri, "languageId":"rust", "version":version, "text":text
+    }}))
+}
+
 async fn read(reader: &mut BufReader<DuplexStream>) -> Value {
     timeout(Duration::from_secs(2), read_frame(reader)).await.unwrap().unwrap()
 }
@@ -19,7 +25,7 @@ async fn one_initialize_and_drop_cancels_only_the_disconnected_peer() {
     let root = tempfile::tempdir().unwrap();
     let (client, server) = duplex(4096);
     let mut server = BufReader::new(server);
-    let start = Router::start(client, root.path().to_owned(), json!({"capabilities":{}}), ());
+    let start = LspConnection::start(client, root.path().to_owned(), json!({"capabilities":{}}), Daemon::default());
     let handshake = async {
         let init = read(&mut server).await;
         assert_eq!(init["method"], "initialize");
@@ -127,18 +133,21 @@ async fn shared_documents_preserve_versions_fence_unsaved_text_and_resume_on_dis
     std::fs::write(&file, "old").unwrap();
     let (mut state, mut a, mut b) = clients(root).await;
     for (peer, version) in [(a.id, 7), (b.id, 19)] {
-        state.client(peer, notification("textDocument/didOpen", json!({"textDocument":{
-            "uri":uri, "languageId":"rust", "version":version, "text":"old"
-        }}))).await;
+        state.client(peer, open(&uri, version, "old")).await;
     }
-    let open = state.upstream.remove(0);
+    let opened = state.upstream.remove(0);
     assert!(state.upstream.is_empty());
     let publish = |version: Value| notification("textDocument/publishDiagnostics", json!({
         "uri":uri, "version":version, "diagnostics":[{"message":"report"}]
     }));
-    state.server(publish(open["params"]["textDocument"]["version"].clone())).await.unwrap();
+    state.server(publish(opened["params"]["textDocument"]["version"].clone())).await.unwrap();
     assert_eq!(a.recv()["params"]["version"], 7);
     assert_eq!(b.recv()["params"]["version"], 19);
+    let mut late = Client::join(&mut state).await;
+    assert_eq!(late.recv(), publish(Value::Null));
+    state.client(late.id, open(&uri, 32, "old")).await;
+    assert_eq!(late.recv(), publish(json!(32)));
+    state.detach(late.id).await;
     let change = |version, text: &str| notification("textDocument/didChange", json!({
         "textDocument":{"uri":uri, "version":version}, "contentChanges":[{"text":text}]
     }));
@@ -168,6 +177,11 @@ async fn shared_documents_preserve_versions_fence_unsaved_text_and_resume_on_dis
     assert!(late.output.is_empty());
 }
 
+async fn assert_declined(state: &mut State, edit: Value) {
+    state.server(edit).await.unwrap();
+    assert_eq!(state.upstream.pop().unwrap()["result"]["applied"], false);
+}
+
 #[tokio::test]
 async fn workspace_edits_remain_with_command_owner_and_cannot_escape_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -179,29 +193,24 @@ async fn workspace_edits_remain_with_command_owner_and_cannot_escape_root() {
     let uri = Url::from_file_path(&file).unwrap().to_string();
     let outside = Url::from_file_path(base.join("other.rs")).unwrap().to_string();
     let (mut state, mut a, mut b) = clients(root.clone()).await;
-    state.client(a.id, notification("textDocument/didOpen", json!({"textDocument":{
-        "uri":uri, "version":30, "text":"text", "languageId":"rust"
-    }}))).await;
+    state.client(a.id, open(&uri, 30, "text")).await;
     let version = state.upstream.remove(0)["params"]["textDocument"]["version"].clone();
     let apply = |uri: &str| request("from-server", "workspace/applyEdit", json!({"edit":{"documentChanges":[{
         "textDocument":{"uri":uri,"version":version}, "edits":[]
     }]}}));
-    state.server(apply(&uri)).await.unwrap();
-    assert_eq!(state.upstream.pop().unwrap()["result"]["applied"], false);
+    assert_declined(&mut state, apply(&uri)).await;
     for id in [a.id, b.id] {
         state.client(id, request(2, "workspace/executeCommand", json!({"command":"edit"}))).await;
     }
     let command = state.upstream.remove(0);
     assert!(state.upstream.is_empty());
-    state.server(apply(&outside)).await.unwrap();
-    assert_eq!(state.upstream.pop().unwrap()["result"]["applied"], false);
+    assert_declined(&mut state, apply(&outside)).await;
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&base, root.join("link")).unwrap();
         let target = Url::from_file_path(root.join("link/new.rs")).unwrap().to_string();
         let create = request(3, "workspace/applyEdit", json!({"edit":{"documentChanges":[{"kind":"create","uri":target}]}}));
-        state.server(create).await.unwrap();
-        assert_eq!(state.upstream.pop().unwrap()["result"]["applied"], false);
+        assert_declined(&mut state, create).await;
     }
     state.server(apply(&uri)).await.unwrap();
     let edit = a.recv();
@@ -223,8 +232,7 @@ async fn workspace_edits_remain_with_command_owner_and_cannot_escape_root() {
     assert_eq!(a.recv()["id"], 2);
     let second = state.upstream.pop().unwrap();
     assert_eq!(second["method"], "workspace/executeCommand");
-    state.server(request(99, "workspace/applyEdit", json!("bad"))).await.unwrap();
-    assert_eq!(state.upstream.pop().unwrap()["result"]["applied"], false);
+    assert_declined(&mut state, request(99, "workspace/applyEdit", json!("bad"))).await;
     state.server(apply(&uri)).await.unwrap();
     assert_eq!(b.recv()["method"], "workspace/applyEdit");
     state.client(a.id, request(3, "workspace/executeCommand", json!({"command":"next"}))).await;
