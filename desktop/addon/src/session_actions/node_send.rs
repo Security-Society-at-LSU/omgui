@@ -1,5 +1,6 @@
-use napi::bindgen_prelude::{Array, AsyncBlock, AsyncBlockBuilder, Buffer, BufferSlice};
-use napi::{Env, Error, Result, Status};
+use napi::bindgen_prelude::{Array, AsyncBlock, AsyncBlockBuilder, Buffer, BufferSlice, FromNapiValue};
+use napi::{Env, Result};
+use omgui_napi::{invalid, invalid_if};
 use napi_derive::napi;
 use omgui_harness_api::workspace::PromptMode;
 
@@ -40,17 +41,28 @@ fn send(env: Env, request: SendInput<'_>) -> Result<AsyncBlock<SendOutcome>> {
             None => None,
             Some("steer") => {
                 let turn = turn.as_deref().map(str::parse::<u64>).transpose()
-                    .map_err(|_| Error::new(Status::InvalidArg, "The steering turn must be a journal node ID"))?;
+                    .map_err(|_| invalid("The steering turn must be a journal node ID"))?;
                 Some(PromptMode::Steer { turn: turn.map(omgui_core_api::NodeId) })
             }
             Some("queue") => Some(PromptMode::Queue),
-            Some(_) => return Err(Error::new(Status::InvalidArg, "Message delivery must be 'steer' or 'queue'")),
+            Some(_) => return Err(invalid("Message delivery must be 'steer' or 'queue'")),
         };
-        let images = prompt_images(images)?;
-        let files = prompt_files(files)?;
-        if images.is_empty() && files.is_empty() && text.trim().is_empty() {
-            return Err(Error::new(Status::InvalidArg, "Enter a message to send"));
-        }
+        let mut image_bytes = sent_images::MAX_BYTES;
+        let images = attachments(images, sent_images::MAX_IMAGES, "Send at most 8 images at a time",
+            "Images must be buffers", |bytes: BufferSlice<'_>| {
+                image_bytes = image_bytes.checked_sub(bytes.len()).ok_or_else(|| invalid("Images must total at most 16 MiB"))?;
+                invalid_if(!bytes.starts_with(sent_images::PNG_SIGNATURE), "Images must be PNG")?;
+                Ok(bytes.to_vec())
+            })?;
+        let mut file_bytes = MAX_FILE_BYTES;
+        let files = attachments(files, sent_files::MAX_FILES, "Send at most 16 files at a time",
+            "Attached files must be { name, bytes } objects", |item: PromptFileInput| {
+                sent_files::validate_file_name(&item.name).map_err(invalid)?;
+                invalid_if(item.bytes.starts_with(sent_images::PNG_SIGNATURE), "Send PNG attachments as images")?;
+                file_bytes = file_bytes.checked_sub(item.bytes.len()).ok_or_else(|| invalid("Attached files must total at most 32 MiB"))?;
+                Ok(sent_files::RawPromptFile { name: item.name, bytes: item.bytes.to_vec() })
+            })?;
+        invalid_if(images.is_empty() && files.is_empty() && text.trim().is_empty(), "Enter a message to send")?;
         Ok((images, files, mode))
     });
     AsyncBlockBuilder::build_with_map(&env, async move {
@@ -69,51 +81,16 @@ fn send(env: Env, request: SendInput<'_>) -> Result<AsyncBlock<SendOutcome>> {
     })
 }
 
-fn prompt_images(images: Option<Array<'_>>) -> Result<Vec<Vec<u8>>> {
-    let mut owned = Vec::new();
-    if let Some(images) = images {
-        if images.len() > sent_images::MAX_IMAGES {
-            return Err(Error::new(Status::InvalidArg, "Send at most 8 images at a time"));
-        }
-        let mut remaining = sent_images::MAX_BYTES;
-        owned.reserve_exact(images.len() as usize);
-        for index in 0..images.len() {
-            let bytes = images.get::<BufferSlice<'_>>(index)?
-                .ok_or_else(|| Error::new(Status::InvalidArg, "Images must be buffers"))?;
-            remaining = remaining.checked_sub(bytes.len())
-                .ok_or_else(|| Error::new(Status::InvalidArg, "Images must total at most 16 MiB"))?;
-            if !bytes.starts_with(sent_images::PNG_SIGNATURE) {
-                return Err(Error::new(Status::InvalidArg, "Images must be PNG"));
-            }
-            owned.push(bytes.to_vec());
-        }
-    }
-    Ok(owned)
-}
-
-fn prompt_files(files: Option<Array<'_>>) -> Result<Vec<sent_files::RawPromptFile>> {
-    let mut owned = Vec::new();
-    if let Some(files) = files {
-        if files.len() > sent_files::MAX_FILES {
-            return Err(Error::new(Status::InvalidArg, "Send at most 16 files at a time"));
-        }
-        let mut remaining = MAX_FILE_BYTES;
-        owned.reserve_exact(files.len() as usize);
-        for index in 0..files.len() {
-            let item = files.get::<PromptFileInput>(index)?
-                .ok_or_else(|| Error::new(Status::InvalidArg, "Attached files must be { name, bytes } objects"))?;
-            sent_files::validate_file_name(&item.name)
-                .map_err(|reason| Error::new(Status::InvalidArg, reason))?;
-            if item.bytes.starts_with(sent_images::PNG_SIGNATURE) {
-                return Err(Error::new(Status::InvalidArg, "Send PNG attachments as images"));
-            }
-            remaining = remaining.checked_sub(item.bytes.len())
-                .ok_or_else(|| Error::new(Status::InvalidArg, "Attached files must total at most 32 MiB"))?;
-            owned.push(sent_files::RawPromptFile {
-                name: item.name,
-                bytes: item.bytes.to_vec(),
-            });
-        }
+fn attachments<T: FromNapiValue, U>(
+    items: Option<Array<'_>>, limit: u32, too_many: &'static str, missing: &'static str,
+    mut copy: impl FnMut(T) -> Result<U>,
+) -> Result<Vec<U>> {
+    let Some(items) = items else { return Ok(Vec::new()) };
+    invalid_if(items.len() > limit, too_many)?;
+    let mut owned = Vec::with_capacity(items.len() as usize);
+    for index in 0..items.len() {
+        let item = items.get(index)?.ok_or_else(|| invalid(missing))?;
+        owned.push(copy(item)?);
     }
     Ok(owned)
 }

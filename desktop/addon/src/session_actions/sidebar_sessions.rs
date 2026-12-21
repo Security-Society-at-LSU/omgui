@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_core_api::{Draft, PatchSink, attr};
 use omgui_projects::FileSettingsStore;
@@ -11,7 +11,7 @@ use crate::tool_actions::Tools;
 use crate::runtime::{AppHandle, Lease};
 use super::with_application;
 use crate::configuration::sidebar_projects::{configured_folder, registered_folder_available};
-use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_session_id};
 
 fn edit_root(app: Option<&AppHandle>, id: &str, operation: &str, edit: impl FnOnce(&omgui_core_api::Node) -> Option<Draft>) -> Result<()> {
     let app = app.ok_or_else(|| Error::from_reason("Session not found"))?;
@@ -29,9 +29,7 @@ fn edit_root(app: Option<&AppHandle>, id: &str, operation: &str, edit: impl FnOn
 async fn rename_session(data_dir: String, id: String, title: String) -> Result<()> {
     validate_session_id(&id)?;
     let title = title.trim().to_owned();
-    if title.is_empty() || title.len() > 4096 || title.chars().any(char::is_control) {
-        return Err(Error::new(Status::InvalidArg, "Invalid session title"));
-    }
+    invalid_if(title.is_empty() || title.len() > 4096 || title.chars().any(char::is_control), "Invalid session title")?;
     let lease = Lease::acquire(data_dir).await?;
     let binding = lease.application().and_then(|app| app.binding(&id));
     if let Some(native) = binding.as_ref().filter(|binding| binding.publishes_rename()) {
@@ -126,15 +124,9 @@ pub(super) fn harness_label(harness: &str) -> &str {
     omgui_app::HARNESSES.find(harness).map_or(harness, |entry| entry.label)
 }
 
-fn parse_transfer_path(raw: &str, message: &str) -> Result<PathBuf> {
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(Error::new(Status::InvalidArg, message));
-    }
-    let path = PathBuf::from(raw);
-    if !path.is_absolute() {
-        return Err(Error::new(Status::InvalidArg, message));
-    }
-    Ok(path)
+fn parse_transfer_path(raw: &str, message: &'static str) -> Result<PathBuf> {
+    invalid_if(raw.trim().is_empty() || raw.contains('\0') || !std::path::Path::new(raw).is_absolute(), message)?;
+    Ok(PathBuf::from(raw))
 }
 
 fn exporter(app: &omgui_app::Application, id: &str) -> Result<(&'static str, std::sync::Arc<dyn omgui_harness_runtime::Adapter>)> {

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_projects::FileSettingsStore;
 use omgui_util_api::error::Errc;
@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::runtime::{AppHandle, Lease};
-use omgui_napi::{Operation, operation_error};
+use omgui_napi::{Operation, invalid_if, operation_error};
 
 pub fn valid_project(project: &str) -> bool {
     !project.is_empty() && project.len() <= 3072 && project.encode_utf16().count() <= 1024 && !project.contains('\0')
@@ -25,9 +25,7 @@ fn session_projects(lease: &Lease) -> Result<BTreeSet<String>> {
 }
 
 pub fn require_project(lease: &Lease, store: &FileSettingsStore, project: &str) -> Result<()> {
-    if !valid_project(project) {
-        return Err(Error::new(Status::InvalidArg, "Invalid project name"));
-    }
+    invalid_if(!valid_project(project), "Invalid project name")?;
     if store.has_project(project).operation("Find project")? {
         return Ok(());
     }

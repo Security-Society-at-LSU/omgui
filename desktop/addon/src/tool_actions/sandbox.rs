@@ -459,10 +459,9 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
     invalid_if(edit.len() > 64 * 1024, "Sandbox settings are too large")?;
     let edit: Edit = serde_json::from_str(&edit).map_err(|e| invalid(format!("Invalid sandbox settings: {e}")))?;
     let lease = Lease::acquire(data_dir).await?;
-    blocking(move || preferences::with_config_edit(|| {
-        let store = preferences::store(lease.data_dir())?;
-        let mut snapshot = omgui_fs::Snapshot::load(store.path()).operation("Read app config")?;
-        let mut config = snapshot.contents().map(ConfigStore::decode).transpose().operation("Read app config")?.unwrap_or_default();
+    blocking(move || {
+        let _edit = omgui_napi::config_edit();
+        let (mut snapshot, mut config) = preferences::config_snapshot(&preferences::store(lease.data_dir())?)?;
         if revision(&config.sandbox)? != expected {
             return Err(Error::from_reason("Sandbox settings changed. Discard changes and review the latest settings before saving."));
         }
@@ -483,7 +482,7 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
         ];
         preferences::write_settings(&mut snapshot, changes.into_iter().filter(|(_, changed)| *changed)
             .map(|(path, _)| (path, fields.remove(path[1]))))
-    })).await
+    }).await
 }
 
 #[napi]

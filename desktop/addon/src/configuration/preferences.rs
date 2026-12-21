@@ -620,11 +620,6 @@ pub fn write_settings<'a>(snapshot: &mut Snapshot, changes: impl IntoIterator<It
     snapshot.save_checked(doc.to_string().as_bytes()).operation("Save app config")
 }
 
-pub fn with_config_edit<T>(edit: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _edit = omgui_napi::config_edit();
-    edit()
-}
-
 pub fn set_harness_default(data_dir: &Path, id: &str) -> Result<()> {
     let _edit = omgui_napi::config_edit();
     edit_setting(&store(data_dir)?, None, Setting::DefaultHarness { value: id.to_owned() })?;
@@ -720,7 +715,7 @@ pub(crate) fn edit_sidebar_project(
     })
 }
 
-fn config_snapshot(store: &ConfigStore) -> Result<(Snapshot, Config)> {
+pub(crate) fn config_snapshot(store: &ConfigStore) -> Result<(Snapshot, Config)> {
     let snapshot = Snapshot::load(store.path()).operation("Read app config")?;
     let config = snapshot.contents().map(ConfigStore::decode).transpose()
         .operation("Read app config")?.unwrap_or_default();

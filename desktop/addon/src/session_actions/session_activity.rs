@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::runtime::{Lease, exclusive};
 use crate::configuration::preferences;
 use omgui_node_sessions::{decimal_id, not_running, transcript};
-use omgui_napi::{Operation, blocking, invalid, operation_error, validate_session_id};
+use omgui_napi::{Operation, blocking, invalid, invalid_if, operation_error, validate_session_id};
 
 const MAX_QUESTION_BYTES: usize = 65_536;
 const MAX_EXECUTABLE_BYTES: usize = 4_096;
@@ -34,12 +34,8 @@ async fn node_request(data_dir: String, session: &str, node: &str) -> Result<(Le
 }
 
 fn validate_btw_record_id(record_id: Option<&str>) -> Result<()> {
-    if let Some(id) = record_id
-        && (id.is_empty() || id.len() > 128 || id.chars().any(char::is_control))
-    {
-        return Err(invalid("Invalid side question record ID"));
-    }
-    Ok(())
+    invalid_if(record_id.is_some_and(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control)),
+        "Invalid side question record ID")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -315,9 +311,8 @@ pub(crate) async fn session_btw_ask(
 ) -> Result<String> {
     validate_session_id(&session_id)?;
     validate_btw_record_id(record_id.as_deref())?;
-    if question.len() > MAX_QUESTION_BYTES || question.contains('\0') || question.trim().is_empty() {
-        return Err(invalid("Enter a valid side question"));
-    }
+    invalid_if(question.len() > MAX_QUESTION_BYTES || question.contains('\0') || question.trim().is_empty(),
+        "Enter a valid side question")?;
     let lease = Lease::acquire(data_dir).await?;
     let app = lease
         .application()
@@ -375,14 +370,12 @@ pub(crate) async fn harnesses_set_executable(
     executable: Option<String>,
 ) -> Result<String> {
     let entry = omgui_app::HARNESSES.find(&id).ok_or_else(|| invalid(format!("Unknown harness {id:?}")))?;
-    omgui_napi::invalid_if(entry.traits.server_url,
+    invalid_if(entry.traits.server_url,
         "Server-based harnesses do not use a local executable path")?;
-    if let Some(value) = executable.as_deref()
-        && (value.is_empty() || value.len() > MAX_EXECUTABLE_BYTES || value.chars().any(char::is_control)
-            || !Path::new(value).is_absolute() || !Path::new(value).is_file())
-    {
-        return Err(invalid("Choose an existing program file"));
-    }
+    invalid_if(executable.as_deref().is_some_and(|value| {
+        value.is_empty() || value.len() > MAX_EXECUTABLE_BYTES || value.chars().any(char::is_control)
+            || !Path::new(value).is_absolute() || !Path::new(value).is_file()
+    }), "Choose an existing program file")?;
     edit_harness(data_dir, move |path| preferences::set_harness_executable(path, &id, executable.as_deref().map(Path::new))).await
 }
 

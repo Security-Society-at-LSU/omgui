@@ -30,7 +30,7 @@ use omgui_settings::app::ConfigStore;
 use crate::runtime::{AppHandle, Lease};
 use crate::configuration::{notes, sidebar_projects::{configured_folder, is_local_absolute, registered_folder_available}};
 use omgui_node_sessions::{with_session_dom, QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
-use omgui_napi::{blocking, Operation, operation_error, validate_session_id};
+use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_session_id};
 
 async fn with_application<T: Send + 'static>(
     data_dir: String,
@@ -43,7 +43,7 @@ async fn with_application<T: Send + 'static>(
 
 fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(String, omgui_jam::board::Boards, omgui_jam::run::RunStore)>> {
     static JAM: std::sync::LazyLock<omgui_ext_api::Manifest> = std::sync::LazyLock::new(omgui_jam::extension::manifest);
-    let config = app.config().load().operation("Read Jam settings")?;
+    let config = app.config().load_shared().operation("Read Jam settings")?;
     if !config.extensions.get(&JAM.id).and_then(|entry| entry.enabled).unwrap_or(JAM.enabled_by_default) {
         return Err(Error::from_reason("unknown or disabled extension tile"));
     }
@@ -192,7 +192,8 @@ async fn probe_targets(data_dir: String, probe: Probe) -> Result<(Lease, String,
     blocking(move || {
         let app = lease.application();
         let (mut default, mut paths) = if app.is_none() || matches!(probe, Probe::Overview) {
-            let settings = ConfigStore::in_dir(lease.data_dir()).load().operation("Load harness settings")?.harness;
+            let config = ConfigStore::in_dir(lease.data_dir()).load_shared().operation("Load harness settings")?;
+            let settings = Arc::unwrap_or_clone(config).harness;
             (settings.default, settings.executables)
         } else {
             Default::default()
@@ -227,9 +228,7 @@ async fn probe_targets(data_dir: String, probe: Probe) -> Result<(Lease, String,
 
 #[napi]
 async fn harnesses(data_dir: String, target: Option<String>) -> Result<String> {
-    if target.as_deref().is_some_and(|target| target != "omp2") {
-        return Err(Error::new(Status::InvalidArg, "Unknown harness target"));
-    }
+    invalid_if(target.as_deref().is_some_and(|target| target != "omp2"), "Unknown harness target")?;
     let all = target.is_none();
     let (_, default, targets) = probe_targets(data_dir, Probe::Picker(target)).await?;
     let defer_omp2 = all && default != "omp2";
@@ -265,9 +264,7 @@ async fn start_session(data_dir: String, harness: String, cwd: String, choices: 
     if omgui_app::HARNESSES.find(&harness).is_none() {
         return Err(Error::new(Status::InvalidArg, format!("Unknown harness {harness:?}")));
     }
-    if project.as_deref().is_some_and(|name| !notes::valid_project(name)) {
-        return Err(Error::new(Status::InvalidArg, "Invalid project name"));
-    }
+    invalid_if(project.as_deref().is_some_and(|name| !notes::valid_project(name)), "Invalid project name")?;
     let lease = Lease::acquire(data_dir).await?;
     let _projects = lease.lock_projects().await;
     let cwd = PathBuf::from(cwd);
@@ -284,13 +281,9 @@ async fn start_session(data_dir: String, harness: String, cwd: String, choices: 
             }
             (folder, Some(name))
         } else {
-            if !cwd.is_absolute() {
-                return Err(Error::new(Status::InvalidArg, "Choose an absolute workspace folder"));
-            }
+            invalid_if(!cwd.is_absolute(), "Choose an absolute workspace folder")?;
             let cwd = omgui_exec::paths::canonicalize(&cwd).operation("Open workspace folder")?;
-            if !cwd.is_dir() {
-                return Err(Error::new(Status::InvalidArg, "The workspace folder must be a directory"));
-            }
+            invalid_if(!cwd.is_dir(), "The workspace folder must be a directory")?;
             let project = infer_workspace_project(&projects, &cwd).unwrap_or_else(|error| {
                 eprintln!("Starting without project context: {error}");
                 None

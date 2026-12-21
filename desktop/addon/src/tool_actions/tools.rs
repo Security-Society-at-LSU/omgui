@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
 use crate::runtime::Lease;
+use crate::configuration::load_config;
 use omgui_napi::{Operation, blocking, invalid, invalid_if, operation_error};
 use crate::tool_actions::Tools;
 
@@ -283,10 +284,6 @@ pub(super) fn word(value: &str, max: usize) -> bool {
     text(value, max) && !value.contains(char::is_whitespace) && !value.starts_with('-')
 }
 
-fn load_config(data_dir: &Path) -> Result<Config> {
-    ConfigStore::in_dir(data_dir).load().operation("Read app config")
-}
-
 fn registry_id(id: &str) -> &str {
     if id == "claude" { "claude-code" } else { id }
 }
@@ -308,9 +305,8 @@ fn tool_project(lease: &Lease, config: &Config, project: String) -> Result<Strin
 
 fn project_folder(lease: &Lease, project: &str) -> Result<Option<PathBuf>> {
     let store = omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir());
-    crate::configuration::notes::require_project(lease, &store, project)?;
-    let settings = store.load(project).operation("Read project folder")?;
-    Ok(settings.folder.filter(|folder| folder.is_absolute() && folder.is_dir()))
+    let folder = crate::configuration::sidebar_projects::configured_folder(lease, &store, project)?;
+    Ok(folder.filter(|folder| folder.is_absolute() && folder.is_dir()))
 }
 
 fn plugin_cwd(lease: &Lease, project: &str) -> Result<PathBuf> {

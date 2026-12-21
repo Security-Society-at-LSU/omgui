@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_projects::model::{PinnedFile, ProjectOverview, ProjectSettings, SessionRow};
 use omgui_projects::{FileSettingsStore, LiveSessions, ProjectService, ProjectSummary};
@@ -13,13 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::configuration::notes::{require_project, require_session_project, valid_project};
 use crate::configuration::preferences::{digest, edit_sidebar_project};
 use crate::runtime::Lease;
-use omgui_napi::{Operation, operation_error, validate_session_id};
+use omgui_napi::{Operation, invalid, invalid_if, operation_error, validate_session_id};
 
 fn validate_source(project: &str) -> Result<()> {
-    if !valid_project(project) || project.trim().is_empty() {
-        return Err(Error::new(Status::InvalidArg, "Invalid project name"));
-    }
-    Ok(())
+    invalid_if(!valid_project(project) || project.trim().is_empty(), "Invalid project name")
 }
 
 fn check_grants(data_dir: &Path, from: &str, to: Option<&str>) -> Result<()> {
@@ -73,9 +70,7 @@ async fn rename_project(data_dir: String, from: String, to: String) -> Result<()
     validate_source(&from)?;
     let to = to.trim();
     validate_source(to)?;
-    if to.chars().any(char::is_control) {
-        return Err(Error::new(Status::InvalidArg, "Invalid project name"));
-    }
+    invalid_if(to.chars().any(char::is_control), "Invalid project name")?;
     edit_project(data_dir, from, Some(to.to_owned())).await
 }
 
@@ -151,14 +146,10 @@ pub fn configured_folder(lease: &Lease, store: &FileSettingsStore, project: &str
 }
 
 fn validate_project_folder(raw: &str) -> Result<PathBuf> {
-    if raw.trim().is_empty() || raw.contains('\0') {
-        return Err(Error::new(Status::InvalidArg, "Choose a project folder"));
-    }
-    let folder = PathBuf::from(raw);
-    if !is_local_absolute(&folder) {
-        return Err(Error::new(Status::InvalidArg, "Choose an absolute local project folder"));
-    }
-    let folder = omgui_exec::paths::canonicalize(&folder).operation("Open project folder")?;
+    invalid_if(raw.trim().is_empty() || raw.contains('\0'), "Choose a project folder")?;
+    let folder = Path::new(raw);
+    invalid_if(!is_local_absolute(folder), "Choose an absolute local project folder")?;
+    let folder = omgui_exec::paths::canonicalize(folder).operation("Open project folder")?;
     if !is_local_absolute(&folder) || !folder.is_dir() {
         return Err(Error::from_reason(format!("{} isn't a local folder", folder.display())));
     }
@@ -211,9 +202,7 @@ async fn project_overview(data_dir: String, project: String) -> Result<String> {
 
 #[napi]
 async fn create_project(data_dir: String, name: String, folder: String, instructions: String) -> Result<String> {
-    if name.chars().any(char::is_control) || instructions.contains('\0') {
-        return Err(Error::new(Status::InvalidArg, "Invalid project details"));
-    }
+    invalid_if(name.chars().any(char::is_control) || instructions.contains('\0'), "Invalid project details")?;
     let trimmed = name.trim();
     validate_source(trimmed)?;
     let folder = validate_project_folder(&folder)?;
@@ -270,13 +259,11 @@ async fn change_project_folder(data_dir: String, project: String, folder: String
 async fn save_project_settings(data_dir: String, project: String, input_json: String) -> Result<String> {
     validate_source(&project)?;
     let edit: ProjectSettingsEditDto = serde_json::from_str(&input_json)
-        .map_err(|error| Error::new(Status::InvalidArg, format!("Invalid project settings: {error}")))?;
-    if edit.instructions.contains('\0')
+        .map_err(|error| invalid(format!("Invalid project settings: {error}")))?;
+    invalid_if(edit.instructions.contains('\0')
         || edit.digest_model.as_deref().is_some_and(|m| m.contains('\0') || m.chars().any(char::is_control))
-        || edit.pinned.iter().any(|p| p.path.contains('\0') || p.note.as_deref().is_some_and(|n| n.contains('\0')))
-    {
-        return Err(Error::new(Status::InvalidArg, "Invalid project settings"));
-    }
+        || edit.pinned.iter().any(|p| p.path.contains('\0') || p.note.as_deref().is_some_and(|n| n.contains('\0'))),
+        "Invalid project settings")?;
     super::with_projects(data_dir, move |lease, store| {
         require_project(lease, &store, &project)?;
         let current = store.load(&project).operation("Load project settings")?;

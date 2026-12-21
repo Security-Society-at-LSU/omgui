@@ -2,7 +2,9 @@ use crate::platform::profile_actions::is_unc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use napi::{Error, Result, Status};
+use napi::{Error, Result};
+#[cfg(test)]
+use napi::Status;
 use napi_derive::napi;
 use omgui_app::Application;
 use omgui_harness_api::SessionState;
@@ -11,15 +13,16 @@ use omgui_core_api::schema::native_attr;
 use omgui_core_api::{ElementKind, Op, Value, attr};
 use omgui_projects::FileSettingsStore;
 use omgui_settings::app::{
-    ActionKind, Axis, Bar, Button, ButtonAction, ButtonCondition, Config, ConfigStore, HiddenStack, Layout, Origin, Place, Profile, ProfileStore, Tile, WindowTab,
+    ActionKind, Axis, Bar, Button, ButtonAction, ButtonCondition, Config, HiddenStack, Layout, Origin, Place, Profile, ProfileStore, Tile, WindowTab,
 };
 use omgui_settings_api::theme::{valid_control_id, valid_slug};
 use omgui_util_api::error::Errc;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::Lease;
+use crate::configuration::load_config;
 use crate::configuration::preferences;
-use omgui_napi::{Operation, operation_error};
+use omgui_napi::{Operation, invalid as invalid_arg, invalid_if, operation_error};
 
 mod plans;
 use plans::{ButtonPlans, Plan, PlanSpec, Workspace};
@@ -41,6 +44,14 @@ const MAX_NAME_BYTES: usize = 256;
 const MAX_TOOLTIP_BYTES: usize = 512;
 const MAX_LAYOUT_DEPTH: usize = 64;
 const MAX_LAYOUT_TILES: usize = 64;
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum ProfileResult {
+    Created { created_slug: String, snapshot: ProfilesSnapshot },
+    Exported { path: String, warnings: Vec<String> },
+    Imported { slug: String, warnings: Vec<String>, snapshot: ProfilesSnapshot },
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,8 +82,12 @@ struct ActiveProfileView {
     buttons: Vec<DesktopButton>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct DesktopStack(#[serde(with = "HiddenStackDto")] HiddenStack);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "HiddenStack", rename_all = "camelCase", deny_unknown_fields)]
 struct HiddenStackDto {
     tabs: Vec<String>,
     #[serde(default)]
@@ -85,22 +100,26 @@ struct HiddenStackDto {
     ratio: f32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct DesktopWindow(#[serde(with = "WindowTabDto")] WindowTab);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "WindowTab", deny_unknown_fields)]
 struct WindowTabDto {
     tab: String,
     width: f32,
     height: f32,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LayoutDto {
     main: Tile,
     #[serde(default)]
-    hidden: Vec<HiddenStackDto>,
+    hidden: Vec<DesktopStack>,
     #[serde(default)]
-    windows: Vec<WindowTabDto>,
+    windows: Vec<DesktopWindow>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,16 +174,8 @@ struct PreparedButton {
     shell_cwd: Option<String>,
 }
 
-fn invalid_arg(message: impl Into<String>) -> Error {
-    Error::new(Status::InvalidArg, message.into())
-}
-
 fn check_slug(slug: &str) -> Result<()> {
-    if slug.len() <= MAX_CONTROL_ID && valid_slug(slug) {
-        Ok(())
-    } else {
-        Err(invalid_arg("Invalid profile slug"))
-    }
+    invalid_if(slug.len() > MAX_CONTROL_ID || !valid_slug(slug), "Invalid profile slug")
 }
 
 fn check_control_id(id: &str, kind: &str) -> Result<()> {
@@ -184,9 +195,7 @@ fn check_text<'a>(value: &'a str, max_bytes: usize, label: &str) -> Result<&'a s
 
 fn check_name(name: &str) -> Result<&str> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_arg("Enter a non-empty name"));
-    }
+    invalid_if(trimmed.is_empty(), "Enter a non-empty name")?;
     check_text(trimmed, MAX_NAME_BYTES, "Name")
 }
 
@@ -205,43 +214,29 @@ impl From<Layout> for LayoutDto {
     fn from(layout: Layout) -> Self {
         Self {
             main: layout.main,
-            hidden: layout.hidden.into_iter().map(|stack| {
-                let HiddenStack { tabs, active, beside, beside_end, axis, after, ratio } = stack;
-                HiddenStackDto { tabs, active, beside, beside_end, axis, after, ratio }
-            }).collect(),
-            windows: layout.windows.into_iter().map(|WindowTab { tab, width, height }| {
-                WindowTabDto { tab, width, height }
-            }).collect(),
+            hidden: layout.hidden.into_iter().map(DesktopStack).collect(),
+            windows: layout.windows.into_iter().map(DesktopWindow).collect(),
         }
     }
 }
 
 fn validate_tabs(tabs: &[String], active: usize, count: &mut usize, hidden: bool) -> Result<()> {
-    if tabs.is_empty() || active >= tabs.len() {
-        return Err(invalid_arg(if hidden { "Invalid hidden layout stack" } else { "Invalid layout pane" }));
-    }
+    invalid_if(tabs.is_empty() || active >= tabs.len(),
+        if hidden { "Invalid hidden layout stack" } else { "Invalid layout pane" })?;
     *count += tabs.len();
-    if *count > MAX_LAYOUT_TILES {
-        return Err(invalid_arg("Layout has too many tiles"));
-    }
+    invalid_if(*count > MAX_LAYOUT_TILES, "Layout has too many tiles")?;
     for tab in tabs {
-        if !hidden && tab.trim().is_empty() {
-            return Err(invalid_arg("Invalid layout tab ID"));
-        }
+        invalid_if(!hidden && tab.trim().is_empty(), "Invalid layout tab ID")?;
         check_text(tab, MAX_NAME_BYTES, "Layout tab ID")?;
     }
     Ok(())
 }
 
 fn validate_tile(tile: &Tile, depth: usize, count: &mut usize) -> Result<()> {
-    if depth >= MAX_LAYOUT_DEPTH {
-        return Err(invalid_arg("Layout is too deeply nested"));
-    }
+    invalid_if(depth >= MAX_LAYOUT_DEPTH, "Layout is too deeply nested")?;
     match tile {
         Tile::Split { ratio, a, b, .. } => {
-            if !ratio.is_finite() || !(0.05..=0.95).contains(ratio) {
-                return Err(invalid_arg("Invalid layout split ratio"));
-            }
+            invalid_if(!ratio.is_finite() || !(0.05..=0.95).contains(ratio), "Invalid layout split ratio")?;
             validate_tile(a, depth + 1, count)?;
             validate_tile(b, depth + 1, count)
         }
@@ -252,34 +247,26 @@ fn validate_tile(tile: &Tile, depth: usize, count: &mut usize) -> Result<()> {
 fn convert_layout(dto: LayoutDto) -> Result<Layout> {
     let mut count = 0usize;
     validate_tile(&dto.main, 0, &mut count)?;
-    if dto.hidden.len() > MAX_LAYOUT_TILES || dto.windows.len() > MAX_LAYOUT_TILES {
-        return Err(invalid_arg("Layout has too many hidden or detached tiles"));
-    }
+    invalid_if(dto.hidden.len() > MAX_LAYOUT_TILES || dto.windows.len() > MAX_LAYOUT_TILES,
+        "Layout has too many hidden or detached tiles")?;
     let mut hidden = Vec::with_capacity(dto.hidden.len());
-    for HiddenStackDto { tabs, active, beside, beside_end, axis, after, ratio } in dto.hidden {
-        validate_tabs(&tabs, active, &mut count, true)?;
-        check_text(&beside, MAX_NAME_BYTES, "Hidden anchor tab ID")?;
-        if let Some(end) = &beside_end {
+    for DesktopStack(stack) in dto.hidden {
+        validate_tabs(&stack.tabs, stack.active, &mut count, true)?;
+        check_text(&stack.beside, MAX_NAME_BYTES, "Hidden anchor tab ID")?;
+        if let Some(end) = &stack.beside_end {
             check_text(end, MAX_NAME_BYTES, "Hidden anchor end tab ID")?;
         }
-        if !ratio.is_finite() || !(0.05..=0.95).contains(&ratio) {
-            return Err(invalid_arg("Invalid hidden layout ratio"));
-        }
-        hidden.push(HiddenStack { tabs, active, beside, beside_end, axis, after, ratio });
+        invalid_if(!stack.ratio.is_finite() || !(0.05..=0.95).contains(&stack.ratio), "Invalid hidden layout ratio")?;
+        hidden.push(stack);
     }
     let mut windows = Vec::with_capacity(dto.windows.len());
-    for win in dto.windows {
+    for DesktopWindow(win) in dto.windows {
         check_text(&win.tab, MAX_NAME_BYTES, "Window tab ID")?;
-        if !win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0 {
-            return Err(invalid_arg("Invalid window dimensions"));
-        }
-        windows.push(WindowTab { tab: win.tab, width: win.width, height: win.height });
+        invalid_if(!win.width.is_finite() || !win.height.is_finite() || win.width <= 0.0 || win.height <= 0.0,
+            "Invalid window dimensions")?;
+        windows.push(win);
     }
     Ok(Layout { main: dto.main, hidden, windows })
-}
-
-fn load_config(data_dir: &Path) -> Result<Config> {
-    ConfigStore::in_dir(data_dir).load().operation("Read app config")
 }
 
 fn default_seed(data_dir: &Path, config: &Config) -> Profile {
@@ -313,9 +300,8 @@ fn snapshot_locked(data_dir: &Path) -> Result<ProfilesSnapshot> {
 
     let mut notices = Vec::new();
     let mut add_missing = |name: &str| {
-        if !rows.iter().any(|(slug, _)| slug == &active_slug) {
-            rows.push((active_slug.clone(), name.to_owned()));
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Err(index) = rows.binary_search_by(|(slug, _)| slug.cmp(&active_slug)) {
+            rows.insert(index, (active_slug.clone(), name.to_owned()));
         }
     };
     let (active, active_error) = match load_profile_or_seed(&store, data_dir, &config, &active_slug) {
@@ -414,13 +400,7 @@ pub(crate) async fn profiles_create(data_dir: String, input: String) -> Result<S
         let created_slug = store
             .create_from(&name, &source, &input.source_slug).operation("Create profile")?;
         let snapshot = snapshot_locked(data_dir)?;
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct CreatedResponse {
-            created_slug: String,
-            snapshot: ProfilesSnapshot,
-        }
-        encode_json(&CreatedResponse { created_slug, snapshot }, "Serialize created profile")
+        encode_json(&ProfileResult::Created { created_slug, snapshot }, "Serialize created profile")
     }).await
 }
 
@@ -461,12 +441,7 @@ pub(crate) async fn profiles_export(data_dir: String, slug: String, dest_path: S
     with_profiles(data_dir, move |data_dir, store, config| {
         ensure_profile_for_edit(store, data_dir, config, &slug)?;
         let warnings = store.export(&slug, &dest).operation("Export profile")?;
-        #[derive(Serialize)]
-        struct ExportResult {
-            path: String,
-            warnings: Vec<String>,
-        }
-        encode_json(&ExportResult { path: dest_path, warnings }, "Serialize profile export")
+        encode_json(&ProfileResult::Exported { path: dest_path, warnings }, "Serialize profile export")
     }).await
 }
 
@@ -481,13 +456,7 @@ pub(crate) async fn profiles_import(data_dir: String, src_path: String) -> Resul
         let store = ProfileStore::new(data_dir.join("profiles"));
         let (slug, warnings) = store.import(&src).operation("Import profile")?;
         let snapshot = snapshot_locked(data_dir)?;
-        #[derive(Serialize)]
-        struct ImportResult {
-            slug: String,
-            warnings: Vec<String>,
-            snapshot: ProfilesSnapshot,
-        }
-        encode_json(&ImportResult { slug, warnings, snapshot }, "Serialize profile import")
+        encode_json(&ProfileResult::Imported { slug, warnings, snapshot }, "Serialize profile import")
     }).await
 }
 

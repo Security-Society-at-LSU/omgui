@@ -1,15 +1,15 @@
-use napi::{Error, Result, Status};
+use napi::Result;
 use napi_derive::napi;
 use omgui_harness_api::workspace::Selection;
 use serde::de::DeserializeOwned;
 
 use crate::runtime::Lease;
 use crate::configuration::sidebar_projects::resolve_project_session_folder;
-use omgui_napi::{blocking, Operation, validate_session_id};
+use omgui_napi::{blocking, Operation, invalid, invalid_if, validate_session_id};
 
 pub(super) fn parse<T: DeserializeOwned>(input: &str) -> Result<T> {
-    if input.len() > 65536 { return Err(Error::new(Status::InvalidArg, "Session selection is too long")); }
-    serde_json::from_str(input).map_err(|error| Error::new(Status::InvalidArg, format!("Invalid session selection: {error}")))
+    invalid_if(input.len() > 65536, "Session selection is too long")?;
+    serde_json::from_str(input).map_err(|error| invalid(format!("Invalid session selection: {error}")))
 }
 
 #[napi]
@@ -17,9 +17,7 @@ pub(crate) async fn session_controls(data_dir: String, session: Option<String>, 
     project: Option<String>) -> Result<String>
 {
     if let Some(id) = &session { validate_session_id(id)?; }
-    if session.is_some() && project.is_some() {
-        return Err(Error::new(Status::InvalidArg, "Only drafts can specify a project"));
-    }
+    invalid_if(session.is_some() && project.is_some(), "Only drafts can specify a project")?;
     let lease = Lease::acquire(data_dir).await?;
     let (lease, cwd) = if let Some(project) = project {
         let transaction = lease.lock_projects().await;

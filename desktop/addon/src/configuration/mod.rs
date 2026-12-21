@@ -8,6 +8,12 @@ use napi_derive::napi;
 use crate::runtime::Lease;
 use omgui_napi::Operation;
 use omgui_projects::FileSettingsStore;
+use omgui_settings::app::{Config, ConfigStore};
+
+pub(crate) fn load_config(data_dir: &std::path::Path) -> Result<Config> {
+    let config = ConfigStore::in_dir(data_dir).load_shared().operation("Read app config")?;
+    Ok(std::sync::Arc::unwrap_or_clone(config))
+}
 
 async fn with_projects<T: Send + 'static>(
     data_dir: String, work: impl FnOnce(&Lease, FileSettingsStore) -> Result<T> + Send + 'static,
