@@ -20,95 +20,70 @@ pub(super) struct Listed {
     page: Option<usize>,
 }
 
-pub(super) enum Source<'a> {
-    Pdf(Pdf),
-    Office(Package<'a>),
-}
-
 pub(super) fn pdf_parts(count: usize) -> Vec<Listed> {
     let entry = |name, page| Listed { name, language: "pdf", page };
     let pages = (0..count).map(|i| entry(format!("page {}", i + 1), Some(i)));
     pages.chain([entry(OBJECTS.into(), None)]).collect()
 }
 
-impl<'a> Source<'a> {
-    pub(super) fn office(format: Format, bytes: &'a [u8]) -> Result<Self> {
-        if !matches!(format, Format::Xlsx | Format::Docx | Format::Pptx) {
-            return Err(request(format!("{format} files have no source")));
-        }
-        Package::open(bytes, format).map(Self::Office)
-    }
+fn response(part: &str, language: &str, page: Option<usize>, text: String) -> Result<Value> {
+    if text.len() > MAX_TEXT { return Err(too_big(part, text.len())); }
+    let mut value = serde_json::json!({ "part": part, "language": language, "page": page });
+    value["text"] = text.into();
+    Ok(value)
+}
 
+fn no_page(page: usize) -> Error {
+    request(format!("page {page} is out of range or has no source part"))
+}
+
+impl Package<'_> {
     pub(super) fn answer(mut self, part: Option<&str>, page: Option<usize>) -> Result<Value> {
-        let (part, page) = match (part, page) {
-            (Some(part), _) => (part.to_owned(), None),
-            (None, Some(page)) => self.location(page)
-                .map(|(part, index)| (part, Some(index)))
-                .ok_or_else(|| request(format!("page {page} is out of range or has no source part")))?,
-            (None, None) => return json(&self.list()?),
-        };
-        let text = self.text(&part)?;
-        let page = page.or_else(|| self.index(&part));
-        let language = if matches!(self, Self::Pdf(_)) { "pdf" } else { "xml" };
-        Ok(serde_json::json!({ "part": part, "language": language, "page": page, "text": text }))
+        if let Some(part) = part {
+            let text = self.text(part)?;
+            return response(part, "xml", self.index(part), text);
+        }
+        let Some(page) = page else { return json(&self.list()?) };
+        let (part, index) = self.location(page).ok_or_else(|| no_page(page))?;
+        response(&part, "xml", Some(index), self.text(&part)?)
     }
 
-    fn list(self) -> Result<Vec<Listed>> {
-        match self {
-            Self::Pdf(pdf) => Ok(pdf_parts(pdf.pages().len())),
-            Self::Office(mut package) => {
-                let mut entries = Vec::new();
-                for name in package.names() {
-                    let name = name?;
-                    if is_xml(&name) {
-                        entries.push(Listed { name: name.into_owned(), language: "xml", page: None });
-                    }
-                }
-                let pages: HashMap<_, _> = page_parts(&mut package)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
-                for entry in &mut entries {
-                    entry.page = pages.get(entry.name.as_str()).copied();
-                }
-                entries.sort_by_cached_key(|e| (rank(&e.name, e.page), e.page, natural(&e.name)));
-                Ok(entries)
+    fn list(mut self) -> Result<Vec<Listed>> {
+        let mut entries = Vec::new();
+        for name in self.names() {
+            let name = name?;
+            if is_xml(&name) {
+                entries.push(Listed { name: name.into_owned(), language: "xml", page: None });
             }
         }
+        let pages: HashMap<_, _> = page_parts(&mut self)?.into_iter().enumerate().rev().map(|(i, name)| (name, i)).collect();
+        for entry in &mut entries {
+            entry.page = pages.get(entry.name.as_str()).copied();
+        }
+        entries.sort_by_cached_key(|e| (rank(&e.name, e.page), e.page, natural(&e.name)));
+        Ok(entries)
     }
 
     fn text(&mut self, part: &str) -> Result<String> {
-        let text = match self {
-            Self::Pdf(pdf) => pdf_text(pdf, part)?,
-            Self::Office(package) => {
-                if !is_xml(part) {
-                    return Err(request(format!("{part} is a binary part, not XML")));
-                }
-                let data = package.read(part)?.ok_or_else(|| missing(package.format, part))?;
-                if data.len() > MAX_TEXT {
-                    return Err(too_big(part, data.len()));
-                }
-                let xml = std::str::from_utf8(&data).map_err(|_| package.invalid(format!("{part} is not UTF-8 XML")))?;
-                pretty_xml(xml).map_err(|m| package.invalid(format!("{part}: {m}")))?
-            }
-        };
+        if !is_xml(part) {
+            return Err(request(format!("{part} is a binary part, not XML")));
+        }
+        let data = self.read(part)?.ok_or_else(|| missing(self.format, part))?;
+        if data.len() > MAX_TEXT { return Err(too_big(part, data.len())); }
+        let xml = std::str::from_utf8(&data).map_err(|_| self.invalid(format!("{part} is not UTF-8 XML")))?;
+        let text = pretty_xml(xml).map_err(|m| self.invalid(format!("{part}: {m}")))?;
         if text.len() > MAX_TEXT { return Err(too_big(part, text.len())); }
         Ok(text)
     }
 
-    fn location(&mut self, page: usize) -> Option<(String, usize)> {
-        match self {
-            Self::Pdf(pdf) => (page < pdf.pages().len()).then(|| (format!("page {}", page + 1), page)),
-            Self::Office(package) => {
-                let pages = page_parts(package).ok()?;
-                let part = pages.get(if package.format == Format::Docx { 0 } else { page })?;
-                Some((part.to_string(), pages.iter().position(|p| p == part)?))
-            }
-        }
+    fn location(&mut self, page: usize) -> Option<(Rc<str>, usize)> {
+        let pages = page_parts(self).ok()?;
+        let part = pages.get(if self.format == Format::Docx { 0 } else { page })?;
+        Some((part.clone(), pages.iter().position(|p| p == part)?))
     }
 
     fn index(&mut self, part: &str) -> Option<usize> {
-        match self {
-            Self::Pdf(pdf) => pdf_index(part).filter(|&i| i < pdf.pages().len()),
-            Self::Office(package) => page_parts(package).ok()?.iter().position(|p| p.as_ref() == part),
-        }
+        page_parts(self).ok()?.iter().position(|p| p.as_ref() == part)
     }
 }
 
@@ -230,36 +205,41 @@ fn pretty_xml(xml: &str) -> std::result::Result<String, String> {
     String::from_utf8(writer.into_inner()).map_err(|e| e.to_string())
 }
 
-fn pdf_index(part: &str) -> Option<usize> {
-    part.strip_prefix("page ")?.parse::<usize>().ok()?.checked_sub(1)
-}
-
-fn pdf_text(pdf: &Pdf, part: &str) -> Result<String> {
-    if part == OBJECTS {
+pub(super) fn pdf_answer(pdf: &Pdf, part: Option<&str>, page: Option<usize>) -> Result<Value> {
+    if part == Some(OBJECTS) {
         let mut out = String::new();
         for (n, object) in pdf.objects().into_iter().enumerate() {
+            writeln!(out, "% object {}", n + 1).ok();
             match object {
-                Object::Stream(stream) => {
-                    writeln!(out, "% object {}\n{}\nstream ({} bytes)\n", n + 1, stream.dict(), stream.raw_data().len()).ok();
-                }
-                other => {
-                    writeln!(out, "% object {}\n{other}\n", n + 1).ok();
-                }
-            }
-            if out.len() > MAX_TEXT {
-                break;
-            }
+                Object::Stream(s) => writeln!(out, "{}\nstream ({} bytes)\n", s.dict(), s.raw_data().len()),
+                other => writeln!(out, "{other}\n"),
+            }.ok();
+            if out.len() > MAX_TEXT { break; }
         }
-        return Ok(out);
+        return response(OBJECTS, "pdf", None, out);
     }
-    let index = pdf_index(part).filter(|&i| i < pdf.pages().len()).ok_or_else(|| missing(Format::Pdf, part))?;
+    let count = pdf.pages().len();
+    let name;
+    let (part, index) = match (part, page) {
+        (Some(part), _) => {
+            let number = part.strip_prefix("page ").and_then(|s| s.parse::<usize>().ok());
+            let index = number.and_then(|n| n.checked_sub(1)).filter(|&i| i < count).ok_or_else(|| missing(Format::Pdf, part))?;
+            (part, index)
+        }
+        (None, Some(i)) if i < count => {
+            name = format!("page {}", i + 1);
+            (name.as_str(), i)
+        }
+        (None, Some(i)) => return Err(no_page(i)),
+        (None, None) => return json(&pdf_parts(count)),
+    };
     let stream = pdf.pages()[index].page_stream().unwrap_or_default();
     if stream.len() > MAX_TEXT {
         let lengths = stream.utf8_chunks().map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 });
         let len = lengths.fold(0, usize::saturating_add);
         return Err(too_big(part, len));
     }
-    Ok(String::from_utf8_lossy(stream).into_owned())
+    response(part, "pdf", Some(index), String::from_utf8_lossy(stream).into_owned())
 }
 
 #[cfg(test)]

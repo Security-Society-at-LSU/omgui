@@ -141,15 +141,7 @@ impl XlsxDoc {
             return Err(request(format!("range {name} has {len} cells, request at most {MAX_BLOCK_CELLS} at a time")));
         }
         let rows = (area.start.0..=area.end.0)
-            .map(|row| {
-                (area.start.1..=area.end.1)
-                    .map(|col| CellOut {
-                        address: address((row, col)),
-                        value: Cell::from_data(sheet.value(row, col)),
-                        formula: sheet.formula(row, col).map(str::to_owned),
-                    })
-                    .collect()
-            })
+            .map(|row| (area.start.1..=area.end.1).map(|col| sheet.cell((row, col))).collect())
             .collect();
         Ok(CellBlock { sheet: sheet.name.clone(), range: area_name(area), rows })
     }
@@ -158,9 +150,11 @@ impl XlsxDoc {
         let Some(name) = name else {
             return self.sheets.first().ok_or_else(|| request("the workbook has no sheets"));
         };
+        if let Some(sheet) = self.sheets.iter().find(|s| s.name == name) {
+            return Ok(sheet);
+        }
         let lower = name.to_lowercase();
-        let exact = self.sheets.iter().find(|s| s.name == name);
-        exact.or_else(|| self.sheets.iter().find(|s| s.name.to_lowercase() == lower)).ok_or_else(|| {
+        self.sheets.iter().find(|s| s.name.to_lowercase() == lower).ok_or_else(|| {
             let names: Vec<&str> = self.sheets.iter().map(|s| s.name.as_str()).collect();
             request(format!("no sheet named `{name}`, the sheets are: {}", names.join(", ")))
         })
@@ -173,8 +167,7 @@ impl Paged for XlsxDoc {
     }
 
     fn page_size(&self, index: usize) -> Result<PageSize> {
-        let (rows, cols) = page_at(&self.sheets, index)?.render_extent();
-        Ok(PageSize { width: ROW_HEADER_WIDTH + cols as f32 * COLUMN_WIDTH, height: (rows + 1) as f32 * ROW_HEIGHT })
+        Ok(page_at(&self.sheets, index)?.render_extent().2)
     }
 
     fn query(&self, query: &DataQuery) -> Option<Result<serde_json::Value>> {
@@ -186,8 +179,8 @@ impl Paged for XlsxDoc {
     }
 
     fn render(&self, index: usize, scale: f32, fonts: &Fonts, opts: &RenderOpts) -> Result<Rgba> {
-        let (size, sheet) = (self.page_size(index)?, &self.sheets[index]);
-        let (rows, cols) = sheet.render_extent();
+        let sheet = page_at(&self.sheets, index)?;
+        let (rows, cols, size) = sheet.render_extent();
         let (width, height) = size.pixels(scale);
         let (w, h) = (width as f32, height as f32);
         let (col_w, row_h, head_w, pad) =
@@ -215,19 +208,21 @@ impl Paged for XlsxDoc {
             canvas.draw_text(fonts, header_style, x, text_top, &name);
         }
         let avail = col_w - 2.0 * pad;
+        let overflow = std::cell::LazyCell::new(|| "#".repeat(((avail / width_of("#").max(1.0)) as usize).min(MAX_HASHES)));
         for r in 0..rows {
             let y = (r + 1) as f32 * row_h + text_top;
             let number = (u64::from(r) + 1).to_string();
             canvas.draw_text(fonts, header_style, (head_w - width_of(&number)) / 2.0, y, &number);
             for c in 0..cols {
-                let (text, align) = display(sheet.value(r, c));
+                let (text, align) = display(sheet.value((r, c)));
+                if text.is_empty() { continue; }
                 let text = if align == RIGHT && width_of(&text) > avail {
-                    Cow::Owned("#".repeat(((avail / width_of("#").max(1.0)) as usize).min(MAX_HASHES)))
+                    overflow.as_str()
                 } else {
-                    Cow::Borrowed(fit(text.split('\n').next().unwrap_or(""), avail, width_of))
+                    fit(text.split('\n').next().unwrap_or(""), avail, width_of)
                 };
-                let x = head_w + c as f32 * col_w + pad + (avail - width_of(&text)) * align;
-                canvas.draw_text(fonts, style, x, y, &text);
+                let x = head_w + c as f32 * col_w + pad + (avail - width_of(text)) * align;
+                canvas.draw_text(fonts, style, x, y, text);
             }
         }
         Ok(canvas.into_rgba())
@@ -235,16 +230,19 @@ impl Paged for XlsxDoc {
 }
 
 impl Sheet {
-    fn value(&self, row: u32, col: u32) -> &Data {
-        self.values.get_value((row, col)).unwrap_or(&Data::Empty)
+    fn value(&self, pos: Pos) -> &Data {
+        self.values.get_value(pos).unwrap_or(&Data::Empty)
     }
 
-    fn formula(&self, row: u32, col: u32) -> Option<&str> {
-        self.formulas.get_value((row, col)).map(String::as_str).filter(|f| !f.is_empty())
+    fn cell(&self, pos: Pos) -> CellOut {
+        let formula = self.formulas.get_value(pos).filter(|f| !f.is_empty()).cloned();
+        CellOut { address: address(pos), value: Cell::from_data(self.value(pos)), formula }
     }
 
-    fn render_extent(&self) -> (u32, u32) {
-        self.used.map_or((1, 1), |u| ((u.end.0 + 1).min(RENDER_ROWS), (u.end.1 + 1).min(RENDER_COLUMNS)))
+    fn render_extent(&self) -> (u32, u32, PageSize) {
+        let (rows, cols) = self.used.map_or((1, 1), |u| ((u.end.0 + 1).min(RENDER_ROWS), (u.end.1 + 1).min(RENDER_COLUMNS)));
+        let size = PageSize { width: ROW_HEADER_WIDTH + cols as f32 * COLUMN_WIDTH, height: (rows + 1) as f32 * ROW_HEIGHT };
+        (rows, cols, size)
     }
 }
 

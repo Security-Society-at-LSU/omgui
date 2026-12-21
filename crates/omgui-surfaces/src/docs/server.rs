@@ -1,4 +1,4 @@
-use crate::docs::{Fonts, Format, PageSize, Paged, json, open_pages, request, source};
+use crate::docs::{Fonts, Format, PageSize, Paged, json, open_pages, request, ooxml::Package};
 use crate::{mode_error, not_found};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -128,7 +128,7 @@ impl DocSurface {
                 let pages = (0..parsed.page_count()).map(|i| parsed.page_size(i)).collect::<Result<_>>()?;
                 return json(&DocInfo { uri, name, path: path.as_deref(), format, mime: format.mime(), pages });
             }
-            DataQuery::Source { part, page } => return source::Source::office(format, &bytes)?.answer(part.as_deref(), page),
+            DataQuery::Source { part, page } => return Package::open(&bytes, format)?.answer(part.as_deref(), page),
             DataQuery::Text { .. } => "page text",
             DataQuery::Sheets => "sheets",
             DataQuery::Cells { .. } => "cells",

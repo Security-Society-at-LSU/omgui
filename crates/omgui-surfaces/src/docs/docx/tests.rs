@@ -30,15 +30,17 @@ fn body_typography_changes_layout_without_changing_headings() {
         .add_paragraph(para("Heading").style("Heading1"))
         .add_table(docx_rs::Table::new(vec![TableRow::new(vec![cell])]));
     for _ in 0..25 {
-        source = source.add_paragraph(para("Body text with enough words to wrap at a larger size."));
+        let tail = docx_rs::Run::new().add_text("enough words to wrap at a larger size.");
+        source = source.add_paragraph(para("Body text with ").add_run(tail));
     }
     let doc = DocxDoc::parse(&pack(source)).unwrap();
     let mut opts = RenderOpts::default();
     opts.typography.body = 24.0;
     let pages = layout(&doc.outline, doc.page, doc.margins, opts.typography.body);
     assert!(pages.len() > doc.page_count());
-    assert!(pages.iter().flatten().any(|op| matches!(op, Op::Text { block: 0, size, .. } if *size == HEADING_SIZES[1])));
-    assert!(pages.iter().flatten().any(|op| matches!(op, Op::Text { cell: Some(_), size, .. } if *size == 24.0)));
+    assert!(pages.iter().flatten().any(|op| matches!(op, Op::Paragraph { block: 0, size, .. } if *size == HEADING_SIZES[1])));
+    assert!(pages.iter().flatten().any(|op| matches!(op, Op::Paragraph { first: 1, offset: 15, .. })));
+    assert!(pages.iter().flatten().any(|op| matches!(op, Op::Cell { size, .. } if *size == 24.0)));
     assert_ne!(doc.render_page(0, 1.0, &Fonts::none()).unwrap().data, doc.render(0, 1.0, &Fonts::none(), &opts).unwrap().data);
     assert!(doc.render(pages.len() - 1, 1.0, &Fonts::none(), &opts).is_ok());
 }

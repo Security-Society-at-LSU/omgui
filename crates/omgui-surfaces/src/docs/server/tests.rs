@@ -6,7 +6,7 @@ use serde_json::json;
 async fn source_queries_list_parts_and_answer_text_by_part_or_page() {
     let query: DataQuery = serde_json::from_value(json!({ "kind": "source", "page": 0 })).unwrap();
     assert_eq!(query, DataQuery::Source { part: None, page: Some(0) });
-    let pdf = source::tests::tiny_pdf();
+    let pdf = crate::docs::source::tests::tiny_pdf();
     let server = DocsServer::new(Fonts::none());
     let loaded = server.open_bytes("example.pdf", pdf).await.unwrap();
     let answer = |part, page| loaded.answer(DataQuery::Source { part, page });

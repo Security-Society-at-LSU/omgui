@@ -76,7 +76,8 @@ pub struct DocxDoc {
 
 #[derive(Copy, Clone, Debug)]
 enum Op {
-    Text { x: f32, y: f32, size: f32, block: usize, cell: Option<(usize, usize)>, start: usize, end: usize },
+    Paragraph { x: f32, y: f32, size: f32, block: usize, first: usize, offset: usize, start: usize, end: usize },
+    Cell { x: f32, y: f32, size: f32, block: usize, row: usize, col: usize, start: usize, end: usize },
     Border { x: f32, y: f32, w: f32, h: f32 },
 }
 
@@ -108,30 +109,27 @@ impl DocxDoc {
         let s = |v: f32| v * scale;
         match *op {
             Op::Border { x, y, w, h } => canvas.stroke_rect(s(x), s(y), s(w), s(h), scale, opts.palette.rule),
-            Op::Text { x, y, size, block, cell, start, end } => {
+            Op::Paragraph { x, y, size, block, first, offset, start, end } => {
+                let Some(Block::Paragraph(p)) = self.outline.blocks.get(block) else { return };
                 let (style, y) = (opts.text(s(size)), s(y));
-                match (self.outline.blocks.get(block), cell) {
-                    (Some(Block::Paragraph(p)), None) => {
-                        if start == 0 && let Some(item) = &p.list {
-                            draw_segment(canvas, fonts, style, s(x - LIST_INDENT), y, &item.marker, false);
-                        }
-                        let (mut caret, mut run_start) = (s(x), 0);
-                        for run in &p.runs {
-                            if run_start > end { break; }
-                            let (a, b) = (start.max(run_start), end.min(run_start + run.text.len()));
-                            run_start += run.text.len();
-                            if let Some(segment) = p.text.get(a..b) {
-                                let style = style.bold(p.heading_level.is_some() || run.bold);
-                                caret += draw_segment(canvas, fonts, style, caret, y, segment, run.underline);
-                            }
-                        }
+                if start == 0 && let Some(item) = &p.list {
+                    draw_segment(canvas, fonts, style, s(x - LIST_INDENT), y, &item.marker, false);
+                }
+                let (mut caret, mut run_start) = (s(x), offset);
+                for run in &p.runs[first..] {
+                    if run_start > end { break; }
+                    let (a, b) = (start.max(run_start), end.min(run_start + run.text.len()));
+                    run_start += run.text.len();
+                    if let Some(segment) = p.text.get(a..b) {
+                        let style = style.bold(p.heading_level.is_some() || run.bold);
+                        caret += draw_segment(canvas, fonts, style, caret, y, segment, run.underline);
                     }
-                    (Some(Block::Table(t)), Some((row, col))) => {
-                        if let Some(line) = t.rows.get(row).and_then(|r| r.get(col)).and_then(|c| c.get(start..end)) {
-                            draw_segment(canvas, fonts, style, s(x), y, line, false);
-                        }
-                    }
-                    _ => {}
+                }
+            }
+            Op::Cell { x, y, size, block, row, col, start, end } => {
+                let Some(Block::Table(t)) = self.outline.blocks.get(block) else { return };
+                if let Some(line) = t.rows.get(row).and_then(|r| r.get(col)).and_then(|c| c.get(start..end)) {
+                    draw_segment(canvas, fonts, opts.text(s(size)), s(x), s(y), line, false);
                 }
             }
         }
@@ -468,10 +466,15 @@ impl Layout {
         let width = (self.width - indent).max(size);
         let line_height = self.fonts.line_height(size);
         let x = self.margins.left + indent;
+        let (mut first, mut offset) = (0, 0);
         for (start, end) in self.fonts.line_spans(&p.text, size, heading, width) {
             let y = self.advance(line_height);
             if start < end || (start == 0 && p.list.is_some()) {
-                self.ops.push(Op::Text { x, y, size, block, cell: None, start, end });
+                while let Some(run) = p.runs.get(first) && offset + run.text.len() < start {
+                    offset += run.text.len();
+                    first += 1;
+                }
+                self.ops.push(Op::Paragraph { x, y, size, block, first, offset, start, end });
             }
         }
         self.y += size * 0.5;
@@ -499,7 +502,7 @@ impl Layout {
                 let Some(cell_lines) = lines.get(c) else { continue };
                 for (i, &(start, end)) in cell_lines.iter().enumerate().filter(|(_, (a, b))| a < b) {
                     let (x, y) = (x + CELL_PADDING, y + CELL_PADDING + i as f32 * line_height);
-                    self.ops.push(Op::Text { x, y, size, block, cell: Some((r, c)), start, end });
+                    self.ops.push(Op::Cell { x, y, size, block, row: r, col: c, start, end });
                 }
             }
         }

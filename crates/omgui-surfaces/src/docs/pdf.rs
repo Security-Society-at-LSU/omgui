@@ -56,7 +56,7 @@ impl Paged for PdfDoc {
             DataQuery::Text { page: None } => json(&self.text()),
             DataQuery::Source { part: None, page: None } => json(&source::pdf_parts(self.page_count())),
             DataQuery::Source { part, page } => Self::from_data(self.pdf.data().clone())
-                .and_then(|doc| source::Source::Pdf(doc.pdf).answer(part.as_deref(), *page)),
+                .and_then(|doc| source::pdf_answer(&doc.pdf, part.as_deref(), *page)),
             _ => return None,
         })
     }

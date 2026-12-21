@@ -1,4 +1,4 @@
-use crate::docs::{Format, Result, invalid};
+use crate::docs::{Format, Result, invalid, request};
 use omgui_util_api::error::Error;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
@@ -17,6 +17,9 @@ pub(crate) struct Package<'b> {
 
 impl<'b> Package<'b> {
     pub fn open(bytes: &'b [u8], format: Format) -> Result<Self> {
+        if !matches!(format, Format::Xlsx | Format::Docx | Format::Pptx) {
+            return Err(request(format!("{format} files have no source")));
+        }
         let zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| invalid(format, e))?;
         Ok(Self { zip, format })
     }
