@@ -118,13 +118,17 @@ async fn board_call(app: &Application, session: &str, name: &str, args: Json, un
 
 fn posted(text: &str) -> &str { text.strip_prefix("Posted ").unwrap().split_whitespace().next().unwrap() }
 
-fn writer(app: &Application) -> Arc<SessionWriter> {
+pub(super) fn writer(app: &Application) -> Arc<SessionWriter> {
     app.library().live(LEAD).unwrap().writer
 }
 
-fn start_turn(writer: &SessionWriter) -> NodeId {
+async fn busy_lead(app: &Application, lead: &ScriptedAdapter) -> (Arc<SessionWriter>, NodeId) {
+    add_omp(app, lead.clone());
+    let writer = writer(app);
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node
+    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node;
+    until(|| status_is(app, "working").then_some(())).await;
+    (writer, turn)
 }
 
 async fn delegate(app: &Application) -> (String, ScriptedAdapter) {
@@ -269,11 +273,7 @@ async fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
     assert!(reply_notice.contains(&format!("#main {}/{} @reviewer replied: Initial proposal", posted(&first), posted(&reply))));
     assert_eq!(lead_context(&app, reply_notice), None);
 
-    add_omp(&app, lead.clone());
-
-    let writer = writer(&app);
-    let turn = start_turn(&writer);
-    until(|| status_is(&app, "working").then_some(())).await;
+    let (writer, turn) = busy_lead(&app, &lead).await;
 
     let one = post(&app, "Build finished", "See this, @lead.");
     let two = post(&app, "Tests passed", "See this too, @lead.");
@@ -305,10 +305,7 @@ async fn mention_steers_busy_lead() {
     let lead = omp().capabilities(Capabilities { queue_mid_turn: true, ..Capabilities::host_tools() });
     let (_dir, app, lead) = jam(lead).await;
     let (child, _) = delegate(&app).await;
-    add_omp(&app, lead.clone());
-    let writer = writer(&app);
-    let turn = start_turn(&writer);
-    until(|| status_is(&app, "working").then_some(())).await;
+    let (writer, turn) = busy_lead(&app, &lead).await;
 
     let post = board_call(&app, &child, "board_post", json!({"title":"Worker update", "content":"Ready for @lead."}), 0).await;
     let expected = format!("Jam board pings:\n- #main {} @reviewer mentioned you: Worker update", posted(&post));
@@ -399,13 +396,7 @@ async fn agent_modes_auto_answer_new_app_tool_approvals() {
 #[tokio::test]
 async fn jam_permissions_never_answer_a_harness_tool_approval() {
     for mode in ["ask", "tools", "full"] {
-        let (_dir, app, _) = jam(omp().with_approval_call(("bash", None))).await;
-        permissions(&app, LEAD, mode);
-        raise_approval(&app).await;
-        expect_waiting(&app).await;
-        permissions(&app, LEAD, "full");
-        assert_eq!(writer(&app).with_dom(approval_status), Some(DecisionStatus::Waiting));
-        app.shutdown().await.unwrap();
+        assert_manual_approval(mode, "bash", None).await;
     }
 }
 
@@ -432,15 +423,21 @@ async fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones()
 #[tokio::test]
 async fn jam_permissions_never_auto_approve_wrapped_acp_tool_approvals() {
     let input = r#"{"ServerName":"loa","ToolName":"delegate","Arguments":{"task":"x","harness":"omp"}}"#;
-    let (_dir, app, _) = jam(omp().with_approval_call(("call_mcp_tool", Some(input)))).await;
-    permissions(&app, LEAD, "tools");
+    assert_manual_approval("tools", "call_mcp_tool", Some(input)).await;
+}
+
+async fn assert_manual_approval(mode: &str, tool: &'static str, input: Option<&'static str>) {
+    let (_dir, app, _) = jam(omp().with_approval_call((tool, input))).await;
+    permissions(&app, LEAD, mode);
     raise_approval(&app).await;
     expect_waiting(&app).await;
-    writer(&app).with_dom(|dom| {
-        let call = dom.iter().find(|node| node.str_attr(attr::TOOL) == Some("call_mcp_tool")).unwrap();
-        assert!(dom.children_of_kind(call.id, ElementKind::Decision).next().is_some());
-        assert_eq!(dom.children_of_kind(call.id, ElementKind::Input).next().unwrap().text, input);
-    });
+    if let Some(input) = input {
+        writer(&app).with_dom(|dom| {
+            let call = dom.iter().find(|node| node.str_attr(attr::TOOL) == Some(tool)).unwrap();
+            assert!(dom.children_of_kind(call.id, ElementKind::Decision).next().is_some());
+            assert_eq!(dom.children_of_kind(call.id, ElementKind::Input).next().unwrap().text, input);
+        });
+    }
     permissions(&app, LEAD, "full");
     assert_eq!(writer(&app).with_dom(approval_status), Some(DecisionStatus::Waiting));
     app.shutdown().await.unwrap();

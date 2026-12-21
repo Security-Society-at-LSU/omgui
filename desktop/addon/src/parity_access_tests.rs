@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
-use super::parity_board_tests::{LEAD as ROOT, boards, configured_app, until};
+use super::parity_board_tests::{LEAD as ROOT, boards, configured_app, until, writer};
 use omgui_tools_api::CallCtx;
 use serde_json::json;
 use omgui_app::{Application, delegation::{OrchestrationEvent, delegations, git}};
@@ -8,14 +8,16 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_harness_api::{Answer, Capabilities, Prompt};
 use omgui_core_api::{Draft, ElementKind, PatchSink, TurnStatus, attr};
-use omgui_core_api::{DecisionKind, DecisionStatus, NodeId};
+use omgui_core_api::{DecisionKind, NodeId};
 use omgui_jam::run::{Resolution, RunStatus};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_jam::{USER, board::Boards, run::{FaultKind, NodeState, Run, RunStore}, settings::JamOverrides};
 use omgui_settings::app::ApprovalPreference;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::error::RecvError;
 
-const FULL: &str = "[[node]]\nid = 'worker'\nprompt = 'Run the check.'\noutcomes = ['ok']\naccess = 'full'\n";
+fn worker_graph(access: &str) -> String {
+    format!("[[node]]\nid = 'worker'\nprompt = 'Run the check.'\noutcomes = ['ok']\naccess = '{access}'\n")
+}
 
 struct Fixture {
     app: Application,
@@ -97,11 +99,33 @@ impl Fixture {
         self.app.prepare_orchestrated_prompt(ROOT, &mut Prompt { text:text.into(), by:USER.into(), ..Default::default() });
     }
 
+    async fn launch_config(&self, path: &str) -> SessionConfig {
+        let id = self.child(path, None).await;
+        self.harness.seen().configs.into_iter().find(|config| config.session_id == id).unwrap()
+    }
+
     async fn child(&self, path: &str, previous: Option<&str>) -> String {
         until(|| {
             let id = self.record().nodes.into_iter().find(|node| node.path == path)?.session?;
             (Some(id.as_str()) != previous && decision(&self.app, &id).is_some()).then_some(id)
         }).await
+    }
+
+    async fn wait_for_launch_attempts(&self, paths: &[&str]) -> Run {
+        until(|| {
+            let run = self.record();
+            paths.iter().all(|path| {
+                let node = run.nodes.iter().find(|node| node.path == *path).unwrap();
+                node.state == NodeState::Faulted || node.session.as_deref().is_some_and(|id| self.app.binding(id).is_some())
+            }).then_some(run)
+        }).await
+    }
+
+    fn repository(&self, name: &str) -> std::path::PathBuf {
+        let dir = self.dir.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "--template="], None).unwrap();
+        dir
     }
 
     fn project_file(&self, name: &str, text: &str) {
@@ -124,16 +148,18 @@ fn decision(app: &Application, child: &str) -> Option<NodeId> {
     dom.children_of_kind(turn.id, ElementKind::Decision).next().map(|decision| decision.id)
 }
 
-async fn finish(app: &Application, child: &str, outcome: &str, summary: &str) {
+async fn finish(app: &Application, child: &str, summary: &str) {
     let tool = app.interop_tools().into_iter().find(|tool| tool.name == "jam_done").unwrap();
     let caller = CallCtx { session_id: child.into(), ..Default::default() };
-    let result = (tool.run)(caller, json!({"outcome":outcome,"summary":summary,"items":[]})).await.unwrap();
+    let result = (tool.run)(caller, json!({"outcome":"ok","summary":summary,"items":[]})).await.unwrap();
     assert!(!result.is_error, "{}", result.joined_text());
     let decision = decision(app, child).expect("an open scripted question");
     app.answer(child, decision, Answer { values: vec!["Red".into()], by: USER.into(), ..Default::default() }).await.unwrap();
 }
 
-async fn assert_denied(test: &Fixture, mut notices: broadcast::Receiver<OrchestrationEvent>) {
+async fn assert_denied(test: &Fixture, source: &str) {
+    let mut notices = test.app.subscribe_orchestration();
+    test.apply(source);
     let run = until(|| {
         let run = test.record();
         (run.nodes[0].session.is_some() || run.nodes[0].state == NodeState::Faulted).then_some(run)
@@ -159,14 +185,13 @@ async fn assert_denied(test: &Fixture, mut notices: broadcast::Receiver<Orchestr
 #[tokio::test]
 async fn explicit_access_reaches_the_worker_adapter_but_omission_stays_read_only() {
     let test = Fixture::lead(Some("yolo"), "full").await;
-    test.apply(&(FULL.to_owned() + "\n[[node]]\nid = 'observer'\nprompt = 'Observe.'\noutcomes = ['ok']\n"));
-    let worker = test.child("worker", None).await;
-    let observer = test.child("observer", None).await;
-    let seen = test.harness.seen();
-    let access = |id: &str| seen.configs.iter().find(|config| config.session_id == id).unwrap().delegated_access;
-    assert_eq!(seen.configs.iter().find(|config| config.session_id == ROOT).unwrap().approval_mode.as_deref(), Some("yolo"));
-    assert_eq!(access(&worker), Some(AccessLevel::Full));
-    assert_eq!(access(&observer), Some(AccessLevel::ReadOnly));
+    test.apply(&(worker_graph("full") + "\n[[node]]\nid = 'observer'\nprompt = 'Observe.'\noutcomes = ['ok']\n"));
+    let worker = test.launch_config("worker").await;
+    let observer = test.launch_config("observer").await;
+    let lead = test.harness.seen().configs.into_iter().find(|config| config.session_id == ROOT).unwrap();
+    assert_eq!(lead.approval_mode.as_deref(), Some("yolo"));
+    assert_eq!(worker.delegated_access, Some(AccessLevel::Full));
+    assert_eq!(observer.delegated_access, Some(AccessLevel::ReadOnly));
     test.app.shutdown().await.unwrap();
 }
 
@@ -182,13 +207,11 @@ async fn board_and_lead_both_cap_access_before_enrollment_or_launch() {
     ] {
         let test = Fixture::lead(approval, board).await;
         if let Some((name, value)) = restriction {
-            let writer = test.app.library().live(ROOT).unwrap().writer;
+            let writer = writer(&test.app);
             let node = writer.with_dom(|dom| dom.root().unwrap().id);
             writer.commit(Draft::set(node, name, value)).unwrap();
         }
-        let notices = test.app.subscribe_orchestration();
-        test.apply(&FULL.replace("access = 'full'", &format!("access = '{requested}'")));
-        assert_denied(&test, notices).await;
+        assert_denied(&test, &worker_graph(requested)).await;
         assert!(test.harness.seen().configs.iter().all(|config| config.session_id == ROOT));
         test.app.shutdown().await.unwrap();
     }
@@ -198,19 +221,15 @@ async fn board_and_lead_both_cap_access_before_enrollment_or_launch() {
 async fn configured_upgrade_does_not_elevate_the_live_lead() {
     let test = Fixture::lead(None, "full").await;
     set_approval(&test.app, "yolo", "new-selection");
-    let notices = test.app.subscribe_orchestration();
-    test.apply(FULL);
-    assert_denied(&test, notices).await;
+    assert_denied(&test, &worker_graph("full")).await;
     test.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn ask_board_launches_worker_with_explicit_ask_policy() {
     let test = Fixture::lead(Some("yolo"), "ask").await;
-    test.apply(&FULL.replace("access = 'full'", "access = 'ask'"));
-    let worker = test.child("worker", None).await;
-    let seen = test.harness.seen();
-    let config = seen.configs.iter().find(|config| config.session_id == worker).unwrap();
+    test.apply(&worker_graph("ask"));
+    let config = test.launch_config("worker").await;
     assert_eq!(config.delegated_access, Some(AccessLevel::Ask));
     assert!(config.approval_mode.is_none());
     test.app.shutdown().await.unwrap();
@@ -220,7 +239,7 @@ async fn ask_board_launches_worker_with_explicit_ask_policy() {
 async fn disk_only_restart_rechecks_board_and_configured_lead_authority() {
     for (board, remove_preference) in [("full", false), ("tools", false), ("full", true)] {
         let mut test = Fixture::lead(Some("yolo"), "full").await;
-        test.apply(FULL);
+        test.apply(&worker_graph("full"));
         let old = test.child("worker", None).await;
         test.boards().set_permissions(ROOT, board).unwrap();
         if remove_preference {
@@ -268,16 +287,18 @@ async fn writable_worktree_launch_preserves_the_lead_checkout() {
         .or_default().disabled_tools.insert("web_search".into())).unwrap();
     set_approval(&test.app, "yolo", "initial-selection");
     test.start_lead("omp", &subdir, Some("worktree-policy"), "tools").await;
-    test.apply(&(FULL.replace("access = 'full'", "access = 'edits'") + "isolation = 'worktree'\n"));
-    let worker = test.child("worker", None).await;
-    let seen = test.harness.seen();
-    let config = seen.configs.iter().find(|config| config.session_id == worker).unwrap();
-    let checkout = omgui_exec::paths::canonicalize(test.app.data_dir().join("delegations").join(&worker)).unwrap();
-    assert_eq!(config.delegated_access, Some(AccessLevel::Edits));
-    assert_eq!(omgui_exec::paths::canonicalize(&config.cwd).unwrap(), checkout.join("nested"));
-    assert_eq!(config.delegation_source_cwd.as_deref(), Some(subdir.as_path()));
-    assert!(config.disabled_tools.iter().any(|tool| tool == "web_search"));
-    let lead = seen.configs.iter().find(|config| config.session_id == ROOT).unwrap();
+    test.apply(&(worker_graph("edits") + "isolation = 'worktree'\n"));
+    let config = test.launch_config("worker").await;
+    let worker = config.session_id.as_str();
+    let checkout = omgui_exec::paths::canonicalize(test.app.data_dir().join("delegations").join(worker)).unwrap();
+    let check_launch = |launch: &SessionConfig| {
+        assert_eq!(launch.delegated_access, Some(AccessLevel::Edits));
+        assert_eq!(omgui_exec::paths::canonicalize(&launch.cwd).unwrap(), checkout.join("nested"));
+        assert_eq!(launch.delegation_source_cwd.as_deref(), Some(subdir.as_path()));
+        assert!(launch.disabled_tools.iter().any(|tool| tool == "web_search"));
+    };
+    check_launch(&config);
+    let lead = test.harness.seen().configs.into_iter().find(|config| config.session_id == ROOT).unwrap();
     assert!(lead.disabled_tools.iter().any(|tool| tool == "web_search"));
     assert_eq!(std::fs::read_to_string(config.cwd.join("example")).unwrap(), "committed");
     std::fs::write(config.cwd.join("example"), "worker change").unwrap();
@@ -288,13 +309,9 @@ async fn writable_worktree_launch_preserves_the_lead_checkout() {
     assert_eq!(test.app.snapshot(ROOT).unwrap().root().unwrap().str_attr(attr::CWD), subdir.to_str());
 
     test.reopen().await;
-    test.app.resume(&worker, SessionConfig::default()).await.unwrap();
+    test.app.resume(worker, SessionConfig::default()).await.unwrap();
     let seen = test.harness.seen();
-    let resumed = seen.configs.iter().rfind(|config| config.session_id == worker).unwrap();
-    assert_eq!(resumed.delegated_access, Some(AccessLevel::Edits));
-    assert_eq!(omgui_exec::paths::canonicalize(&resumed.cwd).unwrap(), checkout.join("nested"));
-    assert_eq!(resumed.delegation_source_cwd.as_deref(), Some(subdir.as_path()));
-    assert!(resumed.disabled_tools.iter().any(|tool| tool == "web_search"));
+    check_launch(seen.configs.iter().rfind(|config| config.session_id == worker).unwrap());
     test.app.shutdown().await.unwrap();
 }
 
@@ -303,9 +320,7 @@ async fn agent_node_rejects_blank_rendered_cwd_before_starting_worker() {
     const WHITESPACE: &str = "   ";
     for (kind, checkout) in [("optional", None), ("required", Some("")), ("required", Some(WHITESPACE))] {
         let test = Fixture::new();
-        let repo = test.dir.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "--template="], None).unwrap();
+        let repo = test.repository("repo");
         #[cfg(unix)]
         if checkout == Some(WHITESPACE) { std::fs::create_dir(repo.join(WHITESPACE)).unwrap(); }
         set_approval(&test.app, "yolo", "initial-selection");
@@ -318,14 +333,9 @@ async fn agent_node_rejects_blank_rendered_cwd_before_starting_worker() {
         std::fs::write(jams.join("blank.toml"), source).unwrap();
         let command = checkout.map_or_else(|| "jammin blank".to_owned(), |dir| format!("jammin blank checkout='{dir}'"));
         test.invoke(&command);
-        let state = until(|| {
-            let run = test.record();
-            let node = &run.nodes[0];
-            (node.state == NodeState::Faulted || node.session.as_deref().is_some_and(|id| test.app.binding(id).is_some()))
-                .then_some(node.state)
-        }).await;
+        let run = test.wait_for_launch_attempts(&["worker"]).await;
         assert!(test.harness.seen().configs.iter().all(|config| config.session_id == ROOT), "worker started for {checkout:?}");
-        assert_eq!(state, NodeState::Faulted, "{checkout:?}");
+        assert_eq!(run.nodes[0].state, NodeState::Faulted, "{checkout:?}");
         test.app.shutdown().await.unwrap();
     }
 }
@@ -333,11 +343,8 @@ async fn agent_node_rejects_blank_rendered_cwd_before_starting_worker() {
 #[tokio::test]
 async fn agent_node_cwd_starts_in_an_existing_checkout_of_the_lead_repository() {
     let test = Fixture::new();
-    let (repo, other) = (test.dir.path().join("repo"), test.dir.path().join("other"));
-    for dir in [&repo, &other] {
-        std::fs::create_dir_all(dir).unwrap();
-        git(dir, &["init", "--template="], None).unwrap();
-    }
+    let repo = test.repository("repo");
+    test.repository("other");
     commit_example(&repo, "example");
     let checkout = repo.join(".claude/worktrees/issue-7");
     git(&repo, &["worktree", "add", "-q", "-b", "issue-7", "--"], Some(&checkout)).unwrap();
@@ -349,29 +356,20 @@ async fn agent_node_cwd_starts_in_an_existing_checkout_of_the_lead_repository() 
     let source = [("worker", ".claude/worktrees/issue-7"), ("local", ".")].into_iter()
         .chain(rejected).map(|(id, cwd)| node(id, cwd)).collect::<String>();
     test.apply(&source);
-    let worker = test.child("worker", None).await;
-    let local = test.child("local", None).await;
-    let seen = test.harness.seen();
-    let config = seen.configs.iter().find(|config| config.session_id == worker).unwrap();
-    assert_eq!(config.cwd, omgui_exec::paths::canonicalize(&checkout).unwrap());
-    assert_eq!(config.delegation_source_cwd.as_deref(), Some(repo.as_path()));
-    let config = seen.configs.iter().find(|config| config.session_id == local).unwrap();
-    assert_eq!(config.cwd, omgui_exec::paths::canonicalize(&repo).unwrap());
+    let worker = test.launch_config("worker").await;
+    let local = test.launch_config("local").await;
+    assert_eq!(worker.cwd, omgui_exec::paths::canonicalize(&checkout).unwrap());
+    assert_eq!(worker.delegation_source_cwd.as_deref(), Some(repo.as_path()));
+    assert_eq!(local.cwd, omgui_exec::paths::canonicalize(&repo).unwrap());
     assert_eq!(test.app.snapshot(ROOT).unwrap().root().unwrap().str_attr(attr::CWD), repo.to_str());
-    let run = until(|| {
-        let run = test.record();
-        rejected.iter().all(|(id, _)| {
-            let node = run.nodes.iter().find(|node| node.path == *id).unwrap();
-            node.state == NodeState::Faulted || node.session.as_deref().is_some_and(|id| test.app.binding(id).is_some())
-        }).then_some(run)
-    }).await;
+    let run = test.wait_for_launch_attempts(&rejected.map(|(id, _)| id)).await;
     for (id, cwd) in rejected {
         let node = run.nodes.iter().find(|node| node.path == id).unwrap();
         assert_eq!(node.state, NodeState::Faulted, "{id} started in {cwd}");
         assert!(run.incidents.iter().any(|incident| incident.path == id && incident.kind == FaultKind::LaunchRefused));
     }
     assert!(test.harness.seen().configs.iter().all(|config| {
-        [ROOT, worker.as_str(), local.as_str()].contains(&config.session_id.as_str())
+        [ROOT, worker.session_id.as_str(), local.session_id.as_str()].contains(&config.session_id.as_str())
     }), "a rejected node reached the harness adapter");
     test.app.shutdown().await.unwrap();
 }
@@ -382,11 +380,8 @@ async fn non_omp_lead_does_not_supply_native_read_provenance() {
     let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools());
     test.app.register_adapter(Arc::new(claude), &[]);
     test.start_lead("claude", test.dir.path(), None, "ask").await;
-    test.apply(&FULL.replace("access = 'full'", "access = 'read-only'"));
-    let worker = test.child("worker", None).await;
-    let seen = test.harness.seen();
-    let config = seen.configs.iter().find(|config| config.session_id == worker).unwrap();
-    assert!(config.delegation_source_cwd.is_none());
+    test.apply(&worker_graph("read-only"));
+    assert!(test.launch_config("worker").await.delegation_source_cwd.is_none());
     test.app.shutdown().await.unwrap();
 }
 
@@ -410,9 +405,8 @@ outcomes = ['ready', 'blocked']
     boards.post(ROOT, USER, None, "Earlier check", "Old checklist").unwrap();
     boards.post(ROOT, USER, None, "Acceptance notes", "Private details not in the opening prompt").unwrap();
     test.invoke("jammin check block=uart");
-    let child = test.child("plan", None).await;
-    let seen = test.harness.seen();
-    let config = seen.configs.iter().find(|config| config.session_id == child).unwrap();
+    let config = test.launch_config("plan").await;
+    let child = &config.session_id;
     assert_eq!(config.delegated_access, Some(AccessLevel::ReadOnly));
     assert_eq!(config.model.as_deref(), Some("test/planner"));
     assert_eq!(config.effort.as_deref(), Some("medium"));
@@ -422,13 +416,14 @@ outcomes = ['ready', 'blocked']
     assert_eq!(run.nodes[0].model.as_deref(), Some("test/planner"));
     assert_eq!(run.nodes[0].effort.as_deref(), Some("medium"));
     assert!(config.host_tools.iter().any(|tool| tool.name == "jam_done" && tool.read_only));
+    let seen = test.harness.seen();
     let prompt = seen.prompts.iter().find(|prompt| prompt.starts_with("Draft the verification checklist.")).unwrap();
-    assert!(prompt.contains("Plan checks for uart."));
-    assert!(prompt.contains("jam_done with outcome one of [ready, blocked]"));
-    assert!(prompt.contains("Skim with board_titles"));
-    assert!(prompt.contains("Acceptance notes"));
-    assert!(!prompt.contains("Earlier check"));
-    assert!(!prompt.contains("Private details not in the opening prompt"));
+    for expected in ["Plan checks for uart.", "jam_done with outcome one of [ready, blocked]", "Skim with board_titles", "Acceptance notes"] {
+        assert!(prompt.contains(expected), "missing {expected:?} in {prompt:?}");
+    }
+    for hidden in ["Earlier check", "Private details not in the opening prompt"] {
+        assert!(!prompt.contains(hidden), "unexpected {hidden:?} in {prompt:?}");
+    }
 
     let dom = test.app.snapshot(ROOT).unwrap();
     let job = dom.children_of_kind(dom.root().unwrap().id, ElementKind::Job)
@@ -436,7 +431,7 @@ outcomes = ['ready', 'blocked']
     assert_eq!(job.str_attr(attr::KIND), Some("subagent"));
     assert_eq!(job.str_attr(attr::HARNESS), Some("omp"));
     assert_eq!(job.str_attr(attr::TITLE), Some("plan"));
-    let child_dom = test.app.snapshot(&child).unwrap();
+    let child_dom = test.app.snapshot(child).unwrap();
     let session = child_dom.root().unwrap();
     assert_eq!(session.str_attr(attr::PARENT_SESSION), Some(ROOT));
     assert_eq!(session.int_attr(attr::PARENT_CALL), i64::try_from(job.id.0).ok());
@@ -462,9 +457,7 @@ const INCIDENT_GRAPH: &str = "[[node]]\nid = 'worker'\nprompt = 'Check the resul
 
 fn waiting_incident_card(app: &Application, request: &str) -> Option<NodeId> {
     let dom = app.snapshot(ROOT).ok()?;
-    let mut waiting = dom.iter().filter(|node| node.kind == ElementKind::Decision
-        && node.str_attr(attr::STATUS) == Some(DecisionStatus::Waiting.as_str())
-        && node.str_attr(attr::REQUEST_ID).is_some_and(|id| id.starts_with("jam-incident:")));
+    let mut waiting = dom.waiting_decisions().filter(|node| node.str_attr(attr::REQUEST_ID).is_some_and(|id| id.starts_with("jam-incident:")));
     let card = waiting.next()?;
     assert!(waiting.next().is_none(), "only one incident is open");
     assert_eq!(card.str_attr(attr::KIND), Some(DecisionKind::Question.into()));
@@ -532,7 +525,7 @@ async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes
     test.control(&id, "pause");
     assert_eq!(test.record().status, RunStatus::Paused);
     assert_eq!(test.harness.seen().interrupts, 0, "pause does not interrupt ongoing work");
-    finish(&test.app, &first, "ok", "First done").await;
+    finish(&test.app, &first, "First done").await;
     until(|| (test.record().nodes[0].state == NodeState::Done).then_some(())).await;
     assert!(test.boards().load(ROOT).unwrap().by_label("next").is_none());
     assert!(test.boards().load(ROOT).unwrap().by_label("also").is_none());
@@ -553,7 +546,7 @@ async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes
 async fn restart_continues_an_unfinished_run_without_replaying_finished_nodes() {
     let mut test = Fixture::run("restart", CHAIN).await;
     let first = test.child("first", None).await;
-    finish(&test.app, &first, "ok", "First done").await;
+    finish(&test.app, &first, "First done").await;
     let unfinished = test.child("next", None).await;
     let before = test.record();
     test.reopen().await;
@@ -565,7 +558,7 @@ async fn restart_continues_an_unfinished_run_without_replaying_finished_nodes() 
     assert_eq!(seen.prompts.iter().filter(|text| text.starts_with("First step.")).count(), 1);
     assert_eq!(seen.prompts.iter().filter(|text| text.starts_with("Next step.")).count(), 2);
     assert_eq!(after.nodes[1].session.as_deref(), Some(restarted.as_str()));
-    finish(&test.app, &restarted, "ok", "Second done after restart").await;
+    finish(&test.app, &restarted, "Second done after restart").await;
     test.result("Run restart finished: ok").await;
     test.app.shutdown().await.unwrap();
 }
@@ -577,7 +570,7 @@ async fn finished_session_worker_is_closed() {
     assert!(test.app.binding(&worker).is_some());
 
     let mut events = test.app.subscribe();
-    finish(&test.app, &worker, "ok", "First done").await;
+    finish(&test.app, &worker, "First done").await;
     until(|| {
         while let Ok(event) = events.try_recv() {
             if matches!(event, omgui_harness_api::workspace::AppEvent::Closed { session } if session == worker) { return Some(()); }
@@ -597,9 +590,9 @@ async fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
     assert!(test.app.binding(ROOT).is_none());
     assert_eq!(test.harness.seen().interrupts, 0, "closing the lead does not stop workers");
 
-    finish(&test.app, &first, "ok", "First done without the lead").await;
+    finish(&test.app, &first, "First done without the lead").await;
     let next = test.child("next", None).await;
-    finish(&test.app, &next, "ok", "Second done without the lead").await;
+    finish(&test.app, &next, "Second done without the lead").await;
     test.result("Run background finished: ok").await;
     let board = test.boards().load(ROOT).unwrap();
     let summary = board.posts.iter().find(|post| post.content.starts_with("Run background finished: ok")).unwrap();
