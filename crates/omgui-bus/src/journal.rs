@@ -961,9 +961,13 @@ impl Store {
         Ok(entries.into_iter().flatten().map(move |entry| entry.with_context(|| root.display())))
     }
 
-    pub fn fingerprints(&self, include: impl Fn(&str) -> bool) -> Result<HashMap<String, JournalFingerprint>> {
+    pub fn fingerprints(root: &Path) -> Result<HashMap<String, JournalFingerprint>> {
+        Self::fingerprints_where(root, |_| true)
+    }
+
+    pub fn fingerprints_where(root: &Path, include: impl Fn(&str) -> bool) -> Result<HashMap<String, JournalFingerprint>> {
         let mut files = HashMap::new();
-        for entry in Self::entries(&self.root)? {
+        for entry in Self::entries(root)? {
             let entry = entry?;
             let Ok(id) = entry.file_name().into_string() else { continue };
             if !include(&id) || validate_session_id(&id).is_err() { continue; }

@@ -1,5 +1,5 @@
 use super::Library;
-use omgui_bus::{JournalFingerprint, SessionId, SessionLineage, SessionWriter};
+use omgui_bus::{JournalFingerprint, SessionId, SessionLineage, SessionWriter, Store};
 use omgui_session_view::session::{SessionSummary, TitleSource};
 use omgui_session_view::session_tree::TreeTurn;
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,7 @@ impl Catalog {
             self.live.retain(|id, _| live.contains_key(id));
             live.values().map(|e| (Arc::clone(&e.live.writer), Arc::clone(&e.live.journal))).collect()
         };
-        let mut disk = library.store.fingerprints(|id| !self.live.contains_key(id))?;
+        let mut disk = Store::fingerprints_where(library.store.root(), |id| !self.live.contains_key(id))?;
         for (writer, journal) in writers {
             let id = writer.session().as_str();
             disk.remove(id);
