@@ -153,9 +153,9 @@ impl Paths {
         }
     }
 
-    fn candidates(&self, scope: Scope) -> Result<Vec<Candidate>, String> {
+    fn candidates(&self, scope: Scope) -> Result<(&Path, Vec<Candidate>), String> {
         let mut files = Vec::new();
-        match scope {
+        let parent = match scope {
             Scope::User => {
                 let user = self.user.as_ref().ok_or("Cannot locate the OpenCode user configuration directory.")?;
                 if let Some(home) = &self.legacy_home && home != user {
@@ -166,6 +166,7 @@ impl Paths {
                 if metadata(&user.join("config"))?.is_some() {
                     return Err(format!("OpenCode uses a legacy user configuration at {}. {MANUAL}", user.join("config").display()));
                 }
+                user
             }
             Scope::Project => {
                 if self.project_disabled { return Err("Project configuration is disabled by OPENCODE_DISABLE_PROJECT_CONFIG.".into()) }
@@ -179,16 +180,10 @@ impl Paths {
                 for directory in dirs.iter().rev() { pair(&mut files, &directory.join(".opencode"), *directory == cwd); }
                 for directory in dirs { pair(&mut files, directory, directory == cwd); }
                 files.retain(|file| !self.is_user_config(&file.path));
+                cwd
             }
-        }
-        Ok(files)
-    }
-
-    fn default_target(&self, scope: Scope) -> &Path {
-        match scope {
-            Scope::Project => self.project.as_ref().expect("project candidates require a project directory"),
-            Scope::User => self.user.as_deref().expect("user candidates require a config directory"),
-        }
+        };
+        Ok((parent, files))
     }
 
     fn is_user_config(&self, path: &Path) -> bool {
@@ -199,7 +194,7 @@ impl Paths {
         let mut listing = Listing::default();
         for scope in [Scope::Project, Scope::User] {
             match self.candidates(scope) {
-                Ok(files) => for file in files {
+                Ok((_, files)) => for file in files {
                     let contents = match read(&file.path) {
                         Ok(Some(text)) => text,
                         Ok(None) => continue,
@@ -322,26 +317,24 @@ fn validate_jsonc(text: &str) -> Result<(), ()> {
     let mut pending_comma = None;
     let mut depth = 0usize;
     let mut scanner = Scanner::new(text);
+    let mut erase = |range: Range<usize>| clean.get_or_insert_with(|| text.as_bytes().to_vec())[range].fill(b' ');
     while let Some(token) = scanner.scan().map_err(|_| ())? {
-        let start = scanner.token_start();
-        let span = match token {
+        match token {
             Token::CommentLine(_) | Token::CommentBlock(_) => {
-                clean.get_or_insert_with(|| text.as_bytes().to_vec())[start..scanner.token_end()].fill(b' ');
+                erase(scanner.token_start()..scanner.token_end());
                 continue;
             }
             Token::CloseBrace | Token::CloseBracket => {
                 depth = depth.checked_sub(1).ok_or(())?;
-                pending_comma.map(|comma| comma..comma + 1)
+                if let Some(comma) = pending_comma.take() { erase(comma); }
             }
             Token::OpenBrace | Token::OpenBracket => {
                 depth += 1;
                 if depth > 128 { return Err(()) }
-                None
             }
-            _ => None,
-        };
-        if let Some(span) = span { clean.get_or_insert_with(|| text.as_bytes().to_vec())[span].fill(b' '); }
-        pending_comma = (token == Token::Comma).then_some(start);
+            _ => {}
+        }
+        pending_comma = (token == Token::Comma).then(|| scanner.token_start()..scanner.token_end());
     }
     let bytes = clean.as_deref().unwrap_or(text.as_bytes());
     serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map(|_| ()).map_err(|_| ())
@@ -373,16 +366,11 @@ impl<'a> Entry<'a> {
         } else {
             ("Custom plugin source".into(), Source::Other("Manage in OpenCode".into()), None)
         };
-        let mut editable = editable && !matches!(source, Source::Other(_));
-        let id = if matches!(source, Source::Other(_)) {
-            opaque_row_id(path, spec)
-        } else {
-            let id = row_id(path, spec, if editable { "edit" } else { "readonly" });
-            if id.len() <= MAX_ROW_ID { id } else {
-                editable = false;
-                opaque_row_id(path, spec)
-            }
-        };
+        let public_id = (!matches!(source, Source::Other(_)))
+            .then(|| row_id(path, spec, if editable { "edit" } else { "readonly" }))
+            .filter(|id| id.len() <= MAX_ROW_ID);
+        let editable = editable && public_id.is_some();
+        let id = public_id.unwrap_or_else(|| format!("opencode:readonly:{:016x}", fingerprint((path, spec))));
         Plugin {
             id, name, scope: Some(scope.as_str().into()), source: Some(source),
             version, installed: Installed::Configured,
@@ -399,12 +387,6 @@ impl<'a> Entry<'a> {
 fn row_id(path: &Path, spec: &str, mode: &str) -> String {
     let origin = Url::from_file_path(path).map(String::from).unwrap_or_else(|()| path.display().to_string());
     format!("opencode:{mode}:{origin}#{spec}")
-}
-
-fn opaque_row_id(path: &Path, spec: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    (path, spec).hash(&mut hasher);
-    format!("opencode:readonly:{:016x}", hasher.finish())
 }
 
 fn exact_npm(spec: &str) -> Option<(&str, Option<&str>)> {
@@ -481,12 +463,10 @@ pub(super) struct Edit {
 
 struct Draft { edit: Edit, effect: String }
 
-fn stamp(text: Option<&str>) -> Option<u64> {
-    text.map(|text| {
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        hasher.finish()
-    })
+fn fingerprint(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Draft, String> {
@@ -513,22 +493,22 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
         _ => None,
     };
     if requested.is_some_and(|id| !id.starts_with("opencode:edit:")) { return Err(MANUAL.into()) }
-    let candidates = paths.candidates(scope)?;
-    let mut files = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let text = read(&candidate.path)?;
-        files.push((candidate, text));
+    let (parent, candidates) = paths.candidates(scope)?;
+    let texts = candidates.iter().map(|file| read(&file.path)).collect::<Result<Vec<_>, _>>()?;
+    let mut files = Vec::new();
+    for (file, text) in candidates.iter().zip(&texts) {
+        if let Some(text) = text.as_deref() {
+            files.push((file, text, Config::parse(text).map_err(|err| at(&file.path, err))?));
+        }
     }
-    let configs = files.iter().map(|(file, text)| Config::parse(text.as_deref().unwrap_or_default()).map_err(|err| at(&file.path, err)))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut matching = None;
     let mut same_identity = None;
-    let new_identity = target.as_ref().map(|spec| identity(spec, paths.default_target(scope)));
-    for (index, ((file, _), config)) in files.iter().zip(&configs).enumerate() {
+    let new_identity = target.as_ref().map(|spec| identity(spec, parent));
+    for (file, text, config) in &files {
         for (position, entry) in config.entries.iter().enumerate() {
             let is_requested = file.editable && requested.is_some_and(|id| row_id(&file.path, &entry.spec, "edit") == id);
             if is_requested {
-                if matching.replace((index, position)).is_some() {
+                if matching.replace((file, text, config, position)).is_some() {
                     return Err(at(&file.path, format!("Duplicate plugin declarations. {MANUAL}")));
                 }
             } else if new_identity.as_ref().is_some_and(|key| *key == identity(&entry.spec, &file.path)) {
@@ -540,13 +520,11 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
         return Err(at(path, "This plugin already has a declaration in the selected scope. Select its configured row to update or remove it."));
     }
     let (path, changes, effect) = if let Some(id) = requested {
-        let (index, position) = matching.ok_or("The selected OpenCode plugin is not configured at this scope. Refresh and select it again.")?;
-        let (file, text) = &files[index];
-        let entry = &configs[index].entries[position];
+        let (file, text, config, position) = matching.ok_or("The selected OpenCode plugin is not configured at this scope. Refresh and select it again.")?;
+        let entry = &config.entries[position];
         if configured_local(&entry.spec, &file.path).is_none() && exact_npm(&entry.spec).is_none() {
             return Err(MANUAL.into());
         }
-        let text = text.as_deref().expect("entries require config text");
         let (changes, effect) = if let Some(replacement) = &target {
             match (identity(&entry.spec, &file.path), new_identity.expect("update has replacement")) {
                 (Identity::Npm(old), Identity::Npm(new)) if old == new => {}
@@ -558,22 +536,17 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
             (vec![(entry.spec_range.clone(), quoted(replacement))], effect)
         } else {
             let effect = format!("Remove {} from OpenCode {} configuration.", entry.spec, scope.as_str());
-            (removal(text, &configs[index], position), effect)
+            (removal(text, config, position), effect)
         };
         if previous.is_some_and(|row| row.id != id) { return Err(STALE.into()) }
         (file.path.clone(), changes, effect)
     } else {
-        let parent = paths.default_target(scope);
-        let existing = (scope == Scope::User).then(|| files.iter().zip(&configs)
-            .position(|((file, _), config)| file.editable && config.plugin)).flatten()
-            .or_else(|| files.iter().position(|(file, text)| file.editable && text.is_some()));
+        let existing = files.iter().filter(|(file, _, _)| file.editable)
+            .min_by_key(|(_, _, config)| scope == Scope::User && !config.plugin);
         let spec = target.as_deref().expect("install has target");
-        let (path, changes) = if let Some(index) = existing {
-            let (file, text) = &files[index];
-            (file.path.clone(), insertion(text.as_deref().unwrap_or_default(), &configs[index], spec))
-        } else {
-            let path = parent.join("opencode.jsonc");
-            (path, insertion("", &Config::default(), spec))
+        let (path, changes) = match existing {
+            Some((file, text, config)) => (file.path.clone(), insertion(text, config, spec)),
+            None => (parent.join("opencode.jsonc"), insertion("", &Config::default(), spec)),
         };
         (path, changes, format!("Add {spec} to OpenCode {} configuration.", scope.as_str()))
     };
@@ -584,7 +557,9 @@ fn draft(paths: &Paths, action: &Action, previous: Option<&Plugin>) -> Result<Dr
     if fs::symlink_metadata(&path).is_ok_and(|meta| meta.permissions().readonly()) {
         return Err(at(&path, format!("OpenCode configuration is read-only. {MANUAL}")));
     }
-    Ok(Draft { edit: Edit { target: path, baseline: files.into_iter().map(|(file, text)| (file.path, stamp(text.as_deref()))).collect(), changes }, effect })
+    drop(files);
+    let baseline = candidates.into_iter().zip(texts).map(|(file, text)| (file.path, text.as_deref().map(fingerprint))).collect();
+    Ok(Draft { edit: Edit { target: path, baseline, changes }, effect })
 }
 
 impl Edit {
@@ -595,7 +570,7 @@ impl Edit {
         safe_parent(path)?;
         let before = read(path)?;
         let expected = self.baseline.iter().find(|(candidate, _)| candidate == path).and_then(|(_, stamp)| *stamp);
-        if stamp(before.as_deref()) != expected { return Err(STALE.into()) }
+        if before.as_deref().map(fingerprint) != expected { return Err(STALE.into()) }
         let mut next = before.unwrap_or_default();
         for (range, replacement) in self.changes.into_iter().rev() { next.replace_range(range, &replacement); }
         if next.len() as u64 > LIMIT { return Err(at(path, "OpenCode config would exceed the size limit.")) }
@@ -611,7 +586,7 @@ impl Edit {
         temporary.as_file().sync_all().map_err(|err| at(path, err))?;
         safe_parent(path)?;
         for (file, old) in self.baseline {
-            if stamp(read(&file)?.as_deref()) != old { return Err(STALE.into()) }
+            if read(&file)?.as_deref().map(fingerprint) != old { return Err(STALE.into()) }
         }
         let result = if expected.is_some() { temporary.persist(path) } else { temporary.persist_noclobber(path) };
         result.map_err(|err| at(path, err.error))?;
@@ -631,14 +606,15 @@ fn insertion(text: &str, config: &Config<'_>, spec: &str) -> Vec<(Range<usize>, 
     let mut changes = Vec::with_capacity(2);
     let trailing = last.as_ref().is_some_and(|last| comma(text, last.end, close).is_some());
     if let Some(last) = &last && !trailing { changes.push((last.end..last.end, ",".into())); }
-    let close_line = text[..close].rfind('\n').map_or(0, |newline| newline + 1);
+    let indent_at = |offset: usize| {
+        let line = text[..offset].rfind('\n')? + 1;
+        let indent = &text[line..offset];
+        (line > start && indent.bytes().all(|byte| matches!(byte, b' ' | b'\t'))).then_some(indent)
+    };
     let tail = if trailing { "," } else { "" };
-    if close_line > start && text[close_line..close].bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
-        let indent = last.as_ref().and_then(|last| {
-            let line = text[..last.start].rfind('\n').map_or(0, |newline| newline + 1);
-            (line > start && text[line..last.start].bytes().all(|byte| matches!(byte, b' ' | b'\t')))
-                .then(|| text[line..last.start].to_owned())
-        }).unwrap_or_else(|| format!("{}  ", &text[close_line..close]));
+    if let Some(base) = indent_at(close) {
+        let close_line = close - base.len();
+        let indent = last.as_ref().and_then(|last| indent_at(last.start)).map_or_else(|| format!("{base}  "), str::to_owned);
         let newline = if text[..close_line].ends_with("\r\n") { "\r\n" } else { "\n" };
         changes.push((close_line..close_line, format!("{indent}{member}{tail}{newline}")));
     } else {

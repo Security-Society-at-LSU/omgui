@@ -75,8 +75,7 @@ fn toggle(enabled: Option<bool>) -> ActionKind {
 }
 
 fn plugin_id(raw: &str) -> Result<String, String> {
-    let valid = |part: &str| !part.is_empty() && !part.starts_with('-')
-        && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    let valid = |part: &str| !part.starts_with('-') && super::valid_part(part);
     match raw.split_once('@') {
         Some((name, marketplace)) if valid(name) && valid(marketplace) => Ok(raw.to_owned()),
         _ => Err(format!("`{raw}` is not a plugin id. Use name@marketplace.")),
@@ -311,15 +310,8 @@ fn valid_host(host: &str) -> bool {
     !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
 }
 
-fn valid_repo_part(part: &str) -> bool {
-    !part.is_empty() && part != "." && part != ".." && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
-
 fn repo_reference(source: &str) -> bool {
-    match source.split_once('/') {
-        Some((owner, repo)) => valid_repo_part(owner) && valid_repo_part(repo),
-        None => false,
-    }
+    source.split_once('/').is_some_and(|(owner, repo)| super::valid_repo_part(owner) && super::valid_repo_part(repo))
 }
 
 pub async fn run(preview: Preview) -> Outcome {
@@ -707,18 +699,13 @@ async fn drain(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Captured {
     use tokio::io::AsyncReadExt;
     let Some(mut pipe) = pipe else { return Captured::default() };
     let mut bytes = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    let error = loop {
-        let read = match pipe.read(&mut chunk).await {
-            Ok(0) => break None,
-            Ok(read) => read,
-            Err(error) => break Some(error.to_string()),
-        };
-        let keep = read.min(OUTPUT_LIMIT as usize - bytes.len());
-        bytes.extend_from_slice(&chunk[..keep]);
-        truncated |= keep < read;
-    };
+    let mut error = (&mut pipe).take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes).await.err();
+    let truncated = bytes.len() as u64 > OUTPUT_LIMIT;
+    if truncated {
+        bytes.truncate(OUTPUT_LIMIT as usize);
+        if error.is_none() { error = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await.err(); }
+    }
+    let error = error.map(|err| err.to_string());
     Captured { text: String::from_utf8_lossy_owned(bytes), truncated, error }
 }
 

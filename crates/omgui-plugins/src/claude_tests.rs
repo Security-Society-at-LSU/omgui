@@ -20,8 +20,17 @@ fn catalog(checkout: &Path, manifest: &Value) -> Value {
     json!({"installLocation": checkout.to_string_lossy(), "source": {"source": "git"}})
 }
 
-fn enabled(config: &Path, plugins: &Path, project: &Path) -> Vec<(String, Installed)> {
-    list_at(config, plugins, project).installed.rows.into_iter().map(|row| (row.id, row.installed)).collect()
+#[track_caller]
+fn registry(plugins: &Path, entries: Value) {
+    write_json(&plugins.join("installed_plugins.json"), &json!({"version": 2, "plugins": entries}));
+}
+
+#[track_caller]
+fn check_enabled(config: &Path, plugins: &Path, project: &Path, expected: &[(&str, Option<bool>)]) {
+    let inventory = list_at(config, plugins, project);
+    let actual: Vec<_> = inventory.installed.rows.iter().map(|row| (row.id.as_str(), row.installed)).collect();
+    let expected: Vec<_> = expected.iter().map(|&(id, enabled)| (id, Installed::Yes { enabled })).collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -35,7 +44,7 @@ fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
     }
     fs::write(project.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
     assert_ne!(git_root(&other), Some(temp.path()));
-    let registry = json!({"version": 2, "plugins": {
+    registry(&plugins, json!({
         "alpha@market": [{"scope": "user", "version": "1.0"}],
         "beta@market": [
             {"scope": "project", "projectPath": project.to_string_lossy(), "version": "1.2"},
@@ -44,8 +53,7 @@ fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
         "gamma@market": [{"scope": "local", "projectPath": other.to_string_lossy(), "version": "2.0"}],
         "delta@market": [{"scope": "local", "projectPath": nested.to_string_lossy(), "version": "3.0"}],
         "epsilon@market": [{"scope": "local", "version": "9.0"}]
-    }});
-    write_json(&plugins.join("installed_plugins.json"), &registry);
+    }));
     let inventory = list_at(&config, &plugins, &nested);
     let rows: Vec<_> = inventory.installed.rows.iter().map(|plugin| (plugin.id.as_str(), plugin.scope.as_deref())).collect();
     assert_eq!(
@@ -67,10 +75,9 @@ fn missing_catalogs_keep_other_marketplaces_and_installed_rows() {
     let cached = temp.path().join("cached");
     let empty = temp.path().join("empty-cache");
     fs::create_dir_all(&empty).unwrap();
-    let registry = json!({"version": 2, "plugins": {
+    registry(&plugins, json!({
         "alpha@cached": [{"scope": "user", "version": "1.0"}]
-    }});
-    write_json(&plugins.join("installed_plugins.json"), &registry);
+    }));
     let catalog_path = cached.join("custom.json");
     let manifest = json!({"name": "cached", "plugins": [
         {"name": "alpha", "version": "1.0"},
@@ -167,19 +174,23 @@ fn catalog_metadata_enriches_every_scope_of_an_installed_plugin() {
     let checkout = temp.path().join("checkout");
     let project = temp.path().join("project");
     fs::create_dir_all(&project).unwrap();
-    let registry = json!({"version": 2, "plugins": {
+    registry(&plugins, json!({
         "alpha@market": [
             {"scope": "user", "version": "1.0"},
             {"scope": "project", "projectPath": project.to_string_lossy(), "version": "1.0"}
         ]
-    }});
-    write_json(&plugins.join("installed_plugins.json"), &registry);
-    let manifest = json!({"plugins": [{"name": "alpha", "description": "Nice"}]});
+    }));
+    let manifest = json!({"plugins": [
+        {"name": "alpha", "description": "Nice"},
+        {"name": "alpha", "description": "Later", "author": "Ada", "version": "9.0"}
+    ]});
     write_json(&plugins.join("known_marketplaces.json"), &json!({"market": catalog(&checkout, &manifest)}));
 
     let inventory = list_at(&config, &plugins, &project);
     assert_eq!(inventory.installed.rows.len(), 2);
-    assert!(inventory.installed.rows.iter().all(|plugin| plugin.description.as_deref() == Some("Nice")));
+    for row in inventory.installed.rows {
+        assert_eq!((row.description.as_deref(), row.publisher.as_deref(), row.version.as_deref()), (Some("Nice"), Some("Ada"), Some("1.0")));
+    }
     assert!(inventory.available.rows.is_empty());
 }
 
@@ -189,7 +200,7 @@ fn the_same_name_in_two_catalogs_stays_two_plugins() {
     let mut marketplaces = serde_json::Map::new();
     for name in ["one", "two"] {
         let checkout = temp.path().join(name);
-        let manifest = json!({"plugins":[{"name":"dup","source":"./dup"}]});
+        let manifest = json!({"plugins":[{"name":"dup","source":"./dup"}, {"name":"dup","source":"./later"}]});
         marketplaces.insert(name.into(), catalog(&checkout, &manifest));
     }
     write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
@@ -197,6 +208,7 @@ fn the_same_name_in_two_catalogs_stays_two_plugins() {
     let inventory = list_at(&config, &plugins, temp.path());
     let ids: Vec<_> = inventory.available.rows.iter().map(|plugin| plugin.id.as_str()).collect();
     assert_eq!(ids, ["dup@one", "dup@two"]);
+    assert!(inventory.available.rows.iter().all(|row| row.source == Some(crate::Source::Path("./dup".into()))));
 }
 
 #[test]
@@ -204,28 +216,24 @@ fn enabled_state_comes_from_the_scope_settings() {
     let (temp, config, plugins) = fixture();
     let project = temp.path().join("project");
     fs::create_dir_all(project.join(".claude")).unwrap();
-    let registry = json!({"version": 2, "plugins": {
+    registry(&plugins, json!({
         "alpha@market": [{"scope": "user", "version": "1.0"}],
         "beta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "2.0"}],
         "delta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "4.0"}],
         "epsilon@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "5.0"}],
         "gamma@market": [{"scope": "local", "projectPath": project.to_string_lossy(), "version": "3.0"}],
         "tool@builtin": [{"scope": "user", "version": "unknown"}]
-    }});
-    write_json(&plugins.join("installed_plugins.json"), &registry);
+    }));
     fs::write(config.join("settings.json"), br#"{"enabledPlugins":{"alpha@market":false}}"#).unwrap();
     fs::write(project.join(".claude/settings.json"), br#"{"enabledPlugins":{"beta@market":true,"delta@market":false}}"#).unwrap();
     fs::write(project.join(".claude/settings.local.json"), br#"{"enabledPlugins":{"gamma@market":false}}"#).unwrap();
-    assert_eq!(
-        enabled(&config, &plugins, &project),
-        [
-            ("alpha@market".to_owned(), Installed::Yes { enabled: Some(false) }),
-            ("beta@market".to_owned(), Installed::Yes { enabled: Some(true) }),
-            ("delta@market".to_owned(), Installed::Yes { enabled: Some(false) }),
-            ("epsilon@market".to_owned(), Installed::Yes { enabled: Some(true) }),
-            ("gamma@market".to_owned(), Installed::Yes { enabled: Some(false) }),
-        ]
-    );
+    check_enabled(&config, &plugins, &project, &[
+        ("alpha@market", Some(false)),
+        ("beta@market", Some(true)),
+        ("delta@market", Some(false)),
+        ("epsilon@market", Some(true)),
+        ("gamma@market", Some(false)),
+    ]);
 }
 
 #[test]
@@ -233,22 +241,18 @@ fn unreadable_or_ill_typed_settings_leave_the_enable_state_unknown() {
     let (temp, config, plugins) = fixture();
     let project = temp.path().join("project");
     fs::create_dir_all(project.join(".claude")).unwrap();
-    let registry = json!({"version": 2, "plugins": {
+    registry(&plugins, json!({
         "alpha@market": [{"scope": "user", "version": "1.0"}],
         "beta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "2.0"}],
         "gamma@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "3.0"}]
-    }});
-    write_json(&plugins.join("installed_plugins.json"), &registry);
+    }));
     fs::write(config.join("settings.json"), b"{not json").unwrap();
     fs::write(project.join(".claude/settings.json"), br#"{"enabledPlugins":{"beta@market":"yes","gamma@market":true}}"#).unwrap();
-    assert_eq!(
-        enabled(&config, &plugins, &project),
-        [
-            ("alpha@market".to_owned(), Installed::Yes { enabled: None }),
-            ("beta@market".to_owned(), Installed::Yes { enabled: None }),
-            ("gamma@market".to_owned(), Installed::Yes { enabled: Some(true) }),
-        ]
-    );
+    check_enabled(&config, &plugins, &project, &[
+        ("alpha@market", None),
+        ("beta@market", None),
+        ("gamma@market", Some(true)),
+    ]);
 }
 
 #[test]

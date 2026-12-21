@@ -10,9 +10,10 @@ pub use details::details;
 
 pub const AGY_MARKETPLACE: &str = "https://antigravity.google/docs/marketplace/#browse-marketplace-plugins";
 
-pub fn agy_executable(program: &Path) -> Result<PathBuf, String> { actions::agy::executable(program) }
+pub use actions::agy::executable as agy_executable;
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
@@ -235,6 +236,14 @@ impl Plugin {
     }
 }
 
+fn valid_part(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn valid_repo_part(part: &str) -> bool {
+    part != "." && part != ".." && valid_part(part)
+}
+
 fn canonical(path: &Path) -> PathBuf { omgui_exec::paths::canonicalize(path).unwrap_or_else(|_| path.to_owned()) }
 
 fn proven_dir(path: &Path) -> Option<PathBuf> {
@@ -305,49 +314,55 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> omgui_util_api::err
 
 fn catalog(out: &mut Listing, path: &Path, catalog_name: &str, installed: &mut [Plugin], root: Option<&Path>) {
     use serde_json::Value;
+    use std::collections::{HashMap, HashSet};
     let manifest = match read_json::<Value>(path) {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return out.notices.push(format!("No cached catalog for {catalog_name}. Refresh it in the harness.")),
         Err(err) => return out.notices.push(format!("Could not read catalog {catalog_name}: {err}")),
     };
+    let Some(entries) = manifest["plugins"].as_array() else { return };
+    let mut scopes = HashMap::<String, Vec<&mut Plugin>>::new();
+    for row in installed.iter_mut().filter(|row| row.catalog.as_deref() == Some(catalog_name)) {
+        scopes.entry(row.name.clone()).or_default().push(row);
+    }
+    let suffix = format!("@{catalog_name}");
+    let mut seen: HashSet<Cow<'_, str>> = out.rows.iter()
+        .filter_map(|row| row.id.strip_suffix(&suffix).map(|name| Cow::Owned(name.to_owned()))).collect();
     let mut invalid = 0;
-    for entry in manifest.get("plugins").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+    for entry in entries {
         if !entry.is_object() || entry.get("version").is_some_and(|version| !version.is_string() && !version.is_null()) {
             invalid += 1;
             continue;
         }
-        let Some(name) = string(entry, "name") else { invalid += 1; continue };
+        let Some(name) = field(entry, "name") else { invalid += 1; continue };
         let source = entry.get("source").and_then(parse_source);
         let local = match &source {
             Some(Source::Path(path)) => resolve_local(root, path),
             _ => None,
         };
-        let plugin = Plugin {
-            name,
-            version: string(entry, "version"),
-            description: string(entry, "description"),
-            publisher: entry.get("author").and_then(|author| author.as_str().map(str::to_owned).or_else(|| string(author, "name"))),
-            category: string(entry, "category"),
-            homepage: string(entry, "homepage"),
-            source,
-            local,
-            ..Plugin::default()
+        let enrich = |row: &mut Plugin| {
+            if row.version.is_none() { row.version = string(entry, "version"); }
+            if row.description.is_none() { row.description = string(entry, "description"); }
+            if row.publisher.is_none() {
+                let author = &entry["author"];
+                row.publisher = author.as_str().map(str::to_owned).or_else(|| string(author, "name"));
+            }
+            if row.category.is_none() { row.category = string(entry, "category"); }
+            if row.homepage.is_none() { row.homepage = string(entry, "homepage"); }
         };
-        let mut matched = false;
-        for row in installed.iter_mut().filter(|row| row.name == plugin.name && row.catalog.as_deref() == Some(catalog_name)) {
-            matched = true;
-            row.description = row.description.take().or_else(|| plugin.description.clone());
-            row.publisher = row.publisher.take().or_else(|| plugin.publisher.clone());
-            row.category = row.category.take().or_else(|| plugin.category.clone());
-            row.homepage = row.homepage.take().or_else(|| plugin.homepage.clone());
-            row.version = row.version.take().or_else(|| plugin.version.clone());
-            row.source = row.source.take().or_else(|| plugin.source.clone());
-            row.local = row.local.take().or_else(|| plugin.local.clone());
-        }
-        if matched { continue }
-        let id = format!("{}@{catalog_name}", plugin.name);
-        if !out.rows.iter().any(|row| row.id == id) {
-            out.rows.push(Plugin { id, catalog: Some(catalog_name.into()), ..plugin });
+        if let Some(rows) = scopes.get_mut(name) {
+            for row in rows {
+                enrich(row);
+                if row.source.is_none() { row.source.clone_from(&source); }
+                if row.local.is_none() { row.local.clone_from(&local); }
+            }
+        } else if seen.insert(Cow::Borrowed(name)) {
+            let mut row = Plugin {
+                id: format!("{name}{suffix}"), name: name.into(), catalog: Some(catalog_name.into()),
+                source, local, ..Plugin::default()
+            };
+            enrich(&mut row);
+            out.rows.push(row);
         }
     }
     if invalid != 0 { out.notices.push(format!("Skipped {invalid} invalid entries in catalog {catalog_name}.")); }
@@ -453,12 +468,10 @@ fn codex_json(stdout: &[u8]) -> Result<serde_json::Value, String> {
     let text = String::from_utf8_lossy(stdout);
     let start = if text.starts_with('{') { 0 } else { text.find("\n{").ok_or("no JSON document")? + 1 };
     let payload = &text[start..];
-    let normalized;
     let json = if payload.contains("\r\n") {
-        normalized = payload.replace("\r\n", "\n");
-        normalized.as_str()
-    } else { payload };
-    serde_json::from_str(json.strip_suffix('\n').unwrap_or(json)).map_err(|err| err.to_string())
+        Cow::Owned(payload.replace("\r\n", "\n"))
+    } else { Cow::Borrowed(payload) };
+    serde_json::from_str(json.strip_suffix('\n').unwrap_or(&json)).map_err(|err| err.to_string())
 }
 
 fn codex_installed_rows(list: &serde_json::Value) -> Result<&[serde_json::Value], String> {
@@ -468,7 +481,7 @@ fn codex_installed_rows(list: &serde_json::Value) -> Result<&[serde_json::Value]
 }
 
 fn parse_codex(stdout: &[u8], available: bool) -> Result<Listing, String> {
-    let list: CodexList = serde_json::from_value(codex_json(stdout).map_err(|err| format!("Invalid Codex plugin inventory: {err}"))?)
+    let list: CodexList = codex_json(stdout).and_then(|json| serde_json::from_value(json).map_err(|err| err.to_string()))
         .map_err(|err| format!("Invalid Codex plugin inventory: {err}"))?;
     let (field, rows) = if available { ("available", list.available) } else { ("installed", list.installed) };
     let rows = rows.ok_or_else(|| format!("Invalid Codex plugin inventory: missing `{field}`."))?;

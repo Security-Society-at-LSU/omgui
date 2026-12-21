@@ -145,7 +145,7 @@ fn read_runtime(out: &mut Listing, plugins: &Path) {
 }
 
 fn package_name(name: &str) -> bool {
-    let valid = |part: &str| !part.is_empty() && part != "." && part != ".." && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+    use super::valid_repo_part as valid;
     match name.strip_prefix('@') {
         Some(scoped) => scoped.split_once('/').is_some_and(|(scope, name)| valid(scope) && valid(name)),
         None => valid(name),
