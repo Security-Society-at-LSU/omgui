@@ -7,15 +7,12 @@ pub fn merge(usage: &mut Usage, mut accounts: Vec<SubscriptionAccount>) {
     for provider in &mut usage.providers {
         if provider.id.starts_with("native:") || !accounts.iter().any(|a| a.provider == provider.id) { continue; }
         for row in &mut provider.accounts {
-            let (unlinked, linked) = match row.source {
-                Report | UnlinkedReport => (UnlinkedReport, Report),
-                SignedIn | UnlinkedSignIn => (UnlinkedSignIn, SignedIn),
-            };
-            row.source = unlinked;
+            let reported = matches!(row.source, Report | UnlinkedReport);
+            row.source = if reported { UnlinkedReport } else { UnlinkedSignIn };
             let Some(target) = &row.reset_target else { continue };
             let matches = |a: &mut SubscriptionAccount| a.provider == provider.id && a.credential_id.is_some_and(|id| target.matches(&provider.id, id));
             for a in accounts.extract_if(.., matches) {
-                row.source = linked;
+                row.source = if reported { Report } else { SignedIn };
                 if row.email.is_none() && let Some(email) = a.account.as_deref().and_then(email_in) {
                     (row.label, row.email) = (mask_email(email), Some(Email(email.into())));
                 }

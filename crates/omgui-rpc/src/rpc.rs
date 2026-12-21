@@ -214,9 +214,9 @@ const FRAMES: &str = "omgui_harness::frames";
 type Classifier<F> = fn(&F, Json, &dyn Fn(&str) -> bool) -> Option<Incoming>;
 
 impl<F: Framing> Core<F> {
-    fn send(&self, frame: &Json) -> Result<()> { self.write(frame, true) }
+    const CLASSIFY: Classifier<F> = |framing, msg, _| framing.classify(msg);
 
-    fn write(&self, frame: &Json, trace: bool) -> Result<()> {
+    fn send(&self, frame: &Json, trace: bool) -> Result<()> {
         self.enqueue(self.encode(frame, trace)?, || Err(self.gone()))
     }
 
@@ -269,12 +269,7 @@ impl<F: Framing> Core<F> {
         self.state.locked().exit.as_deref().map_or(RpcError::Closed, Exit::error)
     }
 
-    #[cfg(any(test, feature = "testing"))]
-    async fn dispatch(self: &Arc<Self>, line: &[u8], inbound: &Arc<dyn Inbound>) {
-        self.dispatch_with_classifier(line, inbound, |framing, msg, _| framing.classify(msg)).await;
-    }
-
-    async fn dispatch_with_classifier<I: Inbound + ?Sized>(self: &Arc<Self>, line: &[u8], inbound: &Arc<I>, classify: Classifier<F>) {
+    async fn dispatch<I: Inbound + ?Sized>(self: &Arc<Self>, line: &[u8], inbound: &Arc<I>, classify: Classifier<F>) {
         let line = line.trim_ascii();
         if line.is_empty() {
             return;
@@ -313,7 +308,7 @@ impl<F: Framing> Core<F> {
         };
         if let Some(error) = inbound.reject_request(&method) {
             drop(state);
-            let _ = self.send(&self.framing.response(id, &method, Err(error)));
+            let _ = self.send(&self.framing.response(id, &method, Err(error)), true);
             return;
         }
         let core = self.clone();
@@ -431,11 +426,11 @@ async fn wait_for_exit(
 
 impl<F: Framing> StdioRpc<F> {
     pub fn spawn(cmd: impl Into<omgui_workload::Tracked>, framing: F, inbound: Arc<dyn Inbound>) -> Result<Self> {
-        Self::spawn_with_classifier(cmd, framing, inbound, |framing, msg, _| framing.classify(msg), |_| true)
+        Self::spawn_with_classifier(cmd, framing, inbound, Core::CLASSIFY, |_| true)
     }
 
     pub fn spawn_bound<I: Inbound>(cmd: impl Into<omgui_workload::Tracked>, framing: F, bind: impl FnOnce(Writer<F>) -> Arc<I>) -> Result<(Self, Arc<I>)> {
-        Self::start(cmd, framing, bind, |framing, msg, _| framing.classify(msg), |_| true)
+        Self::start(cmd, framing, bind, Core::CLASSIFY, |_| true)
     }
 
     pub fn spawn_with_classifier(
@@ -476,7 +471,7 @@ impl<F: Framing> StdioRpc<F> {
                         match stdout.read_until(b'\n', &mut line).await {
                             Ok(0) => return None,
                             Err(error) => return Some(format!("reading the harness output failed ({:?})", error.kind())),
-                            Ok(_) => core.dispatch_with_classifier(&line, &inbound, classify).await,
+                            Ok(_) => core.dispatch(&line, &inbound, classify).await,
                         }
                         line.clear();
                     }
@@ -513,11 +508,11 @@ impl<F: Framing> StdioRpc<F> {
     }
 
     pub fn notify(&self, method: &str, params: Json) -> Result<()> {
-        self.core.send(&self.core.framing.notification(method, params))
+        self.send(&self.core.framing.notification(method, params))
     }
 
     pub fn send(&self, frame: &Json) -> Result<()> {
-        self.core.send(frame)
+        self.core.send(frame, true)
     }
 
     pub fn has_exited(&self) -> bool {
@@ -525,9 +520,7 @@ impl<F: Framing> StdioRpc<F> {
     }
 
     pub fn disconnect_reason(&self) -> Option<String> {
-        let state = self.core.state.locked();
-        let exit = state.exit.as_ref()?;
-        Some(exit_reason(exit.status.as_ref(), exit.stream_failure.as_deref(), exit.cause))
+        self.core.state.locked().exit.as_ref().map(|exit| exit_reason(exit.status.as_ref(), exit.stream_failure.as_deref(), exit.cause))
     }
 
     pub async fn closed(&self) -> RpcError {
@@ -570,11 +563,11 @@ impl<F: Framing> Writer<F> {
     }
 
     pub fn send_private(&self, frame: &Json) -> Result<()> {
-        self.0.upgrade().ok_or(RpcError::Closed)?.write(frame, false)
+        self.0.upgrade().ok_or(RpcError::Closed)?.send(frame, false)
     }
 
     pub fn send(&self, frame: &Json) -> Result<()> {
-        self.0.upgrade().ok_or(RpcError::Closed)?.send(frame)
+        self.0.upgrade().ok_or(RpcError::Closed)?.send(frame, true)
     }
 }
 

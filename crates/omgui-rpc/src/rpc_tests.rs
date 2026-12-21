@@ -70,7 +70,7 @@ fn failed_writes_release_output_before_reporting_exit() {
         if !sender_present {
             core.out.locked().take();
         }
-        assert!(matches!(core.send(&Json::Null), Err(RpcError::Closed)));
+        assert!(matches!(core.send(&Json::Null, true), Err(RpcError::Closed)));
 
         let failed_write = core.enqueue(b"null\n".to_vec(), || {
             assert!(core.out.try_lock().is_ok(), "output guard retained with sender_present={sender_present}");
@@ -83,7 +83,7 @@ fn failed_writes_release_output_before_reporting_exit() {
             panic!("request was still pending after exit");
         };
         assert_exit(result.unwrap_err());
-        assert_exit(core.send(&Json::Null).unwrap_err());
+        assert_exit(core.send(&Json::Null, true).unwrap_err());
     }
 }
 
@@ -120,10 +120,10 @@ async fn timed_out_and_aborted_requests_release_their_slots() {
         tokio::spawn(async move { rpc.request_as(json!("current"), "test", Json::Null).await })
     };
     assert!(frames.recv().await.is_some());
-    rpc.core.dispatch(br#"{"id":"old","result":null}"#, &inbound).await;
-    rpc.core.dispatch(br#"{"id":"cancelled","result":null}"#, &inbound).await;
+    rpc.core.dispatch(br#"{"id":"old","result":null}"#, &inbound, Core::CLASSIFY).await;
+    rpc.core.dispatch(br#"{"id":"cancelled","result":null}"#, &inbound, Core::CLASSIFY).await;
     assert!(!request.is_finished());
-    rpc.core.dispatch(br#"{"id":"current","result":"ok"}"#, &inbound).await;
+    rpc.core.dispatch(br#"{"id":"current","result":"ok"}"#, &inbound, Core::CLASSIFY).await;
     assert_eq!(request.await.unwrap().unwrap(), "ok");
     assert!(rpc.core.state.locked().pending.is_empty());
 }
@@ -376,7 +376,7 @@ async fn requests_during_stderr_drain_receive_final_exit_diagnostics() {
                 finish_transport(&core, writer, async { (Some(exited.await.unwrap()), None, std::future::ready(ExitCause::Other)) }, stderr).await
             }
         });
-        core.send(&json!(0)).unwrap();
+        core.send(&json!(0), true).unwrap();
         let mut first = [0u8];
         peer.read_exact(&mut first).await.unwrap();
         assert_eq!(first, *b"0");

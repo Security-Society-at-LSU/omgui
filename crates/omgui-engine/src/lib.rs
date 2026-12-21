@@ -3,7 +3,7 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_codec::ledger::TurnLedger;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, ElementKind, NodeId, PatchSink, SessionMode, attr, writer::DomWriter};
-use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState, unsupported};
+use omgui_harness_api::{Answer, Availability, AvailabilityStatus::*, Capabilities, DeliveryError, HarnessModel, LaunchReviewFile, ModelSelection, Prompt, SessionState};
 use omgui_harness_runtime::qualification::{self, Qualification};
 use omgui_harness_runtime::{Adapter, DelegationSupport, HarnessSession, SessionConfig, insert_root, publish_state, refuse_sandbox_launch};
 use omgui_rpc::rpc::{self, Framing, Inbound, RpcError, StdioRpc, Writer};
@@ -62,17 +62,16 @@ pub enum Out {
     Answer(Reply),
 }
 
+#[derive(Clone, Copy)]
 pub enum Probe {
-    Version,
     Session,
     Handshake,
 }
 
-pub type Qualify = fn(&Path, &Json) -> Option<Qualification>;
+pub type Qualify = fn(&Path, &Json) -> Qualification;
 pub type Support = fn(&Path, &Json) -> DelegationSupport;
 
 pub trait DelegationHooks: Send + Sync {
-    fn qualify(&self, program: &Path, info: &Json) -> Qualification;
     fn support(&self, program: &Path, info: &Json) -> DelegationSupport;
     fn launch(&self, program: &Path, command: &mut Command, config: &SessionConfig) -> Result<()>;
 }
@@ -85,8 +84,6 @@ pub trait LaunchGuard: Send + Sync + 'static {
     fn rpc_error(&self, _error: &RpcError) {}
     fn closed(&self, _status: Option<std::process::ExitStatus>, _stderr: &str) {}
 }
-
-type ImportSession = fn(&Path, &dyn PatchSink) -> Result<()>;
 
 pub struct Dialect<M: 'static> {
     pub harness: &'static str,
@@ -103,10 +100,7 @@ pub struct Dialect<M: 'static> {
     pub quit: Option<fn() -> Json>,
     pub new_mapper: fn(NodeId, &SessionConfig) -> Result<M>,
     pub resume_mapper: fn(&Dom, &SessionConfig) -> Result<M>,
-    pub import: Option<ImportSession>,
-    pub export: Option<fn(&Dom, &Path) -> Result<()>>,
     pub probe: Probe,
-    pub delegation_access: &'static [AccessLevel],
     pub qualify: Option<Qualify>,
     pub support: Option<Support>,
     pub launch_review: fn(&Path) -> Result<Vec<LaunchReviewFile>>,
@@ -253,11 +247,9 @@ impl<M: Send + 'static> Engine<M> {
 
     pub fn record_qualification(&self, info: &Json) -> (Qualification, Option<DelegationSupport>) {
         let Shared { dialect, executable, hooks, delegation, .. } = &*self.shared;
-        let (qualification, support) = match hooks {
-            Some(hooks) => (Some(hooks.qualify(executable, info)), Some(hooks.support(executable, info))),
-            None => (dialect.qualify.and_then(|f| f(executable, info)), dialect.support.map(|f| f(executable, info))),
-        };
-        let qualification = qualification.unwrap_or_else(|| Qualification::Unavailable("target_access_unsupported".into()));
+        let qualification = dialect.qualify.map(|f| f(executable, info))
+            .unwrap_or_else(|| Qualification::Unavailable("target_access_unsupported".into()));
+        let support = hooks.map(|hooks| hooks.support(executable, info)).or_else(|| dialect.support.map(|f| f(executable, info)));
         *delegation.locked() = Delegation { qualification: Some(qualification.clone()), support: support.clone() };
         (qualification, support)
     }
@@ -397,17 +389,10 @@ impl<M: Send + 'static> EngineAdapter<M> {
             let delegation = self.delegation.locked();
             if let Some(support) = &delegation.support {
                 qualification::admit(support, config, level)?;
-            } else if (self.hooks.is_some() || dialect.qualify.is_some()) && dialect.delegation_access.is_empty() {
-                if let Some(Qualification::Unavailable(reason)) = &delegation.qualification {
-                    return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
-                }
-            } else if !dialect.delegation_access.contains(&level) {
-                drop(delegation);
-                return fail(Errc::Unsupported, match self.delegation_reason() {
-                    Some(reason) if reason.starts_with("target_access_unsupported") => reason,
-                    Some(reason) => format!("target_access_unsupported: {reason}"),
-                    None => "target_access_unsupported".into(),
-                });
+            } else if dialect.qualify.is_none() {
+                return fail(Errc::Unsupported, "target_access_unsupported");
+            } else if let Some(Qualification::Unavailable(reason)) = &delegation.qualification {
+                return fail(Errc::Unsupported, format!("target_access_unsupported: {reason}"));
             }
         }
         let program = config.executable.as_ref().unwrap_or(&self.program);
@@ -472,9 +457,9 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
     async fn availability(&self) -> Availability {
         let found = match self.dialect.probe {
             Probe::Handshake => Availability::ready(omgui_exec::program::which(&self.program), None),
-            Probe::Version | Probe::Session => omgui_rpc::probe::probe(&self.program, &["--version"]).await,
+            Probe::Session => omgui_rpc::probe::probe(&self.program, &["--version"]).await,
         };
-        if !found.is_ready() || matches!(self.dialect.probe, Probe::Version) {
+        if !found.is_ready() {
             return found;
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -507,17 +492,17 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
 
     fn delegation_access(&self) -> &'static [AccessLevel] {
         self.delegation.locked().qualification.as_ref().and_then(Qualification::available)
-            .map_or(self.dialect.delegation_access, |profile| profile.target)
+            .map_or(&[], |profile| profile.target)
     }
 
     fn can_be_delegation_target(&self) -> bool {
         let delegation = self.delegation.locked();
-        if let Some(support) = &delegation.support {
-            return self.interop_restriction().is_none() && !support.allowed(true).is_empty();
+        match (&delegation.support, &delegation.qualification) {
+            (Some(support), _) => self.interop_restriction().is_none() && !support.allowed(true).is_empty(),
+            _ if self.probes_support() => true,
+            (_, Some(q)) => self.interop_restriction().is_none() && q.available().is_some_and(|p| !p.target.is_empty()),
+            _ => self.dialect.qualify.is_some(),
         }
-        let pending = self.dialect.qualify.is_some() && self.dialect.delegation_access.is_empty() && delegation.qualification.is_none();
-        drop(delegation);
-        self.probes_support() || pending || (self.interop_restriction().is_none() && !self.delegation_access().is_empty())
     }
 
     fn delegation_support(&self) -> DelegationSupport {
@@ -535,7 +520,7 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
             (Some(support), _) => support.reason(),
             _ if self.probes_support() => None,
             (_, Some(qualification)) => qualification.unavailable().map(str::to_owned),
-            _ if self.dialect.qualify.is_some() && self.dialect.delegation_access.is_empty() => {
+            _ if self.dialect.qualify.is_some() => {
                 qualification::qualify(self.dialect.harness, None, "").unavailable().map(str::to_owned)
             }
             _ => None,
@@ -556,13 +541,5 @@ impl<M: Send + 'static> Adapter for EngineAdapter<M> {
 
     async fn fork(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
         self.session(config, Start::Fork(dom), sink).await
-    }
-
-    fn import(&self, native: &Path, sink: &dyn PatchSink) -> Result<()> {
-        self.dialect.import.ok_or_else(|| unsupported(self.harness(), "import"))?(native, sink)
-    }
-
-    fn export(&self, dom: &Dom, out: &Path) -> Result<()> {
-        self.dialect.export.ok_or_else(|| unsupported(self.harness(), "export"))?(dom, out)
     }
 }

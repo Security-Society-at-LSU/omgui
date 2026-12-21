@@ -45,8 +45,8 @@ impl<F: Framing> Wire<F> {
 
     async fn dispatch_with_gate(&self, line: &[u8], gate: Option<CallGate>) -> oneshot::Receiver<()> {
         let (_settled, done) = oneshot::channel();
-        let inbound: Arc<dyn Inbound> = Arc::new(WireCall { gate: Mutex::new(gate), _settled });
-        self.core.dispatch(line, &inbound).await;
+        let inbound = Arc::new(WireCall { gate: Mutex::new(gate), _settled });
+        self.core.dispatch(line, &inbound, Core::CLASSIFY).await;
         done
     }
 

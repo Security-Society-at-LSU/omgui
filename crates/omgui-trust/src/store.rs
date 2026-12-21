@@ -1,3 +1,4 @@
+use omgui_util_api::ensure;
 use crate::{GrantId, GrantSpec, IssuedGrant, IssuedRecord, NodeIdentity, PublicKey, ReceivedGrant, Scope};
 use crate::token::{Chain, attenuate, mint};
 use omgui_util_api::LockExt;
@@ -86,18 +87,14 @@ impl GrantStore {
 
     fn mint_root(issuer: &NodeIdentity, id: &GrantId, holder: PublicKey, spec: &GrantSpec, now_ms: i64) -> Result<IssuedGrant> {
         spec.scopes.iter().try_for_each(Scope::validate)?;
-        if spec.until_ms.is_some_and(|until| until <= now_ms) {
-            return crate::denied(format!("grant {id} has ended"));
-        }
+        ensure!(spec.until_ms.is_none_or(|until| until > now_ms), Errc::PermissionDenied, "grant {id} has ended");
         let expires_ms = now_ms.saturating_add(spec.ttl_ms).min(spec.until_ms.unwrap_or(i64::MAX));
         let token = mint(issuer, id, &holder, &spec.scopes, expires_ms, spec.reshare)?;
         Ok(IssuedGrant { id: id.clone(), holder, token, expires_ms })
     }
 
     pub fn issue(&self, issuer: &NodeIdentity, holder: PublicKey, spec: GrantSpec, now_ms: i64) -> Result<IssuedGrant> {
-        if spec.scopes.is_empty() {
-            return fail(Errc::InvalidArgument, "a grant needs at least one scope");
-        }
+        ensure!(!spec.scopes.is_empty(), Errc::InvalidArgument, "a grant needs at least one scope");
         check_ttl(spec.ttl_ms)?;
         let issued = Self::mint_root(issuer, &GrantId(omgui_id::random_hex(16)), holder, &spec, now_ms)?;
         self.insert_issued(issued, &Definition::Root(spec), None, now_ms)
@@ -135,16 +132,10 @@ impl GrantStore {
 
     fn attenuate_from(&self, holder: &NodeIdentity, parent: &GrantId, id: GrantId, new_holder: PublicKey, narrowing: &Narrowing, now_ms: i64) -> Result<IssuedGrant> {
         let Some(received) = self.received(parent)? else { return unknown(parent) };
-        if !received.reshare {
-            return crate::denied(format!("grant {parent} may not be re-shared"));
-        }
-        if received.expires_ms <= now_ms {
-            return fail(Errc::Busy, format!("the grant {parent} this one was re-shared from has no current token"));
-        }
+        ensure!(received.reshare, Errc::PermissionDenied, "grant {parent} may not be re-shared");
+        ensure!(received.expires_ms > now_ms, Errc::Busy, "the grant {parent} this one was re-shared from has no current token");
         let chain = Chain::parse(&received.token, &received.root)?;
-        if chain.last().holder != holder.public_key() {
-            return crate::denied(format!("the requester doesn't hold grant {parent}"));
-        }
+        ensure!(chain.last().holder == holder.public_key(), Errc::PermissionDenied, "the requester doesn't hold grant {parent}");
         let expires_ms = now_ms.saturating_add(narrowing.ttl_ms).min(chain.expires_ms());
         let token = attenuate(&chain, holder, &id, &new_holder, narrowing.scopes.as_deref(), expires_ms, narrowing.reshare)?;
         Ok(IssuedGrant { id, holder: new_holder, token, expires_ms })
@@ -187,17 +178,12 @@ impl GrantStore {
     fn receive_checked(&self, own: &PublicKey, root: &PublicKey, token: &[u8], expected: Option<&ReceivedGrant>) -> Result<ReceivedGrant> {
         let chain = Chain::parse(token, root)?;
         let last = chain.last();
-        if last.holder != *own {
-            return crate::denied(format!("the requester doesn't hold grant {}", last.grant));
-        }
+        ensure!(last.holder == *own, Errc::PermissionDenied, "the requester doesn't hold grant {}", last.grant);
         let (expires_ms, reshare) = (chain.expires_ms(), last.reshare);
         if let Some(old) = expected {
-            if old.id != last.grant {
-                return fail(Errc::Protocol, "renewal returned a different grant");
-            }
-            if expires_ms <= old.expires_ms || last.issuer != old.issuer {
-                return fail(Errc::Protocol, "renewal did not extend the original grant");
-            }
+            ensure!(old.id == last.grant, Errc::Protocol, "renewal returned a different grant");
+            ensure!(expires_ms > old.expires_ms && last.issuer == old.issuer, Errc::Protocol,
+                "renewal did not extend the original grant");
         }
         let received = ReceivedGrant { id: last.grant.clone(), issuer: last.issuer, root: *root, token: token.to_vec(), expires_ms, reshare, refused_ms: None };
         self.execute(

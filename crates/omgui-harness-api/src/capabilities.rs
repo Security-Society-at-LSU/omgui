@@ -57,13 +57,7 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    pub const fn builder() -> CapsBuilder {
-        CapsBuilder(Capabilities {
-            schema_version: 0, features: Vec::new(), model_switch: ModelSwitch::Never, decisions: Vec::new(),
-            context_delivery: Vec::new(), host_tools: false, mcp_servers: false, sandbox_only: false,
-            queue_mid_turn: false, effort: false, import: false, export: false,
-        })
-    }
+    pub fn builder() -> CapsBuilder { CapsBuilder(Self::default()) }
 
     pub fn has(&self, feature: Feature) -> bool { self.features.contains(&feature) }
 }

@@ -136,14 +136,10 @@ pub struct LaunchReviewFile {
     pub content: String,
 }
 
-impl LaunchReviewFile {
-    pub fn same(&self, other: &Self) -> bool {
-        self.level == other.level && self.path.file_name() == other.path.file_name() && self.content == other.content
-    }
-}
-
 pub fn same_launch_review(a: &[LaunchReviewFile], b: &[LaunchReviewFile]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
+        a.level == b.level && a.path.file_name() == b.path.file_name() && a.content == b.content
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,11 +150,9 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn image_mime(&self) -> Option<&str> {
-        self.mime.as_deref().filter(|m| is_inline_image(m))
+        self.mime.as_deref().filter(|&mime| mime.starts_with("image/") && mime != "image/svg+xml")
     }
 }
-
-pub fn is_inline_image(mime: &str) -> bool { mime.starts_with("image/") && mime != "image/svg+xml" }
 
 pub fn mention(path: &str) -> String {
     if path.contains(|c: char| c.is_whitespace() || c == '@') { format!("@\"{path}\"") } else { format!("@{path}") }

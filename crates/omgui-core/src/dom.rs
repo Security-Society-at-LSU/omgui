@@ -1,3 +1,4 @@
+use omgui_util_api::ensure;
 use crate::schema;
 use omgui_core_api::{DOCUMENT, Dom, Draft, ElementKind, Node, NodeId, Op, Patch, Value, JobKind, JobStatus, attr, schema::TEXT};
 use omgui_util_api::error::{Errc, Result, err, fail};
@@ -28,22 +29,17 @@ impl DomEdit for Dom {
                 roots += 1;
                 dom.root = Some(id);
             }
-            if dom.nodes.insert(id, node).is_some() {
-                return corrupt(format!("node {id} appears twice"));
-            }
+            ensure!(dom.nodes.insert(id, node).is_none(), Errc::Corrupt, "node {id} appears twice");
         }
-        if !dom.is_empty() && roots != 1 {
-            return corrupt(format!("expected one root, found {roots}"));
-        }
+        ensure!(dom.is_empty() || roots == 1, Errc::Corrupt, "expected one root, found {roots}");
         let mut seen = HashSet::with_capacity(dom.len());
         seen.extend(dom.root);
         let mut stack: Vec<_> = dom.root.into_iter().collect();
         while let Some(parent) = stack.pop() {
             let node = &dom.nodes[&parent];
             for child in node.children.iter().rev() {
-                if dom.get(*child).is_none_or(|n| n.parent != parent) || !seen.insert(*child) {
-                    return corrupt(format!("node {parent} lists child {child}, which is missing, listed twice or names another parent"));
-                }
+                ensure!(dom.get(*child).is_some_and(|n| n.parent == parent) && seen.insert(*child), Errc::Corrupt,
+                    "node {parent} lists child {child}, which is missing, listed twice or names another parent");
                 stack.push(*child);
             }
             update_activity(activity_of(node, dom.root), Change::Restore, &mut dom);
@@ -51,9 +47,7 @@ impl DomEdit for Dom {
         if seen.len() != dom.len() && let Some(lost) = dom.nodes.keys().find(|id| !seen.contains(id)) {
             return corrupt(format!("node {lost} can't be reached from the root"));
         }
-        if next_id <= max {
-            return corrupt(format!("next id {next_id} isn't above node {max}"));
-        }
+        ensure!(next_id > max, Errc::Corrupt, "next id {next_id} isn't above node {max}");
         dom.last_id = next_id.0 - 1;
         Ok(dom)
     }
@@ -131,19 +125,13 @@ impl DomEdit for Dom {
     }
 
     fn check(&self, patch: &Patch) -> Result<()> {
-        if patch.seq != self.seq + 1 {
-            return fail(Errc::Conflict, format!("patch seq {} applied to a DOM that expects {}", patch.seq, self.seq + 1));
-        }
+        ensure!(patch.seq == self.seq + 1, Errc::Conflict, "patch seq {} applied to a DOM that expects {}", patch.seq, self.seq + 1);
         let id = patch.node;
         match &patch.op {
             Op::Insert { parent, index, kind, attrs, .. } => {
-                if id.0 <= self.last_id {
-                    return fail(Errc::Conflict, format!("node id {id} was used before, the next free id is {}", self.next_id()));
-                }
+                ensure!(id.0 > self.last_id, Errc::Conflict, "node id {id} was used before, the next free id is {}", self.next_id());
                 let parent_kind = if *parent == DOCUMENT {
-                    if self.root.is_some() {
-                        return fail(Errc::AlreadyExists, "the document already has a root");
-                    }
+                    ensure!(self.root.is_none(), Errc::AlreadyExists, "the document already has a root");
                     None
                 } else {
                     let p = require_node(self, *parent)?;

@@ -72,6 +72,13 @@ pub fn fail<T>(code: Errc, message: impl Into<String>) -> Result<T> {
     Err(err(code, message))
 }
 
+#[macro_export]
+macro_rules! ensure {
+    ($condition:expr, $code:expr, $($msg:tt)+) => {
+        if !$condition { return $crate::error::fail($code, format!($($msg)+)); }
+    };
+}
+
 pub trait Context<T> {
     fn context(self, what: impl fmt::Display) -> Result<T>;
     fn with_context<D: fmt::Display>(self, what: impl FnOnce() -> D) -> Result<T>;

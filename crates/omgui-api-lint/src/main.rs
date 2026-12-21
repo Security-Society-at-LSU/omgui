@@ -49,41 +49,6 @@ impl Dependency {
     }
 }
 
-struct Problems {
-    root: PathBuf,
-    messages: BTreeSet<(PathBuf, usize, String)>,
-}
-
-impl Problems {
-    fn report(&mut self, path: &Path, line: usize, message: impl Into<String>) {
-        let path = path.strip_prefix(&self.root).unwrap_or(path);
-        self.messages.insert((path.to_owned(), line, message.into()));
-    }
-}
-
-fn check_dev_edges(edges: BTreeMap<String, &Path>, problems: &mut Problems) -> std::io::Result<()> {
-    let path = problems.root.join("crates/omgui-api-lint/dev-edges.txt");
-    let mut exceptions = BTreeSet::new();
-    let raw = std::fs::read_to_string(&path)?;
-    for (index, line) in raw.lines().enumerate() {
-        let Some((edge, reason)) = line.split_once(" # ") else {
-            problems.report(&path, index + 1, "dev-edge requires a reason after ` # `");
-            continue;
-        };
-        if reason.trim().is_empty() || exceptions.last().is_some_and(|prev: &&str| edge <= *prev) {
-            problems.report(&path, index + 1, "dev-edges must be sorted, unique and justified");
-        }
-        if !edges.contains_key(edge) {
-            problems.report(&path, index + 1, format!("stale dev-edge: remove {edge}"));
-        }
-        exceptions.insert(edge);
-    }
-    for (edge, manifest) in edges.into_iter().filter(|(edge, _)| !exceptions.contains(edge.as_str())) {
-        problems.report(manifest, 1, format!("forbidden dev-edge: {edge}"));
-    }
-    Ok(())
-}
-
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let output = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -92,29 +57,33 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
         return Ok(ExitCode::FAILURE);
     }
-    let workspace: Workspace = serde_json::from_slice(&output.stdout)?;
-    let mut problems = Problems { root: workspace.workspace_root, messages: BTreeSet::new() };
-    let members: BTreeMap<_, _> = workspace.packages.iter().map(|pkg| (pkg.name.as_str(), layer(&pkg.name))).collect();
+    let Workspace { workspace_root: root, packages } = serde_json::from_slice(&output.stdout)?;
+    let mut messages = BTreeSet::new();
+    let mut report = |path: &Path, line: usize, message: String| {
+        messages.insert((path.strip_prefix(&root).unwrap_or(path).to_owned(), line, message));
+    };
+    let members: BTreeMap<_, _> = packages.iter().map(|pkg| (pkg.name.as_str(), layer(&pkg.name))).collect();
     let mut edges = BTreeMap::new();
     let mut dev_edges = BTreeMap::new();
     let mut consumers = BTreeMap::<_, BTreeSet<_>>::new();
-    for pkg in &workspace.packages {
+    for pkg in &packages {
         let from = pkg.name.as_str();
-        let manifest = pkg.manifest_path.as_path();
+        let manifest = pkg.manifest_path.strip_prefix(&root)?;
         let source = members[from];
-        let binding = manifest.strip_prefix(&problems.root)?.starts_with("desktop/addon/bindings") || from.starts_with("omgui-node-");
-        if source == Unknown || binding && !matches!(source, Binding(_)) {
-            problems.report(manifest, 1, format!("unclassified workspace package: {from}"));
-        }
+        let binding = manifest.starts_with("desktop/addon/bindings") || from.starts_with("omgui-node-");
         if source == Contract {
-            declarations::check(pkg, &mut problems);
+            declarations::check(pkg, &mut report);
+        }
+        let mut reject = |msg| report(manifest, 1, msg);
+        if source == Unknown || binding && !matches!(source, Binding(_)) {
+            reject(format!("unclassified workspace package: {from}"));
         }
         for dep in &pkg.dependencies {
             let to = dep.name.as_str();
             let target = members.get(to).copied();
             if source == Contract && !dep.allowed_in_api(from, target) {
                 let kind = dep.kind.as_deref().unwrap_or("normal");
-                problems.report(manifest, 1, format!("{from}: forbidden {kind} dependency {to}"));
+                reject(format!("{from}: forbidden {kind} dependency {to}"));
             }
             let Some(target) = target else { continue };
             if from == to || target == Contract { continue; }
@@ -128,51 +97,72 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 edges.insert((from, to), manifest);
             }
             match (dev, rule(source, target)) {
-                (true, Rule::Private) => problems.report(manifest, 1, format!("forbidden private dev-edge: {from} -> {to}")),
+                (true, Rule::Private) => reject(format!("forbidden private dev-edge: {from} -> {to}")),
                 (_, Rule::Allowed) if !dev || target != Root => {}
                 (true, _) => {
                     dev_edges.insert(format!("{from} -> {to}"), manifest);
                 }
-                (false, _) => problems.report(manifest, 1, format!("forbidden boundary edge: {from} -> {to}")),
+                (false, _) => reject(format!("forbidden boundary edge: {from} -> {to}")),
             }
         }
     }
-    for pkg in &workspace.packages {
+    for pkg in &packages {
         let name = pkg.name.as_str();
         if members[name] == Primitive && consumers.get(name).is_none_or(|owners| owners.len() < 2) {
-            problems.report(&pkg.manifest_path, 1, format!("{name}: primitive needs normal consumers in at least two domains"));
+            report(&pkg.manifest_path, 1, format!("{name}: primitive needs normal consumers in at least two domains"));
         }
     }
-    check_dev_edges(dev_edges, &mut problems)?;
-    let path = problems.root.join("crates/omgui-api-lint/implementation-edges.txt");
+    let lint = root.join("crates/omgui-api-lint");
+    let path = lint.join("dev-edges.txt");
+    let mut exceptions = BTreeSet::new();
+    let raw = std::fs::read_to_string(&path)?;
+    for (index, line) in raw.lines().enumerate() {
+        let mut reject = |msg| report(&path, index + 1, msg);
+        let Some((edge, reason)) = line.split_once(" # ") else {
+            reject("dev-edge requires a reason after ` # `".into());
+            continue;
+        };
+        if reason.trim().is_empty() || exceptions.last().is_some_and(|prev: &&str| edge <= *prev) {
+            reject("dev-edges must be sorted, unique and justified".into());
+        }
+        if !dev_edges.contains_key(edge) {
+            reject(format!("stale dev-edge: remove {edge}"));
+        }
+        exceptions.insert(edge);
+    }
+    for (edge, manifest) in dev_edges.into_iter().filter(|(edge, _)| !exceptions.contains(edge.as_str())) {
+        report(manifest, 1, format!("forbidden dev-edge: {edge}"));
+    }
+    let path = lint.join("implementation-edges.txt");
     let mut allowed = BTreeSet::new();
-    let mut previous: Option<&str> = None;
+    let mut previous = None;
     let raw = std::fs::read_to_string(&path)?;
     for (index, entry) in raw.lines().map(str::trim).enumerate().filter(|(_, entry)| !entry.is_empty()) {
+        let mut reject = |msg| report(&path, index + 1, msg);
         let Some(edge @ (from, to)) = entry.split_once(" -> ") else {
-            problems.report(&path, index + 1, format!("invalid implementation edge entry: {entry}"));
+            reject(format!("invalid implementation edge entry: {entry}"));
             continue;
         };
         if rule(layer(from), layer(to)) != Rule::Allowed {
-            problems.report(&path, index + 1, format!("forbidden boundary edge: {entry}"));
+            reject(format!("forbidden boundary edge: {entry}"));
         }
         if previous.replace(entry).is_some_and(|prev| entry <= prev) {
-            problems.report(&path, index + 1, format!("implementation edges must be strictly sorted and unique: {entry}"));
+            reject(format!("implementation edges must be strictly sorted and unique: {entry}"));
         }
         if !edges.contains_key(&edge) {
-            problems.report(&path, 1, format!("stale implementation edge: remove {entry}"));
+            report(&path, 1, format!("stale implementation edge: remove {entry}"));
         }
         allowed.insert(edge);
     }
     println!("Implementation edges: {} (allowed: {})", edges.len(), allowed.len());
     for (edge @ (from, to), manifest) in edges {
         if !allowed.contains(&edge) {
-            problems.report(manifest, 1, format!("unexpected implementation edge: {from} -> {to}"));
+            report(manifest, 1, format!("unexpected implementation edge: {from} -> {to}"));
         }
         println!("{from} -> {to}");
     }
-    let status = if problems.messages.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
-    for (path, line, message) in problems.messages {
+    let status = if messages.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    for (path, line, message) in messages {
         eprintln!("{}:{line}: {message}", path.display());
     }
     Ok(status)

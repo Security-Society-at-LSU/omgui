@@ -7,46 +7,20 @@ pub struct Handle(pub u64);
 pub const ROOT: Handle = Handle(1);
 pub const BODY: Handle = Handle(3);
 
-const KNOWN_TAGS: [&str; 26] = [
-    "session", "meta", "body", "queues", "todo", "item", "jobs", "job", "directors", "director", "con", "var", "compaction",
-    "turn", "user", "assistant", "developer", "notice", "steering", "prompts", "prompt", "subagent", "input", "result", "diag", "usage",
-];
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(from = "String")]
-pub struct Tag {
-    pub name: String,
-    pub custom: bool,
-}
-
-impl From<String> for Tag {
-    fn from(wire: String) -> Self {
-        match wire.strip_prefix("tool:") {
-            Some(name) => Tag { name: name.to_owned(), custom: true },
-            None => Tag { custom: !KNOWN_TAGS.contains(&wire.as_str()), name: wire },
-        }
-    }
-}
-
-impl Tag {
-    pub fn is(&self, name: &str) -> bool {
-        !self.custom && self.name == name
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(from = "String")]
 pub struct Prop(pub String);
 
 impl From<String> for Prop {
-    fn from(wire: String) -> Self {
-        Prop(wire.strip_prefix("custom:").map(str::to_owned).unwrap_or(wire))
+    fn from(mut wire: String) -> Self {
+        if wire.starts_with("custom:") { wire.drain(.."custom:".len()); }
+        Prop(wire)
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub struct NodeSpec {
-    pub tag: Tag,
+    pub tag: String,
     #[serde(default)]
     pub props: Vec<(Prop, Json)>,
     #[serde(default)]
@@ -61,7 +35,7 @@ pub struct Code<const C: usize>;
 impl<'de, const C: usize> Deserialize<'de> for Code<C> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let code = String::deserialize(d)?;
-        if code == ["ins", "rm", "set", "mv"][C] { Ok(Code) } else { Err(serde::de::Error::custom(format!("not `{code}`"))) }
+        if code == ["ins", "rm", "set", "mv"][C] { Ok(Code) } else { Err(serde::de::Error::custom("unexpected patch operation")) }
     }
 }
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 pub fn operation_error(operation: &str, error: impl Display) -> Error {
     Error::from_reason(format!("{operation}: {error}"))
@@ -95,11 +95,6 @@ pub async fn existing(data_dir: String) -> Result<Option<Lease>> {
     Lease::read(data_dir, false).await
 }
 
-async fn write(data_dir: String) -> Result<(PathBuf, OwnedRwLockWriteGuard<Option<State>>)> {
-    let (path, slot) = workspace(data_dir, true).await?.ok_or_else(closed)?;
-    Ok((path, slot.write_owned().await))
-}
-
 fn closed() -> Error {
     Error::from_reason("The desktop workspace has shut down")
 }
@@ -108,13 +103,15 @@ pub async fn exclusive<T, F: Future<Output = Result<T>>>(
     data_dir: String,
     run: impl FnOnce(PathBuf, &State) -> F,
 ) -> Result<T> {
-    let (path, state) = write(data_dir).await?;
+    let (path, slot) = workspace(data_dir, true).await?.ok_or_else(closed)?;
+    let state = slot.write().await;
     run(path, state.as_ref().ok_or_else(closed)?).await
 }
 
 #[napi]
 pub async fn shutdown(data_dir: String) -> Result<()> {
-    let (_, mut state) = write(data_dir).await?;
+    let (_, slot) = workspace(data_dir, true).await?.ok_or_else(closed)?;
+    let mut state = slot.write().await;
     let Some(State(resources)) = state.take() else { return Ok(()) };
     for resource in resources.into_inner().unwrap_or_else(PoisonError::into_inner).into_values() {
         resource.shutdown().await?;

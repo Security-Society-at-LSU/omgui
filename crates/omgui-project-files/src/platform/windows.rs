@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind::{InvalidData, InvalidInput, NotFound}};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -26,7 +26,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 
-use crate::{EntryKind, Listing, valid_path};
+use super::require;
+use crate::{EntryKind, Listing, valid_path, valid_segment};
 
 const LIST_DIR: u32 = FILE_TRAVERSE | FILE_LIST_DIRECTORY;
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
@@ -38,13 +39,11 @@ impl Root {
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut components = path.components();
         let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) = (components.next(), components.next())
-            else { return invalid() };
-        let (Prefix::Disk(disk) | Prefix::VerbatimDisk(disk)) = prefix.kind() else { return invalid() };
+            else { return Err(InvalidInput.into()) };
+        let (Prefix::Disk(disk) | Prefix::VerbatimDisk(disk)) = prefix.kind() else { return Err(InvalidInput.into()) };
         let drive = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
         let handle = unsafe {
-            if !matches!(GetDriveTypeW(drive.as_ptr()), DRIVE_FIXED | DRIVE_REMOVABLE) {
-                return invalid();
-            }
+            require(matches!(GetDriveTypeW(drive.as_ptr()), DRIVE_FIXED | DRIVE_REMOVABLE), InvalidInput)?;
             CreateFileW(drive.as_ptr(), LIST_DIR | FILE_READ_ATTRIBUTES,
                 SHARE, null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, null_mut())
         };
@@ -55,7 +54,7 @@ impl Root {
         let mut parents = vec![check_kind(volume, true)?];
         let mut components = components.peekable();
         while let Some(component) = components.next() {
-            let Component::Normal(name) = component else { return invalid() };
+            let Component::Normal(name) = component else { return Err(InvalidInput.into()) };
             let access = if components.peek().is_none() { LIST_DIR } else { FILE_TRAVERSE };
             parents.push(open_child(parents.last().unwrap(), name, access)?);
         }
@@ -63,9 +62,7 @@ impl Root {
     }
 
     pub fn open_relative(&self, segments: &[String], directory: bool) -> io::Result<File> {
-        if !valid_path(segments, !directory) {
-            return invalid();
-        }
+        require(valid_path(segments, !directory), InvalidInput)?;
         let root = self.0.last().unwrap();
         let Some((last, ancestors)) = segments.split_last() else { return root.try_clone() };
         let mut parents = Vec::with_capacity(ancestors.len());
@@ -97,16 +94,14 @@ impl Root {
     pub fn diff_entries(&self, segments: &[String], limit: usize) -> io::Result<Vec<(String, bool, bool)>> {
         let mut entries = Vec::new();
         enumerate(self.open_relative(segments, true)?, |name, directory, redirect| {
-            let name = name.ok_or(io::ErrorKind::InvalidData)?;
+            let name = name.ok_or(InvalidData)?;
             if name == "." || name == ".." {
                 return Ok(true);
             }
             if entries.len() >= limit {
                 return Err(io::Error::other("This project exceeds the diff viewer’s traversal limit."));
             }
-            if !crate::valid_segment(&name) || name.ends_with([' ', '.']) {
-                return invalid();
-            }
+            require(valid_segment(&name) && !name.ends_with([' ', '.']), InvalidInput)?;
             entries.push((name, directory, redirect));
             Ok(true)
         })?;
@@ -114,24 +109,16 @@ impl Root {
     }
 }
 
-fn invalid<T>() -> io::Result<T> {
-    Err(io::ErrorKind::InvalidInput.into())
-}
-
 fn check_kind(file: File, directory: bool) -> io::Result<File> {
-    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-        return invalid();
-    }
+    require(unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK, InvalidInput)?;
     let flags = file.metadata()?.file_attributes();
-    if flags & NOT_ORDINARY != 0 || (flags & FILE_ATTRIBUTE_DIRECTORY != 0) != directory {
-        return invalid();
-    }
+    require(flags & NOT_ORDINARY == 0 && (flags & FILE_ATTRIBUTE_DIRECTORY != 0) == directory, InvalidInput)?;
     Ok(file)
 }
 
 fn open_child(parent: &File, name: &OsStr, access: u32) -> io::Result<File> {
     let mut name: Vec<_> = name.encode_wide().collect();
-    let length = u16::try_from(name.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let length = u16::try_from(name.len() * 2).map_err(|_| InvalidInput)?;
     let name = UNICODE_STRING { Length: length, MaximumLength: length, Buffer: name.as_mut_ptr() };
     let attrs = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -148,12 +135,8 @@ fn open_child(parent: &File, name: &OsStr, access: u32) -> io::Result<File> {
     let mut status = IO_STATUS_BLOCK::default();
     let result = unsafe { NtCreateFile(&mut handle, access, &attrs, &mut status, null(), 0, SHARE,
         FILE_OPEN, options, null(), 0) };
-    if matches!(result, STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) {
-        return Err(io::ErrorKind::NotFound.into());
-    }
-    if result < 0 || handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return invalid();
-    }
+    require(!matches!(result, STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND), NotFound)?;
+    require(result >= 0 && !handle.is_null() && handle != INVALID_HANDLE_VALUE, InvalidInput)?;
     check_kind(unsafe { File::from_raw_handle(handle) }, directory)
 }
 
@@ -171,17 +154,14 @@ fn enumerate(file: File, mut visit: impl FnMut(Option<String>, bool, bool) -> io
         }
         let mut entry = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size) };
         loop {
-            if entry.len() < NAME {
-                return invalid();
-            }
+            require(entry.len() >= NAME, InvalidInput)?;
             let field = |offset| u32::from_ne_bytes(entry[offset..offset + 4].try_into().unwrap());
             let next = field(0) as usize;
             let length = field(NAME_LEN) as usize;
             let attrs = field(ATTRS);
             let limit = if next == 0 { entry.len() } else { next.min(entry.len()) };
-            if !length.is_multiple_of(2) || NAME.checked_add(length).is_none_or(|end| end > limit) {
-                return invalid();
-            }
+            require(length.is_multiple_of(2), InvalidInput)?;
+            require(NAME.checked_add(length).is_some_and(|end| end <= limit), InvalidInput)?;
             let units = entry[NAME..NAME + length].as_chunks::<2>().0.iter().copied().map(u16::from_ne_bytes);
             let name = char::decode_utf16(units).collect::<Result<String, _>>().ok();
             if !visit(name, attrs & FILE_ATTRIBUTE_DIRECTORY != 0, attrs & NOT_ORDINARY != 0)? {
@@ -190,7 +170,7 @@ fn enumerate(file: File, mut visit: impl FnMut(Option<String>, bool, bool) -> io
             if next == 0 {
                 break;
             }
-            entry = entry.get(next..).ok_or(io::ErrorKind::InvalidInput)?;
+            entry = entry.get(next..).ok_or(InvalidInput)?;
         }
     }
 }

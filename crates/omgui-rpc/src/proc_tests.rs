@@ -28,7 +28,7 @@ async fn grouped_processes_do_not_survive_their_desktop() {
         Ok("desktop") => {
             let mut cli = Command::new(&exe);
             cli.args(["--exact", CASE]).env(ROLE, "cli");
-            let _session = spawn_piped(cli).unwrap();
+            let _session = spawn_piped_filtered(cli.into(), |_| true).unwrap();
             sleep(Duration::from_secs(45)).await;
         }
         _ => {
@@ -71,7 +71,7 @@ async fn grouped_child_cleanup_closes_inherited_pipes_after_leader_exit_or_stop(
     for force_stop in [false, true] {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "(printf 'ready\\n'; exec sleep 10) & read -r finish; exit 7"]);
-        let Piped { mut child, mut stdin, stdout, .. } = spawn_piped(cmd).unwrap();
+        let Piped { mut child, mut stdin, stdout, .. } = spawn_piped_filtered(cmd.into(), |_| true).unwrap();
         let mut stdout = BufReader::new(stdout);
         let mut line = String::new();
         let limit = Duration::from_secs(3);

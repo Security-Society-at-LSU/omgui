@@ -2,13 +2,11 @@ use std::io;
 
 use rustix::fs::{AtFlags, Dir, FileType, statat};
 
-use super::Root;
+use super::{Root, require};
 use crate::{EntryKind, Listing, valid_path};
 
 pub(super) fn relative_path(segments: &[String]) -> io::Result<String> {
-    if !valid_path(segments, false) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    require(valid_path(segments, false), io::ErrorKind::InvalidInput)?;
     Ok(if segments.is_empty() { ".".to_owned() } else { segments.join("/") })
 }
 

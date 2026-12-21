@@ -72,8 +72,13 @@ fn replay_reuses_the_turn_and_message_and_resumes_from_snapshot_stream_text() {
     assert_eq!(message.text, "Hel");
 
     let mut resumed = Omp2Mapper::from_dom(&dom);
+    let mut replay = snapshot("Hello");
+    let block = &mut replay["data"]["nodes"][4]["node"];
+    block["tag"] = json!("tool:assistant-content");
+    block["props"][1][0] = json!("custom:text");
+    replay["data"]["streams"][0]["prop"] = json!("custom:text");
     for event in [
-        snapshot("Hello"),
+        replay,
         json!({"kind": "stream@1", "sid": 7, "op": "append", "text": "!"}),
         json!({"kind": "stream@1", "sid": 7, "op": "close"}),
     ] {

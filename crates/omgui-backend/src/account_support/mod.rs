@@ -1,3 +1,4 @@
+use omgui_util_api::ensure;
 use omgui_rpc::platform::{PATH_OPENER, opener_command};
 pub mod cli;
 pub mod configdoc;
@@ -28,9 +29,7 @@ pub struct SystemUrlOpener;
 
 impl UrlOpener for SystemUrlOpener {
     fn open_url(&self, url: &str) -> Result<()> {
-        if !omgui_util_api::text::is_http_url(url) {
-            return fail(Errc::InvalidArgument, format!("refusing to open a non-web URL: {url}"));
-        }
+        ensure!(omgui_util_api::text::is_http_url(url), Errc::InvalidArgument, "refusing to open a non-web URL: {url}");
         let (program, args) = opener_command(url);
         spawn_opener(program, &args)
     }

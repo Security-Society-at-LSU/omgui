@@ -1,3 +1,4 @@
+use omgui_util_api::ensure;
 use crate::NodeKey;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -81,9 +82,7 @@ impl Scope {
 
     pub fn validate(&self) -> Result<()> {
         let (name, actions) = self.resource.permissions();
-        if self.actions.is_empty() {
-            return fail(Errc::InvalidArgument, "a scope needs at least one action");
-        }
+        ensure!(!self.actions.is_empty(), Errc::InvalidArgument, "a scope needs at least one action");
         if let Some(action) = self.actions.iter().find(|a| !actions.contains(a)) {
             return fail(Errc::InvalidArgument, format!("{name} grants don't support `{action}`"));
         }

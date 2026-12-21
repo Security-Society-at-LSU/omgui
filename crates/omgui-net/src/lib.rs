@@ -1,3 +1,4 @@
+use omgui_util_api::ensure;
 mod platform;
 pub use platform::pipe;
 
@@ -38,9 +39,7 @@ async fn write_frame(mut w: MutexGuard<'_, BoxWriter>, frame: &Value) -> Result<
     let mut buf = vec![0; 4];
     serde_json::to_writer(&mut buf, frame)?;
     let len = buf.len() - 4;
-    if len > MAX_FRAME {
-        return fail(Errc::Protocol, format!("control frame too large: {len} bytes"));
-    }
+    ensure!(len <= MAX_FRAME, Errc::Protocol, "control frame too large: {len} bytes");
     buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
     w.write_all(&buf).await?;
     w.flush().await.map_err(Into::into)

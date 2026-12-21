@@ -161,10 +161,8 @@ fn report_account(id: &str, meta: &Value, source: AccountSource, limits: Vec<Lim
             .any(|secret| !secret.is_empty() && name.contains(secret))
     });
     let credential = &meta["credentialId"];
-    let reset_target = match credential.as_str() {
-        Some(key) => (!key.is_empty()).then(|| ResetTarget(format!("{id}/{key}"))),
-        None => credential.as_i64().map(|key| ResetTarget(format!("{id}/{key}"))),
-    };
+    let reset_target = credential.as_str().filter(|key| !key.is_empty()).map(|key| ResetTarget(format!("{id}/{key}")))
+        .or_else(|| credential.as_i64().map(|key| ResetTarget(format!("{id}/{key}"))));
     Account { reset_target, ..Account::identified(source, limits, email, names) }
 }
 
@@ -218,9 +216,8 @@ fn mask_email(email: &str) -> String {
 fn used_fraction(amount: &Value) -> Option<f64> {
     let limit = amount["limit"].as_f64().filter(|n| *n > 0.0)
         .or_else(|| (amount["unit"] == "percent").then_some(100.0));
-    let used = amount["usedFraction"].as_f64().or_else(|| Some(amount["used"].as_f64()? / limit?));
-    let remaining = amount["remainingFraction"].as_f64().filter(|n| (0.0..=1.0).contains(n));
-    used.or_else(|| remaining.map(|n| 1.0 - n))
+    amount["usedFraction"].as_f64().or_else(|| Some(amount["used"].as_f64()? / limit?))
+        .or_else(|| amount["remainingFraction"].as_f64().filter(|n| (0.0..=1.0).contains(n)).map(|n| 1.0 - n))
 }
 
 fn provider_name(id: &str) -> String {
@@ -232,9 +229,9 @@ fn provider_name(id: &str) -> String {
 
 async fn omp(program: &Path, args: &[String], failure: &str) -> Result<String, String> {
     let command = omgui_exec::exec::command(program, args, &[], None);
-    let command = omgui_exec::exec::track_job(command, format!("OMP {} {}", args[0], args[1])).map_err(|_| failure.to_owned())?;
+    let command = omgui_exec::exec::track_job(command, format!("OMP {} {}", args[0], args[1])).map_err(|_| failure)?;
     tokio::time::timeout(Duration::from_secs(30), omgui_exec::exec::run_checked(command))
-        .await.map_err(|_| failure.to_owned())?.map_err(|_| failure.to_owned())
+        .await.ok().and_then(Result::ok).ok_or_else(|| failure.to_owned())
 }
 
 pub async fn fetch_live(program: &Path) -> Result<Usage, String> {

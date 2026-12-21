@@ -28,6 +28,11 @@ mod operations;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use operations::MAX_SEARCH_RESULTS;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn require(valid: bool, error: std::io::ErrorKind) -> std::io::Result<()> {
+    valid.then_some(()).ok_or_else(|| error.into())
+}
+
 pub fn inspect(root: &Path, segments: &[String], read: bool) -> Option<String> {
     valid_path(segments, read).then(|| {
         #[cfg(any(target_os = "linux", windows))]

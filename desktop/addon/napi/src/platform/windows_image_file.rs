@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
 use std::os::windows::prelude::*;
 use std::path::{Component, Path, Prefix};
@@ -24,28 +24,26 @@ pub fn open_for_history(root: &Path, relative: &Path) -> io::Result<File> {
 
 fn open_with_sharing(root: &Path, relative: &Path, sharing: u32) -> io::Result<File> {
     let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let require = |valid: bool| valid.then_some(()).ok_or_else(denied);
     let mut parts = root.components();
     let Some(Component::Prefix(prefix)) = parts.next() else { return Err(denied()) };
     let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return Err(denied()) };
-    if parts.next() != Some(Component::RootDir) || parts.clone().next().is_none() || relative.as_os_str().is_empty() {
-        return Err(denied());
-    }
+    require(parts.next() == Some(Component::RootDir) && parts.clone().next().is_some())?;
+    require(!relative.as_os_str().is_empty())?;
     let mut wide = Vec::new();
     for part in parts.chain(relative.components()) {
         if part == Component::CurDir { continue; }
         let Component::Normal(name) = part else { return Err(denied()) };
         if !wide.is_empty() { wide.push(b'\\' as u16); }
         for unit in name.encode_wide() {
-            if unit < 32 || matches!(unit, 47 | 58 | 92) { return Err(denied()); }
+            require(!matches!(unit, 0..=31 | 47 | 58 | 92))?;
             wide.push(unit);
         }
     }
     let length = u16::try_from(wide.len() * 2).map_err(|_| denied())?;
     let drive_name = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
-    if !matches!(unsafe { GetDriveTypeW(drive_name.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) {
-        return Err(denied());
-    }
-    let volume = OpenOptions::new().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+    require(matches!(unsafe { GetDriveTypeW(drive_name.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK))?;
+    let volume = File::options().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(format!("{}:\\", char::from(drive)))?;
     let name = UNICODE_STRING {Length: length, MaximumLength: length, Buffer: wide.as_mut_ptr()};
     let attributes = OBJECT_ATTRIBUTES {Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -59,10 +57,9 @@ fn open_with_sharing(root: &Path, relative: &Path, sharing: u32) -> io::Result<F
     }
     let file = unsafe { File::from_raw_handle(handle) };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK || unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.nNumberOfLinks != 1 {
-        return Err(denied());
-    }
+    require(unsafe { GetFileType(handle) } == FILE_TYPE_DISK)?;
+    require(unsafe { GetFileInformationByHandle(handle, &mut info) } != 0)?;
+    require(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && info.nNumberOfLinks == 1)?;
     Ok(file)
 }
 

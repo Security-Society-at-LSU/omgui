@@ -1,3 +1,4 @@
+use omgui_util_api::ensure;
 use async_trait::async_trait;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_core_api::{DecisionKind, DecisionStatus, Dom, ElementKind, NodeId, PatchSink, Role, SessionMode, TurnStatus, Value, answer, attr, writer::DomWriter};
@@ -207,9 +208,8 @@ impl HarnessSession for ScriptedSession {
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
-        if !self.adapter.models.iter().any(|model| model.id == selection.model) {
-            return fail(Errc::Protocol, format!("unknown model {}", selection.model));
-        }
+        ensure!(self.adapter.models.iter().any(|model| model.id == selection.model), Errc::Protocol,
+            "unknown model {}", selection.model);
         self.record_setting(attr::MODEL, selection.model)
     }
 

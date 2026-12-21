@@ -1,10 +1,11 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind::{CrossesDevices, InvalidData, InvalidInput, PermissionDenied, Unsupported}};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use rustix::fs::{AtFlags, Dev, FileType, Mode, OFlags, fstat, fstatfs, getpath, open, openat, statat};
 
+use super::{require, unix::relative_path};
 use crate::valid_path;
 
 const NO_LINKS: OFlags = OFlags::NOFOLLOW_ANY.union(OFlags::CLOEXEC);
@@ -17,14 +18,10 @@ pub(crate) struct Root {
 
 impl Root {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        if !path.is_absolute() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        require(path.is_absolute(), InvalidInput)?;
         let fd = open(path, OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS, Mode::empty())?;
         let fs_type = fstatfs(&fd)?.f_fstypename;
-        if fs_type.map(|byte| byte as u8).starts_with(b"devfs\0") {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
+        require(!fs_type.map(|byte| byte as u8).starts_with(b"devfs\0"), Unsupported)?;
         let stat = fstat(&fd)?;
         Ok(Self { fd, id: (stat.st_dev, stat.st_ino) })
     }
@@ -35,19 +32,17 @@ impl Root {
 
     pub(super) fn directory(&self, segments: &[String]) -> io::Result<OwnedFd> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | NO_LINKS;
-        let path = super::unix::relative_path(segments)?;
+        let path = relative_path(segments)?;
         let mut rest = path.as_str();
         let mut parent = None;
         while rest.len() > MAX_LOOKUP_BYTES {
             let end = rest.as_bytes()[..=MAX_LOOKUP_BYTES].iter()
-                .rposition(|&c| c == b'/').ok_or(io::ErrorKind::InvalidInput)?;
+                .rposition(|&c| c == b'/').ok_or(InvalidInput)?;
             parent = Some(openat(parent.as_ref().unwrap_or(&self.fd), &rest[..end], flags, Mode::empty())?);
             rest = &rest[end + 1..];
         }
         let dir = openat(parent.as_ref().unwrap_or(&self.fd), rest, flags, Mode::empty())?;
-        if fstat(&dir)?.st_dev != self.id.0 {
-            return Err(io::ErrorKind::CrossesDevices.into());
-        }
+        require(fstat(&dir)?.st_dev == self.id.0, CrossesDevices)?;
         self.check_inside(&dir, segments.len())?;
         Ok(dir)
     }
@@ -55,26 +50,21 @@ impl Root {
     fn check_inside(&self, dir: &OwnedFd, depth: usize) -> io::Result<()> {
         let up = if depth == 0 { ".".to_owned() } else { vec![".."; depth].join("/") };
         let ancestor = statat(dir, up.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-        ((ancestor.st_dev, ancestor.st_ino) == self.id).then_some(())
-            .ok_or(io::ErrorKind::PermissionDenied.into())
+        require((ancestor.st_dev, ancestor.st_ino) == self.id, PermissionDenied)
     }
 
     pub(crate) fn file(&self, segments: &[String]) -> io::Result<File> {
         let (name, parents) = segments.split_last().filter(|_| valid_path(segments, true))
-            .ok_or(io::ErrorKind::InvalidInput)?;
+            .ok_or(InvalidInput)?;
         let parent = self.directory(parents)?;
         let expected = statat(&parent, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(expected.st_mode) != FileType::RegularFile || expected.st_dev != self.id.0 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        require(FileType::from_raw_mode(expected.st_mode) == FileType::RegularFile, InvalidInput)?;
+        require(expected.st_dev == self.id.0, InvalidInput)?;
         let file = openat(&parent, name.as_str(), OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | NO_LINKS,
             Mode::empty())?;
         let opened = fstat(&file)?;
-        if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
-            || (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino)
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        require(FileType::from_raw_mode(opened.st_mode) == FileType::RegularFile, InvalidData)?;
+        require((opened.st_dev, opened.st_ino) == (expected.st_dev, expected.st_ino), InvalidData)?;
         self.check_inside(&parent, parents.len())?;
         Ok(File::from(file))
     }

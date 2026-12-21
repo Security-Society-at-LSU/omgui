@@ -27,10 +27,6 @@ pub fn confined(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub fn private_temp_dir(prefix: &str) -> io::Result<impl AsRef<Path> + use<>> {
-    tempfile::Builder::new().prefix(prefix).tempdir()
-}
-
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     write_atomic_checked(path, bytes, mode, || Ok(()))
 }

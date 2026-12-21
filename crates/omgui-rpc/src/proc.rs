@@ -1,4 +1,3 @@
-use super::rpc::RpcError;
 use omgui_exec::exec::{StderrTail, retry_busy};
 use std::io;
 use std::process::Stdio;
@@ -34,10 +33,6 @@ pub(crate) fn pipe_stdio(cmd: &mut Command) {
 pub fn spawn(cmd: &mut omgui_workload::Tracked) -> io::Result<Child> {
     pipe_stdio(cmd.command_mut());
     retry_busy(|| cmd.spawn())
-}
-
-pub fn spawn_piped(cmd: Command) -> Result<Piped, RpcError> {
-    spawn_piped_filtered(cmd.into(), |_| true)
 }
 
 pub use crate::platform::process::{RpcChild, spawn_filtered as spawn_piped_filtered};

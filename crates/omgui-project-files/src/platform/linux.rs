@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind::{InvalidData, InvalidInput, Unsupported}};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
@@ -8,28 +8,24 @@ use rustix::fs::{
     open, openat, openat2,
 };
 
+use super::{require, unix::relative_path};
+
 const DIRECTORY: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 
 pub struct Root(OwnedFd);
 
 impl Root {
     pub fn open(path: &Path) -> io::Result<Self> {
-        if !path.is_absolute() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        require(path.is_absolute(), InvalidInput)?;
         let root = openat2(CWD, path, DIRECTORY, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
-        if fstatfs(&root)?.f_type == PROC_SUPER_MAGIC {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
+        require(fstatfs(&root)?.f_type != PROC_SUPER_MAGIC, Unsupported)?;
         Ok(Self(root))
     }
 
     pub fn open_relative(&self, segments: &[String], access: OFlags) -> io::Result<OwnedFd> {
         let allowed = DIRECTORY | OFlags::NONBLOCK | OFlags::RDONLY;
-        if !allowed.contains(access) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let path = super::unix::relative_path(segments)?;
+        require(allowed.contains(access), InvalidInput)?;
+        let path = relative_path(segments)?;
         Ok(openat2(&self.0, path, access | OFlags::CLOEXEC, Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV)?)
     }
@@ -37,19 +33,13 @@ impl Root {
     pub fn file(&self, segments: &[String]) -> io::Result<File> {
         let file = self.open_relative(segments, OFlags::PATH)?;
         let stat = fstat(&file)?;
-        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        require(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile, InvalidInput)?;
         let proc = open("/proc/self/fd", DIRECTORY, Mode::empty())?;
-        if fstatfs(&proc)?.f_type != PROC_SUPER_MAGIC {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
+        require(fstatfs(&proc)?.f_type == PROC_SUPER_MAGIC, Unsupported)?;
         let readable = openat(&proc, file.as_raw_fd().to_string(), OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty())?;
         let reopened = fstat(&readable)?;
-        if (reopened.st_dev, reopened.st_ino) != (stat.st_dev, stat.st_ino) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        require((reopened.st_dev, reopened.st_ino) == (stat.st_dev, stat.st_ino), InvalidData)?;
         Ok(File::from(readable))
     }
 

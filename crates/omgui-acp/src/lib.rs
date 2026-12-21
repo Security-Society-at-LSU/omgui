@@ -47,10 +47,6 @@ pub struct DelegatedAgent {
 }
 
 impl omgui_engine::DelegationHooks for DelegatedAgent {
-    fn qualify(&self, program: &Path, info: &Json) -> qualification::Qualification {
-        qualification::qualify(HARNESS, acp_agent(program), info["version"].as_str().unwrap_or_default())
-    }
-
     fn support(&self, program: &Path, info: &Json) -> DelegationSupport {
         let agent = acp_agent(program);
         let version = info["version"].as_str();
@@ -95,10 +91,7 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
         Ok(mapper)
     },
     resume_mapper,
-    import: None,
-    export: None,
     probe: Probe::Handshake,
-    delegation_access: &[],
     qualify: Some(qualify),
     support: None,
     launch_review: |_| Ok(Vec::new()),
@@ -117,8 +110,8 @@ fn caps(m: Option<&AcpMapper>) -> Capabilities {
     caps
 }
 
-fn qualify(program: &Path, info: &Json) -> Option<qualification::Qualification> {
-    Some(qualification::qualify(HARNESS, acp_agent(program), info["version"].as_str().unwrap_or_default()))
+fn qualify(program: &Path, info: &Json) -> qualification::Qualification {
+    qualification::qualify(HARNESS, acp_agent(program), info["version"].as_str().unwrap_or_default())
 }
 
 pub fn check_launch(config: &SessionConfig, start: &Start<'_>) -> Result<()> {

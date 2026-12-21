@@ -79,10 +79,8 @@ impl DiffProjectRoot {
         omgui_napi::blocking(move || {
             let mut bytes = Vec::new();
             file.take(u64::from(limit) + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > limit as usize {
-                return Err(Error::from_reason("Git metadata is too large to inspect."));
-            }
-            Ok(Some(bytes.into()))
+            (bytes.len() <= limit as usize).then(|| Some(bytes.into()))
+                .ok_or_else(|| Error::from_reason("Git metadata is too large to inspect."))
         }).await
     }
 
@@ -91,14 +89,11 @@ impl DiffProjectRoot {
         let Some(file) = self.confined(|root| root.open_relative(&segments, false))? else { return Ok(0) };
         omgui_napi::blocking(move || {
             let limit = u64::from(remaining);
-            let too_large = || Error::from_reason("This repository exceeds the diff snapshot copy limit.");
-            if file.metadata()?.len() > limit {
-                return Err(too_large());
-            }
+            let checked_size = |size: u64| (size <= limit).then_some(size as u32)
+                .ok_or_else(|| Error::from_reason("This repository exceeds the diff snapshot copy limit."));
+            checked_size(file.metadata()?.len())?;
             let mut output = std::fs::File::create_new(target)?;
-            let copied = io::copy(&mut file.take(limit + 1), &mut output)?;
-            if copied > limit { return Err(too_large()); }
-            Ok(copied as u32)
+            checked_size(io::copy(&mut file.take(limit + 1), &mut output)?)
         }).await
     }
 }
