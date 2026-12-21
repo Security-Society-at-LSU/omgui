@@ -242,7 +242,7 @@ impl Adapter for OpenCodeAdapter {
         match self.probe.state() {
             ProbeState::Unprobed => true,
             ProbeState::Failed(_) => false,
-            ProbeState::Probed { .. } => !self.delegation_support().allowed(true).is_empty(),
+            ProbeState::Probed { .. } => self.delegation_support().supports_any(true),
         }
     }
 

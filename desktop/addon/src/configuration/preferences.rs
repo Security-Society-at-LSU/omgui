@@ -51,7 +51,7 @@ fn harness_support(harness: &Harness, adapter: &dyn Adapter) -> HarnessSetting {
     let target_restriction = adapter.interop_restriction();
     let caller_restriction = adapter.caller_restriction();
     let support = adapter.delegation_support();
-    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || !support.allowed(true).is_empty());
+    let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || support.supports_any(true));
     let inject = caller_restriction.is_none() && (caps.host_tools || caps.mcp_servers);
     let has_unverified = support.0.iter().any(|s| matches!(s, LevelStatus::Unverified { .. }));
     let levels = support.into_levels().map(|(level, status)| match status {
