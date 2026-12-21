@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::Declarations;
-use crate::recipe::{BG, BORDER, BORDER_WIDTH, FIELDS, RecipeField, Value};
+use crate::recipe::{BG, BORDER, BORDER_WIDTH, FIELDS, RecipeField};
 use crate::model::Color;
 use crate::{Interaction, Paint, StyleKey, StyleSpec, StyleState, TokenSet, hex_string};
 
@@ -50,15 +50,7 @@ fn recipe_key(key: StyleKey, state: StyleState, field: &str) -> String {
 }
 
 fn fields(set: &TokenSet, spec: StyleSpec) -> impl Iterator<Item = (RecipeField, String)> {
-    FIELDS.into_iter().filter_map(move |field @ (_, get)| {
-        let value = match get(&spec)? {
-            Value::Paint(p) => hex_string(set.paint(p)),
-            Value::Radius(r) => set.radius(r).to_string(),
-            Value::Padding(n) => (n * set.space_scale).to_string(),
-            Value::Pixels(n) => n.to_string(),
-        };
-        Some((field, value))
-    })
+    FIELDS.into_iter().filter_map(move |field @ (_, get)| Some((field, get(&spec)?.display(set, |n| n.to_string()))))
 }
 
 pub(super) fn resolve(set: &TokenSet, declared: &Declarations<'_>, mut add: impl FnMut(String, String, Option<&str>)) -> Recipes {

@@ -153,7 +153,7 @@ impl StyleSpec {
             shadow_blur: self.shadow_blur.or(base.shadow_blur),
             padding_x: self.padding_x.or(base.padding_x),
             padding_y: self.padding_y.or(base.padding_y),
-            cut: self.cut.over(base.cut),
+            cut: self.cut.zip(base.cut, Option::or),
             rail_color: self.rail_color.or(base.rail_color),
             rail_width: self.rail_width.or(base.rail_width),
             rail_gap: self.rail_gap.or(base.rail_gap),
@@ -277,24 +277,20 @@ impl TokenSet {
             Some(slot(key.fallback()?, state))
         })
         .flat_map(|(key, state, entry)| {
-            let selected = state.selected.then_some(Selected);
-            let states = if state.disabled {
-                [Some(Disabled), selected, None, None, None, Some(Base)]
-            } else {
-                let pressed = state.pressed && entry.is_some_and(|e| e.0[Pressed as usize].is_some());
-                let hovered = state.hovered || (state.pressed && !pressed);
-                [
-                    state.focused.then_some(Focused),
-                    pressed.then_some(Pressed),
-                    (state.selected && hovered).then_some(SelectedHover),
-                    selected,
-                    hovered.then_some(Hover),
-                    Some(Base),
-                ]
-            };
-            states.into_iter().flatten().filter_map(move |s| Some((key, s, entry?.0[s as usize].as_ref()?)))
+            let pressed = !state.disabled && state.pressed && entry.is_some_and(|e| e.0[Pressed as usize].is_some());
+            let hovered = !state.disabled && (state.hovered || (state.pressed && !pressed));
+            [
+                state.disabled.then_some(Disabled).or(state.focused.then_some(Focused)),
+                pressed.then_some(Pressed),
+                (state.selected && hovered).then_some(SelectedHover),
+                state.selected.then_some(Selected),
+                hovered.then_some(Hover),
+                Some(Base),
+            ].into_iter().flatten().filter_map(move |s| Some((key, s, entry?.0[s as usize].as_ref()?)))
         });
-        let spec = slots.clone().fold(StyleSpec::default(), |stronger, (_, _, weaker)| stronger.over(weaker));
+        let mut layers = slots.clone().map(|(_, _, spec)| spec);
+        let first = layers.next().copied().unwrap_or_default();
+        let spec = layers.fold(first, StyleSpec::over);
         let origin = move |(_, get): RecipeField| slots.clone().find_map(|(key, state, spec)| get(spec).map(|_| (key, state)));
         (spec, origin)
     }
@@ -332,7 +328,7 @@ impl TokenSet {
             shadow,
             padding_x: s.padding_x.map(|x| x * self.space_scale),
             padding_y: s.padding_y.map(|y| y * self.space_scale),
-            cut: s.cut.map(|size| size.unwrap_or_default()),
+            cut: s.cut.zip(Corners::default(), Option::unwrap_or),
             rail: s.rail_color.filter(|_| s.rail_width != Some(0.0)).map(|p| Rail {
                 color: self.paint(p),
                 width: s.rail_width.unwrap_or_default(),
@@ -390,15 +386,17 @@ impl TokenSet {
         let (key, state, field) = self.style_path(path)?;
         let number = v.finite_number();
         let size = number.filter(|n| *n >= 0.0);
-        let mut spec = self.styles.get(&key)?.0[state as usize].unwrap_or_default();
+        let paint = self.to_paint(v);
+        let slot = &mut self.styles.get_mut(&key)?.0[state as usize];
+        let mut spec = slot.unwrap_or_default();
         let cut = matches!((key.component, key.part), ("button", "new_session") | ("tile", "tab"));
         let rail = (key.component, key.part) == ("sidebar", "list");
         if rail && (state != StyleState::Base || !field.starts_with("rail.")) { return None; }
         match field {
-            "bg" => spec.bg = Some(self.to_paint(v)?),
-            "fg" => spec.fg = Some(self.to_paint(v)?),
-            "border" => spec.border = Some(self.to_paint(v)?),
-            "shadow" => spec.shadow = Some(self.to_paint(v)?),
+            "bg" => spec.bg = Some(paint?),
+            "fg" => spec.fg = Some(paint?),
+            "border" => spec.border = Some(paint?),
+            "shadow" => spec.shadow = Some(paint?),
             "radius" => spec.radius = Some(match v { TokenValue::Ref(r) => RadiusRole::parse(r)?, _ => return None }),
             "border_width" | "border.width" => spec.border_width = Some(size?),
             "shadow_x" => spec.shadow_x = Some(number?),
@@ -414,12 +412,12 @@ impl TokenSet {
             "cut.top_right" if cut => spec.cut.top_right = Some(size?),
             "cut.bottom_left" if cut => spec.cut.bottom_left = Some(size?),
             "cut.bottom_right" if cut => spec.cut.bottom_right = Some(size?),
-            "rail.color" if rail => spec.rail_color = Some(self.to_paint(v)?),
+            "rail.color" if rail => spec.rail_color = Some(paint?),
             "rail.width" if rail => spec.rail_width = Some(size?),
             "rail.gap" if rail => spec.rail_gap = Some(size?),
             _ => return None,
         }
-        self.styles.get_mut(&key)?.0[state as usize] = Some(spec);
+        *slot = Some(spec);
         Some(())
     }
 

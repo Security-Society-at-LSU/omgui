@@ -1,4 +1,4 @@
-use super::{Paint, RadiusRole, StyleSpec, StyleState};
+use super::{Paint, RadiusRole, StyleSpec, StyleState, TokenSet, hex_string};
 use crate::model::Color;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,23 +31,12 @@ pub struct Corners<T> {
 }
 
 impl<T> Corners<T> {
-    pub(super) fn map<U>(self, f: impl Fn(T) -> U) -> Corners<U> {
+    pub(super) fn zip<U, V>(self, other: Corners<U>, f: impl Fn(T, U) -> V) -> Corners<V> {
         Corners {
-            top_left: f(self.top_left),
-            top_right: f(self.top_right),
-            bottom_left: f(self.bottom_left),
-            bottom_right: f(self.bottom_right),
-        }
-    }
-}
-
-impl<T> Corners<Option<T>> {
-    pub(super) fn over(self, base: Self) -> Self {
-        Self {
-            top_left: self.top_left.or(base.top_left),
-            top_right: self.top_right.or(base.top_right),
-            bottom_left: self.bottom_left.or(base.bottom_left),
-            bottom_right: self.bottom_right.or(base.bottom_right),
+            top_left: f(self.top_left, other.top_left),
+            top_right: f(self.top_right, other.top_right),
+            bottom_left: f(self.bottom_left, other.bottom_left),
+            bottom_right: f(self.bottom_right, other.bottom_right),
         }
     }
 }
@@ -65,6 +54,17 @@ pub(super) enum Value {
     Radius(RadiusRole),
     Pixels(f32),
     Padding(f32),
+}
+
+impl Value {
+    pub(super) fn display(self, set: &TokenSet, number: impl FnOnce(f32) -> String) -> String {
+        number(match self {
+            Self::Paint(p) => return hex_string(set.paint(p)),
+            Self::Radius(r) => set.radius(r),
+            Self::Padding(n) => n * set.space_scale,
+            Self::Pixels(n) => n,
+        })
+    }
 }
 
 use Value::{Padding, Pixels};

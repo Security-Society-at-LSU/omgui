@@ -1,10 +1,10 @@
-use super::{Interaction, Paint, StyleKey, ThemeCatalog, TokenSet, UserTheme, builtin_tokens, hex_string};
+use super::{Interaction, Paint, StyleKey, ThemeCatalog, TokenSet, UserTheme, builtin_tokens};
 use crate::recipe::{FIELDS, Value};
 use std::collections::HashMap;
 use crate::Appearance;
 use std::fmt::Write;
 #[cfg(test)]
-use super::{ColorRole, Variant};
+use super::{ColorRole, Variant, hex_string};
 
 pub struct Field {
     pub name: &'static str,
@@ -60,10 +60,11 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
 
     let (spec, origin) = set.resolve_spec(key, state);
     let resolved = spec.with_defaults();
+    let pixels = |n| format!("{n} px");
     FIELDS.into_iter().filter_map(|(name, get)| {
         let Some(value) = get(&spec) else {
             let (value, source) = match get(&resolved) {
-                Some(Value::Pixels(n)) => (px(n), "Built-in recipe default".into()),
+                Some(value @ Value::Pixels(_)) => (value.display(set, pixels), "Built-in recipe default".into()),
                 _ if name.starts_with("cut.") || name.starts_with("rail.") => return None,
                 _ => ("Not set".into(), String::new()),
             };
@@ -74,27 +75,20 @@ fn inspect_layers(set: &TokenSet, chain: &[&UserTheme], overrides: &toml::Table,
             let layer = deps.declared.get(&format!("style.{path}.{name}")).copied().unwrap_or(&deps.builtin);
             format!("{layer} · {path}")
         });
-        let value = match value {
-            Value::Paint(_) if name == "bg" && set.transparent_ground(key, spec.bg) => "Transparent (window ground)".into(),
-            Value::Paint(paint) => {
-                deps.paint(paint, &mut source);
-                hex_string(set.paint(paint))
+        let value = if name == "bg" && set.transparent_ground(key, spec.bg) {
+            "Transparent (window ground)".into()
+        } else {
+            match value {
+                Value::Paint(paint) => deps.paint(paint, &mut source),
+                Value::Radius(role) => deps.note(&mut source, &format!("radius.{role}")),
+                Value::Padding(_) => deps.note(&mut source, "scale.space"),
+                Value::Pixels(_) => {}
             }
-            Value::Radius(role) => {
-                deps.note(&mut source, &format!("radius.{role}"));
-                px(set.radius(role))
-            }
-            Value::Padding(n) => {
-                deps.note(&mut source, "scale.space");
-                px(n * set.space_scale)
-            }
-            Value::Pixels(n) => px(n),
+            value.display(set, pixels)
         };
         Some(Field { name, value, source })
     }).collect()
 }
-
-fn px(value: f32) -> String { format!("{value} px") }
 
 #[cfg(test)]
 mod tests;
