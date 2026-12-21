@@ -9,143 +9,29 @@ import type {
   ActivityTone, AgentItem, AgentPresence, BackgroundJobItem, BtwRecord, BtwSnapshot, HarnessAvailabilityStatus,
   SessionActivitySnapshot, SessionTreeRow, SessionTreeSnapshot, AgentTranscriptPayload,
 } from '../shared/api';
-import {sessionStateChanged, SessionFeed, useSessionChanges} from '../../../ui/sessionFeed';
+import {SessionFeed, useSessionChanges} from '../../../ui/sessionFeed';
+import {
+  createSessionReaders, type ChangeScope, type Observer, type Poll, type Snapshot, type Subscribe,
+} from './sessionReaders';
 import {createTimelineSessions, useTimeline} from './useSessionTimeline';
 
 export type TranscriptReading = Pick<AgentTranscriptPayload['transcript'], 'messages'> & {title?: string; working?: boolean};
 
 export const AGENT_TAIL_LINES = 200;
-const FEED_REFRESH_MS = 200;
 
-type ChangeScope<T> = 'all' | 'selected' | 'no-feed'
-  | ((snapshot: T | undefined, changed: readonly string[], removed: readonly string[]) => boolean);
-
-type Snapshot<T> = {snapshot?: T; error?: string};
 type SnapshotLoad<T> = (id: string) => Promise<T>;
-type Poll<T> = (snapshot: T | undefined, failed: boolean) => number | undefined;
-type Observer<T> = {receive: (value: Snapshot<T>) => void; scope: ChangeScope<T>; poll?: Poll<T>};
-type Subscribe = ReturnType<typeof useSessionChanges>;
 
 export function createSnapshotSessions<T>(subscribe: Subscribe) {
-  const sessions = new Map<string, ReturnType<typeof open>>();
-
-  function open(key: string, id: string, load: SnapshotLoad<T>) {
-    const observers = new Set<Observer<T>>();
-    let current: Snapshot<T> = {};
-    let scope: ChangeScope<T> | undefined;
-    let unsubscribe: (() => void) | undefined;
-    let running = false;
-    let queued = false;
-    let version = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let feedScheduled = false;
-    let lastReadAt = -Infinity;
-
-    function publish(value: Snapshot<T>) {
-      current = value;
-      for (const observer of observers) observer.receive(value);
-    }
-
-    function request() {
-      if (!observers.size || queued) return;
-      clearTimeout(timer);
-      timer = undefined;
-      feedScheduled = false;
-      queued = true;
-      if (!running) queueMicrotask(run);
-    }
-
-    async function run() {
-      if (!observers.size) return;
-      queued = false;
-      running = true;
-      lastReadAt = performance.now();
-      const reading = version;
-      try {
-        const snapshot = await load(id);
-        if (reading === version) publish({snapshot});
-      } catch (error) {
-        if (reading === version) publish({...current, error: errorMessage(error)});
-      } finally {
-        running = false;
-        if (queued) queueMicrotask(run);
-        else if (timer === undefined) {
-          let delay = Infinity;
-          for (const {poll} of observers) {
-            delay = Math.min(delay, poll?.(current.snapshot, current.error !== undefined) ?? Infinity);
-          }
-          if (delay < Infinity) timer = setTimeout(request, delay);
-        }
-      }
-    }
-
-    function follow(next: ChangeScope<T>) {
-      if (scope === next) return;
-      unsubscribe?.();
-      scope = next;
-      if (next === 'no-feed') return;
-      unsubscribe = subscribe(changes => {
-        if (typeof next === 'function' && !sessionStateChanged(changes, id)
-          && !next(running ? undefined : current.snapshot, changes.changed, changes.removed)) return;
-        if (queued || feedScheduled) return;
-        const delay = lastReadAt + FEED_REFRESH_MS - performance.now();
-        if (delay <= 0) request();
-        else {
-          clearTimeout(timer);
-          feedScheduled = true;
-          timer = setTimeout(request, delay);
-        }
-      }, next === 'selected' ? id : undefined);
-    }
-
-    const reader = {
-      join(observer: Observer<T>) {
-        observers.add(observer);
-        const wider = scope === 'selected' && observer.scope !== 'selected';
-        if (scope === undefined || wider) follow(observer.scope);
-        if (wider && running) version++;
-        if (observers.size === 1 || wider || current.error !== undefined || scope === 'no-feed') {
-          if (!running || wider || current.snapshot !== undefined) request();
-        } else if (!queued && !running && !feedScheduled && current.snapshot !== undefined) {
-          observer.receive(current);
-        }
-        return () => {
-          if (!observers.delete(observer)) return;
-          if (!observers.size) {
-            version++;
-            sessions.delete(key);
-            unsubscribe?.();
-            clearTimeout(timer);
-          } else {
-            const remaining = [...observers];
-            if (remaining.every(other => other.scope === 'selected')) follow('selected');
-            if (!feedScheduled && !remaining.some(other => other.poll)) {
-              clearTimeout(timer);
-              timer = undefined;
-            }
-          }
-        };
-      },
-      refresh(update?: (snapshot: T) => T) {
-        version++;
-        if (update && current.snapshot !== undefined) {
-          publish({...current, snapshot: update(current.snapshot)});
-        }
-        request();
-      },
-    };
-    sessions.set(key, reader);
-    return reader;
-  }
-
+  const sessions = createSessionReaders<T, T>(subscribe, 200, 'snapshot');
   return {
     watch(key: string, id: string, load: SnapshotLoad<T>, observer: Observer<T>) {
-      const reader = sessions.get(key) ?? open(key, id, load);
-      return reader.join(observer);
+      return sessions.watch(key, id, () => ({
+        load: () => load(id),
+        apply: snapshot => ({snapshot}),
+        fail: (error, previous) => ({...previous, error}),
+      }), observer).close;
     },
-    refresh(key: string, update?: (snapshot: T) => T) {
-      sessions.get(key)?.refresh(update);
-    },
+    refresh: sessions.refresh,
   };
 }
 

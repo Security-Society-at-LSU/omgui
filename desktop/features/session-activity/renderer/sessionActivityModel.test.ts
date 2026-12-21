@@ -260,7 +260,10 @@ test('duplicate agents share polling and relinquish child updates when only jobs
   assert.equal(selected, undefined);
   assert.deepEqual(seen, [1]);
   notify!({changed: ['child'], removed: [], resync: false});
-  t.mock.timers.tick(200);
+  t.mock.timers.tick(199);
+  await setImmediate();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(1);
   await setImmediate();
   first();
   t.mock.timers.tick(2500);

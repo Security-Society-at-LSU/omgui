@@ -4,7 +4,7 @@ import {setImmediate} from 'node:timers/promises';
 import {parseTimelineUpdate} from '../shared/sessionTimeline';
 import type {ActivityRow, TimelineUpdate} from '../shared/api';
 import type {StateChange} from '../../../ui/sessionFeed';
-import {applyTimelineUpdate, createTimelineReader, createTimelineSessions, type TimelineView} from './useSessionTimeline';
+import {applyTimelineUpdate, createTimelineSessions, type TimelineView} from './useSessionTimeline';
 
 const turn: ActivityRow = {id: '2', kind: 'turn', ancestors: [], label: 'Turn'};
 const call: ActivityRow = {id: '9', kind: 'call', turn: '2', ancestors: ['2'], label: 'Read', status: 'running'};
@@ -12,45 +12,59 @@ const job: ActivityRow = {id: '10', kind: 'job', turn: '2', parent: '9', ancesto
 const compaction: ActivityRow = {id: '12', kind: 'compaction', chat: '12', ancestors: [], label: 'Compaction', covers: ['2']};
 const update: TimelineUpdate = {revision: '20', rows: [], removed: [], reset: false, harness: 'omp', live: true};
 
+function watchReadTimes() {
+  let notify!: (change: StateChange) => void;
+  const reads: number[] = [];
+  const watch = createTimelineSessions(listener => {
+    notify = listener;
+    return () => {};
+  }, async () => {
+    reads.push(Date.now());
+    return update;
+  });
+  const open = () => watch('a', () => {});
+  const change = () => notify({changed: ['a'], removed: [], resync: false});
+  return {reads, open, change};
+}
+
 test('timeline changes share the remaining read interval and idle changes read immediately', async t => {
   t.mock.timers.enable({apis: ['setTimeout', 'Date'], now: 0});
   t.mock.method(performance, 'now', Date.now);
-  const reads: number[] = [];
-  const reader = createTimelineReader(async () => { reads.push(Date.now()); });
-  reader.schedule();
+  const {reads, open, change} = watchReadTimes();
+  const tile = open();
   assert.deepEqual(reads, [0]);
   await setImmediate();
   t.mock.timers.tick(79);
-  reader.schedule();
-  reader.schedule();
+  change();
+  change();
   assert.deepEqual(reads, [0]);
   t.mock.timers.tick(1);
   assert.deepEqual(reads, [0, 80]);
   await setImmediate();
   t.mock.timers.tick(80);
-  reader.schedule();
+  change();
   assert.deepEqual(reads, [0, 80, 160]);
+  tile.close();
 });
 
 test('timeline reads serialize changes during slow requests and discard cancelled work', async t => {
   t.mock.timers.enable({apis: ['setTimeout', 'Date'], now: 100});
   t.mock.method(performance, 'now', Date.now);
-  const reads: number[] = [];
-  const reader = createTimelineReader(async () => { reads.push(Date.now()); });
-  reader.readNow();
+  const {reads, open, change} = watchReadTimes();
+  const tile = open();
   t.mock.timers.tick(100);
-  reader.schedule();
-  reader.readNow();
+  change();
+  tile.refresh();
   assert.deepEqual(reads, [100]);
   await setImmediate();
   assert.deepEqual(reads, [100, 200]);
-  reader.schedule();
-  reader.cancel();
+  change();
+  tile.close();
   t.mock.timers.tick(100);
   assert.deepEqual(reads, [100, 200]);
-  reader.readNow();
-  reader.schedule();
-  reader.cancel();
+  const reopened = open();
+  change();
+  reopened.close();
   await setImmediate();
   t.mock.timers.tick(100);
   assert.deepEqual(reads, [100, 200, 300]);
@@ -144,5 +158,25 @@ test('removing a session discards a slow timeline read and resets the shared cur
   tile.refresh();
   await setImmediate();
   assert.deepEqual(cursors, [null, '20', null]);
+  tile.close();
+});
+
+test('timeline retries from scratch after a failed incremental read', async () => {
+  const cursors: (string | null)[] = [];
+  const watch = createTimelineSessions(() => () => {}, async (_, revision) => {
+    cursors.push(revision);
+    if (revision) throw new Error('offline');
+    return {...update, rows: [turn]};
+  });
+  const views: TimelineView[] = [];
+  const tile = watch('a', view => views.push(view));
+  await setImmediate();
+  tile.refresh();
+  await setImmediate();
+  assert.deepEqual(views[1], {error: 'offline'});
+  tile.refresh();
+  await setImmediate();
+  assert.deepEqual(cursors, [null, '20', null]);
+  assert.deepEqual(views[2].projection?.rows, [turn]);
   tile.close();
 });

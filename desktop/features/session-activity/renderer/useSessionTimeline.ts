@@ -2,8 +2,7 @@ import {client} from './client';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {compareActivityIds} from '../shared/sessionTimeline';
 import type {ActivityRow, TimelineUpdate} from '../shared/api';
-import {errorMessage} from '../../../app/shared/errorMessage';
-import type {useSessionChanges} from '../../../ui/sessionFeed';
+import {createSessionReaders, type Subscribe} from './sessionReaders';
 import {buildActivityTree, type ActivityTree} from './sessionActivityTree';
 import {summarizeActivity, type ActivitySummary} from './sessionTimelineMetrics';
 
@@ -52,114 +51,35 @@ function projectTimeline(rows: readonly ActivityRow[]) {
 const empty: TimelineView = {};
 const readIntervalMs = 80;
 
-export function createTimelineReader(read: () => Promise<void>) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let nextReadAt = 0;
-  let needsRead = false;
-  let reading = false;
-
-  async function run() {
-    reading = true;
-    nextReadAt = performance.now() + readIntervalMs;
-    try {
-      await read();
-    } finally {
-      reading = false;
-      if (needsRead) schedule();
-    }
-  }
-  function schedule() {
-    needsRead = true;
-    if (reading || timer !== undefined) return;
-    const remaining = nextReadAt - performance.now();
-    if (remaining <= 0) readNow();
-    else timer = setTimeout(readNow, remaining);
-  }
-  function cancel() {
-    needsRead = false;
-    clearTimeout(timer);
-    timer = undefined;
-  }
-  function readNow() {
-    cancel();
-    if (reading) needsRead = true;
-    else void run();
-  }
-  return {schedule, readNow, cancel};
-}
-
-type TimelineListener = (view: TimelineView) => void;
-
 export function createTimelineSessions(
-  subscribe: ReturnType<typeof useSessionChanges>,
+  subscribe: Subscribe,
   load = (id: string, revision: string | null) => client().sessionTimeline(id, revision),
 ) {
-  const sessions = new Map<string, ReturnType<typeof open>>();
-
+  const sessions = createSessionReaders<TimelineView, TimelineUpdate>(subscribe, readIntervalMs, 'incremental');
   function open(id: string) {
-    const listeners = new Set<TimelineListener>();
-    let generation = 0;
     let revision: string | null = null;
-    let view = empty;
-
-    function publish(next: TimelineView) {
-      view = next;
-      for (const listener of listeners) listener(next);
-    }
-
-    const {schedule, readNow, cancel} = createTimelineReader(async () => {
-      const readingGeneration = generation;
-      try {
-        const next = await load(id, revision);
-        if (readingGeneration !== generation) return;
+    return {
+      load: () => load(id, revision),
+      removalError: 'This session is no longer available.',
+      fail(error: string) {
+        revision = null;
+        return {error};
+      },
+      apply(next: TimelineUpdate, view = empty) {
         const previous = view.projection;
         const rows = applyTimelineUpdate(previous?.rows, next);
         revision = next.revision;
-        if (rows !== previous?.rows || view.live !== next.live || view.harness !== next.harness) {
-          const projection = previous?.rows === rows ? previous : projectTimeline(rows);
-          publish({projection, live: next.live, harness: next.harness});
-        }
-      } catch (error) {
-        if (readingGeneration !== generation) return;
-        revision = null;
-        publish({error: errorMessage(error)});
-      }
-    });
-
-    const unsubscribe = subscribe(change => {
-      if (change.removed.includes(id)) {
-        generation++;
-        revision = null;
-        cancel();
-        publish({error: 'This session is no longer available.'});
-      } else schedule();
-    }, id);
-
-    function join(listener: TimelineListener) {
-      listeners.add(listener);
-      if (view.projection) listener(view);
-      else if (listeners.size === 1 || view.error !== undefined) readNow();
-      return {
-        refresh() {
-          if (listeners.has(listener)) readNow();
-        },
-        close() {
-          if (!listeners.delete(listener) || listeners.size) return;
-          sessions.delete(id);
-          generation++;
-          unsubscribe();
-          cancel();
-        },
-      };
-    }
-    sessions.set(id, join);
-    return join;
+        if (rows === previous?.rows && view.live === next.live && view.harness === next.harness) return;
+        const projection = previous?.rows === rows ? previous : projectTimeline(rows);
+        return {snapshot: {projection, live: next.live, harness: next.harness}};
+      },
+    };
   }
 
-  return (id: string, listener: TimelineListener) => {
-    const join = sessions.get(id) ?? open(id);
-    return join(listener);
-  };
+  return (id: string, listener: (view: TimelineView) => void) => sessions.watch(id, id, () => open(id), {
+    scope: 'selected',
+    receive: ({snapshot, error}) => listener(snapshot ?? {error}),
+  });
 }
 
 export function useTimeline(watch: ReturnType<typeof createTimelineSessions>, id: string | null, shown: boolean) {
