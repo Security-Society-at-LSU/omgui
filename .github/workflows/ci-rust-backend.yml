@@ -133,7 +133,7 @@ jobs:
         run: cargo build --locked --profile ci -p omgui-sandbox-stub
       - name: Cache the sandbox stub
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.stub.outcome == 'success' && steps.stub.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.plan.outputs.stub_path }}
           key: ${{ steps.plan.outputs.stub_key }}
@@ -158,7 +158,7 @@ jobs:
           NETD: ${{ steps.plan.outputs.netd_path }}
       - name: Cache the test-tagged omgui-netd
         if: (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && steps.netd.outcome == 'success' && steps.netd.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ steps.plan.outputs.netd_path }}
           key: ${{ steps.netd.outputs.cache-primary-key }}
