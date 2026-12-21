@@ -4,10 +4,10 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
+import {TileTabs} from '../../../ui/TileTabs';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {OutputRef} from '../../../app/shared/api';
@@ -251,9 +251,9 @@ function AgentCard({
   const busy = Boolean(busyAction);
 
   return (
-    <Card className="activity-card" data-wait-blocked={agent.waitingOn ? 'true' : undefined}>
+    <VStack as="article" gap={2} padding={2} className="agent-row" data-wait-blocked={agent.waitingOn ? 'true' : undefined}>
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
-        <StackItem size="fill">
+        <StackItem size="fill" className="agent-name">
           <Text weight="semibold" maxLines={2} className="activity-title">
             {agent.title}
           </Text>
@@ -294,7 +294,7 @@ function AgentCard({
         </Text>
       )}
 
-      <HStack gap={2} wrap="wrap" vAlign="center">
+      <HStack gap={1} wrap="wrap" vAlign="center" className="agent-actions">
         {agent.canOpenSession && agent.childSessionId && (
           <Button
             size="sm"
@@ -391,7 +391,7 @@ function AgentCard({
         onToggleExpand={onToggleOutput}
         onToggleShowAll={onToggleShowAll}
       />
-    </Card>
+    </VStack>
   );
 }
 
@@ -473,51 +473,39 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
     }
   };
 
-  if (!sessionId) {
-    return (
-      <section className="activity-tile" aria-label="Live Agents">
-        <Heading level={2}>Live Agents</Heading>
-        <Text color="secondary">Select a session to inspect delegated and live agents.</Text>
-      </section>
-    );
-  }
-
   const agents = snapshot?.agents ?? [];
   const counts = agentCountsByPresence(agents);
   const visibleAgents = filterAgentsByPresence(agents, presence);
   const allExpanded = agents.length > 0 && agents.every(agent => previewOpenIds.has(agent.nodeId));
 
   return (
-    <section className="activity-tile" aria-label="Live Agents">
-      <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
-        <Heading level={2}>Live Agents</Heading>
-        <HStack gap={2} wrap="wrap" vAlign="center">
-          {counts.live > 0 && <Badge label={counts.live} variant="neutral" />}
-          <Button
-            size="sm"
-            variant="ghost"
-            label={allExpanded ? 'Collapse All' : 'Expand All'}
-            tooltip="Toggle transcript previews across all agent tabs"
-            isDisabled={!agents.length}
-            onClick={() => setPreviewOpenIds(allExpanded ? new Set() : new Set(agents.map(agent => agent.nodeId)))}
-          />
-          <Button size="sm" variant="ghost" label="Refresh" onClick={() => {
-            refresh();
-            setRefreshVersion(version => version + 1);
-          }} />
-        </HStack>
-      </HStack>
-
-      <SegmentedControl
-        label="Agent presence"
-        size="sm"
-        value={presence}
-        onChange={value => setPresence(value as AgentPresence)}
-      >
-        <SegmentedControlItem value="live" label={`Live (${counts.live})`} />
-        <SegmentedControlItem value="idle" label={`Idle (${counts.idle})`} />
-        <SegmentedControlItem value="asleep" label={`Asleep (${counts.asleep})`} />
-      </SegmentedControl>
+    <section className="activity-tile agents-tile" aria-label="Agents">
+      <header className="agents-toolbar">
+        <TileTabs label="Agent presence" value={presence} onChange={next => { pickedPresenceRef.current = true; setPresence(next); }} options={[
+          {value: 'live', label: `Live (${counts.live})`}, {value: 'idle', label: `Idle (${counts.idle})`},
+          {value: 'asleep', label: `Asleep (${counts.asleep})`},
+        ]} />
+        {sessionId && <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
+          <HStack gap={2} vAlign="center">
+            <Heading level={2}>Agents</Heading>
+            {counts.live > 0 && <Badge label={counts.live} variant="neutral" />}
+          </HStack>
+          <HStack gap={1} wrap="wrap" vAlign="center">
+            <Button
+              size="sm"
+              variant="ghost"
+              label={allExpanded ? 'Collapse All' : 'Expand All'}
+              tooltip="Toggle transcript previews across all agent tabs"
+              isDisabled={!agents.length}
+              onClick={() => setPreviewOpenIds(allExpanded ? new Set() : new Set(agents.map(agent => agent.nodeId)))}
+            />
+            <Button size="sm" variant="ghost" label="Refresh" onClick={() => {
+              refresh();
+              setRefreshVersion(version => version + 1);
+            }} />
+          </HStack>
+        </HStack>}
+      </header>
 
       {snapshot?.waitBlocked && (
         <section className="activity-wait-banner" role="status">
@@ -533,7 +521,13 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
         </Text>
       )}
 
-      {!snapshot && !error ? (
+      {!sessionId ? (
+        <VStack gap={2} hAlign="center" className="agents-intro">
+          <Icon icon="viewColumns" size="lg" color="secondary" />
+          <Heading level={3}>No session selected</Heading>
+          <Text color="secondary">Select a chat to view its {presence} agents.</Text>
+        </VStack>
+      ) : !snapshot && !error ? (
         <Spinner label="Loading live agents…" />
       ) : !snapshot || visibleAgents.length === 0 ? (
         <Text color="secondary">No {presence} agents in this session.</Text>
@@ -567,7 +561,7 @@ function LiveAgentsContent({sessionId, shown, onSelectSession}: LiveAgentsProps)
         </VStack>
       )}
 
-      {transcriptModal && (
+      {sessionId && transcriptModal && (
         <Dialog
           isOpen
           aria-label={`Agent transcript: ${transcriptModal.title}`}
@@ -724,8 +718,8 @@ function BackgroundJobsContent({sessionId, shown}: BackgroundJobsProps) {
 
   if (!sessionId) {
     return (
-      <section className="activity-tile" aria-label="Background Jobs">
-        <Heading level={2}>Background Jobs</Heading>
+      <section className="activity-tile" aria-label="Jobs">
+        <Heading level={2}>Jobs</Heading>
         <Text color="secondary">Select a session to monitor background shell jobs.</Text>
       </section>
     );
@@ -735,10 +729,10 @@ function BackgroundJobsContent({sessionId, shown}: BackgroundJobsProps) {
   const running = runningJobCount(jobs);
 
   return (
-    <section className="activity-tile" aria-label="Background Jobs">
+    <section className="activity-tile" aria-label="Jobs">
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
         <HStack gap={2} vAlign="center">
-          <Heading level={2}>Background Jobs</Heading>
+          <Heading level={2}>Jobs</Heading>
           {running > 0 && (
             <HStack gap={1} vAlign="center">
               <Badge label={running} variant="neutral" />

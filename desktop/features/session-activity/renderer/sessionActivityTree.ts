@@ -18,12 +18,20 @@ function hasContextPair(row: ActivityRow): row is ContextReading {
   return row.context?.used !== undefined && row.context.window !== undefined;
 }
 
+type TimeRange = {start: number; span: number};
+
+export function timeWindow(full: TimeRange, view: TimeRange = full, factor = 1, anchor = 0.5): TimeRange {
+  const span = Math.min(full.span, Math.max(1, view.span / factor));
+  const start = view.start + (view.span - span) * Math.min(1, Math.max(0, anchor));
+  return {start: Math.max(full.start, Math.min(start, full.start + full.span - span)), span};
+}
+
 export interface ActivityTree {
   entries: readonly TimelineEntry[];
   byId: ReadonlyMap<string, TimelineEntry>;
   context?: ContextReading;
   hasContext: boolean;
-  range?: {start: number; span: number};
+  range?: TimeRange;
   running: number;
   failed: number;
   pending: number;

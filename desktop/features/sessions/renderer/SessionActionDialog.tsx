@@ -2,7 +2,7 @@ import {client} from './client';
 import type {SessionActionDialogProps} from './api';
 import {useEffect, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';

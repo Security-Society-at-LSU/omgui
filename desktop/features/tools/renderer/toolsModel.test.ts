@@ -4,7 +4,31 @@ import type {PeerRow, PluginDetails, PluginRow, ProviderStatus, RemoteHostRow, S
 import {
   addAllowedPath, actionFor, availabilityLabel, choosesScope, groupCatalogs, hasComponent, hostSummary, installedLabel,
   detailKey, parseSshHosts, peerMatrix, shownPlugins, sandboxEmptyText, serverStatus, serverToolState, shownServers, NO_FILTERS,
+  toolGroups, toolHarness,
 } from './toolsModel';
+
+test('built-in tools follow the registered harness unless explicitly targeted, without falling back to omp', () => {
+  const registry = ['omp', 'codex', 'claude-code', 'acp'].map(id => ({id}));
+  for (const row of registry) assert.equal(toolHarness(registry, row.id), row);
+  for (const id of [null, '', 'unknown', 'claude']) assert.equal(toolHarness(registry, id), undefined);
+  assert.equal(toolHarness(registry, 'codex', 'omp'), registry[0]);
+  assert.equal(toolHarness(registry, 'omp', 'removed'), undefined);
+  assert.equal(toolHarness([], 'omp'), undefined);
+});
+
+test('a harness switch or unavailable installation hides old toggles without suppressing app tools', () => {
+  const rows = [
+    {key: 'harness' as const, title: 'Harness tools · omp', tools: [tool('write')], note: null},
+    {key: 'app' as const, title: 'App tools', tools: [tool('sandbox_task')], note: null},
+  ];
+  assert.equal(toolGroups(rows, true, {id: 'omp'}), rows);
+  for (const groups of [toolGroups(rows, false, {id: 'codex'}), toolGroups(rows, true),
+    toolGroups(rows, true, {id: 'omp', unavailableReason: 'omp missing'})]) {
+    assert.deepEqual(groups[0].tools, []);
+    assert.ok(groups[0].note);
+    assert.equal(groups[1], rows[1]);
+  }
+});
 
 function tool(name: string, enabled = true): ToolRow {
   return {name, description: `${name} does things`, enabled, details: []};

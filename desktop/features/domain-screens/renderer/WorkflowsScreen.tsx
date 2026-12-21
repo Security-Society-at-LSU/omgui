@@ -6,7 +6,7 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, ModelSelectors, ResourceStatus, Screen, useApplyModel, type SessionTarget} from './domainScreenControls';
+import {Feedback, ModelSelectors, ResourceStatus, useApplyModel, type SessionTarget} from './domainScreenControls';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
 const emptyRules: ManagedRules = {kind: 'managed', name: '', description: '', allowed: [], disallowed: [], notes: '', routing: [], steps: [], blocks: []};
@@ -169,8 +169,10 @@ export function WorkflowsScreen(target: SessionTarget) {
     } catch (cause) { setFeedback({error: String(cause)}); }
     finally { setBusy(false); }
   }
-  return <Screen title="Workflows" ref={screen}>
-    <Text type="supporting">Route omp model roles to agents and persist their instructions in RULES.md. Choose Use role to apply a role to the current or next omp session.</Text>
+  return <VStack role="region" aria-label="Workflows" ref={screen} gap={3}>
+    <Text type="supporting">Global OMP roles and RULES.md. {apply.enabled
+      ? session ? 'Use role changes the current OMP chat.' : 'Use role sets the role for your next OMP chat.'
+      : 'Select an OMP chat to use a role.'}</Text>
     <ResourceStatus loading={!data} error={definitions.error} reload={definitions.reload} />
     {data && <>
       <VStack className="preferences-actions" gap={2}>
@@ -213,5 +215,5 @@ export function WorkflowsScreen(target: SessionTarget) {
         </VStack>
       </form>
     </>}
-  </Screen>;
+  </VStack>;
 }

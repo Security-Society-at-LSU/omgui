@@ -10,3 +10,7 @@ export function isDetachedDocumentResourceType(resourceType: string): resourceTy
 export function parseLayout(raw: unknown): LayoutState | null {
   return readLayout(raw, false);
 }
+
+export function parseSavedLayout(raw: unknown): LayoutState | null {
+  return readLayout(raw, true);
+}

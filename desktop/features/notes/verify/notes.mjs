@@ -11,7 +11,7 @@ const hiddenDraft = 'Uncommitted hidden draft';
 const saved = 'Saved while Notes is detached';
 
 export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard, dialog}, phase, data, folder,
-  {click, clickButton, evaluate, expectPage, focusWindow, press, screenshot, type, waitFor}, expectExit) {
+  {click, clickButton, clickTab, evaluate, expectPage, focusWindow, press, screenshot, type, waitFor}, expectExit) {
   const contents = window.webContents;
   await once(contents, 'did-finish-load');
   window.setContentSize(1280, 800);
@@ -48,15 +48,23 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
   };
   const toggleSharing = (target, text, shared) => click(target, 'the Notes sharing setting',
     ({notes}) => notes?.querySelector('input[type="checkbox"]'), noteState(text, shared));
+  const selectSection = section => click(contents, `the ${section} section in Session`, (_, section) =>
+    document.querySelector(`.session-tile [role="tab"][data-value="${section}"]`), {args: [section]});
   const openNotes = async () => {
-    if (await evaluate(contents, ({tabFor, visible}) => visible(tabFor('notes')))) return;
-    await clickButton(contents, 'Arrange layout', {pane: 'chat'});
-    await clickButton(contents, 'Split horizontally', 'menu');
-    await clickButton(contents, 'Notes', 'menu');
+    await expectPage(contents, 'the restored workspace', ({tabFor, visible}) => visible(tabFor('chat')));
+    if (await evaluate(contents, ({tabFor}) => Boolean(tabFor('session')))) {
+      await clickTab(contents, 'session');
+    } else {
+      await clickButton(contents, 'Arrange layout', {pane: 'chat'});
+      await clickButton(contents, 'Split horizontally', 'menu');
+      await clickButton(contents, 'View', 'menu');
+      await clickButton(contents, 'Session', 'menu');
+    }
+    await selectSection('notes');
   };
   const hideNotes = async () => {
-    await clickButton(contents, 'Close Notes', {pane: 'notes'}, {until: ({notes, tabFor, visible}) =>
-      !tabFor('notes') && !visible(notes) && visible(tabFor('chat'))});
+    await clickButton(contents, 'Close Session', {pane: 'session'}, {until: ({notes, tabFor, visible}) =>
+      !tabFor('session') && !visible(notes) && visible(tabFor('chat'))});
   };
   const expectPrompt = () => expectPage(contents, `the close prompt naming ${project}`, ({notesCloseDialog, visible}, project) =>
     visible(notesCloseDialog) && notesCloseDialog.innerText.includes(project), project);
@@ -74,7 +82,7 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
     await clickButton(contents, 'Keep editing', 'notesCloseDialog', {until: ({notesCloseDialog, visible}) => !visible(notesCloseDialog)});
   };
   const detach = async () => {
-    await clickButton(contents, 'Open in a window', {pane: 'notes'});
+    await clickButton(contents, 'Open in a window', {pane: 'session'});
     const child = await waitFor(() => BrowserWindow.getAllWindows().find(other => other !== window),
       () => 'Notes did not open in its own window');
     await waitNote(child.webContents, saved, false);
@@ -148,6 +156,11 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
 
   await edit(contents, hiddenDraft, false);
   await toggleSharing(contents, hiddenDraft, true);
+  await selectSection('jobs');
+  await expectPage(contents, 'Jobs replacing Notes in the same tile', ({notes, visible}) =>
+    !visible(notes) && visible(document.querySelector('.session-tile section[aria-label="Jobs"]')));
+  await selectSection('notes');
+  await waitNote(contents, hiddenDraft, true);
   await hideNotes();
   window.close();
   window.close();
@@ -182,7 +195,8 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
   await waitNote(contents, saved, false);
   const detached = await detach();
   window.close();
-  assert.ok(!window.isVisible() && detached.isVisible(), 'Closing the workspace must keep detached Notes open');
+  await waitFor(() => !window.isVisible() && detached.isVisible(), () => 'Closing the workspace must keep detached Notes open');
+  await waitNote(detached.webContents, saved, false);
   app.quit();
   await expectPrompt();
   await keepEditing();

@@ -46,7 +46,7 @@ async function serve() {
   }
 }
 
-export async function exerciseAskForm(window, {click, clickButton, evaluate, expectPage, press, screenshot, typeMessage, waitFor}) {
+export async function exerciseAskForm(window, {click, clickButton, clickTab, evaluate, expectPage, press, screenshot, typeMessage, waitFor}) {
   const contents = window.webContents;
   async function replies() {
     const text = await readFile(log(), 'utf8').catch(error => {
@@ -113,6 +113,30 @@ export async function exerciseAskForm(window, {click, clickButton, evaluate, exp
     !main.querySelector('input[type="radio"]:checked')});
   await expectNoReply();
 
+  await expectPage(contents, 'the restored workspace', ({tabFor, visible}) => visible(tabFor('chat')));
+  if (await evaluate(contents, ({tabFor}) => Boolean(tabFor('session')))) {
+    await clickTab(contents, 'session');
+    await click(contents, 'Decisions in Session', () =>
+      document.querySelector('.session-tile [role="tab"][data-value="decisions"]'));
+  } else {
+    await clickButton(contents, 'Arrange layout', {pane: 'chat'});
+    await clickButton(contents, 'Split horizontally', 'menu');
+    await clickButton(contents, 'View', 'menu');
+    await clickButton(contents, 'Session', 'menu');
+  }
+  await expectPage(contents, 'the same draft in Decisions only', ({button, main}) => {
+    const session = document.querySelector('.standalone-decisions');
+    return !button('Submit form', main) && !!button('Submit form', session) &&
+      [...session.querySelectorAll('textarea')].some(field => field.value === '2\n');
+  });
+  await screenshot(contents, 'session-form');
+  await click(contents, 'Session Notes', () => document.querySelector('.session-tile [role="tab"][data-value="notes"]'),
+    {until: ({button, main}) => !!button('Submit form', main) && [...main.querySelectorAll('textarea')].some(field => field.value === '2\n')});
+  await expectNoReply();
+  await clickButton(contents, 'Close Session', {pane: 'session'}, {
+    until: ({tabFor}) => document.activeElement === tabFor('chat'),
+  });
+
   await focusNotes();
   const choice = ({main}) => main.querySelector('input[type="radio"]:focus');
   await press(contents, 'Tab', {in: notesField, modifiers: ['shift'], until: ({main}) => {
@@ -140,6 +164,14 @@ export async function exerciseAskForm(window, {click, clickButton, evaluate, exp
 
   await click(contents, 'the composer for the next question', ({composer}) => composer);
   await ask(optionalPrompt);
+  const latest = await expectPage(contents, 'the optional form or its scroll shortcut', ({point, button, main}) =>
+    point(button('New messages', main) ?? button('Scroll to bottom', main)) ??
+      (point(button('Submit form', main)) && 'visible'));
+  if (latest !== 'visible') {
+    await click(contents, 'the latest decision', ({button, main}) =>
+      button('New messages', main) ?? button('Scroll to bottom', main), {until: ({button, main}) =>
+      !button('New messages', main) && !button('Scroll to bottom', main)});
+  }
   await expectPage(contents, 'an optional group with a No selection choice and no required announcement', ({main}) => {
     const group = main.querySelector('[role="radiogroup"]');
     const selected = group?.querySelector('input:checked');

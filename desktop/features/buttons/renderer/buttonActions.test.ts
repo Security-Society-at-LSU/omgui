@@ -39,6 +39,8 @@ test('profile commands retain guarded JSON actions and cannot run legacy or remo
 function recorder(overrides: Partial<RendererActionHost> = {}) {
   const calls: string[] = [];
   const host: RendererActionHost = {
+    openWorkspace: field => { calls.push(`workspace:${field}`); },
+    openDiff: () => { calls.push('open:diff'); },
     openTile: tile => { calls.push(`open:${tile}`); },
     closeTile: tile => { calls.push(`close:${tile}`); },
     focusTile: tile => { calls.push(`focus:${tile}`); },
@@ -84,9 +86,9 @@ test('an imported command is rejected before any local side effect', () => {
 test('every step maps to the existing renderer control it dispatches', async () => {
   const cases: [ButtonAction, string[]][] = [
     [{kind: 'open', value: 'files'}, ['open:files']],
-    [{kind: 'open', value: 'screen.decisions'}, ['open:decisions']],
-    [{kind: 'open', value: 'bar.review'}, ['open:buttons']],
-    [{kind: 'close', value: 'notes'}, ['close:notes']],
+    [{kind: 'open', value: 'screen.decisions'}, ['open:session']],
+    [{kind: 'open', value: 'bar.review'}, ['workspace:buttons']],
+    [{kind: 'close', value: 'notes'}, ['close:session']],
     [{kind: 'focus', value: 'chat'}, ['focus:chat']],
     [{kind: 'insert', value: 'hello'}, ['insert:hello']],
     [{kind: 'theme', value: 'dark'}, ['theme:dark']],
@@ -107,14 +109,14 @@ test('every step maps to the existing renderer control it dispatches', async () 
     [{kind: 'command', value: 'tile.maximize'}, ['maximize']],
     [{kind: 'command', value: 'layout.reset'}, ['reset']],
     [{kind: 'command', value: 'panel.agents'}, ['open:agents']],
-    [{kind: 'command', value: 'appearance.open'}, ['open:appearance']],
-    [{kind: 'command', value: 'profiles.open'}, ['open:profiles']],
-    [{kind: 'command', value: 'updater.check'}, ['open:screen.updates']],
+    [{kind: 'command', value: 'appearance.open'}, ['workspace:appearance']],
+    [{kind: 'command', value: 'profiles.open'}, ['workspace:profiles']],
+    [{kind: 'command', value: 'updater.check'}, ['page:Updates']],
     [{kind: 'command', value: 'models.settings'}, ['page:Configs']],
     [{kind: 'command', value: 'sidebar.tools'}, ['page:Configs']],
     [{kind: 'command', value: 'sidebar.peers'}, ['open:peers']],
     [{kind: 'command', value: 'tab.diff'}, ['open:diff']],
-    [{kind: 'command', value: 'tab.bar.review'}, ['open:buttons']],
+    [{kind: 'command', value: 'tab.bar.review'}, ['workspace:buttons']],
     [{kind: 'command', value: 'tile.split.left'}, ['layout:tile.split.left']],
     [{kind: 'shell', value: 'echo hi'}, ['shell:0', 'notify:output 0']],
     [{kind: 'shell', value: ''}, []],
@@ -133,8 +135,8 @@ test('steps Electron cannot run stay deferred with a reason', () => {
     [{kind: 'profile', value: 'Bad'}, /Invalid profile slug/],
     [{kind: 'set', key: 'key', value: ''}, /Invalid theme override/],
     [{kind: 'command', value: 'palette.toggle'}, /palette/],
-    [{kind: 'command', value: 'profile.new'}, /Profiles tile/],
-    [{kind: 'command', value: 'sessions.delete'}, /Sessions tile/],
+    [{kind: 'command', value: 'profile.new'}, /Workspace manager/],
+    [{kind: 'command', value: 'sessions.delete'}, /Session → History/],
     [{kind: 'command', value: 'session.goto.2'}, /jumps by position/],
     [{kind: 'command', value: 'surfaces.open'}, /Surfaces tile/],
     [{kind: 'command', value: 'peers.refresh'}, /Peers tile/],
@@ -151,8 +153,8 @@ test('native actions map to renderer controls and keep their plan index for shel
   const cases: [ButtonAction, number, string[]][] = [
     [{kind: 'command', value: 'session.new'}, 0, ['session.new']],
     [{kind: 'command', value: 'session.interrupt'}, 0, ['interrupt']],
-    [{kind: 'open', value: 'bar.review'}, 0, ['open:buttons']],
-    [{kind: 'close', value: 'notes'}, 0, ['close:notes']],
+    [{kind: 'open', value: 'bar.review'}, 0, ['workspace:buttons']],
+    [{kind: 'close', value: 'notes'}, 0, ['close:session']],
     [{kind: 'focus', value: 'chat'}, 0, ['focus:chat']],
     [{kind: 'theme', value: 'dark'}, 0, ['theme:dark']],
     [{kind: 'profile', value: 'work'}, 0, ['profile:work']],
@@ -267,7 +269,7 @@ test('mapped actions run in order through the host', async () => {
   ], host);
   assert.deepEqual(calls, [
     'open:files', 'insert:note', 'prompt:hello', 'theme:dark', 'override:color.accent=#fff',
-    'profile:work', 'interrupt', 'focusComposer', 'shell:2', 'notify:output 2', 'notify:done', 'close:notes',
+    'profile:work', 'interrupt', 'focusComposer', 'shell:2', 'notify:output 2', 'notify:done', 'close:session',
   ]);
 });
 

@@ -5,6 +5,8 @@
     "ui/HistoryList.tsx",
     "ui/InputIcons.tsx",
     "ui/SidebarIcons.tsx",
+    "ui/TileDialog.tsx",
+    "ui/TileTabs.tsx",
     "ui/ansi.ts",
     "ui/ansiText.tsx",
     "ui/client.ts",

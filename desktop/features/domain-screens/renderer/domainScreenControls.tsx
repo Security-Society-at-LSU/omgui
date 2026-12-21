@@ -8,7 +8,7 @@ import {useSlots} from './slots';
 
 export type SessionTarget = {session: string | null; harness: string | null; project?: string | null};
 let queuedCatalog: Promise<ModelCatalog> | undefined;
-export function loadCatalog() {
+function loadCatalog() {
   return queuedCatalog ??= Promise.resolve().then(() => {
     queuedCatalog = undefined;
     return client().modelsCatalog();

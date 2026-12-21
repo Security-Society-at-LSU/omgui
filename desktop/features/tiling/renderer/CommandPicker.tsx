@@ -1,26 +1,64 @@
-import {useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject} from 'react';
+import {useContext, useEffect, useRef, useState, type KeyboardEvent, type MouseEventHandler, type ReactNode, type SVGProps} from 'react';
+import {PopupSettings} from '../../../ui/TileDialog';
 import {Button} from '@astryxdesign/core/Button';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
+import {tileCategories, type TileCategory} from './catalog';
+
+export function TileGroups<T>({items, category, render, filtering}: {
+  items: readonly T[];
+  category: (item: T) => TileCategory;
+  render: (item: T) => ReactNode;
+  filtering: boolean;
+}) {
+  const [expanded, setExpanded] = useState<Partial<Record<TileCategory, boolean>>>({});
+  if (filtering) return <>{items.map(render)}</>;
+  return <>{tileCategories.map(name => {
+    const group = items.filter(item => category(item) === name);
+    if (!group.length) return null;
+    const open = !!expanded[name];
+    return <VStack key={name} gap={0}>
+      <Button className="tile-menu-item tile-category" variant="ghost" size="sm" width="100%"
+        label={name} aria-expanded={open} endContent={<Icon icon={open ? 'chevronDown' : 'chevronRight'} size="sm" />}
+        onClick={() => setExpanded(current => ({...current, [name]: !current[name]}))} />
+      {open && <VStack gap={0} paddingInlineStart={2} role="group" aria-label={name}>{group.map(render)}</VStack>}
+    </VStack>;
+  })}</>;
+}
 
 export type PickerAction = {
+  category?: TileCategory;
   id: string;
   label: string;
   description?: string;
   tileTitle?: string;
-  run: () => void;
+  switchTo?: {title: string; run: () => void};
+  run: (host?: HTMLElement | null) => void;
 };
 
-export function CommandPicker({title, actions, dialog, onDismiss}: {
+function SwitchIcon(props: SVGProps<SVGSVGElement>) {
+  return <svg {...props} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.5}
+    strokeLinecap="round" strokeLinejoin="round"><path d="M2 8h9M7 4l4 4-4 4M14 3v10" /></svg>;
+}
+
+export function SwitchTileButton({title, onClick}: {title: string; onClick: MouseEventHandler<HTMLButtonElement>}) {
+  const label = `Switch to ${title}`;
+  return <button type="button" className="tile-icon" aria-label={label} title={label} onClick={onClick}>
+    <Icon icon={SwitchIcon} size="sm" aria-hidden="true" />
+  </button>;
+}
+
+export function CommandPicker({title, actions, filter, onDismiss}: {
+  filter?: ReactNode;
   title: string;
   actions: readonly PickerAction[];
-  dialog: RefObject<HTMLElement | null>;
   onDismiss: () => void;
 }) {
-  const commands = title === 'Command palette';
   const [query, setQuery] = useState('');
   const search = useRef<HTMLInputElement>(null);
+  const {local} = useContext(PopupSettings);
   const normalized = query.trim().toLocaleLowerCase();
   const terms = normalized.split(/\s+/).filter(Boolean);
   const filtered = terms.length ? actions.filter(({label, description}) => {
@@ -36,38 +74,17 @@ export function CommandPicker({title, actions, dialog, onDismiss}: {
     return terms.every(term => label.includes(term)) ? 3 : 4;
   }
 
-  useLayoutEffect(() => {
-    const element = dialog.current!;
-    if (commands) {
-      const doc = element.ownerDocument;
-      const trigger = doc.activeElement?.closest<HTMLElement>('.command-trigger') ??
-        [...doc.querySelectorAll<HTMLElement>('.command-trigger')].find(node => node.getClientRects().length);
-      element.toggleAttribute('data-anchored', Boolean(trigger));
-      const show = element.showPopover as (options?: {source: HTMLElement}) => void;
-      show.call(element, trigger ? {source: trigger} : undefined);
-    } else (element as HTMLDialogElement).showModal();
-    search.current?.focus({preventScroll: true});
-    return () => {
-      if (element.matches(':popover-open')) element.hidePopover();
-      else if (element.hasAttribute('open')) (element as HTMLDialogElement).close();
-    };
-  }, [dialog, commands]);
-
-  function dismiss() {
-    if (commands) dialog.current?.hidePopover();
-    else (dialog.current as HTMLDialogElement | null)?.close();
-    onDismiss();
-  }
+  useEffect(() => { search.current?.focus({preventScroll: true}); }, []);
 
   function activate(action: PickerAction) {
-    dismiss();
+    onDismiss();
     action.run();
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLElement>) {
     if (event.defaultPrevented || event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
     const fromSearch = event.target === search.current;
-    if (event.key === 'Enter' && fromSearch && filtered[0]) {
+    if (event.key === 'Enter' && fromSearch && filtered[0] && (!filter || terms.length)) {
       event.preventDefault();
       activate(filtered[0]);
     } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -80,29 +97,27 @@ export function CommandPicker({title, actions, dialog, onDismiss}: {
     }
   }
 
-  const body = <VStack gap={commands ? 1 : 2}>
-      {!commands && <HStack vAlign="center" hAlign="between" gap={2}>
-        <Text as="h2">{title}</Text>
-        <Button label="Close" size="sm" variant="ghost" onClick={dismiss} />
-      </HStack>}
-      <TextInput size={commands ? 'sm' : undefined} ref={search} label={`Search ${title.toLocaleLowerCase()}`} isLabelHidden startIcon="search" hasClear placeholder={title === 'Tile catalog' ? 'Search tiles…' : 'Search commands…'}
-        autoComplete="off" hasSpellCheck={false} value={query} onChange={setQuery} width="100%" />
-      <VStack className="workbench-command-results" gap={0} data-filtering={terms.length || undefined}>
-        {filtered.map(action => <HStack key={action.id} vAlign="center" hAlign="between" gap={2}>
-          <Button className="workbench-command-choice" size="sm" variant="ghost" width="100%"
-            label={action.label} onClick={() => activate(action)} />
-          {action.description && <Text type="supporting" color="secondary" className="workbench-command-detail">{action.description}</Text>}
-        </HStack>)}
-        {!filtered.length && <Text role="status" color="secondary">{query.trim() ? 'No matches' : 'No actions available'}</Text>}
-      </VStack>
-    </VStack>;
-  if (commands) return <section ref={dialog} className="workbench-command-picker" popover="auto"
-    aria-label={title} role="dialog" onKeyDown={onKeyDown}
-    onToggle={event => { if (event.newState === 'closed') onDismiss(); }}>
-    {body}
-  </section>;
-  return <dialog ref={element => { dialog.current = element; }} className="workbench-command-picker"
-    aria-label={title} onKeyDown={onKeyDown} onCancel={event => { event.preventDefault(); dismiss(); }}>
-    {body}
-  </dialog>;
+  const row = (action: PickerAction) => <HStack key={action.id} vAlign="center" hAlign="between" gap={2}>
+    <Button className="workbench-command-choice" size="sm" variant="ghost" width="100%"
+      label={action.label} aria-description={action.description} onClick={() => activate(action)} />
+    {action.switchTo ? <SwitchTileButton title={action.switchTo.title}
+      onClick={() => { onDismiss(); action.switchTo!.run(); }} /> : action.description &&
+      <Text type="supporting" color="secondary" className="workbench-command-detail">{action.description}</Text>}
+  </HStack>;
+
+  return <VStack gap={2} padding={3} onKeyDown={onKeyDown}>
+    <HStack vAlign="center" hAlign="between" gap={2}>
+      <Text as="h2">{title}</Text>
+      <Button label="Close" size="sm" variant="ghost" onClick={onDismiss} />
+    </HStack>
+    <TextInput ref={search} hasAutoFocus={!local} label={`Search ${title.toLocaleLowerCase()}`} isLabelHidden startIcon="search" hasClear placeholder={title === 'Tile catalog' ? 'Search tiles…' : 'Search commands, settings and tiles…'}
+      autoComplete="off" hasSpellCheck={false} value={query} onChange={setQuery} width="100%" />
+    {filter}
+    <VStack className="workbench-command-results" gap={0} data-filtering={terms.length || undefined}>
+      {filter
+        ? <TileGroups items={filtered} filtering={!!terms.length} category={action => action.category ?? 'Manage'} render={row} />
+        : filtered.map(row)}
+      {!filtered.length && <Text role="status" color="secondary">{query.trim() ? 'No matches' : 'No actions available'}</Text>}
+    </VStack>
+  </VStack>;
 }

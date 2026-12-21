@@ -1,5 +1,6 @@
-import {adjacentPane, defaultLayout, findNode, MAX_LAYOUT_TILES, MAX_RATIO, MIN_RATIO} from '../shared/layout';
-import type {HiddenPane, LayoutState, Pane, Split, Tile, Tree} from '../shared/api';
+import {adjacentPane, defaultLayout, findNode, validMinimum, MAX_LAYOUT_TILES, MAX_RATIO, MIN_RATIO} from '../shared/layout';
+import {builtinKind, type HiddenPane, type LayoutState, type Pane, type Split, type Tile, type TileMinimum, type Tree} from '../shared/api';
+import {parseUserTileInstance} from '../../user-tiles/shared/api';
 
 export type LayoutAction =
   | {type: 'focus' | 'maximize' | 'hide' | 'restore'; pane: string}
@@ -8,6 +9,7 @@ export type LayoutAction =
   | {type: 'close'; tile: Tile}
   | {type: 'swap'; pane: string; target: string}
   | {type: 'move'; tile: Tile; pane: string; zone: 'center' | 'left' | 'right' | 'top' | 'bottom'; before?: Tile}
+  | {type: 'minimum'; tile: Tile; size: TileMinimum}
   | {type: 'resize'; split: string; ratio: number}
   | {type: 'lock'}
   | {type: 'reset'};
@@ -20,6 +22,31 @@ export function visibleTiles(panes: readonly Pane[], maximized: Pane | undefined
   else if (maximized) active.add(maximized.active);
   else for (const pane of panes) active.add(pane.active);
   return active;
+}
+
+export function tileChoices<T extends {value: Tile | {id: string}}>(
+  available: readonly T[], placed: ReadonlySet<Tile>, origin: Tile, hideOpen: boolean,
+) {
+  const copies = new Map<string, Tile[]>();
+  function key(value: T['value']) {
+    if (typeof value !== 'string') return 'user:' + value.id;
+    return builtinKind(value) ?? 'user:' + parseUserTileInstance(value)!.definitionId;
+  }
+  for (const tile of placed) {
+    const id = key(tile);
+    const group = copies.get(id);
+    if (group) group.push(tile);
+    else copies.set(id, [tile]);
+  }
+  const result: {choice: T; target?: Tile}[] = [];
+  for (const choice of available) {
+    const matches = copies.get(key(choice.value));
+    if (!matches) result.push({choice});
+    else if (!hideOpen) {
+      result.push({choice, target: matches[(matches.indexOf(origin) + 1) % matches.length]});
+    }
+  }
+  return result;
 }
 
 function sameStructure(a: Tree, b: Tree): boolean {
@@ -271,7 +298,36 @@ function moveTile(state: LayoutState, target: Pane, action: Extract<LayoutAction
   return focusPane({...state, root: addToSplit(state.root, target.id, pane, split, axis, 0.5, after)}, pane.id);
 }
 
+export function minimumExtent(node: Tree, axis: Split['axis'], minimums: LayoutState['minimums'], divider: number): number {
+  if (node.type === 'pane') {
+    const size = minimums?.[node.active];
+    return Math.max(50, (axis === 'row' ? size?.width : size?.height) ?? 0);
+  }
+  const first = minimumExtent(node.first, axis, minimums, divider);
+  const second = minimumExtent(node.second, axis, minimums, divider);
+  return axis === node.axis ? first + second + divider : Math.max(first, second);
+}
+
+function withMinimum(state: LayoutState, tile: Tile, size?: TileMinimum): LayoutState {
+  const minimums = {...state.minimums};
+  if (size && (size.width || size.height)) minimums[tile] = size;
+  else delete minimums[tile];
+  const next: LayoutState = {...state, minimums};
+  if (!Object.keys(minimums).length) delete next.minimums;
+  return next;
+}
+
 export function reducer(state: LayoutState, action: LayoutAction): LayoutState {
+  const next = applyAction(state, action);
+  if (next === state || !next.minimums || !['replace', 'close', 'open'].includes(action.type)) return next;
+  let result = next;
+  for (const tile of Object.keys(next.minimums) as Tile[]) {
+    if (!findTile(next.root, tile) && !next.hidden?.some(pane => pane.tabs.includes(tile))) result = withMinimum(result, tile);
+  }
+  return result;
+}
+
+function applyAction(state: LayoutState, action: LayoutAction): LayoutState {
   if (action.type === 'lock') return {...state, locked: !state.locked};
   if (action.type === 'open') {
     const existing = findTile(state.root, action.tile);
@@ -279,6 +335,11 @@ export function reducer(state: LayoutState, action: LayoutAction): LayoutState {
   }
   if (state.locked && action.type !== 'select' && action.type !== 'focus') return state;
   if (action.type === 'reset') return defaultLayout();
+  if (action.type === 'minimum') {
+    const {tile, size} = action;
+    if (!findTile(state.root, tile) || !validMinimum(size.width) || !validMinimum(size.height)) return state;
+    return withMinimum(state, tile, size);
+  }
   if (action.type === 'close') {
     const pane = findTile(state.root, action.tile);
     return pane ? removeTab(state, pane, action.tile) : removeHiddenTab(state, action.tile);

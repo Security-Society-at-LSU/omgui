@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {formatShortcut, KEYMAP, matchShortcut, zoomDirection, type ShortcutDialog, type ShortcutEvent, type ShortcutTarget} from './keymap';
+import {formatShortcut, KEYMAP, matchCustomShortcut, matchShortcut, zoomDirection, type ShortcutDialog, type ShortcutEvent, type ShortcutTarget} from './keymap';
 import {usesCommandModifier} from './platform';
 
 function keyEvent(overrides: Partial<ShortcutEvent> = {}): ShortcutEvent {
@@ -225,7 +225,7 @@ test('conversation find works from the input without taking the sidebar chord or
   assert.equal(matchShortcut(keyEvent({...ctrlFind, target: mockTarget({docHasOpenPopover: true})})), null);
 });
 
-test('Live Agents and project switching shortcuts work from the input and message log', () => {
+test('Agents and project switching shortcuts work from the input and message log', () => {
   for (const tagName of ['TEXTAREA', 'SECTION']) {
     const target = mockTarget({tagName});
     assert.equal(matchShortcut(keyEvent({key: 'a', code: 'KeyA', altKey: true, target}))?.id, 'panel.agents');
@@ -237,7 +237,7 @@ test('Live Agents and project switching shortcuts work from the input and messag
   assert.equal(matchShortcut(keyEvent({key: 'a', code: 'KeyA', altKey: true, target})), null);
 });
 
-test('macOS Option+A can open Live Agents from the message log without blocking å in the input', () => {
+test('macOS Option+A can open Agents from the message log without blocking å in the input', () => {
   const chord = {key: 'å', code: 'KeyA', altKey: true};
   const options = {platform: 'MacIntel'};
   assert.equal(matchShortcut(keyEvent({...chord, target: mockTarget({tagName: 'TEXTAREA'})}), options), null);
@@ -255,6 +255,33 @@ test('input focus is global on the platform primary modifier without taking the 
     assert.equal(matchShortcut(keyEvent({...chord, ...primary}), {platform})?.id, 'input.focus');
     assert.equal(matchShortcut(keyEvent({...chord, ...other}), {platform}), null);
     assert.equal(matchShortcut(keyEvent({...chord, ...primary, shiftKey: true}), {platform})?.id, 'layout.lock.toggle');
+  }
+});
+
+test('tile dialogs guard local inputs while other tiles keep their built-in and profile shortcuts', () => {
+  const local: ShortcutDialog = {closest: selector => selector === 'dialog[open][data-tile-dialog]' ? local : null};
+  const nested: ShortcutDialog = {closest: local.closest};
+  const global: ShortcutDialog = {};
+  const ownerDocument = {
+    querySelectorAll: (selector: string) => selector.includes(':popover-open') ? [nested] : [local],
+  };
+  const other: ShortcutTarget = {ownerDocument};
+  const inside: ShortcutTarget = {ownerDocument, closest: () => local};
+  const palette = keyEvent({key: 'k', ctrlKey: true, target: other});
+  const custom = {...palette, key: 'r'};
+  const bindings = [{keys: {key: 'r', modifiers: ['ctrl'] as const}, value: 'review'}];
+  assert.equal(matchShortcut(palette)?.id, 'palette.toggle');
+  assert.equal(matchCustomShortcut(custom, bindings), 'review');
+  assert.equal(matchShortcut({...palette, target: inside}), null);
+  assert.equal(matchCustomShortcut({...custom, target: inside}, bindings), null);
+  const focus = {...palette, key: 'l', target: inside};
+  assert.equal(matchShortcut(focus, {workspacePage: local})?.id, 'input.focus');
+  assert.equal(matchShortcut({...focus, target: {...inside, closest: () => nested}}, {workspacePage: local}), null);
+  for (const selector of ['dialog[open]', ':popover-open']) {
+    const target = {ownerDocument: {querySelectorAll: (query: string) =>
+      query.includes(selector) ? [local, global] : [local]}};
+    assert.equal(matchShortcut({...palette, target}), null);
+    assert.equal(matchCustomShortcut({...custom, target}, bindings), null);
   }
 });
 

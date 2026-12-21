@@ -2,10 +2,10 @@ import {useMemo, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
+import {TileTabs} from '../../../ui/TileTabs';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
@@ -105,12 +105,8 @@ function ThemeInspector({snapshot, busy, apply}: {snapshot: ThemeSnapshot; busy:
   return <Collapsible defaultIsOpen={false} trigger="Theme inspector and overrides">
     <VStack gap={3}>
       <Text type="supporting">Inspect resolved values and their sources. Overrides apply only to the current profile. Use numbers without units, colors such as #9cc4ff or accent@0.5, or the theme’s named values.</Text>
-      <SegmentedControl size="sm" label="Value type" value={mode} onChange={value => {
-        if (value === 'tokens' || value === 'recipes') setMode(value);
-      }}>
-        <SegmentedControlItem value="tokens" label="Tokens" />
-        <SegmentedControlItem value="recipes" label="Recipes" />
-      </SegmentedControl>
+      <TileTabs label="Value type" value={mode} onChange={setMode}
+        options={[{value: 'tokens', label: 'Tokens'}, {value: 'recipes', label: 'Recipes'}]} />
       {mode === 'tokens' ? <Selector size="sm" label="Token group" width="100%" value={chosenCategory}
         options={options(groups.tokens.keys())} onChange={value => setCategory(value ?? 'color')} />
         : <>
@@ -156,9 +152,8 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
   return <Collapsible defaultIsOpen={false} trigger="Appearance gallery">
     <VStack gap={3}>
       <Text type="supporting">Try the active theme with sample content. Nothing in this gallery changes your settings or sessions.</Text>
-      <SegmentedControl label="Preview width" size="sm" value={narrow ? 'narrow' : 'wide'} onChange={value => setNarrow(value === 'narrow')}>
-        <SegmentedControlItem value="wide" label="Wide" /><SegmentedControlItem value="narrow" label="Narrow" />
-      </SegmentedControl>
+      <TileTabs label="Preview width" value={narrow ? 'narrow' : 'wide'} onChange={value => setNarrow(value === 'narrow')}
+        options={[{value: 'wide', label: 'Wide'}, {value: 'narrow', label: 'Narrow'}]} />
       <CheckboxInput label="Enlarge sample text (200%)" size="sm" value={enlarged} onChange={setEnlarged} />
       <HStack gap={2} width="100%" maxWidth={narrow ? '22.5rem' : undefined} wrap="wrap">
         <VStack as="section" padding={3} data-omgui-recipe="container.side" aria-label="Sample sessions"
@@ -272,7 +267,7 @@ function ThemeFiles({snapshot, busy, apply}: {snapshot: ThemeSnapshot; busy: boo
   </>;
 }
 
-export function ThemeAppearance() {
+export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} = {}) {
   const {snapshot, error, edit} = useLiveTheme();
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{message: string; error: boolean; activeTheme?: string}>();
@@ -300,21 +295,25 @@ export function ThemeAppearance() {
   return <VStack gap={3}>
     {error && <p className="preferences-error" role="alert">{error}</p>}
     {!snapshot ? !error && <Text type="supporting" role="status">Loading themes…</Text> : <>
-      <Text as="p" role="status" style={{overflowWrap: 'anywhere'}}>Active profile: {(!error && snapshot.profileName) || 'Unavailable'}</Text>
+      {!inWorkspace && <Text as="p" role="status" style={{overflowWrap: 'anywhere'}}>Active profile: {(!error && snapshot.profileName) || 'Unavailable'}</Text>}
       <Selector label="Theme" value={snapshot.choices.some(choice => choice.id === snapshot.active) ? snapshot.active : 'system'}
         options={snapshot.choices.map(choice => ({value: choice.id, label: choice.name}))} width="100%" size="sm" isDisabled={busy}
         onChange={value => {if (value && value !== snapshot.active) void apply({kind: 'select', id: value}, 'Theme saved.');}} />
+      {inWorkspace && <>
       <CheckboxInput label="Plain background" size="sm" value={snapshot.values['window.plain'] === 'true'} isDisabled={busy}
         description="Turn off decorative backgrounds and window transparency for this profile."
         onChange={value => void apply({kind: 'plain', value})} />
       <ThoughtStreamControl snapshot={snapshot} busy={busy} apply={apply} />
+      </>}
       {snapshot.notices.length > 0 && <VStack gap={1} role="status">
         <Heading level={3}>Theme notices</Heading>
         {[...new Set(snapshot.notices)].map(notice => <Text key={notice} as="p" type="supporting">{notice}</Text>)}
       </VStack>}
+      {inWorkspace && <>
       <ThemeGallery values={snapshot.values} />
       <ThemeInspector snapshot={snapshot} busy={busy} apply={apply} />
       <ThemeFiles snapshot={snapshot} busy={busy} apply={apply} />
+      </>}
     </>}
     {feedback && <p className={feedback.error ? 'preferences-error' : undefined}
       role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}

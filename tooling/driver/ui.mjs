@@ -29,7 +29,7 @@ async function inPage(action, args, input) {
   const settings = document.querySelector('dialog[open][aria-label="Settings"]');
   const resetDialog = document.querySelector('dialog[open][aria-label="Reset layout?"]');
   const menu = document.querySelector('.tile-popover:popover-open');
-  const commandPalette = document.querySelector('[popover]:popover-open[aria-label="Command palette"]');
+  const commandPalette = document.querySelector('dialog[open][aria-label="Command palette"], [popover]:popover-open[aria-label="Command palette"]');
   const tileCatalog = document.querySelector('dialog[open][aria-label="Tile catalog"]');
   const main = [...document.querySelectorAll('main, [role="main"]')].find(visible);
   const button = (title, scope = document) => [...(scope?.querySelectorAll('button') ?? [])]
@@ -178,6 +178,14 @@ function clickPoint(contents, description, point, options) {
 export async function click(contents, description, locate, options = {}) {
   const point = await pointerTarget(contents, description, locate, options);
   return clickPoint(contents, description, point, options);
+}
+
+export async function rightClick(contents, description, locate, options = {}) {
+  const point = await pointerTarget(contents, description, locate, options);
+  for (const type of ['mouseDown', 'mouseUp']) {
+    contents.sendInputEvent({type, button: 'right', clickCount: 1, ...point});
+  }
+  return afterInput(contents, `right-clicking ${description}`, options);
 }
 
 export async function clickRemote(contents, description, call, objectId) {
@@ -425,5 +433,5 @@ export async function traceScrollReversal(contents) {
 
 export const tileUI = {
   appData, chooseByKeyboard, chooseFromPicker, click, clickAndType, clickButton, clickTab, drag, dragTo, evaluate, expectPage, focusButtonByKeyboard,
-  focusElement, focusWindow, hover, press, resizeBetween, screenshot, selectSession, traceScrollReversal, type, typeMessage, waitFor, wheel,
+  focusElement, focusWindow, hover, press, resizeBetween, rightClick, screenshot, selectSession, traceScrollReversal, type, typeMessage, waitFor, wheel,
 };

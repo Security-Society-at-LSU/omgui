@@ -3,7 +3,7 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import {DropdownMenu, DropdownMenuDivider, DropdownMenuItem} from '@astryxdesign/core/DropdownMenu';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog} from '@astryxdesign/core/Dialog';
+import {Dialog} from '../../../ui/TileDialog';
 import {Icon} from '@astryxdesign/core/Icon';
 import {FolderIcon, PlusIcon} from '../../../ui/SidebarIcons';
 import {Card} from '@astryxdesign/core/Card';
@@ -211,25 +211,25 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
   );
 }
 
-type NewProjectDraft = {folder: ChosenProjectFolder | null; error?: string};
+type NewProjectDraft = {host: HTMLElement | null; folder: ChosenProjectFolder | null; error?: string};
 
 export function useNewProject() {
   const [draft, setDraft] = useState<NewProjectDraft>();
   const choosing = useRef(false);
-  const open = useCallback(async () => {
+  const open = useCallback(async (host: HTMLElement | null = null) => {
     if (choosing.current || client().host !== 'desktop') return;
 
     if (!document.hasFocus()) {
       window.focus();
-      setDraft({folder: null});
+      setDraft({host, folder: null});
       return;
     }
     choosing.current = true;
     try {
       const folder = await client().chooseProjectFolder();
-      if (folder) setDraft({folder});
+      if (folder) setDraft({host, folder});
     } catch (error) {
-      setDraft({folder: null, error: errorMessage(error)});
+      setDraft({host, folder: null, error: errorMessage(error)});
     } finally {
       choosing.current = false;
     }

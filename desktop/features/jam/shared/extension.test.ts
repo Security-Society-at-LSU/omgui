@@ -66,7 +66,7 @@ test('a detached review gesture does not allow a library mutation', async () => 
   const api = createOmguiBridge({
     invoke: async channel => { calls.push(channel); },
     sendSync: () => assert.fail('Unexpected synchronous IPC'),
-  }, () => false, action => allowsDetachedGesture('decisions', action));
+  }, () => false, action => allowsDetachedGesture('session', action));
   await api.jamAction('s', {kind: 'review', run: 'r1', path: 'gate', token: '0123456789abcdef', allow: false});
   await assert.rejects(api.jamLibrary('s', {kind: 'run', name: 'check', source: ''}), /user gesture/);
   assert.deepEqual(calls, ['omgui:jamAction']);
@@ -78,17 +78,17 @@ test('disabled extensions round-trip existing saved layouts but cannot authorize
   const layout = {root: {type: 'pane', id: 'main', tabs: ['jam', 'jam.board', 'jam.graph'], active: 'jam.board'},
     focus: 'main', maximized: null, locked: false};
   const saved = new TextEncoder().encode(JSON.stringify(layout));
-  assert.deepEqual(parseStoredLayout(saved)?.root, layout.root);
-  assert.equal(parseStoredTileKey('tile:jam.board'), 'tile:jam.board');
+  assert.deepEqual(parseStoredLayout(saved)?.root, {...layout.root, tabs: ['jam'], active: 'jam'});
+  assert.equal(parseStoredTileKey('tile:jam.board'), 'tile:jam');
   assert.equal(allowsDetachedGesture('jam', 'jamReview'), false);
 });
 
 test('Jam tiles retain placement keys and narrowly scoped detached actions', () => {
   const board = resolveTileId('jam.board');
   assert.ok(board);
-  assert.equal(tilePlacementKey(board), 'tile:jam.board');
-  assert.equal(parseStoredTileKey('tile:jam.board'), 'tile:jam.board');
-  for (const tile of ['chat', 'decisions', 'jam', 'jam.graph', 'jam.board']) {
+  assert.equal(tilePlacementKey(board), 'tile:jam');
+  assert.equal(parseStoredTileKey('tile:jam.board'), 'tile:jam');
+  for (const tile of ['chat', 'session', 'jam']) {
     assert.equal(allowsDetachedGesture(tile, 'jamReview'), true);
     assert.equal(allowsDetachedGesture(tile, 'jamLibrary'), tile.startsWith('jam'));
   }

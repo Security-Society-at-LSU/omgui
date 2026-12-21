@@ -2,6 +2,7 @@ import {client} from './client';
 import {useEffect, useState, useSyncExternalStore, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
+import {Collapsible} from '@astryxdesign/core/Collapsible';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
@@ -255,6 +256,7 @@ export function AccountsPanel() {
       </HStack>
       {client().host !== 'desktop' && <Text as="p" type="supporting">Manage sign-in on the desktop computer.</Text>}
 
+      <Text as="p" type="supporting">Sign-ins apply across chats on this device.</Text>
       {loading && state.providers.length === 0 ? (
         <Text as="p" role="status" color="secondary">Reading sign in status…</Text>
       ) : loadError && state.providers.length === 0 ? (
@@ -270,18 +272,17 @@ export function AccountsPanel() {
           {groups.length === 0 ? (
             <Text as="p" color="secondary">No providers</Text>
           ) : (
-            <VStack gap={3} className="accounts-groups">
+            <VStack gap={3}>
               {groups.map(group => (
                 <Card key={group.harnessName}>
-                  <section className="accounts-group" aria-label={group.harnessName}>
-                    <Heading level={3}>{group.harnessName}</Heading>
+                  <Collapsible defaultIsOpen={false} chevronPosition="start" trigger={group.harnessName}>
                     <VStack gap={3}>
                       {group.entries.map(entry => {
                         const id = providerKeyId(entry.key);
                         return <ProviderRow key={id} entry={entry} flow={flows[id]} store={store} />;
                       })}
                     </VStack>
-                  </section>
+                  </Collapsible>
                 </Card>
               ))}
             </VStack>

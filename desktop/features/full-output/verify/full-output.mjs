@@ -100,7 +100,7 @@ export async function exerciseFullOutput(window, clipboard, {click, clickButton,
 
   const copyLabel = 'Copy full output';
   function observeRow({button, point, transcript, visible}, surface, title, check, label) {
-    const panel = surface === 'chat' ? transcript : document.querySelector('section[aria-label="Background Jobs"]');
+    const panel = surface === 'chat' ? transcript : document.querySelector('section[aria-label="Jobs"]');
     const isChat = surface === 'chat';
     const row = [...(panel?.querySelectorAll(isChat ? '.transcript-activity[data-kind="command"]' : '.activity-card') ?? [])]
       .find(node => visible(node) && (isChat
@@ -168,7 +168,9 @@ export async function exerciseFullOutput(window, clipboard, {click, clickButton,
   }
 
   await clickButton(contents, 'Add tile', {pane: 'chat'});
-  await clickButton(contents, 'Background Jobs', 'menu');
+  await clickButton(contents, 'View', 'menu');
+  await clickButton(contents, 'Session', 'menu');
+  await click(contents, 'Jobs in Session', () => document.querySelector('.session-tile [role="tab"][data-value="jobs"]'));
   await expand('jobs', command);
   await checkRow('jobs', command, 'preview');
   await copy('jobs');

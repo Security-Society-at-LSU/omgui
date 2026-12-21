@@ -308,11 +308,12 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
     return () => cancelAnimationFrame(frame);
   }, [selection, selectionView]);
   return <VStack ref={panel} gap={3} className="usage-panel">
-    <HStack gap={2} align="center" justify="between">
+    <HStack gap={2} align="center" justify="between" wrap="wrap">
       <Text type="supporting" color="secondary" role="status">{live.loading || !report ? 'Reading subscriptions and usage…' : updated}</Text>
       <Button label="Refresh" size="sm" isLoading={live.loading} isDisabled={!!spending} onClick={() => { void refresh('live', true); }} />
     </HStack>
     <SessionTotals session={session} revision={revision} />
+    <Text type="supporting" color="secondary">Account limits span chats. Session totals cover this chat.</Text>
     {resetError && <Text role="alert" className="usage-error">{resetError}</Text>}
     {report?.reportError && <Text role="alert" className="usage-error">{report.reportError}</Text>}
     {report && !failed && report.providers.length === 0 && <Text color="secondary">No subscriptions or usage reported.</Text>}

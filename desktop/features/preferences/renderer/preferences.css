@@ -24,7 +24,7 @@
   border: 0;
 }
 
-.preferences-panel .preferences-fields fieldset label:has(input[type='checkbox']) {
+.preferences-panel:not(.models-screen) .preferences-fields fieldset label:has(input[type='checkbox']) {
   display: block;
 }
 
@@ -50,7 +50,7 @@
   --layout-padding-inner-y: var(--spacing-4);
 }
 
-.astryx-dialog.preferences-dialog {
+.preferences-dialog {
   container: preferences-dialog / inline-size;
 }
 
@@ -93,6 +93,18 @@
   overscroll-behavior: contain;
 }
 
+.preferences-panel .configs-nav {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.preferences-panel .configs-target {
+  min-inline-size: 0;
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--color-background-body);
+}
+
 .preferences-panel .preferences-nav-label {
   padding: var(--spacing-1) var(--spacing-2);
 }
@@ -119,6 +131,12 @@
   scrollbar-width: thin;
   overscroll-behavior: contain;
   container: preferences-content / inline-size;
+}
+
+.preferences-panel .preferences-content[aria-label='Harnesses'] > section {
+  block-size: auto;
+  overflow: visible;
+  padding: 0;
 }
 
 .preferences-panel.preferences-shell > .preferences-content:focus-visible {
@@ -173,9 +191,9 @@
   max-inline-size: 100%;
   min-inline-size: 0;
   padding: var(--spacing-2);
-  border: thin solid var(--color-border);
+  border: none;
   border-radius: var(--radius-element);
-  background: var(--color-background-card);
+  background: var(--color-overlay-pressed);
   color: var(--color-text-primary);
   font: inherit;
 }
@@ -215,11 +233,25 @@
   }
 
   .preferences-panel .preferences-nav {
-    grid-template-columns: repeat(auto-fit, minmax(min(7.5rem, 100%), 1fr));
-    gap: var(--spacing-2);
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--spacing-1);
     padding: var(--spacing-2) var(--spacing-3);
     border-inline-end: none;
     border-block-end: thin solid var(--color-border);
+  }
+
+  .preferences-panel .configs-target {
+    flex-basis: 100%;
+  }
+
+  .preferences-panel .preferences-nav .preferences-nav-group {
+    display: contents;
+  }
+
+  .preferences-panel .preferences-nav .preferences-nav-label {
+    display: none;
   }
 
   .preferences-panel.preferences-shell > .preferences-content {
@@ -335,54 +367,79 @@
 }
 
 .preferences-panel.models-screen {
-  container: models / inline-size;
-  grid-template-columns: minmax(0, 1fr);
+  container: models / size;
+  grid-template-columns: minmax(0, 46rem);
+  justify-content: center;
+  padding-block-start: 0;
+  scroll-padding-block-start: var(--spacing-12);
 }
 
 .models-screen .models-nav {
-  padding-block-end: var(--spacing-3);
-  border-block-end: thin solid var(--color-border);
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  display: flex;
+  margin-block-start: var(--spacing-2);
+  padding: var(--spacing-1);
+  border-radius: var(--radius-element);
+  background: var(--color-background-surface);
 }
 
-.models-screen .models-nav button[aria-pressed='false'] {
-  color: var(--color-text-secondary);
+.models-screen :is(h3, h4, summary) {
+  font-size: var(--text-body-size);
 }
 
-.models-screen .models-search > :first-child,
-.models-screen .models-rows li > :not(input, svg, button),
-.models-screen .models-fields > label {
-  min-inline-size: 0;
-  flex: 1;
-}
-
-.models-screen .models-rows {
-  gap: 0;
-}
-
-.models-screen .models-rows li {
-  flex-wrap: nowrap;
-  padding-block: var(--spacing-3);
-  padding-inline: var(--spacing-1);
-}
-
-.models-screen .models-rows li > svg,
-.models-screen .models-preview svg {
-  color: var(--color-info);
-  flex-shrink: 0;
-}
-
-.models-screen .models-rows li:hover {
-  background: var(--color-background-card);
-}
-
-.models-screen .preferences-fields.models-editor {
-  gap: var(--spacing-4);
-  max-inline-size: 52rem;
-  justify-self: center;
+.models-screen .preferences-fields {
   grid-template-columns: minmax(0, 1fr);
+  gap: var(--spacing-3);
 }
 
-.models-screen .models-editor .models-fields {
+.models-screen .preferences-fields fieldset {
+  min-inline-size: 0;
+  inline-size: 100%;
+  padding: 0;
+  border: 0;
+}
+
+.models-screen .preferences-fields legend {
+  padding-block-end: var(--spacing-2);
+  font-weight: var(--text-label-weight);
+}
+
+.models-screen .preferences-fields label {
+  min-inline-size: 0;
+  grid-template-columns: minmax(0, 1fr);
+  color: var(--color-text-primary);
+  font-size: var(--text-supporting-size);
+  font-weight: var(--text-label-weight);
+}
+
+.models-screen .preferences-fields :is(input:not([type='checkbox']), textarea, select) {
+  inline-size: 100%;
+  border: 0;
+  background: var(--color-accent-muted);
+  font-size: var(--text-body-size);
+  font-weight: var(--text-body-weight);
+  min-block-size: var(--spacing-10);
+  padding-inline: var(--spacing-3);
+}
+
+.models-screen .preferences-fields select {
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.models-screen .preferences-fields :is(input, textarea)::placeholder {
+  color: color-mix(in srgb, var(--color-text-primary) 67%, var(--color-background-surface));
+  opacity: 1;
+}
+
+.models-screen .preferences-fields :is(input, textarea, select):focus-visible {
+  outline: calc(var(--spacing-1) / 2) solid var(--color-info);
+  outline-offset: 0;
+}
+
+.models-screen .models-fields {
   display: grid;
   inline-size: 100%;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -393,58 +450,161 @@
   grid-column: 1 / -1;
 }
 
-.models-screen .models-editor label {
-  font-weight: var(--text-label-weight);
-  grid-template-columns: minmax(0, 1fr);
+.models-screen .preferences-fields.models-agent-picker {
+  display: flex;
+  gap: var(--spacing-1);
+}
+
+.models-screen .models-agent-picker label {
+  flex: 1 1 12rem;
+}
+
+.models-screen .preferences-list li {
+  border: 0;
+  padding: 0;
+}
+
+.models-screen .models-rows li {
+  flex-wrap: nowrap;
+  padding: var(--spacing-1) var(--spacing-2);
+}
+
+.models-screen .models-rows li > :not(input, button) {
+  flex: 1;
+}
+
+.models-screen .models-checks {
+  display: grid;
+  inline-size: 100%;
+  gap: var(--spacing-1);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+
+.models-screen .models-checks label,
+.preferences-panel.models-screen .preferences-fields fieldset .models-checks label {
+  display: flex;
+  align-items: center;
   gap: var(--spacing-2);
-}
-
-.models-screen .models-editor label :is(input, select, textarea) {
+  color: var(--color-text-primary);
+  font-size: var(--text-body-size);
   inline-size: 100%;
-  font-weight: normal;
+  padding: var(--spacing-2);
+  cursor: pointer;
 }
 
-.models-screen .models-preview {
-  background: var(--color-background-card);
+.models-screen .models-groups {
+  inline-size: 100%;
+}
+
+.models-screen .models-groups .models-checks {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  max-block-size: none;
+}
+
+.models-screen .models-groups .models-section {
+  background: transparent;
+  padding-inline: 0;
+}
+
+.models-screen .models-checks label:has(:focus-visible) {
+  outline: thin solid var(--color-info);
+}
+
+.models-screen input[type='checkbox'] {
+  inline-size: var(--spacing-4);
+  block-size: var(--spacing-4);
+  accent-color: var(--color-accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.models-screen .models-rows li:hover,
+.models-screen .models-checks label:hover,
+.models-screen .models-section {
   border-radius: var(--radius-element);
-  inline-size: 100%;
+  background: color-mix(in srgb, var(--color-text-primary) 5%, transparent);
 }
 
-.models-screen .models-editor .models-actions {
-  border-block-start: thin solid var(--color-border);
+.models-screen .models-add-id label {
+  flex: 1 1 10rem;
+}
+
+.models-screen .models-id {
+  max-inline-size: 100%;
+  padding-inline-start: var(--spacing-2);
+  background: var(--color-accent-muted);
+  border-radius: var(--radius-element);
+}
+
+.models-screen .models-actions {
+  padding-block: var(--spacing-2);
 }
 
 .models-screen .models-actions > :last-child {
   margin-inline-start: auto;
 }
 
-.models-screen .models-actions > button {
+.models-screen .models-actions > button:first-child {
   color: var(--color-text-error);
 }
 
 .models-screen .models-section {
-  border-block-start: thin solid var(--color-border);
-  padding-block-start: var(--spacing-3);
+  inline-size: 100%;
+  padding-inline: var(--spacing-3);
   min-inline-size: 0;
 }
 
 .models-screen .models-section summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-2);
   cursor: pointer;
   font-weight: var(--text-label-weight);
+  padding-block: var(--spacing-2);
 }
 
-.models-screen .models-section[open] summary {
-  margin-block-end: var(--spacing-3);
+.models-screen .models-section summary::after {
+  content: "";
+  flex: none;
+  inline-size: var(--spacing-2);
+  block-size: var(--spacing-2);
+  border-block-start: calc(var(--spacing-1) / 2) solid currentColor;
+  border-inline-end: calc(var(--spacing-1) / 2) solid currentColor;
+  transform: rotate(45deg);
 }
 
-@container models (inline-size < 30rem) {
-  .models-screen .models-editor .models-fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.models-screen .models-section[open] > summary::after {
+  transform: rotate(135deg);
+}
 
+.models-screen .models-section[open] {
+  padding-block-end: var(--spacing-3);
+}
+
+.models-screen .models-section .models-checks {
+  max-block-size: 18rem;
+  overflow: auto;
+}
+
+@container models (inline-size < 18rem) {
   .models-screen .models-nav {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
+    position: static;
+  }
+}
+
+@container models (block-size < 14rem) {
+  .models-screen .models-nav {
+    position: static;
+    margin-block-start: var(--spacing-1);
+  }
+}
+
+@container models (inline-size < 34rem) {
+  .models-screen .models-fields {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

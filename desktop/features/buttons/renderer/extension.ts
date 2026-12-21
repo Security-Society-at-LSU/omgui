@@ -2,7 +2,7 @@ import {ExtensionRegistry, type Capability, type ExtensionManifest} from '../../
 import type {ActiveProfile, ProfileButton} from '../../profiles/shared/api';
 
 const owner = 'profile-buttons';
-const surfaces = ['chat', 'composer', 'buttons'];
+const surfaces = ['chat', 'profiles'];
 export function buttonCommand(id: string) { return `${owner}.${id}`; }
 
 export function buttonExtension(profile: Pick<ActiveProfile, 'origin' | 'buttons' | 'slug'>) {

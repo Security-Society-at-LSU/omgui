@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {ActivityRow} from '../shared/api';
-import {activityWindow, buildActivityTree, moveActivityFocus, relocateActivityAnchor} from './sessionActivityTree';
+import {activityWindow, buildActivityTree, moveActivityFocus, relocateActivityAnchor, timeWindow} from './sessionActivityTree';
 
 function row(id: number, kind: ActivityRow['kind'], fields: Partial<ActivityRow> = {}): ActivityRow {
   return {id: String(id), kind, label: `${kind} ${id}`, ancestors: [], ...fields};
@@ -92,4 +92,21 @@ test('keyboard navigation crosses mounted windows and reaches both ends of a 10,
   assert.ok(initial.end - initial.start <= 100 && final.end - final.start <= 100);
   const largeViewport = activityWindow(tree.entries.length, 5000, 1000);
   assert.ok(largeViewport.end - largeViewport.start <= 100);
+});
+
+test('timeline zoom preserves the pointer time, clamps panning and keeps a live selection stable', () => {
+  const full = {start: 1000, span: 800};
+  const partial = timeWindow(full, full, 1.25, 0.25);
+  assert.deepEqual(partial, {start: 1040, span: 640});
+  assert.deepEqual(timeWindow(full, partial, 1 / 1.25, 0.25), full);
+  const fine = timeWindow(full, partial, 1.25 ** 0.1, 0.25);
+  assert.ok(fine.span < partial.span && fine.span > partial.span / 1.25);
+  assert.equal(fine.start + fine.span / 4, full.start + full.span / 4);
+  const view = timeWindow(full, full, 2, 0.25);
+  assert.deepEqual(view, {start: 1100, span: 400});
+  assert.deepEqual(timeWindow(full, view, 0.5), full);
+  assert.deepEqual(timeWindow(full, {...view, start: 1700}), {start: 1400, span: 400});
+  assert.deepEqual(timeWindow(full, {...view, start: 900}), {start: 1000, span: 400});
+  assert.deepEqual(timeWindow({...full, span: 1200}, view), view);
+  assert.equal(timeWindow(full, view, 1000).span, 1);
 });

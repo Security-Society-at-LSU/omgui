@@ -327,7 +327,7 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
   await editDraft('Enter', '');
   await control('Effort', 'Medium');
 
-  await palette('projects', 'Open Projects tile');
+  await palette('projects', 'Manage projects');
   await clickButton(contents, 'Open', null, {until: ({button, ready, visible}, folder) => {
     const project = document.querySelector('[aria-label="Project Orchard"]');
     return visible(project) && project.innerText.includes(folder) && ready(button('New chat', project));
@@ -361,8 +361,9 @@ export async function exerciseComposer(window, {chooseByKeyboard, chooseFromPick
     !sessionPicker('Model role') && sessionPicker('Effort')?.innerText.trim() === 'High');
   await compactToolbar(true);
   await capture('composer-project');
-  await expectPage(contents, 'a new chat without a header or separate start button', ({main, button, visible}) =>
-    visible(main.querySelector('.new-chat-greeting')) && !main.querySelector('.chat-header-row') && !button('Start session', main));
+  await expectPage(contents, 'a new chat with composer controls but no active session header or separate start button', ({main, button, visible, ready}) =>
+    visible(main.querySelector('.new-chat-greeting')) && ready(button('Composer only', main)) &&
+    !main.querySelector('.chat-header') && !button('Start session', main));
   await palette('start session', 'Start session');
   await expectPage(contents, 'the active session header and controls', ({main, ready, visible}) =>
     visible(main.querySelector('.chat-header')) && ready(main.querySelector('[aria-label="Session controls"]')));

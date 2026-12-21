@@ -2,10 +2,11 @@ import {client} from './client';
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Tab, TabList} from '@astryxdesign/core/TabList';
+import {TileTabs} from '../../../ui/TileTabs';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
@@ -132,16 +133,12 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}
   return (
     <VStack as="section" ref={root} className="surfaces-tile" aria-label="Surfaces" width="100%" height="100%" minHeight={0}
       tabIndex={-1} data-document={documentMode || undefined}>
-      <HStack className="surfaces-strip" gap={2} align="center" paddingInline={2} paddingBlock={1}>
-        <TabList aria-label="Open surfaces" size="sm" overflow="scroll" value={active?.uri ?? LAUNCHER}
-          onChange={value => setChoice(value)}>
-          {open.map(entry => (
-            <Tab key={entry.uri} value={entry.uri} label={tabLabel(entry.name)} />
-          ))}
-          <Tab value={LAUNCHER} label="Open…" />
-        </TabList>
-        {active && <Button label={`Close ${tabLabel(active.name)}`} size="sm" variant="ghost" onClick={() => close(active)} />}
-      </HStack>
+      {open.length > 0 && <HStack className="surfaces-strip" gap={2} align="center" paddingInline={2} paddingBlock={1}>
+        <TileTabs label="Open surfaces" scroll value={active?.uri ?? LAUNCHER} onChange={setChoice}
+          options={[...open.map(entry => ({value: entry.uri, label: tabLabel(entry.name)})), {value: LAUNCHER, label: 'Open…'}]} />
+        {active && <Button label={`Close ${tabLabel(active.name)}`} size="sm" variant="ghost" isIconOnly
+          icon={<Icon icon="close" size="sm" />} tooltip={`Close ${tabLabel(active.name)}`} onClick={() => close(active)} />}
+      </HStack>}
       {loadError && <Banner status="error" container="section" role="alert" collapsible={false}
         title="Could not read the surfaces" description={loadError} />}
       {selecting ? <Text role="status">Opening surface…</Text> : active
@@ -162,6 +159,7 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
   error: string | null;
   run: (label: string, action: () => Promise<SurfaceEntry | null | void>) => Promise<void>;
 }) {
+  const [source, setSource] = useState('browser');
   const [url, setUrl] = useState('');
   const [address, setAddress] = useState('');
   const [password, setPassword] = useState('');
@@ -189,35 +187,38 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
   };
 
   return (
-    <VStack className="surfaces-body" gap={4} padding={3} minHeight={0} isScrollable>
+    <VStack className="surfaces-body surfaces-launcher" gap={2} padding={2} minHeight={0} isScrollable>
+      <TileTabs label="Surface source" value={source} onChange={setSource} options={[
+        {value: 'browser', label: 'Browser'}, ...(client().host === 'desktop' ? [{value: 'file', label: 'File'}] : []),
+        {value: 'vnc', label: 'VNC'}, {value: 'mcp', label: 'MCP'},
+      ]} />
       {error && <Banner status="error" container="section" role="alert" collapsible={false} title="The surface didn’t open" description={error} />}
       {pending && <Text as="p" role="status" color="secondary">{pending}…</Text>}
 
-      <VStack as="section" aria-label="Browser" gap={2}>
-        <Heading level={3}>Browser</Heading>
+      {source === 'browser' && <VStack as="section" aria-label="Browser" gap={2}>
         <HStack gap={2} align="end" wrap="wrap">
-          <TextInput label="Page address" isLabelHidden placeholder="Search or enter a URL" type="url" size="sm" width="100%"
+          <TextInput label="Page address" isLabelHidden placeholder="Search or enter a URL" controlClassName="surfaces-input" type="url" size="sm" width="100%"
             value={url} onChange={setUrl} onEnter={openUrl} isDisabled={!snapshot.browser}
             containerClassName="surfaces-field" />
           <Button label="Open" size="sm" variant="primary" isDisabled={!snapshot.browser || !url.trim() || busy} onClick={openUrl} />
         </HStack>
-        <Text type="supporting" className={browser.warning ? 'surfaces-warning' : undefined} color={browser.warning ? undefined : 'secondary'}>
-          {browser.text}
-        </Text>
         <SegmentedControl label="Capture" size="sm" value={snapshot.capture} onChange={value => {
           if ((value === 'screencast' || value === 'virtualDisplay') && value !== snapshot.capture) {
             void run('Changing the browser capture', () => api.surfacesSetCapture(value));
           }
         }}>
-          <SegmentedControlItem value="screencast" label="Headless screencast" />
-          <SegmentedControlItem value="virtualDisplay" label="Headed on a virtual display"
+          <SegmentedControlItem value="screencast" label="Headless" />
+          <SegmentedControlItem value="virtualDisplay" label="Virtual display"
             isDisabled={snapshot.virtualDisplayUnavailable !== null} />
         </SegmentedControl>
+        <Text type="supporting" className={browser.warning ? 'surfaces-warning' : undefined} color={browser.warning ? undefined : 'secondary'}>
+          {browser.text}
+        </Text>
         {capture && <Text type="supporting" className={capture.warning ? 'surfaces-warning' : undefined}
           color={capture.warning ? undefined : 'secondary'}>{capture.text}</Text>}
-      </VStack>
+      </VStack>}
 
-      {client().host === 'desktop' && <VStack as="section" aria-label="Document" gap={2}>
+      {source === 'file' && <VStack as="section" aria-label="Document" gap={2}>
         <Heading level={3}>Document</Heading>
         <HStack gap={2} align="center" wrap="wrap">
           <Button label="Open a file…" size="sm" variant="secondary" isDisabled={busy}
@@ -229,24 +230,24 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
         </Text>
       </VStack>}
 
-      <VStack as="section" aria-label="VM or desktop (VNC)" gap={2}>
+      {source === 'vnc' && <VStack as="section" aria-label="VM or desktop (VNC)" gap={2}>
         <Heading level={3}>VM or desktop (VNC)</Heading>
-        <TextInput label="VNC server" isLabelHidden placeholder="host:port, e.g. localhost:5900" size="sm" width="100%"
+        <TextInput label="VNC server" isLabelHidden placeholder="Host:port, e.g. localhost:5900" controlClassName="surfaces-input" size="sm" width="100%"
           value={address} onChange={setAddress} onEnter={connect} autoComplete="off" />
         <HStack gap={2} align="end" wrap="wrap">
-          <TextInput label="VNC password" isLabelHidden placeholder="Password (if the server asks)" type="password" size="sm"
+          <TextInput label="VNC password" isLabelHidden placeholder="Password (optional)" controlClassName="surfaces-input" type="password" size="sm"
             value={password} onChange={setPassword} onEnter={connect} autoComplete="off" containerClassName="surfaces-field" />
           <Button label="Connect" size="sm" variant="primary" isDisabled={!address.trim() || busy} onClick={connect} />
         </HStack>
         {vms.length > 0 && <OfferList offers={vms} busy={busy} onOpen={openOffer} />}
-      </VStack>
+      </VStack>}
 
-      <VStack as="section" aria-label="From MCP servers" gap={2}>
+      {source === 'mcp' && <VStack as="section" aria-label="From MCP servers" gap={2}>
         <Heading level={3}>From MCP servers</Heading>
         {declared.length > 0
           ? <OfferList offers={declared} busy={busy} onOpen={openOffer} />
           : <Text type="supporting" color="secondary">No MCP server declares a surface.</Text>}
-      </VStack>
+      </VStack>}
     </VStack>
   );
 }
@@ -457,10 +458,10 @@ function DocumentSurface({api, sessionId, entry, isVisible}: {
 
   return (
     <VStack className="surfaces-body" gap={2} padding={2} minHeight={0}>
-      <HStack gap={2} align="center" wrap="wrap">
-        <Button label="Zoom out" size="sm" variant="ghost" isDisabled={zoom <= ZOOM.min} onClick={() => adjustZoom(false)} />
+      <HStack className="surfaces-zoom" gap={1} align="center">
+        <Button label="Zoom out" tooltip="Zoom out" size="sm" variant="ghost" isDisabled={zoom <= ZOOM.min} onClick={() => adjustZoom(false)}>−</Button>
         <Text type="supporting" hasTabularNumbers>{Math.round(zoom * 100)}%</Text>
-        <Button label="Zoom in" size="sm" variant="ghost" isDisabled={zoom >= ZOOM.max} onClick={() => adjustZoom(true)} />
+        <Button label="Zoom in" tooltip="Zoom in" size="sm" variant="ghost" isDisabled={zoom >= ZOOM.max} onClick={() => adjustZoom(true)}>+</Button>
         <Button label="Actual size" size="sm" variant="ghost" isDisabled={zoom === 1} onClick={() => setZoom(1)} />
         {width > space && <Button label="Fit width" size="sm" variant="ghost" isDisabled={manualZoom === undefined} onClick={() => setZoom(undefined)} />}
         {doc && <Text type="supporting" color="secondary">

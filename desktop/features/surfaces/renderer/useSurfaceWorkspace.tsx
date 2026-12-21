@@ -1,6 +1,6 @@
 import {useEffect, useMemo, useState, type RefObject} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog} from '@astryxdesign/core/Dialog';
+import {Dialog} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {SurfacesTile} from './SurfacesTile';

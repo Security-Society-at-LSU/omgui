@@ -201,7 +201,9 @@ test('stable profile slugs and tile placement keys validate and normalize user t
   assert.notEqual(tilePlacementKey(firstUuid), tilePlacementKey(secondUuid));
 
   assert.equal(parseStoredTileKey(MAIN_WINDOW_TILE_KEY), MAIN_WINDOW_TILE_KEY);
-  assert.equal(parseStoredTileKey('tile:notes'), 'tile:notes');
+  assert.equal(parseStoredTileKey('tile:session#2'), 'tile:session#2');
+  assert.equal(parseStoredTileKey('tile:session#01'), null);
+  assert.equal(parseStoredTileKey('tile:notes'), 'tile:session');
   assert.equal(parseStoredTileKey(firstUuid), firstUuid);
   assert.equal(parseStoredTileKey('user:custom-tile'), null);
   assert.equal(parseStoredTileKey('tile:not-a-tile'), null);
@@ -541,17 +543,17 @@ test('missing and corrupt placement files are handled safely without discarding 
     ), parseStoredTileKey);
 
     assert.deepEqual([...partial.keys()], ['default']);
-    assert.deepEqual([...partial.get('default')!.keys()], ['main', 'tile:notes']);
+    assert.deepEqual([...partial.get('default')!.keys()], ['main', 'tile:session']);
     assert.deepEqual(partial.get('default')!.get('main'), {
       bounds: {x: 120, y: 81, width: 1000, height: 700},
       maximized: false,
     });
-    assert.deepEqual(partial.get('default')!.get('tile:notes'), {
+    assert.deepEqual(partial.get('default')!.get('tile:session'), {
       bounds: {x: 2_147_483_647, y: -2_147_483_648, width: 2_147_483_647, height: 400},
       maximized: false,
     });
     assert.deepEqual(
-      clampWindowPlacement(partial.get('default')!.get('tile:notes')!, screen, DETACHED_WINDOW_MIN_SIZE),
+      clampWindowPlacement(partial.get('default')!.get('tile:session')!, screen, DETACHED_WINDOW_MIN_SIZE),
       {
         bounds: {x: 0, y: 0, width: 1920, height: 400},
         maximized: false,

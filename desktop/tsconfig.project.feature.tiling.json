@@ -10,6 +10,7 @@
     "features/tiling/renderer/client.ts",
     "features/tiling/renderer/detach.tsx",
     "features/tiling/renderer/model.ts",
+    "features/tiling/renderer/ompEditorDestination.ts",
     "features/tiling/renderer/profileLayout.ts",
     "features/tiling/renderer/shortcut.ts",
     "features/tiling/renderer/slots.ts",

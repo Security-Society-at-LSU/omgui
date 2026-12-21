@@ -7,8 +7,9 @@ import {readyWorkbench, click, clickAndType, clickButton, screenshot} from '../.
 async function exerciseHostLimits(window, dialog) {
   const contents = await readyWorkbench(window);
   await clickButton(contents, 'Add tile', {pane: 'chat'});
+  await clickButton(contents, 'Configuration', 'menu');
   await clickButton(contents, 'Tools', 'menu');
-  await click(contents, 'Remote hosts', () => document.querySelector('[role="radio"][data-value="hosts"]'),
+  await click(contents, 'Remote hosts', () => document.querySelector('[role="tab"][data-value="hosts"]'),
     {until: ({button, ready}) => ready(button('Limits'))});
   await clickButton(contents, 'Limits');
   await clickAndType(contents, 'input[aria-label="Allowed path"]', '/srv/app');

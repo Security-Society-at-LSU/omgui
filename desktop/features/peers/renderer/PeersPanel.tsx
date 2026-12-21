@@ -1,6 +1,7 @@
+import {TileTabs} from '../../../ui/TileTabs';
 import {client} from './client';
 import {useSlots} from './slots';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {Activity, useEffect, useMemo, useRef, useState} from 'react';
 import type {SVGProps} from 'react';
 import {DropdownMenu, DropdownMenuItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -11,7 +12,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
+import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import type {Transcript} from '../../transcript/shared/api';
@@ -34,7 +35,7 @@ type PeerAction = (work: () => Promise<PeerResult>, success?: string) => Promise
 
 function Section({title, children}: {title: string; children: React.ReactNode}) {
   return <VStack gap={2} as="section" aria-label={title}>
-    <Text as="h3">{title}</Text>
+    <Heading level={3}>{title}</Heading>
     {children}
   </VStack>;
 }
@@ -108,14 +109,20 @@ export function PeerMenu({remote, onNew, onManage, onOpen}: {
   </DropdownMenu>;
 }
 
-export function PeersTile({screen, onSessionForked}: {screen: boolean; onSessionForked?: (session: string) => void}) {
+export function PeersTile({request: viewRequest, onSessionForked}: {request?: {manage: boolean}; onSessionForked?: (session: string) => void}) {
+  const [managing, setManaging] = useState(viewRequest?.manage ?? false);
+  const handled = useRef(viewRequest);
+  useEffect(() => {
+    if (viewRequest && viewRequest !== handled.current) setManaging(viewRequest.manage);
+    handled.current = viewRequest;
+  }, [viewRequest]);
   const [snapshot, setSnapshot] = useState<PeersSnapshot>();
   const [readError, setReadError] = useState<string>();
   const [actionError, setActionError] = useState<{id?: string; message: string}>();
   const [notice, setNotice] = useState<string>();
   const [pending, setPending] = useState(0);
   const busy = pending > 0;
-  const id = screen && snapshot && snapshot.screen.kind !== 'panel' ? snapshot.screen.id : undefined;
+  const id = !managing && snapshot && snapshot.screen.kind !== 'panel' ? snapshot.screen.id : undefined;
   const error = actionError && actionError.id === id ? actionError.message : readError;
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<PeerSort>('name');
@@ -210,61 +217,68 @@ export function PeersTile({screen, onSessionForked}: {screen: boolean; onSession
     setRenaming(undefined);
   };
 
-  if (screen && snapshot && snapshot.screen.kind !== 'panel') {
-    const current = snapshot.screen;
-    return current.kind === 'folder'
+  const current = snapshot?.screen;
+  const shared = current && current.kind !== 'panel' && (current.kind === 'folder'
       ? <FolderScreen key={current.id} screen={current} busy={busy} error={error} onRun={run} />
       : <RemoteScreen key={current.id} screen={current} busy={busy} error={error} onRun={run}
         fork={() => void run(async () => {
           const result = await client().peersForkRemoteSession(current.peer, current.session);
           onSessionForked?.(result.sessionId);
-        }, 'Forked into a session on this node')} />;
-  }
+        }, 'Forked into a session on this node')} />);
 
-  return <VStack as="section" aria-label="Peers" width="100%" height="100%" minHeight={0} padding={3} gap={3} isScrollable style={{minWidth: 0}}>
+  function openShared(work: () => Promise<PeersSnapshot>) {
+    void run(work).then(ok => { if (ok) setManaging(false); });
+  }
+  return <VStack width="100%" height="100%" minHeight={0} gap={0} style={{minWidth: 0, overflowWrap: 'anywhere'}}>
+    {shared && <HStack padding={2} style={{flexShrink: 0}}>
+      <TileTabs label="Peers views" value={managing ? 'manage' : 'shared'} onChange={value => setManaging(value === 'manage')}
+        options={[{value: 'manage', label: 'Manage peers'}, {value: 'shared', label: current.kind === 'folder' ? 'Shared folder' : 'Remote session'}]} />
+    </HStack>}
+    <Activity mode={managing ? 'hidden' : 'visible'}>{shared}</Activity>
+    <Activity mode={shared && !managing ? 'hidden' : 'visible'}>
+    <VStack as="section" aria-label="Peers" width="100%" height="100%" minHeight={0} padding={3} gap={3} isScrollable style={{minWidth: 0}}>
     <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
-      <Text as="h2">Peers</Text>
-      <HStack gap={2} wrap="wrap">
-        <Button label="Check peers now" size="sm" variant="secondary" isDisabled={busy} onClick={() => {
-          void run(() => client().peersCheckPresence());
-        }} />
-        <Button label="Restart endpoint" size="sm" variant="ghost" isDisabled={busy} onClick={() => {
-          void run(() => client().peersRestartNode(), 'Endpoint restarted');
-        }} />
-      </HStack>
+      <Heading level={2}>Peers</Heading>
+      <Button label="Check peers now" size="sm" variant="secondary" isDisabled={busy} onClick={() => {
+        void run(() => client().peersCheckPresence());
+      }} />
     </HStack>
     {error && <Text role="alert" type="supporting" wordBreak="break-word" style={{color: 'var(--color-error)'}}>{error}</Text>}
     {notice && <Text role="status" type="supporting" style={{color: 'var(--color-success)'}}>{notice}</Text>}
     {!snapshot ? <Text color="secondary">Loading peers…</Text> : <>
-      <Card>
-        <VStack gap={2}>
-          <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
-            <Text weight="semibold">This node</Text>
-            <HStack gap={2}>
-              {node?.running && <Button label="Copy key" size="sm" variant="ghost" onClick={() => {
-                void run(() => client().peersCopyKey(node.key), 'Key copied');
-              }} />}
-            </HStack>
-          </HStack>
-          {!node?.running
-            ? <Text role="status" color="secondary">The peer node isn't running{node?.startError ? `: ${node.startError}` : ''}</Text>
-            : <>
+      <VStack as="section" aria-label="This node" padding={3} gap={2}
+        style={{background: 'var(--color-background-card)', borderRadius: 'var(--radius-element)'}}>
+        <HStack gap={1} wrap="wrap" vAlign="center" hAlign="between">
+          <Heading level={3}>This node</Heading>
+          <Button label="Restart endpoint" size="sm" variant="ghost" isDisabled={busy} onClick={() => {
+            void run(() => client().peersRestartNode(), 'Endpoint restarted');
+          }} />
+        </HStack>
+        {!node?.running
+          ? <Text role="status" color="secondary">The peer node isn't running{node?.startError ? `: ${node.startError}` : ''}</Text>
+          : <>
+            <HStack gap={1} wrap="wrap" vAlign="center" hAlign="between">
               <Text type="code">{node.name} · {node.key.slice(0, 12)}</Text>
-              <Text type="supporting" color="secondary">Key: {node.keySource} · version {node.appVersion}</Text>
-              <Line line={node.endpoint} />
-              <Line line={node.lan} />
-            </>}
-          {node?.notice && <Text type="supporting" color="secondary">{node.notice}</Text>}
-          <TailscaleForm snapshot={snapshot} busy={busy} hostname={tailscaleHostname} sshRouting={tailscaleSsh}
-            authKey={authKey} showAuthKey={showAuthKey}
-            onHostname={setTailscaleHostname} onSshRouting={setTailscaleSsh} onAuthKey={setAuthKey} onShowAuthKey={setShowAuthKey}
-            run={run} />
-        </VStack>
-      </Card>
+              <Button label="Copy key" size="sm" variant="ghost" onClick={() => {
+                void run(() => client().peersCopyKey(node.key), 'Key copied');
+              }} />
+            </HStack>
+            <Line line={node.endpoint} />
+            <Line line={node.lan} />
+            <Text type="supporting" color="secondary">Key: {node.keySource} · version {node.appVersion}</Text>
+          </>}
+        {node?.notice && <Text type="supporting" color="secondary">{node.notice}</Text>}
+      </VStack>
+      <TailscaleForm snapshot={snapshot} busy={busy} hostname={tailscaleHostname} sshRouting={tailscaleSsh}
+        authKey={authKey} showAuthKey={showAuthKey}
+        onHostname={setTailscaleHostname} onSshRouting={setTailscaleSsh} onAuthKey={setAuthKey} onShowAuthKey={setShowAuthKey}
+        run={run} />
 
-      <Section title="Peers">
+      <Section title="Saved peers">
         <HStack gap={2} wrap="wrap" vAlign="center">
-          <TextInput label="Filter peers" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
+          <VStack style={{flex: '1 1 9rem', minWidth: 0}}>
+            <TextInput label="Filter peers" size="sm" isLabelHidden placeholder="Filter peers" width="100%" value={filter} onChange={setFilter} />
+          </VStack>
           <Selector label="Sort" isLabelHidden size="sm" value={sort}
             options={PEER_SORTS.map(entry => ({label: entry.label, value: entry.value}))}
             onChange={value => setSort((value ?? 'name') as PeerSort)} />
@@ -302,7 +316,7 @@ export function PeersTile({screen, onSessionForked}: {screen: boolean; onSession
                 <Text weight="semibold">{row.name}  {row.key.slice(0, 12)}</Text>
                 <Text type="supporting" color="secondary">{row.source} · {row.lastSeen} · {row.appVersion || 'version unknown'} ({row.relation})</Text>
               </VStack>
-              <HStack gap={2}>
+              <HStack gap={2} wrap="wrap">
                 <Button label="Copy key" size="sm" variant="ghost" onClick={() => void run(() => client().peersCopyKey(row.key), 'Key copied')} />
                 <Button label="Add" size="sm" variant="secondary" isDisabled={busy} onClick={() => void run(() => client().peersAddNearby(row.key), 'Peer added')} />
               </HStack>
@@ -332,7 +346,7 @@ export function PeersTile({screen, onSessionForked}: {screen: boolean; onSession
         {(snapshot.remoteSessions.length === 0)
           ? <Text color="secondary">No peer has shared a session with this node.</Text>
           : snapshot.remoteSessions.map(row => <SharedSessionRow key={`${row.peer}:${row.id}`} row={row} busy={busy}
-            onOpen={() => void run(() => client().peersOpenRemoteSession(row.peer, row.id))}
+            onOpen={() => openShared(() => client().peersOpenRemoteSession(row.peer, row.id))}
             onFork={() => void run(async () => {
               const result = await client().peersForkRemoteSession(row.peer, row.id);
               onSessionForked?.(result.sessionId);
@@ -343,7 +357,7 @@ export function PeersTile({screen, onSessionForked}: {screen: boolean; onSession
         {snapshot.sharedFolders.length === 0
           ? <Text color="secondary">No peer has shared a folder with this node.</Text>
           : snapshot.sharedFolders.map(folder => <SharedFolderRowView key={`${folder.peer}:${folder.path}`} row={folder}
-            onBrowse={() => void run(() => client().peersOpenFolder(folder.peer, folder.path))} />)}
+            onBrowse={() => openShared(() => client().peersOpenFolder(folder.peer, folder.path))} />)}
       </Section>
 
       <Section title={selected ? `Grants with ${selected.name}` : 'Grants'}>
@@ -358,7 +372,7 @@ export function PeersTile({screen, onSessionForked}: {screen: boolean; onSession
                     <Text>{grant.direction === 'given' ? 'Given' : 'Received'}: {grant.summary}</Text>
                     <Text type="supporting" color="secondary">{grant.reshare ? 're-share allowed' : 'no re-share'}{grant.ended ? ' · ended' : ''}</Text>
                   </VStack>
-                  <HStack gap={2}>
+                  <HStack gap={2} wrap="wrap">
                     {grant.direction === 'given' && <Button label="Renew" size="sm" variant="ghost" isDisabled={busy}
                       onClick={() => void run(() => client().peersRenewGrant(grant.id), 'Grant renewed')} />}
                     {grant.direction === 'given' && !grant.ended && <Button label="Revoke" size="sm" variant="destructive" isDisabled={busy}
@@ -428,6 +442,8 @@ export function PeersTile({screen, onSessionForked}: {screen: boolean; onSession
           : received.map(grant => <Text key={grant.id} type="supporting">From {grant.peerName}: {grant.summary}</Text>)}
       </Section>
     </>}
+    </VStack>
+    </Activity>
   </VStack>;
 }
 
@@ -471,13 +487,13 @@ function SharedSessionRow({row, busy, onOpen, onFork}: {row: RemoteSessionRow; b
   return <Card className="peer-card">
     <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
       <VStack gap={1}>
-        <HStack gap={2} vAlign="center">
+        <HStack gap={2} wrap="wrap" vAlign="center">
           <Text weight="semibold">{row.title}</Text>
           <Badge label={row.online ? 'online' : 'offline'} variant={row.online ? 'success' : 'neutral'} />
         </HStack>
         <Text type="supporting" color="secondary">{row.peerName} · {row.harness} · {row.access}</Text>
       </VStack>
-      <HStack gap={2}>
+      <HStack gap={2} wrap="wrap">
         <Button label={row.canDrive ? 'Open and drive' : 'Open'} size="sm" variant="secondary" isDisabled={busy || !row.online} onClick={onOpen} />
         {row.canFork && <Button label="Fork to this node" size="sm" variant="ghost" isDisabled={busy || !row.online} onClick={onFork} />}
       </HStack>
@@ -511,7 +527,7 @@ function FolderScreen({screen, busy, error, onRun}: {
         <Text as="h2" wordBreak="break-all">{screen.folder}</Text>
         <Text type="supporting" color="secondary">Shared by {screen.peerName} · {access}</Text>
       </VStack>
-      <HStack gap={2}>
+      <HStack gap={2} wrap="wrap">
         <Button label="Refresh" size="sm" variant="secondary" isDisabled={busy} onClick={() => void onRun(() => client().peersListFolder(screen.id, screen.path))} />
         <Button label="Close" size="sm" variant="ghost" isDisabled={busy} onClick={() => void onRun(() => client().peersCloseScreen(screen.id))} />
       </HStack>
@@ -564,7 +580,7 @@ function FolderFile({id, file, canWrite, busy, onRun}: {
     <VStack gap={2}>
       <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
         <Text type="code" wordBreak="break-all">{file.path}</Text>
-        <HStack gap={2}>
+        <HStack gap={2} wrap="wrap">
           {canWrite && !file.binary && text != null && <Button label="Save" size="sm" variant="primary"
             isDisabled={busy || draft === text} onClick={() => {
               void onRun(() => client().peersSaveFolderFile(id, file.path, draft), 'File saved')
@@ -611,7 +627,7 @@ function RemoteScreen({screen, busy, error, onRun, fork}: {
         <Text as="h2" wordBreak="break-all">{screen.title}</Text>
         <Text type="supporting" color="secondary">{screen.peerName} · session {screen.session}{screen.canDrive ? ' · can drive' : ' · view only'}</Text>
       </VStack>
-      <HStack gap={2}>
+      <HStack gap={2} wrap="wrap">
         {screen.canFork && <Button label="Fork to this node" size="sm" variant="secondary" isDisabled={busy} onClick={fork} />}
         <Button label="Close" size="sm" variant="ghost" isDisabled={busy}
           onClick={() => void onRun(() => client().peersCloseScreen(screen.id))} />
@@ -657,11 +673,13 @@ function TailscaleForm({snapshot, busy, hostname, sshRouting, authKey, showAuthK
   const ready = tailscale.ready && !tailscale.applying;
   const onScan = () => void run(() => client().peersScanTailnet());
   return <VStack gap={2}>
-    <Text weight="semibold">Tailscale</Text>
-    <Selector label="Tailscale mode" size="sm" isDisabled={tailscale.applying} value={tailscale.mode}
-      options={[{label: 'Off', value: 'off'}, {label: 'System Tailscale', value: 'system'}, {label: 'Built-in Tailscale', value: 'builtin'}]}
-      onChange={value => { if (value) void run(() => client().peersSetTailscaleMode(value as 'off' | 'system' | 'builtin')); }} />
-    {tailscale.mode === 'off' && <Text type="supporting" color="secondary">off · account-free local networking</Text>}
+    <HStack gap={2} wrap="wrap" vAlign="center" hAlign="between">
+      <Heading level={3}>Tailscale</Heading>
+      <Selector label="Tailscale mode" isLabelHidden variant="secondary" size="sm" isDisabled={tailscale.applying} value={tailscale.mode}
+        options={[{label: 'Off', value: 'off'}, {label: 'System Tailscale', value: 'system'}, {label: 'Built-in Tailscale', value: 'builtin'}]}
+        onChange={value => { if (value) void run(() => client().peersSetTailscaleMode(value as 'off' | 'system' | 'builtin')); }} />
+    </HStack>
+    {tailscale.mode === 'off' && <Text type="supporting" color="secondary">Local networking works without an account.</Text>}
     {tailscale.mode === 'system' && <VStack gap={1}>
       <Line line={tailscale.system} />
       <HStack>

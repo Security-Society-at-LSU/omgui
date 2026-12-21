@@ -1,7 +1,6 @@
 .jam-graph {
   --jam-canvas: var(--color-background-body);
-  --jam-line: var(--color-border);
-  --jam-line-strong: var(--color-border-emphasized);
+  --jam-line: color-mix(in srgb, var(--color-border) 50%, transparent);
   --jam-muted: var(--color-text-secondary);
   --jam-accent: var(--color-info);
   --jam-node-surface: var(--color-background-surface);
@@ -10,7 +9,7 @@
   flex: 1 1 0;
   grid-template: 'stage views' auto 'stage inspector' minmax(0, 1fr) / minmax(0, 17fr) minmax(13rem, 8fr);
   min-inline-size: 0;
-  min-block-size: 0;
+  min-block-size: 15rem;
   overflow: hidden;
   color: var(--color-text-primary);
   background: var(--jam-canvas);
@@ -43,15 +42,14 @@
 
 .jam-graph-layout-error { flex-basis: 100%; color: var(--color-text-error); overflow-wrap: anywhere; }
 
-.jam-graph-views button[aria-pressed='true'],
 .jam-graph-stage .jam-graph-outline button:is(:hover, [aria-pressed='true']),
 .jam-graph-inspector :is(.jam-graph-attention, .jam-graph-connections) button:hover {
   background-color: var(--color-accent-muted);
 }
 
-.jam-graph-views button[aria-pressed='true'] {
-  box-shadow: inset 0 -0.125rem var(--jam-accent);
-  font-weight: 600;
+.jam-graph-views .tile-view-tabs,
+.jam-toolbar .tile-view-tabs {
+  flex: 1 1 12rem;
 }
 
 .jam-graph-stage {
@@ -120,7 +118,7 @@
   align-items: baseline;
   gap: var(--spacing-1);
   padding: var(--spacing-2);
-  border: thin solid var(--jam-line-strong);
+  border: thin solid var(--jam-line);
   border-radius: var(--radius-element);
   background: var(--jam-node-surface);
   text-align: start;
@@ -194,6 +192,8 @@
   position: absolute;
   inset-inline-end: var(--spacing-2);
   inset-block-end: var(--spacing-2);
+  max-inline-size: calc(100% - 2 * var(--spacing-2));
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: calc(var(--spacing-1) / 4);
@@ -218,7 +218,6 @@
 .jam-graph-inspector {
   overflow: auto;
   scrollbar-width: thin;
-  overscroll-behavior: contain;
   min-inline-size: 0;
   min-block-size: 0;
 }
@@ -317,7 +316,7 @@
 .jam-graph-empty { margin: var(--spacing-3); color: var(--jam-muted); }
 
 .jam-graph[data-narrow='true'] {
-  grid-template: 'views' auto 'stage' clamp(13rem, 45dvh, 23rem) 'inspector' auto / minmax(0, 1fr);
+  grid-template: 'views' auto 'stage' clamp(10rem, 45cqh, 23rem) 'inspector' auto / minmax(0, 1fr);
   align-content: start;
   overflow: auto;
   scrollbar-width: thin;

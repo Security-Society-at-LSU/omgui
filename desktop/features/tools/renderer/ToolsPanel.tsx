@@ -1,3 +1,4 @@
+import {TileTabs} from '../../../ui/TileTabs';
 import {client} from './client';
 import type {ToolsPanelProps} from './api';
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode} from 'react';
@@ -21,11 +22,15 @@ import {
   CATALOG_PAGE, COLLAPSE_AT, COMPONENT_KINDS, NO_FILTERS, NO_OMP_MARKETPLACES, PREVIEW, addAllowedPath, actionFor,
   availabilityLabel, availabilityTone, choosesScope, detailKey, hit, hostSummary, hostTarget,
   installedLabel, narrowing, peerMatrix, pluginFacts, shownPlugins, sandboxEmptyText, sandboxRunSummary, serverStatus,
-  shownGroups, shownServers, utc, type PluginFilters, type StateFilter, type Tone, type ToolsSection,
+  shownGroups, shownServers, toolGroups, toolHarness, utc, type PluginFilters, type StateFilter, type Tone, type ToolHarness, type ToolsSection,
 } from './toolsModel';
 import './tools.css';
 
 const HARNESS_LABELS: Record<PluginHarness, string> = {codex: 'Codex', claude: 'Claude Code', omp: 'omp', antigravity: 'Antigravity', opencode: 'OpenCode'};
+function toolHarnessLabel({id, label}: ToolHarness) {
+  const plugin = PLUGIN_HARNESSES.find(name => name === (id === 'claude-code' ? 'claude' : id));
+  return label ?? (plugin ? HARNESS_LABELS[plugin] : id === 'acp' ? 'ACP' : id);
+}
 const ACTION_LABELS: Record<PluginActionKind, string> = {
   addMarketplace: 'Add marketplace', install: 'Install', update: 'Update', remove: 'Remove', enable: 'Enable', disable: 'Disable',
 };
@@ -314,15 +319,18 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
   }
 
   if (!draft) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>Checking which sandboxes this machine can run…</Note>}</Card>;
-  return <Card title="Sandbox" actions={<>
-    <Button size="sm" variant="ghost" label="Check again" isDisabled={busy} onClick={check} />
-  </>}>
+  return <Card title="Sandbox" actions={
+    <Button size="sm" variant="secondary" label="Check again" isDisabled={busy} onClick={check} />
+  }>
     {snapshot.error && <Alert>{snapshot.error}</Alert>}
-    <Text type="supporting" color="secondary">Local, top-level omp sessions in Full access can choose a ready provider with sandbox_task. Start or reconnect the session after changing these settings. Provider checks do not boot guests or mount a checkout.</Text>
-    <ul className="tools-details">{snapshot.value?.statuses.map(status => <li key={status.kind}>
-      <Text as="span" type="inherit" color="inherit" className={toneClass(availabilityTone(status.availability))}>{status.label}</Text>
-      <Text as="span" type="inherit" color="inherit">{availabilityLabel(status.availability)} · {status.detail}</Text>
+    <ul className="sandbox-providers" aria-label="Sandbox providers">{snapshot.value?.statuses.map(status => <li key={status.kind}>
+      <Stack direction="horizontal" hAlign="between" vAlign="center" wrap="wrap" gap={1}>
+        <strong>{status.label}</strong>
+        <Text type="supporting" color="inherit" className={toneClass(availabilityTone(status.availability))}>{availabilityLabel(status.availability)}</Text>
+      </Stack>
+      <Text type="supporting" color="secondary">{status.detail}</Text>
     </li>)}</ul>
+    <Note>Provider checks do not boot guests or mount a checkout. Only local, top-level OMP sessions with Full access can use sandbox_task.</Note>
     {snapshot.value?.isolationBackend === 'ovnfs'
       ? <Note>Change isolation is a separate Git checkout, not OS containment. It tries ovnfs and stops without editing your original files if the mount fails. Direct workspace writes require isolation: false.</Note>
       : <Note>Change isolation is a separate Git checkout, not OS containment. Install ovnfs on Linux or macOS to prefer a copy-on-write checkout. Direct workspace writes require isolation: false.</Note>}
@@ -347,6 +355,8 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
       event.preventDefault();
       save();
     }}>
+      <Heading level={4}>Provider settings</Heading>
+      <Note>Changes apply across the app. Start or reconnect your session after saving.</Note>
       <label>Docker image
         <input value={draft.dockerImage} maxLength={255} autoComplete="off" disabled={busy}
           placeholder={snapshot.value?.defaultImage ?? 'image'}
@@ -363,9 +373,9 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
       <Text as="span" type="inherit" color="inherit" className="tools-field-label">Saved SSH hosts</Text>
       <Note>These aliases are saved in your configuration. Desktop sessions cannot run sandbox workers over SSH.</Note>
       {draft.sshHosts.length === 0 ? <Note>No SSH hosts saved for sandbox runs.</Note> : <ul className="tools-chips">{draft.sshHosts.map(alias =>
-        <li key={alias}><Text as="span" type="inherit" color="inherit">{alias}</Text><Button size="sm" variant="ghost" label={`Remove ${alias}`} isDisabled={busy}
+        <li key={alias}><Text as="span" type="inherit" color="inherit">{alias}</Text><Button size="sm" variant="ghost" label="Remove" aria-label={`Remove ${alias}`} isDisabled={busy}
           onClick={() => update({sshHosts: draft.sshHosts.filter(item => item !== alias)})} /></li>)}</ul>}
-      <Stack direction="horizontal" className="tools-inline">
+      <Stack direction="horizontal" className="tools-inline" wrap="wrap" width="100%">
         <input aria-label="SSH host alias" value={host} maxLength={255} autoComplete="off" disabled={busy} placeholder="build"
           onChange={event => setHost(event.currentTarget.value)}
           onKeyDown={event => {
@@ -376,9 +386,9 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
         <Button type="button" size="sm" variant="secondary" label="Add host" isDisabled={busy || !host.trim()} onClick={addHost} />
       </Stack>
       {pathError && <Alert>{pathError}</Alert>}
-      <Stack direction="horizontal" className="tools-actions">
-        <Button type="submit" variant="primary" label="Save sandbox settings" isDisabled={busy} />
-        <Button type="button" variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => void run(async () => {
+      <Stack direction="horizontal" className="tools-actions" wrap="wrap">
+        <Button type="submit" size="sm" variant="primary" label="Save sandbox settings" isDisabled={busy} />
+        <Button type="button" size="sm" variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => void run(async () => {
           setEdit(undefined);
           await fetchSandbox('reload');
         })} />
@@ -396,10 +406,10 @@ function BuiltinSection({groups, query, onToggle, busy, detached}: {
   const shown = shownGroups(groups, query);
   if (shown.length === 0) return <Note>No built in tool matches the filter.</Note>;
   return <Stack className="tools-grid" style={{display: 'grid'}}>
-    {shown.map(group => <Card key={group.key} title={group.title}>
+    {shown.map(group => <Card key={group.key} title={group.title} actions={group.tools.length > 0 &&
+      <Button size="sm" variant="ghost" label={closed[group.key] ? 'Show tools' : 'Hide tools'} aria-expanded={!closed[group.key]}
+        onClick={() => setClosed(current => ({...current, [group.key]: !current[group.key]}))} />}>
       {group.note && <Note>{group.note}</Note>}
-      <Button size="sm" variant="ghost" label={closed[group.key] ? 'Show tools' : 'Hide tools'}
-        onClick={() => setClosed(current => ({...current, [group.key]: !current[group.key]}))} />
       {!closed[group.key] && <ToolRows tools={group.tools} onToggle={onToggle} busy={busy} />}
     </Card>)}
     <SandboxPanel detached={detached} />
@@ -1228,9 +1238,13 @@ function PluginsSection({project, query}: {project: string; query: string}) {
   </>;
 }
 
-export function ToolsPanel({detached = false, pluginsRequest}: ToolsPanelProps) {
+export function ToolsPanel({detached = false, pluginsRequest, embedded = false, harness: active = null, harnesses}: ToolsPanelProps) {
   const [project, setProject] = useState('');
-  const [harness, setHarness] = useState<PluginHarness>('omp');
+  const [override, setOverride] = useState('');
+  const choices = harnesses ?? [];
+  const target = toolHarness(choices, active, override);
+  const follow = toolHarness(choices, active);
+  const harness = target && !target.unavailableReason ? target.id : null;
   const [section, setSection] = useState<ToolsSection>('builtin');
   const [query, setQuery] = useState('');
   useEffect(() => {
@@ -1239,7 +1253,7 @@ export function ToolsPanel({detached = false, pluginsRequest}: ToolsPanelProps) 
     setProject(pluginsRequest.project);
     setQuery('');
   }, [pluginsRequest]);
-  const [snapshot, setSnapshot] = useState<Load<ToolsSnapshot>>({});
+  const [snapshot, setSnapshot] = useState<Load<ToolsSnapshot> & {harness?: string | null}>({});
   const [prompts, setPrompts] = useState<HostPrompt[]>([]);
   const {busy, error, change} = useToolChange();
   const request = useRef(0);
@@ -1255,19 +1269,19 @@ export function ToolsPanel({detached = false, pluginsRequest}: ToolsPanelProps) 
       }
       const [next, waiting] = await read;
       if (current === request.current) {
-        setSnapshot({value: next});
+        setSnapshot({value: next, harness});
         setPrompts(waiting);
       }
     } catch (cause) {
       if (current !== request.current) return;
-      if (quiet) setSnapshot(current => current.value ? current : {error: String(cause)});
-      else setSnapshot({error: String(cause)});
+      setSnapshot(previous => quiet && previous.value?.project === project && previous.harness === harness
+        ? previous : {...previous, error: String(cause)});
     }
   }, [project, harness]);
 
   useEffect(() => {
     setSnapshot({});
-  }, [load]);
+  }, [project]);
 
   useEffect(() => {
     const refresh = (batch: RefreshBatch) => load(true, batch);
@@ -1284,7 +1298,7 @@ export function ToolsPanel({detached = false, pluginsRequest}: ToolsPanelProps) 
     void change(() => client().toolsSetEnabled(project, tools, enabled));
   }
 
-  if (!snapshot.value) return <>
+  if (!snapshot.value || snapshot.value.project !== project) return <>
     <Heading level={2}>Tools &amp; MCP</Heading>
     <Text type="supporting">Built in tools, MCP servers and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Text>
     {snapshot.error ? <Alert>{snapshot.error}</Alert> : <p role="status">Loading…</p>}
@@ -1292,37 +1306,45 @@ export function ToolsPanel({detached = false, pluginsRequest}: ToolsPanelProps) 
     {prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />}
   </>;
 
-  const value = snapshot.value;
+  const value = {...snapshot.value, groups: toolGroups(snapshot.value.groups, snapshot.harness === harness, target)};
   const projectChoices = [...new Set(value.projects)];
-  return <Stack className="tools-panel" style={{display: 'grid'}}>
-    <Heading level={2}>Tools &amp; MCP</Heading>
-    <Text type="supporting">Built in tools, MCP servers, plugins and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Text>
-    <SegmentedControl value={section} onChange={next => setSection(next as ToolsSection)} label="Tools sections" size="sm">
-      {SECTIONS.map(([id, name]) => <SegmentedControlItem key={id} value={id} label={name} />)}
-    </SegmentedControl>
+  return <Stack className="tools-panel" data-tool-harness={target?.id ?? ''} style={{display: 'grid'}}>
+    <header className="tools-card-head">
+      <Heading level={2}>Tools &amp; MCP</Heading>
+      {section !== 'plugins' && <Button size="sm" variant="ghost" label="Refresh" isDisabled={busy} onClick={() => void load(false)} />}
+    </header>
+    <TileTabs label="Tools sections" value={section} onChange={setSection}
+      options={SECTIONS.map(([value, label]) => ({value, label}))} />
+    <Text type="supporting">{section === 'builtin'
+      ? 'The harness sets the tool list. Switches are saved per project.'
+      : section === 'plugins' ? 'Plugins have their own harness filter. Review the harness and install location before confirming.'
+      : section === 'servers' ? 'MCP servers are shared across the app. Tool switches apply to the selected project.'
+      : section === 'hosts' ? 'Remote hosts are shared across the app.'
+      : 'Peer grants apply across the app.'}</Text>
     <Stack direction="horizontal" className="tools-toolbar">
       <input aria-label="Filter tools, plugins, servers and hosts" className="tools-search" value={query} maxLength={256}
-        placeholder="Filter tools, plugins, servers and hosts" onChange={event => setQuery(event.currentTarget.value)} />
+        placeholder={section === 'builtin' ? 'Filter tools' : section === 'servers' ? 'Filter MCP servers' : 'Filter ' + section} onChange={event => setQuery(event.currentTarget.value)} />
       {(section === 'builtin' || section === 'servers' || section === 'plugins') && <label>Project
         <select value={project} onChange={event => setProject(event.currentTarget.value)}>
           <option value="">No project</option>
           {projectChoices.map(name => <option key={name} value={name}>{name}</option>)}
         </select>
       </label>}
-      {section === 'builtin' && <label>Harness
-        <select value={harness} onChange={event => setHarness(event.currentTarget.value as PluginHarness)}>
-          {PLUGIN_HARNESSES.map(id => <option key={id} value={id}>{HARNESS_LABELS[id]}</option>)}
+      {section === 'builtin' && !embedded && <label>Harness
+        <select aria-label="Built-in tool harness" value={override} onChange={event => setOverride(event.currentTarget.value)}>
+          <option value="">{follow ? `Follow chat · ${toolHarnessLabel(follow)}` : 'Follow chat · No harness'}</option>
+          {override && !target && <option value={override}>{override} (unavailable)</option>}
+          {choices.map(row => <option key={row.id} value={row.id}>{toolHarnessLabel(row)}</option>)}
         </select>
       </label>}
-      {section !== 'plugins' && <Button size="sm" variant="ghost" label="Refresh" isDisabled={busy} onClick={() => void load(false)} />}
     </Stack>
     {snapshot.error && <Alert>{snapshot.error}</Alert>}
     {error && <Alert>{error}</Alert>}
     {prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />}
     {section === 'builtin' && <BuiltinSection groups={value.groups} query={query} detached={detached}
-      onToggle={toggle} busy={busy} />}
+      onToggle={toggle} busy={busy || !!snapshot.error} />}
     {section === 'servers' && <ServersSection servers={value.servers} serversError={value.serversError} project={project} query={query}
-      busy={busy} onToggle={toggle} onAction={(name, action) => void change(() => client().toolsServerAction(name, action))} />}
+      busy={busy || !!snapshot.error} onToggle={toggle} onAction={(name, action) => void change(() => client().toolsServerAction(name, action))} />}
     {section === 'plugins' && <PluginsSection key={project} project={project} query={query} />}
     {section === 'hosts' && <HostsSection hosts={value.hosts} query={query} busy={busy} />}
     {section === 'peers' && <PeersSection snapshot={value} query={query} />}

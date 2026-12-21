@@ -7,6 +7,19 @@ import type {
 export type ToolsSection = 'builtin' | 'plugins' | 'servers' | 'hosts' | 'peers';
 export type Tone = 'ok' | 'muted' | 'warn' | 'danger';
 
+export interface ToolHarness {id: string; label?: string; unavailableReason?: string | null}
+
+export function toolHarness(harnesses: readonly ToolHarness[], active: string | null, override = '') {
+  const target = override || active;
+  return harnesses.find(row => row.id === target);
+}
+
+export function toolGroups(snapshot: ToolGroup[], current: boolean, target?: ToolHarness) {
+  if (current && target && !target.unavailableReason) return snapshot;
+  const note = target?.unavailableReason ?? (target ? 'Loading tools…' : 'Choose a registered harness to inspect its built-in tools.');
+  return snapshot.map(group => group.key === 'harness' ? {...group, title: 'Harness tools', tools: [], note} : group);
+}
+
 export const COLLAPSE_AT = 8;
 export const PREVIEW = 6;
 export const CATALOG_PAGE = 50;

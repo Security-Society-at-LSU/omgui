@@ -3,13 +3,12 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Badge} from '@astryxdesign/core/Badge';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
+import {Dialog, DialogHeader} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {ProgressBar} from '@astryxdesign/core/ProgressBar';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Selector} from '@astryxdesign/core/Selector';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Text} from '@astryxdesign/core/Text';
 import {PROCESS_MANAGER_REFRESH_MS} from '../shared/processManager';
 import type {ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket} from '../shared/api';
 import {
@@ -401,11 +400,11 @@ export function ProcessManagerTile({
       height="100%"
       minHeight={0}
       padding={3}
-      gap={3}
+      gap={2}
       isScrollable>
       <HStack gap={2} align="center" justify="between" wrap="wrap">
         <HStack gap={2} align="center" wrap="wrap">
-          <Heading level={2}>Process Manager</Heading>
+          <Text as="h2" weight="semibold">Process Manager</Text>
           {activeProtection && <Badge label={sample!.groups.length} />}
         </HStack>
         <Button
@@ -447,51 +446,42 @@ export function ProcessManagerTile({
       )}
 
       {sample && pressureSummary && (
-        <Banner
-          status={
-            pressureSummary.tone === 'normal'
-              ? 'info'
-              : pressureSummary.tone === 'warn'
-                ? 'warning'
-                : 'error'
-          }
-          container="section"
-          role="status"
-          collapsible={false}
-          title={pressureSummary.label}
-          description={formatAdmission(sample.admission)}
-        />
-      )}
-
-      {sample && (
-        <VStack as="section" aria-label="Memory pressure" gap={1}>
-          <Text type="supporting" hasTabularNumbers>{formatPressureDetails(sample.pressure, windows)}</Text>
-          {cgroup ? <>
-          <Text type="supporting" hasTabularNumbers>Managed cgroup · {cgroup.memory} · {cgroup.swap}</Text>
-          <Text type="supporting" hasTabularNumbers
-            className={sample.pressure.oomKillCount ? 'process-manager-tone-danger' : undefined}>
-            {cgroup.events}
-          </Text>
-          <Text type="supporting" color="secondary">
-            PSI measures time stalled on memory, not memory usage. Kernel OOM counts do not include userspace kills.
-          </Text>
-          </> : <Text type="supporting" color="secondary">Windows reports available RAM and low-memory notifications.</Text>}
+        <VStack as="section" aria-label="Memory pressure" gap={2}>
+          <VStack gap={0.5}>
+            <Text role="status" weight="semibold" className={toneClass(pressureSummary.tone)}>
+              {pressureSummary.label}
+            </Text>
+            <Text type="supporting" hasTabularNumbers>{formatPressureDetails(sample.pressure, windows)}</Text>
+          </VStack>
+          {sample.protection.kind === 'unavailable' && (
+            <VStack gap={0.5}>
+              <Text role="status" weight="semibold" className="process-manager-tone-warn">Protection unavailable</Text>
+              <Text type="supporting" wordBreak="break-word">{sample.protection.reason}</Text>
+            </VStack>
+          )}
+          <VStack className="process-manager-summary" gap={1} padding={2}>
+            <Text as="h3" type="label" weight="semibold">Launch queue</Text>
+            <Text type="supporting" hasTabularNumbers>{formatAdmission(sample.admission)}</Text>
+            {cgroup ? (
+              <>
+                <Text as="h3" type="label" weight="semibold">Managed cgroup</Text>
+                <Text type="supporting" hasTabularNumbers>{cgroup.memory}</Text>
+                <Text type="supporting" hasTabularNumbers>{cgroup.swap}</Text>
+                <Text type="supporting" hasTabularNumbers
+                  className={sample.pressure.oomKillCount ? 'process-manager-tone-danger' : undefined}>
+                  {cgroup.events}
+                </Text>
+                <Text type="supporting" color="secondary">
+                  PSI measures time stalled on memory. Kernel OOM counts exclude userspace kills.
+                </Text>
+              </>
+            ) : <Text type="supporting" color="secondary">Windows reports available RAM and low-memory notifications.</Text>}
+          </VStack>
         </VStack>
       )}
 
-      {sample?.protection.kind === 'unavailable' && (
-        <Banner
-          status="warning"
-          container="section"
-          role="status"
-          collapsible={false}
-          title="Protection unavailable"
-          description={sample.protection.reason}
-        />
-      )}
-
       {sample && activeProtection && (
-        <VStack as="section" className="process-manager-summary" aria-label="Shared local budget" gap={2}>
+        <VStack as="section" className="process-manager-summary" aria-label="Shared local budget" padding={3} gap={2}>
           <Text type="label" weight="semibold">
             Protection active · Shared local budget
           </Text>
@@ -530,21 +520,19 @@ export function ProcessManagerTile({
 
       {sample && activeProtection && (
         <VStack as="section" aria-label="Managed workloads" gap={2}>
-          <HStack className="process-manager-toolbar" gap={2} align="center" justify="between" wrap="wrap">
-            <SegmentedControl
+          <HStack gap={2} align="end" wrap="wrap">
+            <Selector
               label="Filter workloads"
+              options={ownerFilterOptions}
               size="sm"
               value={ownerFilter}
               onChange={value => {
                 if (value === 'all' || value === 'session' || value === 'terminal' || value === 'job') {
                   setOwnerFilter(value);
                 }
-              }}>
-              {ownerFilterOptions.map(option => (
-                <SegmentedControlItem key={option.value} value={option.value} label={option.label} />
-              ))}
-            </SegmentedControl>
-            <HStack gap={2} align="center" wrap="wrap">
+              }}
+            />
+            <HStack gap={1} align="end" wrap="wrap" maxWidth="100%">
               <Selector
                 label="Sort by"
                 size="sm"
@@ -589,7 +577,7 @@ export function ProcessManagerTile({
                     key={group.id}
                     label={
                       <HStack gap={2} align="center" wrap="wrap">
-                        <Text weight="semibold">{group.label}</Text>
+                        <Text weight="semibold" wordBreak="break-word">{group.label}</Text>
                         {group.id === sample.largestGroupId && (
                           <Text type="supporting" color="accent" weight="semibold">Largest charge</Text>
                         )}
@@ -613,36 +601,34 @@ export function ProcessManagerTile({
                           }>
                           {formatEventsSummary(group.usage)}
                         </Text>
+                        <HStack gap={1} align="center" wrap="wrap">
+                          {group.owner.kind === 'session' && (
+                            <Button
+                              label="Interrupt"
+                              size="sm"
+                              variant="secondary"
+                              isDisabled={!group.canInterrupt || anyBusy}
+                              onClick={() => handleInterrupt(group)}
+                            />
+                          )}
+                          {!windows && group.owner.kind === 'terminal' && (
+                            <Button
+                              label={group.paused ? 'Resume' : 'Pause'}
+                              size="sm"
+                              variant="secondary"
+                              isDisabled={!(group.paused ? group.canResume : group.canPause) || anyBusy}
+                              onClick={() => handlePauseResume(group)}
+                            />
+                          )}
+                          <Button
+                            label="Force Stop…"
+                            size="sm"
+                            variant="ghost"
+                            isDisabled={!group.canStop || anyBusy}
+                            onClick={() => void handleRequestStop(group)}
+                          />
+                        </HStack>
                       </VStack>
-                    }
-                    endContent={
-                      <HStack gap={1} align="center" wrap="wrap">
-                        {group.owner.kind === 'session' && (
-                          <Button
-                            label="Interrupt"
-                            size="sm"
-                            variant="secondary"
-                            isDisabled={!group.canInterrupt || anyBusy}
-                            onClick={() => handleInterrupt(group)}
-                          />
-                        )}
-                        {!windows && group.owner.kind === 'terminal' && (
-                          <Button
-                            label={group.paused ? 'Resume' : 'Pause'}
-                            size="sm"
-                            variant="secondary"
-                            isDisabled={!(group.paused ? group.canResume : group.canPause) || anyBusy}
-                            onClick={() => handlePauseResume(group)}
-                          />
-                        )}
-                        <Button
-                          label="Force Stop…"
-                          size="sm"
-                          variant="ghost"
-                          isDisabled={!group.canStop || anyBusy}
-                          onClick={() => void handleRequestStop(group)}
-                        />
-                      </HStack>
                     }
                   />
                 );
@@ -667,7 +653,7 @@ export function ProcessManagerTile({
               Force stopping {stopConfirm.label} (group #{stopConfirm.groupId}) ends all processes in this group.
               Unsaved work or session state may be lost.
             </Text>
-            <HStack gap={2} hAlign="end">
+            <HStack gap={2} hAlign="end" wrap="wrap">
               <Button
                 label="Cancel"
                 variant="ghost"

@@ -171,7 +171,7 @@ export function useConversationFind(enabled: boolean, detached: boolean,
   const hasMatches = Boolean(query && status.count);
   return {
     show: enabled ? {open: openFind, input, trigger} : undefined,
-    trigger: enabled && <Button ref={trigger} label="Find" aria-label="Find in conversation"
+    trigger: enabled && <Button ref={trigger} label="Find in conversation" tooltip="Find in conversation" isIconOnly
       icon={<Icon icon="search" size="sm" />} variant="ghost" size="sm" aria-expanded={open}
       aria-controls={open ? panelId : undefined} onClick={open ? closeFind : openFind} onKeyDown={open ? onFindKey : undefined} />,
     panel: open && <HStack id={panelId} role="search" aria-label="Conversation" className="conversation-find"
