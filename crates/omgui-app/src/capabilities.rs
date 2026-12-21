@@ -2,7 +2,7 @@ use std::sync::Arc;
 use omgui_bus::SessionWriter;
 use omgui_core_api::{Dom, NodeId};
 use omgui_harness_api::{Answer, Prompt, workspace::{AppEvent, LaunchAdmissionStatus}};
-use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_harness_runtime::HarnessSession;
 use omgui_session::{library::Library, services::Sessions};
 use omgui_settings_api::{ProjectTools, SandboxSettings};
 use omgui_util_api::error::Result;
@@ -21,10 +21,6 @@ impl Application {
 impl Sessions for Application {
     fn library(&self) -> &Arc<Library> {
         Application::library(self)
-    }
-
-    fn node(&self) -> &str {
-        Application::node(self)
     }
 
     fn snapshot(&self, id: &str) -> Result<Arc<Dom>> {
@@ -51,10 +47,6 @@ impl Sessions for Application {
         Application::subscribe(self)
     }
 
-    async fn send(&self, id: &str, prompt: Prompt) -> Result<()> {
-        Application::send(self, id, prompt).await
-    }
-
     async fn answer(&self, id: &str, decision: NodeId, answer: Answer) -> Result<()> {
         Application::answer(self, id, decision, answer).await
     }
@@ -69,18 +61,6 @@ impl Sessions for Application {
 
     fn visit_queued_prompts(&self, id: &str, visit: &mut dyn FnMut(u64, &Prompt)) {
         self.visit_queued_prompts(id, visit)
-    }
-
-    async fn shutdown(&self) -> Result<()> {
-        Application::shutdown(self).await
-    }
-
-    fn register_adapter(&self, adapter: Arc<dyn Adapter>, modes: &'static [&'static str]) {
-        Application::register_adapter(self, adapter, modes)
-    }
-
-    async fn start(&self, harness: &str, config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        Application::start(self, harness, config).await
     }
 
     fn launch_admission_status(&self) -> LaunchAdmissionStatus {

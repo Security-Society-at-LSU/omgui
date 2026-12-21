@@ -95,7 +95,7 @@ pub fn test_peer_id() -> omgui_p2p::NodeId {
 }
 
 #[cfg(feature = "testing")]
-pub fn local_test_sessions(dir: &str) -> omgui_node_sessions::SessionHandle {
+pub fn local_test_sessions(dir: &str) -> std::sync::Arc<omgui_app::Application> {
     let key = test_peer_id();
     std::sync::Arc::new(omgui_app::Application::open_local(dir.into(), key.into(), key.to_string()).unwrap())
 }

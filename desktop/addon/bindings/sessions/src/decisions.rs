@@ -353,7 +353,8 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(run_in_workspace(temp.path(), async |dir| {
             let app = omgui_app_node::local_test_sessions(dir);
-            crate::attach(crate::Lease::acquire(dir.into()).await.unwrap().state(), app.clone());
+            let sessions: SessionHandle = app.clone();
+            crate::attach(crate::Lease::acquire(dir.into()).await.unwrap().state(), sessions.clone());
             let adapter = Arc::new(ScriptedAdapter::new("codex").with_question());
             app.register_adapter(adapter.clone(), &[]);
             let config = |id: &str| SessionConfig {
@@ -392,7 +393,7 @@ mod tests {
             ])).await, json!([first]));
             assert!(app.library().live("history").is_none());
 
-            answer(&app, "first", &first_id, vec!["Blue".into()], String::new()).await.unwrap();
+            answer(&sessions, "first", &first_id, vec!["Blue".into()], String::new()).await.unwrap();
             assert_eq!(query(Either::B(Null)).await, json!([other]));
             app.shutdown().await.unwrap();
         }));
