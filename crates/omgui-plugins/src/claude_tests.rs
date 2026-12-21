@@ -25,14 +25,6 @@ fn registry(plugins: &Path, entries: Value) {
     write_json(&plugins.join("installed_plugins.json"), &json!({"version": 2, "plugins": entries}));
 }
 
-#[track_caller]
-fn check_enabled(config: &Path, plugins: &Path, project: &Path, expected: &[(&str, Option<bool>)]) {
-    let inventory = list_at(config, plugins, project);
-    let actual: Vec<_> = inventory.installed.rows.iter().map(|row| (row.id.as_str(), row.installed)).collect();
-    let expected: Vec<_> = expected.iter().map(|&(id, enabled)| (id, Installed::Yes { enabled })).collect();
-    assert_eq!(actual, expected);
-}
-
 #[test]
 fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
     let (temp, config, plugins) = fixture();
@@ -211,47 +203,51 @@ fn the_same_name_in_two_catalogs_stays_two_plugins() {
     assert!(inventory.available.rows.iter().all(|row| row.source == Some(crate::Source::Path("./dup".into()))));
 }
 
-#[test]
-fn enabled_state_comes_from_the_scope_settings() {
+#[track_caller]
+fn check_enabled(user: &str, settings: &str, local: Option<&str>, mut entries: Value, rows: &[(&str, &str, &str, Option<bool>)]) {
     let (temp, config, plugins) = fixture();
     let project = temp.path().join("project");
-    fs::create_dir_all(project.join(".claude")).unwrap();
-    registry(&plugins, json!({
-        "alpha@market": [{"scope": "user", "version": "1.0"}],
-        "beta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "2.0"}],
-        "delta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "4.0"}],
-        "epsilon@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "5.0"}],
-        "gamma@market": [{"scope": "local", "projectPath": project.to_string_lossy(), "version": "3.0"}],
-        "tool@builtin": [{"scope": "user", "version": "unknown"}]
-    }));
-    fs::write(config.join("settings.json"), br#"{"enabledPlugins":{"alpha@market":false}}"#).unwrap();
-    fs::write(project.join(".claude/settings.json"), br#"{"enabledPlugins":{"beta@market":true,"delta@market":false}}"#).unwrap();
-    fs::write(project.join(".claude/settings.local.json"), br#"{"enabledPlugins":{"gamma@market":false}}"#).unwrap();
-    check_enabled(&config, &plugins, &project, &[
-        ("alpha@market", Some(false)),
-        ("beta@market", Some(true)),
-        ("delta@market", Some(false)),
-        ("epsilon@market", Some(true)),
-        ("gamma@market", Some(false)),
+    for &(id, scope, version, _) in rows {
+        let mut entry = json!({"scope": scope, "version": version});
+        if scope != "user" {
+            entry["projectPath"] = json!(project.to_string_lossy());
+        }
+        entries[id] = json!([entry]);
+    }
+    registry(&plugins, entries);
+    write(&config.join("settings.json"), user);
+    write(&project.join(".claude/settings.json"), settings);
+    if let Some(text) = local {
+        write(&project.join(".claude/settings.local.json"), text);
+    }
+    let inventory = list_at(&config, &plugins, &project);
+    let actual: Vec<_> = inventory.installed.rows.iter().map(|row| (row.id.as_str(), row.installed)).collect();
+    let expected: Vec<_> = rows.iter().map(|&(id, _, _, enabled)| (id, Installed::Yes { enabled })).collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn enabled_state_comes_from_the_scope_settings() {
+    let user = r#"{"enabledPlugins":{"alpha@market":false}}"#;
+    let project = r#"{"enabledPlugins":{"beta@market":true,"delta@market":false}}"#;
+    let local = r#"{"enabledPlugins":{"gamma@market":false}}"#;
+    let builtin = json!({"tool@builtin": [{"scope": "user", "version": "unknown"}]});
+    check_enabled(user, project, Some(local), builtin, &[
+        ("alpha@market", "user", "1.0", Some(false)),
+        ("beta@market", "project", "2.0", Some(true)),
+        ("delta@market", "project", "4.0", Some(false)),
+        ("epsilon@market", "project", "5.0", Some(true)),
+        ("gamma@market", "local", "3.0", Some(false)),
     ]);
 }
 
 #[test]
 fn unreadable_or_ill_typed_settings_leave_the_enable_state_unknown() {
-    let (temp, config, plugins) = fixture();
-    let project = temp.path().join("project");
-    fs::create_dir_all(project.join(".claude")).unwrap();
-    registry(&plugins, json!({
-        "alpha@market": [{"scope": "user", "version": "1.0"}],
-        "beta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "2.0"}],
-        "gamma@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "3.0"}]
-    }));
-    fs::write(config.join("settings.json"), b"{not json").unwrap();
-    fs::write(project.join(".claude/settings.json"), br#"{"enabledPlugins":{"beta@market":"yes","gamma@market":true}}"#).unwrap();
-    check_enabled(&config, &plugins, &project, &[
-        ("alpha@market", None),
-        ("beta@market", None),
-        ("gamma@market", Some(true)),
+    let project = r#"{"enabledPlugins":{"beta@market":"yes","gamma@market":true}}"#;
+    check_enabled("{not json", project, None, json!({}), &[
+        ("alpha@market", "user", "1.0", None),
+        ("beta@market", "project", "2.0", None),
+        ("gamma@market", "project", "3.0", Some(true)),
     ]);
 }
 

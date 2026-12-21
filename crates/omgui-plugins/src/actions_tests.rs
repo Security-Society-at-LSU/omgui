@@ -1,7 +1,7 @@
 use super::*;
 
 fn plan(target: &str, cwd: &Path) -> Result<Preview, String> {
-    preview(Action { harness: "omp".into(), kind: ActionKind::AddMarketplace, target: target.into(), scope: None }, Path::new("/opt/omp"), cwd)
+    scoped("omp", ActionKind::AddMarketplace, target, None, cwd)
 }
 
 #[test]
@@ -349,16 +349,19 @@ impl Manager {
         let expected = format!("Not run: Unrecognized {manager} plugin list output.");
         for list in lists {
             let outcome = self.list_only(list).await;
-            assert!(!outcome.ok, "{list}");
-            assert_eq!(outcome.summary, expected, "{list}");
+            assert!(!outcome.ok, "{:?}: {list}", outcome.action);
+            assert_eq!(outcome.summary, expected, "{:?}: {list}", outcome.action);
         }
     }
 
     async fn blocked(&self, kind: ActionKind, rows: &[Row], expected: &str) {
         let dir = tempfile::tempdir().unwrap();
-        let outcome = self.run_at(dir.path(), kind, rows, rows, "touch spawned").await;
-        outcome.check(Err(expected));
-        assert!(!dir.path().join("spawned").exists());
+        self.blocked_at(dir.path(), kind, &self.inventory(dir.path(), rows), expected).await;
+    }
+
+    async fn blocked_at(&self, dir: &Path, kind: ActionKind, list: &str, expected: &str) {
+        self.snapshots(dir, kind, list, list, "touch spawned").await.check(Err(expected));
+        assert!(!dir.join("spawned").exists(), "{kind:?} must stop before running {}", self.harness);
     }
 
     async fn script(&self, dir: &Path, kind: ActionKind, body: &str) -> Outcome {
@@ -465,14 +468,14 @@ mod claude_run {
 
     fn result(json: &str) -> String { format!("printf '%s\\n' '{json}'") }
 
-    fn success(command: &str) -> String {
-        result(&format!(r#"{{"command":"{command}","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}}"#))
+    async fn reported_success(kind: ActionKind, command: &str, before: &[Row], after: &[Row]) -> Outcome {
+        let body = result(&format!(r#"{{"command":"{command}","outcome":"ok","plugin":"code-review@team","scope":"project","message":"ok"}}"#));
+        CLI.action(kind, before, after, &body).await
     }
 
     #[tokio::test]
     async fn install_is_verified_from_the_native_list() {
-        let body = success("install");
-        let outcome = CLI.action(ActionKind::Install, &[USER], &[USER, NEW_PROJECT], &body).await
+        let outcome = reported_success(ActionKind::Install, "install", &[USER], &[USER, NEW_PROJECT]).await
             .check(Ok("Installed code-review@team for Claude Code at project scope (1.0.1)."));
         assert_eq!(outcome.reload.as_deref(), Some(RELOAD_CLAUDE));
     }
@@ -499,8 +502,7 @@ mod claude_run {
 
     #[tokio::test]
     async fn a_successful_json_outcome_without_the_change_is_a_failure() {
-        let body = success("install");
-        CLI.action(ActionKind::Install, &[], &[], &body).await
+        reported_success(ActionKind::Install, "install", &[], &[]).await
             .check(Err("Claude Code reported success but code-review@team is still not installed at project scope."));
     }
 
@@ -512,8 +514,7 @@ mod claude_run {
 
     #[tokio::test]
     async fn removing_the_project_copy_leaves_the_user_copy_alone() {
-        let body = success("uninstall");
-        CLI.action(ActionKind::Remove, &[USER, PROJECT], &[USER], &body).await
+        reported_success(ActionKind::Remove, "uninstall", &[USER, PROJECT], &[USER]).await
             .check(Ok("Removed code-review@team from Claude Code at project scope."));
     }
 
@@ -538,8 +539,7 @@ printf '%s\n' '{success}'"#);
 
     #[tokio::test]
     async fn a_change_at_another_scope_is_a_failure() {
-        let body = success("install");
-        CLI.action(ActionKind::Install, &[USER], &[CHANGED_USER, NEW_PROJECT], &body).await
+        reported_success(ActionKind::Install, "install", &[USER], &[CHANGED_USER, NEW_PROJECT]).await
             .rejected("another scope changed unexpectedly");
     }
 
@@ -552,14 +552,9 @@ printf '%s\n' '{success}'"#);
     #[tokio::test]
     async fn lifecycle_preconditions_stop_before_running_claude() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("spawned");
-        let body = "touch spawned";
-        let settings = dir.path().join(".claude").join("settings.json");
-        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-        std::fs::write(&settings, br#"{"enabledPlugins":{"code-review@team":false}}"#).unwrap();
-        let outcome = CLI.run_at(dir.path(), ActionKind::Disable, &[DISABLED], &[DISABLED], body).await;
-        outcome.check(Err("code-review@team is already disabled at project scope."));
-        assert!(!marker.exists());
+        crate::tests::write(&dir.path().join(".claude/settings.json"), r#"{"enabledPlugins":{"code-review@team":false}}"#);
+        let list = CLI.inventory(dir.path(), &[DISABLED]);
+        CLI.blocked_at(dir.path(), ActionKind::Disable, &list, "code-review@team is already disabled at project scope.").await;
 
         for kind in [ActionKind::Remove, ActionKind::Enable] {
             CLI.blocked(kind, &[], "code-review@team is not installed at project scope.").await;
@@ -580,8 +575,7 @@ printf '%s\n' '{success}'"#);
 
     #[tokio::test]
     async fn an_update_without_a_change_is_a_failure() {
-        let body = success("update");
-        CLI.action(ActionKind::Update, &[PROJECT], &[PROJECT], &body).await
+        reported_success(ActionKind::Update, "update", &[PROJECT], &[PROJECT]).await
             .check(Err("Claude Code reported success but code-review@team is still unchanged at project scope."));
     }
 
@@ -622,8 +616,9 @@ mod codex_run {
 
     #[test]
     fn catalog_plugins_offer_install_or_remove_and_nothing_else() {
-        assert_eq!(capabilities("codex", Some(&catalog_row(Installed::No, None))), vec![Capability::Native(ActionKind::Install)]);
-        assert_eq!(capabilities("codex", Some(&catalog_row(Installed::No, Some("AVAILABLE")))), vec![Capability::Native(ActionKind::Install)]);
+        for policy in [None, Some("AVAILABLE")] {
+            assert_eq!(capabilities("codex", Some(&catalog_row(Installed::No, policy))), vec![Capability::Native(ActionKind::Install)], "{policy:?}");
+        }
         let blocked = capabilities("codex", Some(&catalog_row(Installed::No, Some("NOT_AVAILABLE"))));
         assert_eq!(blocked, vec![Capability::Unavailable(ActionKind::Install, "Codex reports this plugin as NOT_AVAILABLE.".into())]);
         for (enabled, toggle) in [(Some(true), ActionKind::Disable), (Some(false), ActionKind::Enable), (None, ActionKind::Disable)] {
@@ -705,8 +700,7 @@ mod codex_run {
 
     #[tokio::test]
     async fn an_unrecognized_list_is_a_failure() {
-        let outcome = CLI.list_only(r#"{"available":[]}"#).await;
-        outcome.check(Err("Not run: Unrecognized Codex plugin list output."));
+        CLI.reject_lists("Codex", &[r#"{"available":[]}"#]).await;
     }
 
     #[tokio::test]
@@ -736,9 +730,7 @@ mod codex_run {
     #[tokio::test]
     async fn a_row_codex_reports_as_not_installed_counts_as_absent() {
         let dir = tempfile::tempdir().unwrap();
-        let outcome = CLI.snapshots(dir.path(), ActionKind::Remove, ABSENT, ABSENT, "touch spawned").await;
-        outcome.check(Err("code-review@team is not installed in Codex."));
-        assert!(!dir.path().join("spawned").exists());
+        CLI.blocked_at(dir.path(), ActionKind::Remove, ABSENT, "code-review@team is not installed in Codex.").await;
     }
 
     #[tokio::test]

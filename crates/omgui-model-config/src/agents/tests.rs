@@ -133,20 +133,24 @@ fn draft_selection_only_matches_regular_files() {
     assert!(complete());
 }
 
-#[test]
-fn discovery_does_not_relist_after_a_concurrent_disable() {
+fn discover_scout() -> (tempfile::TempDir, PathBuf, Discovery) {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    let user = root.join("agents");
+    let user = tmp.path().join("agents");
     std::fs::create_dir(&user).unwrap();
     let path = write(&user, &parse(SCOUT).unwrap(), Overwrite::No).unwrap();
-    let before = discover(root, None);
+    let before = discover(tmp.path(), None);
+    (tmp, path, before)
+}
+
+#[test]
+fn discovery_does_not_relist_after_a_concurrent_disable() {
+    let (tmp, path, before) = discover_scout();
     let disabled = set_enabled(&path, false).unwrap();
     assert_eq!(before.metadata().unwrap().next().unwrap().0, path);
     let (files, broken) = before.load();
     assert!(files.is_empty());
     assert_eq!(broken[0].0, path);
-    let (files, broken) = discover(root, None).load();
+    let (files, broken) = discover(tmp.path(), None).load();
     assert!(broken.is_empty());
     assert_eq!(files[0].path, disabled);
     assert!(!files[0].enabled);
@@ -155,11 +159,7 @@ fn discovery_does_not_relist_after_a_concurrent_disable() {
 #[cfg(unix)]
 #[test]
 fn replacing_a_discovered_agent_with_a_symlink_cannot_supply_its_body() {
-    let tmp = tempfile::tempdir().unwrap();
-    let user = tmp.path().join("agents");
-    std::fs::create_dir(&user).unwrap();
-    let path = write(&user, &parse(SCOUT).unwrap(), Overwrite::No).unwrap();
-    let before = discover(tmp.path(), None);
+    let (tmp, path, before) = discover_scout();
     let target = tmp.path().join("other.md");
     std::fs::write(&target, PLAN).unwrap();
     std::fs::remove_file(&path).unwrap();
