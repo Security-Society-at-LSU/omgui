@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use napi::{Error, Result, Status};
 use napi_derive::napi;
@@ -9,7 +9,8 @@ use omgui_harness_api::workspace::CloseHook;
 use omgui_bus::SessionWriter;
 use omgui_harness_runtime::{HarnessSession, SessionConfig};
 use omgui_core_api::{Dom, Node, SessionMode, attr};
-use omgui_sandbox::isolation::apply_patch_verified;
+use omgui_sandbox::isolation::{PatchFile, apply_patch_verified};
+use omgui_util_api::text::{clip, first_line};
 use omgui_sandbox::{Admission, Approvals, Availability, Cancel, CancelTrigger, Observer, OpenJournal, ProviderStatus, RunEntry, RunLog, RunState, SandboxEvent, SandboxKind, SandboxService, TOOL};
 use omgui_tools_api::CallCtx;
 use omgui_settings::app::ConfigStore;
@@ -22,7 +23,7 @@ use crate::runtime::Lease;
 use crate::configuration::preferences;
 use omgui_napi::{blocking, operation_error};
 use crate::tool_actions::Tools;
-use crate::tool_actions::tools::{ProviderRow, provider_row};
+use crate::tool_actions::tools::{ProviderRow, kind_label, provider_row, word};
 
 const MAX_SSH_HOSTS: usize = 64;
 const MAX_RUNS: usize = 64;
@@ -32,43 +33,27 @@ const MAX_PATCH: usize = 1024 * 1024;
 
 const DESKTOP_KINDS: [SandboxKind; 4] = [SandboxKind::Local, SandboxKind::Docker, SandboxKind::Firecracker, SandboxKind::Vm];
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SettingsView<'a> {
-    docker_image: &'a str,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Edit<Image = String, File = String, Hosts = Vec<String>> {
+    docker_image: Image,
     docker_network: bool,
-    firecracker_kernel: &'a Path,
-    firecracker_rootfs: &'a Path,
-    vm_disk: &'a Path,
-    vm_kernel: &'a Path,
-    ssh_hosts: &'a [String],
+    firecracker_kernel: File,
+    firecracker_rootfs: File,
+    vm_disk: File,
+    vm_kernel: File,
+    ssh_hosts: Hosts,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
-    settings: SettingsView<'a>,
+    settings: Edit<&'a str, &'a Path, &'a [String]>,
     revision: String,
     default_image: String,
     isolation_backend: &'static str,
     statuses: Vec<ProviderRow>,
     runs: &'a [RunRow],
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Edit {
-    docker_image: String,
-    docker_network: bool,
-    firecracker_kernel: String,
-    firecracker_rootfs: String,
-    vm_disk: String,
-    vm_kernel: String,
-    ssh_hosts: Vec<String>,
-}
-
-fn plain(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 255 && !value.starts_with('-') && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 fn guest_path(value: String) -> std::result::Result<Option<PathBuf>, &'static str> {
@@ -81,8 +66,8 @@ fn guest_path(value: String) -> std::result::Result<Option<PathBuf>, &'static st
 
 fn apply(edit: Edit) -> std::result::Result<SandboxSettings, &'static str> {
     let image = edit.docker_image.trim();
-    if !image.is_empty() && !plain(image) { return Err("The image must be one name without spaces"); }
-    if edit.ssh_hosts.len() > MAX_SSH_HOSTS || !edit.ssh_hosts.iter().all(|host| plain(host)) { return Err("Each SSH host must be one alias without spaces"); }
+    if !image.is_empty() && !word(image, 255) { return Err("The image must be one name without spaces"); }
+    if edit.ssh_hosts.len() > MAX_SSH_HOSTS || !edit.ssh_hosts.iter().all(|host| word(host, 255)) { return Err("Each SSH host must be one alias without spaces"); }
     Ok(SandboxSettings {
         docker_image: if image.is_empty() { omgui_settings::app::default_sandbox().docker_image } else { image.to_owned() },
         docker_network: edit.docker_network,
@@ -122,9 +107,9 @@ fn visible(statuses: Vec<ProviderStatus>) -> Vec<ProviderStatus> { statuses.into
 struct Board {
     runs: Mutex<RunLog>,
     writers: Mutex<HashMap<String, Arc<SessionWriter>>>,
-    applying: Mutex<Option<u64>>,
+    applying: Mutex<()>,
     settled: tokio::sync::Notify,
-    closers: Mutex<HashMap<String, Box<dyn Send + Sync>>>,
+    closers: Mutex<HashMap<String, omgui_app::CloseRegistration>>,
 }
 
 static BOARDS: LazyLock<Mutex<HashMap<PathBuf, Arc<Board>>>> = LazyLock::new(Mutex::default);
@@ -146,7 +131,6 @@ impl Board {
     fn follow(self: &Arc<Self>, app: &AppHandle, session: &str, cancel: CancelTrigger) {
         let board = Arc::downgrade(self);
         let parent = session.to_owned();
-        let key = parent.clone();
         let hook: CloseHook = Arc::new(move || {
             let board = board.clone();
             let parent = parent.clone();
@@ -156,7 +140,7 @@ impl Board {
                 if let Some(board) = board.upgrade() { board.idle(&parent).await; }
             })
         });
-        self.closers.locked().insert(key, Box::new(app.on_close(session, hook)));
+        self.closers.locked().insert(session.to_owned(), app.on_close(session, hook));
     }
 
     async fn idle(&self, parent: &str) {
@@ -179,151 +163,94 @@ impl Board {
         Ok(RunDetail::of(entry))
     }
 
-    fn claim(&self, run: u64) -> AppResult<Applying<'_>> {
-        let mut applying = self.applying.locked();
-        if applying.is_some() { return fail(Errc::Busy, "another sandbox patch is being applied") }
+    fn claim(&self, run: u64) -> AppResult<std::sync::MutexGuard<'_, ()>> {
+        let claim = match self.applying.try_lock() {
+            Ok(claim) => claim,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return fail(Errc::Busy, "another sandbox patch is being applied"),
+        };
         if self.runs.locked().get(run).is_none_or(|entry| entry.pending_patch().is_none()) {
             return fail(Errc::Conflict, "this run has no patch left to apply");
         }
-        *applying = Some(run);
-        Ok(Applying { board: self })
+        Ok(claim)
     }
-}
-
-struct Applying<'a> { board: &'a Board }
-
-impl Drop for Applying<'_> {
-    fn drop(&mut self) { *self.board.applying.locked() = None; }
-}
-
-fn kind_id(kind: SandboxKind) -> &'static str {
-    match kind {
-        SandboxKind::Local => "local",
-        SandboxKind::Docker => "docker",
-        SandboxKind::Firecracker => "firecracker",
-        SandboxKind::Vm => "vm",
-        SandboxKind::Ssh => "ssh",
-        SandboxKind::Peer => "peer",
-    }
-}
-
-fn kind_label(kind: SandboxKind) -> &'static str {
-    match kind {
-        SandboxKind::Local => "Local",
-        SandboxKind::Docker => "Docker",
-        SandboxKind::Firecracker => "Firecracker",
-        SandboxKind::Vm => "QEMU",
-        SandboxKind::Ssh => "SSH host",
-        SandboxKind::Peer => "Peer",
-    }
-}
-
-fn state_id(state: &RunState) -> &'static str {
-    match state {
-        RunState::Running => "running",
-        RunState::Finished { .. } => "finished",
-        RunState::Failed(_) => "failed",
-    }
-}
-
-fn clip(text: &str, max: usize) -> (String, bool) {
-    if text.len() <= max { return (text.to_owned(), false) }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
-    (text[..end].to_owned(), true)
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RunRow {
+struct RunView<T> {
     run: u64,
     parent: String,
     worker: String,
-    kind: &'static str,
+    kind: SandboxKind,
     label: &'static str,
     task: String,
     isolated: bool,
     workspace: String,
     state: &'static str,
     error: Option<String>,
-    files: usize,
-    added: usize,
-    removed: usize,
+    #[serde(flatten)]
+    result: T,
     pending: bool,
     applied: bool,
+}
+
+#[derive(Serialize, Default)]
+struct Summary { files: usize, added: usize, removed: usize }
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct Detail {
+    final_message: Option<String>,
+    files: Vec<PatchFile>,
+    files_total: usize,
+    patch: Option<String>,
+    patch_truncated: bool,
+}
+
+type RunRow = RunView<Summary>;
+type RunDetail = RunView<Detail>;
+
+impl<T> RunView<T> {
+    fn new(entry: &RunEntry, task: String, error_limit: usize, result: T) -> Self {
+        let run = &entry.run;
+        let (state, error, applied) = match &entry.state {
+            RunState::Running => ("running", None, false),
+            RunState::Failed(error) => ("failed", Some(clip(error, error_limit).to_owned()), false),
+            RunState::Finished { applied, .. } => ("finished", None, *applied),
+        };
+        Self {
+            run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: run.kind, label: kind_label(run.kind),
+            task, isolated: run.isolated, workspace: run.workspace.display().to_string(), state, error, result,
+            pending: entry.pending_patch().is_some(), applied,
+        }
+    }
 }
 
 impl RunRow {
     fn of(entry: &RunEntry) -> Self {
-        let run = &entry.run;
-        let (files, added, removed, applied, error) = match &entry.state {
-            RunState::Running => (0, 0, 0, false, None),
-            RunState::Failed(error) => (0, 0, 0, false, Some(clip(error, 2048).0)),
-            RunState::Finished { files, applied, .. } => {
-                (files.len(), files.iter().map(|file| file.added).sum(), files.iter().map(|file| file.removed).sum(), *applied, None)
+        let mut summary = Summary::default();
+        if let RunState::Finished { files, .. } = &entry.state {
+            summary.files = files.len();
+            for file in files {
+                summary.added += file.added;
+                summary.removed += file.removed;
             }
-        };
-        Self {
-            run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: kind_id(run.kind), label: kind_label(run.kind),
-            task: omgui_util_api::text::first_line(&run.task, 200), isolated: run.isolated, workspace: run.workspace.display().to_string(),
-            state: state_id(&entry.state), error, files, added, removed, pending: entry.pending_patch().is_some(), applied,
         }
+        Self::new(entry, first_line(&entry.run.task, 200), 2048, summary)
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FileRow { path: String, added: usize, removed: usize, binary: bool }
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RunDetail {
-    run: u64,
-    parent: String,
-    worker: String,
-    kind: &'static str,
-    label: &'static str,
-    task: String,
-    isolated: bool,
-    workspace: String,
-    state: &'static str,
-    error: Option<String>,
-    final_message: Option<String>,
-    files: Vec<FileRow>,
-    files_total: usize,
-    patch: Option<String>,
-    patch_truncated: bool,
-    pending: bool,
-    applied: bool,
 }
 
 impl RunDetail {
     fn of(entry: &RunEntry) -> Self {
-        let run = &entry.run;
-        let mut detail = Self {
-            run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: kind_id(run.kind), label: kind_label(run.kind),
-            task: clip(&run.task, MAX_MESSAGE).0, isolated: run.isolated, workspace: run.workspace.display().to_string(),
-            state: state_id(&entry.state), error: None, final_message: None, files: Vec::new(), files_total: 0,
-            patch: None, patch_truncated: false, pending: entry.pending_patch().is_some(), applied: false,
-        };
-        match &entry.state {
-            RunState::Running => {}
-            RunState::Failed(error) => detail.error = Some(clip(error, MAX_MESSAGE).0),
-            RunState::Finished { final_message, patch, files, applied } => {
-                detail.applied = *applied;
-                detail.final_message = final_message.as_deref().map(|message| clip(message, MAX_MESSAGE).0);
-                detail.files_total = files.len();
-                detail.files = files.iter().take(MAX_FILES).map(|file| FileRow {
-                    path: file.path.clone(), added: file.added, removed: file.removed, binary: file.binary,
-                }).collect();
-                if let Some(patch) = patch {
-                    let (shown, truncated) = clip(patch, MAX_PATCH);
-                    detail.patch = Some(shown);
-                    detail.patch_truncated = truncated;
-                }
-            }
+        let mut detail = Detail::default();
+        if let RunState::Finished { final_message, patch, files, .. } = &entry.state {
+            detail.final_message = final_message.as_deref().map(|message| clip(message, MAX_MESSAGE).to_owned());
+            detail.files_total = files.len();
+            detail.files = files[..files.len().min(MAX_FILES)].to_vec();
+            detail.patch = patch.as_deref().map(|patch| clip(patch, MAX_PATCH).to_owned());
+            detail.patch_truncated = patch.as_ref().is_some_and(|patch| patch.len() > MAX_PATCH);
         }
-        detail
+        Self::new(entry, clip(&entry.run.task, MAX_MESSAGE).to_owned(), MAX_MESSAGE, detail)
     }
 }
 
@@ -376,9 +303,9 @@ struct Guard {
     cwd: PathBuf,
     project: Option<String>,
     settings: SandboxSettings,
-    binding: Mutex<Option<Arc<dyn HarnessSession>>>,
+    binding: OnceLock<Arc<dyn HarnessSession>>,
     cancel: CancelTrigger,
-    registered: Mutex<bool>,
+    registered: OnceLock<()>,
 }
 
 impl Guard {
@@ -389,15 +316,9 @@ impl Guard {
         let Some(running) = self.app.binding(&self.session) else {
             return deny("this session is no longer running, so it can't start a sandbox");
         };
-        {
-            let mut binding = self.binding.locked();
-            match &*binding {
-                Some(expected) if !Arc::ptr_eq(expected, &running) => {
-                    return deny("the session rebound, so the sandbox admission is stale");
-                }
-                Some(_) => {}
-                None => *binding = Some(Arc::clone(&running)),
-            }
+        let expected = self.binding.get_or_init(|| Arc::clone(&running));
+        if !Arc::ptr_eq(expected, &running) {
+            return deny("the session rebound, so the sandbox admission is stale");
         }
         let dom = self.app.snapshot(&self.session)?;
         let root = dom.root().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "the session has no journal"))?;
@@ -432,18 +353,8 @@ impl Guard {
         if tools.disabled_tools.contains(TOOL) {
             return deny("sandbox_task is disabled for this project");
         }
-        self.follow(&running)?;
-        Ok(())
-    }
-
-    fn follow(&self, running: &Arc<dyn HarnessSession>) -> AppResult<()> {
-        let mut registered = self.registered.locked();
-        if !*registered {
-            self.board.follow(&self.app, &self.session, self.cancel.clone());
-            *registered = true;
-        }
-        drop(registered);
-        if self.app.binding(&self.session).is_none_or(|current| !Arc::ptr_eq(&current, running)) {
+        self.registered.get_or_init(|| self.board.follow(&self.app, &self.session, self.cancel.clone()));
+        if self.app.binding(&self.session).is_none_or(|current| !Arc::ptr_eq(&current, &running)) {
             return deny("the session closed or rebound before its sandbox started");
         }
         Ok(())
@@ -482,7 +393,7 @@ pub async fn contribute(app: &AppHandle, harness: &str, session: Option<&str>, c
     let guard = Guard {
         app: app.clone(), board, session: session_id, harness: harness.to_owned(), cwd, project: resolved.project.clone(),
         settings: sandbox,
-        binding: Mutex::default(), cancel: trigger, registered: Mutex::default(),
+        binding: OnceLock::new(), cancel: trigger, registered: OnceLock::new(),
     };
     let admission = Admission {
         kinds: Some(ready),
@@ -525,7 +436,7 @@ fn revision(settings: &SandboxSettings) -> Result<String> {
 
 fn snapshot(settings: &SandboxSettings, statuses: &[ProviderStatus], runs: &[RunRow]) -> Result<String> {
     let view = Snapshot {
-        settings: SettingsView {
+        settings: Edit {
             docker_image: &settings.docker_image,
             docker_network: settings.docker_network,
             firecracker_kernel: settings.firecracker_kernel.as_deref().unwrap_or_else(|| Path::new("")),
@@ -548,8 +459,7 @@ pub(crate) async fn sandbox_snapshot(data_dir: String, recheck: bool) -> Result<
     let lease = Lease::acquire(data_dir).await?;
     let runtime = lease.tools();
     let data = lease.data_dir().to_path_buf();
-    let (lease, settings) = blocking(move || { let settings = load(&lease)?; Ok((lease, settings)) }).await?;
-    drop(lease);
+    let settings = blocking(move || load(&lease)).await?;
     let statuses = match (!recheck).then(|| runtime.sandbox_statuses(&settings)).flatten() {
         Some(statuses) => statuses,
         None => {
@@ -599,25 +509,23 @@ pub(crate) async fn sandbox_save(data_dir: String, edit: String, expected: Strin
 #[napi]
 pub(crate) async fn sandbox_run_detail(data_dir: String, run: u32) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    let data = lease.data_dir().to_path_buf();
+    let runs = board(lease.data_dir());
     drop(lease);
-    let detail = board(&data).detail(u64::from(run)).map_err(|e| operation_error("Read sandbox run", e))?;
+    let detail = runs.detail(u64::from(run)).map_err(|e| operation_error("Read sandbox run", e))?;
     serde_json::to_string(&detail).map_err(|e| operation_error("Serialize sandbox run", e))
 }
 
 #[napi]
 pub(crate) async fn sandbox_run_apply(data_dir: String, run: u32) -> Result<()> {
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load_application().await?.clone();
-    let data = lease.data_dir().to_path_buf();
+    let app = lease.load().await?.clone();
+    let board = board(lease.data_dir());
     drop(lease);
-    let board = board(&data);
     let parent = board.parent(u64::from(run));
     let parent_cwd = parent.and_then(|parent| {
         app.snapshot(&parent).ok().and_then(|dom| dom.root()?.str_attr(attr::CWD).map(PathBuf::from))
     });
-    blocking(move || apply_run(&board, u64::from(run), parent_cwd.as_deref()).map_err(|e| operation_error("Apply the sandbox patch", e))).await?;
-    Ok(())
+    blocking(move || apply_run(&board, u64::from(run), parent_cwd.as_deref()).map_err(|e| operation_error("Apply the sandbox patch", e))).await
 }
 
 #[cfg(test)]
@@ -726,6 +634,16 @@ mod tests {
         assert_eq!(rows.first().map(|row| row.run), Some(MAX_RUNS as u64 + 10));
     }
 
+    #[test]
+    fn run_errors_stop_before_a_split_utf8_character() {
+        let board = Board::default();
+        board.record(started(1, PathBuf::from("/work")));
+        let error = format!("{}é{}é", "a".repeat(2047), "b".repeat(MAX_MESSAGE - 2050));
+        board.record(SandboxEvent::Failed { run: 1, error });
+        assert_eq!(board.rows()[0].error.as_ref().unwrap().len(), 2047);
+        assert_eq!(board.detail(1).unwrap().error.unwrap().len(), MAX_MESSAGE - 1);
+    }
+
     #[tokio::test]
     async fn the_tile_reviews_a_patch_on_demand_and_keeps_it_after_a_refused_apply() {
         with_workspace(async |dir| {
@@ -739,6 +657,8 @@ mod tests {
             let view = response(sandbox_snapshot(dir.into(), false).await);
             let row = &view["runs"][0];
             assert_eq!(row["run"], 7);
+            assert_eq!(row["kind"], "local");
+            assert_eq!(row["label"], "Local");
             assert_eq!(row["state"], "finished");
             assert_eq!(row["pending"], true);
             assert_eq!(row["files"], 1);
@@ -820,17 +740,11 @@ mod tests {
         let board = Board::default();
         board.record(started(3, PathBuf::from("/work")));
         board.record(finished(3, Some("diff --git a/a b/a\n")));
-        let _claim = board.claim(3).unwrap();
+        let claim = board.claim(3).unwrap();
         assert!(matches!(board.claim(3), Err(error) if error.code == Errc::Busy), "a second apply is refused while one is in flight");
-        assert!(board.claim(4).is_err(), "a run without a patch is not claimed");
-    }
-
-    struct DenyAll;
-
-    impl Authorize for DenyAll {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> AppResult<()> {
-            fail(Errc::PermissionDenied, "local only")
-        }
+        assert!(board.claim(4).is_err(), "other runs cannot apply concurrently either");
+        drop(claim);
+        assert!(matches!(board.claim(4), Err(error) if error.code == Errc::Conflict), "a run without a patch is not claimed");
     }
 
     struct AllowAll;
@@ -840,9 +754,7 @@ mod tests {
     }
 
     fn application(dir: &Path) -> AppHandle {
-        let store = Store::new(dir.join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(DenyAll)));
-        crate::runtime::test_host::sessions(library, dir.to_owned(), "test-node".into())
+        Arc::new(omgui_app::Application::open_local(dir.into(), NodeKey([1; 32]), "test-node".into()).unwrap())
     }
 
     struct BoundSession {
@@ -890,7 +802,7 @@ mod tests {
             app: app.clone(), board: Arc::new(Board::default()), session: "parent".into(), harness: "omp".into(),
             cwd: omgui_exec::paths::canonicalize(cwd).unwrap(), project: project.map(str::to_owned),
             settings: ConfigStore::in_dir(app.data_dir()).load().unwrap().sandbox,
-            binding: Mutex::default(), cancel: trigger, registered: Mutex::default(),
+            binding: OnceLock::new(), cancel: trigger, registered: OnceLock::new(),
         }
     }
 
@@ -917,21 +829,15 @@ mod tests {
     #[tokio::test]
     async fn gaining_or_losing_a_project_invalidates_the_admission() {
         let ctx = CallCtx { session_id: "parent".into(), ..Default::default() };
-        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (app, _) = bound(dir.path(), cwd.path(), None);
-        let guard = guard_for(&app, cwd.path(), None);
-        guard.check(&ctx).unwrap();
-        set_attr(&app, attr::PROJECT, Some("alpha"));
-        let error = guard.check(&ctx).unwrap_err();
-        assert!(error.message.contains("project changed"), "{}", error.message);
-
-        let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (app, _) = bound(dir.path(), cwd.path(), Some("alpha"));
-        let guard = guard_for(&app, cwd.path(), Some("alpha"));
-        guard.check(&ctx).unwrap();
-        set_attr(&app, attr::PROJECT, None);
-        let error = guard.check(&ctx).unwrap_err();
-        assert!(error.message.contains("project changed"), "{}", error.message);
+        for (before, after) in [(None, Some("alpha")), (Some("alpha"), None)] {
+            let (dir, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (app, _) = bound(dir.path(), cwd.path(), before);
+            let guard = guard_for(&app, cwd.path(), before);
+            guard.check(&ctx).unwrap();
+            set_attr(&app, attr::PROJECT, after);
+            let error = guard.check(&ctx).unwrap_err();
+            assert!(error.message.contains("project changed"), "{}", error.message);
+        }
     }
 
     #[tokio::test]

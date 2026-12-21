@@ -87,7 +87,11 @@ async fn cancelled_marketplace_plans_cannot_be_run() {
         assert_eq!(error.reason, "Refresh the plugins and try again");
 
         let action = json!({"harness":OMP, "kind":"addMarketplace", "target":"owner/catalog"});
+        let mut bad = action.clone();
+        bad["kind"] = json!("AddMarketplace");
+        assert_eq!(tools_plugin_preview(dir.into(), String::new(), bad.to_string()).await.unwrap_err().reason, "Invalid plugin action");
         let plan = response(tools_plugin_preview(dir.into(), String::new(), action.to_string()).await);
+        assert_eq!(plan["kind"], "addMarketplace");
         assert!(plan["command"].as_str().unwrap().contains("plugin marketplace add"));
         let id = u32::try_from(plan["id"].as_u64().unwrap()).unwrap();
         tools_plugin_cancel(dir.into(), id).await.unwrap();

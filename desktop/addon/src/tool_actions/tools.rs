@@ -72,11 +72,6 @@ impl Drop for SessionEndpoint {
     }
 }
 
-pub struct HostRefresh {
-    pub names: Vec<String>,
-    pub problems: Vec<String>,
-}
-
 pub struct SessionToolsLaunch {
     runtime: Arc<Runtime>,
     session: String,
@@ -114,8 +109,8 @@ pub struct Runtime {
 
 impl Runtime {
     pub(crate) async fn mcp_registry(&self, data_dir: &Path) -> std::result::Result<Arc<Registry>, String> {
-        let store = ConfigStore::in_dir(data_dir);
-        self.registry.get_or_init(|| async move {
+        self.registry.get_or_init(|| async {
+            let store = ConfigStore::in_dir(data_dir);
             let manager = Manager::new(Options::default()).map_err(|e| format!("Can't set up the MCP client: {e}"))?;
             Registry::open(store, manager).await.map(Arc::new).map_err(|e| format!("Can't load the MCP servers: {e}"))
         }).await.clone()
@@ -125,7 +120,7 @@ impl Runtime {
         self.mcp_registry(data_dir).await.map(|registry| registry.manager().clone())
     }
 
-    pub fn remote_service(&self, data_dir: &Path, netd: &omgui_p2p::NetdSlot, app: &Arc<dyn host_prompts::HostPrompts>) -> std::result::Result<Arc<omgui_remote::RemoteService>, String> {
+    pub fn remote_service(&self, data_dir: &Path, netd: &omgui_p2p::NetdSlot, app: &omgui_app::Application) -> std::result::Result<Arc<omgui_remote::RemoteService>, String> {
         self.remote.get_or_init(|| {
             let path = data_dir.join("remote-audit.db");
             let audit = omgui_remote::Audit::open(&path).unwrap_or_else(|error| {
@@ -141,57 +136,44 @@ impl Runtime {
         }).clone()
     }
 
-    pub fn refresh_hosts(&self, data_dir: &Path, entries: &BTreeMap<String, RemoteHost>, force: bool) -> HostRefresh {
-        let names = || entries.keys().cloned().collect::<Vec<_>>();
+    pub fn refresh_hosts(&self, data_dir: &Path, entries: &BTreeMap<String, RemoteHost>, force: bool) -> Vec<String> {
         let ticket = {
             let mut publication = self.host_publication.locked();
             if !force && publication.applied.as_ref() == Some(entries) {
-                return HostRefresh { names: names(), problems: publication.problems.clone() };
+                return publication.problems.clone();
             }
             publication.ticket += 1;
             publication.ticket
         };
-        let mut problems = Vec::new();
-        let hosts = match ssh() {
+        let (hosts, mut problems) = match ssh() {
             Ok(ssh) => {
                 let (hosts, failed) = omgui_remote::load(entries, &ssh);
-                problems.extend(failed.into_iter().map(|(name, error)| format!("{name}: {error}")));
-                hosts
+                (hosts, failed.into_iter().map(|(name, error)| format!("{name}: {error}")).collect())
             }
-            Err(error) => {
-                problems.push(format!("ssh: {}", error.reason));
-                Vec::new()
-            }
+            Err(error) => (Vec::new(), vec![format!("ssh: {}", error.reason)]),
         };
         let mut publication = self.host_publication.locked();
-        if ticket <= publication.published {
-            return HostRefresh { names: names(), problems };
-        }
-        match self.remote.get() {
-            Some(Ok(service)) => {
-                match load_config(data_dir) {
-                    Ok(current) if current.remote_hosts == *entries => {
+        if ticket > publication.published {
+            if let Some(Ok(service)) = self.remote.get() {
+                publication.applied = match load_config(data_dir) {
+                    Ok(current) if current.remote_hosts != *entries => return problems,
+                    Ok(current) => {
                         service.hosts().replace_all(hosts);
-                        publication.published = ticket;
-                        publication.applied = Some(entries.clone());
-                        publication.problems = problems.clone();
+                        Some(current.remote_hosts)
                     }
-                    Ok(_) => {}
                     Err(error) => {
                         service.hosts().replace_all(Vec::new());
-                        publication.published = ticket;
-                        publication.applied = None;
                         problems.push(format!("hosts: {}", error.reason));
-                        publication.problems = problems.clone();
+                        None
                     }
-                }
-            }
-            _ => {
-                publication.published = ticket;
+                };
+                publication.problems.clone_from(&problems);
+            } else {
                 publication.applied = None;
             }
+            publication.published = ticket;
         }
-        HostRefresh { names: names(), problems }
+        problems
     }
 
     pub(crate) fn clear_hosts(&self) {
@@ -215,14 +197,13 @@ impl Runtime {
             return Err("The session is not available for tools".to_owned());
         }
         let id = self.next();
-        let expected = Arc::<str>::from(session);
         let weak = Arc::downgrade(self);
         let matches_endpoint = {
-            let expected = Arc::clone(&expected);
+            let expected = session.to_owned();
             let weak = weak.clone();
             move |ctx: &CallCtx| {
-                ctx.session_id == *expected && weak.upgrade().is_some_and(|runtime| {
-                    runtime.session_tools.locked().get(&*expected).is_some_and(|endpoint| endpoint.id == id)
+                ctx.session_id == expected && weak.upgrade().is_some_and(|runtime| {
+                    runtime.session_tools.locked().get(&expected).is_some_and(|endpoint| endpoint.id == id)
                 })
             }
         };
@@ -298,7 +279,7 @@ fn text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
 
-fn word(value: &str, max: usize) -> bool {
+pub(super) fn word(value: &str, max: usize) -> bool {
     text(value, max) && !value.contains(char::is_whitespace) && !value.starts_with('-')
 }
 
@@ -318,11 +299,11 @@ pub(crate) fn program(config: &Config, id: &str) -> PathBuf {
 
 fn harness_label(id: &str) -> &str { omgui_app::HARNESSES.find(registry_id(id)).map_or(id, |row| row.label) }
 
-fn tool_project(lease: &Lease, config: &Config, project: &str) -> Result<String> {
-    if !project.is_empty() && !config.projects.contains_key(project) {
-        crate::configuration::notes::require_project(lease, &omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir()), project)?;
+fn tool_project(lease: &Lease, config: &Config, project: String) -> Result<String> {
+    if !project.is_empty() && !config.projects.contains_key(&project) {
+        crate::configuration::notes::require_project(lease, &omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir()), &project)?;
     }
-    Ok(project.to_owned())
+    Ok(project)
 }
 
 fn project_folder(lease: &Lease, project: &str) -> Result<Option<PathBuf>> {
@@ -341,24 +322,13 @@ fn plugin_cwd(lease: &Lease, project: &str) -> Result<PathBuf> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ProviderRow { kind: &'static str, label: &'static str, availability: &'static str, detail: String }
+pub(super) struct ProviderRow { kind: SandboxKind, label: &'static str, availability: Availability, detail: String }
 
-pub(crate) fn provider_row(status: &ProviderStatus) -> ProviderRow {
-    ProviderRow { kind: kind_id(status.kind), label: kind_label(status.kind), availability: availability(status.availability), detail: status.detail.clone() }
+pub(super) fn provider_row(status: &ProviderStatus) -> ProviderRow {
+    ProviderRow { kind: status.kind, label: kind_label(status.kind), availability: status.availability, detail: status.detail.clone() }
 }
 
-fn kind_id(kind: SandboxKind) -> &'static str {
-    match kind {
-        SandboxKind::Local => "local",
-        SandboxKind::Docker => "docker",
-        SandboxKind::Firecracker => "firecracker",
-        SandboxKind::Vm => "vm",
-        SandboxKind::Ssh => "ssh",
-        SandboxKind::Peer => "peer",
-    }
-}
-
-fn kind_label(kind: SandboxKind) -> &'static str {
+pub(super) fn kind_label(kind: SandboxKind) -> &'static str {
     match kind {
         SandboxKind::Local => "Local",
         SandboxKind::Docker => "Docker",
@@ -366,14 +336,6 @@ fn kind_label(kind: SandboxKind) -> &'static str {
         SandboxKind::Vm => "QEMU",
         SandboxKind::Ssh => "SSH host",
         SandboxKind::Peer => "Peer",
-    }
-}
-
-fn availability(availability: Availability) -> &'static str {
-    match availability {
-        Availability::Ready => "ready",
-        Availability::NotConfigured => "notConfigured",
-        Availability::Unavailable => "unavailable",
     }
 }
 
@@ -420,7 +382,7 @@ struct PeerRow { key: String, name: String, builtin: bool, tools: Vec<(String, S
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
     project: String,
-    projects: Vec<String>,
+    projects: BTreeSet<String>,
     groups: Vec<Group>,
     servers: Vec<ServerRow>,
     servers_error: Option<String>,
@@ -554,16 +516,18 @@ fn hosted_servers(runtime: &Runtime, settings: &ProjectTools) -> Vec<ServerRow> 
         Some(Err(error)) => ("error", Some(error.clone())),
         None => ("stopped", None),
     };
-    let (omp_status, omp_error, described) = match &*runtime.omp_tools.locked() {
-        OmpTools::Ready(_, Ok(tools)) => ("running", None, tools.clone()),
-        OmpTools::Ready(_, Err(error)) => ("error", Some(error.clone()), Vec::new()),
-        _ => ("stopped", None, Vec::new()),
+    let state = runtime.omp_tools.locked();
+    let (omp_status, omp_error, described) = match &*state {
+        OmpTools::Ready(_, Ok(tools)) => ("running", None, tools.as_slice()),
+        OmpTools::Ready(_, Err(error)) => ("error", Some(error.clone()), Default::default()),
+        _ => ("stopped", None, Default::default()),
     };
     let bridge = omgui_mcp::bridge::SERVER_NAME;
     let omp_tools = omgui_mcp::bridge::DEFAULT_TOOLS.iter().map(|name| {
         let about = described.iter().find(|(tool, _)| tool == name).map_or_else(|| format!("omp's `{name}` tool"), |(_, about)| about.clone());
         tool_row(settings, bridge, (*name).to_owned(), about)
     }).collect();
+    drop(state);
     vec![
         ServerRow {
             name: omgui_remote::SERVER_NAME.to_owned(), transport: String::new(), status, error, hosted: true, surface: false,
@@ -592,7 +556,7 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
     }
     blocking(move || {
         let config = load_config(lease.data_dir())?;
-        let project = tool_project(&lease, &config, &project)?;
+        let project = tool_project(&lease, &config, project)?;
         let settings = config.project_tools(&project);
         let mut projects: BTreeSet<String> = config.projects.keys().cloned().collect();
         let store = omgui_projects::FileSettingsStore::in_data_dir(lease.data_dir());
@@ -630,7 +594,7 @@ pub(crate) async fn tools_snapshot(data_dir: String, project: String, harness: O
             alias, host: &host.host, user: host.user.as_deref(), port: host.port, proxy_jump: host.proxy_jump.as_deref(),
             allowed_paths: &host.allowed_paths, read_only: host.read_only, commands: host.commands, auto_approve: host.auto_approve,
         }).collect();
-        encode(Snapshot { project, projects: projects.into_iter().collect(), groups, servers, servers_error, hosts, peers, peers_error })
+        encode(Snapshot { project, projects, groups, servers, servers_error, hosts, peers, peers_error })
     }).await
 }
 
@@ -654,7 +618,7 @@ pub(crate) async fn tools_set_enabled(data_dir: String, project: String, tools: 
     if tools.iter().any(|id| !(id.server.is_empty() || text(&id.server, 255)) || !text(&id.tool, 255)) { return Err(invalid("Invalid tool name")); }
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
-        let project = tool_project(&lease, &load_config(lease.data_dir())?, &project)?;
+        let project = tool_project(&lease, &load_config(lease.data_dir())?, project)?;
         crate::configuration::preferences::edit_app_config(lease.data_dir(), |config| set_tools(config, project, tools, enabled))
     }).await
 }
@@ -765,30 +729,33 @@ pub(crate) async fn tools_import_submit(data_dir: String, scan: u32, indices: Ve
     let runtime = lease.tools();
     let registry = runtime.mcp_registry(lease.data_dir()).await.map_err(Error::from_reason)?;
     drop(lease);
-    let picked: Vec<(usize, Found)> = {
+    let (picked, disabled) = {
         let imports = runtime.imports.locked();
         let Some((_, found)) = imports.as_ref().filter(|(current, _)| *current == u64::from(scan)) else {
             return Err(Error::from_reason("Scan for servers again"));
         };
         let wanted: BTreeSet<usize> = indices.into_iter().map(|index| index as usize).collect();
         if wanted.is_empty() || wanted.iter().any(|index| *index >= found.len()) { return Err(invalid("Invalid import selection")); }
-        wanted.into_iter().map(|index| (index, found[index].clone())).collect()
+        let mut picked = HashMap::with_capacity(wanted.len());
+        let disabled = wanted.into_iter().map(|index| {
+            let mut entry = found[index].clone();
+            if let Ok(spec) = &mut entry.spec { spec.enabled = false; }
+            // A file can declare the same name globally and in a project. Keep the first selected index.
+            picked.entry((entry.app, entry.file.clone(), entry.name.clone())).or_insert(index);
+            entry
+        }).collect();
+        (picked, disabled)
     };
-    let disabled: Vec<Found> = picked.iter().map(|(_, found)| {
-        let mut found = found.clone();
-        if let Ok(spec) = &mut found.spec { spec.enabled = false; }
-        found
-    }).collect();
     let report = registry.import_found(disabled).await
         .map_err(|e| Error::from_reason(format!("Can't import the servers: {e}")))?;
     let rows: Vec<ImportResult> = report.entries.into_iter().filter_map(|entry| {
-        let (index, _) = picked.iter().find(|(_, found)| found.app == entry.app && found.file == entry.file && found.name == entry.name)?;
+        let &index = picked.get(&(entry.app, entry.file, entry.name))?;
         let (outcome, detail) = match entry.outcome {
             ImportOutcome::Imported(_) => ("imported", "imported, disabled".to_owned()),
             ImportOutcome::Duplicate { existing } => ("duplicate", existing),
             ImportOutcome::Unsupported { reason } => ("unsupported", reason),
         };
-        Some(ImportResult { index: *index, outcome, detail })
+        Some(ImportResult { index, outcome, detail })
     }).collect();
     encode(rows)
 }
@@ -830,7 +797,7 @@ fn edit_hosts(runtime: &Runtime, data_dir: &Path, change: impl FnOnce(&mut BTree
             return Err(error);
         }
     };
-    let failed = runtime.refresh_hosts(data_dir, &entries, true).problems;
+    let failed = runtime.refresh_hosts(data_dir, &entries, true);
     let failed = (!failed.is_empty()).then(|| format!("Some Remote hosts can't be reached as configured: {}", failed.join("; ")));
     Ok(match (notice, failed) {
         (Some(notice), Some(failed)) => Some(format!("{notice}. {failed}")),
@@ -882,7 +849,7 @@ pub(crate) async fn tools_remove_host(data_dir: String, alias: String) -> Result
             .map(drop).ok_or_else(|| Error::from_reason(format!("{alias} isn't a Remote host")))?;
         match load_config(lease.data_dir()) {
             Ok(config) => {
-                for warning in runtime.refresh_hosts(lease.data_dir(), &config.remote_hosts, true).problems {
+                for warning in runtime.refresh_hosts(lease.data_dir(), &config.remote_hosts, true) {
                     eprintln!("A Remote host is unavailable: {warning}");
                 }
             }
@@ -943,14 +910,14 @@ pub(crate) async fn tools_audit(data_dir: String, alias: String) -> Result<Strin
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PromptCard { id: u64, title: String, body: String, options: Vec<&'static str> }
+struct PromptCard { id: u64, title: String, body: String, options: &'static [&'static str] }
 
 fn host_prompt_cards(prompts: Vec<PromptView>) -> Vec<PromptCard> {
     prompts.into_iter().filter(|entry| matches!(&entry.prompt, Prompt::HostKey(_))).map(|entry| PromptCard {
         id: entry.id,
         title: prompt_text(host_prompts::title(&entry.prompt)),
         body: prompt_text(host_prompts::body(&entry.prompt)),
-        options: host_prompts::options(&entry.prompt).to_vec(),
+        options: host_prompts::options(&entry.prompt),
     }).collect()
 }
 
@@ -963,7 +930,7 @@ fn prompt_text(value: String) -> String {
 #[napi]
 pub(crate) async fn tools_host_prompts(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    encode(lease.hosts().map_or_else(Vec::new, |app| host_prompt_cards(app.pending_host_prompts())))
+    encode(lease.application().map_or_else(Vec::new, |app| host_prompt_cards(app.pending_host_prompts())))
 }
 
 #[napi]
@@ -971,7 +938,7 @@ pub(crate) async fn tools_answer_host_prompt(data_dir: String, id: String, value
     let id: u64 = id.parse().ok().filter(|id| *id > 0).ok_or_else(|| invalid("Invalid host question"))?;
     if value != host_prompts::TRUST && value != host_prompts::REJECT { return Err(invalid("Invalid host question answer")); }
     let lease = Lease::acquire(data_dir).await?;
-    let app = lease.hosts().ok_or_else(|| Error::from_reason("This host question is no longer waiting"))?;
+    let app = lease.application().ok_or_else(|| Error::from_reason("This host question is no longer waiting"))?;
     if !app.pending_host_prompts().iter().any(|entry| entry.id == id && matches!(&entry.prompt, Prompt::HostKey(_))) {
         return Err(Error::from_reason("This host question is no longer waiting"));
     }
@@ -982,79 +949,59 @@ fn plugin_harness(id: &str) -> Result<&'static str> {
     PLUGIN_HARNESSES.into_iter().find(|harness| *harness == id).ok_or_else(|| invalid("Unknown plugin harness"))
 }
 
-fn action_id(kind: ActionKind) -> &'static str {
-    match kind {
-        ActionKind::AddMarketplace => "addMarketplace",
-        ActionKind::Install => "install",
-        ActionKind::Update => "update",
-        ActionKind::Remove => "remove",
-        ActionKind::Enable => "enable",
-        ActionKind::Disable => "disable",
-    }
-}
-
-fn component_id(kind: ComponentKind) -> &'static str {
-    match kind {
-        ComponentKind::Skill => "skill",
-        ComponentKind::Command => "command",
-        ComponentKind::Agent => "agent",
-        ComponentKind::Rule => "rule",
-        ComponentKind::McpServer => "mcpServer",
-        ComponentKind::Hook => "hook",
-        ComponentKind::Lsp => "lsp",
-        ComponentKind::Extension => "extension",
-    }
-}
-
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CapabilityView { kind: &'static str, label: &'static str, mode: &'static str, text: Option<String> }
+struct CapabilityView { kind: ActionKind, label: &'static str, mode: &'static str, text: Option<String> }
 
 fn capabilities(id: &str, plugin: Option<&Plugin>) -> Vec<CapabilityView> {
     harness::capabilities(id, plugin).into_iter().map(|capability| match capability {
-        Capability::Native(kind) => CapabilityView { kind: action_id(kind), label: kind.label(), mode: "native", text: None },
-        Capability::Handoff(kind, text) => CapabilityView { kind: action_id(kind), label: kind.label(), mode: "handoff", text: Some(text) },
-        Capability::Unavailable(kind, text) => CapabilityView { kind: action_id(kind), label: kind.label(), mode: "unavailable", text: Some(text) },
+        Capability::Native(kind) => CapabilityView { kind, label: kind.label(), mode: "native", text: None },
+        Capability::Handoff(kind, text) => CapabilityView { kind, label: kind.label(), mode: "handoff", text: Some(text) },
+        Capability::Unavailable(kind, text) => CapabilityView { kind, label: kind.label(), mode: "unavailable", text: Some(text) },
     }).collect()
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ComponentView { kind: &'static str, label: &'static str, name: String }
+struct ComponentView<'a> { kind: ComponentKind, label: &'static str, name: &'a str }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DetailsView { components: Option<Vec<ComponentView>>, components_error: Option<String>, facts: Vec<(&'static str, String)>, warnings: Vec<String> }
+struct DetailsView<'a> {
+    components: Option<Vec<ComponentView<'a>>>,
+    components_error: Option<&'a str>,
+    facts: &'a [(&'static str, String)],
+    warnings: &'a [String],
+}
 
-fn details_view(details: &Details) -> DetailsView {
-    let (components, components_error) = match &details.components {
-        Ok(components) => (Some(components.iter().map(|c| ComponentView { kind: component_id(c.kind), label: c.kind.label(), name: c.name.clone() }).collect()), None),
-        Err(error) => (None, Some(error.clone())),
-    };
-    DetailsView { components, components_error, facts: details.facts.clone(), warnings: details.warnings.clone() }
+fn details_view(details: &Details) -> DetailsView<'_> {
+    let components = details.components.as_ref().ok().map(|items| items.iter().map(|c| ComponentView {
+        kind: c.kind, label: c.kind.label(), name: &c.name,
+    }).collect());
+    let components_error = details.components.as_ref().err().map(String::as_str);
+    DetailsView { components, components_error, facts: &details.facts, warnings: &details.warnings }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PluginView {
-    id: String,
-    name: String,
-    catalog: Option<String>,
-    version: Option<String>,
-    scope: Option<String>,
-    description: Option<String>,
-    publisher: Option<String>,
-    homepage: Option<String>,
+struct PluginView<'a> {
+    id: &'a str,
+    name: &'a str,
+    catalog: Option<&'a str>,
+    version: Option<&'a str>,
+    scope: Option<&'a str>,
+    description: Option<&'a str>,
+    publisher: Option<&'a str>,
+    homepage: Option<&'a str>,
     source: Option<String>,
     installed: &'static str,
-    details: Option<DetailsView>,
+    details: Option<DetailsView<'a>>,
     capabilities: Vec<CapabilityView>,
 }
 
-fn plugin_view(id: &str, plugin: &Plugin) -> PluginView {
+fn plugin_view<'a>(id: &str, plugin: &'a Plugin) -> PluginView<'a> {
     PluginView {
-        id: plugin.id.clone(), name: plugin.name.clone(), catalog: plugin.catalog.clone(), version: plugin.version.clone(), scope: plugin.scope.clone(),
-        description: plugin.description.clone(), publisher: plugin.publisher.clone(), homepage: plugin.homepage.clone(),
+        id: &plugin.id, name: &plugin.name, catalog: plugin.catalog.as_deref(), version: plugin.version.as_deref(), scope: plugin.scope.as_deref(),
+        description: plugin.description.as_deref(), publisher: plugin.publisher.as_deref(), homepage: plugin.homepage.as_deref(),
         source: plugin.source.as_ref().map(ToString::to_string),
         installed: match plugin.installed {
             Installed::No => "no",
@@ -1070,7 +1017,7 @@ fn plugin_view(id: &str, plugin: &Plugin) -> PluginView {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ListingView { harness: &'static str, label: String, cwd: String, rows: Vec<PluginView>, notices: Vec<String>, capabilities: Vec<CapabilityView> }
+struct ListingView<'a> { harness: &'static str, label: &'static str, cwd: String, rows: Vec<PluginView<'a>>, notices: &'a [String], capabilities: Vec<CapabilityView> }
 
 #[napi]
 pub(crate) async fn tools_plugins(data_dir: String, harness: String, project: String, available: bool) -> Result<String> {
@@ -1082,17 +1029,17 @@ pub(crate) async fn tools_plugins(data_dir: String, harness: String, project: St
         Ok((cwd, program(&load_config(lease.data_dir())?, id)))
     }).await?;
     let listing = if available { harness::available(id, &program, &cwd).await } else { harness::installed(id, &program, &cwd).await };
-    let view = ListingView {
-        harness: id, label: harness_label(id).to_owned(), cwd: cwd.display().to_string(),
-        rows: listing.rows.iter().map(|plugin| plugin_view(id, plugin)).collect(), notices: listing.notices.clone(),
+    let view = encode(ListingView {
+        harness: id, label: harness_label(id), cwd: cwd.display().to_string(),
+        rows: listing.rows.iter().map(|plugin| plugin_view(id, plugin)).collect(), notices: &listing.notices,
         capabilities: capabilities(id, None),
-    };
+    });
     let mut listings = runtime.listings.locked();
     let key = (id, available, cwd);
     listings.retain(|(cached, _)| cached != &key);
     listings.push_back((key, listing));
     if listings.len() > MAX_PLUGIN_LISTINGS { listings.pop_front(); }
-    encode(view)
+    view
 }
 
 fn find_plugin(listings: &Listings, id: &'static str, cwd: &Path, plugin: &str, scope: Option<&str>) -> Option<Plugin> {
@@ -1113,8 +1060,7 @@ pub(crate) async fn tools_plugin_details(data_dir: String, harness: String, proj
     let runtime = lease.tools();
     let cwd = blocking(move || plugin_cwd(&lease, &project)).await?;
     let row = find_plugin(&runtime.listings.locked(), id, &cwd, &plugin, scope.as_deref()).ok_or_else(|| Error::from_reason("Refresh the plugins and try again"))?;
-    let details = match &row.native_details { Some(details) => details.clone(), None => harness::details(id, &row).await };
-    encode(details_view(&details))
+    encode(details_view(&harness::details(id, &row).await))
 }
 
 #[derive(Deserialize)]
@@ -1123,22 +1069,15 @@ struct ActionRequest { harness: String, kind: String, target: String, scope: Opt
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PreviewView {
-    id: u64, harness: String, label: String, kind: &'static str, title: &'static str, operation: &'static str,
-    command: String, cwd: String, effects: Vec<String>, warnings: Vec<String>, reload: Option<String>,
+struct PreviewView<'a> {
+    id: u64, harness: &'a str, label: &'a str, kind: ActionKind, title: &'static str, operation: &'static str,
+    command: String, cwd: String, effects: &'a [String], warnings: &'a [String], reload: Option<&'a str>,
 }
 
 fn plugin_action(request: ActionRequest) -> Result<(PluginAction, Option<String>)> {
     let harness = plugin_harness(&request.harness)?;
-    let kind = match request.kind.as_str() {
-        "addMarketplace" => ActionKind::AddMarketplace,
-        "install" => ActionKind::Install,
-        "update" => ActionKind::Update,
-        "remove" => ActionKind::Remove,
-        "enable" => ActionKind::Enable,
-        "disable" => ActionKind::Disable,
-        _ => return Err(invalid("Invalid plugin action")),
-    };
+    let kind = serde_json::from_value::<ActionKind>(serde_json::Value::String(request.kind))
+        .map_err(|_| invalid("Invalid plugin action"))?;
     let target = request.target.trim().to_owned();
     plugin_text(&target)?;
     if let Some(scope) = &request.scope { plugin_text(scope)?; }
@@ -1178,22 +1117,18 @@ pub(crate) async fn tools_plugin_preview(data_dir: String, project: String, acti
     }).await?;
     let id = runtime.next();
     let planned = preview.action();
-    let view = PreviewView {
-        id, harness: planned.harness.clone(), label: harness_label(&planned.harness).to_owned(), kind: action_id(planned.kind), title: planned.kind.label(),
+    let view = encode(PreviewView {
+        id, harness: &planned.harness, label: harness_label(&planned.harness), kind: planned.kind, title: planned.kind.label(),
         operation: if planned.harness == OPENCODE { "config" } else { "command" },
-        command: preview.command(), cwd: preview.cwd().display().to_string(), effects: preview.effects().to_vec(), warnings: preview.warnings().to_vec(),
-        reload: preview.reload().map(str::to_owned),
-    };
+        command: preview.command(), cwd: preview.cwd().display().to_string(), effects: preview.effects(), warnings: preview.warnings(),
+        reload: preview.reload(),
+    });
     let mut plans = runtime.preview.locked();
     let now = Instant::now();
     plans.retain(|_, (at, _, _)| now.duration_since(*at) < PREVIEW_TTL);
     plans.insert(id, (now, project, preview));
-    while plans.len() > MAX_PLANS {
-        let Some(oldest) = plans.keys().next().copied() else { break };
-        plans.remove(&oldest);
-    }
-    drop(plans);
-    encode(view)
+    if plans.len() > MAX_PLANS { plans.pop_first(); }
+    view
 }
 
 #[napi]
@@ -1214,15 +1149,10 @@ impl Drop for Running<'_> { fn drop(&mut self) { self.0.store(false, Ordering::R
 pub(crate) async fn tools_plugin_run(data_dir: String, id: u32) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     let runtime = lease.tools();
-    let (project, preview) = {
-        if runtime.running.load(Ordering::Acquire) { return Err(Error::from_reason("Another plugin action is running")); }
-        let planned = runtime.preview.locked().remove(&u64::from(id));
-        match planned {
-            Some((at, project, preview)) if at.elapsed() < PREVIEW_TTL => (project, preview),
-            Some(_) => return Err(Error::from_reason("Plan the plugin action again")),
-            None => return Err(Error::from_reason("Plan the plugin action again")),
-        }
-    };
+    if runtime.running.load(Ordering::Acquire) { return Err(Error::from_reason("Another plugin action is running")); }
+    let (_, project, preview) = runtime.preview.locked().remove(&u64::from(id))
+        .filter(|(at, _, _)| at.elapsed() < PREVIEW_TTL)
+        .ok_or_else(|| Error::from_reason("Plan the plugin action again"))?;
     if runtime.running.swap(true, Ordering::AcqRel) { return Err(Error::from_reason("Another plugin action is running")); }
     let _running = Running(&runtime.running);
     let cwd = plugin_cwd(&lease, &project)?;

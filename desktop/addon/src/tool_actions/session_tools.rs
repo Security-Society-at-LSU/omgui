@@ -106,12 +106,11 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }
     };
 
-    let netd = lease.netd().clone();
     let service = blocking({
         let runtime = Arc::clone(&runtime);
-        let app = lease.hosts()?;
+        let app = lease.application()?.clone();
         let data_dir = data_dir.clone();
-        let netd = netd.clone();
+        let netd = lease.netd().clone();
         move || runtime.remote_service(&data_dir, &netd, &app).map_err(napi::Error::from_reason)
     }).await;
     let service = match service {
@@ -129,7 +128,7 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
         }).await;
         match refresh {
             Ok(refresh) => {
-                for warning in refresh.problems { eprintln!("A Remote host is unavailable: {warning}") }
+                for warning in refresh { eprintln!("A Remote host is unavailable: {warning}") }
             }
             Err(error) => eprintln!("Could not refresh Remote hosts: {}", error.reason),
         }
@@ -154,8 +153,8 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
             Vec::new()
         }
     };
-    if let Some(service) = &service {
-        tools.extend(omgui_remote::tools(Arc::clone(service)).into_iter()
+    if let Some(service) = service {
+        tools.extend(omgui_remote::tools(service).into_iter()
             .filter(|spec| allowed(omgui_remote::SERVER_NAME, &spec.name)));
     }
     retain_allowed(&mut tools, &config.disabled_tools);
@@ -220,21 +219,10 @@ mod tests {
     #[tokio::test]
     async fn contributed_tools_cannot_run_until_the_session_is_bound() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
         use omgui_bus_api::NodeKey;
-        use omgui_session::library::Library;
-
-        struct OnlyLocal;
-        impl Authorize for OnlyLocal {
-            fn authorize(&self, _: &SessionId, _: &NodeKey, _: &omgui_core_api::Draft, _: &omgui_core_api::Dom) -> Result<()> {
-                Err(omgui_util_api::error::err(Errc::PermissionDenied, "local only"))
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([4; 32]), Arc::new(OnlyLocal)));
-        let app = crate::runtime::test_host::sessions(library, dir.path().to_owned(), "node".into());
+        let app = Arc::new(omgui_app::Application::open_local(dir.path().into(), NodeKey([4; 32]), "node".into()).unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let mut tool = spec("workspace_tool");
         let count = Arc::clone(&calls);
