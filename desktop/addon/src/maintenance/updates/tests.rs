@@ -57,23 +57,24 @@ async fn checking_a_published_release_discovers_the_app_offer_without_installing
         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len());
         stream.write_all(response.as_bytes()).await.unwrap();
     });
-    let cached = open(dir.path(), Settings { updater: UpdaterSettings::default(), executables: BTreeMap::new() }).unwrap();
+    let settings = UpdaterSettings { check_interval_secs: 123, channel: UpdateChannel::Stable, ..Default::default() };
+    let mut cached = open(dir.path(), settings, BTreeMap::new()).unwrap();
     let mut config = cached.updater.config().clone();
     config.github_api = format!("http://{addr}");
     config.products.retain(|product| product.kind == ProductKind::App);
-    let updater = Updater::open(config).unwrap();
+    cached.updater = Updater::open(config).unwrap();
+    let cached = Arc::new(cached);
 
-    tokio::time::timeout(Duration::from_secs(3), discover(&updater)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), discover(&cached.updater)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
-    let json = snapshot(updater.clone(), UpdateChannel::Stable, 123, Vec::new()).await.unwrap();
-    let view: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let view = response(snapshot(cached.clone()).await);
     let app = &view["products"][0];
     assert_eq!(app["current"], BUILD);
     assert_eq!(app["offered"], "999.0.0");
     assert!(app["changelog"].as_str().unwrap().contains("Nightly tooling improvements"));
     assert_eq!(app["action"], serde_json::Value::Null);
     assert_eq!(view["checkIntervalSecs"], 123);
-    assert!(require_action(&updater, omgui_updater::APP, "999.0.0", Action::Install).is_err());
+    assert!(cached.require_action(omgui_updater::APP, "999.0.0", Action::Install).is_err());
     assert!(!dir.path().join(STORE).join("versions").exists(), "discovery must not stage or activate any payload");
 }
 
