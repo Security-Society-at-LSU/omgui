@@ -6,7 +6,7 @@ import {Button, HStack, Icon, Text, VStack} from '@astryxdesign/core';
 import type {AgentChange, AgentDraft, AgentRef} from '../shared/api';
 import {splitSelectors, type PreferencesProject} from '../../preferences/shared/api';
 import {FolderIcon} from 'lucide-react';
-import {defaultSelect, action, ghostAction, Feedback, ModelSelectors, resourceStatus, submit, useEditor} from './domainScreenControls';
+import {defaultSelect, action, ghostAction, Feedback, ModelSelectors, resourceStatus, useEditor} from './domainScreenControls';
 
 const blank: AgentDraft = {name: '', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
 const reference = ({id, revision}: AgentRef): AgentRef => ({id, revision});
@@ -89,10 +89,10 @@ function Definitions({actions, session, projectToken, onDirtyChange, changedChat
   const tools = useCallback(() => client().agentDefinitionChoices({session, projectToken}), [session, projectToken]);
   const listing = useDomainResource(load, actions);
   const choices = useDomainResource(tools, actions, deferred);
-  const {base, template, draft, dirty, select, update, field, reset} = useEditor(selection());
-  useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const editor = useFormAction();
   const {busy, feedback, clear, run} = editor;
+  const {base, template, draft, dirty, select, update, field, reset, submit} = useEditor(selection(), {busy});
+  useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const agents = listing.value?.agents ?? [];
   const source = base ?? template;
   const selected = agents.find(agent => agent.id === source?.id);
@@ -144,11 +144,9 @@ function Definitions({actions, session, projectToken, onDirtyChange, changedChat
       {!dirty && <Feedback {...feedback} />}
       {conflict && !feedback.error && <Feedback error="This definition changed on disk. Reload it before saving." />}
       {conflict && action('Reload definition', () => void choose(selected, !!template), busy)}
-      <form className="preferences-fields" onSubmit={submit(() => {
-        if (conflict || !choices.value) return;
-        void save({kind: 'save', base, template, replace: clash ? reference(clash) : null,
-          draft: {...draft, model: splitSelectors(draft.model)}});
-      })}>
+      <form className="preferences-fields" onSubmit={submit(() => save({
+        kind: 'save', base, template, replace: clash ? reference(clash) : null, draft: {...draft, model: splitSelectors(draft.model)},
+      }), conflict || !choices.value)}>
         <fieldset disabled={busy} className="preferences-fields">
           <VStack gap={2} className="models-fields">
             <label>Name · required<input placeholder="e.g. reviewer" required maxLength={64} {...field('name')} /></label>

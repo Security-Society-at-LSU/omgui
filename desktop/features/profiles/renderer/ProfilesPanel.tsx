@@ -69,7 +69,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
 
   const importProfile = () => void mutate(async commit => {
     const result = await client().profilesImport();
-    if (!result) return undefined;
+    if (!result) return;
     commit(result.snapshot);
     setImported(result.slug);
     return [`Imported profile ${result.slug}`, ...result.warnings].join('. ');
@@ -132,8 +132,7 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
           <DropdownMenuDivider />
           <DropdownMenuItem label="Import…" onClick={importProfile} />
           <DropdownMenuItem label="Export…" isDisabled={!snapshot} onClick={() => snapshot && exportProfile(snapshot.activeSlug)} />
-          <DropdownMenuItem label="Open folder" isDisabled={!active}
-            onClick={() => void mutate(async () => { await client().profilesOpenFolder(); return undefined; })} />
+          <DropdownMenuItem label="Open folder" isDisabled={!active} onClick={() => void mutate(() => client().profilesOpenFolder())} />
           <DropdownMenuItem label="Refresh" isDisabled={loading} onClick={() => void refresh()} />
         </DropdownMenu>
       </HStack>

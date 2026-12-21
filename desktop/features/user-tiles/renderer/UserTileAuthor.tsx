@@ -16,30 +16,13 @@ import {userTileStarters} from './userTileTemplates';
 import './userTile.css';
 
 type Entry = {mode: 'create'} | {mode: 'edit'; id: string};
-type Screen = {mode: 'manage'} | {mode: 'create'} | {mode: 'edit'; draft: UserTileInput; isNew: boolean};
+type Screen = {mode: 'manage' | 'create'} | {mode: 'edit'; draft: Required<UserTileInput>; isNew: boolean};
 
-function edit(input: UserTileInput | UserTileDef, isNew = false): Screen {
+function edit(input: UserTileInput | UserTileDef): Screen {
   const {id, title, source, sessionRead} = input;
-  const permissions = 'manifest' in input ? input.manifest.permissions : [];
+  const isNew = !('manifest' in input);
+  const permissions = isNew ? [] : input.manifest.permissions;
   return {mode: 'edit', draft: {id, title, source, sessionRead, permissions}, isNew};
-}
-
-function initialScreen(initial: Entry | undefined, definitions: UserTileDef[]): Screen {
-  if (initial?.mode === 'create') return initial;
-  const definition = initial && definitions.find(tile => tile.id === initial.id);
-  return definition ? edit(definition) : {mode: 'manage'};
-}
-
-function validate({title, source}: UserTileInput): string | null {
-  if (!title) return 'Enter a title.';
-  if (!fitsUtf8(title, MAX_USER_TILE_TITLE_BYTES)) {
-    return `Title must be ${MAX_USER_TILE_TITLE_BYTES} UTF-8 bytes or fewer.`;
-  }
-  if (!source.trim()) return 'Enter TypeScript or JavaScript source.';
-  if (!fitsUtf8(source, MAX_USER_TILE_SOURCE_BYTES)) {
-    return `TypeScript or JavaScript source must be ${MAX_USER_TILE_SOURCE_BYTES.toLocaleString()} UTF-8 bytes or fewer.`;
-  }
-  return null;
 }
 
 export function UserTileAuthor({definitions, unavailable, catalogNotices, initial, onClose, onChanged}: {
@@ -51,7 +34,11 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
   onChanged: () => Promise<void>;
 }) {
   const {GrantPrompt} = useSlots();
-  const [screen, setScreen] = useState<Screen>(() => initialScreen(initial, definitions));
+  const [screen, setScreen] = useState<Screen>(() => {
+    if (initial?.mode === 'create') return initial;
+    const definition = initial && definitions.find(tile => tile.id === initial.id);
+    return definition ? edit(definition) : {mode: 'manage'};
+  });
   const {busy: pending, feedback: {error, notice}, run, clear, reportError} = useFormAction(errorMessage);
   const draft = screen.mode === 'edit' ? screen.draft : null;
   const saved = draft && definitions.find(tile => tile.id === draft.id);
@@ -61,8 +48,11 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
   const isUnavailable = isExisting && !saved;
   const missing = isUnavailable && draft && unavailable.find(tile => tile.id === draft.id);
   if (screen.mode === 'edit' && screen.isNew && saved) setScreen({...screen, isNew: false});
-  const unsaved = draft && saved && (draft.title.trim() !== saved.title || draft.source !== saved.source ||
-    draft.sessionRead !== saved.sessionRead || draft.permissions?.join(',') !== saved.manifest.permissions.join(','));
+  const saveDisabled = pending || isUnavailable || legacy;
+  const permissionsChanged = draft?.permissions.join(',') !== (saved?.manifest.permissions.join(',') ?? '');
+  const unsaved = !!(draft && saved && (draft.title.trim() !== saved.title || draft.source !== saved.source ||
+    draft.sessionRead !== saved.sessionRead || permissionsChanged));
+  const grantDisabled = pending || (!saved?.granted && unsaved);
 
   function go(next: Screen) {
     clear();
@@ -70,7 +60,7 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
   }
 
   function update(change: Partial<Omit<UserTileInput, 'id'>>) {
-    if (draft && screen.mode === 'edit') go({...screen, draft: {...draft, ...change}});
+    if (screen.mode === 'edit') go({...screen, draft: {...screen.draft, ...change}});
   }
 
   const refreshCatalog = (change?: {run: () => Promise<void>; failure: string; success?: string}) => run(async () => {
@@ -89,11 +79,17 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft || isUnavailable || legacy || pending) return;
-    const input = {...draft, title: draft.title.trim()};
-    if (input.permissions?.join(',') === (saved?.manifest.permissions.join(',') ?? '')) delete input.permissions;
-    const problem = validate(input);
-    if (problem) return reportError(problem);
+    if (!draft || saveDisabled) return;
+    const input: UserTileInput = {...draft, title: draft.title.trim()};
+    if (!permissionsChanged) delete input.permissions;
+    if (!input.title) return reportError('Enter a title.');
+    if (!fitsUtf8(input.title, MAX_USER_TILE_TITLE_BYTES)) {
+      return reportError(`Title must be ${MAX_USER_TILE_TITLE_BYTES} UTF-8 bytes or fewer.`);
+    }
+    if (!input.source.trim()) return reportError('Enter TypeScript or JavaScript source.');
+    if (!fitsUtf8(input.source, MAX_USER_TILE_SOURCE_BYTES)) {
+      return reportError(`TypeScript or JavaScript source must be ${MAX_USER_TILE_SOURCE_BYTES.toLocaleString()} UTF-8 bytes or fewer.`);
+    }
     void refreshCatalog({run: async () => {
       await preview(input.source, input.sessionRead);
       await client().saveUserTile(input);
@@ -109,12 +105,18 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
   }
 
   function grant() {
-    if (!saved?.sessionRead || (unsaved && !saved.granted)) return;
-    const allow = !saved.granted;
+    if (!saved?.sessionRead || grantDisabled) return;
     void refreshCatalog({
-      run: () => client().grantUserTile(saved.id, allow),
-      failure: allow ? 'Could not grant session access' : 'Could not revoke session access',
+      run: () => client().grantUserTile(saved.id, !saved.granted),
+      failure: saved.granted ? 'Could not revoke session access' : 'Could not grant session access',
     });
+  }
+
+  function checkbox(key: string, label: string, checked: boolean, change: (value: boolean) => void) {
+    return <label key={key} className="user-tile-check">
+      <input type="checkbox" disabled={pending} checked={checked} onChange={event => change(event.currentTarget.checked)} />
+      {label}
+    </label>;
   }
 
   const feedbackMessage = error
@@ -123,7 +125,7 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
   const actions = (
     <HStack wrap="wrap" gap={2}>
       {managing && <Button label="Create tile" variant="primary" isDisabled={pending} onClick={() => go({mode: 'create'})} />}
-      {draft && <Button type="submit" label="Save tile" variant="primary" isDisabled={pending || isUnavailable || legacy} />}
+      {draft && <Button type="submit" label="Save tile" variant="primary" isDisabled={saveDisabled} />}
       {(managing || isExisting) && (
         <Button label="Reload tile catalog" isDisabled={pending} onClick={() => void refreshCatalog()} />
       )}
@@ -183,23 +185,15 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
                   <textarea className="user-tile-source" spellCheck={false} value={draft.source} disabled={pending}
                     onChange={event => update({source: event.currentTarget.value})} />
                 </label>
-                <label className="user-tile-check">
-                  <input type="checkbox" checked={draft.sessionRead} disabled={pending}
-                    onChange={event => update({sessionRead: event.currentTarget.checked})} />
-                  Request read-only session access
-                </label>
+                {checkbox('sessionRead', 'Request read-only session access', draft.sessionRead,
+                  sessionRead => update({sessionRead}))}
                 <details>
                   <summary>Host permissions</summary>
                   <VStack gap={2} paddingBlockStart={2}>
-                    {tilePermissions.map(([cap, label]) => (
-                      <label key={cap} className="user-tile-check">
-                        <input type="checkbox" disabled={pending} checked={draft.permissions?.includes(cap) ?? false}
-                          onChange={event => update({permissions: event.currentTarget.checked
-                            ? [...(draft.permissions ?? []), cap]
-                            : draft.permissions?.filter(item => item !== cap)})} />
-                        {label}
-                      </label>
-                    ))}
+                    {tilePermissions.map(([cap, label]) => checkbox(cap, label, draft.permissions.includes(cap), checked =>
+                      update({permissions: checked
+                        ? [...draft.permissions, cap]
+                        : draft.permissions.filter(item => item !== cap)})))}
                   </VStack>
                   <p>Return host.call(method, params) in update’s effects. Read the reply in an effect_result event with the method as its ID.</p>
                 </details>
@@ -211,14 +205,14 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
               {!legacy && <UserTilePreview source={draft.source} sessionRead={draft.sessionRead} />}
             </div>
             {saved?.extension && saved.manifest.permissions.length > 0 && (
-              <GrantPrompt state={saved.extension} busy={pending || !!unsaved}
+              <GrantPrompt state={saved.extension} busy={pending || unsaved}
                 onGrant={() => permissions(true)} onRevoke={() => permissions(false)} />
             )}
             {saved?.sessionRead && (
               <VStack className="user-tile-permission" gap={2} align="start" paddingBlockStart={3}>
                 <p>{saved.granted ? 'Session access granted.' : 'Session access not granted.'}</p>
                 <Button label={saved.granted ? 'Revoke session access' : 'Grant session access'}
-                  isDisabled={pending || (!saved.granted && !!unsaved)} onClick={grant} />
+                  isDisabled={grantDisabled} onClick={grant} />
                 {!saved.granted && unsaved && <p>Save your changes before granting access.</p>}
               </VStack>
             )}
@@ -230,7 +224,7 @@ export function UserTileAuthor({definitions, unavailable, catalogNotices, initia
             <ul className="user-tile-author-list user-tile-starters">
               {userTileStarters.map(({description, ...starter}) => (
                 <li key={starter.title}>
-                  <Button label={starter.title} onClick={() => go(edit({id: crypto.randomUUID(), ...starter}, true))} />
+                  <Button label={starter.title} onClick={() => go(edit({id: crypto.randomUUID(), ...starter}))} />
                   <p>{description}</p>
                 </li>
               ))}

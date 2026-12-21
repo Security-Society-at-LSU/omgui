@@ -14,7 +14,6 @@ import {thoughtStreamKey, thoughtStreamMode, type ThoughtStreamMode} from './tho
 import {availableThemeId, contrastRatio, dependentThemes, isUserTheme, keyGroups, recipeKeys, recipeStates} from './themeAppearanceModel';
 
 type Apply = (edit: ThemeEdit, message?: string, onSuccess?: () => void) => Promise<void>;
-type Choice = ThemeSnapshot['choices'][number];
 type ThemeControls = {snapshot: ThemeSnapshot; busy: boolean; apply: Apply};
 const thoughtStreams: Record<ThoughtStreamMode, {label: string; description: string}> = {
   omgui: {label: 'Native omgui', description: 'Group past activity and open the latest tool call.'},
@@ -30,16 +29,11 @@ const thoughtStreamOptions = [
 function ValueEditor({snapshot, token, busy, apply}: ThemeControls & {token: string}) {
   const override = snapshot.overrides[token];
   const resolved = snapshot.values[token];
-  const source = snapshot.sources[token];
   const [draft, setDraft] = useState<string>();
-  const input = draft ?? override ?? resolved ?? '';
-  const editable = token !== 'window.ground.image';
-  const candidate = input.trim();
-  const canApply = editable && !busy && !!candidate && draft !== undefined && candidate !== override;
-  const saveOverride = (value: string | null) => {
-    const message = value === null ? 'Override reset.' : 'Override applied.';
-    return apply({kind: 'override', key: token, value}, message, () => setDraft(undefined));
-  };
+  const candidate = draft?.trim();
+  const canApply = !busy && !!candidate && candidate !== override;
+  const saveOverride = (value: string | null) => apply({kind: 'override', key: token, value},
+    value === null ? 'Override reset.' : 'Override applied.', () => setDraft(undefined));
   const submit = () => {
     if (canApply) void saveOverride(candidate);
   };
@@ -53,14 +47,15 @@ function ValueEditor({snapshot, token, busy, apply}: ThemeControls & {token: str
         <Text type="code">{resolved ?? 'Not set'}</Text>
       </HStack>
       <VStack as="dt"><Text type="label">Source</Text></VStack>
-      <VStack as="dd" style={{margin: 0}}><Text type="supporting">{source ?? 'Not set'}</Text></VStack>
+      <VStack as="dd" style={{margin: 0}}><Text type="supporting">{snapshot.sources[token] ?? 'Not set'}</Text></VStack>
       {override !== undefined && <><VStack as="dt"><Text type="label">Profile override</Text></VStack>
         <VStack as="dd" style={{margin: 0}}><Text type="code">{override}</Text></VStack></>}
     </VStack>
-    {editable ? <>
+    {token !== 'window.ground.image' ? <>
       {token === 'icon.set' && <Text type="supporting">Custom icon sets must be installed in a theme folder.</Text>}
       {token === 'window.ground.gradient.stops' && <Text type="supporting">Enter a TOML array, for example <code>["#000000", "#334488"]</code>.</Text>}
-      <TextInput label={`Override ${token}`} value={input} isDisabled={busy} onChange={setDraft} onEnter={submit} />
+      <TextInput label={`Override ${token}`} value={draft ?? override ?? resolved ?? ''}
+        isDisabled={busy} onChange={setDraft} onEnter={submit} />
       <HStack gap={2} wrap="wrap">
         <Button size="sm" label="Apply override" variant="primary" isDisabled={!canApply} onClick={submit} />
         <Button size="sm" label="Reset override" variant="ghost" isDisabled={busy || override === undefined}
@@ -96,15 +91,14 @@ function useInspectorSelection(keys: string[], initial: string, overrides?: Them
 
 function ThemeInspector(controls: ThemeControls) {
   const {values, overrides} = controls.snapshot;
-  const groups = useMemo(() => keyGroups(values, overrides), [values, overrides]);
+  const {tokens, recipes} = useMemo(() => keyGroups(values, overrides), [values, overrides]);
   const [mode, setMode] = useState<'tokens' | 'recipes'>('tokens');
-  const category = useInspectorSelection([...groups.tokens.keys()], 'color');
-  const part = useInspectorSelection([...groups.recipes.keys()], 'style.button.primary');
+  const category = useInspectorSelection([...tokens.keys()], 'color');
+  const part = useInspectorSelection([...recipes.keys()], 'style.button.primary');
   const state = useInspectorSelection(part.value === 'style.sidebar.list' ? ['base'] : [...recipeStates], 'base');
-  const fields = mode === 'recipes'
-    ? part.value ? recipeKeys(part.value, state.value, groups.recipes.get(part.value) ?? []) : []
-    : category.value ? groups.tokens.get(category.value) ?? [] : [];
-  const field = useInspectorSelection(fields, 'color.accent', overrides);
+  const fields = mode === 'tokens' ? tokens.get(category.value)
+    : recipeKeys(part.value, state.value, recipes.get(part.value));
+  const field = useInspectorSelection(fields ?? [], 'color.accent', overrides);
   return <Collapsible defaultIsOpen={false} trigger="Theme inspector and overrides">
     <VStack gap={3}>
       <Text type="supporting">Inspect resolved values and their sources. Overrides apply only to the current profile. Use numbers without units, colors such as #9cc4ff or accent@0.5, or the theme’s named values.</Text>
@@ -138,14 +132,11 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
   const [session, setSession] = useState(sampleSessions[0]);
   const [tab, setTab] = useState(sampleTabs[0]);
   const [draft, setDraft] = useState('');
-  const [message, setMessage] = useState<string>();
+  const [sample, setSample] = useState(sampleMessages[sampleSessions[0]]);
   const [field, setField] = useState('');
   const [deleting, setDeleting] = useState(false);
-  const sample = message ?? sampleMessages[session];
-  const zoom = enlarged ? 2 : 1;
-  const bodySize = (Number(values['text.body']) || 14) * zoom;
-  const headingSize = (Number(values['text.heading']) || 17) * zoom;
-  const codeStyle = {fontSize: (Number(values['text.mono']) || 12) * zoom, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'} as const;
+  const size = (role: string, fallback: number) => (Number(values[`text.${role}`]) || fallback) * (enlarged ? 2 : 1);
+  const codeStyle = {fontSize: size('mono', 12), whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'} as const;
   return <Collapsible defaultIsOpen={false} trigger="Appearance gallery">
     <VStack gap={3}>
       <Text type="supporting">Try the active theme with sample content. Nothing in this gallery changes your settings or sessions.</Text>
@@ -156,11 +147,11 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
         <VStack as="section" padding={3} data-omgui-recipe="container.side" aria-label="Sample sessions"
           style={{flex: narrow ? '1 1 100%' : '1 1 11rem', minInlineSize: 0}}>
           <Selector label="Sample session" width="100%" options={sampleSessions} value={session}
-            onChange={value => {if (value) {setSession(value); setMessage(undefined); setDeleting(false);}}} />
+            onChange={value => {if (value) {setSession(value); setSample(sampleMessages[value]); setDeleting(false);}}} />
         </VStack>
         <VStack as="section" gap={2} padding={3} data-omgui-recipe="container.card" aria-label="Sample session content"
-          style={{flex: narrow ? '1 1 100%' : '2 1 19rem', minInlineSize: 0, fontSize: bodySize, overflowWrap: 'anywhere'}}>
-          <VStack as="h4" style={{fontSize: headingSize}}><Text type="inherit" weight="semibold">{session}</Text></VStack>
+          style={{flex: narrow ? '1 1 100%' : '2 1 19rem', minInlineSize: 0, fontSize: size('body', 14), overflowWrap: 'anywhere'}}>
+          <VStack as="h4" style={{fontSize: size('heading', 17)}}><Text type="inherit" weight="semibold">{session}</Text></VStack>
           <Selector label="Sample view" width="100%" value={tab} options={sampleTabs} onChange={setTab} />
           {tab === 'Chat' ? <>
             <VStack padding={3} data-omgui-recipe="container.raised" style={{whiteSpace: 'pre-wrap'}}>
@@ -170,13 +161,13 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
               <Text as="p" type="inherit">Delete this sample message?</Text>
               <HStack gap={2} wrap="wrap">
                 <Button label="Cancel" variant="ghost" onClick={() => setDeleting(false)} />
-                <Button label="Delete sample" variant="destructive" onClick={() => {setMessage(''); setDeleting(false);}} />
+                <Button label="Delete sample" variant="destructive" onClick={() => {setSample(''); setDeleting(false);}} />
               </HStack>
             </VStack> : <HStack><Button label="Delete sample…" variant="ghost" isDisabled={!sample} onClick={() => setDeleting(true)} /></HStack>}
             <VStack padding={3} gap={2} align="start" data-omgui-recipe="container.composer">
               <TextArea label="Sample message" rows={2} width="100%" value={draft} onChange={setDraft} />
               <Button label="Send sample" variant="primary" isDisabled={!draft.trim()}
-                onClick={() => {setMessage(draft.trim()); setDraft(''); setDeleting(false);}} />
+                onClick={() => {setSample(draft.trim()); setDraft(''); setDeleting(false);}} />
             </VStack>
           </> : tab === 'Terminal' ? <pre style={codeStyle}>$ git status --short{'\n'} M theme.toml</pre>
             : tab === 'Changes' ? <pre style={codeStyle}><del>− radius = "card"</del>{'\n'}<ins>+ radius = "row"</ins></pre>
@@ -206,22 +197,21 @@ function ThemeGallery({values}: {values: ThemeSnapshot['values']}) {
 function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
   const [name, setName] = useState('');
   const [includeSizing, setIncludeSizing] = useState(true);
-  const [parent, setParent] = useState<string>();
+  const [extend, setExtend] = useState(false);
   const [confirmation, setConfirmation] = useState<{id: string; revision: string}>();
   if (confirmation && confirmation.revision !== snapshot.target?.revision) setConfirmation(undefined);
   const {choices, active} = snapshot;
   const users = choices.filter(choice => isUserTheme(choice.id));
-  const activeChoice = choices.find(choice => choice.id === active);
+  const names = new Map(choices.map(({id, name}) => [id, name]));
   const deleting = users.find(choice => choice.id === confirmation?.id);
-  const extendable = activeChoice !== undefined && isUserTheme(active);
+  const extendable = names.has(active) && isUserTheme(active);
   const nameText = name.trim();
   const canSave = !busy && !!nameText && nameText.length <= 256;
-  const exportName = `${nameText || activeChoice?.name || active} (full)`;
+  const exportName = `${nameText || names.get(active) || active} (full)`;
   const dependents = deleting ? dependentThemes(deleting.id, choices) : [];
-  const themeName = (choice: Choice) => choices.find(item => item.id === choice.extends)?.name ?? choice.extends;
   const save = () => {
     if (canSave) void apply({kind: 'save', id: availableThemeId(nameText, choices), name: nameText,
-      includeSizing, extend: extendable && parent === active}, `Saved “${nameText}” and made it active.`);
+      includeSizing, extend: extendable && extend}, `Saved “${nameText}” and made it active.`);
   };
   return <>
     <Collapsible defaultIsOpen={false} trigger="Save or export a theme">
@@ -229,8 +219,7 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
         <Text type="supporting">Save switches to the new theme and removes the profile overrides it copied. Export writes a resolved theme without changing your profile.</Text>
         <TextInput label="Theme name" isDisabled={busy} value={name} onChange={setName} onEnter={save} />
         <CheckboxInput label="Include fonts and sizing" size="sm" value={includeSizing} isDisabled={busy} onChange={setIncludeSizing} />
-        {extendable && <CheckboxInput label="Extend the current theme" size="sm" value={parent === active} isDisabled={busy}
-          onChange={value => setParent(value ? active : undefined)} />}
+        {extendable && <CheckboxInput label="Extend the current theme" size="sm" value={extend} isDisabled={busy} onChange={setExtend} />}
         <HStack gap={2} wrap="wrap">
           <Button size="sm" label="Save as theme" variant="primary" isDisabled={!canSave} onClick={save} />
           <Button size="sm" label="Export resolved theme" isDisabled={busy || exportName.length > 256}
@@ -243,7 +232,7 @@ function ThemeFiles({snapshot, busy, apply}: ThemeControls) {
       {users.length === 0 ? <Text type="supporting">No user themes yet.</Text> : <List edge="flush" hasDividers>
         {users.map(choice => <ListItem key={choice.id}
           label={choice.name + (choice.id === active ? ' (active)' : '')}
-          description={`${choice.id}${choice.extends ? ` · extends ${themeName(choice)}` : ''}`}
+          description={`${choice.id}${choice.extends ? ` · extends ${names.get(choice.extends) ?? choice.extends}` : ''}`}
           endContent={<Button label="Delete…" aria-label={`Delete ${choice.name}…`} variant="ghost"
             isDisabled={busy} onClick={() => {
               if (snapshot.target) setConfirmation({id: choice.id, revision: snapshot.target.revision});
@@ -269,7 +258,6 @@ export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} =
   const {snapshot, error, edit, switching} = useLiveTheme();
   const {busy: saving, feedback, clear, run} = useFormAction(errorMessage);
   const busy = saving || switching || !!error || !snapshot?.target;
-  const draftKey = snapshot?.target && `${snapshot.target.profileSlug}:${snapshot.active}`;
   if (feedback.notice && feedback.field !== undefined && feedback.field !== snapshot?.active) clear();
   const apply: Apply = (action, message, onSuccess) => run(async () => {
     await edit(action, snapshot?.target);
@@ -296,7 +284,7 @@ export function ThemeAppearance({inWorkspace = false}: {inWorkspace?: boolean} =
       {inWorkspace && <>
       <ThemeGallery values={snapshot.values} />
       <ThemeInspector key={snapshot.target?.profileSlug} snapshot={snapshot} busy={busy} apply={apply} />
-      <ThemeFiles key={draftKey} snapshot={snapshot} busy={busy} apply={apply} />
+      <ThemeFiles key={`${snapshot.target?.profileSlug ?? ''}:${snapshot.active}`} snapshot={snapshot} busy={busy} apply={apply} />
       </>}
     </>}
     {feedback.error && <p className="preferences-error" role="alert">{feedback.error}</p>}

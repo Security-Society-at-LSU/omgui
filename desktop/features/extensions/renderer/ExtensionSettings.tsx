@@ -28,13 +28,6 @@ export function ExtensionSettings() {
   const {busy, run} = useFormSubmission(setFeedback, errorMessage);
   const desktop = hostClient().host === 'desktop';
   useEffect(() => feed.subscribe(setStates, error => setFeedback(current => ({...current, error}))), []);
-  function change({manifest: {id}, revision}: ExtensionState, action: ExtensionChange) {
-    return run(async () => {
-      const updated = await client().extensionChange(id, revision, action);
-      applyExtensionStates([updated]);
-      setStates(current => current?.map(state => state.manifest.id === id ? updated : state));
-    }, id);
-  }
   return <VStack gap={4}>
     <Heading level={2}>Extensions</Heading>
     {!desktop && <Text>Use the desktop app to change extensions and permissions.</Text>}
@@ -42,14 +35,19 @@ export function ExtensionSettings() {
     {!states && !error && <Text role="status">Loading extensions…</Text>}
     {states?.length === 0 && <Text>No extensions installed.</Text>}
     {states?.map(state => {
-      const {manifest: {id, title, version, trust}, enabled} = state;
+      const {manifest: {id, title, version, trust}, enabled, revision} = state;
+      const change = (action: ExtensionChange) => void run(async () => {
+        const updated = await client().extensionChange(id, revision, action);
+        applyExtensionStates([updated]);
+        setStates(current => current?.map(item => item.manifest.id === id ? updated : item));
+      }, id);
       return <VStack key={id} as="section" gap={2}>
         <Switch label={title} labelPosition="start" labelSpacing="spread" width="100%" value={enabled}
           description={`${id} · ${version} · ${trust}`}
           isLoading={busy && field === id} isDisabled={!desktop || busy}
-          onChange={value => void change(state, value ? 'enable' : 'disable')} />
-        <GrantPrompt state={state} busy={!desktop || busy} onGrant={() => void change(state, 'approve')}
-          onRevoke={() => void change(state, 'revoke')} />
+          onChange={value => change(value ? 'enable' : 'disable')} />
+        <GrantPrompt state={state} busy={!desktop || busy} onGrant={() => change('approve')}
+          onRevoke={() => change('revoke')} />
       </VStack>;
     })}
   </VStack>;

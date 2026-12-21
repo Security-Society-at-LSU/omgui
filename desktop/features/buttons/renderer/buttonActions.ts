@@ -1,5 +1,5 @@
 import {
-  importedPolicyViolation,
+  buttonActionKinds, buttonConditions, importedPolicyViolation, type GuardedAction,
   isValidControlId, isValidProfileSlug, type ButtonAction, type PreparedButton, type ProfileButton, type ProfileOrigin,
 } from '../../profiles/shared/api';
 import {builtinShortcutFor, isPaneShortcut, parseShortcut, sameShortcut, type KeyChord, type LayoutShortcutId} from '../../../ui/keymap';
@@ -13,12 +13,6 @@ const MAX_THEME_OVERRIDE_VALUE_BYTES = 4096;
 type Effect = (host: RendererActionHost) => void | Promise<void | SessionActionResult>;
 type Step = {run: Effect; shell: boolean} | {reason: string};
 const emptyStep: Step = {run: () => {}, shell: false};
-
-interface ButtonEligibility {
-  runnable: boolean;
-  summary: string;
-  reasons: string[];
-}
 
 type PreparedButtonAnalysis =
   | {runnable: false; reason: string}
@@ -177,6 +171,14 @@ function mapAction(action: ButtonAction, index: number): Effect | string {
   }
 }
 
+export function editAction(action: GuardedAction, selection: string, condition: string | undefined = action.when): GuardedAction {
+  const kind = buttonActionKinds.find(item => item === selection) ?? action.kind;
+  const when = buttonConditions.find(item => item === condition);
+  if (condition && !when) return action;
+  const fields = when ? {value: action.value, when} : {value: action.value};
+  return kind === 'set' ? {...fields, kind, key: action.kind === 'set' ? action.key : ''} : {...fields, kind};
+}
+
 export function mapButtonStep(action: ButtonAction, index: number, origin: ProfileOrigin): Step {
   const reason = origin === 'imported' && importedPolicyViolation(action);
   if (reason) return {reason};
@@ -207,33 +209,23 @@ export function analyzePreparedButton(prepared: PreparedButton): PreparedButtonA
   if (hasShell && prepared.shellCwd === null) {
     return {runnable: false, reason: 'The button run did not provide a safe shell folder.'};
   }
-  if (reasons.length > 0) {
-    return {runnable: false, reason: reasons.join(' ')};
-  }
-  return {
-    runnable: true,
-    actions,
-    needsConfirmation: prepared.origin === 'imported' || hasShell,
-  };
+  if (reasons.length) return {runnable: false, reason: reasons.join(' ')};
+  return {runnable: true, actions, needsConfirmation: prepared.origin === 'imported' || hasShell};
 }
 
 export function buttonEligibility(
   button: Pick<ProfileButton, 'actions' | 'legacy'>,
   origin: ProfileOrigin = 'local',
-): ButtonEligibility {
+) {
   if (button.legacy !== null) {
     return {runnable: false, summary: 'Legacy · disabled', reasons: ['Recreate this legacy button as actions.']};
   }
   const {reasons, hasShell} = checkSteps(button.actions.filter(action => !action.when), origin);
   const count = `${button.actions.length} action${button.actions.length === 1 ? '' : 's'}`;
-  const confirmation = origin === 'imported' ? ' · asks before running' : hasShell
-    ? ' · shell actions ask before running'
-    : '';
-  return {
-    runnable: reasons.length === 0,
-    summary: reasons.length === 0 ? `${count}${confirmation}` : `${count} · some actions cannot run here`,
-    reasons,
-  };
+  const detail = reasons.length ? ' · some actions cannot run here'
+    : origin === 'imported' ? ' · asks before running'
+    : hasShell ? ' · shell actions ask before running' : '';
+  return {runnable: !reasons.length, summary: count + detail, reasons};
 }
 
 export async function executeMappedActions(actions: readonly Effect[], host: RendererActionHost): Promise<void> {
@@ -249,14 +241,14 @@ export async function executeMappedActions(actions: readonly Effect[], host: Ren
 type ButtonShortcut = {
   readonly keys: KeyChord;
   readonly value: ProfileButton;
-  readonly eligibility: ButtonEligibility;
+  readonly eligibility: ReturnType<typeof buttonEligibility>;
 };
 
 export function buttonShortcuts(
   buttons: readonly ProfileButton[],
   platform = '',
   origin: ProfileOrigin = 'local',
-): {bindings: ButtonShortcut[]; notices: string[]} {
+) {
   const bindings: ButtonShortcut[] = [];
   const notices: string[] = [];
   for (const button of buttons) {

@@ -4,7 +4,7 @@ import {type ButtonAction, type PreparedButton, type ProfileButton} from '../../
 import {createActionSession} from './actionSession';
 import {buttonCommand, buttonExtension} from './extension';
 import {
-  analyzePreparedButton, buttonEligibility, buttonShortcuts, executeMappedActions, mapButtonStep,
+  analyzePreparedButton, buttonEligibility, buttonShortcuts, editAction, executeMappedActions, mapButtonStep,
   type RendererActionHost,
 } from './buttonActions';
 
@@ -14,6 +14,15 @@ function button(id: string, label = id, keys: string | null = null): ProfileButt
     actions: [{kind: 'notify', value: 'run'}], legacy: null,
   };
 }
+
+test('action edits keep guards and omit keys and conditions that no longer apply', () => {
+  const initial = {kind: 'set', key: 'color.accent', value: 'blue', when: 'idle'} as const;
+  const always = editAction(initial, 'set', '');
+  assert.deepEqual(always, {kind: 'set', key: 'color.accent', value: 'blue'});
+  const notice = editAction(initial, 'notify');
+  assert.deepEqual(notice, {kind: 'notify', value: 'blue', when: 'idle'});
+  assert.deepEqual(editAction(notice, 'set', 'busy'), {...initial, key: '', when: 'busy'});
+});
 
 test('profile commands retain guarded JSON actions and cannot run legacy or removed buttons', async () => {
   const item = button('1-check', 'Check', 'primary+k');

@@ -378,7 +378,7 @@ const textSizes = Array.from({length: (CHAT_TEXT_SIZE_MAX - CHAT_TEXT_SIZE_MIN) 
     return [String(size), size === CHAT_TEXT_SIZE_DEFAULT ? `${size}% (default)` : `${size}%`];
   });
 
-function useFieldFeedback(feedback: SaveFeedback, field: string, label: string) {
+function useFieldFeedback(feedback: SaveFeedback, field: SettingEdit['kind'], label: string) {
   const statusId = useId();
   const errorId = useId();
   const {notice, error} = feedback.field === field ? feedback : {};
@@ -392,12 +392,11 @@ function useFieldFeedback(feedback: SaveFeedback, field: string, label: string) 
   };
 }
 
-const switchLayout = {size: 'sm', labelPosition: 'start', labelSpacing: 'spread', width: '100%'} as const;
-const glowSwitches = [
-  ['working', 'While the agent is working'],
-  ['voice', 'During voice chat'],
-  ['waiting', 'While waiting for your input'],
-] as const;
+function toggle(label: string, value: boolean | null | undefined, disabled: boolean, change: (next: boolean) => void,
+  props?: Pick<ComponentProps<typeof Switch>, 'description' | 'htmlName'>) {
+  return <Switch size="sm" labelPosition="start" labelSpacing="spread" width="100%" {...props}
+    label={label} value={value ?? false} isDisabled={disabled || value == null} onChange={next => void change(next)} />;
+}
 
 function ComposerGlowControls({glow, busy, save, feedback}: {
   glow: ComposerGlowSettings; busy: boolean; save: SaveSetting; feedback: SaveFeedback;
@@ -406,17 +405,18 @@ function ComposerGlowControls({glow, busy, save, feedback}: {
   const update = (patch: Partial<ComposerGlowSettings>) => void save({kind: 'composerGlow', value: {...glow, ...patch}},
     {saved: 'Composer glow saved.'});
 
+  function option(key: 'working' | 'voice' | 'waiting', label: string) {
+    return <VStack className="preferences-switch-row">
+      {toggle(label, glow[key], busy || !glow.enabled, checked => update({[key]: checked}))}
+    </VStack>;
+  }
   return <VStack as="section" gap={1} width="100%" aria-label="Composer glow" aria-busy={busy} aria-describedby={glowFeedback.descriptionId}>
-    <Switch {...switchLayout} label="Enable composer glow" value={glow.enabled} isDisabled={busy}
-      onChange={enabled => update({enabled})} />
+    {toggle('Enable composer glow', glow.enabled, busy, enabled => update({enabled}))}
     <Collapsible trigger="Glow options" defaultIsOpen={false}>
       <VStack gap={2}>
-        {glowSwitches.map(([key, label]) => (
-          <VStack key={key} className="preferences-switch-row">
-            <Switch {...switchLayout} label={label} value={glow[key]} isDisabled={busy || !glow.enabled}
-              onChange={checked => update({[key]: checked})} />
-          </VStack>
-        ))}
+        {option('working', 'While the agent is working')}
+        {option('voice', 'During voice chat')}
+        {option('waiting', 'While waiting for your input')}
       </VStack>
       <fieldset className="preferences-fields" disabled={busy || !glow.enabled} aria-label="Glow options">
         <Choice label="Voice source" value={glow.source} disabled={!glow.voice} onChange={source => update({source})}
@@ -568,50 +568,48 @@ type SaveSetting = (edit: SettingEdit, options?: SaveOptions) => Promise<void>;
 function DelegationSwitches({harness, disabled, busy, save, supportedOnly}: {
   harness: ConfigHarness; busy: boolean; disabled: boolean; save: SaveSetting; supportedOnly?: boolean;
 }) {
-  const targetUnavailable = `Unavailable: ${harness.interopTargetReason ?? 'enforcement of delegated access has not been verified.'}`;
+  const {id, label, interopInject, interopCallerMode, interopTarget, interopTargetReason, interopAllowUnverified} = harness;
+  const unavailable = `Unavailable: ${interopTargetReason ?? 'enforcement of delegated access has not been verified.'}`;
+  const tools = (injection: boolean) => (value: boolean) => save({kind: 'interopHarness', harness: id, injection, value});
+  const targetDescription = interopTarget === null ? unavailable
+    : id === 'claude-code' || id === 'codex'
+      ? 'Other sessions can use your CLI account and quota. Verified levels are enforced. Unverified levels need opt-in.'
+      : undefined;
   return <>
     {harness.interopRestriction && <Text as="p" type="supporting">Unavailable: {harness.interopRestriction}</Text>}
-    {harness.interopInject !== null ? <Switch {...switchLayout} label={`Inject session tools for ${harness.label}`}
-      description={harness.interopCallerRestriction ?? undefined} value={harness.interopInject} isDisabled={disabled}
-      onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: true, value: checked})} />
+    {interopInject !== null
+      ? toggle(`Inject session tools for ${label}`, interopInject, disabled, tools(true),
+        {description: harness.interopCallerRestriction ?? undefined})
       : !supportedOnly && <Text as="p" type="supporting">{harness.interopCallerRestriction ?? 'This harness does not accept app session tools.'}</Text>}
-    {harness.interopCallerMode !== null && <Switch {...switchLayout} label={`Use ${harness.label} permissions for delegation`}
-      description={`When off, delegation is read-only. When on, ${harness.label} can start other sessions with up to Full access, allowing them to edit files and run commands without asking.`}
-      value={harness.interopCallerMode} isDisabled={disabled}
-      onChange={checked => void save({kind: 'interopCallerMode', harness: harness.id, value: checked})} />}
-    {harness.interopTarget !== null || (!supportedOnly && harness.interopTargetReason) ? <Switch {...switchLayout}
-      label={`Allow ${harness.label} as a delegation target`} value={harness.interopTarget === true}
-      description={harness.interopTarget === null ? targetUnavailable
-        : harness.id === 'claude-code' || harness.id === 'codex'
-          ? 'Other sessions can use your CLI account and quota. Verified levels are enforced. Unverified levels need opt-in.'
-          : undefined}
-      isDisabled={disabled || harness.interopTarget === null}
-      onChange={checked => void save({kind: 'interopHarness', harness: harness.id, injection: false, value: checked})} />
-      : !supportedOnly && <Text as="p" type="supporting">{targetUnavailable}</Text>}
+    {interopCallerMode !== null && toggle(`Use ${label} permissions for delegation`, interopCallerMode, disabled,
+      value => save({kind: 'interopCallerMode', harness: id, value}),
+      {description: `When off, delegation is read-only. When on, ${label} can start other sessions with up to Full access, allowing them to edit files and run commands without asking.`})}
+    {interopTarget !== null || (!supportedOnly && interopTargetReason)
+      ? toggle(`Allow ${label} as a delegation target`, interopTarget, disabled, tools(false), {description: targetDescription})
+      : !supportedOnly && <Text as="p" type="supporting">{unavailable}</Text>}
     {harness.interopLevels.length > 0 && <VStack gap={1}>
       {harness.interopLevels.map(level => <Text key={level.level} as="p" type="supporting">
         {level.level}: {level.status === 'verified' ? 'Verified' : level.status === 'unverified' ? `Unverified — ${level.caveat ?? 'not verified by live evidence'}` : `Unsupported — ${level.reason ?? 'not supported'}`}
       </Text>)}
     </VStack>}
-    {harness.interopAllowUnverified !== null && <Switch {...switchLayout} label={`Allow unverified access levels for ${harness.label}`}
-      description="Unverified levels use a native mapping that live evidence has not confirmed. Disabling is always allowed."
-      value={harness.interopAllowUnverified} isDisabled={busy}
-      onChange={checked => void save({kind: 'interopUnverified', harness: harness.id, value: checked})} />}
+    {interopAllowUnverified !== null && toggle(`Allow unverified access levels for ${label}`, interopAllowUnverified, busy,
+      value => save({kind: 'interopUnverified', harness: id, value}),
+      {description: 'Unverified levels use a native mapping that live evidence has not confirmed. Disabling is always allowed.'})}
   </>;
 }
 
-function AppRulesSwitch({harness, busy, save, label = harness.label}: {
-  harness: ConfigHarness; busy: boolean; save: SaveSetting; label?: string;
-}) {
-  if (harness.appRules === null) return null;
-  return <Switch {...switchLayout} label={label} value={harness.appRules} isDisabled={busy}
-    onChange={checked => void save({kind: 'appRules', harness: harness.id, value: checked})} />;
+function appRulesSwitch(harness: ConfigHarness, busy: boolean, save: SaveSetting, label = harness.label) {
+  return toggle(label, harness.appRules, busy, value => save({kind: 'appRules', harness: harness.id, value}));
 }
 
-function SettingGroup({title, children}: {title: string; children: ReactNode}) {
+function SettingGroup({title, help, children, feedback}: {
+  title: string; help?: string; children: ReactNode; feedback?: SaveFeedback;
+}) {
   return <VStack as="section" gap={3} className="preferences-group">
     <Heading level={3}>{title}</Heading>
+    {help && <Text as="p" type="supporting">{help}</Text>}
     {children}
+    {feedback && <Notice {...feedback} />}
   </VStack>;
 }
 
@@ -621,17 +619,16 @@ function SettingRow({title, label, help, children, native, feedback}: {
 }) {
   const id = useId();
   const helpId = useId();
-  return <SettingGroup title={title}>
+  return <SettingGroup title={title} feedback={feedback}>
     <VStack className="preferences-setting-row">
       <VStack gap={1} className="preferences-setting-copy">
-        {native ? <label htmlFor={id}>{label}</label> : <Text as="p" id={id} type="label">{label}</Text>}
+        {native ? <label htmlFor={id}><Text type="label">{label}</Text></label> : <Text as="p" id={id} type="label">{label}</Text>}
         <Text as="p" id={helpId} type="supporting">{help}</Text>
       </VStack>
       {typeof children === 'function'
         ? <VStack className="preferences-setting-control">{children(id, helpId)}</VStack>
         : children}
     </VStack>
-    {feedback && <Notice {...feedback} />}
   </SettingGroup>;
 }
 
@@ -645,15 +642,15 @@ function InteropControls({value, busy, save}: {
   const invalid = interopLimitFields.some(([key]) => !parsed[key]);
   const changed = interopLimitFields.some(([key]) => parsed[key] !== value.interopLimits[key]);
   const disabled = busy || !value.interopEnabled;
+  const update = (field: keyof InteropLimits, text: string) => setDraft(current => ({...current, [field]: text}));
   const saveLimits = !disabled && changed && !invalid
     ? () => save({kind: 'interopLimits', value: parsed}, {onSaved: () => setDraft({})})
     : undefined;
   const appRules = value.harnesses.filter(harness => harness.appRules !== null);
   return <>
     <SettingGroup title="Delegation">
-      <Switch {...switchLayout} label="Enable session interop" description="Turning off blocks existing sessions too."
-        value={value.interopEnabled} isDisabled={busy}
-        onChange={checked => void save({kind: 'interopEnabled', value: checked})} />
+      {toggle('Enable session interop', value.interopEnabled, busy, value => save({kind: 'interopEnabled', value}),
+        {description: 'Turning off blocks existing sessions too.'})}
       <Text as="p" type="supporting">Targets must also enforce the granted access and be available on this device.</Text>
       {value.harnesses.map(harness => (
         <VStack key={harness.id} gap={1} className="preferences-switch-row">
@@ -662,27 +659,19 @@ function InteropControls({value, busy, save}: {
         </VStack>
       ))}
     </SettingGroup>
-    <SettingGroup title="Delegation limits">
-      <Text as="p" type="supporting">
-        Zero blocks new delegations.
-      </Text>
+    <SettingGroup title="Delegation limits" help="Zero blocks new delegations.">
       <PreferenceForm label="Save limits" save={saveLimits} size="sm">
         {interopLimitFields.map(([field, label]) => (
           <label key={field}>{label}<input inputMode="numeric" value={limits[field]} disabled={disabled}
-            aria-invalid={!parsed[field]}
-            onChange={event => {
-              const text = event.currentTarget.value;
-              setDraft(current => ({...current, [field]: text}));
-            }} /></label>
+            aria-invalid={!parsed[field]} onChange={event => update(field, event.currentTarget.value)} /></label>
         ))}
         {invalid && <Text as="p" type="supporting">Each limit must be a non-negative whole number in range.</Text>}
       </PreferenceForm>
     </SettingGroup>
-    <SettingGroup title="App rules">
-      <Text as="p" type="supporting">Let the app provide rules to harnesses without native rules integration.</Text>
+    <SettingGroup title="App rules" help="Let the app provide rules to harnesses without native rules integration.">
       {appRules.length > 0 && <VStack gap={2} className="preferences-switch-list">
         {appRules.map(harness => <VStack key={harness.id} className="preferences-switch-row">
-          <AppRulesSwitch harness={harness} busy={busy} save={save} />
+          {appRulesSwitch(harness, busy, save)}
         </VStack>)}
       </VStack>}
     </SettingGroup>
@@ -696,20 +685,16 @@ function WindowSettings() {
   useEffect(() => {
     void client().backgroundMode().then(setEnabled, reportError);
   }, [reportError]);
-  const change = (next: boolean) => run(async () => {
-    await client().setBackgroundMode(next);
-    setEnabled(next);
-  });
-  return <SettingGroup title="Window">
-    <Switch {...switchLayout} label="Keep running after closing the window"
-      value={enabled ?? false} isDisabled={enabled === undefined || busy} onChange={next => void change(next)} />
-    <Switch {...switchLayout} label="Open popups inside tiles" htmlName="tilePopups"
-      value={popups.local ?? false} isDisabled={popups.local === undefined || busy} onChange={next => void run(() => popups.save(next))} />
+  return <SettingGroup title="Window" feedback={feedback}>
+    {toggle('Keep running after closing the window', enabled, busy, next => run(async () => {
+      await client().setBackgroundMode(next);
+      setEnabled(next);
+    }))}
+    {toggle('Open popups inside tiles', popups.local, busy, next => run(() => popups.save(next)), {htmlName: 'tilePopups'})}
     <VStack className="preferences-setting-row">
       <Text as="p" type="supporting">Quit stops all work.</Text>
       <Button size="sm" label="Quit app" isDisabled={busy} onClick={() => void client().quitApp().catch(reportError)} />
     </VStack>
-    <Notice {...feedback} />
   </SettingGroup>;
 }
 
@@ -844,7 +829,7 @@ function Configs({tab, target, onTarget, onSelect, harnesses, chatRules, content
           {onOpenOmpEditor && <Button label="Open OMP editor" size="sm" onClick={() => onOpenOmpEditor('agents')} />}
         </> : <>
           {tab === 'Rules' && selected && selected.appRules !== null && <VStack className="preferences-groups" width="100%" gap={1}>
-            <AppRulesSwitch harness={selected} busy={busy} save={saveForTarget} label={`Provide app rules to ${selected.label}`} />
+            {appRulesSwitch(selected, busy, saveForTarget, `Provide app rules to ${selected.label}`)}
           </VStack>}
           <DocumentConfigs key={`${editor}:${harness}`} tab={editor}
             chatRules={tab === 'Rules' && target === initialConfigTarget(undefined, chatRules) ? chatRules : undefined} />

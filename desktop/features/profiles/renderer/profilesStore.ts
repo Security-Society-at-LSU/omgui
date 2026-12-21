@@ -1,3 +1,4 @@
+import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
@@ -104,22 +105,16 @@ export const activateProfile = store.activate;
 
 export function useProfileEditor() {
   const state = useSyncExternalStore(store.subscribe, store.getState);
-  const [error, setError] = useState<string>();
-  const [notice, setNotice] = useState<string>();
+  const [{error, notice}, setFeedback] = useState<SaveFeedback>({});
+  const {run} = useFormSubmission(setFeedback, errorMessage);
+  const setError = (error?: string) => setFeedback(previous => ({...previous, error}));
 
   useEffect(() => {
     if (!store.getState().loading) void store.refresh();
   }, []);
 
-  async function mutate(work: (commit: typeof store.set) => Promise<string | undefined>) {
-    setError(undefined);
-    setNotice(undefined);
-    try {
-      setNotice(await store.edit(() => work(store.set), state.snapshot?.activeSlug));
-    } catch (cause) {
-      setError(errorMessage(cause));
-    }
-  }
+  const mutate = (work: (commit: typeof store.set) => Promise<string | void>) =>
+    run(() => store.edit(() => work(store.set), state.snapshot?.activeSlug));
 
   const createProfile: ProfileEditor['createProfile'] = (input, created) => mutate(async commit => {
     const result = await client().profilesCreate(input);

@@ -1,14 +1,14 @@
 import {TileTabs} from '../../../ui/TileTabs';
 import {client} from './client';
 import {useSlots} from './slots';
-import {Activity, Children, useEffect, useMemo, useRef, useState, type ReactNode, type SVGProps} from 'react';
+import {Activity, Children, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {
   Badge, Button, Card, CheckboxInput, DropdownMenu, DropdownMenuItem, DropdownMenuSubMenu, HStack, Heading, Icon,
   Selector, Text, TextArea, TextInput, VStack, type ButtonVariant,
 } from '@astryxdesign/core';
-import {FolderIcon, PlusIcon} from 'lucide-react';
+import {FolderIcon, LaptopIcon, PlusIcon} from 'lucide-react';
 import {PEERS_REFRESH_MS, PERMISSIONS, REMOTE_SESSION_REFRESH_MS} from '../shared/peers';
-import type {PeerRow, PeersScreen, PeersSnapshot, Permission, ResourceRow, StatusLine} from '../shared/api';
+import type {PeerRow, PeersScreen, PeersSnapshot, Permission, RemoteSessionRow, ResourceRow, SharedFolderRow, StatusLine} from '../shared/api';
 import {isLatestNotice, type Transcript} from '../../transcript/shared/api';
 import {remoteFeed} from '../../../ui/remoteFeed';
 import {errorMessage} from '../../../app/shared/errorMessage';
@@ -20,7 +20,7 @@ import {
 const peersFeed = remoteFeed(() => client().peersSnapshot(), PEERS_REFRESH_MS);
 type PeerResult = PeersSnapshot | {found: number; snapshot: PeersSnapshot} | void;
 type Work = () => Promise<PeerResult>;
-type Command = (work: Work, success?: string, done?: () => void) => () => void;
+type Command = (work: Work, success?: string, ...done: (() => void)[]) => () => void;
 type Confirmation = {kind: 'remove' | 'revoke'; id: string};
 
 const wrapRow = {gap: 2, wrap: 'wrap'} as const;
@@ -30,6 +30,10 @@ function actionButton(label: string, variant: ButtonVariant, onClick: (() => voi
   return <Button size="sm" label={label} variant={variant} onClick={onClick} isDisabled={isDisabled} />;
 }
 
+function submit(label: string, onClick: (() => void) | undefined, disabled: boolean, variant: ButtonVariant = 'primary') {
+  return <HStack hAlign="end">{actionButton(label, variant, onClick, disabled || !onClick)}</HStack>;
+}
+
 function Section({title, children, empty}: {title: string; children: ReactNode; empty?: string}) {
   return <VStack gap={2} as="section" aria-label={title}>
     <Heading level={3}>{title}</Heading>
@@ -37,17 +41,21 @@ function Section({title, children, empty}: {title: string; children: ReactNode; 
   </VStack>;
 }
 
-function ItemCard({title, detail, children, confirmation}: {
-  title: ReactNode; detail: ReactNode; children: ReactNode; confirmation?: ReactNode;
-}) {
+type SummaryProps = {title: ReactNode; detail: ReactNode; children: ReactNode};
+
+function Summary({title, detail, children}: SummaryProps) {
+  return <HStack {...splitRow}>
+    <VStack gap={1}>
+      {title}
+      <Text type="supporting">{detail}</Text>
+    </VStack>
+    <HStack {...wrapRow}>{children}</HStack>
+  </HStack>;
+}
+
+function ItemCard({confirmation, ...summary}: SummaryProps & {confirmation?: ReactNode}) {
   return <Card className="peer-card">
-    <HStack {...splitRow}>
-      <VStack gap={1}>
-        {title}
-        <Text type="supporting">{detail}</Text>
-      </VStack>
-      <HStack {...wrapRow}>{children}</HStack>
-    </HStack>
+    <Summary {...summary} />
     {confirmation}
   </Card>;
 }
@@ -65,55 +73,77 @@ function Line({line}: {line: StatusLine}) {
     style={{color: line.tone === 'danger' ? 'var(--color-error)' : line.tone === 'ok' ? 'var(--color-success)' : undefined}}>{line.text}</Text>;
 }
 
-function LaptopIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...props}>
-    <rect x="4" y="4" width="16" height="12" rx="2" />
-    <path d="M4 16 2 19q0 1 2 1h16q2 0 2-1l-2-3" />
-  </svg>;
+function useDraft<T>(initial: T) {
+  const [value, setValue] = useState(initial);
+  const clear = () => setValue(current => current === value ? initial : current);
+  return [value, setValue, clear] as const;
+}
+
+function usePeers(managing: boolean, menu?: {open: boolean; setOpen: (open: boolean) => void}) {
+  const [snapshot, setSnapshot] = useState<PeersSnapshot>();
+  const [readError, setReadError] = useState<string>();
+  const [actionError, setActionError] = useState<{id?: string; message: string}>();
+  const [notice, setNotice] = useState<string>();
+  const [pending, setPending] = useState(0);
+  const id = !managing && snapshot && snapshot.screen.kind !== 'panel' ? snapshot.screen.id : undefined;
+  const error = actionError && actionError.id === id ? actionError.message : readError;
+  const active = menu?.open ?? true;
+  useEffect(() => {
+    if (active) return peersFeed.subscribe(setSnapshot, setReadError);
+  }, [active]);
+
+  const command: Command = (work, success, ...done) => async () => {
+    const started = peersFeed.version;
+    setPending(count => count + 1);
+    setActionError(undefined);
+    setNotice(undefined);
+    try {
+      const result = await work();
+      const next = result && 'found' in result ? result.snapshot : result;
+      if (next) await peersFeed.commit(started, next);
+      else void peersFeed.refresh();
+      setNotice(result && 'found' in result ? scanNotice(result.found) : success);
+      for (const finish of done) finish();
+    } catch (cause) {
+      const message = errorMessage(cause);
+      if (menu) {
+        setReadError(message);
+        menu.setOpen(true);
+      } else setActionError({id, message});
+    } finally {
+      setPending(count => count - 1);
+    }
+  };
+
+  return {snapshot, error, notice, busy: pending > 0, command};
+}
+
+function visit(row: RemoteSessionRow | SharedFolderRow): Work {
+  return () => 'id' in row ? client().peersOpenRemoteSession(row.peer, row.id) : client().peersOpenFolder(row.peer, row.path);
 }
 
 export function PeerMenu({remote, onNew, onManage, onOpen}: {
   remote: boolean; onNew: () => void; onManage: () => void; onOpen: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [snapshot, setSnapshot] = useState<PeersSnapshot>();
-  const [error, setError] = useState<string>();
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (open) return peersFeed.subscribe(setSnapshot, setError);
-  }, [open]);
-
-  async function visit(load: () => Promise<PeersSnapshot>) {
-    const version = peersFeed.version;
-    setBusy(true);
-    try {
-      const next = await load();
-      await peersFeed.commit(version, next);
-      onOpen();
-    } catch (cause) {
-      setError(errorMessage(cause));
-      setOpen(true);
-    } finally {
-      setBusy(false);
-    }
+  const {snapshot, error, busy, command} = usePeers(true, {open, setOpen});
+  function item(row: RemoteSessionRow | SharedFolderRow) {
+    const session = 'id' in row;
+    const id = session ? row.id : row.path;
+    return <DropdownMenuItem key={row.peer + ':' + id} label={session ? row.title || id : id}
+      description={row.peerName} isDisabled={!row.online || busy} onClick={command(visit(row), undefined, onOpen)} />;
   }
-
-  const sessions = snapshot?.remoteSessions ?? [];
-  const folders = snapshot?.sharedFolders ?? [];
+  const {remoteSessions: sessions = [], sharedFolders: folders = []} = snapshot ?? {};
   return <DropdownMenu placement="above" isMenuOpen={open} onOpenChange={setOpen}
     renderTrigger={trigger => <Button {...trigger} variant="ghost" size="sm" label={remote ? 'Remote' : 'Local'}
       className="composer-peers" icon={<Icon icon={LaptopIcon} size="sm" />} isLoading={busy} />}
     footer={error && <Text role="alert" type="supporting" className="action-error">{error}</Text>}>
     <DropdownMenuItem label="New local session" icon={<Icon icon={PlusIcon} size="sm" />} onClick={onNew} />
     {sessions.length > 0 && <DropdownMenuSubMenu label="Shared sessions" icon="viewColumns">
-      {sessions.map(row => <DropdownMenuItem key={row.peer + ':' + row.id} label={row.title || row.id}
-        description={row.peerName} isDisabled={!row.online || busy}
-        onClick={() => void visit(() => client().peersOpenRemoteSession(row.peer, row.id))} />)}
+      {sessions.map(item)}
     </DropdownMenuSubMenu>}
     {folders.length > 0 && <DropdownMenuSubMenu label="Shared folders" icon={<Icon icon={FolderIcon} size="sm" />}>
-      {folders.map(row => <DropdownMenuItem key={row.peer + ':' + row.path} label={row.path}
-        description={row.peerName} isDisabled={!row.online || busy}
-        onClick={() => void visit(() => client().peersOpenFolder(row.peer, row.path))} />)}
+      {folders.map(item)}
     </DropdownMenuSubMenu>}
     <DropdownMenuItem label="Manage peers" icon="arrowsUpDown" onClick={onManage} />
   </DropdownMenu>;
@@ -126,44 +156,17 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
     if (viewRequest && viewRequest !== handled.current) setManaging(viewRequest.manage);
     handled.current = viewRequest;
   }, [viewRequest]);
-  const [snapshot, setSnapshot] = useState<PeersSnapshot>();
-  const [readError, setReadError] = useState<string>();
-  const [actionError, setActionError] = useState<{id?: string; message: string}>();
-  const [notice, setNotice] = useState<string>();
-  const [pending, setPending] = useState(0);
-  const busy = pending > 0;
-  const id = !managing && snapshot && snapshot.screen.kind !== 'panel' ? snapshot.screen.id : undefined;
-  const error = actionError && actionError.id === id ? actionError.message : readError;
+  const {snapshot, error, busy, notice, command} = usePeers(managing);
   const [filter, setFilter] = useState('');
   const [sort, setSort] = useState<PeerSort>('name');
-  const [addKey, setAddKey] = useState('');
-  const [addAddress, setAddAddress] = useState('');
+  const [addKey, setAddKey, clearAddKey] = useDraft('');
+  const [addAddress, setAddAddress, clearAddAddress] = useDraft('');
   const [selectedPeer, setSelectedPeer] = useState<string>();
-  const [renaming, setRenaming] = useState<{key: string; name: string}>();
-  const [confirm, setConfirm] = useState<Confirmation>();
+  const [renaming, setRenaming, clearRename] = useDraft<{key: string; name: string} | undefined>(undefined);
+  const [confirm, setConfirm, clearConfirm] = useDraft<Confirmation | undefined>(undefined);
   const [folderPicked, setFolderPicked] = useState<ResourceRow>();
-  const [form, setForm] = useState(emptyGrantForm);
+  const [form, setForm, clearForm] = useDraft(emptyGrantForm);
   const [resourceFilter, setResourceFilter] = useState('');
-  useEffect(() => peersFeed.subscribe(setSnapshot, setReadError), []);
-
-  const command: Command = (work, success, done) => async () => {
-    const started = peersFeed.version;
-    setPending(count => count + 1);
-    setActionError(undefined);
-    setNotice(undefined);
-    try {
-      const result = await work();
-      const next = result && 'found' in result ? result.snapshot : result;
-      if (next) peersFeed.commit(started, next);
-      else void peersFeed.refresh();
-      setNotice(result && 'found' in result ? scanNotice(result.found) : success);
-      done?.();
-    } catch (cause) {
-      setActionError({id, message: errorMessage(cause)});
-    } finally {
-      setPending(count => count - 1);
-    }
-  };
 
   const node = snapshot?.node;
   const own = node?.running ? node.key : undefined;
@@ -189,9 +192,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
   const selectedGrants = grants.filter(grant => grant.peer === selectedPeer);
   const received = grants.filter(grant => grant.direction === 'received');
   const resourceTerm = resourceFilter.trim().toLowerCase();
-  const shownResources = resourceTerm
-    ? resources.filter(resource => resource.label.toLowerCase().includes(resourceTerm))
-    : resources;
+  const shownResources = resourceTerm ? resources.filter(resource => resource.label.toLowerCase().includes(resourceTerm)) : resources;
 
   function grantCheckbox(field: 'sshConfirmed' | 'futureSessions' | 'reshare', label: string) {
     return <CheckboxInput label={label} size="sm" value={form[field]}
@@ -199,12 +200,11 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
   }
 
   const copyKey = (key: string) => command(() => client().peersCopyKey(key), 'Key copied');
-  const openShared = (work: Work) => command(work, undefined, () => setManaging(false));
+  const openShared = (row: RemoteSessionRow | SharedFolderRow) => command(visit(row), undefined, () => setManaging(false));
   const fork = (peer: string, session: string) => command(
     () => forkRemoteSession(() => client().peersForkRemoteSession(peer, session), forkNavigation),
     'Forked into a session on this node');
 
-  const clearConfirm = () => setConfirm(current => current === confirm ? undefined : current);
   function confirmation(kind: Confirmation['kind'], id: string) {
     if (confirm?.kind !== kind || confirm.id !== id) return null;
     const remove = kind === 'remove';
@@ -222,8 +222,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
 
   function peerCard(peer: PeerRow) {
     const edit = renaming?.key === peer.key ? renaming : undefined;
-    const save = edit && command(() => client().peersRenamePeer(peer.key, edit.name), 'Peer renamed',
-      () => setRenaming(current => current === edit ? undefined : current));
+    const save = edit && command(() => client().peersRenamePeer(peer.key, edit.name), 'Peer renamed', clearRename);
     function select() {
       setSelectedPeer(peer.key);
       setForm(emptyGrantForm);
@@ -325,21 +324,15 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
         <TextInput label="Public key" value={addKey} onChange={setAddKey} placeholder="ed25519/…" width="100%" />
         <TextInput label="Address (optional)" value={addAddress} onChange={setAddAddress} placeholder="host:port" width="100%" />
         {alertText(ownKeyProblem)}
-        <HStack gap={2} hAlign="end">
-          {actionButton('Add peer', 'primary',
-            command(() => client().peersAddPeer(addKey, addAddress), 'Peer added', () => {
-              setAddKey(current => current === addKey ? '' : current);
-              setAddAddress(current => current === addAddress ? '' : current);
-            }), busy || !addValid)}
-        </HStack>
+        {submit('Add peer', command(() => client().peersAddPeer(addKey, addAddress), 'Peer added',
+          clearAddKey, clearAddAddress), busy || !addValid)}
       </Section>
 
       <Section title="Shared with you" empty="No peer has shared a session with this node.">
         {snapshot.remoteSessions.map(row => <ItemCard key={`${row.peer}:${row.id}`}
           title={<HStack {...wrapRow} vAlign="center"><Text weight="semibold">{row.title}</Text>{presence(row.online)}</HStack>}
           detail={`${row.peerName} · ${row.harness} · ${row.access}`}>
-          {actionButton(row.canDrive ? 'Open and drive' : 'Open', 'secondary',
-            openShared(() => client().peersOpenRemoteSession(row.peer, row.id)), busy || !row.online)}
+          {actionButton(row.canDrive ? 'Open and drive' : 'Open', 'secondary', openShared(row), busy || !row.online)}
           {row.canFork && actionButton('Fork to this node', 'ghost', fork(row.peer, row.id), busy || !row.online)}
         </ItemCard>)}
       </Section>
@@ -348,7 +341,7 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
         {snapshot.sharedFolders.map(row => <ItemCard key={`${row.peer}:${row.path}`}
           title={<Text weight="semibold" wordBreak="break-all">{row.path}</Text>}
           detail={`${row.peerName} · ${row.canWrite ? 'read, write' : 'read only'}`}>
-          {actionButton('Browse', 'secondary', openShared(() => client().peersOpenFolder(row.peer, row.path)), !row.online)}
+          {actionButton('Browse', 'secondary', openShared(row), !row.online)}
         </ItemCard>)}
       </Section>
 
@@ -396,13 +389,8 @@ export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: 
                   <TextInput label="Lasts (hours)" size="sm" value={form.ttlHours} onChange={ttlHours => setForm(current => ({...current, ttlHours}))} />
                   {grantCheckbox('reshare', 'Allow re-share')}
                 </HStack>
-                <HStack hAlign="end">
-                  {actionButton('Create grant', 'primary',
-                    request ? command(() => client().peersIssueGrant(request), 'Grant created', () => {
-                      setForm(current => current === form ? emptyGrantForm : current);
-                      clearConfirm();
-                    }) : undefined, busy || !request)}
-                </HStack>
+                {submit('Create grant', request
+                  ? command(() => client().peersIssueGrant(request), 'Grant created', clearForm, clearConfirm) : undefined, busy)}
               </VStack>
             </Card>
           </>}
@@ -433,17 +421,11 @@ function SharedScreen({screen, error, fork, ...controls}: Controls & {
 
   return <VStack as="section" aria-label={`${label} ${title}`} width="100%" height="100%" minHeight={0}
     padding={3} gap={2} isScrollable style={{minWidth: 0}}>
-    <HStack {...splitRow}>
-      <VStack gap={1}>
-        <Text as="h2" wordBreak="break-all">{title}</Text>
-        <Text type="supporting">{detail}</Text>
-      </VStack>
-      <HStack {...wrapRow}>
-        {folder ? actionButton('Refresh', 'secondary', command(() => client().peersListFolder(screen.id, screen.path)), busy)
-          : screen.canFork && actionButton('Fork to this node', 'secondary', fork(screen.peer, screen.session), busy)}
-        {actionButton('Close', 'ghost', command(() => client().peersCloseScreen(screen.id)), busy)}
-      </HStack>
-    </HStack>
+    <Summary title={<Text as="h2" wordBreak="break-all">{title}</Text>} detail={detail}>
+      {folder ? actionButton('Refresh', 'secondary', command(() => client().peersListFolder(screen.id, screen.path)), busy)
+        : screen.canFork && actionButton('Fork to this node', 'secondary', fork(screen.peer, screen.session), busy)}
+      {actionButton('Close', 'ghost', command(() => client().peersCloseScreen(screen.id)), busy)}
+    </Summary>
     {!folder && screen.notice && <Text role="status" type="supporting">{screen.notice}</Text>}
     {alertText(error)}
     {folder ? <FolderContents screen={screen} {...controls} /> : <RemoteSession screen={screen} {...controls} />}
@@ -526,12 +508,11 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
   const {MessageContent, DecisionCards} = useSlots();
   const [transcript, setTranscript] = useState<Transcript>();
   const [readError, setReadError] = useState<string>();
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft, clearDraft] = useDraft('');
   useEffect(() => remoteFeed(() => client().peersRemoteTranscript(screen.id), REMOTE_SESSION_REFRESH_MS)
     .subscribe(setTranscript, setReadError), [screen.id]);
 
-  const send = draft.trim() ? command(() => client().peersSendRemotePrompt(screen.id, draft), undefined,
-    () => setDraft(current => current === draft ? '' : current)) : undefined;
+  const send = draft.trim() ? command(() => client().peersSendRemotePrompt(screen.id, draft), undefined, clearDraft) : undefined;
 
   return <>
     {alertText(readError)}
@@ -553,9 +534,7 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
           <VStack gap={2}>
             <TextArea label="Message" value={draft} onChange={setDraft} rows={3} width="100%"
               isDisabled={!screen.canDrive || busy} />
-            <HStack hAlign="end">
-              {actionButton('Send', 'primary', send, !screen.canDrive || busy || !send)}
-            </HStack>
+            {submit('Send', send, !screen.canDrive || busy)}
           </VStack>
         </Card>
       </>}
@@ -563,7 +542,7 @@ function RemoteSession({screen, busy, command}: Controls & {screen: Session}) {
 }
 
 function TailscaleForm({tailscale, busy, command}: Controls & {tailscale: PeersSnapshot['tailscale']}) {
-  const [authKey, setAuthKey] = useState('');
+  const [authKey, setAuthKey, clearAuthKey] = useDraft('');
   const [showAuthKey, setShowAuthKey] = useState(false);
   const [settings, setSettings] = useState(tailscale);
   const source = useRef(tailscale);
@@ -604,18 +583,15 @@ function TailscaleForm({tailscale, busy, command}: Controls & {tailscale: PeersS
       {showAuthKey && <HStack {...wrapRow} vAlign="end">
         <TextInput label="Tailscale auth key" type="password" value={authKey} onChange={setAuthKey} width="100%" />
         {actionButton('Submit auth key', 'secondary',
-          command(() => client().peersSubmitTailscaleAuthKey(authKey), 'Auth key submitted',
-            () => setAuthKey(current => current === authKey ? '' : current)), busy || !ready || !authKey.trim())}
+          command(() => client().peersSubmitTailscaleAuthKey(authKey), 'Auth key submitted', clearAuthKey), busy || !ready || !authKey.trim())}
       </HStack>}
       <Text type="supporting">Hostname</Text>
       <TextInput label="Tailscale hostname" isLabelHidden value={hostname} width="100%"
         onChange={hostname => setSettings(current => ({...current, hostname}))} />
       <CheckboxInput label="Route tailnet SSH hosts via built-in Tailscale" size="sm" value={sshRouting}
         onChange={sshRouting => setSettings(current => ({...current, sshRouting}))} />
-      <HStack hAlign="end">
-        {actionButton('Save Tailscale settings', 'secondary',
-          command(() => client().peersSaveTailscaleSettings(hostname, sshRouting), 'Tailscale settings saved'), busy || tailscale.applying)}
-      </HStack>
+      {submit('Save Tailscale settings', command(() => client().peersSaveTailscaleSettings(hostname, sshRouting),
+        'Tailscale settings saved'), busy || tailscale.applying, 'secondary')}
       {alertText(tailscale.notice)}
     </VStack>}
   </VStack>;

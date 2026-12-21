@@ -1,6 +1,7 @@
+import {errorMessage} from '../../../app/shared/errorMessage';
 import {client} from './client';
 import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
-import {memo, useEffect, useRef, useState} from 'react';
+import {memo, useEffect, useReducer, useRef, useState} from 'react';
 import {Button, HStack, Heading, StackItem, Switch, Text, VStack} from '@astryxdesign/core';
 import type {WebState, WebStatus} from '../shared/api';
 import {qrPath} from './webQr';
@@ -12,9 +13,8 @@ const statusText: Partial<Record<WebStatus, string>> = {
   stopping: 'Turning off the web app…',
 };
 
-function errorMessage(error: unknown): string {
-  const text = error instanceof Error && error.message ? error.message : String(error);
-  return text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+function webError(error: unknown) {
+  return errorMessage(error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 }
 
 const Qr = memo(function Qr({url}: {url: string}) {
@@ -28,27 +28,22 @@ const Qr = memo(function Qr({url}: {url: string}) {
 export function WebAppPanel() {
   const api = client().webAccess;
   const [state, setState] = useState<WebState | null>(null);
-  const [error, setError] = useState<string>();
-  const [notice, setNotice] = useState<string>();
   const choice = useRef(0);
-
-  function feedback({error}: SaveFeedback = {}) {
-    setError(error);
-    if (error === undefined) setNotice(undefined);
-  }
-  const {busy, run} = useFormSubmission(feedback, errorMessage);
+  const [{error, notice}, feedback] = useReducer<SaveFeedback, [SaveFeedback]>((current, next) =>
+    next.error === undefined && !next.notice ? {} : {...current, ...next}, {});
+  const {busy, run} = useFormSubmission(feedback, webError);
 
   async function choose(value: boolean) {
     if (!api) return;
     const request = ++choice.current;
-    feedback();
+    feedback({});
     setState(current => current && {...current, desired: value});
     try {
       const next = await api.setEnabled(value);
       if (choice.current === request) setState(next);
     } catch (failure) {
       if (choice.current !== request) return;
-      setError(errorMessage(failure));
+      feedback({error: webError(failure)});
       await api.state().then(setState, () => {});
     }
   }
@@ -56,7 +51,7 @@ export function WebAppPanel() {
   useEffect(() => {
     if (!api) return;
     let live = true;
-    const load = () => api.state().then(next => { if (live) setState(next); }, failure => { if (live) setError(errorMessage(failure)); });
+    const load = () => api.state().then(next => { if (live) setState(next); }, failure => { if (live) feedback({error: webError(failure)}); });
     void load();
     const stop = api.subscribe(load);
     return () => { live = false; stop(); };
@@ -71,7 +66,7 @@ export function WebAppPanel() {
     <Switch label="Serve the app to browsers on my Tailscale network"
       description="Stays on after restarts and updates until you turn it off. Keep this computer awake and Oh My GUI running. Approve each matching code to let that browser control sessions and access project files."
       value={state?.desired ?? false} isDisabled={!state} size="sm" labelPosition="start" labelSpacing="spread" width="100%"
-      onChange={checked => void choose(checked)} />
+      onChange={choose} />
     {status && <Text as="p" role="status" type="supporting">{status}</Text>}
     {state?.error && <p className="preferences-error" role="alert">{state.error}</p>}
     {state?.status === 'waiting' && <HStack gap={2}>
@@ -91,7 +86,7 @@ export function WebAppPanel() {
           <Text as="p" className="web-app-url">{url}</Text>
           <HStack gap={2}>
             <Button size="sm" label="Copy address" isDisabled={busy}
-              onClick={() => void run(async () => { await api.copy(); setNotice('Address copied.'); })} />
+              onClick={() => void run(() => api.copy().then(() => 'Address copied.'))} />
           </HStack>
           <Text as="p" type="supporting">Connect your phone to the same Tailscale network. Scan the QR code or open the address, tap Request access, then compare the six digits.</Text>
         </VStack>

@@ -14,19 +14,9 @@ import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
 import {ProjectActionDialog} from './ProjectActionDialog';
 import type {ProjectAction} from './api';
 import {
-  addPinnedFile,
-  canCreateProject,
-  deleteProjectDescription,
-  digestStatusText,
-  filterProjects,
-  formatProjectSessionMeta,
-  formatProjectSummaryMeta,
-  isProjectSettingsDirty,
-  projectEditor,
-  projectFolderName,
-  removePinnedFile,
-  sessionCountLabel,
-  type ProjectEditor,
+  addPinnedFile, canCreateProject, deleteProjectDescription, digestStatusText, filterProjects,
+  formatProjectSessionMeta, formatProjectSummaryMeta, isProjectSettingsDirty, projectEditor,
+  projectFolderName, projectLocation, removePinnedFile, type ProjectEditor,
 } from './projectsScreenModel';
 
 export function ProjectMenu({projects, current, onSelect, onCreate, onManage, sidebar, disabled, remote, workspace}: {
@@ -115,7 +105,7 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
   useEffect(() => {
     if (inList) return projectList.subscribe(setProjects, setError, setLoading);
   }, [inList, revision]);
-  const {query, setQuery, filtered, now} = useHistoryList(projects, projectPins, filterProjects);
+  const {filtered, now, ...search} = useHistoryList(projects, projectPins, filterProjects);
   const [action, setAction] = useState<ProjectAction>();
 
   function actions(project: string) {
@@ -133,7 +123,8 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
     }} />;
 
   if (!inList) return <ProjectDetail {...props} projectName={selected} now={now} back={() => select(undefined)}
-    actions={actions(selected)} onDelete={() => setAction({kind: 'delete', project: selected})} dialog={dialog} />;
+    actions={actions(selected)} onDelete={() => setAction({kind: 'delete', project: selected})}
+    dialog={dialog} />;
 
   return <VStack as="section" aria-label="Projects" className="standalone-projects" gap={3}>
     <ListHeader title="Projects" count={projects.length} onRefresh={projectList.refresh} loading={loading}>
@@ -141,11 +132,7 @@ export function ProjectsScreen(props: ProjectsScreenProps) {
         icon={<Icon icon={PlusIcon} size="sm" />} onClick={props.onNewProject} />}
       <CloseProjects onClose={props.onClose} />
     </ListHeader>
-    <HistoryList
-      title="Projects"
-      placeholder="Filter projects by name or folder…"
-      query={query}
-      setQuery={setQuery}
+    <HistoryList {...search} title="Projects" placeholder="Filter projects by name or folder…"
       autoFocus={!!props.onClose}
       onEnter={() => { if (filtered[0]) select(filtered[0].name); }}
       loading={loading && projects.length === 0}
@@ -234,7 +221,6 @@ export function NewProjectDialog({initial, projects, onClose, onCreated}: {
       try {
         created = await client().createProject({name: projectName, token: folder.token, instructions});
       } catch (failure) {
-
         setName(projectName);
         setFolder(null);
         throw failure;
@@ -310,15 +296,17 @@ function ProjectDetail({
     });
   }
 
-  function handleChangeFolder() {
-    return changeFolder(async () => {
-      const folder = await client().setProjectFolder(projectName);
-      if (folder !== null) onProjectChanged(projectName, projectName);
-    });
-  }
+  const handleChangeFolder = () => changeFolder(async () => {
+    const folder = await client().setProjectFolder(projectName);
+    if (folder !== null) onProjectChanged(projectName, projectName);
+  });
+
+  const conflict = dirty && draft?.revision !== overview?.revision;
+  const canRevert = dirty && !savingSettings;
+  const canSave = canRevert && !conflict;
 
   function handleSaveSettings() {
-    if (!draft || !dirty || conflict) return;
+    if (!draft || !canSave) return;
     return saveSettings(async () => {
       const feed = overviews.get(projectName);
       const started = feed?.version;
@@ -331,24 +319,36 @@ function ProjectDetail({
   }
 
   function handleRevertSettings() {
-    if (!overview || savingSettings) return;
+    if (!overview || !canRevert) return;
     setEditor(projectEditor(overview));
     setSettingsError(undefined);
   }
 
   function handleAddPin() {
-    if (!draft) return;
+    if (!draft || savingSettings) return;
     const result = addPinnedFile(draft.pinned, newPin.path, newPin.note);
     if (!result.added) return;
     setDraft({...draft, pinned: result.pinned});
     setNewPin({path: '', note: ''});
   }
 
-  function handleToggleExcluded(sessionId: string, included: boolean) {
-    return toggleSession(async () => {
-      await client().setProjectSessionIncluded(sessionId, included);
-      await refresh();
-    }, sessionId);
+  const includeSession = (id: string, included: boolean) => toggleSession(async () => {
+    await client().setProjectSessionIncluded(id, included);
+    await refresh();
+  }, id);
+
+  function setting(label: string, description: string, field: 'instructions' | 'digestModel', placeholder: string) {
+    if (!draft) return null;
+    const input = {
+      label, placeholder, width: '100%' as const, isLabelHidden: true, isReadOnly: savingSettings, value: draft[field] ?? '',
+      onChange: (value: string) => setDraft(field === 'digestModel'
+        ? {...draft, digestModel: value || null} : {...draft, instructions: value}),
+    };
+    return <VStack gap={1}>
+      <Heading level={3}>{label}</Heading>
+      <Text type="supporting">{description}</Text>
+      {field === 'instructions' ? <TextArea {...input} rows={5} /> : <TextInput {...input} />}
+    </VStack>;
   }
 
   function pinInput(field: keyof typeof newPin, label: string, placeholder = label) {
@@ -358,14 +358,9 @@ function ProjectDetail({
     </StackItem>;
   }
 
-  const conflict = dirty && draft?.revision !== overview?.revision;
   const statusText = settingsError ?? (conflict
     ? 'Settings changed elsewhere. Revert to load the latest version.'
-    : savingSettings
-      ? 'Saving…'
-      : dirty
-        ? 'Unsaved changes'
-        : 'All changes saved');
+    : savingSettings ? 'Saving…' : dirty ? 'Unsaved changes' : 'All changes saved');
 
   return (
     <VStack as="section" aria-label={`Project ${projectName}`} className="standalone-projects" gap={3}>
@@ -378,15 +373,10 @@ function ProjectDetail({
           {overview && (
             <HStack gap={2} align="center" wrap="wrap">
               <Text type="supporting" wordBreak="break-all">
-                {overview.cwd ?? 'No folder'} · {sessionCountLabel(overview.sessions.length)}
+                {projectLocation(overview.cwd, overview.sessions.length)}
               </Text>
-              {client().host === 'desktop' && <Button
-                label={overview.cwd ? 'Change folder…' : 'Set folder…'}
-                size="sm"
-                variant="ghost"
-                isLoading={changingFolder}
-                onClick={handleChangeFolder}
-              />}
+              {client().host === 'desktop' && <Button label={overview.cwd ? 'Change folder…' : 'Set folder…'}
+                size="sm" variant="ghost" isLoading={changingFolder} onClick={handleChangeFolder} />}
             </HStack>
           )}
         </VStack>
@@ -406,22 +396,8 @@ function ProjectDetail({
       {overview && draft && <>
         <Card>
           <VStack gap={3}>
-            <VStack gap={1}>
-              <Heading level={3}>Shared instructions</Heading>
-              <Text type="supporting">
-                Given to every chat in this project, like a CLAUDE.md for the whole project.
-              </Text>
-              <TextArea
-                label="Shared instructions"
-                isLabelHidden
-                placeholder="Conventions, constraints, where things live…"
-                rows={5}
-                width="100%"
-                value={draft.instructions}
-                isReadOnly={savingSettings}
-                onChange={instructions => setDraft({...draft, instructions})}
-              />
-            </VStack>
+            {setting('Shared instructions', 'Given to every chat in this project, like a CLAUDE.md for the whole project.',
+              'instructions', 'Conventions, constraints, where things live…')}
 
             <VStack gap={2}>
               <Heading level={3}>Pinned files</Heading>
@@ -431,63 +407,27 @@ function ProjectDetail({
                 {draft.pinned.map((pin, index) => <ListItem
                   key={pin.path}
                   label={pin.note ? `${pin.path} · ${pin.note}` : pin.path}
-                  endContent={
-                    <Button
-                      label="Remove"
-                      size="sm"
-                      variant="ghost"
-                      isDisabled={savingSettings}
-                      onClick={() => setDraft({...draft, pinned: removePinnedFile(draft.pinned, index)})}
-                    />
-                  }
+                  endContent={<Button label="Remove" size="sm" variant="ghost" isDisabled={savingSettings}
+                    onClick={() => setDraft({...draft, pinned: removePinnedFile(draft.pinned, index)})} />}
                 />)}
               </List>}
               <HStack gap={2} align="end" wrap="wrap">
                 {pinInput('path', 'File path', 'src/main.ts')}
                 {pinInput('note', 'Why it matters (optional)')}
-                <Button
-                  label="Add pin"
-                  size="sm"
-                  isDisabled={savingSettings || !newPin.path.trim()}
-                  onClick={handleAddPin}
-                />
+                <Button label="Add pin" size="sm" isDisabled={savingSettings || !newPin.path.trim()} onClick={handleAddPin} />
               </HStack>
             </VStack>
 
-            <VStack gap={1}>
-              <Heading level={3}>Digest model</Heading>
-              <Text type="supporting">
-                Model or role that writes session digests. Empty uses omp’s smol role.
-              </Text>
-              <TextInput
-                label="Digest model"
-                isLabelHidden
-                placeholder="@smol"
-                value={draft.digestModel ?? ''}
-                isReadOnly={savingSettings}
-                width="100%"
-                onChange={value => setDraft({...draft, digestModel: value || null})}
-              />
-            </VStack>
+            {setting('Digest model', 'Model or role that writes session digests. Empty uses omp’s smol role.',
+              'digestModel', '@smol')}
 
             <HStack gap={2} align="center" justify="between" wrap="wrap">
               <ListNotice error={!!settingsError || !!conflict}>{statusText}</ListNotice>
               <HStack gap={2}>
-                <Button
-                  label="Revert"
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={!dirty || savingSettings}
-                  onClick={handleRevertSettings}
-                />
-                <Button
-                  label={savingSettings ? 'Saving…' : 'Save'}
-                  size="sm"
-                  variant="primary"
-                  isLoading={savingSettings}
-                  isDisabled={!dirty || savingSettings || conflict}
-                  onClick={handleSaveSettings}
-                />
+                <Button label="Revert" size="sm" variant="ghost" isDisabled={!canRevert}
+                  onClick={handleRevertSettings} />
+                <Button label={savingSettings ? 'Saving…' : 'Save'} size="sm" variant="primary" isLoading={savingSettings}
+                  isDisabled={!canSave} onClick={handleSaveSettings} />
               </HStack>
             </HStack>
           </VStack>
@@ -519,13 +459,8 @@ function ProjectDetail({
                     </VStack>}
                     endContent={
                       <HStack gap={2} align="center" wrap="wrap">
-                        <CheckboxInput
-                          label="In context"
-                          size="sm"
-                          value={!session.excluded}
-                          isDisabled={togglingSessionId === session.id}
-                          onChange={included => void handleToggleExcluded(session.id, included)}
-                        />
+                        <CheckboxInput label="In context" size="sm" value={!session.excluded}
+                          isDisabled={togglingSessionId === session.id} onChange={included => void includeSession(session.id, included)} />
                         <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(session.id)} />
                       </HStack>
                     } />;

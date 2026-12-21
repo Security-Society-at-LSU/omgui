@@ -1,11 +1,11 @@
 import {useFormAction, useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {client} from './client';
 import {useDomainResource} from '../../../ui/useDomainResource';
-import {useMemo, useRef, useState} from 'react';
+import {useMemo, useRef, useState, type ReactNode} from 'react';
 import {Button, Heading, Text, VStack} from '@astryxdesign/core';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {action, ghostAction, Feedback, ModelSelectors, resourceStatus, submit, textFields, useEditor} from './domainScreenControls';
+import {action, ghostAction, Feedback, ModelSelectors, resourceStatus, textFields, useEditor} from './domainScreenControls';
 import {useSlots} from './slots';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
@@ -30,7 +30,27 @@ function routingReader(session: string | null, pending: Set<string | null>) {
   };
 }
 
-type Access = 'allow' | 'disallow' | '';
+function rows<T>(legend: string, name: string, items: T[], empty: T, update: (items: T[]) => void,
+  render: (item: T, number: number, edit: (value: T) => void) => ReactNode, movable = false) {
+  function move(from: number, to: number) {
+    const next = [...items];
+    [next[from], next[to]] = [next[to], next[from]];
+    update(next);
+  }
+  return <fieldset>
+    <legend>{legend}</legend>
+    <VStack gap={2}>{items.map((item, index) => <VStack key={index} gap={1}>
+      {render(item, index + 1, value => update(items.map((old, at) => at === index ? value : old)))}
+      <VStack className="preferences-actions" gap={2}>
+        {movable && ghostAction(`Move ${name} ${index + 1} up`, () => move(index, index - 1), index === 0)}
+        {movable && ghostAction(`Move ${name} ${index + 1} down`, () => move(index, index + 1), index + 1 === items.length)}
+        {ghostAction(`Remove ${name} ${index + 1}`, () => update(items.filter((_, at) => at !== index)))}
+      </VStack>
+    </VStack>)}</VStack>
+    {action(`Add ${name}`, () => update([...items, empty]))}
+  </fieldset>;
+}
+
 function ManagedFields({rules, loadAgents, update}: {
   rules: ManagedRules;
   loadAgents: ReturnType<typeof routingReader>;
@@ -39,27 +59,18 @@ function ManagedFields({rules, loadAgents, update}: {
   const field = textFields(rules, update);
   const routing = useRef<HTMLFieldSetElement>(null);
   const agents = useDomainResource(loadAgents, routing);
-  const rows = useMemo(() => {
-    const access = new Map<string, Access>();
-    if (agents.value) for (const name of agents.value.enabled.keys()) access.set(name, '');
-    for (const name of rules.allowed) access.set(name, 'allow');
-    for (const name of rules.disallowed) if (access.get(name) !== 'allow') access.set(name, 'disallow');
-    const notes = new Map<string, string>();
-    for (const {agent, note} of rules.routing) if (!notes.has(agent)) notes.set(agent, note);
-    return Array.from(access, ([agent, value]) => ({agent, access: value, note: notes.get(agent) ?? ''}));
-  }, [agents.value, rules.allowed, rules.disallowed, rules.routing]);
+  const accessByName = new Map<string, string>();
+  if (agents.value) for (const name of agents.value.enabled.keys()) accessByName.set(name, '');
+  for (const name of rules.allowed) accessByName.set(name, 'allow');
+  for (const name of rules.disallowed) if (!accessByName.get(name)) accessByName.set(name, 'disallow');
+  const notes = new Map<string, string>();
+  for (const {agent, note} of rules.routing) if (!notes.has(agent)) notes.set(agent, note);
+  const without = (agent: string) => rules.routing.filter(row => row.agent !== agent);
   function setAccess(agent: string, access: string) {
     if (access !== 'allow' && access !== 'disallow' && access !== '') return;
-    const allowed = rules.allowed.filter(name => name !== agent);
-    const disallowed = rules.disallowed.filter(name => name !== agent);
-    if (access === 'allow') allowed.push(agent);
-    if (access === 'disallow') disallowed.push(agent);
-    update({...rules, allowed, disallowed, routing: access === 'allow' ? rules.routing : rules.routing.filter(note => note.agent !== agent)});
-  }
-  function moveStep(index: number, to: number) {
-    const steps = [...rules.steps];
-    [steps[index], steps[to]] = [steps[to], steps[index]];
-    update({...rules, steps});
+    const list = (values: string[], include: boolean) => values.filter(name => name !== agent).concat(include ? [agent] : []);
+    update({...rules, allowed: list(rules.allowed, access === 'allow'), disallowed: list(rules.disallowed, access === 'disallow'),
+      routing: access === 'allow' ? rules.routing : without(agent)});
   }
   return <>
     {resourceStatus(agents)}
@@ -67,47 +78,31 @@ function ManagedFields({rules, loadAgents, update}: {
     <label>Description<input {...field('description')} /></label>
     <fieldset ref={routing}>
       <legend>Agent routing</legend>
-      {!rows.length && <Text type="supporting">No agent definitions to route to.</Text>}
-      <VStack gap={2}>{rows.map(({agent, access, note}) =>
+      {!accessByName.size && <Text type="supporting">No agent definitions to route to.</Text>}
+      <VStack gap={2}>{Array.from(accessByName, ([agent, access]) =>
         <VStack gap={1} key={agent}>
           <label>{agent}{!agents.value?.enabled.get(agent) && ' (disabled or unavailable)'}
             <select value={access} onChange={event => setAccess(agent, event.currentTarget.value)}>
               <option value="">Not set</option><option value="allow">Allow</option><option value="disallow">Disallow</option>
             </select></label>
-          {access === 'allow' && <label>Routing note for {agent}<input value={note} placeholder="When to use this agent" onChange={event => {
+          {access === 'allow' && <label>Routing note for {agent}<input value={notes.get(agent) ?? ''} placeholder="When to use this agent" onChange={event => {
             const value = event.currentTarget.value;
-            const routing = rules.routing.filter(row => row.agent !== agent);
+            const routing = without(agent);
             if (value.trim()) routing.push({agent, note: value});
             update({...rules, routing});
           }} /></label>}
         </VStack>
       )}</VStack>
     </fieldset>
-    <fieldset>
-      <legend>Steps</legend>
-      <VStack gap={2}>{rules.steps.map((step, index) => <VStack key={index} gap={1}>
-        <label>Step {index + 1}<input value={step} onChange={event => update({...rules, steps: rules.steps.map((value, at) => at === index ? event.currentTarget.value : value)})} /></label>
-        <VStack className="preferences-actions" gap={2}>
-          {ghostAction(`Move step ${index + 1} up`, () => moveStep(index, index - 1), index === 0)}
-          {ghostAction(`Move step ${index + 1} down`, () => moveStep(index, index + 1), index + 1 === rules.steps.length)}
-          {ghostAction(`Remove step ${index + 1}`, () => update({...rules, steps: rules.steps.filter((_, at) => at !== index)}))}
-        </VStack>
-      </VStack>)}</VStack>
-      {action('Add step', () => update({...rules, steps: [...rules.steps, '']}))}
-    </fieldset>
-    <fieldset>
-      <legend>Rule blocks</legend>
-      <VStack gap={2}>{rules.blocks.map((block, index) => {
-        const blockField = textFields(block, next => update({...rules,
-          blocks: rules.blocks.map((row, at) => at === index ? next : row)}));
-        return <VStack key={index} gap={1}>
-          <label>Block {index + 1} heading<input {...blockField('heading')} /></label>
-          <label>Block {index + 1} Markdown<textarea {...blockField('text')} /></label>
-          {ghostAction(`Remove block ${index + 1}`, () => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)}))}
-        </VStack>;
-      })}</VStack>
-      {action('Add block', () => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]}))}
-    </fieldset>
+    {rows('Steps', 'step', rules.steps, '', steps => update({...rules, steps}), (step, number, edit) =>
+      <label>Step {number}<input value={step} onChange={event => edit(event.currentTarget.value)} /></label>, true)}
+    {rows('Rule blocks', 'block', rules.blocks, {heading: '', text: ''}, blocks => update({...rules, blocks}), (block, number, edit) => {
+      const blockField = textFields(block, edit);
+      return <>
+        <label>Block {number} heading<input {...blockField('heading')} /></label>
+        <label>Block {number} Markdown<textarea {...blockField('text')} /></label>
+      </>;
+    })}
     <label>Notes<textarea {...field('notes')} /></label>
   </>;
 }
@@ -142,10 +137,9 @@ export function WorkflowsScreen({session, harness, project = null}: {
   });
   const {busy, feedback, clear, run} = useFormAction();
   const data = definitions.value;
-  const {draft, revision, previousRole, select, update, field} = useEditor({
+  const {draft, revision, previousRole, select, update, field, stale: conflict, submit} = useEditor({
     draft: emptyWorkflow, revision: data?.revision, previousRole: null as string | null,
-  });
-  const conflict = data?.revision !== revision;
+  }, {busy});
   const {rules} = draft;
   function choose(workflow?: Workflow, copy = false, baseline = data?.revision) {
     const next = workflow && copy ? copyWorkflow(workflow) : workflow;

@@ -5,13 +5,14 @@ import {
 } from '@astryxdesign/core';
 import {
   BAR_PLACE_LABELS, buttonActionKinds, buttonBarIds, buttonConditions, deriveControlId, isValidControlId, PINNED_COMPOSER_BAR,
-  type GuardedAction, type ProfileButton, type ProfilePlace,
+  type BarEditInput, type GuardedAction, type ProfileButton, type ProfilePlace,
 } from '../../profiles/shared/api';
-import {buttonEligibility, buttonShortcuts, mapButtonStep} from './buttonActions';
+import {buttonEligibility, buttonShortcuts, editAction, mapButtonStep} from './buttonActions';
 import {parseShortcut} from '../../../ui/keymap';
 import {client} from './client';
 import {useSlots} from './slots';
 
+const banner = {container: 'section', collapsible: false} as const;
 const actionOptions = [...buttonActionKinds];
 const conditionOptions = [{value: '', label: 'Always'}, ...buttonConditions];
 
@@ -19,7 +20,7 @@ interface ButtonDraft extends ProfileButton {
   previousId: string | null;
   autoId: boolean;
   recreating: boolean;
-  bars: string[];
+  bars: Set<string>;
 }
 
 const iconOptions = [
@@ -46,34 +47,40 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
   const [barPlace, setBarPlace] = useState<ProfilePlace>('topbar');
 
   const control = {size: 'sm', isDisabled: busy} as const;
-  const active = snapshot?.active ?? null;
+  const active = snapshot?.active;
   const draft = active && drafts.get(active.slug);
-  const shortcutNotices = useMemo(
-    () => active ? buttonShortcuts(active.buttons, navigator.platform, active.origin).notices : [],
-    [active],
-  );
+  const shortcutWarning = useMemo(() => active &&
+    buttonShortcuts(active.buttons, navigator.platform, active.origin).notices.join('; '), [active]);
 
-  function setDraft(next: ButtonDraft | undefined | ((current: ButtonDraft) => ButtonDraft)) {
+  function setDraft(change: (current?: ButtonDraft) => ButtonDraft | undefined) {
     if (!active) return;
     setDrafts(previous => {
-      const current = previous.get(active.slug);
-      const value = typeof next === 'function' ? current && next(current) : next;
-      if (current === value) return previous;
       const updated = new Map(previous);
-      if (value) updated.set(active.slug, value);
+      const next = change(previous.get(active.slug));
+      if (next) updated.set(active.slug, next);
       else updated.delete(active.slug);
       return updated;
     });
   }
 
+  const close = () => setDraft(() => undefined);
+  const edit = (change: Partial<ButtonDraft>) => setDraft(current => current && {...current, ...change});
+  const editCollections = (change: (lists: Pick<ButtonDraft, 'actions' | 'bars'>) => void) => setDraft(current => {
+    if (!current) return;
+    const lists = {bars: new Set(current.bars), actions: current.actions.slice()};
+    change(lists);
+    return {...current, ...lists};
+  });
+  const membership = (id: string, checked: boolean) => editCollections(({bars}) => checked ? bars.add(id) : bars.delete(id));
+
   function startEditing(button: ProfileButton | null, bars = active?.bars ?? []) {
-    setDraft({
+    setDraft(() => ({
       ...(button ?? {id: '', label: '', icon: null, iconOnly: false, tooltip: null, keys: null, actions: [], legacy: null}),
       previousId: button?.id ?? null,
       autoId: !button,
       recreating: false,
-      bars: button ? buttonBarIds(bars, button.id) : [],
-    });
+      bars: new Set(button ? buttonBarIds(bars, button.id) : []),
+    }));
   }
 
   const saveDraft = () => {
@@ -87,48 +94,40 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
     if (keys && !parseShortcut(keys)) return setError('Invalid shortcut. Try ctrl+shift+r or alt+f5.');
     if (!actions.length) return setError('Add at least one action.');
     const button = {id, label, icon, iconOnly, keys, actions, tooltip: draft.tooltip?.trim() || null, legacy: null};
-    void updateProfile(() => client().profilesSaveButton({previousId, button, bars}), `Saved button “${label}”.`, current => {
+    void updateProfile(() => client().profilesSaveButton({previousId, button, bars: [...bars]}), `Saved button “${label}”.`, current => {
       const saved = current?.buttons.find(candidate => candidate.id === id);
       if (saved && current) startEditing(saved, current.bars);
     });
   };
 
   const deleteButton = (id: string) => void updateProfile(
-    () => client().profilesDeleteButton(id), `Deleted button “${id}”.`, () => setDraft(undefined),
+    () => client().profilesDeleteButton(id), `Deleted button “${id}”.`, close,
   );
 
-  const addBar = (id: string, place: ProfilePlace) => {
-    if (!isValidControlId(id)) return setError('Use only lowercase letters, digits and hyphens in the bar ID.');
-    if (active?.bars.some(bar => bar.id === id)) return setError('A bar already has that ID.');
-    void updateProfile(() => client().profilesSaveBar({kind: 'add', id, place}), `Added bar “${id}”.`, () => {
-      if (id === barId.trim()) setBarId('');
+  function saveBar(change: BarEditInput) {
+    const {id, kind} = change;
+    if (kind === 'add') {
+      if (!isValidControlId(id)) return setError('Use only lowercase letters, digits and hyphens in the bar ID.');
+      if (active?.bars.some(bar => bar.id === id)) return setError('A bar already has that ID.');
+    }
+    const message = kind === 'move' ? `Moved bar “${id}” to ${BAR_PLACE_LABELS[change.place]}.`
+      : `${kind === 'add' ? 'Added' : 'Removed'} bar “${id}”.`;
+    void updateProfile(() => client().profilesSaveBar(change), message, () => {
+      if (kind === 'remove') membership(id, false);
+      if (kind === 'add' && id === barId.trim()) setBarId('');
     });
-  };
+  }
 
-  const addCustomBar = () => addBar(barId.trim(), barPlace);
+  const addCustomBar = () => saveBar({kind: 'add', id: barId.trim(), place: barPlace});
   const placement = (place: ProfilePlace, id?: string) => (
     <Selector {...control} label={id ? `Placement for ${id}` : 'Placement'} isLabelHidden={!!id}
       value={place} options={placeOptions}
       onChange={value => {
         if (!isPlace(value) || value === place) return;
         if (!id) return setBarPlace(value);
-        void updateProfile(() => client().profilesSaveBar({kind: 'move', id, place: value}),
-          `Moved bar “${id}” to ${BAR_PLACE_LABELS[value]}.`);
+        saveBar({kind: 'move', id, place: value});
       }} />
   );
-
-  const removeBar = (id: string) => void updateProfile(
-    () => client().profilesSaveBar({kind: 'remove', id}), `Removed bar “${id}”.`,
-    () => setDraft(current => ({...current, bars: current.bars.filter(bar => bar !== id)})),
-  );
-
-  const edit = (change: Partial<ButtonDraft>) => setDraft(current => ({...current, ...change}));
-  const moveAction = (from: number, to: number) => {
-    if (!draft) return;
-    const actions = draft.actions.slice();
-    actions.splice(to, 0, ...actions.splice(from, 1));
-    edit({actions});
-  };
 
   const ghostButton = (label: string, onClick: () => void, disabled = false) => (
     <Button label={label} size="sm" variant="ghost" isDisabled={busy || disabled} onClick={onClick} />
@@ -144,11 +143,11 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
         {active && !draft && <Button label="New button" {...control} variant="primary" onClick={() => startEditing(null)} />}
       </HStack>
 
-      {error && <Banner status="error" container="section" role="alert" collapsible={false}
+      {error && <Banner status="error" {...banner} role="alert"
         title="Button error" description={error} />}
-      {notice && <Banner status="info" container="section" role="status" collapsible={false} title={notice} />}
-      {shortcutNotices.length > 0 && <Banner status="warning" container="section" role="status" collapsible={false}
-        title="Some button shortcuts are inactive" description={shortcutNotices.join('; ')} />}
+      {notice && <Banner status="info" {...banner} role="status" title={notice} />}
+      {shortcutWarning && <Banner status="warning" {...banner} role="status"
+        title="Some button shortcuts are inactive" description={shortcutWarning} />}
 
       {!snapshot && loading && <Spinner label="Loading profile buttons…" />}
       {active && (
@@ -184,28 +183,20 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
               {(draft.legacy === null || draft.recreating) && (
                 <VStack gap={2}>
                   <Heading level={4}>Actions</Heading>
-                  <Text type="supporting">
-                    Actions run in order. Shell commands require confirmation.
-                  </Text>
+                  <Text type="supporting">Actions run in order. Shell commands require confirmation.</Text>
                   {draft.actions.map((action, index) => {
-                    const update = (next: GuardedAction) => edit({actions: draft.actions.map((item, i) => i === index ? next : item)});
+                    const update = (next: GuardedAction) => editCollections(({actions}) => actions.splice(index, 1, next));
+                    const move = (to: number) => editCollections(({actions}) => {
+                      actions.splice(to, 0, ...actions.splice(index, 1));
+                    });
                     const result = mapButtonStep(action, index, active.origin);
                     return (
                       <VStack key={index} gap={1}>
                         <HStack gap={2} wrap="wrap">
                           <Selector {...control} label="Action" options={actionOptions} value={action.kind}
-                            onChange={value => {
-                              const kind = value as GuardedAction['kind'];
-                              const fields = action.when ? {value: action.value, when: action.when} : {value: action.value};
-                              update(kind === 'set' ? {...fields, kind, key: ''} : {...fields, kind});
-                            }} />
+                            onChange={kind => update(editAction(action, kind))} />
                           <Selector {...control} label="When" options={conditionOptions} value={action.when ?? ''}
-                            onChange={value => {
-                              const next = {...action};
-                              if (value) next.when = value as GuardedAction['when'];
-                              else delete next.when;
-                              update(next);
-                            }} />
+                            onChange={when => update(editAction(action, action.kind, when))} />
                         </HStack>
                         {action.kind === 'set' && <TextInput {...control} label="Key" placeholder="color.accent" value={action.key}
                           onChange={key => update({...action, key})} />}
@@ -213,15 +204,15 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                           onChange={value => update({...action, value})} />
                         {'reason' in result && <Text type="supporting">{result.reason}</Text>}
                         <HStack gap={1}>
-                          {ghostButton('Up', () => moveAction(index, index - 1), index === 0)}
-                          {ghostButton('Down', () => moveAction(index, index + 1), index + 1 >= draft.actions.length)}
-                          {ghostButton('Remove', () => edit({actions: draft.actions.filter((_, i) => i !== index)}))}
+                          {ghostButton('Up', () => move(index - 1), index === 0)}
+                          {ghostButton('Down', () => move(index + 1), index + 1 >= draft.actions.length)}
+                          {ghostButton('Remove', () => editCollections(({actions}) => actions.splice(index, 1)))}
                         </HStack>
                       </VStack>
                     );
                   })}
                   <Button label="Add action" size="sm" isDisabled={busy || draft.actions.length >= 64}
-                    onClick={() => edit({actions: [...draft.actions, {kind: 'notify', value: ''}]})} />
+                    onClick={() => editCollections(({actions}) => actions.push({kind: 'notify', value: ''}))} />
                 </VStack>
               )}
               <VStack gap={1}>
@@ -230,21 +221,22 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                   ? <Text type="supporting">Add a bar below to place this button.</Text>
                   : active.bars.map(bar => (
                     <CheckboxInput key={bar.id} {...control} label={`${bar.id} (${BAR_PLACE_LABELS[bar.place]})`}
-                      value={draft.bars.includes(bar.id)}
-                      onChange={checked => edit({bars: [...draft.bars.filter(id => id !== bar.id), ...(checked ? [bar.id] : [])]})} />
+                      value={draft.bars.has(bar.id)}
+                      onChange={checked => membership(bar.id, checked)} />
                   ))}
               </VStack>
               <HStack gap={2} wrap="wrap">
                 <Button label="Save button" size="sm" variant="primary" isDisabled={busy || !draft.actions.length} onClick={saveDraft} />
                 {draft.previousId && <Button label="Delete button" {...control} variant="destructive"
                   onClick={() => deleteButton(draft.previousId!)} />}
-                {ghostButton('Close editor', () => setDraft(undefined))}
+                {ghostButton('Close editor', close)}
               </HStack>
             </VStack>
           )}
 
           <VStack gap={2}>
-            {!draft && active.buttons.length === 0 ? <Text type="supporting">No buttons in this profile.</Text> : active.buttons.length > 0 && (
+            {!draft && !active.buttons.length && <Text type="supporting">No buttons in this profile.</Text>}
+            {active.buttons.length > 0 && (
               <List aria-label="Profile buttons" edge="flush" density="compact">
                 {active.buttons.map(button => {
                   const eligibility = buttonEligibility(button, active.origin);
@@ -272,7 +264,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
               <Heading level={3}>Bars</Heading>
               {!active.bars.some(bar => bar.id === PINNED_COMPOSER_BAR) && (
                 <Button label="Add pinned composer bar" {...control}
-                  onClick={() => addBar(PINNED_COMPOSER_BAR, 'composer')} />
+                  onClick={() => saveBar({kind: 'add', id: PINNED_COMPOSER_BAR, place: 'composer'})} />
               )}
             </HStack>
             {active.bars.length > 0 && (
@@ -282,7 +274,7 @@ export function ButtonsPanel({run}: {run: (button: ProfileButton) => void}) {
                     description={`${bar.buttons.length} button${bar.buttons.length === 1 ? '' : 's'}`}
                     endContent={<HStack gap={2} vAlign="center">
                       {placement(bar.place, bar.id)}
-                      {ghostButton('Remove', () => removeBar(bar.id))}
+                      {ghostButton('Remove', () => saveBar({kind: 'remove', id: bar.id}))}
                     </HStack>} />
                 ))}
               </List>

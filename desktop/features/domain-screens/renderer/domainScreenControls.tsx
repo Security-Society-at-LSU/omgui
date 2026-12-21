@@ -22,13 +22,6 @@ export function textFields<T extends object>(draft: T, update: (next: T) => void
   });
 }
 
-export function submit(save: () => void) {
-  return (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    save();
-  };
-}
-
 export function defaultSelect(title: string, field: {value: string; onChange: (event: ChangeEvent<TextControl>) => void},
   options: string[], label = (option: string) => option) {
   const {value} = field;
@@ -39,12 +32,18 @@ export function defaultSelect(title: string, field: {value: string; onChange: (e
   </select></label>;
 }
 
-export function useEditor<T extends {draft: object}>(initial: T, disabled?: boolean) {
-  const [selected, select] = useState<T & {dirty?: boolean}>();
+export function useEditor<T extends {draft: object; revision?: string}>(initial: T, {busy = false, startOpen = false} = {}) {
+  const [selected, select] = useState<(T & {dirty?: boolean}) | undefined>(startOpen ? initial : undefined);
   const editor = selected ?? initial;
   const update = (patch: Partial<T['draft']>) => select({...editor, draft: {...editor.draft, ...patch}, dirty: true});
-  const field = textFields<T['draft']>(editor.draft, update, disabled);
-  return {...editor, dirty: !!selected?.dirty, select, update, field, reset: () => select(undefined)};
+  const field = textFields<T['draft']>(editor.draft, update, busy);
+  const stale = editor.revision !== initial.revision;
+  const resume = () => select({...editor, revision: initial.revision});
+  const submit = (save: () => void, invalid = false) => (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!busy && !stale && !invalid) save();
+  };
+  return {...editor, submit, open: !!selected, dirty: !!selected?.dirty, stale, resume, select, update, field, reset: () => select(undefined)};
 }
 
 export function action(label: string, onClick: () => void, isDisabled?: boolean, children?: string) {

@@ -118,10 +118,6 @@
       outline: thin solid var(--color-info);
       outline-offset: -1px;
     }
-
-    & > :is(.accounts-panel, .preferences-groups) {
-      inline-size: 100%;
-    }
   }
 
   .preferences-content[aria-label='Harnesses'] > section {
@@ -150,14 +146,6 @@
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--spacing-2) var(--spacing-4);
-  }
-
-  .preferences-setting-copy > label {
-    font-family: var(--omgui-font-label, var(--font-family-body));
-    font-size: var(--text-label-size);
-    font-weight: var(--text-label-weight);
-    line-height: var(--text-label-leading);
-    color: var(--color-text-primary);
   }
 
   .preferences-setting-control,
@@ -236,7 +224,7 @@
     }
   }
 
-  :is(.appearance-settings, .preferences-fields, .preferences-list, .preferences-code),
+  :is(.accounts-panel, .appearance-settings, .preferences-fields, .preferences-list, .preferences-code),
   .preferences-fields label {
     inline-size: 100%;
   }
@@ -298,7 +286,6 @@
 
   .preferences-pending {
     color: var(--color-text-warning);
-    overflow-wrap: anywhere;
   }
 }
 
@@ -370,7 +357,7 @@
     }
   }
 
-  :is(.models-fields, .models-groups, .models-checks, .models-section) {
+  :is(.models-fields, .models-groups, .models-section) {
     inline-size: 100%;
   }
 
@@ -408,8 +395,6 @@
   }
 
   .models-checks {
-    display: grid;
-    gap: var(--spacing-1);
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
   }
 
