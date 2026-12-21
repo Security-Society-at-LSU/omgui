@@ -8,20 +8,11 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 const MAX_ZRLE: u32 = 64 << 20;
 
 const RAW: i32 = 0;
-const COPY_RECT: i32 = 1;
+pub(super) const COPY_RECT: i32 = 1;
 const ZRLE: i32 = 16;
-const DESKTOP_SIZE: i32 = -223;
+pub(super) const DESKTOP_SIZE: i32 = -223;
 
 pub(crate) const ENCODINGS: [i32; 4] = [COPY_RECT, ZRLE, RAW, DESKTOP_SIZE];
-
-pub(crate) type Reader<'a> = dyn AsyncRead + Unpin + Send + 'a;
-
-#[derive(Debug, PartialEq)]
-pub(crate) enum Update<'a> {
-    Blit(&'a [u8]),
-    Copy { x: u32, y: u32 },
-    Resize,
-}
 
 pub(crate) struct Decoders {
     inflate: Decompress,
@@ -35,12 +26,10 @@ impl Decoders {
         Self { inflate: Decompress::new(true), zbuf: Vec::new(), zout: Vec::new(), scratch: Vec::new() }
     }
 
-    pub async fn decode(&mut self, encoding: i32, r: Rect, rd: &mut Reader<'_>) -> Result<Update<'_>> {
+    pub async fn pixels(&mut self, encoding: i32, r: Rect, rd: &mut (impl AsyncRead + Unpin)) -> Result<&[u8]> {
         let width = r.width as usize;
         let bytes = || width * r.height as usize * BPP;
         match encoding {
-            COPY_RECT => return Ok(Update::Copy { x: u32::from(rd.read_u16().await?), y: u32::from(rd.read_u16().await?) }),
-            DESKTOP_SIZE => return Ok(Update::Resize),
             RAW => {
                 self.scratch.resize(bytes(), 0);
                 rd.read_exact(&mut self.scratch).await?;
@@ -61,24 +50,8 @@ impl Decoders {
             }
             other => return Err(protocol(format!("unrequested encoding {other}"))),
         }
-        Ok(Update::Blit(&self.scratch))
+        Ok(&self.scratch)
     }
-}
-
-pub(crate) async fn read_rect<R: AsyncRead + Unpin + ?Sized>(rd: &mut R) -> Result<Rect> {
-    let mut f = [0u32; 4];
-    for v in &mut f {
-        *v = u32::from(rd.read_u16().await?);
-    }
-    Ok(Rect { x: f[0], y: f[1], width: f[2], height: f[3] })
-}
-
-pub(crate) async fn skip<R: AsyncRead + Unpin + ?Sized>(rd: &mut R, len: u64) -> Result<()> {
-    let copied = tokio::io::copy(&mut rd.take(len), &mut tokio::io::sink()).await?;
-    if copied < len {
-        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-    }
-    Ok(())
 }
 
 fn inflate(z: &mut Decompress, input: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -118,14 +91,8 @@ impl<'a> TileData<'a> {
     }
 
     fn run(&mut self) -> Result<usize> {
-        let mut len = 1;
-        loop {
-            let b = self.u8()?;
-            len += usize::from(b);
-            if b != 255 {
-                return Ok(len);
-            }
-        }
+        let full = self.0.iter().position(|&b| b != 255).ok_or_else(|| protocol("ZRLE data ends inside a tile"))?;
+        Ok(1 + full * 255 + usize::from(self.take(full + 1)?[full]))
     }
 }
 

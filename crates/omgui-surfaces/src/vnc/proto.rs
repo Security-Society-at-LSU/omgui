@@ -1,5 +1,7 @@
 use crate::protocol;
 use crate::vnc::decode::ENCODINGS;
+use bytes::Buf;
+use omgui_base_api::surface::Rect;
 use omgui_util_api::error::{Errc, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -21,9 +23,7 @@ pub(crate) struct ServerInit {
 }
 
 pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, endpoint: &str, password: Option<String>) -> Result<ServerInit> {
-    let mut banner = [0u8; 12];
-    stream.read_exact(&mut banner).await?;
-    let version = parse_version(&banner)?;
+    let version = parse_version(&read(stream).await?)?;
     stream.write_all(format!("RFB 003.{version:03}\n").as_bytes()).await?;
 
     let refused = |reason: String| omgui_util_api::error::err(Errc::Rejected, format!("the server refused the connection: {reason}"));
@@ -49,8 +49,7 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
         SEC_NONE if version == 8 => security_result(stream, version).await?,
         SEC_NONE => {}
         SEC_VNC_AUTH => {
-            let mut challenge = [0u8; 16];
-            stream.read_exact(&mut challenge).await?;
+            let challenge = read(stream).await?;
             let no_password = || omgui_util_api::error::err(Errc::Auth, format!("no password available for endpoint {endpoint}"));
             let password = password.ok_or_else(no_password)?;
             let response = vnc_response(password.as_bytes(), &challenge);
@@ -64,8 +63,7 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
     stream.write_all(&[1]).await?;
     let width = stream.read_u16().await?;
     let height = stream.read_u16().await?;
-    let mut server_format = [0u8; 16];
-    stream.read_exact(&mut server_format).await?;
+    read::<16>(stream).await?;
     let name = read_string(stream).await?;
 
     let mut setup = Vec::with_capacity(64);
@@ -75,6 +73,40 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
     update_request(&mut setup, false, width, height);
     stream.write_all(&setup).await?;
     Ok(ServerInit { width, height, name })
+}
+
+async fn read<const N: usize>(stream: &mut (impl AsyncRead + Unpin)) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    stream.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub(super) async fn next_update(rd: &mut (impl AsyncRead + Unpin)) -> Result<u16> {
+    loop {
+        match rd.read_u8().await? {
+            0 => {
+                let [_, hi, lo] = read::<3>(rd).await?;
+                return Ok(u16::from_be_bytes([hi, lo]));
+            }
+            kind @ (1 | 3) => {
+                read::<3>(rd).await?;
+                let len = if kind == 1 { u64::from(rd.read_u16().await?) * 6 } else { u64::from(rd.read_u32().await?) };
+                if tokio::io::copy(&mut (&mut *rd).take(len), &mut tokio::io::sink()).await? != len {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+            }
+            2 => {}
+            other => return Err(protocol(format!("unknown server message type {other}"))),
+        }
+    }
+}
+
+pub(super) async fn rectangle(rd: &mut (impl AsyncRead + Unpin)) -> Result<(Rect, i32)> {
+    let header = read::<12>(rd).await?;
+    let mut bytes = header.as_slice();
+    let mut field = || u32::from(bytes.get_u16());
+    let rect = Rect { x: field(), y: field(), width: field(), height: field() };
+    Ok((rect, bytes.get_i32()))
 }
 
 fn parse_version(banner: &[u8; 12]) -> Result<u32> {

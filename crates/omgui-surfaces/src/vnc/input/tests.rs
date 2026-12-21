@@ -1,4 +1,5 @@
 use super::*;
+use keysym::{CONTROL_L, SHIFT_L};
 
 fn ptr(mask: u8, x: u16, y: u16) -> Vec<u8> {
     [5, mask].into_iter().chain(x.to_be_bytes()).chain(y.to_be_bytes()).collect()

@@ -1,4 +1,4 @@
-use crate::vnc::keysym::{self, ALT_L, CONTROL_L, SHIFT_L, SUPER_L};
+use crate::vnc::keysym::{self, MODIFIERS};
 use omgui_util_api::error::{Errc, Result, fail};
 use omgui_base_api::surface::{Input, Modifiers, MouseButton};
 
@@ -10,7 +10,7 @@ const WHEEL_RIGHT: u8 = 1 << 6;
 #[derive(Debug, Default)]
 pub(crate) struct InputState {
     buttons: u8,
-    held: Modifiers,
+    held: [bool; MODIFIERS.len()],
     scroll_x: f32,
     scroll_y: f32,
 }
@@ -21,13 +21,21 @@ fn key_event(buf: &mut Vec<u8>, down: bool, sym: u32) {
 
 impl InputState {
     pub fn encode(&mut self, input: &Input, width: u32, height: u32, scroll_step: f32, buf: &mut Vec<u8>) -> Result<()> {
-        let wanted = match input {
-            Input::MouseButton { modifiers, .. } | Input::Scroll { modifiers, .. } => Some(modifiers),
-            Input::Key { key, modifiers, .. } if !keysym::is_modifier(key) => Some(modifiers),
-            _ => None,
+        let Modifiers { shift, ctrl, alt, meta } = match input {
+            Input::MouseButton { modifiers, .. } | Input::Scroll { modifiers, .. } => *modifiers,
+            Input::Key { key, modifiers, pressed, .. } => {
+                if let Some(i) = MODIFIERS.iter().position(|(name, _, _)| *name == key) {
+                    self.held[i] = *pressed;
+                    Modifiers::default()
+                } else {
+                    *modifiers
+                }
+            }
+            _ => Modifiers::default(),
         };
-        let extra = wanted.map_or([None; 4], |m| self.extra(m));
-        for &sym in extra.iter().flatten() {
+        let extra = [shift, ctrl, alt, meta].into_iter().zip(self.held).zip(MODIFIERS.iter())
+            .filter_map(|((wanted, held), &(_, sym, _))| (wanted && !held).then_some(sym));
+        for sym in extra.clone() {
             key_event(buf, true, sym);
         }
         let pointer = |mask, x, y| {
@@ -65,14 +73,6 @@ impl InputState {
             Input::Key { key, code, pressed, .. } => {
                 let no_key = || omgui_util_api::error::err(Errc::Unsupported, format!("no X11 keysym for key {key:?}"));
                 let sym = keysym::keysym(key, code).ok_or_else(no_key)?;
-                let held = &mut self.held;
-                match key.as_str() {
-                    "Shift" => held.shift = *pressed,
-                    "Control" => held.ctrl = *pressed,
-                    "Alt" => held.alt = *pressed,
-                    "Meta" => held.meta = *pressed,
-                    _ => {}
-                }
                 key_event(buf, *pressed, sym);
             }
             Input::Text { text } => {
@@ -88,20 +88,10 @@ impl InputState {
             }
             Input::Resize { .. } => {}
         }
-        for &sym in extra.iter().rev().flatten() {
+        for sym in extra.rev() {
             key_event(buf, false, sym);
         }
         Ok(())
-    }
-
-    fn extra(&self, wanted: &Modifiers) -> [Option<u32>; 4] {
-        let held = &self.held;
-        [
-            (wanted.shift && !held.shift).then_some(SHIFT_L),
-            (wanted.ctrl && !held.ctrl).then_some(CONTROL_L),
-            (wanted.alt && !held.alt).then_some(ALT_L),
-            (wanted.meta && !held.meta).then_some(SUPER_L),
-        ]
     }
 }
 
