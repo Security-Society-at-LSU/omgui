@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import type {DetailedJamRun, JamApi, JamRun, JamSnapshot} from '../shared/api';
-import {JamSession} from './jamSession';
+import {createJamSessions} from './jamSession';
 
 type Deferred<T> = {promise: Promise<T>; resolve: (value: T) => void; reject: (cause: Error) => void};
 
@@ -15,12 +15,12 @@ function deferred<T>(): Deferred<T> {
 
 function setup(jamAction: JamApi['jamAction'] = async () => {}) {
   const reads: (Deferred<JamSnapshot | null> & {args: Parameters<JamApi['jamSnapshot']>})[] = [];
-  const store = new JamSession('lead', {jamAction, jamSnapshot(...args) {
+  const sessionFor = createJamSessions<JamSnapshot>({jamAction, jamSnapshot(...args) {
     const response = deferred<JamSnapshot | null>();
     reads.push({...response, args});
     return response.promise;
   }});
-  return {store, reads};
+  return {store: sessionFor('lead'), sessionFor, reads};
 }
 
 function snapshot(revision: string, runs: JamRun[] = []): JamSnapshot {
@@ -52,6 +52,75 @@ test('subscribers share a poll through resubscription and preserve the no-board 
   assert.deepEqual(reads[3].args, ['lead', '', null, 25_000]);
   fourth();
   reads[3].resolve(null);
+});
+
+test('duplicate tiles select runs independently, share matching polls and rejoin live', async () => {
+  const {store, sessionFor, reads} = setup();
+  const other = sessionFor('lead');
+  const first = store.subscribe(() => {});
+  const second = other.subscribe(() => {});
+  assert.equal(reads.length, 1);
+  const board = snapshot('lead:1');
+  reads[0].resolve(board);
+  await nextTurn();
+
+  const change = store.setDetail('archive');
+  assert.equal(store.read().snapshot, board);
+  assert.equal(other.read().detail, null);
+  assert.deepEqual(reads[2].args, ['lead', null, 'archive', 0]);
+  const archived = snapshot(board.revision);
+  reads[2].resolve(archived);
+  await change;
+  assert.equal(store.read().snapshot, archived);
+  assert.equal(other.read().snapshot, board);
+  assert.deepEqual(reads[3].args, ['lead', board.revision, 'archive', 25_000]);
+
+  const action = other.act({kind: 'pause', run: 'live'});
+  await nextTurn();
+  assert.deepEqual(reads.slice(4).map(r => r.args), [
+    ['lead', null, null, 0],
+    ['lead', null, 'archive', 0],
+  ]);
+  const paused = snapshot('lead:2');
+  reads[4].resolve(paused);
+  reads[5].resolve(snapshot(paused.revision));
+  await action;
+  assert.equal(other.read().snapshot, paused);
+  assert.equal(store.read().detail, 'archive');
+  assert.equal(store.read().snapshot?.revision, paused.revision);
+
+  await store.setDetail(null);
+  assert.equal(store.read().snapshot, paused);
+  assert.equal(store.read().detail, null);
+  assert.equal(reads.length, 6);
+  reads[3].resolve(archived);
+  reads[1].resolve(board);
+  await nextTurn();
+  assert.equal(store.read().snapshot, paused);
+  assert.equal(other.read().snapshot, paused);
+  assert.deepEqual(reads.slice(6).map(r => r.args), [['lead', paused.revision, null, 25_000]]);
+  first();
+  second();
+  reads[6].resolve(null);
+});
+
+test('browsing history in one tile keeps only one long poll outstanding', async () => {
+  const {store, reads} = setup();
+  const close = store.subscribe(() => {});
+  for (const run of ['first', 'second', 'third']) {
+    const selecting = store.setDetail(run);
+    const latest = reads.at(-1)!;
+    assert.deepEqual(latest.args, ['lead', null, run, 0]);
+    latest.resolve(snapshot(run));
+    await selecting;
+  }
+  assert.equal(reads.length, 4);
+  reads[0].resolve(snapshot('stale'));
+  await nextTurn();
+  assert.equal(store.read().snapshot?.revision, 'third');
+  assert.deepEqual(reads[4].args, ['lead', 'third', 'third', 25_000]);
+  close();
+  reads[4].resolve(null);
 });
 
 test('selecting a different run replaces its detail even when the board revision is unchanged', async () => {

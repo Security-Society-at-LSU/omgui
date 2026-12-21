@@ -83,8 +83,7 @@ function SessionJam({sessionId, page, setPage}: {sessionId: string; page: string
   function showStartedRun() {
     setPage('graph');
     setVisitedBoth(true);
-    if (detail === null) void refresh();
-    else void setDetail(null);
+    void setDetail(null, {refresh: true});
   }
 
   return <>
