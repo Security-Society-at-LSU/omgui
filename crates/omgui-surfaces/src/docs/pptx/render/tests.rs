@@ -1,7 +1,7 @@
 use super::*;
 use crate::docs::PageSize;
 
-fn rect_shape(id: u32, xfrm: Xfrm, fill: Color, text: Option<TextBody>) -> Element {
+pub(super) fn shape(id: u32, xfrm: Xfrm, fill: Fill, text: Option<TextBody>) -> Element {
     Element {
         id,
         name: format!("Shape {id}"),
@@ -12,7 +12,7 @@ fn rect_shape(id: u32, xfrm: Xfrm, fill: Color, text: Option<TextBody>) -> Eleme
         link: None,
         kind: ElementKind::Shape(ShapeElement {
             geometry: Geometry::Preset { name: "rect".into(), adjust: Vec::new() },
-            fill: Fill::Solid(fill),
+            fill,
             line: None,
             shadow: None,
             text,
@@ -21,22 +21,22 @@ fn rect_shape(id: u32, xfrm: Xfrm, fill: Color, text: Option<TextBody>) -> Eleme
     }
 }
 
-fn deck(elements: Vec<Element>) -> (Presentation, SlideModel) {
+pub(super) fn deck(elements: Vec<Element>) -> (Presentation, SlideModel) {
     let slide = SlideModel { elements, ..SlideModel::default() };
     (Presentation { size: PageSize { width: 200.0, height: 100.0 }, slides: Vec::new(), sections: Vec::new(), media: HashMap::new() }, slide)
 }
 
-fn xf(x: f32, y: f32, w: f32, h: f32) -> Xfrm {
+pub(super) fn xf(x: f32, y: f32, w: f32, h: f32) -> Xfrm {
     Xfrm { x, y, width: w, height: h, ..Xfrm::default() }
 }
 
-const RED: Color = Color([255, 0, 0, 255]);
+pub(super) const RED: Color = Color([255, 0, 0, 255]);
 
 #[test]
 fn shape_states_groups_and_gradients_apply() {
     let fonts = Fonts::none();
     let opts = RenderOpts::default();
-    let (pres, slide) = deck(vec![rect_shape(1, xf(10.0, 10.0, 20.0, 20.0), RED, None)]);
+    let (pres, slide) = deck(vec![shape(1, xf(10.0, 10.0, 20.0, 20.0), Fill::Solid(RED), None)]);
     let none = |_: u32, _: usize| None;
     let base = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &none).unwrap();
     assert_eq!(base.pixel(20, 20), Some([255, 0, 0, 255]));
@@ -50,8 +50,8 @@ fn shape_states_groups_and_gradients_apply() {
     let reveal = Some(Reveal { progress: 0.5, from: (-1.0, 0.0) });
     let wiped = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState { reveal, ..ShapeState::default() }, &none).unwrap();
     assert_eq!((wiped.pixel(12, 20), wiped.pixel(27, 20)), (Some([255, 0, 0, 255]), Some([255, 255, 255, 255])));
-    let child = rect_shape(2, xf(0.0, 0.0, 20.0, 20.0), RED, None);
-    let group = Element { id: 3, kind: ElementKind::Group(vec![child]), xfrm: Xfrm { flip_h: true, ..xf(0.0, 0.0, 100.0, 20.0) }, ..rect_shape(3, xf(0.0, 0.0, 0.0, 0.0), RED, None) };
+    let child = shape(2, xf(0.0, 0.0, 20.0, 20.0), Fill::Solid(RED), None);
+    let group = Element { id: 3, kind: ElementKind::Group(vec![child]), xfrm: Xfrm { flip_h: true, ..xf(0.0, 0.0, 100.0, 20.0) }, ..shape(3, xf(0.0, 0.0, 0.0, 0.0), Fill::Solid(RED), None) };
     let (pres, slide) = deck(vec![group]);
     let state = |id: u32| if id == 3 { ShapeState { offset: (0.0, 50.0), ..ShapeState::default() } } else { ShapeState::default() };
     let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &state, &none).unwrap();
@@ -60,11 +60,7 @@ fn shape_states_groups_and_gradients_apply() {
     let (x, y) = map(&g, 0.0, 0.0);
     assert!((x - 100.0).abs() < 1e-3 && (y - 20.0).abs() < 1e-3);
     let grad = Gradient { stops: vec![(0.0, Color([0, 0, 0, 255])), (1.0, Color([255, 255, 255, 255]))], kind: GradientKind::Linear { angle: 90.0, scaled: false }, rotate_with_shape: true };
-    let mut e = rect_shape(1, xf(0.0, 0.0, 200.0, 100.0), RED, None);
-    if let ElementKind::Shape(s) = &mut e.kind {
-        s.fill = Fill::Gradient(grad);
-    }
-    let (pres, slide) = deck(vec![e]);
+    let (pres, slide) = deck(vec![shape(1, xf(0.0, 0.0, 200.0, 100.0), Fill::Gradient(grad), None)]);
     let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &none).unwrap();
     let (top, bottom, left, right) = (page.pixel(100, 2).unwrap()[0], page.pixel(100, 97).unwrap()[0], page.pixel(2, 50).unwrap()[0], page.pixel(197, 50).unwrap()[0]);
     assert!(top < 20 && bottom > 235 && left.abs_diff(right) < 3, "{top} {bottom} {left} {right}");
@@ -75,7 +71,7 @@ fn text_boxes_follow_layout_and_paragraph_states() {
     let fonts = Fonts::none();
     let mut body = text_layout::tests_support::body(&["one", "two"]);
     body.body.insets = (10.0, 5.0, 10.0, 5.0);
-    let (pres, slide) = deck(vec![rect_shape(7, xf(20.0, 10.0, 160.0, 80.0), Color([255, 255, 255, 255]), Some(body))]);
+    let (pres, slide) = deck(vec![shape(7, xf(20.0, 10.0, 160.0, 80.0), Fill::Solid(Color([255, 255, 255, 255])), Some(body))]);
     let boxes = text_boxes(&pres, &slide, &fonts);
     assert_eq!(boxes.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
     assert!((boxes[0].x - 30.0).abs() < 0.01 && (boxes[0].y - 15.0).abs() < 0.01 && (boxes[0].width - 36.0).abs() < 0.01);
@@ -85,4 +81,9 @@ fn text_boxes_follow_layout_and_paragraph_states() {
     let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &para).unwrap();
     let ink = |y0: u32, y1: u32| (y0..y1).any(|y| (30..70).any(|x| page.pixel(x, y).is_some_and(|p| p[0] < 128)));
     assert!(ink(15, 35) && !ink(36, 55));
+
+    let shifted = |_: u32, i: usize| (i == 1).then(|| ShapeState { offset: (50.0, 0.0), ..ShapeState::default() });
+    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &shifted).unwrap();
+    let ink = |x: u32, y: u32| (x..x + 36).any(|i| (y..y + 19).any(|j| page.pixel(i, j).is_some_and(|p| p[0] < 128)));
+    assert!(ink(30, 15) && !ink(80, 15) && !ink(30, 36) && ink(80, 36));
 }

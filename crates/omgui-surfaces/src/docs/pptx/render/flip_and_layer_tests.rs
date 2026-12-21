@@ -1,41 +1,15 @@
 use super::*;
-use crate::docs::PageSize;
+use super::tests::{RED, deck, shape, xf};
 
 const BLACK: Color = Color([0, 0, 0, 255]);
-const RED: Color = Color([255, 0, 0, 255]);
 const WHITE: Color = Color([255, 255, 255, 255]);
-
-fn xf(x: f32, y: f32, w: f32, h: f32) -> Xfrm {
-    Xfrm { x, y, width: w, height: h, ..Xfrm::default() }
-}
-
-fn shape(id: u32, xfrm: Xfrm, fill: Fill, text: Option<TextBody>) -> Element {
-    Element {
-        id,
-        name: format!("Shape {id}"),
-        origin: Origin::Slide,
-        hidden: false,
-        xfrm,
-        placeholder: None,
-        link: None,
-        kind: ElementKind::Shape(ShapeElement {
-            geometry: Geometry::Preset { name: "rect".into(), adjust: Vec::new() },
-            fill,
-            line: None,
-            shadow: None,
-            text,
-            connector: false,
-        }),
-    }
-}
 
 fn group(id: u32, xfrm: Xfrm, children: Vec<Element>) -> Element {
     Element { kind: ElementKind::Group(children), ..shape(id, xfrm, Fill::None, None) }
 }
 
 fn render(elements: Vec<Element>, state: &dyn Fn(u32) -> ShapeState) -> Rgba {
-    let slide = SlideModel { elements, ..SlideModel::default() };
-    let pres = Presentation { size: PageSize { width: 200.0, height: 100.0 }, slides: Vec::new(), sections: Vec::new(), media: HashMap::new() };
+    let (pres, slide) = deck(elements);
     render_slide(&pres, &slide, 1.0, &Fonts::none(), &RenderOpts::default(), state, &|_, _| None).unwrap()
 }
 
@@ -70,8 +44,7 @@ fn text_in_flipped_groups_is_not_mirrored() {
     let double = group(1, Xfrm { flip_h: true, ..xf(0.0, 0.0, 200.0, 100.0) }, vec![shape(2, Xfrm { flip_h: true, ..xf(0.0, 0.0, 100.0, 40.0) }, Fill::None, Some(two_tone()))]);
     let page = render(vec![double], &identity);
     assert!(ink_x(&page, 0, 40, black) < ink_x(&page, 0, 40, red));
-    let slide = SlideModel { elements: vec![group(1, Xfrm { flip_h: true, ..xf(0.0, 0.0, 200.0, 100.0) }, vec![shape(2, xf(0.0, 0.0, 100.0, 40.0), Fill::None, Some(two_tone()))])], ..SlideModel::default() };
-    let pres = Presentation { size: PageSize { width: 200.0, height: 100.0 }, slides: Vec::new(), sections: Vec::new(), media: HashMap::new() };
+    let (pres, slide) = deck(vec![group(1, Xfrm { flip_h: true, ..xf(0.0, 0.0, 200.0, 100.0) }, vec![shape(2, xf(0.0, 0.0, 100.0, 40.0), Fill::None, Some(two_tone()))])]);
     let boxes = text_boxes(&pres, &slide, &Fonts::none());
     assert_eq!(boxes.len(), 1);
     assert!((boxes[0].x - 100.0).abs() < 0.01 && (boxes[0].width - 48.0).abs() < 0.01, "{:?}", (boxes[0].x, boxes[0].width));
@@ -98,7 +71,7 @@ fn unrotated_gradients_stay_upright_under_flips_and_group_rotation() {
 
 #[test]
 fn translucency_and_reveal_layers_cover_only_the_element() {
-    let pres = Presentation { size: PageSize { width: 200.0, height: 100.0 }, slides: Vec::new(), sections: Vec::new(), media: HashMap::new() };
+    let (pres, _) = deck(Vec::new());
     let fonts = Fonts::none();
     let ctx = Ctx { pres: &pres, fonts: &fonts, scale: 2.0, state: &|_| ShapeState::default(), para_state: &|_, _| None };
     let small = shape(1, xf(10.0, 10.0, 20.0, 20.0), Fill::Solid(RED), None);

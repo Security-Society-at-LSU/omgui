@@ -253,10 +253,41 @@ fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
     }
 }
 
-fn text_ink(lines: &[&TextLine]) -> Option<(f32, f32, f32, f32)> {
-    let (l, t, w, h) = lines_bounds(lines)?;
-    let pad = lines.iter().flat_map(|l| &l.segs).map(|s| s.size).fold(0.0f32, f32::max) / 2.0;
-    Some((l - pad, t - pad, w + 2.0 * pad, h + 2.0 * pad))
+type TextRect = (f32, f32, f32, f32);
+
+fn text_bounds(lines: &[TextLine]) -> Option<(TextRect, TextRect)> {
+    let first = lines.first()?;
+    let (mut l, mut t, mut r, mut b) = (f32::MAX, first.top, f32::MIN, first.top);
+    let mut max_size = 0.0f32;
+    for line in lines {
+        let mut left = line.x;
+        for seg in &line.segs {
+            left = left.min(seg.x);
+            max_size = max_size.max(seg.size);
+        }
+        (l, r) = (l.min(left), r.max(line.x + line.width));
+        (t, b) = (t.min(line.top), b.max(line.top + line.height));
+    }
+    let (w, h, pad) = ((r - l).max(0.0), b - t, max_size / 2.0);
+    Some(((l, t, w, h), (l - pad, t - pad, w + 2.0 * pad, h + 2.0 * pad)))
+}
+
+fn text_bounds_on_slide(layout: TextLayout, text_ts: Transform) -> Option<Rect> {
+    let (_, ink) = text_bounds(&layout.lines)?;
+    device_rect(&text_ts.pre_concat(layout.to_local), ink, 2.0)
+}
+
+fn placement(ctx: &Ctx, e: &Element, parent: Transform) -> Option<(ShapeState, Xfrm, Transform)> {
+    if e.hidden {
+        return None;
+    }
+    let st = (ctx.state)(e.id);
+    if !st.visible || st.opacity <= 0.0 {
+        return None;
+    }
+    let xf = element_box(e, ctx.pres.size);
+    let ts = if is_identity(&st) { parent } else { parent.pre_concat(state_transform(&st, &xf)) };
+    Some((st, xf, ts))
 }
 
 fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Option<Rect> {
@@ -266,7 +297,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
     let line_pad = |line: Option<&Line>| line.map_or(0.0, |l| 4.0 * l.width.max(1.0) * dev);
     let shadow_pad = |s: Option<&Shadow>| s.map_or(0.0, |s| s.blur * dev + s.distance * ctx.scale);
     let outline_bounds = |geometry: &Geometry, pad: f32| {
-        outline(geometry, w, h).paths.iter().filter_map(|sp| sp.path.clone().transform(ts)).fold(None, |acc, p| {
+        outline(geometry, w, h).paths.into_iter().filter_map(|sp| sp.path.transform(ts)).fold(None, |acc, p| {
             let b = p.bounds();
             union(acc, Rect::from_ltrb(b.left() - pad, b.top() - pad, b.right() + pad, b.bottom() + pad))
         })
@@ -275,13 +306,8 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
     match &e.kind {
         ElementKind::Group(children) => {
             let group_ts = slide_ts.pre_concat(group_transform(xf));
-            for c in children.iter().filter(|c| !c.hidden) {
-                let st = (ctx.state)(c.id);
-                if !st.visible || st.opacity <= 0.0 {
-                    continue;
-                }
-                let cxf = element_box(c, ctx.pres.size);
-                let cts = if is_identity(&st) { group_ts } else { group_ts.pre_concat(state_transform(&st, &cxf)) };
+            for c in children {
+                let Some((_, cxf, cts)) = placement(ctx, c, group_ts) else { continue };
                 bounds = union(bounds, element_bounds(ctx, c, &cxf, cts));
             }
         }
@@ -290,10 +316,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
             if let Some(text) = &shape.text {
                 let (text_ts, mirrored) = text_space(slide_ts, xf);
                 let layout = text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts);
-                let lines: Vec<&TextLine> = layout.lines.iter().collect();
-                if let Some(r) = text_ink(&lines) {
-                    bounds = union(bounds, device_rect(&text_ts.pre_concat(layout.to_local), r, 2.0));
-                }
+                bounds = union(bounds, text_bounds_on_slide(layout, text_ts));
             }
         }
         ElementKind::Picture(pic) => {
@@ -301,14 +324,11 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
         }
         ElementKind::Table(table) => {
             let (text_ts, mirrored) = text_space(slide_ts, xf);
-            for (ri, ci, (x, y, cw, ch)) in table_cells(table, ctx.fonts) {
-                let pad = table.rows[ri].cells[ci].borders.iter().flatten().map(|l| line_pad(Some(l))).fold(0.0, f32::max) + 2.0;
-                bounds = union(bounds, device_rect(&ts, (x, y, cw, ch), pad));
-                let layout = text_layout::layout(&table.rows[ri].cells[ci].text, cell_text_rect((x, y, cw, ch), mirrored.then_some(w)), ctx.fonts);
-                let lines: Vec<&TextLine> = layout.lines.iter().collect();
-                if let Some(r) = text_ink(&lines) {
-                    bounds = union(bounds, device_rect(&text_ts.pre_concat(layout.to_local), r, 2.0));
-                }
+            for (cell, rect) in table_cells(table, ctx.fonts) {
+                let pad = cell.borders.iter().flatten().map(|l| line_pad(Some(l))).fold(0.0, f32::max) + 2.0;
+                bounds = union(bounds, device_rect(&ts, rect, pad));
+                let layout = text_layout::layout(&cell.text, cell_text_rect(rect, mirrored.then_some(w)), ctx.fonts);
+                bounds = union(bounds, text_bounds_on_slide(layout, text_ts));
             }
         }
         ElementKind::Chart(_) => {}
@@ -318,15 +338,7 @@ fn element_bounds(ctx: &Ctx, e: &Element, xf: &Xfrm, slide_ts: Transform) -> Opt
 
 fn draw_elements(ctx: &Ctx, px: &mut PixmapMut, elements: &[Element], parent: Transform) {
     for e in elements {
-        if e.hidden {
-            continue;
-        }
-        let st = (ctx.state)(e.id);
-        if !st.visible || st.opacity <= 0.0 {
-            continue;
-        }
-        let xf = element_box(e, ctx.pres.size);
-        let slide_ts = if is_identity(&st) { parent } else { parent.pre_concat(state_transform(&st, &xf)) };
+        let Some((st, xf, slide_ts)) = placement(ctx, e, parent) else { continue };
         let alpha = st.opacity.clamp(0.0, 1.0);
         let translucent = alpha < 0.999 && !matches!(e.kind, ElementKind::Picture(_));
         if translucent || st.reveal.is_some() {
@@ -343,45 +355,38 @@ fn draw_elements(ctx: &Ctx, px: &mut PixmapMut, elements: &[Element], parent: Tr
     }
 }
 
-fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32) {
-    if let ElementKind::Group(children) = &e.kind {
-        draw_elements(ctx, px, children, slide_ts.pre_concat(group_transform(xf)));
-        return;
-    }
-    let own_text = |i: usize| (ctx.para_state)(e.id, i).is_none();
-    draw_leaf(ctx, px, e, xf, slide_ts, alpha, &own_text);
-}
-
 fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, parent: Transform) {
     let ElementKind::Shape(shape) = &e.kind else { return };
     let Some(text) = &shape.text else { return };
-    let states: Vec<(usize, ShapeState)> =
-        (0..text.paragraphs.len()).filter_map(|i| (ctx.para_state)(e.id, i).map(|s| (i, s))).collect();
-    if states.is_empty() {
-        return;
-    }
-    let (_, mirrored) = text_space(parent, xf);
-    let layout = text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts);
-    for (para, st) in states {
+    let mut layout = None;
+    for para in 0..text.paragraphs.len() {
+        let Some(st) = (ctx.para_state)(e.id, para) else { continue };
         if !st.visible || st.opacity <= 0.0 {
             continue;
         }
+        let layout = layout.get_or_insert_with(|| {
+            let (_, mirrored) = text_space(parent, xf);
+            text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts)
+        });
         let slide_ts = if is_identity(&st) { parent } else { parent.pre_concat(state_transform(&st, xf)) };
         let layout_ts = text_space(slide_ts, xf).0.pre_concat(layout.to_local);
-        let lines: Vec<&TextLine> = layout.lines.iter().filter(|l| l.para == para).collect();
+        // The layout emits each paragraph's lines together, in document order.
+        let start = layout.lines.partition_point(|l| l.para < para);
+        let lines = &layout.lines[start..];
+        let lines = &lines[..lines.partition_point(|l| l.para == para)];
         let alpha = st.opacity.clamp(0.0, 1.0);
         match &st.reveal {
             Some(reveal) => {
-                let Some(rect) = lines_bounds(&lines) else { continue };
-                let bounds = text_ink(&lines).and_then(|r| device_rect(&layout_ts, r, 2.0));
+                let Some((rect, ink)) = text_bounds(lines) else { continue };
+                let bounds = device_rect(&layout_ts, ink, 2.0);
                 draw_layered(px, bounds, alpha, Some(Clip { rect, reveal, ts: layout_ts }), |layer, shift| {
-                    for line in &lines {
+                    for line in lines {
                         draw_text_line(ctx, layer, line, shift.pre_concat(layout_ts), 1.0);
                     }
                 });
             }
             None => {
-                for line in &lines {
+                for line in lines {
                     draw_text_line(ctx, px, line, layout_ts, alpha);
                 }
             }
@@ -389,18 +394,10 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
     }
 }
 
-fn lines_bounds(lines: &[&TextLine]) -> Option<(f32, f32, f32, f32)> {
-    let first = lines.first()?;
-    let (mut l, mut t, mut r, mut b) = (f32::MAX, first.top, f32::MIN, first.top);
-    for line in lines {
-        let left = line.segs.iter().map(|s| s.x).fold(line.x, f32::min);
-        (l, r) = (l.min(left), r.max(line.x + line.width));
-        (t, b) = (t.min(line.top), b.max(line.top + line.height));
+fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32) {
+    if let ElementKind::Group(children) = &e.kind {
+        return draw_elements(ctx, px, children, slide_ts.pre_concat(group_transform(xf)));
     }
-    Some((l, t, (r - l).max(0.0), b - t))
-}
-
-fn draw_leaf(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Transform, alpha: f32, own_text: &dyn Fn(usize) -> bool) {
     let (w, h) = (xf.width, xf.height);
     let ts = slide_ts.pre_concat(own_transform(xf));
     let space = PaintSpace { size: (w, h), ts, alpha };
@@ -413,7 +410,7 @@ fn draw_leaf(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts: Tr
                 let (text_ts, mirrored) = text_space(slide_ts, xf);
                 let layout = text_layout::layout(text, text_rect(shape, text, xf, mirrored), ctx.fonts);
                 let layout_ts = text_ts.pre_concat(layout.to_local);
-                for line in layout.lines.iter().filter(|l| own_text(l.para)) {
+                for line in layout.lines.iter().filter(|l| (ctx.para_state)(e.id, l.para).is_none()) {
                     draw_text_line(ctx, px, line, layout_ts, alpha);
                 }
             }
@@ -1086,60 +1083,49 @@ fn draw_error(ctx: &Ctx, pixmap: &mut Pixmap, opts: &RenderOpts, error: &str) {
     }
 }
 
-type CellBox = (usize, usize, (f32, f32, f32, f32));
-
-fn table_cells(table: &Table, fonts: &Fonts) -> Vec<CellBox> {
+fn table_cells<'a>(table: &'a Table, fonts: &Fonts) -> Vec<(&'a TableCell, TextRect)> {
     let mut col_x = vec![0.0f32];
     for w in &table.columns {
         col_x.push(col_x.last().copied().unwrap_or(0.0) + w);
     }
     let ncols = table.columns.len();
-    let span_w = |c: usize, span: u32| col_x[(c + span.max(1) as usize).min(ncols)] - col_x[c.min(ncols)];
-    let mut heights: Vec<f32> = table.rows.iter().map(|r| r.height).collect();
-    for (ri, row) in table.rows.iter().enumerate() {
-        for (ci, cell) in row.cells.iter().enumerate() {
-            if cell.h_merge || cell.v_merge || cell.row_span > 1 || ci >= ncols {
-                continue;
-            }
-            let w = span_w(ci, cell.grid_span);
-            let layout = text_layout::layout(&cell.text, (0.0, 0.0, w, f32::MAX / 4.0), fonts);
-            let (_, t, _, b) = cell.text.body.insets;
-            if layout.lines.iter().any(|l| !l.segs.is_empty()) {
-                heights[ri] = heights[ri].max(layout.height + t + b);
-            }
-        }
-    }
     let mut row_y = vec![0.0f32];
-    for h in &heights {
-        row_y.push(row_y.last().copied().unwrap_or(0.0) + h);
-    }
-    let mut out = Vec::new();
+    let mut cells = Vec::new();
     for (ri, row) in table.rows.iter().enumerate() {
-        for (ci, cell) in row.cells.iter().enumerate() {
-            if cell.h_merge || cell.v_merge || ci >= ncols {
+        let mut height = row.height;
+        for (ci, cell) in row.cells.iter().take(ncols).enumerate() {
+            if cell.h_merge || cell.v_merge {
                 continue;
             }
-            let w = span_w(ci, cell.grid_span);
-            let end = (ri + cell.row_span.max(1) as usize).min(table.rows.len());
-            out.push((ri, ci, (col_x[ci], row_y[ri], w, row_y[end] - row_y[ri])));
+            let width = col_x[(ci + cell.grid_span.max(1) as usize).min(ncols)] - col_x[ci];
+            cells.push((ri, cell, col_x[ci], width));
+            if cell.row_span <= 1 {
+                let layout = text_layout::layout(&cell.text, (0.0, 0.0, width, f32::MAX / 4.0), fonts);
+                let (_, t, _, b) = cell.text.body.insets;
+                if layout.lines.iter().any(|l| !l.segs.is_empty()) {
+                    height = height.max(layout.height + t + b);
+                }
+            }
         }
+        row_y.push(row_y[ri] + height);
     }
-    out
+    cells.into_iter().map(|(ri, cell, x, width)| {
+        let end = (ri + cell.row_span.max(1) as usize).min(table.rows.len());
+        (cell, (x, row_y[ri], width, row_y[end] - row_y[ri]))
+    }).collect()
 }
 
 fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, xf: &Xfrm, slide_ts: Transform, alpha: f32) {
     let ts = slide_ts.pre_concat(own_transform(xf));
     let (text_ts, mirrored) = text_space(slide_ts, xf);
     let cells = table_cells(table, ctx.fonts);
-    for &(ri, ci, (x, y, w, h)) in &cells {
-        let cell = &table.rows[ri].cells[ci];
+    for &(cell, (x, y, w, h)) in &cells {
         if let Some(rect) = Rect::from_xywh(0.0, 0.0, w.max(0.01), h.max(0.01)) {
             let space = PaintSpace { size: (w, h), ts: ts.pre_translate(x, y), alpha };
             fill_path(ctx, px, &PathBuilder::from_rect(rect), FillRule::Winding, &cell.fill, space);
         }
     }
-    for &(ri, ci, (x, y, w, h)) in &cells {
-        let cell = &table.rows[ri].cells[ci];
+    for &(cell, (x, y, w, h)) in &cells {
         let edges = [((x, y), (x, y + h)), ((x + w, y), (x + w, y + h)), ((x, y), (x + w, y)), ((x, y + h), (x + w, y + h))];
         for (border, (a, b)) in cell.borders.iter().zip(edges) {
             let Some(line) = border else { continue };
@@ -1151,8 +1137,7 @@ fn draw_table(ctx: &Ctx, px: &mut PixmapMut, table: &Table, xf: &Xfrm, slide_ts:
             }
         }
     }
-    for &(ri, ci, (x, y, w, h)) in &cells {
-        let cell = &table.rows[ri].cells[ci];
+    for &(cell, (x, y, w, h)) in &cells {
         let layout = text_layout::layout(&cell.text, cell_text_rect((x, y, w, h), mirrored.then_some(xf.width)), ctx.fonts);
         let layout_ts = text_ts.pre_concat(layout.to_local);
         for line in &layout.lines {
@@ -1188,8 +1173,8 @@ fn collect_boxes(pres: &Presentation, fonts: &Fonts, elements: &[Element], paren
             }
             ElementKind::Table(table) => {
                 let (text_ts, mirrored) = text_space(parent, &xf);
-                for (ri, ci, (x, y, w, h)) in table_cells(table, fonts) {
-                    let layout = text_layout::layout(&table.rows[ri].cells[ci].text, cell_text_rect((x, y, w, h), mirrored.then_some(xf.width)), fonts);
+                for (cell, rect) in table_cells(table, fonts) {
+                    let layout = text_layout::layout(&cell.text, cell_text_rect(rect, mirrored.then_some(xf.width)), fonts);
                     let ts = text_ts.pre_concat(layout.to_local);
                     out.extend(layout.lines.iter().filter_map(|l| line_box(l, &ts)));
                 }
