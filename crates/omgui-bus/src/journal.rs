@@ -184,7 +184,7 @@ pub struct Patches {
     reader: BufReader<File>,
     offset: u64,
     end: u64,
-    next_seq: u64,
+    next_frame_seq: u64,
     record: (u64, u64),
     queued: VecDeque<Patch>,
     buf: Vec<u8>,
@@ -196,7 +196,7 @@ impl Patches {
         let room = end.saturating_sub(offset);
         if room != 0 { file.seek(SeekFrom::Start(offset)).with_context(|| path.display())?; }
         let reader = BufReader::with_capacity(room.min(64 * 1024) as usize, file);
-        Ok(Self { path: path.to_owned(), reader, offset, end, next_seq, record: (offset, next_seq), queued: VecDeque::new(), buf: Vec::new() })
+        Ok(Self { path: path.to_owned(), reader, offset, end, next_frame_seq: next_seq, record: (offset, next_seq), queued: VecDeque::new(), buf: Vec::new() })
     }
 
     fn corrupt(&self, reason: impl std::fmt::Display) -> Error { corrupt(&self.path, self.offset, reason) }
@@ -242,20 +242,12 @@ impl Patches {
         if let Some(expected) = expected.filter(|seq| *seq != patch.seq) {
             return Err(self.corrupt(format!("expected seq {expected}, found {}", patch.seq)));
         }
-        if patch.seq == 0 || patch.seq.checked_add(queued.len() as u64 + 1).is_none() {
-            return Err(self.corrupt("invalid patch sequence"));
-        }
+        self.next_frame_seq = patch.seq.checked_add(queued.len() as u64 + 1).filter(|_| patch.seq != 0)
+            .ok_or_else(|| self.corrupt("invalid patch sequence"))?;
         self.queued = queued;
         self.record = (self.offset, patch.seq);
         self.offset += RECORD_HEADER + self.buf.len() as u64;
-        self.next_seq = patch.seq + 1;
         Ok(patch)
-    }
-
-    fn finish_frame(&mut self) -> u64 {
-        self.next_seq += self.queued.len() as u64;
-        self.queued.clear();
-        self.next_seq - 1
     }
 
     fn expect(&mut self, target: u64) -> Result<Patch> {
@@ -267,11 +259,8 @@ impl Iterator for Patches {
     type Item = Result<Patch>;
 
     fn next(&mut self) -> Option<Result<Patch>> {
-        if let Some(patch) = self.queued.pop_front() {
-            self.next_seq += 1;
-            return Some(Ok(patch));
-        }
-        let next = self.frame(Some(self.next_seq), false).transpose();
+        if let Some(patch) = self.queued.pop_front() { return Some(Ok(patch)); }
+        let next = self.frame(Some(self.next_frame_seq), false).transpose();
         if matches!(next, Some(Err(_))) { self.end = self.offset; }
         next
     }
@@ -297,7 +286,7 @@ impl Snapshot {
             let mut h = [0u8; SNAP_HEADER];
             if seq.is_none_or(|s| s.parse::<u64>().is_err())
                 || File::open(&path).and_then(|mut f| f.read_exact(&mut h)).is_err()
-                || h[..PREAMBLE] != preamble(SNAP_MAGIC, SNAP_VERSION)
+                || h[..8] != SNAP_MAGIC || le32(&h, 8) != SNAP_VERSION
                 || le32(&h, 48) != crc32fast::hash(&h[..48])
             {
                 continue;
@@ -538,7 +527,7 @@ impl Journal {
             let mut at = src.reader_before(at_seq)?;
             loop {
                 let first = at.expect(at_seq)?;
-                let last = first.seq + at.queued.len() as u64;
+                let last = at.next_frame_seq - 1;
                 if last == at_seq { break (Some(at.record), at.offset, at_seq, VecDeque::new()); }
                 if last > at_seq {
                     let before = first.seq - 1;
@@ -546,7 +535,7 @@ impl Journal {
                     at.queued.push_front(first);
                     break (None, at.record.0, before, at.queued);
                 }
-                at.finish_frame();
+                at.queued.clear();
             }
         };
         let dir = staging_root.or_else(|| src.dir.parent()).unwrap_or(Path::new(".")).join(new_session_id);
@@ -818,7 +807,11 @@ impl Inner {
 
     fn reader_at(&self, seq: u64) -> Result<Patches> {
         let mut reader = self.reader_before(seq)?;
-        while reader.next_seq < seq { reader.expect(seq)?; }
+        while reader.next_frame_seq < seq {
+            let first = reader.expect(seq)?;
+            let skip = seq.min(reader.next_frame_seq) - first.seq - 1;
+            reader.queued.drain(..skip as usize);
+        }
         Ok(reader)
     }
 }
@@ -840,7 +833,7 @@ fn recover_at(dir: &Path, options: JournalOptions, sample: (Header, u32, u64, u6
         let mut probe = Patches::new(&inner.path, s.prev_offset, file_len, s.seq)?;
         if (data_start..file_len).contains(&s.prev_offset)
             && let Ok(Some(_)) = probe.frame(None, false)
-            && probe.offset == s.offset && probe.finish_frame() == s.seq
+            && probe.offset == s.offset && probe.next_frame_seq - 1 == s.seq
         {
             latest = Some((probe.record, s.offset, s.seq));
             inner.snapshots.push(s);
@@ -848,8 +841,9 @@ fn recover_at(dir: &Path, options: JournalOptions, sample: (Header, u32, u64, u6
     }
     if let Some((record, end, seq)) = latest { inner.record_frame(record, end, seq); }
     let mut reader = Patches::new(&inner.path, inner.end, file_len, inner.last_seq + 1)?;
-    while reader.frame(Some(reader.next_seq), true)?.is_some() {
-        inner.record_frame(reader.record, reader.offset, reader.finish_frame());
+    while reader.frame(Some(reader.next_frame_seq), true)?.is_some() {
+        inner.record_frame(reader.record, reader.offset, reader.next_frame_seq - 1);
+        reader.queued.clear();
     }
     Ok((header, file_len, inner))
 }
