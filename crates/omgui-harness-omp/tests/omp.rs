@@ -48,8 +48,6 @@ fn turn(status: &str) -> Vec<Value> {
     vec![json!({"$": "send", "id": "p", "text": "read a.rs"}), json!({"type": "agent_start"}), json!({"type": "prompt_result", "id": "p", "agentInvoked": true, "status": status})]
 }
 
-const RUN_DETAILS: &str = attr::RUN_DETAILS;
-
 fn job<'a>(dom: &'a Dom, id: &str) -> &'a Node {
     dom.iter().find(|n| n.kind == ElementKind::Job && n.str_attr(attr::ID) == Some(id)).expect("job card")
 }
@@ -64,6 +62,10 @@ fn only_usage(dom: &Dom, parent: NodeId) -> &Node {
     let row = rows.next().expect("usage row");
     assert!(rows.next().is_none(), "expected exactly one usage row");
     row
+}
+
+fn agent_lifecycle(status: &str) -> Value {
+    json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": status}})
 }
 
 fn lifecycle(id: &str, status: &str, owner: &[(&str, Value)]) -> Value {
@@ -130,11 +132,10 @@ fn a_cancelled_turn_keeps_running_subagents_and_late_lifecycles_update_the_same_
 
 #[test]
 fn background_subagent_progress_updates_the_original_job() {
-    let lifecycle = |status| json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": status}});
     let mut frames = vec![
         json!({"$": "send", "id": "p1", "text": "go"}),
         json!({"type": "agent_start"}),
-        lifecycle("started"),
+        agent_lifecycle("started"),
         json!({"type": "session_settled"}),
         json!({"type": "subagent_progress", "payload": {"progress": {"id": "sub-a", "currentTool": "grep"}}}),
     ];
@@ -152,7 +153,7 @@ fn background_subagent_progress_updates_the_original_job() {
     assert_eq!(job.str_attr(attr::STATUS), Some("running"));
     assert_eq!(mapper.state(), SessionState::Idle);
 
-    frames.extend([lifecycle("completed"), json!({"type": "session_settled"}), lifecycle("completed")]);
+    frames.extend([agent_lifecycle("completed"), json!({"type": "session_settled"}), agent_lifecycle("completed")]);
     let dom = project(&frames);
     let jobs: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Job).collect();
     assert_eq!(jobs.len(), 1);
@@ -164,21 +165,20 @@ fn background_subagent_progress_updates_the_original_job() {
 
 #[test]
 fn subagent_progress_records_model_tokens_and_context_once_per_change() {
-    let lifecycle = |status| json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": status}});
     let progress = |tokens: i64, ctx: i64| json!({"type": "subagent_progress", "payload": {"index": 0, "progress": {"id": "sub-a", "resolvedModel": "anthropic/claude-sonnet-4-5:high", "tokens": tokens, "contextTokens": ctx, "contextWindow": 200000, "cost": 0.042, "durationMs": 1500}}});
     let snapshot = |dom: &Dom| {
         let job = dom.iter().find(|n| n.kind == ElementKind::Job).unwrap();
         let usage = only_usage(dom, job.id);
         (job.str_attr(attr::MODEL).map(str::to_owned), job.int_attr(attr::CONTEXT_TOKENS), job.int_attr(attr::CONTEXT_WINDOW), usage.int_attr(attr::TOTAL_TOKENS), usage.attr(attr::COST).and_then(|c| c.as_float()), usage.int_attr(attr::DURATION_MS))
     };
-    let mut frames = vec![json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}), lifecycle("started"), progress(1200, 900)];
+    let mut frames = vec![json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}), agent_lifecycle("started"), progress(1200, 900)];
     let dom = project(&frames);
     assert_eq!(snapshot(&dom), (Some("anthropic/claude-sonnet-4-5:high".into()), Some(900), Some(200000), Some(1200), Some(0.042), Some(1500)));
     let nodes = dom.iter().count();
     frames.push(progress(1200, 900));
     let dom = project(&frames);
     assert_eq!(dom.iter().count(), nodes, "an identical tick adds nothing");
-    frames.extend([progress(5000, 170000), lifecycle("completed"), json!({"type": "session_settled"}), progress(9999, 1)]);
+    frames.extend([progress(5000, 170000), agent_lifecycle("completed"), json!({"type": "session_settled"}), progress(9999, 1)]);
     let dom = project(&frames);
     assert_eq!(dom.iter().count(), nodes, "later ticks update in place");
     assert_eq!(snapshot(&dom), (Some("anthropic/claude-sonnet-4-5:high".into()), Some(170000), Some(200000), Some(5000), Some(0.042), Some(1500)), "values persist after completion");
@@ -186,14 +186,13 @@ fn subagent_progress_records_model_tokens_and_context_once_per_change() {
 
 #[test]
 fn live_tool_calls_shell_jobs_and_subagents_record_start_and_end_times() {
-    let lines = vec![
+    let dom = project(&[
         json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}),
         json!({"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash", "args": {"command": "sleep 1"}}),
-        json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": "started"}}),
+        agent_lifecycle("started"),
         json!({"type": "tool_execution_end", "toolCallId": "t1", "result": {"content": []}, "isError": false}),
-        json!({"type": "subagent_lifecycle", "payload": {"id": "sub-a", "agent": "builder", "status": "completed"}}),
-    ];
-    let dom = project(&lines);
+        agent_lifecycle("completed"),
+    ]);
     let timed: Vec<_> = dom.iter().filter(|n| matches!(n.kind, ElementKind::Call | ElementKind::Job)).map(|n| (n.kind, n.int_attr(attr::STARTED).zip(n.int_attr(attr::ENDED)).is_some_and(|(s, e)| e >= s))).collect();
     assert_eq!(timed, [(ElementKind::Call, true), (ElementKind::Job, true), (ElementKind::Job, true)]);
 }
@@ -201,13 +200,12 @@ fn live_tool_calls_shell_jobs_and_subagents_record_start_and_end_times() {
 #[test]
 fn a_steered_message_lands_in_the_running_turn() {
     let said = |id: &str, text: &str| json!({"type": "message_start", "messageId": id, "message": {"role": "user", "content": text}});
-    let lines = vec![
+    let dom = project(&[
         json!({"$": "send", "id": "p1", "text": "go"}), json!({"type": "agent_start"}), said("m1", "go"),
         json!({"$": "send", "id": "p2", "text": "steer now"}), said("m2", "steer now"),
         json!({"type": "prompt_result", "id": "p2", "agentInvoked": true, "status": "completed"}),
         json!({"type": "prompt_result", "id": "p1", "agentInvoked": true, "status": "completed"}),
-    ];
-    let dom = project(&lines);
+    ]);
     let turns: Vec<_> = dom.iter().filter(|n| n.kind == ElementKind::Turn).collect();
     assert_eq!(turns.len(), 1);
     let users: Vec<&str> = dom.children_of_kind(turns[0].id, ElementKind::Message).filter(|m| m.str_attr(attr::ROLE) == Some("user")).map(|m| m.text.as_str()).collect();
@@ -314,6 +312,22 @@ fn omp_live_todos_replace_the_list_and_ignore_incomplete_or_non_mutating_frames(
     assert!(sink.with_dom(|dom| dom.children_of_kind(root, ElementKind::Todo).next().is_none()));
 }
 
+#[track_caller]
+fn import_native(path: &Path) -> MemorySink {
+    let sink = MemorySink::new();
+    OmpNative::import(path, &sink).unwrap();
+    sink
+}
+
+#[track_caller]
+fn check_models(sink: &MemorySink, selected: &str, answer: &str, observed: &str) {
+    sink.with_dom(|dom| {
+        assert_eq!(dom.root().unwrap().str_attr(attr::MODEL), Some(selected), "selection after {answer}");
+        let reply = dom.iter().find(|node| node.text == answer).unwrap_or_else(|| panic!("missing {answer}"));
+        assert_eq!(reply.str_attr(attr::MODEL), Some(observed), "model for {answer}");
+    });
+}
+
 #[test]
 fn omp_native_import_projects_the_latest_canonical_todos_on_the_active_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -325,9 +339,7 @@ fn omp_native_import_projects_the_latest_canonical_todos_on_the_active_branch() 
     ];
     let import = |entries: &[Value]| {
         std::fs::write(&file, entries.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
-        let sink = MemorySink::new();
-        <OmpNative as NativeCodec>::import(&file, &sink).unwrap();
-        sink.dom()
+        import_native(&file).dom()
     };
     assert_eq!(todo_rows(&import(&entries)), [("Original", Some("done"), Some("Initial"))]);
 
@@ -352,9 +364,7 @@ fn native_sessions_round_trip() {
 }
 
 fn native_calls(path: &Path) -> (Vec<(Option<String>, i64)>, usize) {
-    let sink = MemorySink::new();
-    <OmpNative as NativeCodec>::import(path, &sink).unwrap();
-    let dom = sink.dom();
+    let dom = import_native(path).dom();
     let calls = dom.iter().filter(|n| n.kind == ElementKind::Call).map(|n| (n.str_attr(attr::CALL_ID).map(Into::into), n.int_attr(attr::ENDED).unwrap() - n.int_attr(attr::STARTED).unwrap())).collect();
     (calls, dom.iter().filter(|n| n.kind == ElementKind::Ext && n.text.contains("tool_execution_start")).count())
 }
@@ -376,15 +386,17 @@ fn native_import_times_calls_from_omp_start_and_result_stamps() {
     sink.commit(Draft::insert(draft, ElementKind::Input, [(attr::FORMAT, "json")], r#"{"input":"[notes.txt#ABCD]"#)).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("fresh.jsonl");
-    <OmpNative as NativeCodec>::export(&sink.dom(), &out).unwrap();
+    OmpNative::export(&sink.dom(), &out).unwrap();
     assert_eq!(native_calls(&out), (vec![(Some("x".to_owned()), 5000)], 1));
     round_trip::<OmpNative>(&out);
 }
 
+fn update(event: Value) -> Value {
+    json!({"type":"message_update","messageId":"m","message":{"role":"assistant"},"assistantMessageEvent":event})
+}
+
 #[test]
 fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
-    let update = |event: Value| json!({"type":"message_update","messageId":"m",
-        "message":{"role":"assistant"},"assistantMessageEvent":event});
     let (mut mapper, sink) = feed_into(Mapper::new, &[
         json!({"$":"send","id":"p","text":"Check the scores"}),
         update(json!({"type":"thinking_start","contentIndex":0})),
@@ -424,8 +436,7 @@ fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
         .find(|entry| entry["message"]["role"] == "assistant").unwrap();
     assert_eq!(answer["message"]["content"][1], json!({"type":"thinking","thinking":"Wave 3 is done.",
         "narration":true,"thinkingSignature":"signed-update"}));
-    let imported = MemorySink::new();
-    OmpNative::import(&path, &imported).unwrap();
+    let imported = import_native(&path);
     imported.with_dom(check);
     OmpNative::export(&imported.dom(), &path).unwrap();
     assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
@@ -433,8 +444,6 @@ fn omp_narration_is_visible_in_place_but_replays_as_signed_thinking() {
 
 #[test]
 fn omp_narration_uses_the_matching_full_update_or_unfinished_message_block() {
-    let update = |event: Value| json!({"type":"message_update","messageId":"m",
-        "message":{"role":"assistant"},"assistantMessageEvent":event});
     let dom = project(&[
         update(json!({"type":"thinking_start","contentIndex":0})),
         update(json!({"type":"thinking_end","contentIndex":0,"content":"Ordinary thought"})),
@@ -457,10 +466,8 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
         json!({"$":"send", "id":"p", "text":"What is two plus two?"}),
         json!({"type":"agent_start"}),
         json!({"type":"message_start", "messageId":"m", "message":{"role":"assistant"}}),
-        json!({"type":"message_update", "messageId":"m", "message":{"role":"assistant"},
-            "assistantMessageEvent":{"type":"text_start","contentIndex":0}}),
-        json!({"type":"message_update", "messageId":"m", "message":{"role":"assistant"},
-            "assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Four."}}),
+        update(json!({"type":"text_start","contentIndex":0})),
+        update(json!({"type":"text_end","contentIndex":0,"content":"Four."})),
         json!({"type":"message_end", "messageId":"m", "message":{"role":"assistant",
             "api":"openai-completions", "provider":"original", "model":"route/model", "usage":{"input":12,"output":2}}}),
         json!({"type":"prompt_result", "id":"p", "agentInvoked":true, "status":"completed"}),
@@ -469,7 +476,7 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live.jsonl");
-    <OmpNative as NativeCodec>::export(&dom, &path).unwrap();
+    OmpNative::export(&dom, &path).unwrap();
     let exported = std::fs::read_to_string(&path).unwrap();
     let entries: Vec<Value> = exported.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     let assistant = entries.iter().find(|entry| entry["message"]["role"] == "assistant").unwrap();
@@ -478,13 +485,7 @@ fn omp_exported_live_history_keeps_the_response_and_resume_models() {
     assert_eq!(assistant["message"]["model"], "route/model");
     assert_eq!(assistant["message"]["usage"]["input"], 12);
 
-    let imported = MemorySink::new();
-    <OmpNative as NativeCodec>::import(&path, &imported).unwrap();
-    imported.with_dom(|dom| {
-        assert_eq!(dom.root().unwrap().str_attr(attr::MODEL), Some("selected/next-model"));
-        let answer = dom.iter().find(|node| node.text == "Four.").unwrap();
-        assert_eq!(answer.str_attr(attr::MODEL), Some("original/route/model"));
-    });
+    check_models(&import_native(&path), "selected/next-model", "Four.", "original/route/model");
 }
 
 #[test]
@@ -497,8 +498,7 @@ fn omp_reexport_extends_native_history_without_inventing_a_model_selector() {
         "{\"type\":\"message\",\"id\":\"u\",\"parentId\":\"m\",\"message\":{\"role\":\"user\",\"content\":\"Earlier prompt\"}}\n",
     );
     std::fs::write(&path, native).unwrap();
-    let imported = MemorySink::new();
-    <OmpNative as NativeCodec>::import(&path, &imported).unwrap();
+    let imported = import_native(&path);
     let root = imported.with_dom(|dom| dom.root().unwrap().id);
     let w = DomWriter::new(&imported);
     let turn = w.insert(root, ElementKind::Turn, [(attr::STARTED, 1_000_i64)], "").unwrap();
@@ -508,15 +508,9 @@ fn omp_reexport_extends_native_history_without_inventing_a_model_selector() {
 
     for (selector, expected) in [("next/selected", "next/selected"), ("unqualified", "old/selected")] {
         w.set(root, attr::MODEL, selector).unwrap();
-        <OmpNative as NativeCodec>::export(&imported.dom(), &path).unwrap();
+        OmpNative::export(&imported.dom(), &path).unwrap();
         assert!(std::fs::read_to_string(&path).unwrap().starts_with(native));
-        let restored = MemorySink::new();
-        <OmpNative as NativeCodec>::import(&path, &restored).unwrap();
-        restored.with_dom(|dom| {
-            assert_eq!(dom.root().unwrap().str_attr(attr::MODEL), Some(expected));
-            let answer = dom.iter().find(|node| node.text == "Later response").unwrap();
-            assert_eq!(answer.str_attr(attr::MODEL), Some("observed/model"));
-        });
+        check_models(&import_native(&path), expected, "Later response", "observed/model");
     }
 }
 
@@ -542,18 +536,13 @@ fn check_omp_selector_switch(role: &str, initial: &str, selection: &str) {
         &format!(r#"{{"type":"model_change","id":"leaf","parentId":"answer","role":"{role}","model":"fixture/b"}}"#),
         "",
     ].join("\n");
-    let import = || {
-        let sink = MemorySink::new();
-        <OmpNative as NativeCodec>::import(&path, &sink).unwrap();
-        sink
-    };
     let export = |sink: &MemorySink| {
-        <OmpNative as NativeCodec>::export(&sink.dom(), &path).unwrap();
+        OmpNative::export(&sink.dom(), &path).unwrap();
         std::fs::read_to_string(&path).unwrap()
     };
 
     std::fs::write(&path, &native).unwrap();
-    let imported = import();
+    let imported = import_native(&path);
     let (root, initial_model) = imported.with_dom(|dom| {
         let root = dom.root().unwrap();
         (root.id, root.str_attr(attr::MODEL).unwrap().to_owned())
@@ -568,12 +557,8 @@ fn check_omp_selector_switch(role: &str, initial: &str, selection: &str) {
     assert_eq!(change["parentId"], "leaf");
     assert_eq!(change["model"], selection);
     assert_eq!(initial_model, initial);
-    let restored = import();
-    restored.with_dom(|dom| {
-        assert_eq!(dom.root().unwrap().str_attr(attr::MODEL), Some(selection));
-        let answer = dom.iter().find(|node| node.text == "Earlier response").unwrap();
-        assert_eq!(answer.str_attr(attr::MODEL), Some("fixture/a"));
-    });
+    let restored = import_native(&path);
+    check_models(&restored, selection, "Earlier response", "fixture/a");
     assert_eq!(export(&restored), switched, "the appended selection must round-trip without further changes");
 }
 
@@ -1341,6 +1326,22 @@ fn rewind_todo_tree(leaf: Value) -> String {
     }]}).to_string()
 }
 
+fn navigation(tree: impl Fn(Value) -> String, response: &str, to: Option<Value>) -> String {
+    let mut script = reply("get_tree", &tree(json!("e1"))) + &reply("navigate_tree", response);
+    if let Some(leaf) = to {
+        script.push_str(&reply("get_tree", &tree(leaf)));
+    }
+    script
+}
+
+fn rewind_target(sink: &WatchSink, operation: &str, attrs: impl omgui_core_api::IntoAttrs) -> RewindBinding {
+    let writer = DomWriter::new(&sink.inner);
+    let root = sink.inner.with_dom(|dom| dom.root().unwrap().id);
+    let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
+    let target = writer.insert(turn, ElementKind::Message, attrs, "target").unwrap();
+    RewindBinding { session_id: "app-1".into(), operation_id: operation.into(), target }
+}
+
 #[tokio::test]
 async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
     for (response, leaf, error) in [
@@ -1349,20 +1350,13 @@ async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
         (r#"{"cancelled":false}"#, Some(json!("wrong-leaf")), Some(Errc::Protocol)),
         (r#"{}"#, None, Some(Errc::Protocol)),
     ] {
-        let mut script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
-        script.push_str(&reply("get_tree", &rewind_todo_tree(json!("e1"))));
-        script.push_str(&reply("navigate_tree", response));
-        if let Some(leaf) = leaf {
-            script.push_str(&reply("get_tree", &rewind_todo_tree(leaf)));
-        }
+        let script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false)
+            + &navigation(rewind_todo_tree, response, leaf);
         let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-1", Default::default()).await;
-        let writer = DomWriter::new(&sink.inner);
-        let root = sink.inner.dom().root().unwrap().id;
-        let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
-        let target = writer.insert(turn, ElementKind::Message, [(attr::ROLE, "user"), ("x-omp-entry", r#"{"id":"e1"}"#)], "target").unwrap();
-        writer.insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::STATE, "done"), (attr::ORIGIN, "harness")], "Later task").unwrap();
+        let binding = rewind_target(&sink, "fixture", [(attr::ROLE, "user"), ("x-omp-entry", r#"{"id":"e1"}"#)]);
+        let root = sink.inner.with_dom(|dom| dom.root().unwrap().id);
+        DomWriter::new(&sink.inner).insert(root, ElementKind::Todo, [(attr::ID, "0"), (attr::STATE, "done"), (attr::ORIGIN, "harness")], "Later task").unwrap();
         let source = sink.inner.dom();
-        let binding = RewindBinding { session_id: "app-1".into(), operation_id: "fixture".into(), target };
         let bound = binding.clone();
         let record_sink = sink.clone();
         let record = move |receipt: &RewindReceipt| {
@@ -1393,26 +1387,20 @@ async fn omp_rewind_requires_a_matched_tree_entry_and_verified_destination() {
 async fn omp_rewind_matches_background_file_mentions_and_context_without_restoring_them_as_text() {
     let mut script = session_script(r#"{"sessionId":"native-1","isStreaming":false}"#, false);
     let tree = |leaf| rewind_tree(leaf).replace(r#""target""#, r#""target\n\n<app-context source=\"omgui\">\nBoard digest\n</app-context>\n\n@notes.txt @\"my report.pdf\"""#);
-    script.push_str(&reply("get_tree", &tree(json!("e1"))));
-    script.push_str(&reply("navigate_tree", r#"{"cancelled":false}"#));
-    script.push_str(&reply("get_tree", &tree(Value::Null)));
+    script.push_str(&navigation(tree, r#"{"cancelled":false}"#, Some(Value::Null)));
     let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app-1", Default::default()).await;
-    let writer = DomWriter::new(&sink.inner);
-    let root = sink.inner.dom().root().unwrap().id;
-    let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
-    let target = writer.insert(turn, ElementKind::Message, [
+    let binding = rewind_target(&sink, "fixture", [
         (attr::ROLE, "user"),
         (attr::EDITOR_FILES, r#"{"mentions":[],"images":{},"files":["notes.txt","my report.pdf"]}"#),
         (attr::APP_CONTEXT, "Board digest"),
-    ], "target").unwrap();
+    ]);
     let source = sink.inner.dom();
-    let binding = RewindBinding { session_id: "app-1".into(), operation_id: "fixture".into(), target };
     let outcome = session.rewind_in_place(&binding, &source, 0, "target", &|_| Ok(())).await;
     assert!(matches!(outcome, RewindOutcome::Confirmed(receipt) if receipt.editor_text == "target"));
     session.shutdown().await.unwrap();
 }
 
-fn rewind_session(dir: &Path, entry: &str, native_id: Option<&str>) -> (SessionConfig, Arc<WatchSink>, NodeId) {
+fn rewind_session(dir: &Path, entry: &str, native_id: Option<&str>) -> (SessionConfig, Arc<WatchSink>) {
     let config = SessionConfig { session_id: "app-1".into(), node: "owner".into(), cwd: dir.to_owned(), ..Default::default() };
     let sink = Arc::new(WatchSink::default());
     let mut attrs: Vec<(&str, omgui_core_api::Value)> = vec![
@@ -1421,8 +1409,8 @@ fn rewind_session(dir: &Path, entry: &str, native_id: Option<&str>) -> (SessionC
     ];
     attrs.extend(native_id.map(|id| (attr::NATIVE_ID, id.into())));
     attrs.extend([("x-rewind-entry", entry.into()), ("x-omp-session-file", "native.jsonl".into())]);
-    let root = DomWriter::new(&sink.inner).insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
-    (config, sink, root)
+    DomWriter::new(&sink.inner).insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "").unwrap();
+    (config, sink)
 }
 
 #[tokio::test]
@@ -1441,7 +1429,7 @@ async fn omp_reopen_checks_that_the_saved_rewind_reaches_the_expected_leaf() {
         }
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let (cfg, sink, _) = rewind_session(dir.path(), "e1", None);
+        let (cfg, sink) = rewind_session(dir.path(), "e1", None);
         let dom = sink.inner.dom();
         match adapter(dir.path(), &fake).resume(cfg, &dom, sink.clone()).await {
             Ok(session) if verified => session.shutdown().await.unwrap(),
@@ -1605,9 +1593,7 @@ async fn omp_reopen_todos_restore_and_reuse_legacy_nodes_without_adopting_app_to
 async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup_state() {
     let wrong = todo_phase("Wrong branch", &[("Later task", "completed")]);
     let mut script = session_script(&json!({"sessionId":"native-1","todoPhases":[wrong]}).to_string(), false);
-    script.push_str(&reply("get_tree", &rewind_todo_tree(json!("e1"))));
-    script.push_str(&reply("navigate_tree", r#"{"cancelled":false}"#));
-    script.push_str(&reply("get_tree", &rewind_todo_tree(json!("prior-edit"))));
+    script.push_str(&navigation(rewind_todo_tree, r#"{"cancelled":false}"#, Some(json!("prior-edit"))));
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeProcess::install(dir.path(), &script).unwrap();
     let sink = Arc::new(WatchSink::default());
@@ -1669,22 +1655,17 @@ async fn dormant_omp_rewind_checks_the_native_identity_and_only_navigates_the_re
         let state = json!({"sessionId":actual_id, "sessionFile":"native.jsonl", "isStreaming":false});
         let mut script = session_script(&state.to_string(), false);
         if matches {
-            script.push_str(&reply("get_tree", &rewind_tree(json!("e1"))));
-            script.push_str(&reply("navigate_tree", r#"{"cancelled":false}"#));
-            script.push_str(&reply("get_tree", &rewind_tree(Value::Null)));
+            script.push_str(&navigation(rewind_tree, r#"{"cancelled":false}"#, Some(Value::Null)));
         }
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let (config, sink, root) = rewind_session(dir.path(), "prior-rewind-entry", Some("native-1"));
-        let writer = DomWriter::new(&sink.inner);
-        let turn = writer.insert(root, ElementKind::Turn, [] as [(&str, &str); 0], "").unwrap();
-        let target = writer.insert(turn, ElementKind::Message, [(attr::ROLE, "user"), ("x-omp-entry", "e1")], "target").unwrap();
+        let (config, sink) = rewind_session(dir.path(), "prior-rewind-entry", Some("native-1"));
+        let binding = rewind_target(&sink, "dormant", [(attr::ROLE, "user"), ("x-omp-entry", "e1")]);
         let source = sink.inner.dom();
         let reopened = adapter(dir.path(), &fake).resume_for_rewind(config, &source, sink.clone()).await;
         if matches {
             let reopened = reopened.expect("the native session matches the journal");
             assert!(!fake.received().iter().any(|frame| frame["type"] == "navigate_tree"));
-            let binding = RewindBinding { session_id: "app-1".into(), operation_id: "dormant".into(), target };
             let record = |_: &RewindReceipt| Ok(());
             let outcome = reopened.rewind_in_place(&binding, &source, 0, "target", &record).await;
             assert!(matches!(outcome, RewindOutcome::Confirmed(receipt) if receipt.binding == binding));
@@ -1799,25 +1780,29 @@ async fn acknowledged_image_prompts_are_journaled_without_assistant_events() {
     assert_eq!(wire[1]["images"], json!([{"type":"image","data":pngs[1],"mimeType":"image/png"}]));
 }
 
+fn received_count(fake: &FakeProcess, command: &str) -> usize {
+    fake.received().iter().filter(|frame| frame["type"] == command).count()
+}
+
 async fn wait_for_omp_command(fake: &FakeProcess, command: &str, count: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fake.received().iter().filter(|frame| frame["type"] == command).count() < count {
+        while received_count(fake, command) < count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap_or_else(|_| panic!("OMP did not read {count} {command} frame(s)"));
 }
 
-struct PromptCase {
+struct OmpCase {
     session: Box<dyn HarnessSession>,
     sink: Arc<WatchSink>,
     fake: FakeProcess,
     dir: tempfile::TempDir,
 }
 
-impl PromptCase {
-    async fn start(events: &str) -> Self {
+impl OmpCase {
+    async fn start(events: &str, named: bool) -> Self {
         let script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false) + events;
-        let settings = SessionConfig { named: true, ..Default::default() };
+        let settings = SessionConfig { named, ..Default::default() };
         let (dir, fake, sink, session) = start_script(&script, "app", settings).await;
         Self { session, sink, fake, dir }
     }
@@ -1838,6 +1823,11 @@ impl PromptCase {
 
     async fn idle(&self) {
         tokio::time::timeout(Duration::from_secs(3), self.session.wait_idle()).await.unwrap().unwrap();
+    }
+
+    async fn finish(&self) {
+        self.idle().await;
+        self.session.shutdown().await.unwrap();
     }
 
     async fn detach(&self, count: usize, text: &str, by: &str, file: &str) -> Prompt {
@@ -1867,7 +1857,7 @@ fn assert_exchange(dom: &Dom, turn: &Node, sent: &Prompt, output: &str) {
 
 #[tokio::test]
 async fn cancelled_prompt_waiter_keeps_one_unacknowledged_submission() {
-    let case = PromptCase::start(r#"< prompt detached
+    let case = OmpCase::start(r#"< prompt detached
 > {"type":"command_output","text":"command output before ACK"}
 await-file acknowledge
 > {"type":"response","id":"{{detached}}","command":"prompt","success":true,"data":{"agentInvoked":false}}
@@ -1880,7 +1870,7 @@ await-file complete-turn
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 await-file acknowledge-third
 > {"type":"response","id":"{{after}}","command":"prompt","success":true,"data":{"agentInvoked":false}}
-"#).await;
+"#, true).await;
     let detached = String::from("/test ") + &"x".repeat(256 * 1024);
     let sent = case.detach(1, &detached, "original author", "notes.txt").await;
 
@@ -1932,7 +1922,7 @@ await-file acknowledge-third
 
 #[tokio::test]
 async fn cancelled_prompt_rejected_after_unrelated_anonymous_start_is_not_journaled() {
-    let case = PromptCase::start(r#"< prompt rejected
+    let case = OmpCase::start(r#"< prompt rejected
 await-file start-unrelated
 > {"type":"agent_start"}
 > {"type":"message_update","messageId":"unrelated","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
@@ -1942,7 +1932,7 @@ await-file reject
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 await-file settle-unrelated
 > {"type":"session_settled"}
-"#).await;
+"#, true).await;
     case.detach(1, "rejected text", "rejected author", "rejected.txt").await;
 
     case.to_text("start-unrelated", "Unrelated work").await;
@@ -1950,8 +1940,7 @@ await-file settle-unrelated
     case.to_effort("reject", "low").await;
     assert_eq!(case.session.state(), SessionState::Running);
     case.release("settle-unrelated");
-    case.idle().await;
-    case.session.shutdown().await.unwrap();
+    case.finish().await;
 
     case.sink.inner.with_dom(|dom| {
         let [turn] = finished_turns(dom);
@@ -2010,7 +1999,7 @@ await-file complete-detached
     script.push_str(r#"> {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":true}
 > {"type":"thinking_level_changed","thinkingLevel":"low"}
 "#);
-    let case = PromptCase::start(&script).await;
+    let case = OmpCase::start(&script, true).await;
     let sent = case.detach(1, "detached text", "detached author", "detached.txt").await;
 
     case.to_text("start-turns", "Detached reply").await;
@@ -2025,8 +2014,7 @@ await-file complete-detached
         assert!(rows.next().is_none(), "the unrelated turn must not acquire the detached prompt");
         assert_exchange(dom, actual, &sent, "Detached reply");
     });
-    case.idle().await;
-    case.session.shutdown().await.unwrap();
+    case.finish().await;
 }
 
 async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, count: usize, request: impl Future<Output = T>) {
@@ -2038,7 +2026,7 @@ async fn detach_command<T: std::fmt::Debug>(fake: &FakeProcess, command: &str, c
 
 #[tokio::test]
 async fn cancelled_slash_command_without_agent_invoked_ack_keeps_its_early_output() {
-    let case = PromptCase::start(r#"< prompt detached
+    let case = OmpCase::start(r#"< prompt detached
 await-file emit-command-output
 > {"type":"command_output","text":"Early command output"}
 await-file acknowledge-command
@@ -2047,7 +2035,7 @@ await-file acknowledge-command
 await-file complete-command
 > {"type":"prompt_result","id":"{{detached}}","status":"completed","agentInvoked":false}
 > {"type":"thinking_level_changed","thinkingLevel":"high"}
-"#).await;
+"#, true).await;
     let sent = case.detach(1, "/test", "command author", "notes.txt").await;
 
     case.to_text("emit-command-output", "Early command output").await;
@@ -2058,13 +2046,12 @@ await-file complete-command
         let [turn] = finished_turns(dom);
         assert_exchange(dom, turn, &sent, "Early command output");
     });
-    case.idle().await;
-    case.session.shutdown().await.unwrap();
+    case.finish().await;
 }
 
 #[tokio::test]
 async fn cancelled_prompt_keeps_running_after_prior_turns_late_result() {
-    let case = PromptCase::start(r#"< prompt prior
+    let case = OmpCase::start(r#"< prompt prior
 > {"type":"response","id":"{{prior}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"agent_start"}
 > {"type":"session_settled"}
@@ -2079,7 +2066,7 @@ await-file complete-prior
 await-file complete-detached
 > {"type":"prompt_result","id":"{{detached}}","agentInvoked":true,"status":"completed"}
 > {"type":"thinking_level_changed","thinkingLevel":"high"}
-"#).await;
+"#, true).await;
     case.session.send(Prompt { text: "Prior prompt".into(), ..Default::default() }).await.unwrap();
     case.sink.until("the prior turn to settle", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
     case.idle().await;
@@ -2104,8 +2091,7 @@ await-file complete-detached
         assert_eq!(prior_rows, ["Prior prompt"]);
         assert_exchange(dom, detached, &sent, "Detached reply");
     });
-    case.idle().await;
-    case.session.shutdown().await.unwrap();
+    case.finish().await;
 }
 
 #[tokio::test]
@@ -2151,7 +2137,7 @@ await-file send-late-steer-frame
 await-file complete-following
 > {"type":"prompt_result","id":"{{following}}","agentInvoked":true,"status":"completed"}
 "#);
-    let case = PromptCase::start(&script).await;
+    let case = OmpCase::start(&script, true).await;
     case.session.send(Prompt { text: "Inspect the project".into(), ..Default::default() }).await.unwrap();
     case.sink.until("the reply before the steer", |dom| dom.iter().any(|n| n.text == "Before steering")).await;
 
@@ -2228,7 +2214,7 @@ await-file send-result
 "#);
     script.push_str(&format!("> {}\n", json!({"type": "prompt_result", "id": "{{detached}}", "agentInvoked": true, "status": wire_status})));
     script.push_str("> {\"type\":\"thinking_level_changed\",\"thinkingLevel\":\"low\"}\n");
-    let case = PromptCase::start(&script).await;
+    let case = OmpCase::start(&script, true).await;
     detach_command(&case.fake, "prompt", 1, case.session.send(Prompt { text: "Detached prompt".into(), ..Default::default() })).await;
     case.release("run-detached");
     case.sink.until("the anonymous settlement", |dom| dom.iter().any(|n| n.kind == ElementKind::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
@@ -2243,8 +2229,7 @@ await-file send-result
         let rows: Vec<_> = dom.children_of_kind(turn.id, ElementKind::Message).map(|n| (n.str_attr(attr::ROLE), n.text.as_str())).collect();
         assert_eq!(rows, [(Some("user"), "Detached prompt"), (Some("assistant"), "Partial reply")]);
     });
-    case.idle().await;
-    case.session.shutdown().await.unwrap();
+    case.finish().await;
 }
 
 #[tokio::test]
@@ -2271,7 +2256,7 @@ async fn check_prompt_ack_places_the_message(settled_first: bool) {
 > {"type":"response","id":"{{accepted}}","command":"prompt","success":true,"data":{"agentInvoked":true}}
 > {"type":"prompt_result","status":"completed","agentInvoked":true}
 "#);
-    let case = PromptCase::start(&script).await;
+    let case = OmpCase::start(&script, true).await;
     let mut waiter = Box::pin(case.session.send(Prompt { text: "original".into(), by: "owner".into(), ..Default::default() }));
     tokio::select! {
         result = &mut waiter => panic!("anonymous events settled the send: {result:?}"),
@@ -2397,71 +2382,73 @@ async fn closing_omp_persists_unfinished_work_without_overwriting_completed_work
     }
 }
 
+#[track_caller]
+fn check_shell(sink: &WatchSink, expected: &[(&str, &str, &str)]) {
+    sink.inner.with_dom(|dom| {
+        for &(command, status, output) in expected {
+            let row = dom.iter().find(|node| node.str_attr(attr::COMMAND) == Some(command))
+                .unwrap_or_else(|| panic!("missing shell job {command}"));
+            assert_eq!((row.str_attr(attr::STATUS), row.text.as_str()), (Some(status), output), "{command}");
+            assert!(row.int_attr(attr::ENDED).is_some(), "{command}");
+        }
+    });
+}
+
 #[tokio::test]
 async fn closing_omp_settles_an_in_flight_shell_job() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(&reply("bash", r#"{"output":"finished","exitCode":0,"cancelled":false}"#));
-    script.push_str("< bash\n");
-    let (_dir, _fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
-    session.shell("first".into(), false).await.unwrap();
-    let (interrupted, ()) = tokio::join!(session.shell("second".into(), false), async {
-        sink.until("a pending shell job", |dom| dom.iter().any(|node| node.str_attr(attr::COMMAND) == Some("second"))).await;
-        session.shutdown().await.unwrap();
-        sink.inner.with_dom(|dom| {
-            for (command, status, text) in [("first", "done", "finished"), ("second", "cancelled", "")] {
-                let row = dom.iter().find(|node| node.str_attr(attr::COMMAND) == Some(command)).unwrap();
-                assert_eq!((row.str_attr(attr::STATUS), row.text.as_str()), (Some(status), text));
-                assert!(row.int_attr(attr::ENDED).is_some());
-            }
-        });
+    let script = reply("bash", r#"{"output":"finished","exitCode":0,"cancelled":false}"#) + "< bash\n";
+    let case = OmpCase::start(&script, false).await;
+    case.session.shell("first".into(), false).await.unwrap();
+    let (interrupted, ()) = tokio::join!(case.session.shell("second".into(), false), async {
+        case.sink.until("a pending shell job", |dom| dom.iter().any(|node| node.str_attr(attr::COMMAND) == Some("second"))).await;
+        case.session.shutdown().await.unwrap();
+        check_shell(&case.sink, &[("first", "done", "finished"), ("second", "cancelled", "")]);
     });
     assert_eq!(interrupted.unwrap_err().code, Errc::Closed);
 }
 
 #[tokio::test]
 async fn cancelled_shell_waiter_preserves_result_and_deduplicates_interrupt() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str("< bash running\n");
-    script.push_str("< abort_bash abort\nawait-file finish-bash\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{abort}}\",\"command\":\"abort_bash\",\"success\":true,\"data\":null}\n");
-    script.push_str("> {\"type\":\"response\",\"id\":\"{{running}}\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"actual output\",\"exitCode\":17,\"cancelled\":false}}\n");
-    script.push_str("< bash no_response\n");
-    let (dir, fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
+    let case = OmpCase::start(r#"< bash running
+< abort_bash abort
+await-file finish-bash
+> {"type":"response","id":"{{abort}}","command":"abort_bash","success":true,"data":null}
+> {"type":"response","id":"{{running}}","command":"bash","success":true,"data":{"output":"actual output","exitCode":17,"cancelled":false}}
+< bash no_response
+"#, false).await;
 
-    detach_command(&fake, "bash", 1, session.shell("running".into(), false)).await;
-    let status = |command: &str, expected: &str| sink.inner.with_dom(|dom| {
+    detach_command(&case.fake, "bash", 1, case.session.shell("running".into(), false)).await;
+    let status = |command: &str, expected: &str| case.sink.inner.with_dom(|dom| {
         let row = dom.iter().find(|n| n.str_attr(attr::COMMAND) == Some(command)).unwrap();
         assert_eq!(row.str_attr(attr::STATUS), Some(expected));
         assert_eq!(row.int_attr(attr::ENDED).is_some(), expected != "running");
     });
     status("running", "running");
-    let overlap = tokio::time::timeout(Duration::from_secs(1), session.shell("overlap".into(), false)).await.unwrap().unwrap_err();
+    let overlap = tokio::time::timeout(Duration::from_secs(1), case.session.shell("overlap".into(), false)).await.unwrap().unwrap_err();
     assert_eq!(overlap.code, Errc::Busy);
-    detach_command(&fake, "abort_bash", 1, session.interrupt()).await;
+    detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
     for _ in 0..3 {
-        tokio::time::timeout(Duration::from_secs(1), session.interrupt()).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), case.session.interrupt()).await.unwrap().unwrap();
     }
-    std::fs::write(dir.path().join("finish-bash"), "").unwrap();
-    sink.until("the real bash result", |dom| dom.iter().any(|row| row.str_attr(attr::COMMAND) == Some("running") && row.int_attr(attr::ENDED).is_some())).await;
+    case.release("finish-bash");
+    case.sink.until("the real bash result", |dom| dom.iter().any(|row| row.str_attr(attr::COMMAND) == Some("running") && row.int_attr(attr::ENDED).is_some())).await;
     status("running", "error");
-    sink.inner.with_dom(|dom| {
+    case.sink.inner.with_dom(|dom| {
         let row = dom.iter().find(|n| n.str_attr(attr::COMMAND) == Some("running")).unwrap();
         assert_eq!((row.text.as_str(), row.int_attr("exit_code")), ("actual output", Some(17)));
     });
 
-    detach_command(&fake, "bash", 2, session.shell("no response".into(), false)).await;
+    detach_command(&case.fake, "bash", 2, case.session.shell("no response".into(), false)).await;
     status("no response", "running");
-    session.shutdown().await.unwrap();
+    case.session.shutdown().await.unwrap();
     status("no response", "cancelled");
     status("running", "error");
-    let frames = fake.received();
-    assert_eq!(frames.iter().filter(|f| f["type"] == "abort_bash").count(), 1);
+    assert_eq!(received_count(&case.fake, "abort_bash"), 1);
 }
 
 #[tokio::test]
 async fn shell_abort_rejection_after_dropped_waiter_can_be_retried() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< bash running
+    let case = OmpCase::start(r#"< bash running
 < abort_bash rejected
 await-file reject-abort
 > {"type":"response","id":"{{rejected}}","command":"abort_bash","success":false,"error":"could not interrupt bash"}
@@ -2469,41 +2456,35 @@ await-file reject-abort
 > {"type":"response","id":"{{retry}}","command":"abort_bash","success":true,"data":null}
 await-file finish-bash
 > {"type":"response","id":"{{running}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
-"#);
-    let (dir, fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
+"#, false).await;
 
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(session.shell("running".into(), false), async {
-            wait_for_omp_command(&fake, "bash", 1).await;
-            detach_command(&fake, "abort_bash", 1, session.interrupt()).await;
-            session.interrupt().await.unwrap();
-            std::fs::write(dir.path().join("reject-abort"), "").unwrap();
+        tokio::join!(case.session.shell("running".into(), false), async {
+            wait_for_omp_command(&case.fake, "bash", 1).await;
+            detach_command(&case.fake, "abort_bash", 1, case.session.interrupt()).await;
+            case.session.interrupt().await.unwrap();
+            case.release("reject-abort");
 
             loop {
-                session.interrupt().await.unwrap();
-                if fake.received().iter().filter(|frame| frame["type"] == "abort_bash").count() == 2 {
+                case.session.interrupt().await.unwrap();
+                if received_count(&case.fake, "abort_bash") == 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            session.interrupt().await.unwrap();
-            std::fs::write(dir.path().join("finish-bash"), "").unwrap();
+            case.session.interrupt().await.unwrap();
+            case.release("finish-bash");
         })
     }).await.expect("the rejected abort should be retried and the shell should finish");
     result.unwrap();
-    session.shutdown().await.unwrap();
-    sink.inner.with_dom(|dom| {
-        let row = dom.iter().find(|node| node.str_attr(attr::COMMAND) == Some("running")).unwrap();
-        assert_eq!((row.str_attr(attr::STATUS), row.text.as_str()), (Some("cancelled"), "partial output"));
-        assert!(row.int_attr(attr::ENDED).is_some());
-    });
-    assert_eq!(fake.received().iter().filter(|frame| frame["type"] == "abort_bash").count(), 2);
+    case.session.shutdown().await.unwrap();
+    check_shell(&case.sink, &[("running", "cancelled", "partial output")]);
+    assert_eq!(received_count(&case.fake, "abort_bash"), 2);
 }
 
 #[tokio::test]
 async fn stale_shell_abort_rejection_does_not_reset_the_newer_shell() {
-    let mut script = session_script(r#"{"sessionId":"parent","isStreaming":false}"#, false);
-    script.push_str(r#"< bash first
+    let case = OmpCase::start(r#"< bash first
 < abort_bash stale
 > {"type":"response","id":"{{first}}","command":"bash","success":true,"data":{"output":"finished naturally","exitCode":0,"cancelled":false}}
 < bash second
@@ -2513,40 +2494,33 @@ await-file reject-stale-abort
 > {"type":"response","id":"{{stale}}","command":"abort_bash","success":false,"error":"original shell already finished"}
 await-file finish-bash
 > {"type":"response","id":"{{second}}","command":"bash","success":true,"data":{"output":"partial output","cancelled":true}}
-"#);
-    let (dir, fake, sink, session) = start_script::<WatchSink>(&script, "app", Default::default()).await;
+"#, false).await;
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stale = Box::pin(session.interrupt());
-        let (first, ()) = tokio::join!(session.shell("first".into(), false), async {
-            wait_for_omp_command(&fake, "bash", 1).await;
+        let mut stale = Box::pin(case.session.interrupt());
+        let (first, ()) = tokio::join!(case.session.shell("first".into(), false), async {
+            wait_for_omp_command(&case.fake, "bash", 1).await;
             tokio::select! {
                 result = &mut stale => panic!("the old abort answered before the newer shell started: {result:?}"),
-                () = wait_for_omp_command(&fake, "abort_bash", 1) => {}
+                () = wait_for_omp_command(&case.fake, "abort_bash", 1) => {}
             }
         });
         first.unwrap();
 
-        let (second, ()) = tokio::join!(session.shell("second".into(), false), async {
-            wait_for_omp_command(&fake, "bash", 2).await;
-            session.interrupt().await.unwrap();
-            std::fs::write(dir.path().join("reject-stale-abort"), "").unwrap();
+        let (second, ()) = tokio::join!(case.session.shell("second".into(), false), async {
+            wait_for_omp_command(&case.fake, "bash", 2).await;
+            case.session.interrupt().await.unwrap();
+            case.release("reject-stale-abort");
             assert_eq!((&mut stale).await.unwrap_err().code, Errc::Rejected);
-            session.interrupt().await.unwrap();
-            std::fs::write(dir.path().join("finish-bash"), "").unwrap();
+            case.session.interrupt().await.unwrap();
+            case.release("finish-bash");
         });
         second.unwrap();
-        session.interrupt().await.unwrap();
+        case.session.interrupt().await.unwrap();
     }).await.expect("a stale rejection should not block or repeat the newer abort");
-    session.shutdown().await.unwrap();
-    sink.inner.with_dom(|dom| {
-        for (command, status, output) in [("first", "done", "finished naturally"), ("second", "cancelled", "partial output")] {
-            let row = dom.iter().find(|node| node.str_attr(attr::COMMAND) == Some(command)).unwrap();
-            assert_eq!((row.str_attr(attr::STATUS), row.text.as_str()), (Some(status), output));
-            assert!(row.int_attr(attr::ENDED).is_some());
-        }
-    });
-    assert_eq!(fake.received().iter().filter(|frame| frame["type"] == "abort_bash").count(), 2);
+    case.session.shutdown().await.unwrap();
+    check_shell(&case.sink, &[("first", "done", "finished naturally"), ("second", "cancelled", "partial output")]);
+    assert_eq!(received_count(&case.fake, "abort_bash"), 2);
 }
 
 #[tokio::test]
@@ -2709,10 +2683,9 @@ fn run_details_sparse_snapshot_preserves_real_zeros_and_omits_absent_fields() {
             "description": "build it", "tokens": 0, "cost": 0.0,
             "requests": 0, "toolCount": 0, "completionPercent": 0},
     }});
-    let frames = vec![lifecycle("sub-a", "started", &[]), old_style];
-    let dom = project(&frames);
+    let dom = project(&[lifecycle("sub-a", "started", &[]), old_style]);
     let (node, d) = details(&dom, "sub-a");
-    let raw: Value = serde_json::from_str(node.str_attr(RUN_DETAILS).unwrap()).unwrap();
+    let raw: Value = serde_json::from_str(node.str_attr(attr::RUN_DETAILS).unwrap()).unwrap();
     assert_eq!(d, RunDetails {
         index: Some(0),
         description: Some("build it".into()),
@@ -2733,7 +2706,7 @@ fn run_details_sparse_snapshot_preserves_real_zeros_and_omits_absent_fields() {
 
 #[test]
 fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
-    let frames = vec![
+    let dom = project(&[
         lifecycle("sub-a", "started", &[("index", json!(3)), ("parentToolCallId", json!("task-9")), ("sessionFile", json!("sessions/A.jsonl")), ("detached", json!(true))]),
         progress(3, "sub-a", "pending", &[
             ("task", json!("refactor bench")),
@@ -2763,8 +2736,7 @@ fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
             ("cost", json!(0.042)),
             ("durationMs", json!(1500)),
         ]),
-    ];
-    let dom = project(&frames);
+    ]);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.index, Some(3));
     assert_eq!(d.task.as_deref(), Some("refactor bench"));
@@ -2792,7 +2764,7 @@ fn run_details_rich_snapshot_maps_status_model_usage_and_activity() {
     assert_eq!(usage.int_attr(attr::TOTAL_TOKENS), Some(1200));
     assert_eq!(usage.attr(attr::COST).and_then(|c| c.as_float()), Some(0.042));
     assert_eq!(usage.int_attr(attr::DURATION_MS), Some(1500));
-    let raw = node.str_attr(RUN_DETAILS).unwrap();
+    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
     assert!(!raw.contains("sessions/A.jsonl"), "session file path never enters the snapshot");
 }
 
@@ -2824,28 +2796,33 @@ fn run_details_unchanged_and_duration_only_ticks_add_no_journal_entries() {
     assert_eq!(usage(&dom), (Some(3000), Some(5000)));
 }
 
+#[track_caller]
+fn progress_tick(frames: &mut Vec<Value>, status: &str, fields: &[(&str, Value)]) -> (Option<String>, RunDetails) {
+    frames.push(progress(0, "sub-a", status, &[], fields));
+    feed_into(Mapper::new, frames).1.with_dom(|dom| {
+        let (node, details) = details(dom, "sub-a");
+        (node.str_attr(attr::CURRENT_TOOL).map(str::to_owned), details)
+    })
+}
+
 #[test]
 fn run_details_tool_starts_and_clears_with_a_bounded_preview() {
     let big = "x".repeat(10_000);
     let mut frames = vec![lifecycle("sub-a", "started", &[])];
-    frames.push(progress(0, "sub-a", "running", &[], &[
+    let (_, d) = progress_tick(&mut frames, "running", &[
         ("streaming", json!({"kind": "call", "tool": "grep", "args": "TODO", "argsKey": "pattern", "intent": "find TODO"})),
-    ]));
-    let dom = project(&frames);
-    let (_, d) = details(&dom, "sub-a");
+    ]);
     assert_eq!(d.activity, Some(Activity::WritingCall), "writing a call is its own activity");
     let writing = d.current_tool.expect("tool being written");
     assert_eq!(writing.name, "grep");
     assert_eq!(writing.started_ms, None);
-    frames.push(progress(0, "sub-a", "running", &[], &[
+    let (current_tool, d) = progress_tick(&mut frames, "running", &[
         ("currentTool", json!("grep")),
         ("currentToolIntent", json!("find TODO")),
         ("currentToolStartMs", json!(1234)),
         ("currentToolArgs", json!(big)),
         ("currentToolArgsKey", json!("pattern")),
-    ]));
-    let dom = project(&frames);
-    let (node, d) = details(&dom, "sub-a");
+    ]);
     assert_eq!(d.activity, Some(Activity::RunningTool));
     let tool = d.current_tool.as_ref().expect("current tool");
     assert_eq!(tool.name, "grep");
@@ -2853,25 +2830,19 @@ fn run_details_tool_starts_and_clears_with_a_bounded_preview() {
     assert_eq!(tool.started_ms, Some(1234));
     let preview = tool.preview.as_deref().expect("bounded preview");
     assert!(preview.len() < big.len(), "argument preview is bounded, not a raw copy");
-    assert_eq!(node.str_attr(attr::CURRENT_TOOL), Some("grep"));
-    frames.push(progress(0, "sub-a", "running", &[], &[
-        ("streaming", json!({"kind": "text"})),
-    ]));
-    let dom = project(&frames);
-    let (node, d) = details(&dom, "sub-a");
+    assert_eq!(current_tool.as_deref(), Some("grep"));
+    let (current_tool, d) = progress_tick(&mut frames, "running", &[("streaming", json!({"kind": "text"}))]);
     assert_eq!(d.activity, Some(Activity::WritingResponse));
     assert!(d.current_tool.is_none(), "tool clears when the run moves on");
-    assert_eq!(node.str_attr(attr::CURRENT_TOOL), None);
+    assert_eq!(current_tool.as_deref(), None);
 }
 
 #[test]
 fn run_details_retry_backoff_and_failure_are_reported_then_cleared() {
     let mut frames = vec![lifecycle("sub-a", "started", &[])];
-    frames.push(progress(0, "sub-a", "running", &[], &[
+    let (_, d) = progress_tick(&mut frames, "running", &[
         ("retryState", json!({"attempt": 2, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "503 rate limited", "startedAtMs": 99000})),
-    ]));
-    let dom = project(&frames);
-    let (_, d) = details(&dom, "sub-a");
+    ]);
     assert_eq!(d.activity, Some(Activity::Retrying));
     let retry = d.retry.unwrap();
     assert_eq!(retry.attempt, Some(2));
@@ -2879,18 +2850,10 @@ fn run_details_retry_backoff_and_failure_are_reported_then_cleared() {
     assert_eq!(retry.delay_ms, Some(2000));
     assert_eq!(retry.reason.as_deref(), Some("503 rate limited"));
     assert!(d.retry_failure.is_none());
-    frames.push(progress(0, "sub-a", "running", &[], &[
-        ("streaming", json!({"kind": "text"})),
-    ]));
-    let dom = project(&frames);
-    let (_, d) = details(&dom, "sub-a");
+    let (_, d) = progress_tick(&mut frames, "running", &[("streaming", json!({"kind": "text"}))]);
     assert_eq!(d.activity, Some(Activity::WritingResponse), "backoff clears when the retry resolves");
     assert!(d.retry.is_none(), "transient retry state does not linger");
-    frames.push(progress(0, "sub-a", "failed", &[], &[
-        ("retryFailure", json!({"attempt": 3, "errorMessage": "exhausted"})),
-    ]));
-    let dom = project(&frames);
-    let (_, d) = details(&dom, "sub-a");
+    let (_, d) = progress_tick(&mut frames, "failed", &[("retryFailure", json!({"attempt": 3, "errorMessage": "exhausted"}))]);
     let failure = d.retry_failure.as_ref().expect("retry failure");
     assert_eq!(failure.attempt, Some(3));
     assert_eq!(failure.reason.as_deref(), Some("exhausted"));
@@ -2930,14 +2893,13 @@ fn run_details_terminal_lifecycles_close_the_card_and_clear_transient_activity()
 
 #[test]
 fn run_details_concurrent_runs_share_the_parent_call_and_keep_distinct_index() {
-    let frames = vec![
+    let dom = project(&[
         json!({"type": "tool_execution_start", "toolCallId": "task-1", "toolName": "task", "args": {"items": [{"id": "sub-a"}, {"id": "sub-b"}]}}),
         lifecycle("sub-a", "started", &[("index", json!(0)), ("parentToolCallId", json!("task-1"))]),
         lifecycle("sub-b", "started", &[("index", json!(1)), ("parentToolCallId", json!("task-1"))]),
         progress(0, "sub-a", "running", &[("parentToolCallId", json!("task-1"))], &[("description", json!("left")), ("tokens", json!(100))]),
         progress(1, "sub-b", "running", &[("parentToolCallId", json!("task-1"))], &[("description", json!("right")), ("tokens", json!(200))]),
-    ];
-    let dom = project(&frames);
+    ]);
     let call = dom.iter().find(|n| n.kind == ElementKind::Call && n.str_attr(attr::CALL_ID) == Some("task-1")).expect("parent call");
     for (id, index, description, tokens) in [("sub-a", 0, "left", 100), ("sub-b", 1, "right", 200)] {
         let (node, d) = details(&dom, id);
@@ -2955,23 +2917,25 @@ fn card<'a>(dom: &'a Dom, status: &str) -> &'a Node {
 
 #[test]
 fn run_details_a_restarted_id_with_a_new_owner_blocks_late_progress_and_old_results() {
+    let original = &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))];
+    let new_owner = &[("sessionFile", json!("sessions/B.jsonl")), ("parentToolCallId", json!("t2"))];
     let mut frames = vec![
         json!({"type":"tool_execution_start","toolCallId":"t1","toolName":"task"}),
-        lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))]),
-        progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))], &[("tokens", json!(100))]),
-        lifecycle("sub-a", "completed", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))]),
+        lifecycle("sub-a", "started", original),
+        progress(0, "sub-a", "running", original, &[("tokens", json!(100))]),
+        lifecycle("sub-a", "completed", original),
     ];
     let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
     assert!(card(&dom, "done").int_attr(attr::ENDED).is_some());
     frames.push(json!({"type":"tool_execution_start","toolCallId":"t2","toolName":"task"}));
-    frames.push(lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/B.jsonl")), ("parentToolCallId", json!("t2"))]));
+    frames.push(lifecycle("sub-a", "started", new_owner));
     let dom = project(&frames);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2, "a restart opens a second card");
     let restarted = card(&dom, "running").clone();
     frames.extend([
-        progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))], &[("tokens", json!(999)), ("description", json!("old run"))]),
-        lifecycle("sub-a", "completed", &[("sessionFile", json!("sessions/A.jsonl")), ("parentToolCallId", json!("t1"))]),
+        progress(0, "sub-a", "running", original, &[("tokens", json!(999)), ("description", json!("old run"))]),
+        lifecycle("sub-a", "completed", original),
         json!({"type":"tool_execution_end","toolCallId":"t1","result":{
             "content":[{"type":"text","text":"Old run finished"}],
             "details":{"projectAgentsDir":null,"totalDurationMs":1000,"results":[
@@ -2985,10 +2949,10 @@ fn run_details_a_restarted_id_with_a_new_owner_blocks_late_progress_and_old_resu
     assert_eq!(RunDetails::from_job(newer).and_then(|d| d.description), RunDetails::from_job(&restarted).and_then(|d| d.description));
     assert!(RunDetails::from_job(newer).and_then(|d| d.result).is_none());
     assert_eq!(dom.children_of_kind(newer.id, ElementKind::Usage).count(), 0);
-    frames.push(progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/B.jsonl")), ("parentToolCallId", json!("t2"))], &[("tokens", json!(50)), ("description", json!("new run"))]));
+    frames.push(progress(0, "sub-a", "running", new_owner, &[("tokens", json!(50)), ("description", json!("new run"))]));
     let dom = project(&frames);
     let restarted = card(&dom, "running");
-    let raw = restarted.str_attr(RUN_DETAILS).expect("new run snapshot");
+    let raw = restarted.str_attr(attr::RUN_DETAILS).expect("new run snapshot");
     let d: RunDetails = serde_json::from_str(raw).unwrap();
     assert_eq!(d.description.as_deref(), Some("new run"));
     let usage = only_usage(&dom, restarted.id);
@@ -2998,16 +2962,17 @@ fn run_details_a_restarted_id_with_a_new_owner_blocks_late_progress_and_old_resu
 
 #[test]
 fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_lifecycle() {
+    let owner = &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))];
     let frames = [
         json!({"type": "tool_execution_start", "toolCallId": "task-1", "toolName": "task"}),
-        lifecycle("sub-a", "started", &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))]),
-        progress(0, "sub-a", "running", &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))], &[
+        lifecycle("sub-a", "started", owner),
+        progress(0, "sub-a", "running", owner, &[
             ("resolvedModel", json!("anthropic/claude-sonnet-4-5:high")),
             ("tokens", json!(500)),
             ("contextTokens", json!(400)),
             ("contextWindow", json!(200000)),
         ]),
-        lifecycle("sub-a", "completed", &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))]),
+        lifecycle("sub-a", "completed", owner),
     ];
     let (mut mapper, sink) = feed_into(Mapper::new, &frames);
     let before = sink.dom();
@@ -3058,7 +3023,7 @@ fn run_details_matched_final_result_enriches_a_terminated_run_without_changing_l
     assert_eq!(usage.int_attr(attr::CACHE_READ_TOKENS), Some(0));
     assert_eq!(usage.int_attr(attr::CACHE_WRITE_TOKENS), Some(0));
     assert!(d.activity.is_none() && d.current_tool.is_none(), "transients stay cleared on terminal cards");
-    let raw = node.str_attr(RUN_DETAILS).unwrap();
+    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
     for needle in ["/home/u/", "/tmp/omp/", "patch.diff", "sessions/A.jsonl", "secretSchemaField", "private-patch-body"] {
         assert!(!raw.contains(needle), "{needle} must not leak into the snapshot");
     }
@@ -3069,7 +3034,7 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
     let secret = "sk-ant-0123456789abcdef";
     let host_path = "/home/test/.omp/agent/sessions/priv/p.jsonl";
     let patch_body = format!("diff --git a/src/lib.rs b/src/lib.rs\n{}\n+let x = {secret};\n", "context line repeated to pad well past any preview cap\n".repeat(1000));
-    let frames = vec![
+    let dom = project(&[
         lifecycle("sub-a", "started", &[("sessionFile", json!(host_path))]),
         progress(0, "sub-a", "running", &[
             ("sessionFile", json!(host_path)),
@@ -3087,11 +3052,10 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
             ("apiKey", json!(secret)),
             ("tokens", json!(500)),
         ]),
-    ];
-    let dom = project(&frames);
+    ]);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "availability is shown, not a path");
-    let raw = node.str_attr(RUN_DETAILS).unwrap();
+    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
     for needle in [secret, host_path, "/private/etc/passwd", "https://private.example", "internalSchema", "apiKey", "debugPayload", "diff --git", "context line repeated"] {
         assert!(!raw.contains(needle), "{needle} must not appear in the run details snapshot");
     }
@@ -3110,20 +3074,20 @@ fn run_details_privacy_keeps_paths_credentials_and_unknown_payloads_out() {
 
 #[test]
 fn run_details_restarted_id_without_parent_call_blocks_stale_transcript_progress_and_lifecycle() {
-    let frames = vec![
-        lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/A.jsonl"))]),
-        progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/A.jsonl"))], &[
+    let original = &[("sessionFile", json!("sessions/A.jsonl"))];
+    let dom = project(&[
+        lifecycle("sub-a", "started", original),
+        progress(0, "sub-a", "running", original, &[
             ("description", json!("old run")), ("tokens", json!(100)),
         ]),
-        lifecycle("sub-a", "completed", &[("sessionFile", json!("sessions/A.jsonl"))]),
+        lifecycle("sub-a", "completed", original),
         lifecycle("sub-a", "started", &[("sessionFile", json!("sessions/B.jsonl"))]),
-        progress(0, "sub-a", "running", &[("sessionFile", json!("sessions/A.jsonl"))], &[
+        progress(0, "sub-a", "running", original, &[
             ("description", json!("old revised")), ("stage", json!("stale edit")),
             ("completionPercent", json!(99)), ("currentTool", json!("grep")), ("tokens", json!(999)),
         ]),
-        lifecycle("sub-a", "failed", &[("sessionFile", json!("sessions/A.jsonl"))]),
-    ];
-    let dom = project(&frames);
+        lifecycle("sub-a", "failed", original),
+    ]);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 2, "the restart keeps its own card");
     let older = card(&dom, "done");
     let old_d = RunDetails::from_job(older).expect("old snapshot");
@@ -3140,14 +3104,13 @@ fn run_details_restarted_id_without_parent_call_blocks_stale_transcript_progress
 
 #[test]
 fn run_details_stray_progress_with_a_mismatched_owner_after_start_opens_no_second_row() {
-    let frames = vec![
+    let dom = project(&[
         json!({"type": "tool_execution_start", "toolCallId": "task-1", "toolName": "task"}),
         lifecycle("sub-a", "started", &[("parentToolCallId", json!("task-1"))]),
         progress(0, "sub-a", "running", &[("parentToolCallId", json!("task-9"))], &[
             ("description", json!("intruder")), ("tokens", json!(9)),
         ]),
-    ];
-    let dom = project(&frames);
+    ]);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1, "a contradictory owner never spawns a duplicate row");
     let (node, d) = details(&dom, "sub-a");
     assert!(d.description.is_none(), "the stray progress does not enrich the known run");
@@ -3157,17 +3120,17 @@ fn run_details_stray_progress_with_a_mismatched_owner_after_start_opens_no_secon
 
 #[test]
 fn run_details_contradictory_call_batch_index_progress_does_not_retarget_the_card() {
-    let frames = vec![
+    let owner = &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))];
+    let dom = project(&[
         json!({"type": "tool_execution_start", "toolCallId": "task-1", "toolName": "task"}),
         lifecycle("sub-a", "started", &[("index", json!(3)), ("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))]),
-        progress(3, "sub-a", "running", &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))], &[
+        progress(3, "sub-a", "running", owner, &[
             ("description", json!("real run")), ("tokens", json!(500)),
         ]),
-        progress(0, "sub-a", "running", &[("parentToolCallId", json!("task-1")), ("sessionFile", json!("sessions/A.jsonl"))], &[
+        progress(0, "sub-a", "running", owner, &[
             ("description", json!("impostor")), ("tokens", json!(1)),
         ]),
-    ];
-    let dom = project(&frames);
+    ]);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 1);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.index, Some(3), "a contradictory batch index does not rewrite the established position");
@@ -3181,28 +3144,26 @@ fn run_details_contradictory_call_batch_index_progress_does_not_retarget_the_car
 #[test]
 fn run_details_progress_learns_transcript_availability_without_leaking_the_path_as_session() {
     let host_path = "/home/u/.omp/agent/sessions/A.jsonl";
-    let frames = vec![
+    let dom = project(&[
         lifecycle("sub-a", "started", &[]),
         progress(0, "sub-a", "running", &[("sessionFile", json!(host_path))], &[("tokens", json!(10))]),
-    ];
-    let dom = project(&frames);
+    ]);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(d.transcript_available, Some(true), "progress teaches the availability");
     assert!(node.str_attr(attr::SESSION).is_none(), "the host transcript path never becomes the legacy session attribute");
-    let raw = node.str_attr(RUN_DETAILS).unwrap();
+    let raw = node.str_attr(attr::RUN_DETAILS).unwrap();
     assert!(!raw.contains(host_path), "the path stays out of the snapshot");
 }
 
 #[test]
 fn run_details_settle_clears_the_node_current_tool_attr() {
-    let frames = vec![
+    let dom = project(&[
         lifecycle("sub-a", "started", &[]),
         progress(0, "sub-a", "running", &[], &[
             ("currentTool", json!("grep")), ("currentToolIntent", json!("find TODO")), ("tokens", json!(5)),
         ]),
         lifecycle("sub-a", "completed", &[]),
-    ];
-    let dom = project(&frames);
+    ]);
     let (node, d) = details(&dom, "sub-a");
     assert_eq!(node.str_attr(attr::STATUS), Some("done"));
     assert!(d.current_tool.is_none() && d.activity.is_none());
@@ -3211,15 +3172,14 @@ fn run_details_settle_clears_the_node_current_tool_attr() {
 
 #[test]
 fn run_details_unrelated_tool_end_enriches_nothing_and_opens_no_turn() {
-    let frames = vec![
+    let dom = project(&[
         json!({"type": "tool_execution_end", "toolCallId": "ghost", "result": {
             "content": [{"type": "text", "text": "Ghost finished"}],
             "details": {"results": [
                 {"id": "sub-a", "index": 0, "agent": "builder", "agentSource": "bundled", "exitCode": 0, "output": "done ok", "tokens": 15},
             ]},
         }}),
-    ];
-    let dom = project(&frames);
+    ]);
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Job).count(), 0, "no run matches, so nothing to enrich");
     assert_eq!(dom.iter().filter(|n| n.kind == ElementKind::Turn).count(), 0, "an unrelated result must not synthesize a blank turn");
 }
