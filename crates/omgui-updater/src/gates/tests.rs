@@ -11,7 +11,8 @@ fn old_edit() -> Value {
 #[test]
 fn changelog_chunks_split_between_releases() {
     let v = |s: &str| Version::parse(s).unwrap();
-    let text = changelog_text(&[(v("1.0.0"), "aaaa"), (v("1.1.0"), "bbbb"), (v("1.2.0"), &"c".repeat(40))]);
+    let text = changelog_text(vec![(&v("1.2.0"), &"c".repeat(40)), (&v("1.0.0"), " aaaa "), (&v("1.1.0"), "bbbb")]);
+    assert_eq!(text, format!("## 1.0.0\n\naaaa\n\n## 1.1.0\n\nbbbb\n\n## 1.2.0\n\n{}\n", "c".repeat(40)));
     let chunks = changelog_chunks(&text, 35);
     assert_eq!(chunks.concat(), text, "chunks cover the notes exactly once");
     assert_eq!(chunks.iter().map(|c| c.lines().next().unwrap()).collect::<Vec<_>>(), ["## 1.0.0", "## 1.2.0"]);

@@ -227,36 +227,10 @@ pub enum HoldChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerInfo {
-    pub node: String,
-    pub name: Option<String>,
-    pub app_version: Option<Version>,
-    pub alpns: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Standing {
     Current,
     Behind { majors: u64, minors: u64, patches: u64 },
     Ahead,
     Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProtocolStatus {
-    pub family: String,
-    pub shared: Option<u32>,
-    pub local: Option<u32>,
-    pub peer: Option<u32>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerStanding {
-    pub node: String,
-    pub name: Option<String>,
-    pub app_version: Option<Version>,
-    pub standing: Standing,
-    pub protocols: Vec<ProtocolStatus>,
-    pub can_talk: bool,
 }

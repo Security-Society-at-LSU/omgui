@@ -165,17 +165,15 @@ pub(crate) async fn stage(
 }
 
 async fn reuse(staged: Staged, electron_trust: Option<(&[VerifyingKey], &[Attester])>) -> Result<Staged> {
-    let Some((keys, attesters)) = electron_trust else {
-        return tokio::task::spawn_blocking(move || {
-            verify_payload(&staged)?;
-            Ok(staged)
-        }).await.map_err(omgui_task::join_error).context("verifying staged update")?;
-    };
-    let (keys, attesters) = (keys.to_vec(), attesters.to_vec());
+    let trust = electron_trust.map(|(keys, attesters)| (keys.to_vec(), attesters.to_vec()));
     tokio::task::spawn_blocking(move || {
-        verify_proof(&staged, &keys, &attesters)?;
+        if let Some((keys, attesters)) = &trust {
+            verify_proof(&staged, keys, attesters)?;
+        }
         verify_payload(&staged)?;
-        crate::electron::executable(&staged.payload(), &staged.manifest.version)?;
+        if trust.is_some() {
+            crate::electron::executable(&staged.payload(), &staged.manifest.version)?;
+        }
         Ok(staged)
     }).await.map_err(omgui_task::join_error).context("verifying staged update")?
 }

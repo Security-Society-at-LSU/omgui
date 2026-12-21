@@ -33,19 +33,6 @@ pub(crate) fn http(url: &str) -> impl Fn(reqwest::Error) -> Error + '_ {
     move |e| omgui_util_api::error::err(Errc::Io, format!("request to {url} failed: {e}"))
 }
 
-pub(crate) fn newest<'a>(releases: &'a [Release], current: &Version, prereleases: bool, pin: Option<&Version>) -> Option<&'a Release> {
-    if let Some(pin) = pin {
-        return releases.iter().find(|r| &r.version == pin && pin != current);
-    }
-    releases.iter().filter(|r| &r.version > current && (prereleases || r.version.pre.is_empty())).max_by(|a, b| a.version.cmp(&b.version))
-}
-
-pub(crate) fn between<'a>(releases: &'a [Release], from: &Version, to: &Version) -> Vec<&'a Release> {
-    let mut out: Vec<&Release> = releases.iter().filter(|r| &r.version > from && &r.version <= to).collect();
-    out.sort_by(|a, b| a.version.cmp(&b.version));
-    out
-}
-
 pub(crate) fn cache_key(product: &Product) -> String {
     let policy = if product.prereleases { "include" } else { "stable" };
     let source = match &product.feed {

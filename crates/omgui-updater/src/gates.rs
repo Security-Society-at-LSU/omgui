@@ -307,10 +307,15 @@ fn parse_review(text: &str) -> Result<ChangelogReview> {
     serde_json::from_str(body).map_err(|e| omgui_util_api::error::err(Errc::Parse, format!("invalid review: {e}")))
 }
 
-pub(crate) fn changelog_text(notes: &[(Version, &str)]) -> String {
-    let mut sorted: Vec<&(Version, &str)> = notes.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    sorted.iter().map(|(version, text)| format!("## {version}\n\n{}\n", text.trim())).collect::<Vec<_>>().join("\n")
+pub(crate) fn changelog_text(mut notes: Vec<(&Version, &str)>) -> String {
+    use std::fmt::Write;
+    notes.sort_by_key(|&(version, _)| version);
+    let mut text = String::new();
+    for (version, note) in notes {
+        if !text.is_empty() { text.push('\n'); }
+        writeln!(text, "## {version}\n\n{}", note.trim()).unwrap();
+    }
+    text
 }
 
 fn check_changelog(review: &ChangelogReview) -> CheckResult {
