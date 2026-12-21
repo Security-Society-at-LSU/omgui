@@ -26,6 +26,14 @@ fn near(a: f32, b: f32) -> bool {
 }
 
 #[test]
+fn preset_names_preserve_reserved_slots_and_unknown_ids() {
+    let entrance = [32, 34, 58, u32::MAX].map(|id| preset_name(PresetClass::Entrance, Some(id)));
+    assert_eq!(entrance, ["Effect", "Light speed", "Fold", "Effect"]);
+    let emphasis = [17, 21, 22, 36, 37].map(|id| preset_name(PresetClass::Emphasis, Some(id)));
+    assert_eq!(emphasis, ["Emphasis", "Complementary colour", "Complementary colour", "Shimmer", "Emphasis"]);
+}
+
+#[test]
 fn steps_states_and_transitions_follow_the_timing_tree() {
     let doc = fixture();
     let pres = doc.model();
@@ -94,6 +102,7 @@ fn steps_states_and_transitions_follow_the_timing_tree() {
     let anim = SlideAnimation::new(pres, &slide);
     let steps = anim.steps();
     assert_eq!(steps.iter().map(|s| (s.auto, s.duration_ms)).collect::<Vec<_>>(), [(true, 800), (false, 1000), (true, 1500)]);
+    assert_eq!(steps[1].summary, ["Wipe in Rounded Rectangle 3", "Disappear out Rounded Rectangle 2"]);
     assert_eq!(steps[2].summary, ["Fill colour Rounded Rectangle 4 (not animated)"]);
     assert!(!anim.frame(0, 200).shape(3).visible && anim.frame(0, 400).shape(3).visible);
     let mid = anim.frame(1, 500).shape(4);

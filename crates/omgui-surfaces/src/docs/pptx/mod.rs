@@ -61,10 +61,6 @@ pub struct Shape {
     pub image: Option<String>,
 }
 
-fn is_title(placeholder: Option<&str>) -> bool {
-    matches!(placeholder, Some("title" | "ctrTitle"))
-}
-
 fn text_paragraphs(text: &model::TextBody) -> impl Iterator<Item = String> + '_ {
     text.paragraphs.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect())
 }
@@ -81,7 +77,7 @@ fn visit_elements<'a>(elements: impl IntoIterator<Item = &'a Element>, visible_o
     }
 }
 
-fn shape_view(e: &Element) -> Shape {
+fn shape_view(e: &Element) -> Option<Shape> {
     let (kind, paragraphs, image) = match &e.kind {
         ElementKind::Shape(s) => {
             let paragraphs: Vec<String> = s.text.as_ref().map(|t| text_paragraphs(t).collect()).unwrap_or_default();
@@ -105,9 +101,9 @@ fn shape_view(e: &Element) -> Shape {
             (ShapeKind::Table, rows, None)
         }
         ElementKind::Chart(c) => (ShapeKind::Chart, c.title.iter().cloned().collect(), None),
-        ElementKind::Group(_) => (ShapeKind::Other, Vec::new(), None),
+        ElementKind::Group(_) => return None,
     };
-    Shape {
+    Some(Shape {
         id: e.id,
         name: e.name.clone(),
         kind,
@@ -118,35 +114,28 @@ fn shape_view(e: &Element) -> Shape {
         height: e.xfrm.height,
         paragraphs,
         image,
-    }
-}
-
-fn joined_text<'a>(paragraphs: impl Iterator<Item = &'a String>) -> Option<String> {
-    let lines: Vec<&str> = paragraphs.map(String::as_str).filter(|p| !p.trim().is_empty()).collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    })
 }
 
 fn slide_view(model: &Presentation, slide: &SlideModel) -> Slide {
     let mut shapes = Vec::new();
+    let mut body = Vec::new();
+    let mut title = None;
     let own = slide.elements.iter().filter(|e| e.origin == model::Origin::Slide);
     visit_elements(own, false, &mut |e| {
-        if !matches!(e.kind, ElementKind::Group(_)) {
-            shapes.push(shape_view(e));
+        let Some(shape) = shape_view(e) else { return };
+        let placeholder = shape.placeholder.as_deref();
+        let lines = shape.paragraphs.iter().filter(|p| !p.trim().is_empty());
+        if title.is_none() && matches!(placeholder, Some("title" | "ctrTitle")) {
+            title = Some(lines.map(String::as_str).collect::<Vec<_>>().join("\n"));
+        } else if matches!(shape.kind, ShapeKind::Text | ShapeKind::Table) && placeholder != Some("sldNum") {
+            body.extend(lines.cloned());
         }
+        shapes.push(shape);
     });
-    let title_at = shapes.iter().position(|s| is_title(s.placeholder.as_deref()));
-    let title = title_at.and_then(|i| joined_text(shapes[i].paragraphs.iter()));
-    let body = shapes
-        .iter()
-        .enumerate()
-        .filter(|&(i, s)| {
-            Some(i) != title_at && matches!(s.kind, ShapeKind::Text | ShapeKind::Table) && s.placeholder.as_deref() != Some("sldNum")
-        })
-        .flat_map(|(_, s)| s.paragraphs.iter().filter(|p| !p.trim().is_empty()).cloned())
-        .collect();
     Slide {
         index: slide.index,
-        title,
+        title: title.filter(|s| !s.is_empty()),
         body,
         notes: slide.notes.clone(),
         shapes,
@@ -206,7 +195,7 @@ impl Paged for PptxDoc {
 
     fn render(&self, index: usize, scale: f32, fonts: &Fonts, opts: &RenderOpts) -> Result<Rgba> {
         let slide = page_at(&self.model.slides, index)?;
-        render::render_slide(&self.model, slide, scale, fonts, opts, &|_| model::ShapeState::default(), &|_, _| None)
+        render::render_slide(&self.model, slide, scale, fonts, opts, &anim::Frame::default())
     }
 
     fn animation(&self, index: usize) -> Option<PageAnimation> {
@@ -219,7 +208,7 @@ impl Paged for PptxDoc {
     fn render_frame(&self, index: usize, scale: f32, fonts: &Fonts, opts: &RenderOpts, step: usize, elapsed_ms: u32) -> Result<Rgba> {
         let slide = page_at(&self.model.slides, index)?;
         let frame = anim::SlideAnimation::new(&self.model, slide).frame(step, elapsed_ms);
-        render::render_slide(&self.model, slide, scale, fonts, opts, &|id| frame.shape(id), &|id, i| frame.paragraph(id, i))
+        render::render_slide(&self.model, slide, scale, fonts, opts, &frame)
     }
 
     fn text_boxes(&self, index: usize) -> Vec<TextBox> {

@@ -10,9 +10,8 @@ use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Point, Rect, Stro
 pub(crate) struct Face {
     font: FontArc,
     upem: f32,
-    pub ascent: f32,
-    pub descent: f32,
-    pub gap: f32,
+    ascent: f32,
+    descent: f32,
     outlines: Mutex<HashMap<GlyphId, Option<Arc<Path>>>>,
 }
 
@@ -21,24 +20,15 @@ impl Face {
         let upem = font.units_per_em().unwrap_or(1000.0).max(1.0);
         Arc::new(Self {
             ascent: font.ascent_unscaled() / upem,
-            descent: -font.descent_unscaled() / upem,
-            gap: font.line_gap_unscaled().max(0.0) / upem,
+            descent: -font.descent_unscaled() / upem + font.line_gap_unscaled().max(0.0) / upem,
             upem,
             font,
             outlines: Mutex::default(),
         })
     }
 
-    fn glyph(&self, c: char) -> GlyphId {
-        self.font.glyph_id(c)
-    }
-
     fn advance(&self, id: GlyphId) -> f32 {
         self.font.h_advance_unscaled(id) / self.upem
-    }
-
-    fn kern(&self, a: GlyphId, b: GlyphId) -> f32 {
-        self.font.kern_unscaled(a, b) / self.upem
     }
 
     fn outline(&self, id: GlyphId) -> Option<Arc<Path>> {
@@ -56,9 +46,7 @@ impl Face {
                         Line(a, b) | Quad(a, _, b) | Cubic(a, _, _, b) => (a, b),
                     };
                     if last != Some(a) {
-                        if last.is_some() {
-                            pb.close();
-                        }
+                        pb.close();
                         pb.move_to(a.x * s, -a.y * s);
                     }
                     let (x, y) = (b.x * s, -b.y * s);
@@ -69,9 +57,7 @@ impl Face {
                     }
                     last = Some(b);
                 }
-                if last.is_some() {
-                    pb.close();
-                }
+                pb.close();
                 pb.finish().map(Arc::new)
             })
             .clone()
@@ -90,8 +76,12 @@ pub(crate) struct FontRef {
 
 impl FontRef {
     fn new(face: Arc<Face>, fake_bold: bool, fake_italic: bool) -> Self {
-        let (ascent, descent) = (face.ascent, face.descent + face.gap);
+        let (ascent, descent) = (face.ascent, face.descent);
         Self { face, fake_bold, fake_italic, stretch: 1.0, ascent, descent }
+    }
+
+    fn glyph(&self, ch: char) -> GlyphId {
+        self.face.font.glyph_id(ch)
     }
 
     pub fn advance(&self, id: GlyphId) -> f32 {
@@ -99,7 +89,7 @@ impl FontRef {
     }
 
     fn kern(&self, a: GlyphId, b: GlyphId) -> f32 {
-        self.face.kern(a, b) * self.stretch
+        self.face.font.kern_unscaled(a, b) / self.face.upem * self.stretch
     }
 }
 
@@ -116,7 +106,7 @@ fn office_metrics(family: &str) -> Option<((f32, f32), f32, f32)> {
 fn emulate(mut font: FontRef, family: &str, bold: bool) -> FontRef {
     let Some(((regular, heavy), ascent, descent)) = office_metrics(family) else { return font };
     let target = if bold { heavy } else { regular };
-    let own: f32 = WIDTH_SAMPLE.chars().map(|c| font.face.advance(font.face.glyph(c))).sum();
+    let own: f32 = WIDTH_SAMPLE.chars().map(|c| font.face.advance(font.glyph(c))).sum();
     if own > 0.0 {
         font.stretch = (target / own).clamp(0.7, 1.3);
     }
@@ -133,7 +123,7 @@ static DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
     Arc::new(db)
 });
 static FACES_BY_ID: LazyLock<Mutex<HashMap<fontdb::ID, Option<Arc<Face>>>>> = LazyLock::new(Mutex::default);
-type ResolvedFonts = HashMap<(String, bool, bool), FontRef>;
+type ResolvedFonts = [HashMap<String, FontRef>; 4];
 static RESOLVED: LazyLock<Mutex<ResolvedFonts>> = LazyLock::new(Mutex::default);
 static FALLBACK: [OnceLock<Arc<Face>>; 2] = [const { OnceLock::new() }; 2];
 
@@ -192,14 +182,18 @@ fn lookup(family: &str, bold: bool, italic: bool, fallback: &FontArc) -> FontRef
     emulate(FontRef::new(face.clone(), false, italic), &lower, bold)
 }
 
+fn style_index(bold: bool, italic: bool) -> usize {
+    2 * usize::from(bold) + usize::from(italic)
+}
+
 pub(crate) fn resolve(fonts: &Fonts, family: &str, bold: bool, italic: bool) -> Option<FontRef> {
     let fallback = fonts.face(bold)?;
-    let key = (family.to_owned(), bold, italic);
-    if let Some(font) = RESOLVED.locked().get(&key) {
+    let style = style_index(bold, italic);
+    if let Some(font) = RESOLVED.locked()[style].get(family) {
         return Some(font.clone());
     }
     let font = lookup(family, bold, italic, fallback);
-    RESOLVED.locked().insert(key, font.clone());
+    RESOLVED.locked()[style].insert(family.to_owned(), font.clone());
     Some(font)
 }
 
@@ -237,21 +231,30 @@ impl Seg {
         }
     }
 
+    fn matches_font(&self, other: Option<&FontRef>, check_style: bool) -> bool {
+        match (self.font.as_ref(), other) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.face, &b.face)
+                && (!check_style || (a.fake_bold, a.fake_italic, a.stretch) == (b.fake_bold, b.fake_italic, b.stretch)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
         self.glyphs.iter().map(|g| g.ch)
     }
 }
 
-fn glyph(font: Option<&FontRef>, ch: char, size: f32, fallback: impl FnOnce() -> Option<FontRef>) -> (Option<FontRef>, GlyphId, f32) {
-    let id = font.map_or(GlyphId(0), |f| f.face.glyph(ch));
+fn glyph<'a>(font: Option<&'a FontRef>, ch: char, size: f32, fallback: impl FnOnce() -> Option<&'a FontRef>) -> (Option<&'a FontRef>, GlyphId, f32) {
+    let id = font.map_or(GlyphId(0), |f| f.glyph(ch));
     if id.0 == 0 && let Some(f) = fallback() {
-        let alternate = f.face.glyph(ch);
+        let alternate = f.glyph(ch);
         if alternate.0 != 0 {
             let advance = f.advance(alternate) * size;
             return (Some(f), alternate, advance);
         }
     }
-    (font.cloned(), id, font.map_or(BOX_ADVANCE * size, |f| f.advance(id) * size))
+    (font, id, font.map_or(BOX_ADVANCE * size, |f| f.advance(id) * size))
 }
 
 pub(crate) struct Line {
@@ -270,10 +273,9 @@ pub(crate) struct TextLayout {
     pub to_local: Transform,
 }
 
-#[derive(Clone)]
-struct Pg {
+struct Pg<'a> {
     run: usize,
-    font: Option<FontRef>,
+    font: Option<&'a FontRef>,
     id: GlyphId,
     size: f32,
     advance: f32,
@@ -331,6 +333,8 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
     let columns = if bp.wrap { bp.columns.max(1) } else { 1 };
     let col_w = lw / columns as f32;
     let wrap_w = if bp.wrap && !stacked { col_w } else { f32::INFINITY };
+    let fallbacks = [const { std::cell::OnceCell::new() }; 4];
+    let fallback = |bold, italic| fallbacks[style_index(bold, italic)].get_or_init(|| resolve(fonts, "", bold, italic)).as_ref();
     let mut lines: Vec<Line> = Vec::new();
     let mut y = 0.0f32;
     for (pi, para) in body.paragraphs.iter().enumerate() {
@@ -342,19 +346,19 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
         for (ri, run) in para.runs.iter().enumerate() {
             let (size, font) = &styles[ri];
             if matches!(run.kind, RunKind::Break) {
-                glyphs.push(Pg { run: ri, font: font.clone(), id: GlyphId(0), size: *size, advance: 0.0, ch: '\n', space: true });
+                glyphs.push(Pg { run: ri, font: font.as_ref(), id: GlyphId(0), size: *size, advance: 0.0, ch: '\n', space: true });
                 continue;
             }
             let base = if run.props.baseline != 0.0 { *size * ESCAPEMENT_SCALE } else { *size };
-            let mut prev: Option<(GlyphId, *const Face)> = None;
+            let mut prev: Option<(GlyphId, &Arc<Face>)> = None;
             let mut push = |ch: char, size: f32| {
                 let ch = if matches!(ch, '\u{b}' | '\r') { '\n' } else { ch };
                 let space = ch.is_whitespace();
                 let (font, id, mut advance) = glyph(font.as_ref(), ch, size, || {
-                    if space { None } else { resolve(fonts, "", run.props.bold, run.props.italic) }
+                    if space { None } else { fallback(run.props.bold, run.props.italic) }
                 });
-                if let (Some(f), Some((p, face))) = (&font, prev)
-                    && std::ptr::eq(face, Arc::as_ptr(&f.face))
+                if let (Some(f), Some((p, face))) = (font, prev)
+                    && Arc::ptr_eq(face, &f.face)
                     && let Some(last) = glyphs.last_mut()
                 {
                     last.advance += f.kern(p, id) * size.min(last.size);
@@ -363,7 +367,7 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                     advance = 0.0;
                 }
                 advance += run.props.spacing;
-                prev = font.as_ref().map(|f| (id, Arc::as_ptr(&f.face)));
+                prev = font.map(|f| (id, &f.face));
                 glyphs.push(Pg { run: ri, font, id, size, advance, ch, space });
                 if stacked && !space {
                     glyphs.push(Pg { run: ri, font: None, id: GlyphId(0), size, advance: 0.0, ch: '\n', space: true });
@@ -391,8 +395,8 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
             } else {
                 for c in b.text.chars() {
                     let ch = if symbol { symbol_char(wingdings, c) } else { c };
-                    let (face, id, advance) = glyph(font.as_ref(), ch, size, || resolve(fonts, "", false, false));
-                    if seg.glyphs.is_empty() { seg.font = face; }
+                    let (face, id, advance) = glyph(font.as_ref(), ch, size, || fallback(false, false));
+                    if seg.glyphs.is_empty() { seg.font = face.cloned(); }
                     seg.glyphs.push(Glyph { id, x: seg.width, advance, ch });
                     seg.width += advance;
                 }
@@ -507,13 +511,7 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                     !s.bullet
                         && s.size == g.size
                         && s.color == props.color
-                        && match (&s.font, &g.font) {
-                            (Some(a), Some(b)) => {
-                                Arc::ptr_eq(&a.face, &b.face) && a.fake_bold == b.fake_bold && a.fake_italic == b.fake_italic && a.stretch == b.stretch
-                            }
-                            (None, None) => true,
-                            _ => false,
-                        }
+                        && s.matches_font(g.font, true)
                         && s.underline == underline(props)
                         && s.strike == strike(props)
                         && s.rise == rise
@@ -525,7 +523,7 @@ pub(crate) fn layout(body: &TextBody, rect: (f32, f32, f32, f32), fonts: &Fonts)
                         strike: strike(props),
                         rise,
                         highlight: props.highlight,
-                        ..Seg::new(g.font.clone(), g.size, props.color, cx)
+                        ..Seg::new(g.font.cloned(), g.size, props.color, cx)
                     });
                 }
                 let seg = segs.last_mut().expect("pushed above");
@@ -612,12 +610,13 @@ fn shift(line: &mut Line, dx: f32, dy: f32) {
     }
 }
 
+pub(super) fn sk_color(c: Color, alpha: f32) -> tiny_skia::Color {
+    let [r, g, b, a] = c.0;
+    tiny_skia::Color::from_rgba8(r, g, b, (f32::from(a) * alpha.clamp(0.0, 1.0)).round() as u8)
+}
+
 pub(super) fn paint(color: Color, alpha: f32) -> Paint<'static> {
-    let [r, g, b, a] = color.0;
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(r, g, b, (f32::from(a) * alpha.clamp(0.0, 1.0)).round() as u8);
-    paint.anti_alias = true;
-    paint
+    Paint { shader: tiny_skia::Shader::SolidColor(sk_color(color, alpha)), anti_alias: true, ..Paint::default() }
 }
 
 pub(super) fn fill_rect(pixmap: &mut PixmapMut, (x, y, w, h): (f32, f32, f32, f32), color: Color, alpha: f32, ts: Transform) {
@@ -687,7 +686,7 @@ pub(crate) fn draw_line(pixmap: &mut PixmapMut, line: &Line, ts: Transform, alph
 pub(crate) fn measure(fonts: &Fonts, family: &str, bold: bool, size: f32, text: &str) -> f32 {
     let font = resolve(fonts, family, bold, false);
     text.chars()
-        .map(|c| font.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(f.face.glyph(c)) * size))
+        .map(|c| font.as_ref().map_or(BOX_ADVANCE * size, |f| f.advance(f.glyph(c)) * size))
         .sum()
 }
 
@@ -705,14 +704,9 @@ pub(super) fn label(fonts: &Fonts, text: &str, (x, y): (f32, f32), style: LabelS
     let mut segs: Vec<Seg> = Vec::new();
     let mut cx = x;
     for ch in text.chars() {
-        let (f, id, advance) = glyph(font.as_ref(), ch, size, || if ch.is_whitespace() { None } else { fallback.clone() });
-        let same = segs.last().is_some_and(|s| match (&s.font, &f) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.face, &b.face),
-            (None, None) => true,
-            _ => false,
-        });
-        if !same {
-            segs.push(Seg::new(f, size, color, cx));
+        let (f, id, advance) = glyph(font.as_ref(), ch, size, || if ch.is_whitespace() { None } else { fallback.as_ref() });
+        if segs.last().is_none_or(|seg| !seg.matches_font(f, false)) {
+            segs.push(Seg::new(f.cloned(), size, color, cx));
         }
         let seg = segs.last_mut().expect("pushed above");
         seg.glyphs.push(Glyph { id, x: cx - seg.x, advance, ch });

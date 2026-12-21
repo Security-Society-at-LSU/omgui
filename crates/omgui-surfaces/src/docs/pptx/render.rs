@@ -1,7 +1,8 @@
+use super::anim::Frame;
 use super::draw_chart;
 use super::geometry::{self, Outline, polyline};
 use super::model::*;
-use super::text_layout::{self, Line as TextLine, TextLayout};
+use super::text_layout::{self, Line as TextLine, TextLayout, sk_color};
 use crate::docs::raster::Fonts;
 use crate::docs::{RenderOpts, Result, Rgba, TextBox, request};
 use omgui_util_api::LockExt;
@@ -12,9 +13,6 @@ use tiny_skia::{
     FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Mask, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap,
     PixmapMut, PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, Transform,
 };
-
-type StateFn<'a> = &'a dyn Fn(u32) -> ShapeState;
-type ParaFn<'a> = &'a dyn Fn(u32, usize) -> Option<ShapeState>;
 
 const MAX_IMAGE: u32 = 2048;
 const MAX_PIXELS: u64 = 64 << 20;
@@ -35,8 +33,7 @@ struct Ctx<'a> {
     pres: &'a Presentation,
     fonts: &'a Fonts,
     scale: f32,
-    state: StateFn<'a>,
-    para_state: ParaFn<'a>,
+    frame: &'a Frame,
 }
 
 pub(crate) fn render_slide(
@@ -45,8 +42,7 @@ pub(crate) fn render_slide(
     scale: f32,
     fonts: &Fonts,
     opts: &RenderOpts,
-    state: &dyn Fn(u32) -> ShapeState,
-    para_state: &dyn Fn(u32, usize) -> Option<ShapeState>,
+    frame: &Frame,
 ) -> Result<Rgba> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(request(format!("render scale {scale} must be positive")));
@@ -58,7 +54,7 @@ pub(crate) fn render_slide(
     let mut pixmap = Pixmap::new(width, height).ok_or_else(|| request(format!("cannot render a {width}x{height} slide")))?;
     let [r, g, b, a] = opts.palette.page.0;
     pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, a));
-    let ctx = Ctx { pres, fonts, scale, state, para_state };
+    let ctx = Ctx { pres, fonts, scale, frame };
     let page = Transform::from_scale(scale, scale);
     if let Some(bg) = &slide.background {
         let full = PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, pres.size.width, pres.size.height).expect("positive page size"));
@@ -151,9 +147,9 @@ fn device_scale(ts: &Transform) -> f32 {
 }
 
 fn map(ts: &Transform, x: f32, y: f32) -> (f32, f32) {
-    let mut p = [Point::from_xy(x, y)];
-    ts.map_points(&mut p);
-    (p[0].x, p[0].y)
+    let mut p = Point::from_xy(x, y);
+    ts.map_point(&mut p);
+    (p.x, p.y)
 }
 
 fn reveal_polygon(rect: (f32, f32, f32, f32), reveal: &Reveal) -> Vec<(f32, f32)> {
@@ -263,7 +259,7 @@ fn placement(ctx: &Ctx, e: &Element, parent: Transform) -> Option<(ShapeState, X
     if e.hidden {
         return None;
     }
-    let st = (ctx.state)(e.id);
+    let st = ctx.frame.shape(e.id);
     if !st.visible || st.opacity <= 0.0 {
         return None;
     }
@@ -345,7 +341,7 @@ fn draw_animated_paragraphs(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfr
     let Some(text) = &shape.text else { return };
     let mut layout = None;
     for para in 0..text.paragraphs.len() {
-        let Some(st) = (ctx.para_state)(e.id, para) else { continue };
+        let Some(st) = ctx.frame.paragraph(e.id, para) else { continue };
         if !st.visible || st.opacity <= 0.0 {
             continue;
         }
@@ -394,7 +390,7 @@ fn draw_element(ctx: &Ctx, px: &mut PixmapMut, e: &Element, xf: &Xfrm, slide_ts:
                 let (text_ts, mirrored) = text_space(ts, w);
                 let layout = text_layout::layout(text, text_rect(text, xf, mirrored, || outline.text), ctx.fonts);
                 let layout_ts = text_ts.pre_concat(layout.to_local);
-                for line in layout.lines.iter().filter(|l| (ctx.para_state)(e.id, l.para).is_none()) {
+                for line in layout.lines.iter().filter(|l| ctx.frame.paragraph(e.id, l.para).is_none()) {
                     draw_text_line(ctx, px, line, layout_ts, alpha);
                 }
                 return Some((mirrored, layout));
@@ -458,11 +454,6 @@ fn draw_outline(ctx: &Ctx, px: &mut PixmapMut, outline: &Outline, style: Outline
             stroke_path(ctx, px, &sp.path, line, size, ts, alpha);
         }
     }
-}
-
-fn sk_color(c: Color, alpha: f32) -> tiny_skia::Color {
-    let [r, g, b, a] = c.0;
-    tiny_skia::Color::from_rgba8(r, g, b, (f32::from(a) * alpha.clamp(0.0, 1.0)).round() as u8)
 }
 
 fn fill_path(ctx: &Ctx, px: &mut PixmapMut, path: &Path, rule: FillRule, fill: &Fill, space: PaintSpace) {

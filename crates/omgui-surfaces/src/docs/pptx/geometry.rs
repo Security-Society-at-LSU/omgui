@@ -20,8 +20,7 @@ pub(crate) struct Outline {
 struct Pb {
     pb: PathBuilder,
     cur: (f32, f32),
-    start: (f32, f32),
-    open: bool,
+    start: Option<(f32, f32)>,
 }
 
 fn param(wr: f32, hr: f32, deg: f32) -> f32 {
@@ -36,17 +35,18 @@ fn on_ellipse(cx: f32, cy: f32, wr: f32, hr: f32, deg: f32) -> (f32, f32) {
 
 impl Pb {
     fn new() -> Self {
-        Self { pb: PathBuilder::new(), cur: (0.0, 0.0), start: (0.0, 0.0), open: false }
+        Self { pb: PathBuilder::new(), cur: (0.0, 0.0), start: None }
     }
 
     fn m(&mut self, x: f32, y: f32) -> &mut Self {
         self.pb.move_to(x, y);
-        (self.cur, self.start, self.open) = ((x, y), (x, y), true);
+        self.cur = (x, y);
+        self.start = Some(self.cur);
         self
     }
 
     fn l(&mut self, x: f32, y: f32) -> &mut Self {
-        if !self.open {
+        if self.start.is_none() {
             return self.m(x, y);
         }
         self.pb.line_to(x, y);
@@ -55,29 +55,22 @@ impl Pb {
     }
 
     fn c(&mut self, a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> &mut Self {
-        if !self.open {
-            self.m(self.cur.0, self.cur.1);
-        }
+        self.start.get_or_insert(self.cur);
         self.pb.cubic_to(a.0, a.1, b.0, b.1, p.0, p.1);
         self.cur = p;
         self
     }
 
     fn q(&mut self, a: (f32, f32), p: (f32, f32)) -> &mut Self {
-        if !self.open {
-            self.m(self.cur.0, self.cur.1);
-        }
+        self.start.get_or_insert(self.cur);
         self.pb.quad_to(a.0, a.1, p.0, p.1);
         self.cur = p;
         self
     }
 
     fn z(&mut self) -> &mut Self {
-        if self.open {
-            self.pb.close();
-            self.cur = self.start;
-            self.open = false;
-        }
+        self.pb.close();
+        self.cur = self.start.take().unwrap_or(self.cur);
         self
     }
 

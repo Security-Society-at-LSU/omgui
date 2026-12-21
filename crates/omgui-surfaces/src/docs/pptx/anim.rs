@@ -7,15 +7,14 @@ type Key = (u32, Option<usize>);
 struct Item<'a> {
     begin: f32,
     dur: f32,
-    repeat: f32,
-    reverse: bool,
     bhv: &'a Behavior,
 }
 
 impl Item<'_> {
     fn total(&self) -> f32 {
-        let cycles = if self.repeat.is_finite() { self.repeat.max(0.0) } else { 1.0 };
-        self.dur * cycles * if self.reverse { 2.0 } else { 1.0 }
+        let repeat = self.bhv.common.repeat_count.unwrap_or(1.0);
+        let cycles = if repeat.is_finite() { repeat.max(0.0) } else { 1.0 };
+        self.dur * cycles * if self.bhv.common.auto_reverse { 2.0 } else { 1.0 }
     }
 
     fn progress(&self, t: f32, remove: bool) -> Option<f32> {
@@ -23,17 +22,18 @@ impl Item<'_> {
             return None;
         }
         let local = t - self.begin;
-        let finished = self.repeat.is_finite() && local >= self.total();
+        let finite = self.bhv.common.repeat_count.is_none_or(f32::is_finite);
+        let finished = finite && local >= self.total();
         if (finished || t == f32::INFINITY) && (remove || self.bhv.common.fill.as_deref() == Some("remove")) {
             return None;
         }
         if self.dur <= 0.0 {
             return Some(1.0);
         }
-        if finished || !self.repeat.is_finite() && t == f32::INFINITY {
-            return Some(if self.reverse { 0.0 } else { 1.0 });
+        if finished || !finite && t == f32::INFINITY {
+            return Some(if self.bhv.common.auto_reverse { 0.0 } else { 1.0 });
         }
-        let span = self.dur * if self.reverse { 2.0 } else { 1.0 };
+        let span = self.dur * if self.bhv.common.auto_reverse { 2.0 } else { 1.0 };
         let phase = (local % span) / self.dur;
         Some(if phase > 1.0 { 2.0 - phase } else { phase })
     }
@@ -41,11 +41,9 @@ impl Item<'_> {
 
 struct Effect<'a> {
     step: usize,
-    class: Option<PresetClass>,
-    preset_id: Option<u32>,
+    common: &'a CommonTime,
     begin: f32,
     end: f32,
-    remove: bool,
     supported: bool,
     media: bool,
     items: Vec<Item<'a>>,
@@ -81,16 +79,21 @@ struct Plan {
 pub(crate) struct SlideAnimation<'a> {
     effects: Vec<Effect<'a>>,
     plans: Vec<Plan>,
-    hidden: HashSet<Key>,
     interactive: Vec<String>,
     elements: HashMap<u32, &'a Element>,
     paragraphs: ParagraphCounts,
     size: (f32, f32),
 }
 
+#[derive(Default)]
 pub(crate) struct Frame(HashMap<Key, Acc>);
 
 impl Frame {
+    #[cfg(test)]
+    pub(super) fn single(id: u32, paragraph: Option<usize>, base: ShapeState) -> Self {
+        Self(HashMap::from([((id, paragraph), Acc { base, ..Acc::default() })]))
+    }
+
     pub fn shape(&self, id: u32) -> ShapeState {
         self.0.get(&(id, None)).map(Acc::state).unwrap_or_default()
     }
@@ -162,14 +165,12 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new_effect(&mut self, c: &CommonTime, begin: f32) -> usize {
+    fn new_effect(&mut self, c: &'a CommonTime, begin: f32) -> usize {
         self.effects.push(Effect {
             step: self.step,
-            class: c.preset_class,
-            preset_id: c.preset_id,
+            common: c,
             begin,
             end: begin,
-            remove: c.fill.as_deref() == Some("remove"),
             supported: !matches!(c.preset_class, Some(PresetClass::Verb | PresetClass::MediaCall)),
             media: false,
             items: Vec::new(),
@@ -189,10 +190,7 @@ impl<'a> Builder<'a> {
                     Some(Time::Ms(d)) => Some(d as f32),
                     _ => None,
                 };
-                let mut end = b;
-                for child in children {
-                    end = end.max(self.walk(child, b, own.or(inherited), effect));
-                }
+                let end = children.iter().fold(b, |end, child| end.max(self.walk(child, b, own.or(inherited), effect)));
                 let end = own.map_or(end, |d| b + d);
                 if let Some(e) = effect.filter(|&e| self.effects[e].begin == b && common.preset_class.is_some()) {
                     self.effects[e].end = self.effects[e].end.max(end);
@@ -200,11 +198,8 @@ impl<'a> Builder<'a> {
                 end
             }
             TimeNode::Seq(s) => {
-                let mut t = begin + delay(&s.common).unwrap_or(0.0);
-                for child in &s.children {
-                    t = self.walk(child, t, inherited, effect);
-                }
-                t
+                let start = begin + delay(&s.common).unwrap_or(0.0);
+                s.children.iter().fold(start, |t, child| self.walk(child, t, inherited, effect))
             }
             TimeNode::Behavior(bhv) => {
                 let c = &bhv.common;
@@ -215,7 +210,7 @@ impl<'a> Builder<'a> {
                     Some(Time::Indefinite) => 0.0,
                     None => inherited.unwrap_or(0.0),
                 };
-                let item = Item { begin: b, dur, repeat: c.repeat_count.unwrap_or(1.0), reverse: c.auto_reverse, bhv };
+                let item = Item { begin: b, dur, bhv };
                 let end = b + item.total();
                 let e = &mut self.effects[effect];
                 e.supported &= supported(bhv);
@@ -225,10 +220,7 @@ impl<'a> Builder<'a> {
             }
             TimeNode::Media { common, .. } => {
                 let b = begin + delay(common).unwrap_or(0.0);
-                let e = match effect {
-                    Some(e) => e,
-                    None => self.new_effect(common, b),
-                };
+                let e = effect.unwrap_or_else(|| self.new_effect(common, b));
                 self.effects[e].supported = false;
                 self.effects[e].media = true;
                 b
@@ -256,7 +248,7 @@ impl<'a> SlideAnimation<'a> {
             for child in &seq.children {
                 builder.walk(child, 0.0, None, None);
             }
-            for e in builder.effects.iter().filter(|e| e.class.is_some() || e.media) {
+            for e in builder.effects.iter().filter(|e| e.common.preset_class.is_some() || e.media) {
                 anim.interactive.push(format!("{} on click of {trigger} (not animated)", anim.describe(e)));
             }
         }
@@ -277,14 +269,6 @@ impl<'a> SlideAnimation<'a> {
         }
         anim.effects = builder.effects;
         anim.effects.sort_by(|a, b| (a.step, a.begin).partial_cmp(&(b.step, b.begin)).unwrap_or(std::cmp::Ordering::Equal));
-        let mut seen = HashSet::new();
-        for e in &anim.effects {
-            for key in e.keys(&anim.paragraphs) {
-                if seen.insert(key) && e.class == Some(PresetClass::Entrance) {
-                    anim.hidden.insert(key);
-                }
-            }
-        }
         anim
     }
 
@@ -294,8 +278,12 @@ impl<'a> SlideAnimation<'a> {
             auto: plan.auto,
             summary: Vec::new(),
         }).collect();
-        for effect in self.effects.iter().filter(|e| e.class.is_some() || e.media) {
-            steps[effect.step].summary.push(self.summary(effect));
+        for effect in self.effects.iter().filter(|e| e.common.preset_class.is_some() || e.media) {
+            let mut summary = self.describe(effect);
+            if !effect.supported {
+                summary.push_str(" (not animated)");
+            }
+            steps[effect.step].summary.push(summary);
         }
         if let Some(first) = steps.first_mut() {
             first.summary.extend(self.interactive.iter().cloned());
@@ -311,11 +299,6 @@ impl<'a> SlideAnimation<'a> {
         self.elements.get(&id).filter(|e| !e.name.is_empty()).map_or_else(|| format!("shape {id}"), |e| e.name.clone())
     }
 
-    fn summary(&self, e: &Effect<'_>) -> String {
-        let text = self.describe(e);
-        if e.supported { text } else { format!("{text} (not animated)") }
-    }
-
     fn describe(&self, e: &Effect<'_>) -> String {
         let mut keys = e.keys(&self.paragraphs).peekable();
         let name = keys.peek().map(|(id, _)| self.name(*id)).unwrap_or_else(|| "slide".to_owned());
@@ -326,34 +309,40 @@ impl<'a> SlideAnimation<'a> {
             (Some(p), None) => format!("{name} (paragraph {})", p + 1),
             (Some(first), Some(last)) => format!("{name} (paragraphs {}–{})", first + 1, last + 1),
         };
-        match e.class {
-            Some(PresetClass::Entrance) => format!("{} in {target}", preset_name(PresetClass::Entrance, e.preset_id)),
-            Some(PresetClass::Exit) => format!("{} out {target}", preset_name(PresetClass::Exit, e.preset_id)),
-            Some(PresetClass::Emphasis) => format!("{} {target}", preset_name(PresetClass::Emphasis, e.preset_id)),
-            Some(PresetClass::Path) => format!("Motion path {target}"),
-            Some(PresetClass::Verb) => format!("Verb {target}"),
-            Some(PresetClass::MediaCall) | None => format!("Play media {target}"),
+        let class = e.common.preset_class.unwrap_or(PresetClass::MediaCall);
+        let name = preset_name(class, e.common.preset_id);
+        match class {
+            PresetClass::Entrance => format!("{name} in {target}"),
+            PresetClass::Exit => format!("{name} out {target}"),
+            _ => format!("{name} {target}"),
         }
     }
 
     pub fn frame(&self, step: usize, elapsed_ms: u32) -> Frame {
-        let mut acc = HashMap::<Key, Acc>::with_capacity(self.hidden.len());
-        for &key in &self.hidden {
-            acc.entry(key).or_default().base.visible = false;
+        let mut acc = HashMap::<Key, Acc>::new();
+        let mut seen = HashSet::new();
+        for e in &self.effects {
+            for key in e.keys(&self.paragraphs) {
+                if seen.insert(key) && e.common.preset_class == Some(PresetClass::Entrance) {
+                    acc.entry(key).or_default().base.visible = false;
+                }
+            }
         }
-        for e in self.effects.iter().filter(|e| e.step <= step) {
+        drop(seen);
+        for e in self.effects.iter().take_while(|e| e.step <= step) {
             let t = if e.step < step { f32::INFINITY } else { elapsed_ms as f32 };
             if t <= e.begin {
                 continue;
             }
-            if e.class == Some(PresetClass::Entrance) {
+            if e.common.preset_class == Some(PresetClass::Entrance) {
                 for key in e.keys(&self.paragraphs) {
                     acc.entry(key).or_default().base.visible = true;
                 }
             }
+            let remove = e.common.fill.as_deref() == Some("remove");
             for item in &e.items {
                 let Some(target) = item.bhv.target.as_ref() else { continue };
-                let Some(p) = item.progress(t, e.remove) else { continue };
+                let Some(p) = item.progress(t, remove) else { continue };
                 let xf = self.elements.get(&target.shape).map(|e| e.xfrm).unwrap_or_default();
                 let (sw, sh) = self.size;
                 let vars = Vars { x: (xf.x + xf.width / 2.0) / sw, y: (xf.y + xf.height / 2.0) / sh, w: xf.width / sw, h: xf.height / sh };
@@ -361,7 +350,7 @@ impl<'a> SlideAnimation<'a> {
                     self.apply(acc.entry(key).or_default(), item.bhv, p, &vars);
                 }
             }
-            if e.class == Some(PresetClass::Exit) && t >= e.end && !e.remove {
+            if e.common.preset_class == Some(PresetClass::Exit) && t >= e.end && !remove {
                 for key in e.keys(&self.paragraphs) {
                     acc.entry(key).or_default().base.visible = false;
                 }
@@ -716,99 +705,35 @@ impl Expr<'_> {
 }
 
 fn preset_name(class: PresetClass, id: Option<u32>) -> &'static str {
-    let id = id.unwrap_or(0);
+    const ENTRANCE_EXIT: [&str; 59] = [
+        "Effect", "Appear", "Fly", "Blinds", "Box",
+        "Checkerboard", "Circle", "Crawl", "Diamond", "Dissolve",
+        "Fade", "Flash", "Peek", "Plus", "Random bars",
+        "Spiral", "Split", "Stretch", "Strips", "Swivel",
+        "Wedge", "Wheel", "Wipe", "Zoom", "Random effect",
+        "Boomerang", "Bounce", "Colour typewriter", "Credits", "Ease",
+        "Float", "Grow & turn", "Effect", "Effect", "Light speed",
+        "Pinwheel", "Effect", "Rise", "Swish", "Thin line",
+        "Unfold", "Whip", "Float", "Centre revolve", "Effect",
+        "Fade swivel", "Effect", "Float down", "Sling", "Spinner",
+        "Compress", "Zip", "Arc", "Zoom", "Glide",
+        "Expand", "Flip", "Effect", "Fold",
+    ];
+    const EMPHASIS: [&str; 37] = [
+        "Emphasis", "Fill colour", "Font change", "Font colour", "Font size",
+        "Font style", "Grow/shrink", "Line colour", "Spin", "Transparency",
+        "Bold flash", "Emphasis", "Emphasis", "Emphasis", "Blast",
+        "Bold reveal", "Brush on colour", "Emphasis", "Brush on underline", "Colour blend",
+        "Colour wave", "Complementary colour", "Complementary colour", "Contrasting colour", "Darken",
+        "Desaturate", "Flash bulb", "Flicker", "Grow with colour", "Emphasis",
+        "Lighten", "Style emphasis", "Teeter", "Vertical grow", "Wave",
+        "Blink", "Shimmer",
+    ];
+    let id = id.unwrap_or_default() as usize;
     match class {
-        PresetClass::Entrance | PresetClass::Exit => {
-            let appear = if class == PresetClass::Entrance { "Appear" } else { "Disappear" };
-            match id {
-                1 => appear,
-                2 => "Fly",
-                3 => "Blinds",
-                4 => "Box",
-                5 => "Checkerboard",
-                6 => "Circle",
-                7 => "Crawl",
-                8 => "Diamond",
-                9 => "Dissolve",
-                10 => "Fade",
-                11 => "Flash",
-                12 => "Peek",
-                13 => "Plus",
-                14 => "Random bars",
-                15 => "Spiral",
-                16 => "Split",
-                17 => "Stretch",
-                18 => "Strips",
-                19 => "Swivel",
-                20 => "Wedge",
-                21 => "Wheel",
-                22 => "Wipe",
-                23 => "Zoom",
-                24 => "Random effect",
-                25 => "Boomerang",
-                26 => "Bounce",
-                27 => "Colour typewriter",
-                28 => "Credits",
-                29 => "Ease",
-                30 => "Float",
-                31 => "Grow & turn",
-                34 => "Light speed",
-                35 => "Pinwheel",
-                37 => "Rise",
-                38 => "Swish",
-                39 => "Thin line",
-                40 => "Unfold",
-                41 => "Whip",
-                42 => "Float",
-                43 => "Centre revolve",
-                45 => "Fade swivel",
-                47 => "Float down",
-                48 => "Sling",
-                49 => "Spinner",
-                50 => "Compress",
-                51 => "Zip",
-                52 => "Arc",
-                53 => "Zoom",
-                54 => "Glide",
-                55 => "Expand",
-                56 => "Flip",
-                58 => "Fold",
-                _ => "Effect",
-            }
-        }
-        PresetClass::Emphasis => match id {
-            1 => "Fill colour",
-            2 => "Font change",
-            3 => "Font colour",
-            4 => "Font size",
-            5 => "Font style",
-            6 => "Grow/shrink",
-            7 => "Line colour",
-            8 => "Spin",
-            9 => "Transparency",
-            10 => "Bold flash",
-            14 => "Blast",
-            15 => "Bold reveal",
-            16 => "Brush on colour",
-            18 => "Brush on underline",
-            19 => "Colour blend",
-            20 => "Colour wave",
-            21 | 22 => "Complementary colour",
-            23 => "Contrasting colour",
-            24 => "Darken",
-            25 => "Desaturate",
-            26 => "Flash bulb",
-            27 => "Flicker",
-            28 => "Grow with colour",
-            30 => "Lighten",
-            31 => "Style emphasis",
-            32 => "Teeter",
-            33 => "Vertical grow",
-            34 => "Wave",
-            35 => "Blink",
-            36 => "Shimmer",
-            _ => "Emphasis",
-        },
+        PresetClass::Exit if id == 1 => "Disappear",
+        PresetClass::Entrance | PresetClass::Exit => ENTRANCE_EXIT.get(id).copied().unwrap_or("Effect"),
+        PresetClass::Emphasis => EMPHASIS.get(id).copied().unwrap_or("Emphasis"),
         PresetClass::Path => "Motion path",
         PresetClass::Verb => "Verb",
         PresetClass::MediaCall => "Play media",

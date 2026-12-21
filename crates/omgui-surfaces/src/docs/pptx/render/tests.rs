@@ -37,8 +37,7 @@ fn shape_states_groups_and_gradients_apply() {
     let fonts = Fonts::none();
     let opts = RenderOpts::default();
     let (pres, slide) = deck(vec![shape(1, xf(10.0, 10.0, 20.0, 20.0), Fill::Solid(RED), None)]);
-    let none = |_: u32, _: usize| None;
-    let draw = |state: ShapeState| render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| state, &none).unwrap();
+    let draw = |state: ShapeState| render_slide(&pres, &slide, 1.0, &fonts, &opts, &Frame::single(1, None, state)).unwrap();
     let base = draw(ShapeState::default());
     assert_eq!(base.pixel(20, 20), Some([255, 0, 0, 255]));
     let moved = draw(ShapeState { offset: (100.0, 0.0), ..ShapeState::default() });
@@ -54,15 +53,15 @@ fn shape_states_groups_and_gradients_apply() {
     let child = shape(2, xf(0.0, 0.0, 20.0, 20.0), Fill::Solid(RED), None);
     let group = Element { id: 3, kind: ElementKind::Group(vec![child]), xfrm: Xfrm { flip_h: true, ..xf(0.0, 0.0, 100.0, 20.0) }, ..shape(3, xf(0.0, 0.0, 0.0, 0.0), Fill::Solid(RED), None) };
     let (pres, slide) = deck(vec![group]);
-    let state = |id: u32| if id == 3 { ShapeState { offset: (0.0, 50.0), ..ShapeState::default() } } else { ShapeState::default() };
-    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &state, &none).unwrap();
+    let frame = Frame::single(3, None, ShapeState { offset: (0.0, 50.0), ..ShapeState::default() });
+    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &frame).unwrap();
     assert_eq!((page.pixel(90, 60), page.pixel(10, 60), page.pixel(90, 10)), (Some([255, 0, 0, 255]), Some([255; 4]), Some([255; 4])));
     let g = element_transform(&Xfrm { rotation: 180.0, ..xf(0.0, 0.0, 100.0, 20.0) }, true);
     let (x, y) = map(&g, 0.0, 0.0);
     assert!((x - 100.0).abs() < 1e-3 && (y - 20.0).abs() < 1e-3);
     let grad = Gradient { stops: vec![(0.0, Color([0, 0, 0, 255])), (1.0, Color([255, 255, 255, 255]))], kind: GradientKind::Linear { angle: 90.0, scaled: false }, rotate_with_shape: true };
     let (pres, slide) = deck(vec![shape(1, xf(0.0, 0.0, 200.0, 100.0), Fill::Gradient(grad), None)]);
-    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &none).unwrap();
+    let page = render_slide(&pres, &slide, 1.0, &fonts, &opts, &Frame::default()).unwrap();
     let (top, bottom, left, right) = (page.pixel(100, 2).unwrap()[0], page.pixel(100, 97).unwrap()[0], page.pixel(2, 50).unwrap()[0], page.pixel(197, 50).unwrap()[0]);
     assert!(top < 20 && bottom > 235 && left.abs_diff(right) < 3, "{top} {bottom} {left} {right}");
 }
@@ -79,7 +78,7 @@ fn text_boxes_follow_layout_and_paragraph_states() {
     assert!((boxes[1].y - 35.0).abs() < 0.01);
     let opts = RenderOpts::default();
     let second = |state: ShapeState| {
-        render_slide(&pres, &slide, 1.0, &fonts, &opts, &|_| ShapeState::default(), &|_, i| (i == 1).then_some(state)).unwrap()
+        render_slide(&pres, &slide, 1.0, &fonts, &opts, &Frame::single(7, Some(1), state)).unwrap()
     };
     let page = second(ShapeState { visible: false, ..ShapeState::default() });
     assert!(page.has_ink(30..70, 15..35) && !page.has_ink(30..70, 36..55));
