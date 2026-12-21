@@ -275,6 +275,7 @@ export function buttonShortcuts(
     const eligibility = buttonEligibility(button, origin);
     if (!eligibility.runnable) {
       notices.push(`Button \`${button.id}\`: ${eligibility.reasons[0] ?? 'it cannot run here'}`);
+      continue;
     }
     bindings.push({keys, value: button, eligibility});
   }
