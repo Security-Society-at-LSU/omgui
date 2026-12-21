@@ -150,6 +150,9 @@ fn input_is_parsed_strictly() {
         r#"{"kind":"resize","width":9000,"height":600}"#.to_owned(),
         format!(r#"{{"kind":"key","key":"","code":"KeyA","pressed":true,"modifiers":{modifiers}}}"#),
         format!(r#"{{"kind":"scroll","x":0,"y":0,"dx":0,"dy":1e12,"modifiers":{modifiers}}}"#),
+        r#"{"kind":"key","key":"x","code":"","pressed":true,"modifiers":{"ctrl":true,"shift":false,"alt":false,"meta":false,"extra":0}}"#.to_owned(),
+        format!(r#"{{"kind":"mouseButton","x":0,"y":0,"button":"Left","pressed":true,"modifiers":{modifiers}}}"#),
+        r#"{"kind":"mouseMove","x":1,"y":1} null"#.to_owned(),
         r#"{"kind":"launch","command":"calc"}"#.to_owned(),
     ] {
         assert!(parse_input(&bad).is_err(), "{bad} should be refused");
@@ -256,8 +259,8 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert!(surfaces_close(dir.into(), other.clone(), uri.into()).await.is_err());
         assert!(surfaces_document(dir.into(), None, uri.into()).await.is_err());
         let opened = surfaces.hub.opened(&uri.parse().unwrap()).unwrap();
-        assert!(surfaces.opened_entry(opened.clone(), other.as_deref()).is_err());
-        assert!(surfaces.opened_entry(opened, None).is_err());
+        assert!(surfaces.opened_entry(&opened, other.as_deref()).is_err());
+        assert!(surfaces.opened_entry(&opened, None).is_err());
 
         let frame = surfaces_frame(dir.into(), owner.clone(), uri.into(), None, None).await;
         assert!(matches!(frame, Err(error) if error.reason.contains("no live picture")));

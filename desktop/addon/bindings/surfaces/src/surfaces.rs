@@ -9,7 +9,7 @@ use napi::bindgen_prelude::Buffer;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use omgui_account_api::McpServerSpec;
-use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceUri};
+use omgui_base_api::surface::{Encoding, Input, InputEvent, Modifiers, MouseButton, Rect, SurfaceInfo, SurfaceUri};
 use omgui_surfaces::stream::{Frame, Surface};
 use omgui_core_api::SurfaceMode;
 use omgui_harness_api::Capabilities;
@@ -17,7 +17,7 @@ use omgui_harness_runtime::SessionConfig;
 use crate::host;
 use omgui_surfaces::docs::{Format, LinkTarget, Paged, open_pages};
 use omgui_surfaces::pixels::{self, MAX_EDGE};
-use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, SurfaceHub, normalize_url, visible_to};
+use omgui_surfaces::{CaptureMode, HubConfig, HubEvent, Listed, McpEndpoint, Opened, Origin, SurfaceHub, normalize_url, visible_to};
 use omgui_util_api::LockExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -67,7 +67,7 @@ struct Paper {
 struct Surfaces {
     hub: Arc<SurfaceHub>,
     data_dir: PathBuf,
-    endpoint: OnceCell<Option<Arc<McpEndpoint>>>,
+    endpoint: OnceCell<Option<McpEndpoint>>,
     revision: watch::Sender<u64>,
     viewers: Mutex<HashMap<SurfaceUri, Arc<Viewer>>>,
     files: Mutex<HashMap<SurfaceUri, File>>,
@@ -84,12 +84,8 @@ struct Surfaces {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
-    uri: String,
-    name: String,
-    server: String,
-    mode: &'static str,
-    width: u32,
-    height: u32,
+    #[serde(flatten)]
+    offer: Offer,
     shared: bool,
     version: u32,
     problem: Option<String>,
@@ -98,16 +94,26 @@ struct Entry {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Offer {
-    uri: String,
+    uri: SurfaceUri,
     name: String,
     server: String,
-    mode: &'static str,
+    mode: SurfaceMode,
     width: u32,
     height: u32,
 }
 
+fn offer(info: SurfaceInfo, origin: &Origin) -> Offer {
+    Offer {
+        uri: info.uri,
+        name: display_name(&info.name),
+        server: origin.server().to_owned(),
+        mode: info.mode,
+        width: info.width,
+        height: info.height,
+    }
+}
+
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct Browser {
     label: String,
     sandbox: bool,
@@ -156,11 +162,13 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(Status::InvalidArg, message.into())
 }
 
-fn session_arg(session: Option<String>) -> Result<Option<String>> {
-    if let Some(id) = &session {
-        validate_session_id(id)?;
-    }
-    Ok(session)
+fn session_arg(session: Option<&str>) -> Result<()> {
+    session.map_or(Ok(()), validate_session_id)
+}
+
+fn session_uri(session: Option<&str>, uri: &str) -> Result<SurfaceUri> {
+    session_arg(session)?;
+    uri_arg(uri)
 }
 
 fn plain_text(text: &str) -> bool {
@@ -179,20 +187,25 @@ fn web_url(url: &str) -> Result<String> {
         return Err(invalid("Invalid page address"));
     }
     let url = normalize_url(url);
-    let scheme = url.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase());
-    match scheme.as_deref() {
-        Some(scheme @ ("http" | "https")) => {
-            if url[scheme.len() + 3..].trim().is_empty() {
-                return Err(invalid("Only http and https pages open in a browser surface"));
-            }
-            Ok(url)
-        }
-        _ => Err(invalid("Only http and https pages open in a browser surface")),
+    if let Some((scheme, address)) = url.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !address.trim().is_empty()
+    {
+        Ok(url)
+    } else {
+        Err(invalid("Only http and https pages open in a browser surface"))
     }
 }
 
-fn wait(wait_ms: Option<u32>) -> Duration {
-    Duration::from_millis(u64::from(wait_ms.unwrap_or(0))).min(MAX_WAIT)
+async fn poll(counter: &watch::Sender<u64>, wait_ms: Option<u32>, newer: impl Fn(u64) -> bool) -> Option<u64> {
+    let mut changes = counter.subscribe();
+    if !newer(*changes.borrow_and_update()) {
+        let wait = Duration::from_millis(u64::from(wait_ms.unwrap_or(0))).min(MAX_WAIT);
+        if wait.is_zero() || tokio::time::timeout(wait, changes.wait_for(|n| newer(*n))).await.is_err() {
+            return None;
+        }
+    }
+    Some(*counter.borrow())
 }
 
 fn is_html(path: &Path) -> bool {
@@ -237,26 +250,13 @@ async fn surfaces(data_dir: String) -> Result<Arc<Surfaces>> {
     let lease = Lease::acquire(data_dir).await?;
     let surfaces = workspace_with(&lease).await?;
     drop(lease);
-    if surfaces.closed.load(Ordering::Acquire) {
-        return Err(Error::from_reason("The desktop workspace has shut down"));
-    }
+    surfaces.ensure_running()?;
     Ok(surfaces)
 }
 
 async fn workspace_with(lease: &Lease) -> Result<Arc<Surfaces>> {
     let workspace = lease.state().resource::<Workspace>();
     Ok(workspace.0.get_or_try_init(move || Surfaces::start(lease)).await?.clone())
-}
-
-async fn endpoint_specs(lease: &Lease, session: &str) -> Vec<McpServerSpec> {
-    let Ok(surfaces) = workspace_with(lease).await else { return Vec::new() };
-    if surfaces.closed.load(Ordering::Acquire) {
-        return Vec::new();
-    }
-    match surfaces.endpoint().await {
-        Some(endpoint) => endpoint.specs(Some(session)),
-        None => Vec::new(),
-    }
 }
 
 pub async fn contribute_config(
@@ -266,15 +266,16 @@ pub async fn contribute_config(
     session: &str,
     config: &mut SessionConfig,
 ) {
-    if config.delegated_access.is_some() {
+    if config.delegated_access.is_some()
+        || !(capabilities.host_tools || capabilities.mcp_servers && harness != "opencode")
+    {
         return;
     }
+    let Ok(surfaces) = workspace_with(lease).await else { return };
     if capabilities.host_tools {
-        if let Ok(surfaces) = workspace_with(lease).await {
-            config.host_tools.extend(surfaces.hub.tools());
-        }
-    } else if capabilities.mcp_servers && harness != "opencode" {
-        config.mcp_servers.extend(endpoint_specs(lease, session).await);
+        config.host_tools.extend(surfaces.hub.tools());
+    } else if !surfaces.closed.load(Ordering::Acquire) {
+        config.mcp_servers.extend(surfaces.endpoint_specs(session).await);
     }
 }
 
@@ -282,10 +283,7 @@ pub async fn close_owned(lease: &Lease, session: &str) {
     let workspace = lease.state().resource::<Workspace>();
     let Some(surfaces) = workspace.0.get() else { return };
     surfaces.hub.retire_owner(session).await;
-    let owned: Vec<_> = surfaces.hub.open_surfaces().into_iter()
-        .filter(|opened| opened.owner.as_deref() == Some(session))
-        .collect();
-    for opened in owned {
+    for opened in surfaces.hub.open_surfaces().into_iter().filter(|o| o.owner.as_deref() == Some(session)) {
         let _ = surfaces.hub.close(&opened.info.uri).await;
     }
     surfaces.prune();
@@ -350,17 +348,12 @@ impl Surfaces {
         })
     }
 
-    async fn endpoint(&self) -> Option<Arc<McpEndpoint>> {
-        let hub = Arc::clone(&self.hub);
-        self.endpoint.get_or_init(|| async move {
-            match (host().endpoint)(hub).await {
-                Ok(endpoint) => Some(Arc::new(endpoint)),
-                Err(error) => {
-                    eprintln!("Could not start the surface MCP servers: {error}");
-                    None
-                }
-            }
-        }).await.clone()
+    async fn endpoint_specs(&self, session: &str) -> Vec<McpServerSpec> {
+        let endpoint = self.endpoint.get_or_init(|| async {
+            (host().endpoint)(self.hub.clone()).await
+                .inspect_err(|error| eprintln!("Could not start the surface MCP servers: {error}")).ok()
+        }).await;
+        endpoint.as_ref().map_or_else(Vec::new, |endpoint| endpoint.specs(Some(session)))
     }
 
     async fn show_agent_file(&self, path: PathBuf, owner: Option<String>) {
@@ -401,63 +394,40 @@ impl Surfaces {
             .ok_or_else(|| invalid(format!("No surface {uri} is open for this session")))
     }
 
-    fn pixel(&self, uri: &SurfaceUri, session: Option<&str>) -> Result<Opened> {
-        let opened = self.visible(uri, session)?;
-        if opened.surface.info().mode != SurfaceMode::Pixel {
-            return Err(invalid(format!("{uri} is a document, it has no live picture")));
-        }
-        Ok(opened)
-    }
-
-    fn document(&self, uri: &SurfaceUri, session: Option<&str>) -> Result<Opened> {
-        let opened = self.visible(uri, session)?;
-        if opened.surface.info().mode != SurfaceMode::Document {
-            return Err(invalid(format!("{uri} is a live surface, it has no pages")));
-        }
-        Ok(opened)
-    }
-
-    fn entry(&self, opened: &Opened) -> Entry {
-        let info = opened.surface.info();
+    fn entry(&self, info: SurfaceInfo, origin: &Origin, shared: bool) -> Entry {
+        let offer = offer(info, origin);
         let files = self.files.locked();
-        let file = files.get(&info.uri);
+        let file = files.get(&offer.uri);
         Entry {
-            uri: info.uri.to_string(),
-            name: display_name(&info.name),
-            server: opened.origin.server().to_owned(),
-            mode: <&str>::from(info.mode),
-            width: info.width,
-            height: info.height,
-            shared: opened.owner.is_none(),
+            offer,
+            shared,
             version: file.map_or(0, |file| file.version),
             problem: file.and_then(|file| file.problem.clone()),
         }
     }
 
     fn entry_json(&self, opened: &Opened) -> Result<String> {
-        serde_json::to_string(&self.entry(opened)).map_err(|error| operation_error("Serialize surface", error))
+        let entry = self.entry(opened.surface.info(), &opened.origin, opened.owner.is_none());
+        serde_json::to_string(&entry).map_err(|error| operation_error("Serialize surface", error))
     }
 
-    fn opened_entry(&self, opened: Opened, session: Option<&str>) -> Result<String> {
+    fn opened_entry(&self, opened: &Opened, session: Option<&str>) -> Result<String> {
         if !visible_to(opened.owner.as_deref(), session) {
             return Err(Error::from_reason("That surface is open for another session"));
         }
-        self.entry_json(&opened)
+        self.entry_json(opened)
     }
 
     async fn snapshot(&self, revision: u64, session: Option<&str>) -> Result<String> {
         let hub = &self.hub;
-        let (listed, capture_pending) = tokio::join!(hub.list(), hub.capture_pending());
+        let capture_pending = hub.capture_pending().await;
         let mut open = Vec::new();
         let mut available = Vec::new();
-        for Listed { info, origin, open: is_open, owner } in listed {
+        for Listed { info, origin, open: is_open, owner } in hub.list().await {
             if !is_open {
-                available.push(Offer {
-                    uri: info.uri.to_string(), name: display_name(&info.name), server: origin.server().to_owned(),
-                    mode: <&str>::from(info.mode), width: info.width, height: info.height,
-                });
-            } else if visible_to(owner.as_deref(), session) && let Some(opened) = hub.opened(&info.uri) {
-                open.push(self.entry(&opened));
+                available.push(offer(info, &origin));
+            } else if visible_to(owner.as_deref(), session) {
+                open.push(self.entry(info, &origin, owner.is_none()));
             }
         }
         let config = hub.config();
@@ -521,13 +491,12 @@ impl Surfaces {
         Ok(viewer)
     }
 
-    fn version(&self, uri: &SurfaceUri) -> u32 {
-        self.files.locked().get(uri).map_or(0, |file| file.version)
-    }
-
-    async fn paper(&self, opened: &Opened) -> Result<Arc<Paper>> {
+    async fn paper(&self, opened: &Opened, expected: Option<u32>) -> Result<Arc<Paper>> {
         let uri = &opened.info.uri;
-        let version = self.version(uri);
+        let version = self.files.locked().get(uri).map_or(0, |file| file.version);
+        if expected.is_some_and(|v| v != version) {
+            return Err(Error::from_reason("The document changed on disk; it is reloading"));
+        }
         if let Some(paper) = self.papers.locked().get(uri).filter(|paper| paper.version == version) {
             return Ok(Arc::clone(paper));
         }
@@ -539,12 +508,15 @@ impl Surfaces {
         self.papers.locked().insert(uri.clone(), Arc::clone(&paper));
         Ok(paper)
     }
+}
 
-    async fn current_paper(&self, opened: &Opened, version: u32) -> Result<Arc<Paper>> {
-        if version != self.version(&opened.info.uri) {
-            return Err(Error::from_reason("The document changed on disk; it is reloading"));
-        }
-        self.paper(opened).await
+async fn resolve(data_dir: String, session: Option<String>, uri: &SurfaceUri, mode: SurfaceMode) -> Result<(Arc<Surfaces>, Opened)> {
+    let surfaces = surfaces(data_dir).await?;
+    let opened = surfaces.visible(uri, session.as_deref())?;
+    match (opened.surface.info().mode, mode) {
+        (SurfaceMode::Document, SurfaceMode::Pixel) => Err(invalid(format!("{uri} is a document, it has no live picture"))),
+        (SurfaceMode::Pixel, SurfaceMode::Document) => Err(invalid(format!("{uri} is a live surface, it has no pages"))),
+        _ => Ok((surfaces, opened)),
     }
 }
 
@@ -738,7 +710,7 @@ async fn follow(viewer: Weak<Viewer>, surface: Arc<dyn Surface>, mut frames: bro
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Modifiers", deny_unknown_fields)]
 struct ModifiersArg {
     shift: bool,
     ctrl: bool,
@@ -746,14 +718,8 @@ struct ModifiersArg {
     meta: bool,
 }
 
-impl From<ModifiersArg> for Modifiers {
-    fn from(ModifiersArg { shift, ctrl, alt, meta }: ModifiersArg) -> Self {
-        Self { shift, ctrl, alt, meta }
-    }
-}
-
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "MouseButton", rename_all = "camelCase")]
 enum ButtonArg {
     Left,
     Middle,
@@ -762,65 +728,44 @@ enum ButtonArg {
     Forward,
 }
 
-impl From<ButtonArg> for MouseButton {
-    fn from(button: ButtonArg) -> Self {
-        match button {
-            ButtonArg::Left => Self::Left,
-            ButtonArg::Middle => Self::Middle,
-            ButtonArg::Right => Self::Right,
-            ButtonArg::Back => Self::Back,
-            ButtonArg::Forward => Self::Forward,
-        }
-    }
-}
-
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Input", tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum InputArg {
     MouseMove { x: f32, y: f32 },
-    MouseButton { x: f32, y: f32, button: ButtonArg, pressed: bool, modifiers: ModifiersArg },
-    Scroll { x: f32, y: f32, dx: f32, dy: f32, modifiers: ModifiersArg },
-    Key { key: String, code: String, pressed: bool, modifiers: ModifiersArg },
+    MouseButton {
+        x: f32, y: f32,
+        #[serde(with = "ButtonArg")]
+        button: MouseButton,
+        pressed: bool,
+        #[serde(with = "ModifiersArg")]
+        modifiers: Modifiers,
+    },
+    Scroll { x: f32, y: f32, dx: f32, dy: f32, #[serde(with = "ModifiersArg")] modifiers: Modifiers },
+    Key { key: String, code: String, pressed: bool, #[serde(with = "ModifiersArg")] modifiers: Modifiers },
     Text { text: String },
     Resize { width: u32, height: u32 },
 }
 
 fn parse_input(json: &str) -> Result<Input> {
+    #[derive(Deserialize)]
+    struct Event(#[serde(with = "InputArg")] Input);
+
     let bad = || invalid("Invalid surface input");
     if json.len() > MAX_INPUT_JSON {
         return Err(bad());
     }
-    let point = |x: f32, y: f32| {
-        let edge = MAX_EDGE as f32;
-        (x.is_finite() && y.is_finite() && (0.0..=edge).contains(&x) && (0.0..=edge).contains(&y)).then_some((x, y))
+    let Event(input) = serde_json::from_str(json).map_err(|_| bad())?;
+    let coordinate = 0.0..=MAX_EDGE as f32;
+    let key = |s: &str| s.len() <= MAX_KEY && plain_text(s);
+    let valid = match &input {
+        Input::MouseMove { x, y } | Input::MouseButton { x, y, .. } => coordinate.contains(x) && coordinate.contains(y),
+        Input::Scroll { x, y, dx, dy, .. } => coordinate.contains(x) && coordinate.contains(y)
+            && dx.abs() <= MAX_SCROLL && dy.abs() <= MAX_SCROLL,
+        Input::Key { key: name, code, .. } => !name.is_empty() && key(name) && key(code),
+        Input::Text { text } => !text.is_empty() && text.len() <= MAX_TEXT && plain_text(text),
+        Input::Resize { width, height } => (1..=MAX_EDGE).contains(width) && (1..=MAX_EDGE).contains(height),
     };
-    let delta = |d: f32| (d.is_finite() && d.abs() <= MAX_SCROLL).then_some(d);
-    let key = |text: String| Some(text).filter(|text| text.len() <= MAX_KEY && plain_text(text));
-    let input = match serde_json::from_str(json).map_err(|_| bad())? {
-        InputArg::MouseMove { x, y } => {
-            let (x, y) = point(x, y).ok_or_else(bad)?;
-            Input::MouseMove { x, y }
-        }
-        InputArg::MouseButton { x, y, button, pressed, modifiers } => {
-            let (x, y) = point(x, y).ok_or_else(bad)?;
-            Input::MouseButton { x, y, button: button.into(), pressed, modifiers: modifiers.into() }
-        }
-        InputArg::Scroll { x, y, dx, dy, modifiers } => {
-            let (x, y) = point(x, y).ok_or_else(bad)?;
-            Input::Scroll { x, y, dx: delta(dx).ok_or_else(bad)?, dy: delta(dy).ok_or_else(bad)?, modifiers: modifiers.into() }
-        }
-        InputArg::Key { key: name, code, pressed, modifiers } => {
-            let name = key(name).filter(|name| !name.is_empty()).ok_or_else(bad)?;
-            Input::Key { key: name, code: key(code).ok_or_else(bad)?, pressed, modifiers: modifiers.into() }
-        }
-        InputArg::Text { text } if !text.is_empty() && text.len() <= MAX_TEXT && plain_text(&text) => Input::Text { text },
-        InputArg::Text { .. } => return Err(bad()),
-        InputArg::Resize { width, height } if (1..=MAX_EDGE).contains(&width) && (1..=MAX_EDGE).contains(&height) => {
-            Input::Resize { width, height }
-        }
-        InputArg::Resize { .. } => return Err(bad()),
-    };
-    Ok(input)
+    valid.then_some(input).ok_or_else(bad)
 }
 
 fn page_scale(width: f32, height: f32, scale: f64) -> Result<f32> {
@@ -840,33 +785,26 @@ pub(crate) async fn surfaces_snapshot(
     known: Option<String>,
     wait_ms: Option<u32>,
 ) -> Result<Option<String>> {
-    let session = session_arg(session)?;
+    session_arg(session.as_deref())?;
     let surfaces = surfaces(data_dir).await?;
-    let mut revision = surfaces.revision.subscribe();
-    let current = *revision.borrow_and_update();
-    if known.as_deref() == Some(current.to_string().as_str()) {
-        let wait = wait(wait_ms);
-        if wait.is_zero() || tokio::time::timeout(wait, revision.changed()).await.is_err() {
-            return Ok(None);
-        }
-    }
-    let current = *surfaces.revision.borrow();
+    let newer = |n: u64| known.as_deref() != Some(n.to_string().as_str());
+    let Some(current) = poll(&surfaces.revision, wait_ms, newer).await else { return Ok(None) };
     surfaces.snapshot(current, session.as_deref()).await.map(Some)
 }
 
 #[napi]
 pub(crate) async fn surfaces_open_url(data_dir: String, session: Option<String>, url: String) -> Result<String> {
-    let session = session_arg(session)?;
+    session_arg(session.as_deref())?;
     let url = web_url(&url)?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.ensure_running()?;
     let opened = surfaces.hub.open_browser(&url, session.clone()).await.map_err(surface_error("Open the page"))?;
-    surfaces.opened_entry(opened, session.as_deref())
+    surfaces.opened_entry(&opened, session.as_deref())
 }
 
 #[napi]
 pub(crate) async fn surfaces_open_file(data_dir: String, session: Option<String>, path: String) -> Result<String> {
-    let session = session_arg(session)?;
+    session_arg(session.as_deref())?;
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(invalid("Choose the file to open"));
@@ -896,10 +834,10 @@ async fn open_file_surface(surfaces: &Surfaces, session: Option<&str>, path: &Pa
     } else {
         surfaces.hub.open_document(path, session.map(str::to_owned)).await
     }.map_err(surface_error("Open the file"))?;
-    let entry = surfaces.opened_entry(opened.clone(), session)?;
-    let watched = path.to_owned();
-    let stamp = blocking(move || Ok(stamp(&watched))).await?;
-    surfaces.files.locked().insert(opened.info.uri.clone(), File { path: path.to_owned(), stamp, version: 0, problem: None });
+    let entry = surfaces.opened_entry(&opened, session)?;
+    let path = path.to_owned();
+    let file = blocking(move || Ok(File { stamp: stamp(&path), path, version: 0, problem: None })).await?;
+    surfaces.files.locked().insert(opened.info.uri, file);
     surfaces.bump();
     Ok(entry)
 }
@@ -911,7 +849,7 @@ pub(crate) async fn surfaces_connect(
     address: String,
     password: Option<String>,
 ) -> Result<String> {
-    let session = session_arg(session)?;
+    session_arg(session.as_deref())?;
     let address = address.trim().to_owned();
     if address.is_empty() || address.len() > MAX_ADDRESS || address.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(invalid("Enter the VNC server as host:port"));
@@ -924,26 +862,24 @@ pub(crate) async fn surfaces_connect(
     surfaces.ensure_running()?;
     let opened = surfaces.hub.open_vm(&address, password, session.clone()).await
         .map_err(surface_error(&format!("Connect to {address}")))?;
-    surfaces.opened_entry(opened, session.as_deref())
+    surfaces.opened_entry(&opened, session.as_deref())
 }
 
 #[napi]
 pub(crate) async fn surfaces_open_available(data_dir: String, session: Option<String>, uri: String) -> Result<String> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
+    let uri = session_uri(session.as_deref(), &uri)?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.ensure_running()?;
     if surfaces.hub.opened(&uri).is_some() {
         return surfaces.entry_json(&surfaces.visible(&uri, session.as_deref())?);
     }
     let opened = surfaces.hub.open(&uri, session.clone()).await.map_err(surface_error("Open the surface"))?;
-    surfaces.opened_entry(opened, session.as_deref())
+    surfaces.opened_entry(&opened, session.as_deref())
 }
 
 #[napi]
 pub(crate) async fn surfaces_close(data_dir: String, session: Option<String>, uri: String) -> Result<()> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
+    let uri = session_uri(session.as_deref(), &uri)?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.visible(&uri, session.as_deref())?;
     surfaces.hub.close(&uri).await.map_err(surface_error("Close the surface"))?;
@@ -986,21 +922,12 @@ pub(crate) async fn surfaces_frame(
     known: Option<i64>,
     wait_ms: Option<u32>,
 ) -> Result<Option<SurfaceFrame>> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
-    let surfaces = surfaces(data_dir).await?;
-    let opened = surfaces.pixel(&uri, session.as_deref())?;
+    let uri = session_uri(session.as_deref(), &uri)?;
+    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Pixel).await?;
     let viewer = surfaces.viewer(&opened)?;
     drop(surfaces);
-    let mut generation = viewer.generation.subscribe();
-    let newer = |current: &u64| known.is_none_or(|known| i64::try_from(*current).unwrap_or(i64::MAX) > known);
-    if !newer(&generation.borrow_and_update()) {
-        let wait = wait(wait_ms);
-        if wait.is_zero() || tokio::time::timeout(wait, generation.wait_for(newer)).await.is_err() {
-            return Ok(None);
-        }
-    }
-    let current = *viewer.generation.borrow();
+    let newer = |n: u64| known.is_none_or(|known| i64::try_from(n).unwrap_or(i64::MAX) > known);
+    let Some(current) = poll(&viewer.generation, wait_ms, newer).await else { return Ok(None) };
     let problem = viewer.problem.locked().clone();
     let reader = Arc::clone(&viewer);
     let encoded = blocking(move || reader.encoded().map_err(surface_error("Show the surface"))).await?;
@@ -1019,8 +946,7 @@ pub(crate) async fn surfaces_frame(
 
 #[napi]
 pub(crate) async fn surfaces_release(data_dir: String, session: Option<String>, uri: String) -> Result<()> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
+    let uri = session_uri(session.as_deref(), &uri)?;
     let surfaces = surfaces(data_dir).await?;
     surfaces.visible(&uri, session.as_deref())?;
     surfaces.viewers.locked().remove(&uri);
@@ -1029,11 +955,9 @@ pub(crate) async fn surfaces_release(data_dir: String, session: Option<String>, 
 
 #[napi]
 pub(crate) async fn surfaces_input(data_dir: String, session: Option<String>, uri: String, input: String) -> Result<()> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
+    let uri = session_uri(session.as_deref(), &uri)?;
     let input = parse_input(&input)?;
-    let surfaces = surfaces(data_dir).await?;
-    let opened = surfaces.pixel(&uri, session.as_deref())?;
+    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Pixel).await?;
     let viewer = surfaces.viewer(&opened)?;
     drop(surfaces);
     let mut next = viewer.next_input.lock().await;
@@ -1045,11 +969,9 @@ pub(crate) async fn surfaces_input(data_dir: String, session: Option<String>, ur
 
 #[napi]
 pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>, uri: String) -> Result<String> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
-    let surfaces = surfaces(data_dir).await?;
-    let opened = surfaces.document(&uri, session.as_deref())?;
-    let paper = surfaces.paper(&opened).await?;
+    let uri = session_uri(session.as_deref(), &uri)?;
+    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
+    let paper = surfaces.paper(&opened, None).await?;
     let format = Format::from_mime(opened.surface.info().mime.as_deref().unwrap_or_default());
     blocking(move || {
         let pages = (0..paper.pages.page_count()).map(|index| {
@@ -1079,14 +1001,12 @@ pub(crate) async fn surfaces_page(
     page: u32,
     scale: f64,
 ) -> Result<Buffer> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
+    let uri = session_uri(session.as_deref(), &uri)?;
     if page >= MAX_PAGES {
         return Err(invalid("Invalid page"));
     }
-    let surfaces = surfaces(data_dir).await?;
-    let opened = surfaces.document(&uri, session.as_deref())?;
-    let paper = surfaces.current_paper(&opened, version).await?;
+    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
+    let paper = surfaces.paper(&opened, Some(version)).await?;
     let fonts = surfaces.hub.config().fonts.clone();
     drop(surfaces);
     let png = blocking(move || {
@@ -1111,11 +1031,9 @@ pub(crate) async fn surfaces_link_url(
     page: u32,
     link: u32,
 ) -> Result<Option<String>> {
-    let session = session_arg(session)?;
-    let uri = uri_arg(&uri)?;
-    let surfaces = surfaces(data_dir).await?;
-    let opened = surfaces.document(&uri, session.as_deref())?;
-    let paper = surfaces.current_paper(&opened, version).await?;
+    let uri = session_uri(session.as_deref(), &uri)?;
+    let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
+    let paper = surfaces.paper(&opened, Some(version)).await?;
     blocking(move || {
         let index = page as usize;
         if index >= paper.pages.page_count() {

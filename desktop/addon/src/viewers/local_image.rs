@@ -7,6 +7,7 @@ use napi::Result;
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 use omgui_core_api::{Dom, attr};
+use omgui_surfaces::docs::Format;
 
 use crate::runtime::Lease;
 use omgui_napi::{operation_error, validate_session_id};
@@ -60,7 +61,7 @@ pub struct SessionImage {
 pub(crate) async fn read_session_image(data_dir: String, id: String, target: String) -> Result<Option<SessionImage>> {
     with_local_image(data_dir, id, target, |root, target| {
         let (bytes, format, (width, height)) = read(root, target)?;
-        Some(SessionImage {bytes: Buffer::from(bytes), format: format.label().into(), width, height})
+        Some(SessionImage {bytes: Buffer::from(bytes), format: format.spec().name.into(), width, height})
     }).await
 }
 
@@ -73,49 +74,33 @@ const HEADER_BYTES: usize = 33;
 type ImageResult<T> = std::result::Result<T, Unavailable>;
 type Dimensions = (u32, u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format { Png, Jpeg, WebP }
+fn image_format(target: &Path) -> Option<Format> {
+    Format::from_path(target).filter(|f| matches!(f, Format::Png | Format::Jpeg | Format::Webp))
+}
 
-impl Format {
-    fn for_target(target: &Path) -> Option<Self> {
-        let ext = target.extension()?;
-        if ext.eq_ignore_ascii_case("png") { Some(Self::Png) }
-        else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") { Some(Self::Jpeg) }
-        else if ext.eq_ignore_ascii_case("webp") { Some(Self::WebP) }
-        else { None }
+fn valid_header(format: Format, header: &[u8; HEADER_BYTES], len: usize) -> bool {
+    match format {
+        Format::Png => len >= 57 && valid_png_header(header),
+        Format::Jpeg => header.starts_with(b"\xff\xd8\xff"),
+        Format::Webp => header.starts_with(b"RIFF") && &header[8..12] == b"WEBP"
+            && matches!(&header[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+            && !(&header[12..16] == b"VP8X" && header[20] & 0x02 != 0),
+        _ => false,
     }
+}
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Png => "PNG",
-            Self::Jpeg => "JPEG",
-            Self::WebP => "WebP",
+fn dimensions(format: Format, bytes: &[u8]) -> Option<Dimensions> {
+    let (width, height) = match format {
+        Format::Png if is_still_png(bytes) => (u32_at(bytes, 16), u32_at(bytes, 20)),
+        Format::Jpeg => JpegDecoder::new(Cursor::new(bytes)).ok()?.dimensions(),
+        Format::Webp => {
+            let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            if decoder.has_animation() { return None; }
+            decoder.dimensions()
         }
-    }
-
-    fn valid_header(self, header: &[u8; HEADER_BYTES], len: usize) -> bool {
-        match self {
-            Self::Png => len >= 57 && valid_png_header(header),
-            Self::Jpeg => header.starts_with(b"\xff\xd8\xff"),
-            Self::WebP => header.starts_with(b"RIFF") && &header[8..12] == b"WEBP"
-                && matches!(&header[12..16], b"VP8 " | b"VP8L" | b"VP8X")
-                && !(&header[12..16] == b"VP8X" && header[20] & 0x02 != 0),
-        }
-    }
-
-    fn dimensions(self, bytes: &[u8]) -> Option<Dimensions> {
-        let (width, height) = match self {
-            Self::Png if is_still_png(bytes) => (u32_at(bytes, 16), u32_at(bytes, 20)),
-            Self::Png => return None,
-            Self::Jpeg => JpegDecoder::new(Cursor::new(bytes)).ok()?.dimensions(),
-            Self::WebP => {
-                let decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
-                if decoder.has_animation() { return None; }
-                decoder.dimensions()
-            }
-        };
-        bounded_dimensions(width, height).then_some((width, height))
-    }
+        _ => return None,
+    };
+    bounded_dimensions(width, height).then_some((width, height))
 }
 
 fn bounded_dimensions(width: u32, height: u32) -> bool {
@@ -145,7 +130,7 @@ fn relative_target<'a>(root: &Path, target: &'a Path) -> ImageResult<&'a Path> {
 fn open_image(root: Option<&Path>, target: &Path) -> ImageResult<(File, [u8; HEADER_BYTES], usize, Format)> {
     let root = root.ok_or(Unavailable::Disallowed)?;
     let relative = relative_target(root, target)?;
-    let format = Format::for_target(target).ok_or(Unavailable::Unsupported)?;
+    let format = image_format(target).ok_or(Unavailable::Unsupported)?;
     let mut file = platform::open(root, relative).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound { Unavailable::Missing } else { Unavailable::Disallowed }
     })?;
@@ -156,7 +141,7 @@ fn open_image(root: Option<&Path>, target: &Path) -> ImageResult<(File, [u8; HEA
     let mut header = [0; HEADER_BYTES];
     let len = meta.len() as usize;
     file.read_exact(&mut header[..len.min(HEADER_BYTES)]).map_err(|_| Unavailable::Unsupported)?;
-    if !format.valid_header(&header, len) { return Err(Unavailable::Unsupported); }
+    if !valid_header(format, &header, len) { return Err(Unavailable::Unsupported); }
     Ok((file, header, len, format))
 }
 
@@ -213,14 +198,17 @@ fn probe(root: Option<&Path>, target: &Path) -> ImageResult<()> {
 }
 
 fn read(root: Option<&Path>, target: &Path) -> Option<(Vec<u8>, Format, Dimensions)> {
-    let (mut file, header, len, format) = open_image(root, target).ok()?;
-    let mut bytes = vec![0; len];
-    let header_len = len.min(HEADER_BYTES);
-    bytes[..header_len].copy_from_slice(&header[..header_len]);
-    file.read_exact(&mut bytes[header_len..]).ok()?;
-    if file.read(&mut [0]).ok()? != 0 { return None; }
-    let size = format.dimensions(&bytes)?;
+    let (file, header, len, format) = open_image(root, target).ok()?;
+    let bytes = read_bytes(file, len, &header[..len.min(HEADER_BYTES)])?;
+    let size = dimensions(format, &bytes)?;
     Some((bytes, format, size))
+}
+
+fn read_bytes(mut file: File, len: usize, header: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    bytes[..header.len()].copy_from_slice(header);
+    file.read_exact(&mut bytes[header.len()..]).ok()?;
+    (file.read(&mut [0]).ok()? == 0).then_some(bytes)
 }
 
 pub(crate) async fn session_document(data_dir: String, id: String, target: String) -> Result<Option<(std::path::PathBuf, Vec<u8>)>> {
@@ -228,18 +216,16 @@ pub(crate) async fn session_document(data_dir: String, id: String, target: Strin
         let root = root?;
         let relative = relative_target(root, target).ok()?;
         let path = root.join(relative);
-        if Format::for_target(target).is_some() {
+        if image_format(target).is_some() {
             return Some((path, read(Some(root), target)?.0));
         }
-        let format = omgui_surfaces::docs::Format::from_path(target)?;
-        let mut file = platform::open_scoped_file(root, relative).ok()?;
+        let format = Format::from_path(target)?;
+        let file = platform::open_scoped_file(root, relative).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || !(1..=MAX_BYTES).contains(&meta.len()) { return None; }
-        let mut bytes = vec![0; meta.len() as usize];
-        file.read_exact(&mut bytes).ok()?;
-        if file.read(&mut [0]).ok()? != 0 { return None; }
+        let bytes = read_bytes(file, meta.len() as usize, &[])?;
         if format.is_image() {
-            let (width, height) = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+            let (width, height) = omgui_surfaces::pixels::image_size(&bytes).ok()?;
             if !bounded_dimensions(width, height) { return None; }
         }
         Some((path, bytes))
@@ -405,15 +391,15 @@ mod tests {
         use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder, codecs::jpeg::JpegEncoder};
         let scope = tempfile::tempdir().unwrap();
         let root = scope.path().canonicalize().unwrap();
-        for (name, format) in [("diagram.JPEG", Format::Jpeg), ("diagram.webp", Format::WebP)] {
+        for (name, format) in [("diagram.JPEG", Format::Jpeg), ("diagram.webp", Format::Webp)] {
             let target = Path::new(name);
             let absolute = root.join(target);
             let mut encoded = Vec::new();
             let pixels = [127; 18];
             match format {
                 Format::Jpeg => JpegEncoder::new(&mut encoded).write_image(&pixels, 3, 2, ExtendedColorType::Rgb8),
-                Format::WebP => WebPEncoder::new_lossless(&mut encoded).write_image(&pixels, 3, 2, ExtendedColorType::Rgb8),
-                Format::Png => unreachable!(),
+                Format::Webp => WebPEncoder::new_lossless(&mut encoded).write_image(&pixels, 3, 2, ExtendedColorType::Rgb8),
+                _ => unreachable!(),
             }.unwrap();
             assert_eq!(probe(Some(&root), target), Err(Unavailable::Missing));
             fs::write(&absolute, &encoded).unwrap();
