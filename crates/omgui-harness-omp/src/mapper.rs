@@ -62,6 +62,7 @@ fn present_narration(w: &DomWriter, node: NodeId, block: &Json) -> Result<()> {
 #[derive(Debug)]
 enum Dialog {
     Select(Vec<String>),
+    Approval { options: Vec<String>, once: usize, session: Option<usize> },
     Text,
     Confirm,
     Ask(Vec<AskQuestion>),
@@ -259,6 +260,7 @@ impl Mapper {
             Input::Sent { id, prompt } => {
                 self.pending = Some(PendingPrompt { id, prompt, targets: VecDeque::new() });
             }
+            Input::Frame(Incoming::Event(Event::Unknown(raw))) => self.unknown(w, raw)?,
             Input::Frame(Incoming::Event(event)) => self.event(w, &event)?,
             Input::Frame(Incoming::Ui(request)) => {
                 if request.is_dialog() && let Some(value) = self.open.typed.take() && let UiRequest::Input { id, .. } = request {
@@ -380,30 +382,18 @@ impl Mapper {
     }
 
     fn ensure_turn(&mut self, w: &DomWriter) -> Result<NodeId> {
-        if let Some(turn) = self.turn() {
-            if let Some(pending) = &mut self.pending
-                && let Some(target @ PromptTarget::LocalOutput(_)) = pending.targets.back_mut()
-                && matches!(*target, PromptTarget::LocalOutput(node) if node == turn)
-            {
-                *target = PromptTarget::Start { turn, echoed: false };
-            }
-            Ok(turn)
-        } else {
-            self.open_turn(w, false)
+        let Some(turn) = self.turn() else { return self.open_turn(w, false) };
+        if let Some(target) = self.pending.as_mut().and_then(|p| p.targets.back_mut())
+            && matches!(*target, PromptTarget::LocalOutput(node) if node == turn)
+        {
+            *target = PromptTarget::Start { turn, echoed: false };
         }
+        Ok(turn)
     }
 
     fn event(&mut self, w: &DomWriter, event: &Event) -> Result<()> {
-        let command_output = matches!(event, Event::Unknown(raw) if raw["type"] == COMMAND_OUTPUT);
-        if self.rename == Rename::Sent && command_output && matches!(event, Event::Unknown(raw) if raw["text"].as_str().is_some_and(|t| t.starts_with(RENAMED))) {
-            self.rename = Rename::Done;
-            return Ok(());
-        }
-        let needs_turn = matches!(event, Event::MessageStart { .. } | Event::MessageUpdate { .. } | Event::MessageEnd { .. });
-        if needs_turn {
+        if matches!(event, Event::MessageStart { .. } | Event::MessageUpdate { .. } | Event::MessageEnd { .. }) {
             self.ensure_turn(w)?;
-        } else if command_output && self.turn().is_none() && self.expects_command_output() {
-            self.open_turn(w, true)?;
         }
         let session = self.session();
         match event {
@@ -449,7 +439,7 @@ impl Mapper {
                 self.status(w, None, MessageStatus::Done, "ttsr", text).map(drop)
             }
             Event::IrcMessage { message } => {
-                let text = message.get("content").map(|c| super::native::content_text(Some(c))).filter(|s| !s.is_empty()).unwrap_or_else(|| json_text(message));
+                let text = content(message).filter(|s| !s.is_empty()).unwrap_or_else(|| json_text(message));
                 self.status(w, None, MessageStatus::Done, "irc", text).map(drop)
             }
             Event::ExtensionError { extension_path, event, error } => self.status(w, None, MessageStatus::Error, "extension", format!("Extension error ({extension_path} on {event}): {error}")).map(drop),
@@ -486,7 +476,6 @@ impl Mapper {
                 w.set(session, native_attr::OMP_GOAL_TOKENS, tokens)?;
                 w.set(session, native_attr::OMP_GOAL_BUDGET, budget)
             }
-            Event::Unknown(raw) => self.unknown(w, raw),
             _ => Ok(()),
         }
     }
@@ -600,12 +589,11 @@ impl Mapper {
         let Some(result) = partial else { return Ok(()) };
         if tool.name == TASK_TOOL { return self.task_results(w, id, result, true); }
         if !tool.live() { return Ok(()) }
-        if let Some(job) = tool.job {
-            if let Some(text) = partial_tool_text(result) { w.set_text(job, text)?; }
-        } else if file_preview_tool(&tool.name)
-            && let Some(text) = edit_diff(&tool.name, result).map(str::to_owned).or_else(|| partial_tool_text(result))
+        let target = tool.job.or_else(|| file_preview_tool(&tool.name).then_some(call));
+        if let Some(node) = target
+            && let Some(text) = edit_diff(&tool.name, result).map(str::to_owned).or_else(|| content(result))
         {
-            w.set_text(call, text)?;
+            w.set_text(node, text)?;
         }
         Ok(())
     }
@@ -644,7 +632,7 @@ impl Mapper {
                     };
                     attrs.push((native_attr::OMP_FULL_OUTPUT, marker.into()));
                 }
-                w.insert(call, K::Result, attrs, tool_text(result))?;
+                w.insert(call, K::Result, attrs, content(result).unwrap_or_else(|| result.to_string()))?;
             }
             tool.status = if is_error { CallStatus::Error } else { CallStatus::Done };
             w.set(call, attr::STATUS, tool.status)?;
@@ -662,17 +650,23 @@ impl Mapper {
         Ok(())
     }
 
-    fn unknown(&mut self, w: &DomWriter, raw: &Json) -> Result<()> {
+    fn unknown(&mut self, w: &DomWriter, mut raw: Json) -> Result<()> {
         if raw["type"] == COMMANDS {
-            let commands = raw.get(commands_key(raw)).unwrap_or(&Json::Null);
-            if self.commands.as_ref() != Some(commands) {
-                let mut raw = raw.clone();
+            let key = commands_key(&raw);
+            if self.commands.as_ref() != Some(&raw[key]) {
                 raw.sort_all_objects();
-                w.ext(self.session(), HARNESS, COMMANDS, raw)?;
-                self.commands = Some(commands.clone());
+                w.ext(self.session(), HARNESS, COMMANDS, &raw)?;
+                self.commands = Some(raw.get_mut(key).map(Json::take).unwrap_or_default());
             }
         } else if raw["type"] == COMMAND_OUTPUT {
             let text = raw["text"].as_str().unwrap_or_default();
+            if self.rename == Rename::Sent && text.starts_with(RENAMED) {
+                self.rename = Rename::Done;
+                return Ok(());
+            }
+            if self.turn().is_none() && self.expects_command_output() {
+                self.open_turn(w, true)?;
+            }
             match self.turn().or_else(|| self.turns.last().copied()) {
                 Some(turn) => {
                     self.insert(w, turn, K::Message, [(attr::ROLE, "assistant"), (attr::KIND, MessageKind::Text.as_str()), (attr::STATUS, MessageStatus::Done.as_str())], text)?;
@@ -923,7 +917,7 @@ impl Mapper {
                     }
                     None => Ok(()),
                 },
-                UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", &json!({"level":notify_type,"message":message,"source":"extension"})),
+                UiRequest::Notify { message, notify_type, .. } => self.ext(w, "notice", json!({"level":notify_type,"message":message,"source":"extension"})),
                 UiRequest::SetStatus { status_key, status_text, .. } => {
                     self.set_status(w, format!("s:{status_key}"), status_text.as_deref().unwrap_or_default().trim().to_owned())
                 }
@@ -936,20 +930,27 @@ impl Mapper {
                     w.set(self.session(), attr::TITLE, title.as_str())
                 }
                 UiRequest::SetEditorText { text, .. } => self.insert(w, self.turn().unwrap_or(self.session()), K::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, "set_editor_text")], text.as_str()).map(drop),
-                UiRequest::OpenUrl { url, launch_url, instructions, .. } => self.ext(w, "open_url", &json!({"url":url,"launchUrl":launch_url,"instructions":instructions})),
+                UiRequest::OpenUrl { url, launch_url, instructions, .. } => self.ext(w, "open_url", json!({"url":url,"launchUrl":launch_url,"instructions":instructions})),
                 _ => Ok(()),
             };
         }
         let turn = self.ensure_turn(w)?;
         let id = Arc::<str>::from(request.id());
         let mut default_value = None;
-        let mut fields_schema: Option<String> = None;
+        let mut fields_schema = None;
         let mut session_scope: Option<String> = None;
         let (kind, title, body, options, multi, timeout, dialog) = match request {
-            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match Approval::of(&options) {
-                Some(approval) => {
-                    session_scope = approval.scope();
-                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title, approval.answers(), false, timeout, Dialog::Select(options))
+            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match approval_choices(&options) {
+                Some((once, session)) => {
+                    session_scope = session.map(|index| match options[index].as_str() {
+                        "Approve File" => "file".into(),
+                        "Approve" => "target".into(),
+                        label => label.strip_prefix("Approve Directory: ").map_or_else(|| "tool".into(), |path| format!("directory: {path}")),
+                    });
+                    let choices = [Some(answer::ALLOW_ONCE), session.map(|_| answer::ALLOW_SESSION), Some(answer::DENY)]
+                        .into_iter().flatten().map(str::to_owned).collect();
+                    let dialog = Dialog::Approval { options, once, session };
+                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title, choices, false, timeout, dialog)
                 }
                 None => {
                     default_value = initial_index.and_then(|i| options.get(i)).cloned();
@@ -984,7 +985,7 @@ impl Mapper {
             }
             _ => return Ok(()),
         };
-        let call = if kind == DecisionKind::Approval && matches!(dialog, Dialog::Select(_)) {
+        let call = if matches!(dialog, Dialog::Approval { .. }) {
             self.approval_call(&title)
         } else { None };
         let mut attrs = vec![(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, id.as_ref().into()), (attr::TITLE, title.into()), (attr::OPTIONS, options.into()), (attr::MULTI, multi.into())];
@@ -1002,10 +1003,8 @@ impl Mapper {
 
     fn approval_call(&self, title: &str) -> Option<NodeId> {
         let tool = title.strip_prefix("Allow tool: ")?;
-        let mut matching = self.open.tools.iter().filter_map(|(&call, state)| {
-            (state.status == CallStatus::Running && state.name == tool).then_some(call)
-        });
-        let call = matching.next()?;
+        let mut matching = self.open.tools.iter().filter(|(_, state)| state.status == CallStatus::Running && state.name == tool);
+        let (&call, _) = matching.next()?;
         matching.next().is_none().then_some(call)
     }
 
@@ -1028,16 +1027,27 @@ impl Mapper {
         let value = |value: &str| UiResponse::Value { id: id.to_string(), value: value.to_owned() };
         let mut typed = None;
         let (response, approval) = match dialog {
-            Dialog::Select(options) => match (Approval::of(options), first) {
-                (_, None) => (cancelled(), false),
-                (Some(approval), Some(v)) => (value(approval.label(v).ok_or_else(unknown)?), true),
-                (None, Some(v)) => {
-                    let other = !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER);
-                    typed = other.then(|| v.to_owned());
-                    let response = if answer.by == "timeout" { cancelled() } else { value(if other { OTHER } else { v }) };
-                    (response, false)
+            Dialog::Approval { options, once, session } => match first {
+                None => (cancelled(), false),
+                Some(choice) => {
+                    let label: &str = match choice {
+                        answer::ALLOW_ONCE => &options[*once],
+                        answer::ALLOW_SESSION => &options[session.ok_or_else(unknown)?],
+                        answer::DENY => "Deny",
+                        _ if options.iter().any(|label| label == choice) => choice,
+                        _ => return Err(unknown()),
+                    };
+                    (value(label), true)
                 }
             },
+            Dialog::Select(options) => {
+                let response = first.map_or_else(cancelled, |v| {
+                    let other = !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER);
+                    typed = other.then(|| v.to_owned());
+                    if answer.by == "timeout" { cancelled() } else { value(if other { OTHER } else { v }) }
+                });
+                (response, false)
+            }
             Dialog::Text => (first.map_or_else(cancelled, value), false),
             Dialog::Confirm => (UiResponse::Confirmed { id: id.to_string(), confirmed: matches!(first, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION | answer::APPROVE | "yes" | "true")) }, true),
             Dialog::Ask(questions) => (ask_answers(questions, &answer.values).map_or_else(cancelled, |answers| UiResponse::Answers { id: id.to_string(), answers }), false),
@@ -1163,7 +1173,7 @@ impl Mapper {
 
     fn prompt_error(&mut self, w: &DomWriter, turn: Option<NodeId>, error: Option<&PromptError>) -> Result<()> {
         if let Some(e) = error {
-            self.ext_at(w, turn.or(self.turn()).unwrap_or(self.session()), "prompt_error", &json!({"message":e.message,"provider":e.provider,"model":e.model,"code":e.code,"retryable":e.retryable}))?;
+            self.ext_at(w, turn.or(self.turn()).unwrap_or(self.session()), "prompt_error", json!({"message":e.message,"provider":e.provider,"model":e.model,"code":e.code,"retryable":e.retryable}))?;
         }
         Ok(())
     }
@@ -1208,8 +1218,7 @@ impl Mapper {
     }
 
     fn insert(&mut self, w: &DomWriter, parent: NodeId, kind: K, attrs: impl IntoAttrs, text: impl Into<String>) -> Result<NodeId> {
-        let turn = self.turn();
-        self.open.insert(w, turn, Draft::insert(parent, kind, attrs, text))
+        self.open.insert(w, self.turn(), Draft::insert(parent, kind, attrs, text))
     }
 
     fn journal_prompt(&mut self, w: &DomWriter, parent: NodeId, prompt: &Prompt, position: Option<u32>) -> Result<()> {
@@ -1217,16 +1226,14 @@ impl Mapper {
         if let Draft::Insert { index, .. } = &mut draft {
             *index = position;
         }
-        let turn = self.turn();
-        self.open.insert(w, turn, draft).map(drop)
+        self.open.insert(w, self.turn(), draft).map(drop)
     }
 
-    fn ext(&mut self, w: &DomWriter, kind: &str, raw: &Json) -> Result<()> {
+    fn ext(&mut self, w: &DomWriter, kind: &str, raw: Json) -> Result<()> {
         self.ext_at(w, self.turn().unwrap_or(self.session()), kind, raw)
     }
 
-    fn ext_at(&mut self, w: &DomWriter, parent: NodeId, kind: &str, raw: &Json) -> Result<()> {
-        let mut raw = raw.clone();
+    fn ext_at(&mut self, w: &DomWriter, parent: NodeId, kind: &str, mut raw: Json) -> Result<()> {
         raw.sort_all_objects();
         self.insert(w, parent, K::Ext, [(attr::HARNESS, HARNESS), (attr::TYPE, kind)], raw.to_string()).map(drop)
     }
@@ -1381,31 +1388,30 @@ fn labels(question: &AskQuestion) -> Vec<String> {
 }
 
 fn form_fields(questions: &[AskQuestion]) -> String {
-    let properties: serde_json::Map<String, Json> = questions
-        .iter()
-        .map(|q| {
-            let labels = labels(q);
-            let mut field = json!({"title": q.question});
-            if let Some(header) = &q.header {
-                field["description"] = header.as_str().into();
+    let mut properties = serde_json::Map::with_capacity(questions.len());
+    let mut required = Vec::with_capacity(questions.len());
+    for q in questions {
+        let mut field = if q.multi {
+            json!({"type": "array", "items": {"type": "string", "enum": labels(q)}})
+        } else {
+            let mut field = json!({"type": "string"});
+            if let Some(option) = q.recommended.and_then(|index| q.options.get(index as usize)) {
+                field["default"] = option.label.as_str().into();
             }
-            if q.multi {
-                field["type"] = "array".into();
-                field["items"] = json!({"type": "string", "enum": labels});
-            } else {
-                field["type"] = "string".into();
-                if let Some(default) = q.recommended.and_then(|index| labels.get(index as usize)) {
-                    field["default"] = default.as_str().into();
-                }
-                if !labels.is_empty() {
-                    field["enum"] = labels.into();
-                }
+            if !q.options.is_empty() {
+                field["enum"] = labels(q).into();
             }
-            (q.id.clone(), field)
-        })
-        .collect();
-    let required: Vec<&str> = questions.iter().map(|q| q.id.as_str()).collect();
-    let mut schema = json!({"type": "object", "properties": properties, "required": required});
+            field
+        };
+        field["title"] = q.question.as_str().into();
+        if let Some(header) = &q.header {
+            field["description"] = header.as_str().into();
+        }
+        properties.insert(q.id.clone(), field);
+        required.push(q.id.as_str());
+    }
+    let mut schema = json!({"type": "object", "required": required});
+    schema["properties"] = Json::Object(properties);
     schema.sort_all_objects();
     schema.to_string()
 }
@@ -1416,8 +1422,7 @@ fn ask_answers(questions: &[AskQuestion], values: &[String]) -> Option<Vec<AskAn
         if values.is_empty() {
             return None;
         }
-        let labels = labels(q);
-        let picked = values.iter().all(|v| labels.contains(v));
+        let picked = values.iter().all(|v| q.options.iter().any(|option| option.label == *v));
         return Some(vec![if picked { answer(q, values.to_vec(), None) } else { answer(q, Vec::new(), Some(values.join("\n"))) }]);
     }
     let [object] = values else { return None };
@@ -1431,61 +1436,21 @@ fn ask_answers(questions: &[AskQuestion], values: &[String]) -> Option<Vec<AskAn
     Some(questions.iter().map(pick).collect())
 }
 
-struct Approval<'a> {
-    once: &'a str,
-    session: Option<&'a str>,
-    options: &'a [String],
-}
-
-impl<'a> Approval<'a> {
-    fn of(options: &'a [String]) -> Option<Self> {
-        let (deny, rest) = options.split_last()?;
-        if deny != "Deny" {
-            return None;
-        }
-        let labels = rest.iter().map(String::as_str);
-        let once = labels.clone().find(|&s| s == "Approve Once");
-        let bare = labels.clone().find(|&s| s == "Approve");
-        let single_use = once.or(bare)?;
-        let session = labels.clone().find(|&s| s == "Approve File")
-            .or(once.and(bare))
-            .or_else(|| labels.clone().find(|s| s.starts_with("Approve Directory: ")))
-            .or_else(|| labels.clone().find(|s| s.starts_with("Approve ") && s.ends_with(" for this session")));
-        Some(Self { once: single_use, session, options })
-    }
-
-    fn scope(&self) -> Option<String> {
-        Some(match self.session? {
-            "Approve File" => "file".into(),
-            "Approve" => "target".into(),
-            label => match label.strip_prefix("Approve Directory: ") {
-                Some(path) => format!("directory: {path}"),
-                None => "tool".into(),
-            },
-        })
-    }
-
-    fn answers(&self) -> Vec<String> {
-        let session = self.session.map(|_| answer::ALLOW_SESSION);
-        [Some(answer::ALLOW_ONCE), session, Some(answer::DENY)].into_iter().flatten().map(str::to_owned).collect()
-    }
-
-    fn label(&self, answer: &str) -> Option<&'a str> {
-        match answer {
-            answer::ALLOW_ONCE => Some(self.once),
-            answer::ALLOW_SESSION => self.session,
-            answer::DENY => Some("Deny"),
-            other => self.options.iter().find(|o| *o == other).map(String::as_str),
-        }
-    }
+fn approval_choices(options: &[String]) -> Option<(usize, Option<usize>)> {
+    let (deny, rest) = options.split_last()?;
+    if deny != "Deny" { return None; }
+    let once = rest.iter().position(|label| label == "Approve Once");
+    let bare = rest.iter().position(|label| label == "Approve");
+    let single_use = once.or(bare)?;
+    let session = rest.iter().position(|label| label == "Approve File")
+        .or(once.and(bare))
+        .or_else(|| rest.iter().position(|label| label.starts_with("Approve Directory: ")))
+        .or_else(|| rest.iter().position(|label| label.starts_with("Approve ") && label.ends_with(" for this session")));
+    Some((single_use, session))
 }
 
 fn json_text(value: &Json) -> String {
     value.as_str().map_or_else(|| value.to_string(), str::to_owned)
-}
-
-fn tool_text(value: &Json) -> String {
-    value.get("content").map_or_else(|| json_text(value), |content| super::native::content_text(Some(content)))
 }
 
 fn shell_tool(tool: &str) -> bool {
@@ -1496,11 +1461,10 @@ fn file_preview_tool(tool: &str) -> bool {
     matches!(tool, "edit" | "write" | "apply_patch" | "ast_edit")
 }
 
-fn partial_tool_text(result: &Json) -> Option<String> {
-    if let Some(text) = result.as_str() {
-        Some(text.to_owned())
-    } else {
-        result.get("content").map(|content| super::native::content_text(Some(content)))
+fn content(result: &Json) -> Option<String> {
+    match result {
+        Json::String(text) => Some(text.clone()),
+        _ => result.get("content").map(|content| super::native::content_text(Some(content))),
     }
 }
 

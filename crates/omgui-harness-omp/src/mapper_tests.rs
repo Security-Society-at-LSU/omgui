@@ -227,22 +227,24 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
     let apply = |mapper: &mut Mapper, value: Json| mapper.apply(Input::Frame(Incoming::from_json(value)), &w).unwrap();
+    let start = |mapper: &mut Mapper, id: &str, name: &str, args: Option<Json>| {
+        let mut frame = json!({"type":"tool_execution_start","toolCallId":id,"toolName":name});
+        if let Some(args) = args { frame["args"] = args; }
+        apply(mapper, frame)
+    };
     let decision = |mapper: &mut Mapper, id: &str, title: &str, options: &[&str]| {
         let node_id = select(mapper, &sink, id, title, options);
         sink.with_dom(|dom| Decision::from_node(dom, dom.get(node_id).unwrap()).unwrap())
     };
 
-    apply(
-        &mut mapper,
-        json!({"type":"tool_execution_start","toolCallId":"r1","toolName":"read","args":{"path":"/workspace/proj/src/main.rs","sel":"L10-L40"}}),
-    );
+    start(&mut mapper, "r1", "read", Some(json!({"path":"/workspace/proj/src/main.rs","sel":"L10-L40"})));
     let d1 = decision(&mut mapper, "d-read-1", "Allow tool: read\nPath: /workspace/proj", &["Approve Once","Approve read for this session","Deny"]);
     assert_eq!(d1.tool.as_deref(), Some("read"));
     assert_eq!(d1.target.as_deref(), Some("/workspace/proj/src/main.rs"));
     assert_eq!(d1.summary(), "read: /workspace/proj/src/main.rs", "the notification names the file, not the folder");
 
     apply(&mut mapper, json!({"type":"tool_execution_end","toolCallId":"r1","result":"ok","isError":false}));
-    apply(&mut mapper, json!({"type":"tool_execution_start","toolCallId":"r2","toolName":"read"}));
+    start(&mut mapper, "r2", "read", None);
     apply(
         &mut mapper,
         json!({"type":"tool_execution_update","toolCallId":"r2","args":{"path":"/workspace/proj/Cargo.toml","offset":1,"limit":20}}),
@@ -250,18 +252,12 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     let d2 = decision(&mut mapper, "d-read-2", "Allow tool: read\nFolder: /workspace/proj", &["Approve","Deny"]);
     assert_eq!(d2.target.as_deref(), Some("/workspace/proj/Cargo.toml"));
 
-    apply(
-        &mut mapper,
-        json!({"type":"tool_execution_start","toolCallId":"s1","toolName":"surface_open_file","args":{"path":"/workspace/proj/out.pdf"}}),
-    );
+    start(&mut mapper, "s1", "surface_open_file", Some(json!({"path":"/workspace/proj/out.pdf"})));
     let ds = decision(&mut mapper, "d-surface", "Allow tool: surface_open_file", &["Approve Once","Deny"]);
     assert_eq!(ds.tool.as_deref(), Some("surface_open_file"));
     assert_eq!(ds.target.as_deref(), Some("/workspace/proj/out.pdf"));
 
-    apply(
-        &mut mapper,
-        json!({"type":"tool_execution_start","toolCallId":"r3","toolName":"read","args":{"path":"/workspace/proj/secret.rs"}}),
-    );
+    start(&mut mapper, "r3", "read", Some(json!({"path":"/workspace/proj/secret.rs"})));
     let d_amb = decision(&mut mapper, "d-ambiguous", "Allow tool: read\nPath: /workspace/proj", &["Approve","Deny"]);
     assert_eq!((d_amb.tool, d_amb.target), (None, None));
 
@@ -276,6 +272,9 @@ fn check_approval(state: &mut (MemorySink, Mapper), id: &str, title: &str, label
     let mut choices = vec![(answer::ALLOW_ONCE, once)];
     if let Some((_, label)) = grant {
         choices.push((answer::ALLOW_SESSION, label));
+    } else {
+        let session = Answer { values: vec![answer::ALLOW_SESSION.into()], ..Answer::default() };
+        assert_eq!(mapper.reply(node, &session).unwrap_err().code, Errc::InvalidArgument, "{id}");
     }
     choices.push((answer::DENY, "Deny"));
     sink.with_dom(|dom| {
@@ -334,13 +333,27 @@ fn stopping_omp_settles_a_waiting_approval_with_a_reason() {
 }
 
 #[test]
+fn equivalent_command_advertisements_share_one_journal_entry() {
+    let (sink, mut mapper) = setup();
+    let commands = json!([{"name":"review","description":"Inspect"}]);
+    for key in ["commands", "availableCommands"] {
+        let frame = json!({"type": COMMANDS, (key): commands});
+        mapper.apply(Input::Frame(Incoming::from_json(frame)), &DomWriter::new(&sink)).unwrap();
+    }
+    let dom = sink.dom();
+    let mut entries = dom.iter().filter(|n| n.kind == K::Ext && n.str_attr(attr::TYPE) == Some(COMMANDS));
+    let mut expected = json!({"type": COMMANDS, "commands": commands});
+    expected.sort_all_objects();
+    assert_eq!(entries.next().unwrap().text, expected.to_string());
+    assert!(entries.next().is_none());
+}
+
+#[test]
 fn a_dropped_goal_clears_the_projection() {
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
-    for event in [
-        json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "ship it", "status": "active", "tokensUsed": 12, "tokenBudget": 100}}),
-        json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "ship it", "status": "dropped", "tokensUsed": 12, "tokenBudget": 100}}),
-    ] {
+    for status in ["active", "dropped"] {
+        let event = json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "ship it", "status": status, "tokensUsed": 12, "tokenBudget": 100}});
         mapper.apply(Input::Frame(Incoming::from_json(event)), &w).unwrap();
     }
     let dom = sink.dom();
