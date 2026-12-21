@@ -52,17 +52,14 @@ fn predictions_see_typed_prompts_and_final_replies_of_the_newest_turns() {
             dom.commit(Draft::insert(turn, ElementKind::Message, attrs, text), 0).unwrap();
         }
     };
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let model: Summarize = {
-        let seen = seen.clone();
-        std::sync::Arc::new(move |_: String, input: String| -> futures::future::BoxFuture<'static, Result<String>> {
-            *seen.lock().unwrap() = input;
-            Box::pin(async { Ok("open a PR".to_owned()) })
-        })
-    };
+    let (record, seen) = std::sync::mpsc::channel();
+    let model: Summarize = std::sync::Arc::new(move |_, input| {
+        record.send(input).unwrap();
+        Box::pin(async { Ok("open a PR".to_owned()) })
+    });
     let ask = |dom: &Dom| {
         assert_eq!(futures::executor::block_on(predict_prompt(model.clone(), dom, false).expect("a conversation")), ["open a PR"]);
-        seen.lock().unwrap().clone()
+        seen.try_recv().unwrap()
     };
     add_turn(&mut dom, [("user", "", "fix the build"), ("assistant", "", "Looking at the build"), ("assistant", "thinking", "hmm"), ("assistant", "", "Fixed; tests pass.")]);
     assert!(ask(&dom).starts_with("user: fix the build\nassistant: Fixed; tests pass.\n</conversation>"), "a turn's final reply, no thinking");

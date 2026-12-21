@@ -79,6 +79,10 @@ fn open_turns_and_root_shells_are_independent_and_counted() {
     assert!(!restored.has_running_shell());
 }
 
+fn insert_todo(dom: &mut Dom, parent: NodeId, attrs: impl IntoAttrs, text: &str) {
+    dom.commit(Draft::insert(parent, ElementKind::Todo, attrs, text), 0).unwrap();
+}
+
 fn current_todo_texts(dom: &Dom) -> Vec<&str> {
     current_todos(dom).into_iter().map(|node| node.text.as_str()).collect()
 }
@@ -86,11 +90,11 @@ fn current_todo_texts(dom: &Dom) -> Vec<&str> {
 #[test]
 fn current_todos_preserve_dom_order_and_leave_other_root_rows_inline() {
     let mut dom = seeded();
-    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::STATE, "in_progress")], "Write and review a plan"), 0).unwrap();
-    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ID, "9"), (attr::ORIGIN, "app")], "Not owned"), 0).unwrap();
-    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ID, "0")], "Legacy OMP"), 0).unwrap();
-    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ID, "1"), (attr::TODO_SERIES, "historical")], "Not a legacy OMP row"), 0).unwrap();
-    dom.commit(Draft::insert(TURN, ElementKind::Todo, [(attr::ID, "1")], "Turn history"), 0).unwrap();
+    insert_todo(&mut dom, ROOT, [(attr::STATE, "in_progress")], "Write and review a plan");
+    insert_todo(&mut dom, ROOT, [(attr::ID, "9"), (attr::ORIGIN, "app")], "Not owned");
+    insert_todo(&mut dom, ROOT, [(attr::ID, "0")], "Legacy OMP");
+    insert_todo(&mut dom, ROOT, [(attr::ID, "1"), (attr::TODO_SERIES, "historical")], "Not a legacy OMP row");
+    insert_todo(&mut dom, TURN, [(attr::ID, "1")], "Turn history");
     let blocked = [(attr::ORIGIN, "harness"), (attr::STATE, TodoState::Blocked.as_str())];
     dom.commit(insert_at(ROOT, 0, ElementKind::Todo, blocked, "Blocked"), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["Blocked", "Legacy OMP"]);
@@ -102,12 +106,12 @@ fn current_todos_preserve_dom_order_and_leave_other_root_rows_inline() {
 fn current_todos_keep_terminal_task_revisions_and_restore_the_predecessor() {
     let mut dom = seeded();
     dom.commit(Draft::set(ROOT, attr::HARNESS, "claude-code"), 0).unwrap();
-    dom.commit(Draft::insert(TURN, ElementKind::Todo, [(attr::TODO_SERIES, "task-a")], "Original"), 0).unwrap();
-    dom.commit(Draft::insert(TURN, ElementKind::Todo, Attrs::new(), "Ambiguous old TodoWrite"), 0).unwrap();
-    dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(attr::ORIGIN, "harness")], "TodoWrite"), 0).unwrap();
+    insert_todo(&mut dom, TURN, [(attr::TODO_SERIES, "task-a")], "Original");
+    insert_todo(&mut dom, TURN, Attrs::new(), "Ambiguous old TodoWrite");
+    insert_todo(&mut dom, ROOT, [(attr::ORIGIN, "harness")], "TodoWrite");
     let turn = dom.commit(Draft::insert(ROOT, ElementKind::Turn, Attrs::new(), ""), 0).unwrap().node;
-    dom.commit(Draft::insert(turn, ElementKind::Todo, [(attr::TODO_SERIES, "task-b")], "Second task"), 0).unwrap();
-    dom.commit(Draft::insert(turn, ElementKind::Todo, [(attr::TODO_SERIES, "task-a"), (attr::STATE, "done")], "Revised"), 0).unwrap();
+    insert_todo(&mut dom, turn, [(attr::TODO_SERIES, "task-b")], "Second task");
+    insert_todo(&mut dom, turn, [(attr::TODO_SERIES, "task-a"), (attr::STATE, "done")], "Revised");
     assert_eq!(current_todo_texts(&dom), ["TodoWrite", "Second task", "Revised"]);
     dom.commit(Draft::remove(turn), 0).unwrap();
     assert_eq!(current_todo_texts(&dom), ["Original", "TodoWrite"]);
@@ -122,7 +126,7 @@ fn current_todos_recognize_legacy_adapter_markers_only_on_the_matching_harness()
         ("opencode", "x-status", Value::from("paused")),
         ("opencode", "x-priority", Value::from("low")),
     ] {
-        dom.commit(Draft::insert(ROOT, ElementKind::Todo, [(marker, value)], harness), 0).unwrap();
+        insert_todo(&mut dom, ROOT, [(marker, value)], harness);
     }
     for (harness, expected) in [("omp2", 1), ("acp", 1), ("opencode", 2), ("codex", 0)] {
         dom.commit(Draft::set(ROOT, attr::HARNESS, harness), 0).unwrap();

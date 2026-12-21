@@ -168,7 +168,8 @@ fn forks_copy_their_history_and_link_their_parent() {
     let (_tmp, store, _) = store(16, &patches);
     let s = store.open("s").unwrap();
     let b = s.fork(20, "b").unwrap();
-    let root = b.load().unwrap().root().unwrap().clone();
+    let branch = b.load().unwrap();
+    let root = branch.root().unwrap();
     assert_eq!((b.parent(), b.last_seq()), (Some(&Parent { session_id: "s".into(), forked_at: 20 }), 23));
     assert_eq!([attr::ID, attr::PARENT_SESSION, attr::FORKED_AT].map(|a| root.attr(a).cloned()), [Some("b".into()), Some("s".into()), Some(Value::Int(20))]);
     let c = b.fork(22, "c").unwrap();
@@ -187,11 +188,12 @@ fn forks_copy_their_history_and_link_their_parent() {
     c.close().unwrap();
     assert_eq!(c.append(&patches[0]).map_err(|e| e.code), Err(Errc::Closed));
     drop((s, b));
-    let lineage = store.list().unwrap().into_iter().map(|l| match l {
-        Listing::Session(i) => format!("{} {:?} {}", i.id, i.parent.map(|p| (p.session_id, p.forked_at)), i.last_seq),
+    let sessions = store.list().unwrap();
+    let lineage = sessions.iter().map(|l| match l {
+        Listing::Session(i) => (i.id.as_str(), i.parent.as_ref().map(|p| (p.session_id.as_str(), p.forked_at)), i.last_seq),
         Listing::Unreadable { id, error } => panic!("{id}: {error}"),
     });
-    assert_eq!(lineage.collect::<Vec<_>>(), [r#"b Some(("s", 20)) 23"#, r#"c Some(("b", 22)) 25"#, "s None 50"]);
+    assert_eq!(lineage.collect::<Vec<_>>(), [("b", Some(("s", 20)), 23), ("c", Some(("b", 22)), 25), ("s", None, 50)]);
     store.delete("s").unwrap();
     assert_eq!(store.open("c").unwrap().load_at(20).unwrap(), replay(&patches, 20), "forks outlive their source");
 }
@@ -222,7 +224,7 @@ fn writers_order_persist_and_publish_patches() {
     assert_eq!(seqs(&mut view), [(1, 1), (2, 2), (3, 3), (4, 6)]);
     assert_eq!(seqs(&mut lagging), [(1, 1), (2, 2), (3, 3), (4, 4), (5, 0)]);
     let mirror = writer_for(Arc::new(store.create("m").unwrap()), peer);
-    committed.iter().for_each(|p| mirror.replicate(p.clone()).unwrap());
+    for patch in committed { mirror.replicate(patch).unwrap(); }
     assert_eq!(mirror.commit(Draft::append(MSG, "x")).map_err(|e| e.code), Err(Errc::PermissionDenied));
     assert_eq!(mirror.with_dom(Dom::clone), writer.with_dom(Dom::clone));
     writer.close();
@@ -267,25 +269,18 @@ async fn projections_keep_the_subscription_cut_and_never_consume_a_peers_patches
 
 #[test]
 fn dropping_an_unread_projection_releases_its_payload_on_an_idle_writer() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    struct Item;
-    impl Drop for Item {
-        fn drop(&mut self) { LIVE.fetch_sub(1, Ordering::Relaxed); }
-    }
-
     let (_dir, _, _, writer) = journal_writer(0, 0);
-    let (_, changes) = writer.watch(|_| ((), ()), |_, _| Some(()), |items: &mut Vec<Item>, _, _, _, events| {
-        for _ in events {
-            LIVE.fetch_add(1, Ordering::Relaxed);
-            items.push(Item);
-        }
-    });
+    let item = Arc::new(());
+    let pending = || Arc::strong_count(&item) - 1;
+    let (_, changes) = writer.watch(|_| ((), Arc::downgrade(&item)), |_, _| Some(()),
+        |items: &mut Vec<Arc<()>>, item, _, _, events| {
+            items.extend(events.iter().map(|_| item.upgrade().unwrap()));
+        });
     writer.commit(draft(0)).unwrap();
     writer.commit_batch_if_revision(1, [draft(1), draft(2)]).unwrap();
-    assert_eq!(LIVE.load(Ordering::Relaxed), 3);
+    assert_eq!(pending(), 3);
     drop(changes);
-    assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    assert_eq!(pending(), 0);
 }
 
 #[tokio::test]
