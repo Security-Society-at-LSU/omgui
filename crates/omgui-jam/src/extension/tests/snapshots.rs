@@ -52,8 +52,7 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     let pending_scan = scan.resolve(directory.path());
     run.hold(&scan.path, &pending_scan);
     run.started("review", "member", None, None);
-    runs.save(&root, &run).unwrap();
-    boards.index_run(&root, &run.id, "Release review", run.status.as_str()).unwrap();
+    save_indexed(&runs, &boards, &root, &run, "Release review");
     runs.save_layout(&root, &run.id, r#"{"review":[17.5,-25],"checks/report":[100,200]}"#).unwrap();
 
     let loaded = load_source(&[
@@ -79,8 +78,7 @@ fn jam_snapshot_projects_the_local_human_board_and_archived_graphs() {
     let mut revised = finished.loaded.clone();
     revised.graphs.get_mut(&revised.root).unwrap().nodes.retain(|node| node.id != "verify");
     finished.reconfigure(revised).unwrap();
-    runs.save(&root, &finished).unwrap();
-    boards.index_run(&root, &finished.id, "Shipping", finished.status.as_str()).unwrap();
+    save_indexed(&runs, &boards, &root, &finished, "Shipping");
     runs.save_layout(&root, &finished.id, r#"{"ship":"not a position"}"#).unwrap();
 
     let snapshot = |app: &Fixture, id: &str| app.snapshot(id, None, None).unwrap();
@@ -270,8 +268,7 @@ fn jam_snapshot_updates_after_run_only_save_and_defaults_to_the_newest_without_a
     let mut newest = Run::new("newest", loaded, 1);
     newest.control(Control::Cancel, USER);
     for run in [&older, &newest] {
-        runs.save(&root, run).unwrap();
-        boards.index_run(&root, &run.id, "Work", run.status.as_str()).unwrap();
+        save_indexed(&runs, &boards, &root, run, "Work");
     }
 
     let snapshot = |known: Option<&str>, detail: Option<&str>| app.snapshot("lead", known, detail);
@@ -293,8 +290,7 @@ fn jam_snapshot_updates_after_run_only_save_and_defaults_to_the_newest_without_a
 
     older.started("work", "worker", None, None);
     older.finish_with("work", "ok", "Work completed", &[]);
-    runs.save(&root, &older).unwrap();
-    boards.index_run(&root, &older.id, "Work", older.status.as_str()).unwrap();
+    save_indexed(&runs, &boards, &root, &older, "Work");
     let default = snapshot(updated["revision"].as_str(), None).unwrap();
     assert_eq!(default["runs"][0]["id"], "newest");
     assert_eq!(default["runs"][0]["detailed"], true);

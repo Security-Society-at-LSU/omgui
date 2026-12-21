@@ -164,6 +164,11 @@ pub(super) struct Fixture {
 
 const ROOT: &str = "lead";
 
+fn save_indexed(runs: &RunStore, boards: &Boards, root: &str, run: &Run, title: &str) {
+    runs.save(root, run).unwrap();
+    boards.index_run(root, &run.id, title, run.status.as_str()).unwrap();
+}
+
 fn chain() -> String {
     [
         source::agent("first", "First step.", &["ok"]),
@@ -267,6 +272,16 @@ impl Fixture {
     fn review(&self, snapshot: &Value, allow: bool, gesture: bool) -> RpcResult {
         let payload = Self::review_payload(&snapshot["run"], "gate", &snapshot["programs"][0]["token"], allow);
         self.action(ROOT, "jamReview", payload, gesture)
+    }
+    #[cfg(unix)]
+    fn redirect_review(&self, held: &Value, cwd: &Path, target: &Path) -> Value {
+        std::fs::remove_file(cwd).unwrap();
+        std::os::unix::fs::symlink(target, cwd).unwrap();
+        assert!(self.review(held, true, true).is_err());
+        let changed = self.reviews();
+        assert_ne!(held["programs"][0]["token"], changed["programs"][0]["token"]);
+        assert!(self.review(held, false, true).is_err());
+        changed
     }
     fn tool(&self, session: &str, name: &str, args: Value) -> Result<String,String> {
         let ctx = ToolContext { session: session.into(), caller: None, parent: None };

@@ -79,8 +79,7 @@ fn human_run_actions_restore_and_scope_controls_and_rerun_through_current_safety
         boards.create("lead", "lead", "ask").unwrap();
         boards.create("other", "lead", "ask").unwrap();
         let runs = first.runs();
-        runs.save("lead", &original).unwrap();
-        boards.index_run("lead", &original.id, "checks", original.status.as_str()).unwrap();
+        save_indexed(&runs, &boards, "lead", &original, "checks");
     }
     fs::write(&path, "not a graph anymore").unwrap();
     let app = Fixture::new(dir.path());
@@ -128,8 +127,7 @@ fn dragging_nodes_persists_only_the_target_runs_layout() {
     let run = Run::new("review", graph, 1);
     let data = dir.path().join("extensions/jam/runs");
     let runs = RunStore::open(&data).unwrap();
-    runs.save("lead", &run).unwrap();
-    boards.index_run("lead", &run.id, "Review", run.status.as_str()).unwrap();
+    save_indexed(&runs, &boards, "lead", &run, "Review");
     let state_path = data.join("lead/review/state.json");
     let state = fs::read(&state_path).unwrap();
     let snapshot = app.snapshot("lead", None, None).unwrap();

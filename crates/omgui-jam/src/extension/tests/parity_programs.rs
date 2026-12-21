@@ -83,23 +83,17 @@ fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory()
     let [cwd, first, second] = linked_workdirs(&jam, dir.path());
     let source = single("['/bin/sh', '-c', 'echo once >> receipt; echo proof']");
     jam.graph(&source);
-    let snapshot = || jam.reviews();
     let review = |read: &Value, allow| jam.review(read, allow, true);
-    let held = snapshot();
+    let held = jam.reviews();
     assert_eq!(held["programs"][0]["cwd"], cwd.to_str().unwrap());
     assert_eq!(held["programs"][0]["command"], r#""/bin/sh" "-c" "echo once >> receipt; echo proof""#);
     assert!(jam.action(ROOT, "reviews", json!({"known":held["revision"]}), false).unwrap().is_null());
-    std::fs::remove_file(&cwd).unwrap();
-    std::os::unix::fs::symlink(&second, &cwd).unwrap();
-    assert!(review(&held, true).is_err());
-    let changed = snapshot();
-    assert_ne!(held["programs"][0]["token"], changed["programs"][0]["token"]);
-    assert!(review(&held, false).is_err());
+    let changed = jam.redirect_review(&held, &cwd, &second);
     assert!(!first.join("receipt").exists() && !second.join("receipt").exists());
     review(&changed, true).unwrap();
     assert!(review(&changed, true).is_err());
     jam.settle_programs();
-    let done = snapshot();
+    let done = jam.reviews();
     assert_eq!(done["programs"][0]["exit"], 0);
     assert_eq!(done["programs"][0]["output"], "proof");
     assert_eq!(done["programs"][0]["outcome"], "pass");
@@ -108,11 +102,11 @@ fn desktop_reviews_are_scoped_to_one_held_invocation_and_recheck_the_directory()
     jam.settle_programs();
     assert_eq!(std::fs::read_to_string(second.join("receipt")).unwrap(), "once\nonce\n");
     jam.graph(&source.replace("echo proof", "echo new"));
-    let fresh = snapshot();
+    let fresh = jam.reviews();
     assert_ne!(fresh["run"], changed["run"]);
     assert!(review(&changed, true).is_err());
     review(&fresh, false).unwrap();
-    assert_eq!(snapshot()["programs"][0]["outcome"], "denied");
+    assert_eq!(jam.reviews()["programs"][0]["outcome"], "denied");
     assert_eq!(std::fs::read_to_string(second.join("receipt")).unwrap(), "once\nonce\n");
 }
 

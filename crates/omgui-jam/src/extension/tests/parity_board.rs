@@ -184,6 +184,16 @@ fn unfiltered_titles_include_every_visible_channel_for_scoped_workers() {
     assert!(!main.contains("Whole-jam update") && !main.contains("Worker notes"), "{main}");
 }
 
+impl TestHost {
+    fn lead_notice(&self, count: usize) -> &omgui_ext_api::Message {
+        assert_eq!(self.notices.len(), count);
+        let notice = self.notices.last().unwrap();
+        assert_eq!(notice.session, LEAD);
+        assert_eq!(notice.context, None);
+        notice
+    }
+}
+
 fn delivered(app: &Fixture) {
     app.event(LEAD, EventKind::Delivered { request: "ping".into(), outcome: Delivery::Sent });
 }
@@ -231,11 +241,8 @@ fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
     let reply = board_call(&app, "worker", "board_reply", json!({"post_id":posted(&first), "content":"Looks good"}), 1);
     {
         let host = app.host.borrow();
-        assert_eq!(host.notices.len(), 1);
-        let notice = &host.notices[0];
-        assert_eq!(notice.session, LEAD);
+        let notice = host.lead_notice(1);
         assert!(notice.text.contains(&format!("#main {}/{} @reviewer replied: Initial proposal", posted(&first), posted(&reply))));
-        assert_eq!(notice.context, None);
     }
     delivered(&app);
     app.event(LEAD, EventKind::TurnStarted);
@@ -253,12 +260,9 @@ fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
     assert_eq!(boards.presence(LEAD)[LEAD].as_str(), "idle");
     {
         let host = app.host.borrow();
-        assert_eq!(host.notices.len(), 2);
-        let notice = &host.notices[1];
-        assert_eq!(notice.session, LEAD);
+        let notice = host.lead_notice(2);
         assert!(notice.text.contains(&format!("#main {one} @user mentioned you: Build finished")));
         assert!(notice.text.contains(&format!("#main {two} @user mentioned you: Tests passed")));
-        assert_eq!(notice.context, None);
         assert!(host.closed.is_empty());
     }
     app.event(LEAD, EventKind::Closed);
@@ -272,12 +276,9 @@ fn mention_steers_busy_lead() {
     app.event(LEAD, EventKind::TurnStarted);
     let post = board_call(&app, "worker", "board_post", json!({"title":"Worker update", "content":"Ready for @lead."}), 0);
     let host = app.host.borrow();
-    assert_eq!(host.notices.len(), 1);
-    let notice = &host.notices[0];
+    let notice = host.lead_notice(1);
     assert!(notice.steer);
-    assert_eq!(notice.session, LEAD);
     assert_eq!(notice.text, format!("Jam board pings:\n- #main {} @reviewer mentioned you: Worker update", posted(&post)));
-    assert_eq!(notice.context, None);
     assert_eq!(app.boards().presence(LEAD)[LEAD].as_str(), "working");
     assert!(host.closed.is_empty());
 }

@@ -23,12 +23,7 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
     app.open();
     app.graph(&single("['/bin/sh','-c','true','; touch escaped']"));
     let old = app.reviews();
-    std::fs::remove_file(&cwd).unwrap();
-    std::os::unix::fs::symlink(&second,&cwd).unwrap();
-    assert!(app.review(&old,true,true).is_err());
-    let current = app.reviews();
-    assert_ne!(old["programs"][0]["token"],current["programs"][0]["token"]);
-    assert!(app.review(&old,false,true).is_err());
+    let current = app.redirect_review(&old, &cwd, &second);
     app.review(&current,true,true).unwrap();
     assert!(app.review(&current,true,true).is_err());
     assert_eq!(app.admit(false),"retry");
@@ -43,41 +38,34 @@ fn approval_rechecks_cwd_and_exact_argument_boundaries_before_host_execution() {
 }
 
 #[test]
-fn pressure_revalidates_permissions_and_deferred_faults_raise_incidents() {
-    let (_dir, app) = Fixture::with_permissions("full");
-    app.graph(&single("['./missing-jam-program']"));
-    app.boards().set_permissions("lead","ask").unwrap();
-    assert_eq!(app.admit(false),"retry");
-    assert_eq!(app.latest().nodes[0].waiting.as_deref(), Some("host capacity"));
-    app.admit(true);
-    assert_eq!(app.latest().nodes[0].state,NodeState::Held);
-    app.review(&app.reviews(),true,true).unwrap();
-    app.admit(true);
-    let run = app.latest();
-    assert_eq!(run.incidents[0].kind,FaultKind::ProgramDidNotStart);
-    assert!(run.incidents[0].detail.contains("missing-jam-program"));
-    assert!(app.host.borrow().invocations.is_empty());
-}
-
-#[test]
 fn deferred_program_that_cannot_start_holds_its_run() {
-    for missing_directory in [false, true] {
+    for (case, review, missing_directory, detail) in [
+        ("permission downgrade", true, false, "missing-jam-program"),
+        ("missing executable", false, false, "missing-jam-program"),
+        ("missing working directory", false, true, "no working directory"),
+    ] {
         let (_dir, app) = Fixture::with_permissions("full");
         app.graph(&single("['./missing-jam-program']"));
-        assert_eq!(app.admit(false), "retry");
+        if review { app.boards().set_permissions(ROOT, "ask").unwrap(); }
+        assert_eq!(app.admit(false), "retry", "{case}");
         let queued = app.latest();
-        assert_eq!(queued.nodes[0].waiting.as_deref(), Some("host capacity"));
-        assert!(queued.incidents.is_empty());
+        assert_eq!(queued.nodes[0].waiting.as_deref(), Some("host capacity"), "{case}");
+        assert!(queued.incidents.is_empty(), "{case}");
+        if review {
+            app.admit(true);
+            assert_eq!(app.latest().nodes[0].state, NodeState::Held, "{case}");
+            app.review(&app.reviews(), true, true).unwrap();
+        }
         if missing_directory { app.host.borrow_mut().cwd.clear(); }
         app.admit(true);
         let run = app.latest();
-        assert_eq!(run.status, RunStatus::Running);
-        assert_eq!(run.nodes[0].state, NodeState::Faulted);
-        assert!(run.nodes[0].waiting.is_none());
-        assert_eq!(run.incidents[0].kind, FaultKind::ProgramDidNotStart);
-        let detail = if missing_directory { "no working directory" } else { "missing-jam-program" };
-        assert!(run.incidents[0].detail.contains(detail), "{}", run.incidents[0].detail);
-        assert!(run.incidents[0].resolution.is_none());
+        assert_eq!(run.status, RunStatus::Running, "{case}");
+        assert_eq!(run.nodes[0].state, NodeState::Faulted, "{case}");
+        assert!(run.nodes[0].waiting.is_none(), "{case}");
+        assert_eq!(run.incidents[0].kind, FaultKind::ProgramDidNotStart, "{case}");
+        assert!(run.incidents[0].detail.contains(detail), "{case}: {}", run.incidents[0].detail);
+        assert!(run.incidents[0].resolution.is_none(), "{case}");
+        assert!(app.host.borrow().invocations.is_empty(), "{case}");
     }
 }
 

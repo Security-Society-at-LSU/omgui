@@ -1,11 +1,16 @@
 use super::*;
 use crate::run::{FaultKind, NodeState, RunStatus};
 
-#[test]
-fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
-    let (_dir, app) = Fixture::opened();
+fn running_chain() -> (tempfile::TempDir, Fixture) {
+    let (dir, app) = Fixture::opened();
     app.graph(&chain());
     app.admit(true);
+    (dir, app)
+}
+
+#[test]
+fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
+    let (_dir, app) = running_chain();
     let id = app.latest().id;
     app.update("lead",actions::JamAction::Pause { run:id.clone() }).unwrap();
     assert!(app.host.borrow().closed.is_empty());
@@ -42,9 +47,7 @@ fn pressure_revision_cannot_launch_a_removed_node() {
 
 #[test]
 fn missing_done_is_prompted_once_then_raises_a_reviewable_incident() {
-    let (_dir, app) = Fixture::opened();
-    app.graph(&chain());
-    app.admit(true);
+    let (_dir, app) = running_chain();
     for turn in [1,2] { app.event("worker-1",EventKind::TurnEnded { turn, status:"done".into() }); }
     let record = app.latest();
     assert_eq!(record.nodes[0].state,NodeState::Faulted);
@@ -67,9 +70,7 @@ fn missing_done_is_prompted_once_then_raises_a_reviewable_incident() {
 
 #[test]
 fn restart_relaunches_only_the_unfinished_node() {
-    let (_dir, app) = Fixture::opened();
-    app.graph(&chain());
-    app.admit(true);
+    let (_dir, app) = running_chain();
     app.done("worker-1","ok");
     app.admit(true);
     let first = app.latest().nodes[0].clone();
