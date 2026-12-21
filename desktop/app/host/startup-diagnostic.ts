@@ -7,7 +7,7 @@ export const STARTUP_DIAGNOSTIC_FILE = 'startup-diagnostic.json';
 
 export const MAX_STARTUP_DIAGNOSTIC_BYTES = 1024;
 
-export const STARTUP_STAGES = [
+const STARTUP_STAGES = [
   'app-ready',
   'data-directory',
   'native-bindings',

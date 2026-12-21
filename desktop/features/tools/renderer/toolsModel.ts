@@ -107,7 +107,7 @@ export function utc(atMs: number): string {
   return `${new Date(atMs).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
 }
 
-export type StateFilter = 'any' | 'installed' | 'configured' | 'missing';
+type StateFilter = 'any' | 'installed' | 'configured' | 'missing';
 export interface PluginFilters {harness: PluginHarness | null; state: StateFilter; catalog: string | null; component: string | null}
 export const NO_FILTERS: PluginFilters = {harness: null, state: 'any', catalog: null, component: null};
 export const COMPONENT_KINDS: [string, string][] = [
