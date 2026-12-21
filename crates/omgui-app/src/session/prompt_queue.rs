@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use omgui_core_api::{Role, Value};
@@ -67,37 +66,33 @@ impl Application {
     }
 
     pub fn withdraw_queued_message(&self, id: &str, sequence: u64) -> bool {
-        let Some(slot) = self.existing_slot(id) else { return false };
-        let mut state = slot.state.locked();
-        if state.closing { return false; }
-        let Some(bound) = state.bound.as_mut().filter(|bound| bound.running.state() != SessionState::Closed)
-            else { return false; };
-        let prompts = &mut bound.prompts.prompts;
-        let Some(index) = prompts.iter().position(|queued| queued.sequence == sequence) else { return false };
-        let QueuedPrompt { receipt, .. } = prompts.remove(index).expect("the pending prompt is still under the queue lock");
-        drop(state);
-        let _ = receipt.send(Ok(QueuedDelivery::Withdrawn));
+        let Some(queued) = self.with_live(id, |bound| {
+            let prompts = &mut bound.prompts.prompts;
+            let index = prompts.iter().position(|queued| queued.sequence == sequence)?;
+            prompts.remove(index)
+        }).flatten() else { return false; };
+        let _ = queued.receipt.send(Ok(QueuedDelivery::Withdrawn));
         true
     }
 
-    pub(super) fn admit_prompt(&self, id: &str, slot: &Slot, running: &Arc<dyn HarnessSession>, writer: &SessionWriter, prompt: Prompt)
-        -> Result<ControlFlow<PromptDelivery, Prompt>, DeliveryError>
+    pub(super) fn admit_prompt(&self, id: &str, slot: &Slot, running: &Arc<dyn HarnessSession>, writer: &SessionWriter, prompt: &mut Prompt)
+        -> Result<Option<PromptDelivery>, DeliveryError>
     {
         let busy = wait_reason(running.as_ref(), writer).is_some();
         let mut state = slot.state.locked();
         let queue = &mut state.selected_mut(running).ok_or_else(|| DeliveryError::Rejected(missing_binding(id)))?.prompts;
-        if !busy && queue.prompts.is_empty() { return Ok(ControlFlow::Continue(prompt)); }
+        if !busy && queue.prompts.is_empty() { return Ok(None); }
         if queue.prompts.len() == MAX_QUEUED_PROMPTS {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "This session's message queue is full")));
         }
         let (receipt, received) = oneshot::channel();
         let sequence = NEXT_PROMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        queue.prompts.push_back(QueuedPrompt { sequence, prompt, receipt });
+        queue.prompts.push_back(QueuedPrompt { sequence, prompt: std::mem::take(prompt), receipt });
         if queue.task.is_none() {
             let task = tokio::spawn(drain(Arc::downgrade(&self.0), id.to_owned(), running.clone(), queue.changed.clone()));
             queue.task = Some(task.abort_handle());
         }
-        Ok(ControlFlow::Break(PromptDelivery::Queued { sequence, receipt: received }))
+        Ok(Some(PromptDelivery::Queued { sequence, receipt: received }))
     }
 }
 
@@ -155,34 +150,26 @@ fn record_problem(writer: &SessionWriter, message: String) {
     }
 }
 
+impl SlotState {
+    fn draining_queue(&mut self, running: &Arc<dyn HarnessSession>) -> Option<&mut VecDeque<QueuedPrompt>> {
+        let queue = &mut self.selected_mut(running)?.prompts;
+        if queue.pending() { return Some(&mut queue.prompts); }
+        queue.task = None;
+        None
+    }
+}
+
 async fn dispatch_next(app: &Application, id: &str, expected: &Arc<dyn HarnessSession>) -> Result<Drain> {
-    let slot = app.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+    let slot = app.require_slot(id)?;
     let _serial = slot.send.lock().await;
     let _lane = slot.lane.read().await;
-    {
-        let mut state = slot.state.locked();
-        let Some(bound) = state.selected_mut(expected) else { return Ok(Drain::Done); };
-        let queue = &mut bound.prompts;
-        if queue.prompts.is_empty() {
-            queue.task = None;
-            return Ok(Drain::Done);
-        }
-    }
+    if slot.state.locked().draining_queue(expected).is_none() { return Ok(Drain::Done); }
     let (running, live) = app.running_journal(id, &slot)?;
     check_binding(&running, Some(expected))?;
     if let Some(wait) = wait_reason(running.as_ref(), &live.writer) { return Ok(wait); }
-    let queued = {
-        let mut state = slot.state.locked();
-        let Some(bound) = state.selected_mut(&running) else { return Ok(Drain::Done); };
-        let queue = &mut bound.prompts;
-        let Some(queued) = queue.prompts.pop_front() else {
-            queue.task = None;
-            return Ok(Drain::Done);
-        };
-        queued
-    };
-    let QueuedPrompt { prompt, receipt, .. } = queued;
-    let delivery = app.dispatch_prompt(id, &running, &live, prompt, PromptTarget::Send).await;
+    let queued = slot.state.locked().draining_queue(&running).and_then(VecDeque::pop_front);
+    let Some(QueuedPrompt { prompt, receipt, .. }) = queued else { return Ok(Drain::Done); };
+    let delivery = app.dispatch_prompt(id, &running, &live, prompt, PromptTarget::Send(None)).await;
     if let Err(error) = &delivery {
         let message = match error {
             DeliveryError::Rejected(error) => format!("Could not send a queued message: {error}", error = error.message),

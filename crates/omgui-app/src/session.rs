@@ -125,9 +125,7 @@ struct Bound {
     answer: Arc<AsyncMutex<()>>,
     prompts: PromptQueue,
     btw: BtwHistory,
-    btw_observer: Option<AbortHandle>,
-    observer: AbortHandle,
-    exit_observer: AbortHandle,
+    observers: [Option<AbortHandle>; 3],
 }
 
 impl Bound {
@@ -153,17 +151,15 @@ impl Bound {
 
 impl Drop for Bound {
     fn drop(&mut self) {
-        if let Some(observer) = &self.btw_observer { observer.abort(); }
-        self.observer.abort();
-        self.exit_observer.abort();
+        for task in self.observers.iter().flatten() { task.abort(); }
     }
 }
 
 enum PromptTarget<'a> {
-    Send,
+    Send(Option<&'a Arc<SessionWriter>>),
     Queue(&'a Slot),
     Steer(Arc<dyn HarnessSession>, NodeId),
-    Prepared(Option<(String, bool)>),
+    Prepared(Option<&'a Arc<dyn HarnessSession>>, Option<(String, bool)>),
 }
 
 impl SlotState {
@@ -180,31 +176,29 @@ impl SlotState {
         self.bound.as_mut().filter(|bound| Arc::ptr_eq(&bound.running, running))
     }
 
-    fn live(&self) -> Option<&Bound> {
+    fn live(&mut self) -> Option<&mut Bound> {
         if self.closing { return None; }
-        self.bound.as_ref().filter(|bound| bound.running.state() != SessionState::Closed)
+        self.bound.as_mut().filter(|bound| bound.running.state() != SessionState::Closed)
+    }
+
+    fn current(&mut self, running: &Arc<dyn HarnessSession>) -> bool {
+        self.live().is_some_and(|bound| Arc::ptr_eq(&bound.running, running))
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        if self.closing { return None; }
+        match &self.bound {
+            Some(bound) => bound.closed_reason(),
+            None => self.disconnect.clone(),
+        }
     }
 }
 
 impl Slot {
     pub(super) fn binding(&self) -> Option<Arc<dyn HarnessSession>> { Some(self.state.locked().live()?.running.clone()) }
 
-    fn disconnect_reason(&self) -> Option<String> {
-        let state = self.state.locked();
-        if state.closing { return None; }
-        match &state.bound {
-            Some(bound) => bound.closed_reason(),
-            None => state.disconnect.clone(),
-        }
-    }
-
-    fn current(&self, binding: &Arc<dyn HarnessSession>) -> bool {
-        self.state.locked().live().is_some_and(|current| Arc::ptr_eq(&current.running, binding))
-    }
-
     pub(super) fn has_queued(&self, running: &Arc<dyn HarnessSession>) -> bool {
-        let state = self.state.locked();
-        state.bound.as_ref().filter(|bound| Arc::ptr_eq(&bound.running, running)).is_some_and(|bound| bound.prompts.pending())
+        self.state.locked().selected_mut(running).is_some_and(|bound| bound.prompts.pending())
     }
 }
 
@@ -280,13 +274,17 @@ impl Application {
         self.0.sessions.locked().slots.get(id).cloned()
     }
 
+    fn require_slot(&self, id: &str) -> Result<Arc<Slot>> {
+        self.existing_slot(id).ok_or_else(|| missing_binding(id))
+    }
+
     pub fn binding(&self, id: &str) -> Option<Arc<dyn HarnessSession>> { self.existing_slot(id)?.binding() }
 
     pub(crate) fn orchestration_revision(&self, id: &str) -> Option<(Arc<SessionWriter>, Arc<AtomicU64>)> {
         self.with_live(id, |bound| (bound.writer.clone(), bound.orchestration_revision.clone()))
     }
 
-    pub fn session_disconnect(&self, id: &str) -> Option<String> { self.existing_slot(id)?.disconnect_reason() }
+    pub fn session_disconnect(&self, id: &str) -> Option<String> { self.existing_slot(id)?.state.locked().disconnect_reason() }
 
     pub fn snapshot(&self, id: &str) -> Result<Arc<Dom>> { self.library().load(id) }
 
@@ -613,13 +611,11 @@ impl Application {
         };
         let Staged { policy, lsp, btw: events } = std::mem::take(&mut state.staged);
         let btw = Arc::new(Mutex::new(Vec::new()));
-        let btw_observer = events.map(|rx| {
-            spawn_btw_observer(Arc::clone(&running), Arc::clone(&btw), rx)
-        });
+        let btw_observer = events.map(|rx| spawn_btw_observer(running.clone(), btw.clone(), rx));
         state.disconnect = None;
         state.bound = Some(Bound {
-            running: running.clone(), writer, managed, lsp, decisions, orchestration_revision, turn_policy: Arc::new(Mutex::new(policy)),
-            observer: task.abort_handle(), exit_observer, answer: Arc::default(), prompts, btw, btw_observer,
+            running, writer, managed, lsp, decisions, orchestration_revision, turn_policy: Arc::new(Mutex::new(policy)),
+            observers: [btw_observer, Some(task.abort_handle()), Some(exit_observer)], answer: Arc::default(), prompts, btw,
         });
         drop(state);
         self.publish(AppEvent::Bound { session: id.to_owned() });
@@ -699,18 +695,18 @@ impl Application {
 
     pub(super) fn turn_policy(&self, id: &str, expected: &Arc<dyn HarnessSession>) -> Option<Arc<Mutex<TurnPolicy>>> {
         let slot = self.existing_slot(id)?;
-        let state = slot.state.locked();
+        let mut state = slot.state.locked();
         if state.closing { return None; }
-        state.bound.as_ref().filter(|bound| Arc::ptr_eq(&bound.running, expected)).map(|bound| bound.turn_policy.clone())
+        Some(state.selected_mut(expected)?.turn_policy.clone())
     }
 
     pub fn binding_and_writer(&self, id: &str) -> Option<(Arc<dyn HarnessSession>, Arc<SessionWriter>)> {
         self.with_live(id, |bound| (bound.running.clone(), bound.writer.clone()))
     }
 
-    fn with_live<T>(&self, id: &str, read: impl FnOnce(&Bound) -> T) -> Option<T> {
+    fn with_live<T>(&self, id: &str, visit: impl FnOnce(&mut Bound) -> T) -> Option<T> {
         let slot = self.existing_slot(id)?;
-        slot.state.locked().live().map(read)
+        slot.state.locked().live().map(visit)
     }
 
     pub async fn send(&self, id: &str, prompt: Prompt) -> Result<()> {
@@ -722,26 +718,8 @@ impl Application {
     }
 
     pub async fn send_with_mode(&self, id: &str, prompt: Prompt, mode: Option<PromptMode>) -> Result<PromptDelivery, DeliveryError> {
-        self.send_inner(id, (None, None), true, prompt, None, mode).await
-    }
-
-    pub(super) async fn send_in(&self, id: &str, expected: &Arc<SessionWriter>, prompt: Prompt) -> Result<()> {
-        self.send_inner(id, (None, Some(expected)), true, prompt, None, None).await.map(drop).map_err(DeliveryError::into_error)
-    }
-
-    pub async fn send_bound(&self, id: &str, binding: &Arc<dyn HarnessSession>, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
-        self.send_inner(id, (Some(binding), None), false, prompt, shell, None).await.map(drop).map_err(DeliveryError::into_error)
-    }
-
-    pub async fn send_prepared(&self, id: &str, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
-        self.send_inner(id, (None, None), false, prompt, shell, None).await.map(drop).map_err(DeliveryError::into_error)
-    }
-
-    async fn send_inner(&self, id: &str, (expected, writer): (Option<&Arc<dyn HarnessSession>>, Option<&Arc<SessionWriter>>),
-        orchestrate: bool, prompt: Prompt, shell: Option<(String, bool)>, mode: Option<PromptMode>) -> Result<PromptDelivery, DeliveryError>
-    {
         use DeliveryError::Rejected;
-        let slot = self.existing_slot(id).ok_or_else(|| Rejected(missing_binding(id)))?;
+        let slot = self.require_slot(id).map_err(Rejected)?;
         let target = match mode {
             Some(PromptMode::Steer { turn }) => {
                 let (binding, live) = self.running_journal(id, &slot).map_err(Rejected)?;
@@ -749,16 +727,32 @@ impl Application {
                 PromptTarget::Steer(binding, active)
             }
             Some(PromptMode::Queue) => PromptTarget::Queue(&slot),
-            None if orchestrate => PromptTarget::Send,
-            None => PromptTarget::Prepared(shell),
+            None => PromptTarget::Send(None),
         };
+        self.send_inner(id, &slot, prompt, target).await
+    }
+
+    pub(super) async fn send_in(&self, id: &str, expected: &Arc<SessionWriter>, prompt: Prompt) -> Result<()> {
+        self.send_to(id, prompt, PromptTarget::Send(Some(expected))).await
+    }
+
+    pub async fn send_bound(&self, id: &str, binding: &Arc<dyn HarnessSession>, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
+        self.send_to(id, prompt, PromptTarget::Prepared(Some(binding), shell)).await
+    }
+
+    pub async fn send_prepared(&self, id: &str, prompt: Prompt, shell: Option<(String, bool)>) -> Result<()> {
+        self.send_to(id, prompt, PromptTarget::Prepared(None, shell)).await
+    }
+
+    async fn send_to(&self, id: &str, prompt: Prompt, target: PromptTarget<'_>) -> Result<()> {
+        let slot = self.require_slot(id)?;
+        self.send_inner(id, &slot, prompt, target).await.map(drop).map_err(DeliveryError::into_error)
+    }
+
+    async fn send_inner(&self, id: &str, slot: &Slot, prompt: Prompt, target: PromptTarget<'_>) -> Result<PromptDelivery, DeliveryError> {
         let _serial = slot.send.lock().await;
         let _lane = slot.lane.read().await;
-        let (running, live) = self.running_journal(id, &slot).map_err(Rejected)?;
-        check_binding(&running, expected).map_err(Rejected)?;
-        if writer.is_some_and(|expected| !Arc::ptr_eq(expected, &live.writer)) {
-            return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "the selected journal was replaced")));
-        }
+        let (running, live) = self.running_journal(id, slot).map_err(DeliveryError::Rejected)?;
         self.dispatch_prompt(id, &running, &live, prompt, target).await
     }
 
@@ -785,12 +779,17 @@ impl Application {
         mut prompt: Prompt, target: PromptTarget<'_>) -> Result<PromptDelivery, DeliveryError>
     {
         use DeliveryError::{Rejected, Uncertain};
-        use std::ops::ControlFlow;
-        let shell = matches!(target, PromptTarget::Prepared(Some(_)));
+        match target {
+            PromptTarget::Prepared(expected, _) => check_binding(running, expected).map_err(Rejected)?,
+            PromptTarget::Send(Some(writer)) if !Arc::ptr_eq(writer, &live.writer) =>
+                return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "the selected journal was replaced"))),
+            _ => {}
+        }
+        let shell = matches!(target, PromptTarget::Prepared(_, Some(_)));
         let plan = self.check_send_plan(running.as_ref(), live, shell).map_err(Rejected)?;
         let reserve = || self.reserve_delegated_turn(id).map_err(|reason| Rejected(omgui_util_api::error::err(Errc::Busy, reason)));
         let shell = match target {
-            PromptTarget::Prepared(shell) => shell,
+            PromptTarget::Prepared(_, shell) => shell,
             PromptTarget::Steer(binding, turn) => {
                 check_binding(running, Some(&binding)).map_err(Rejected)?;
                 steering_turn(running.as_ref(), &live.writer, Some(turn)).map_err(Rejected)?;
@@ -799,12 +798,11 @@ impl Application {
                 if plan { prompt.text = plan::wrap_prompt(&prompt.text); }
                 return running.steer_with_delivery(turn, prompt).await.map(|()| PromptDelivery::Sent);
             }
-            PromptTarget::Send | PromptTarget::Queue(_) => {
-                if let PromptTarget::Queue(slot) = target {
-                    match self.admit_prompt(id, slot, running, &live.writer, prompt)? {
-                        ControlFlow::Break(queued) => return Ok(queued),
-                        ControlFlow::Continue(ready) => prompt = ready,
-                    }
+            PromptTarget::Send(_) | PromptTarget::Queue(_) => {
+                if let PromptTarget::Queue(slot) = target
+                    && let Some(queued) = self.admit_prompt(id, slot, running, &live.writer, &mut prompt)?
+                {
+                    return Ok(queued);
                 }
                 reserve()?;
                 self.prepare_orchestrated_prompt(id, &mut prompt);
@@ -842,7 +840,7 @@ impl Application {
     }
 
     async fn interrupt_inner(&self, id: &str, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
-        let slot = self.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+        let slot = self.require_slot(id)?;
         let _lane = slot.lane.read().await;
         let (running, _) = self.running_journal(id, &slot)?;
         check_binding(&running, expected)?;
@@ -850,34 +848,27 @@ impl Application {
     }
 
     pub(crate) async fn dispatch_answer(&self, id: &str, claim: &mut crate::decision::DispatchClaim) -> Result<()> {
-        let slot = self.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+        let slot = &self.require_slot(id)?;
         let decision = claim.decision();
-        let app_plan = slot.binding().is_some_and(|running| {
+        let exclusive = slot.binding().is_some_and(|running| {
             self.registered(running.harness()).is_some_and(|reg| {
                 self.library().live(id).is_some_and(|live| live.writer.with_dom(|dom| app_plan_active(&reg, dom) && plan::is_app_plan(dom, decision)))
             })
         });
-        if app_plan {
-            let _lane = slot.lane.write().await;
-            return self.answer_decision(id, &slot, claim, true).await;
-        }
-        let _lane = slot.lane.read().await;
-        self.answer_decision(id, &slot, claim, false).await
-    }
-
-    async fn answer_decision(&self, id: &str, slot: &Arc<Slot>, claim: &mut crate::decision::DispatchClaim, exclusive: bool) -> Result<()> {
+        let _lane = if exclusive {
+            futures::future::Either::Left(slot.lane.write().await)
+        } else {
+            futures::future::Either::Right(slot.lane.read().await)
+        };
         let (running, live) = self.running_journal(id, slot)?;
         if !claim.matches_binding(&running, &live.writer) { return fail(Errc::Conflict, "the selected binding was replaced"); }
         let serial = answer_lock(slot, &running)?;
         let answer_guard = serial.lock().await;
         {
-            let state = slot.state.locked();
-            if !state.live().is_some_and(|current| Arc::ptr_eq(&current.running, &running)) {
-                return fail(Errc::Closed, "the selected binding was retired");
-            }
+            let mut state = slot.state.locked();
+            Errc::Closed.reject_if(!state.current(&running), "the selected binding was retired")?;
             verify_writer(self, id, Some(&live.writer))?;
         }
-        let decision = claim.decision();
         let executes = exclusive && claim.manual_answer().is_some_and(|answer|
             answer.values.first().is_some_and(|value| value == answer::APPROVE || value == answer::EDIT));
         let busy = executes && binding_busy(slot, &running);
@@ -937,7 +928,7 @@ impl Application {
     }
 
     pub async fn set_mode(&self, id: &str, mode: SessionMode) -> Result<()> {
-        let slot = self.existing_slot(id).ok_or_else(|| missing_binding(id))?;
+        let slot = self.require_slot(id)?;
         let _lane = slot.lane.write().await;
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         let dom = live.writer.with_dom(Dom::clone);
@@ -1067,9 +1058,14 @@ impl Application {
     }
 
     pub(super) fn running_journal(&self, id: &str, slot: &Slot) -> Result<(Arc<dyn HarnessSession>, Live)> {
-        let running = slot.binding().ok_or_else(|| {
-            slot.disconnect_reason().map_or_else(|| missing_binding(id), |reason| omgui_util_api::error::err(Errc::Closed, reason))
-        })?;
+        let running = {
+            let mut state = slot.state.locked();
+            let Some(bound) = state.live() else {
+                if let Some(reason) = state.disconnect_reason() { return fail(Errc::Closed, reason); }
+                return Err(missing_binding(id));
+            };
+            bound.running.clone()
+        };
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         if let Some(reason) = live.writer.with_dom(rewind::recovery_block)? { return fail(Errc::Busy, reason); }
         Ok((running, live))
@@ -1114,7 +1110,7 @@ fn binding_busy(slot: &Slot, running: &Arc<dyn HarnessSession>) -> bool {
 }
 
 fn answer_lock(slot: &Slot, running: &Arc<dyn HarnessSession>) -> Result<Arc<AsyncMutex<()>>> {
-    slot.state.locked().bound.as_ref().filter(|b| Arc::ptr_eq(&b.running, running)).map(|b| b.answer.clone())
+    slot.state.locked().selected_mut(running).map(|bound| bound.answer.clone())
         .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the selected binding was retired"))
 }
 
@@ -1371,7 +1367,7 @@ impl BindingObserver {
             let Some(slot) = app.existing_slot(id) else { return; };
             let Ok(serial) = answer_lock(&slot, running) else { return; };
             let guard = serial.lock().await;
-            if !slot.current(running) {
+            if !slot.state.locked().current(running) {
                 drop(guard);
                 if !self.current().await { return; }
                 continue;
