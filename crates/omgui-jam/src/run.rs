@@ -1,7 +1,7 @@
-use crate::graph::{AgentNode, Execution, Graph, Loaded, NodeKind, ProgramNode};
+use crate::graph::{AgentNode, Execution, Graph, Loaded, NodeKind, ProgramNode, prerequisites};
 use crate::settings::JamSettings;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 mod incident;
@@ -691,15 +691,16 @@ impl Run {
         let state = &mut self.scopes[scope];
         if state.closed { return }
         let graph = self.loaded.graph(&state.graph);
-        let index = |id: &str| graph.nodes.iter().position(|node| node.id == id);
+        let ids = std::cell::LazyCell::new(|| graph.node_indices());
+        let incoming: HashSet<_> = graph.edges.iter().map(|edge| edge.to.as_str()).collect();
         let mut enqueue = |node: usize, automatic: bool| {
             let model = &graph.nodes[node];
             let last = state.progress[node].latest;
-            if automatic && ((!revisit && last.is_some()) || graph.edges.iter().any(|edge| edge.to == model.id)) { return false }
+            if automatic && ((!revisit && last.is_some()) || incoming.contains(model.id.as_str())) { return false }
             let mut fresh = last.is_none();
             let mut items = None;
-            for (dependency, fanout) in model.prerequisites() {
-                let Some(source) = index(dependency).map(|i| &state.progress[i]) else { return false };
+            for (dependency, fanout) in prerequisites(&model.after, model.for_each.as_deref()) {
+                let Some(source) = ids.get(dependency).map(|&i| &state.progress[i]) else { return false };
                 let Some(group) = source.latest.filter(|_| source.unfinished == 0) else { return false };
                 fresh |= last.is_some_and(|last| group > last);
                 if fanout { items = Some(&self.groups[group].items); }
@@ -726,19 +727,21 @@ impl Run {
         state.triggers.retain(|trigger| {
             let node = match *trigger {
                 Trigger::LegacyTarget(node) => node,
-                Trigger::Edge { edge } => index(&graph.edges[edge].to).unwrap(),
+                Trigger::Edge { edge } => ids[graph.edges[edge].to.as_str()],
             };
             !enqueue(node, false)
         });
         for node in 0..graph.nodes.len() { enqueue(node, true); }
     }
 
+    fn outputs(&self, scope: usize) -> impl Iterator<Item = (&str, &Group)> {
+        self.graph(scope).nodes.iter().zip(&self.scopes[scope].progress).filter_map(|(node, progress)| {
+            let group = &self.groups[progress.latest?];
+            (group.remaining == 0).then_some((node.id.as_str(), group))
+        })
+    }
+
     fn render(&self, scope: usize, mut template: &str, item: Option<&str>) -> String {
-        let output = |node: &str| {
-            let index = self.graph(scope).nodes.iter().position(|value| value.id == node)?;
-            let group = &self.groups[self.scopes[scope].progress[index].latest?];
-            (group.remaining == 0).then_some(group)
-        };
         let mut result = String::with_capacity(template.len());
         while let Some((before, rest)) = template.split_once("{{") {
             let Some((token, after)) = rest.split_once("}}") else { break };
@@ -748,11 +751,10 @@ impl Run {
                 result.push_str(item.unwrap_or_default());
             } else if let Some(arg) = key.strip_prefix("args.") {
                 if let Some(value) = self.scopes[scope].args.get(arg) { result.push_str(value); }
-            } else if let Some(node) = key.strip_suffix(".summary") {
-                if let Some(group) = output(node) { result.push_str(&group.summary); }
-            } else if let Some(node) = key.strip_suffix(".items") {
-                if let Some(group) = output(node) {
-                    append_lines(&mut result, group.items.iter());
+            } else if let Some((node, field @ ("summary" | "items"))) = key.rsplit_once('.') {
+                if let Some((_, group)) = self.outputs(scope).find(|(id, _)| *id == node) {
+                    if field == "summary" { result.push_str(&group.summary); }
+                    else { append_lines(&mut result, group.items.iter()); }
                 }
             } else {
                 result.push_str("{{");

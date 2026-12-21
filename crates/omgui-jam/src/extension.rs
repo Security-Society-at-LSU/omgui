@@ -79,7 +79,7 @@ fn dispatch(app: &mut Runtime, call: ToolCall) -> Result<String, String> {
     let mut result = board::handle(app, &root, caller, op);
     let snapshot = app.board(&root)?;
     let text = match &mut result { Ok(text) | Err(text) => text };
-    let _ = write!(text, "\n\n{} unread", unread_count(&snapshot, caller));
+    let _ = write!(text, "\n\n{} unread", snapshot.unread_items(caller).count());
     result
 }
 
@@ -111,13 +111,6 @@ fn spec<A: DeserializeOwned + JsonSchema + 'static>(name: &str, description: &st
             read_only: true, destructive: false },
         parse: Box::new(move |args| serde_json::from_value(args).map(op)),
     }
-}
-
-fn unread_count(board: &Board, viewer: &str) -> usize {
-    board.posts.iter().filter(|post| board.can_see(viewer, &post.channel)).map(|post| {
-        usize::from(board.is_unread(viewer, &post.id, &post.author))
-            + post.replies.iter().filter(|reply| board.is_unread(viewer, &reply.id, &reply.author)).count()
-    }).sum()
 }
 
 fn root_of(app: &Runtime, session: &str) -> Option<String> {
@@ -232,7 +225,7 @@ fn prepare_send(app: &mut Runtime, id: &str, command: Option<&str>) -> Option<St
     let interval = Duration::from_secs(effective.jam.digest_interval_secs);
     let digest = first || app.state.digests.get(id).is_none_or(|last| now.duration_since(*last) >= interval);
     let unread = digest.then(|| board.unread(id));
-    let count = unread.as_ref().map_or_else(|| unread_count(&board, id), Vec::len);
+    let count = unread.as_ref().map_or_else(|| board.unread_items(id).count(), Vec::len);
     let mut context = String::new();
     if first { write_introduction(&mut context, &board, id, effective.jam.first_prompt_titles, None); }
     if design_graph {

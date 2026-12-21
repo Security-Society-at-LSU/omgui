@@ -3,11 +3,10 @@ use std::path::PathBuf;
 use omgui_ext_api::{HostCall, Invocation, ProcessResult};
 use serde_json::{Value, json};
 use crate::board::{CONTENT_MAX, TITLE_MAX};
-use crate::run::{Action, Exec, FaultKind, NodeState, PendingExec, ResolvedInvocation, Run, Status};
+use crate::run::{Action, Exec, FaultKind, NodeState, PendingExec, ResolvedInvocation, Run, RunStatus, Status};
 use crate::USER;
 use super::runner::{self, Key};
 use super::{Runtime, runtime::Attempt};
-use crate::run::RunStatus;
 
 #[derive(Default)]
 pub(super) struct Programs {
@@ -51,31 +50,34 @@ fn complete(app: &mut Runtime, key: &Key, path: &str, main: String, result: Proc
     })
 }
 
-pub fn approve(app: &mut Runtime, key: &Key, path: &str, yes: bool, reviewed: Option<&str>) {
+pub(super) fn review(app: &mut Runtime, key: &Key, path: &str, yes: bool, token: &str) -> Result<(), String> {
+    let stale = "This program has changed or is no longer awaiting review.";
     let root = &key.0;
-    let Some(run) = runner::run(app, key) else { return };
-    let Some(exec) = run.held_exec(path) else { return };
+    let run = runner::run(app, key).ok_or(stale)?;
+    let node = run.nodes.iter().find(|node| node.path == path && node.state == NodeState::Held).ok_or(stale)?;
+    if super::snapshot::review_token(root, run, node).as_deref() != Some(token) { return Err(stale.into()); }
+    let Some(exec) = run.held_exec(path) else { return Ok(()) };
     if !yes {
         let main = exec.main.clone();
-        return finish(app, key, path, main, |run| run.denied(path));
+        finish(app, key, path, main, |run| run.denied(path));
+        return Ok(());
     }
     let pending = run.nodes.iter().find(|node| node.path == path).and_then(|node| node.pending.as_ref());
-    let invocation = match working_directory(app, root, pending) {
-        Ok(cwd) => exec.resolve(&cwd),
+    let invocation = match resolve(app, root, exec, pending) {
+        Ok(invocation) => invocation,
         Err(error) => {
             app.notify(format!("Can't approve jam program: {error}"));
-            return;
+            return Ok(());
         }
     };
     let pending_key = pending.and_then(PendingExec::reviewed_key);
     if pending_key != Some(invocation.approval_key()) {
-        return hold(app, key, path, &invocation);
+        hold(app, key, path, &invocation);
+        return Ok(());
     }
-    if reviewed != pending_key {
-        return;
-    }
+    if node.pending.as_ref().and_then(PendingExec::reviewed_key) != pending_key { return Ok(()); }
     let result = app.services.boards.approve_command(root, invocation.approval_key());
-    if app.report("Can't approve jam program", result.map_err(|error| error.message)).is_none() { return; }
+    if app.report("Can't approve jam program", result.map_err(|error| error.message)).is_none() { return Ok(()); }
     let mut released = None;
     runner::advance(app, key, |run| {
         run.program_approved(path, USER);
@@ -84,16 +86,13 @@ pub fn approve(app: &mut Runtime, key: &Key, path: &str, yes: bool, reviewed: Op
     });
     if let Some(path) = released { app.queue(key, path, true); }
     runner::drive(app);
+    Ok(())
 }
 
 pub(super) fn start(app: &mut Runtime, key: &Key, exec: Exec) {
     let id = program_id(&key.1, &exec.path);
-    let enrolled = (|| {
-        let boards = &app.services.boards;
-        boards.join(&key.0, &id, &exec.label).map_err(|e| e.message)?;
-        boards.set_member_node(&key.0, &id, &key.1, &exec.path).map_err(|e| e.message)?;
-        runner::enroll_channels(app, key, &exec.path, &exec.main, exec.channel.as_deref(), &[id])
-    })();
+    let enrolled = app.services.boards.join(&key.0, &id, &exec.label).map_err(|e| e.message)
+        .and_then(|_| runner::link_member(app, key, &exec.path, &exec.main, exec.channel.as_deref(), id));
     app.report("Can't enroll jam program", enrolled);
     match authorized(app, key, &exec) {
         Ok(Authorization::Approved(..)) => app.queue(key, exec.path, true),
@@ -107,8 +106,7 @@ enum Authorization { Approved(ResolvedInvocation, &'static str), Pending(Resolve
 fn authorized(app: &Runtime, key: &Key, exec: &Exec) -> Result<Authorization, String> {
     let node = runner::run(app, key).and_then(|run| run.nodes.iter().find(|node| node.path == exec.path));
     let previous = node.and_then(|node| node.pending.as_ref().or(node.invocation.as_ref()));
-    let cwd = working_directory(app, &key.0, previous)?;
-    let invocation = exec.resolve(&cwd);
+    let invocation = resolve(app, &key.0, exec, previous)?;
     let board = app.services.boards.load(&key.0);
     let full = board.as_ref().is_ok_and(|board| board.permissions.as_deref() == Some("full"));
     let changed = previous.is_some_and(|previous| previous.reviewed_key() != Some(invocation.approval_key()));
@@ -158,8 +156,9 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &mut String, roo
     }
 }
 
-fn working_directory(app: &Runtime, root: &str, previous: Option<&PendingExec>) -> Result<PathBuf, String> {
-    runner::root_cwd(app, root).or_else(|error| previous.map(|exec| PathBuf::from(&exec.cwd)).ok_or(error))
+fn resolve(app: &Runtime, root: &str, exec: &Exec, previous: Option<&PendingExec>) -> Result<ResolvedInvocation, String> {
+    let cwd = runner::root_cwd(app, root).or_else(|error| previous.map(|exec| PathBuf::from(&exec.cwd)).ok_or(error))?;
+    Ok(exec.resolve(&cwd))
 }
 
 fn hold(app: &mut Runtime, key: &Key, path: &str, invocation: &ResolvedInvocation) {

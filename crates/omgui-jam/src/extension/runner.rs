@@ -666,7 +666,6 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
                 if let Some(outcomes) = run.outcomes(&path) {
                     let text = format!("This node ended its turn without reporting an outcome. Call jam_done with outcome one of [{}] and a summary, then end this turn.", outcomes.join(", "));
                     enqueue_notice(app, &session, Notice { ask: true, text });
-                    release(app, &session);
                 }
             }
             Action::Stop { session, .. } => {
@@ -693,7 +692,6 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
                 let result = app.services.boards.post(&key.0, &key.0, Some(MAIN), "Jam run result", &summary);
                 app.report("Can't post jam run result", result);
                 enqueue_notice(app, &key.0, Notice { ask: false, text });
-                release(app, &key.0);
             }
         }
     }
@@ -702,6 +700,7 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
 fn enqueue_notice(app: &mut Runtime, session: &str, notice: Notice) {
     if notice.ask { app.report("Reserve capacity", app.call(HostCall::Awaiting { session: session.into(), waiting: true })); }
     app.state.runs.notices.entry(session.to_owned()).or_default().push_back(notice);
+    release(app, session);
 }
 
 pub(super) fn has_queued_ask(app: &Runtime, id: &str) -> bool {
@@ -826,11 +825,9 @@ fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<(Value, AgentSe
 }
 
 fn enroll<'a>(app: &'a mut Runtime<'_>, key: &Key, path: &str, session: &str, label: &str) -> Result<&'a Start, &'static str> {
-    let (root, id) = key;
-    join_as(app, root, session, label).and_then(|()| {
-        app.services.boards.set_member_node(root, session, id, path).map_err(|e| e.to_string())?;
+    join_as(app, &key.0, session, label).and_then(|()| {
         let (start, _) = run(app, key).unwrap().pending_agent(path).unwrap();
-        enroll_channels(app, key, path, &start.main, start.channel.as_deref(), &[session.to_owned()])?;
+        link_member(app, key, path, &start.main, start.channel.as_deref(), session.to_owned())?;
         Ok(start)
     }).map_err(|error| {
         app.notify(error);
@@ -838,12 +835,14 @@ fn enroll<'a>(app: &'a mut Runtime<'_>, key: &Key, path: &str, session: &str, la
     })
 }
 
-pub(super) fn enroll_channels(app: &Runtime, key: &Key, path: &str, main: &str, channel: Option<&str>, members: &[String]) -> Result<(), String> {
-    let root = &key.0;
+pub(super) fn link_member(app: &Runtime, key: &Key, path: &str, main: &str, channel: Option<&str>, member: String) -> Result<(), String> {
+    let (root, id) = key;
     let boards = &app.services.boards;
+    let members = [member];
+    boards.set_member_node(root, &members[0], id, path).map_err(|e| e.message)?;
     let run = run(app, key).expect("enrollment has an active run");
     for name in [Some(main), channel.filter(|name| *name != main)].into_iter().flatten().filter(|name| *name != MAIN) {
-        boards.channel(root, root, name, members).map_err(|e| e.to_string())?;
+        boards.channel(root, root, name, &members).map_err(|e| e.to_string())?;
         if let Some(origin) = run.channel_origin(path, name) {
             boards.set_channel_origin(root, name, origin).map_err(|e| e.to_string())?;
         }

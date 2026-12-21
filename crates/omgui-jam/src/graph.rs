@@ -84,11 +84,9 @@ pub struct Node {
     pub description: Option<String>,
 }
 
-impl Node {
-    pub(crate) fn prerequisites(&self) -> impl Iterator<Item = (&str, bool)> {
-        let source = self.for_each.as_deref().and_then(|value| value.strip_suffix(".items"));
-        self.after.iter().map(|id| (id.as_str(), false)).chain(source.map(|id| (id, true)))
-    }
+pub(crate) fn prerequisites<'a>(after: &'a [String], for_each: Option<&'a str>) -> impl Iterator<Item = (&'a str, bool)> {
+    let source = for_each.and_then(|value| value.strip_suffix(".items"));
+    after.iter().map(|id| (id.as_str(), false)).chain(source.map(|id| (id, true)))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -781,7 +779,7 @@ fn validate(graph: &Graph, nodes: &[Table<'_, '_>], edges: &[Table<'_, '_>], err
 
     let mut links = vec![Vec::new(); nodes.len()];
     for (i, (node, &table)) in graph.nodes.iter().zip(nodes).enumerate() {
-        for (from, fanout) in node.prerequisites() {
+        for (from, fanout) in prerequisites(&node.after, node.for_each.as_deref()) {
             let key = if fanout { "for_each" } else { "after" };
             if let Some(&from) = ids.get(from) {
                 links[from].push(Link { to: i, offset: table.offset(key), edge: None });

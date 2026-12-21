@@ -57,17 +57,14 @@ fn validate_permissions(mode: &str) -> Result<()> {
 
 impl Boards {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        let dir = crate::store_path(dir.into())?;
-        let mut open = OPEN.locked();
-        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) { return Ok(Self(inner)); }
-        open.retain(|_, inner| inner.strong_count() != 0);
-        let store = Store::lazy(dir.clone(), JournalOptions::default());
-        let (events, _) = broadcast::channel(256);
-        let (changes, _) = watch::channel(0);
-        let inner = Arc::new(Inner { store, live: Mutex::default(), presence: Mutex::default(),
-            authorize: Arc::new(LocalOnly("Write to this jam board from the owning app.")), events, changes });
-        open.insert(dir, Arc::downgrade(&inner));
-        Ok(Self(inner))
+        crate::open_store(&OPEN, dir.into(), |dir| Inner {
+            store: Store::lazy(dir, JournalOptions::default()),
+            live: Mutex::default(),
+            presence: Mutex::default(),
+            authorize: Arc::new(LocalOnly("Write to this jam board from the owning app.")),
+            events: broadcast::channel(256).0,
+            changes: watch::channel(0).0,
+        }).map(Self)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> { self.0.events.subscribe() }

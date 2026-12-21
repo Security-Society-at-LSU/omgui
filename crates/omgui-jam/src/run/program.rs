@@ -287,9 +287,8 @@ impl Run {
         ];
         env.extend(self.graph(scope).folder().map(|dir| (JAM_DIR.into(), dir.to_string_lossy().into_owned())));
         env.extend(context.args.iter().map(|(name, value)| (format!("JAM_ARG_{}", upper_snake(name)), value.clone())));
-        for (node, progress) in self.graph(scope).nodes.iter().zip(&context.progress) {
-            let Some(group) = progress.latest.map(|id| &self.groups[id]).filter(|g| g.remaining == 0) else { continue };
-            let name = upper_snake(&node.id);
+        for (node, group) in self.outputs(scope) {
+            let name = upper_snake(node);
             env.push((format!("JAM_OUT_{name}_SUMMARY"), group.summary.clone()));
             env.push((format!("JAM_OUT_{name}_ITEMS"), group.items.join("\n")));
         }

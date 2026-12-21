@@ -3,7 +3,7 @@ use crate::{USER, run::Control};
 use super::{Runtime, runner::Edit};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use super::{exec, incident_action, runner, snapshot::{review_token, session_board_root}};
+use super::{exec, incident_action, runner, snapshot::session_board_root};
 
 #[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -131,13 +131,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
         JamAction::Rerun { run } => runner::user_rerun(runtime, &root, &run)?,
         JamAction::Review { run, path, token, allow } => {
             let key = (root, run);
-            let stale = "This program has changed or is no longer awaiting review.";
-            let current = runner::run(runtime, &key).ok_or(stale)?;
-            let node = current.nodes.iter().find(|node| node.path == path && node.state == crate::run::NodeState::Held)
-                .ok_or(stale)?;
-            if review_token(&key.0, current, node).as_deref() != Some(&token) { return Err(stale.into()); }
-            let reviewed = node.pending.as_ref().and_then(|pending| pending.reviewed_key()).map(str::to_owned);
-            exec::approve(runtime, &key, &path, allow, reviewed.as_deref());
+            exec::review(runtime, &key, &path, allow, &token)?;
             runtime.close_sessions();
             if runner::run(runtime, &key).is_some_and(|run| run.held_exec(&path).is_some()) {
                 return Err("Program is still held. Review the current command and working directory.".into());

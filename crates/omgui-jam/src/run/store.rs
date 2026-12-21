@@ -52,13 +52,9 @@ impl RootState {
 
 impl RunStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
-        let dir = crate::store_path(dir.into())?;
-        let mut open = OPEN.locked();
-        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) { return Ok(Self(inner)); }
-        open.retain(|_, inner| inner.strong_count() != 0);
-        let inner = Arc::new(Inner { dir: dir.clone(), roots: Mutex::default(), changes: watch::channel(0).0 });
-        open.insert(dir, Arc::downgrade(&inner));
-        Ok(Self(inner))
+        crate::open_store(&OPEN, dir.into(), |dir| Inner {
+            dir, roots: Mutex::default(), changes: watch::channel(0).0,
+        }).map(Self)
     }
 
     pub fn save(&self, root: &str, run: &Run) -> Result<bool> {

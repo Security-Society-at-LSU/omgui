@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::USER;
 use crate::board::{AutoState, Board, BoardSnapshot, Boards, Post};
-use crate::graph::Edge;
+use crate::graph::{Edge, prerequisites};
 use crate::run::{qualify, FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore};
 use serde::{Deserialize, Serialize};
 
@@ -87,13 +87,9 @@ struct RunDetail {
     incidents: Vec<IncidentSnapshot>,
 }
 
-#[derive(Default)]
-pub(super) struct RunSnapshots {
-    primary: Option<CachedDetail>,
-    history: Option<CachedDetail>,
-}
+pub(super) type RunSnapshots = [Option<CachedDetail>; 2];
 
-struct CachedDetail {
+pub(super) struct CachedDetail {
     root: String,
     id: String,
     revisions: (u64, u64),
@@ -517,7 +513,7 @@ fn run_snapshots<'a>(
     }
     let primary = live.unwrap_or(0);
     let history = history.filter(|&index| index != primary);
-    for (index, slot) in [(Some(primary), &mut snapshots.primary), (history, &mut snapshots.history)] {
+    for (index, slot) in [Some(primary), history].into_iter().zip(snapshots) {
         let Some(run) = index.and_then(|index| runs.get_mut(index)) else { continue };
         if !slot.as_ref().is_some_and(|cached| cached.revisions == revisions && cached.root == board.root && cached.id == run.id) {
             let Some(detail) = run_detail(run_store, board, run.id)? else { continue };
@@ -620,10 +616,9 @@ impl GraphProjection<'_> {
             for row in rows.iter().filter(|row| row.path != id) {
                 self.push_node(&row.path, Some(node), Some(row), None);
             }
-            let after = node.after.iter().map(|from| (from.as_str(), "after"));
-            let each = node.for_each.as_deref().and_then(|each| each.strip_suffix(".items")).map(|from| (from, "for each"));
-            self.edges.extend(after.chain(each).map(|(from, label)| EdgeSnapshot {
-                from: qualify(scope, from), to: id.clone(), label: label.into(), max_visits: None,
+            let dependencies = prerequisites(&node.after, node.for_each.as_deref());
+            self.edges.extend(dependencies.map(|(from, fanout)| EdgeSnapshot {
+                from: qualify(scope, from), to: id.clone(), label: if fanout { "for each" } else { "after" }.into(), max_visits: None,
             }));
             if let KindRecord::Graph(GraphTarget { graph }) = &node.kind {
                 let mut opened = false;
