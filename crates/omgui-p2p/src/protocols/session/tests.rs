@@ -1,7 +1,7 @@
 use super::*;
-use crate::test_peers::{Peer, expect_delivery, first_message, grant, pair_with};
+use crate::test_peers::{Peer, expect_delivery, first_message, pair_with, session_root, share_session};
 use omgui_core_api::{Attrs, PatchSink, Value, attr};
-use omgui_trust::{PublicKey, Resource};
+use omgui_trust::PublicKey;
 use std::time::Duration;
 
 async fn next(rx: &mut RecvHalf) -> Body {
@@ -10,18 +10,9 @@ async fn next(rx: &mut RecvHalf) -> Body {
 
 fn create_session(owner: &Peer, session: &str) -> (Arc<SessionWriter>, DomNodeId) {
     let writer = owner.library.create(session).unwrap().writer;
-    let attrs = [
-        (attr::ID, Value::from(session)),
-        (attr::HARNESS, "omp".into()),
-        (attr::NODE, owner.node.key().to_string().as_str().into()),
-        (attr::CREATED, 1i64.into()),
-    ];
-    let root = writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap().node;
+    let root = session_root(session, "omp", &owner.node.key().to_string(), 1, []);
+    let root = writer.commit(root).unwrap().node;
     (writer, root)
-}
-
-async fn share_session(owner: &Peer, guest: &Peer, session: &str, action: Action) {
-    grant(&owner.node, &guest.node, Resource::Session { id: session.into() }, action).await;
 }
 
 async fn share_message(owner: &Peer, guest: &Peer, session: &str) -> (Arc<SessionWriter>, DomNodeId) {
@@ -38,7 +29,7 @@ async fn an_incoming_session_list_delivers_a_waiting_grant_without_a_presence_pr
     use crate::{NearbyPeer, NearbySource};
 
     let (owner, guest) = (peer("owner").await, peer("guest").await);
-    let id = grant(&owner.node, &guest.node, Resource::Session { id: "shared".into() }, Action::View).await;
+    let id = share_session(&owner, &guest, "shared", Action::View).await;
     assert!(guest.node.grants().is_empty());
 
     for (local, remote) in [(&owner.node, &guest.node), (&guest.node, &owner.node)] {
@@ -105,9 +96,7 @@ async fn legacy_subscription_keeps_decisions_and_updates_after_call_link_changes
 async fn a_fork_uses_only_its_own_filtered_seed_even_while_an_older_view_updates() {
     let (peer, local) = (PublicKey([1; 32]), PublicKey([2; 32]));
     let mut source = Dom::new();
-    let attrs = [(attr::ID, Value::from("s")), (attr::HARNESS, "omp".into()),
-        (attr::NODE, "owner".into()), (attr::CREATED, 1i64.into())];
-    let root = source.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, ""), 1).unwrap();
+    let root = source.commit(session_root("s", "omp", "owner", 1, []), 1).unwrap();
     let message = source.commit(Draft::insert(root.node, ElementKind::Message, [(attr::ROLE, "user")], "start"), 2).unwrap();
     let seed = |action: Action| Seed {
         source_seq: 8, patches: vec![(&root).into(), (&message).into()], actions: vec![action.as_str().into()],
@@ -173,7 +162,7 @@ async fn valid_idle_subscription_survives_past_io_deadlines_and_reclaims_on_disc
     assert!(view.ended().is_none());
 
     writer.commit(Draft::append(msg, " world")).unwrap();
-    crate::test_peers::wait_until(100, Duration::from_millis(10), || view.source_seq() == writer.seq()).await;
+    crate::test_peers::wait_until(100, Duration::from_millis(10), async || view.source_seq() == writer.seq()).await;
     assert_eq!(view.source_seq(), writer.seq());
     let visible_msg = view.writer().with_dom(first_message);
     assert!(matches!(view.drive(Draft::append(visible_msg, "!")).await.unwrap(), DriveOutcome::Applied { .. }));

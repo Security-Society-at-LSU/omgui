@@ -263,11 +263,6 @@ pub(crate) struct GrantService {
 }
 
 impl GrantService {
-    #[cfg(test)]
-    pub(crate) fn with_clock(store: Arc<dyn Authority<PublicKey>>, renew_margin_ms: i64, clock: Clock) -> Self {
-        Self::with_limits(store, renew_margin_ms, clock, DEFAULT_MAX_INACTIVE_PEERS)
-    }
-
     pub(crate) fn with_limits(store: Arc<dyn Authority<PublicKey>>, renew_margin_ms: i64, clock: Clock, max_inactive_peers: usize) -> Self {
         let access = Arc::new(GrantAccess { held: Mutex::new(PeerGrantCache::new(max_inactive_peers)), clock });
         Self { access, store, renew_margin_ms, undelivered: Mutex::default() }
@@ -389,6 +384,30 @@ mod tests {
 
     use crate::transport::duplex_pair;
 
+    impl Clock {
+        pub(crate) fn simulated(now: &Arc<AtomicI64>) -> Self {
+            let now = now.clone();
+            Self::custom(move || now.load(Ordering::Acquire))
+        }
+    }
+
+    impl GrantService {
+        pub(crate) fn fixture(path: &std::path::Path, clock: Clock, limit: usize) -> Self {
+            let id = NodeIdentity::generate().unwrap();
+            let store = Arc::new(GrantStore::open(path).unwrap());
+            Self::with_limits(store.authority(&id), 60_000, clock, limit)
+        }
+
+        pub(crate) fn grant_to(&self, guest: &Self, scope: Scope, ttl_ms: i64, until_ms: Option<i64>) -> GrantId {
+            let spec = GrantSpec { scopes: vec![scope], ttl_ms, reshare: false, until_ms };
+            let grant = self.store.issue(guest.key(), spec, self.access.now_ms()).unwrap();
+            guest.receive(self.key(), &grant.token, &[]).unwrap();
+            grant.id
+        }
+    }
+
+    fn sandbox() -> Scope { Scope::new(Resource::Sandbox, [Action::Exec]).unwrap() }
+
     async fn present(owner: &GrantService, guest: &GrantService) -> Vec<VerifiedGrant> {
         let (mut server, mut client) = duplex_pair();
         let (proven, ()) = tokio::try_join!(
@@ -402,29 +421,15 @@ mod tests {
     async fn inactive_grant_cache_is_bounded_and_fails_closed_while_active_leases_survive() {
         let dir = tempfile::tempdir().unwrap();
         let now = Arc::new(AtomicI64::new(1_000));
-        let clock = {
-            let now = Arc::clone(&now);
-            Clock::custom(move || now.load(Ordering::Acquire))
-        };
-        let owner_id = NodeIdentity::generate().unwrap();
-        let owner_store = Arc::new(GrantStore::open(&dir.path().join("owner.db")).unwrap());
-        let owner = GrantService::with_limits(owner_store.authority(&owner_id), 60_000, clock.clone(), 2);
-
-        let mut guests = Vec::new();
-        for i in 0..4 {
-            let id = NodeIdentity::generate().unwrap();
-            let store = Arc::new(GrantStore::open(&dir.path().join(format!("guest-{i}.db"))).unwrap());
-            let svc = GrantService::with_clock(store.authority(&id), 60_000, clock.clone());
-            let scope = Scope::new(Resource::Sandbox, [Action::Exec]).unwrap();
-            let issued = owner_store
-                .issue(&owner_id, id.public_key(), GrantSpec { scopes: vec![scope], ttl_ms: 10_000, reshare: false, until_ms: Some(11_000) }, 1_000)
-                .unwrap();
-            svc.receive(owner_id.public_key(), &issued.token, &[]).unwrap();
-            guests.push(svc);
-        }
-        let stranger_id = NodeIdentity::generate().unwrap();
-        let stranger_store = Arc::new(GrantStore::open(&dir.path().join("stranger.db")).unwrap());
-        let stranger = GrantService::with_clock(stranger_store.authority(&stranger_id), 60_000, clock.clone());
+        let clock = Clock::simulated(&now);
+        let owner = GrantService::fixture(&dir.path().join("owner.db"), clock.clone(), 2);
+        let service = |name: &str| GrantService::fixture(&dir.path().join(name), clock.clone(), DEFAULT_MAX_INACTIVE_PEERS);
+        let guests = [0, 1, 2, 3].map(|i| {
+            let guest = service(&format!("guest-{i}.db"));
+            owner.grant_to(&guest, sandbox(), 10_000, Some(11_000));
+            guest
+        });
+        let stranger = service("stranger.db");
 
         let (mut s0, mut c0) = duplex_pair();
         let (lease0, _) = tokio::try_join!(
@@ -460,41 +465,30 @@ mod tests {
     #[test]
     fn holds_from_requires_matching_root_and_nonrevoked_nonrefused_grant() {
         let dir = tempfile::tempdir().unwrap();
-        let owner = NodeIdentity::generate().unwrap();
-        let guest = NodeIdentity::generate().unwrap();
+        let service = |name: &str| GrantService::fixture(&dir.path().join(name), Clock::custom(|| 1_000), DEFAULT_MAX_INACTIVE_PEERS);
+        let owner = service("owner.db");
+        let guest = service("guest.db");
         let other = NodeIdentity::generate().unwrap().public_key();
-        let owner_key = owner.public_key();
-        let owner_store = GrantStore::open(&dir.path().join("owner.db")).unwrap();
-        let guest_store = Arc::new(GrantStore::open(&dir.path().join("guest.db")).unwrap());
-        let grants = GrantService::with_clock(guest_store.authority(&guest), 60_000, Clock::custom(|| 1_000));
-        let spec = GrantSpec {
-            scopes: vec![Scope::new(Resource::Sandbox, [Action::Exec]).unwrap()],
-            ttl_ms: 10_000,
-            reshare: false,
-            until_ms: None,
+        let key = owner.key();
+        let issue = || {
+            let id = owner.grant_to(&guest, sandbox(), 10_000, None);
+            assert!(guest.holds_from(&key));
+            id
         };
+        let refused = issue();
+        assert!(!guest.holds_from(&other));
+        guest.store.mark_refused(&refused, 1_000).unwrap();
+        assert!(!guest.holds_from(&key));
 
-        let refused = owner_store.issue(&owner, guest.public_key(), spec.clone(), 1_000).unwrap();
-        grants.receive(owner_key, &refused.token, &[]).unwrap();
-        assert!(grants.holds_from(&owner_key));
-        assert!(!grants.holds_from(&other));
-        guest_store.mark_refused(&refused.id, 1_000).unwrap();
-        assert!(!grants.holds_from(&owner_key));
-
-        let revoked = owner_store.issue(&owner, guest.public_key(), spec, 1_000).unwrap();
-        grants.receive(owner_key, &revoked.token, &[]).unwrap();
-        assert!(grants.holds_from(&owner_key));
-        guest_store.record_revocation(&revoked.id, &owner_key, 1_000).unwrap();
-        assert!(!grants.holds_from(&owner_key));
+        let revoked = issue();
+        guest.store.record_revocation(&revoked, &key, 1_000).unwrap();
+        assert!(!guest.holds_from(&key));
     }
 
     #[tokio::test]
     async fn oversized_presented_grant_list_is_rejected_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let clock = Clock::custom(|| 1_000);
-        let owner_id = NodeIdentity::generate().unwrap();
-        let owner_store = Arc::new(GrantStore::open(&dir.path().join("owner.db")).unwrap());
-        let owner = GrantService::with_limits(owner_store.authority(&owner_id), 60_000, clock, 4);
+        let owner = GrantService::fixture(&dir.path().join("owner.db"), Clock::custom(|| 1_000), 4);
         let guest = NodeIdentity::generate().unwrap();
 
         let (mut srv, mut cli) = duplex_pair();

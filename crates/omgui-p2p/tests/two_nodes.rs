@@ -12,40 +12,42 @@ use tokio::net::{TcpListener, UdpSocket};
 
 #[path = "support/peers.rs"]
 mod peers;
-use peers::{Peer, addresses, expect_delivery, first_message, grant, meet, pair, peer, peer_with};
+use peers::{Peer, addresses, expect_delivery, first_message, grant, meet, pair, peer, peer_with, session_root, share_session};
 
-async fn drive_and_fork(owner: &Node, guest: &Node, id: &str) {
+async fn drive_and_fork(owner: &Peer, guest: &Peer, id: &str) -> String {
     for action in [Action::Drive, Action::Fork] {
-        grant(owner, guest, Resource::Session { id: id.into() }, action).await;
+        share_session(owner, guest, id, action).await;
     }
+    owner.node.key().to_string()
+}
+
+async fn fork(guest: &Peer, owner_key: &str, id: &str) -> Dom {
+    let forked = guest.node.fork_remote(owner_key, id).await.unwrap();
+    guest.library.store().open(&forked).unwrap().load().unwrap()
 }
 
 fn seed(writer: &SessionWriter, id: &str, node: &Node, title: &str, prompt: &str) -> DomNodeId {
     let ts = now_ms();
-    let attrs = [
-        (attr::ID, Value::from(id)),
-        (attr::HARNESS, Value::from("omp")),
-        (attr::NODE, Value::from(node.key().to_string().as_str())),
-        (attr::CREATED, Value::Int(ts)),
-        (attr::SCHEMA, Value::Int(1)),
-        (attr::TITLE, Value::from(title)),
-        (attr::PROJECT, Value::from("/home/owner/secret-project")),
-    ];
-    let root = writer.commit_at(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, ""), ts).unwrap();
+    let root = session_root(id, "omp", &node.key().to_string(), ts, [
+        (attr::SCHEMA, 1_i64.into()),
+        (attr::TITLE, title.into()),
+        (attr::PROJECT, "/home/owner/secret-project".into()),
+    ]);
+    let root = writer.commit_at(root, ts).unwrap();
     let turn = writer.commit_at(Draft::insert(root.node, ElementKind::Turn, std::iter::empty::<(&str, Value)>(), ""), ts).unwrap();
     writer.commit_at(Draft::insert(turn.node, ElementKind::Message, [(attr::ROLE, Value::from("user"))], prompt), ts).unwrap();
     turn.node
 }
 
-fn session(owner: &Peer, id: &str) -> (Arc<SessionWriter>, DomNodeId) {
+fn session(owner: &Peer, id: &str) -> (Arc<SessionWriter>, DomNodeId, DomNodeId) {
     let writer = owner.library.create(id).unwrap().writer;
     let turn = seed(&writer, id, &owner.node, "Fix the parser", "Why does it fail?");
     let answer = writer.commit_at(Draft::insert(turn, ElementKind::Message, [(attr::ROLE, Value::from("assistant"))], "Because"), now_ms()).unwrap();
-    (writer, answer.node)
+    (writer, turn, answer.node)
 }
 
-async fn eventually(what: &str, check: impl FnMut() -> bool) {
-    assert!(peers::wait_until(200, Duration::from_millis(25), check).await, "timed out waiting for {what}");
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    assert!(peers::wait_until(200, Duration::from_millis(25), async || check()).await, "timed out waiting for {what}");
 }
 
 fn text_of(dom: &Dom, role: &str) -> Option<String> {
@@ -58,9 +60,8 @@ fn given(node: &Node) -> Vec<GrantId> { node.grants().into_iter().filter(|g| g.d
 async fn open_view_tracks_forward_and_removed_call_references() {
     let (owner, guest) = pair("owner", "guest").await;
     let id = "s-forward-call";
-    let (writer, _) = session(&owner, id);
-    let turn = writer.with_dom(|d| d.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
-    grant(&owner.node, &guest.node, Resource::Session { id: id.into() }, Action::Drive).await;
+    let (writer, turn, _) = session(&owner, id);
+    share_session(&owner, &guest, id, Action::Drive).await;
     let owner_key = owner.node.key().to_string();
     let view = guest.node.open_remote(&owner_key, id).await.unwrap();
     let replica = Arc::clone(view.writer());
@@ -95,8 +96,8 @@ async fn open_view_tracks_forward_and_removed_call_references() {
 async fn linked_calls_require_current_view_grants_in_both_directions() {
     let (owner, guest) = pair("owner", "guest").await;
     let id = "s-revoked-call";
-    let (writer, _) = session(&owner, id);
-    let (root, turn) = writer.with_dom(|dom| (dom.root().unwrap().id, dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id));
+    let (writer, turn, _) = session(&owner, id);
+    let root = writer.with_dom(|dom| dom.root().unwrap().id);
     let call = writer.commit(Draft::insert(turn, ElementKind::Call, [(attr::TOOL, "bash")], "")).unwrap().node;
     let other = writer.commit(Draft::insert(root, ElementKind::Turn, std::iter::empty::<(&str, Value)>(), "")).unwrap().node;
     let job = writer.commit(Draft::insert(other, ElementKind::Job, [(attr::KIND, "shell")], "")).unwrap().node;
@@ -117,13 +118,11 @@ async fn linked_calls_require_current_view_grants_in_both_directions() {
 async fn drive_preserves_native_file_identity_and_the_owner_payload() {
     let (owner, guest) = pair("owner", "guest").await;
     let id = "s-native-part";
-    let (writer, _) = session(&owner, id);
-    let turn = writer.with_dom(|dom| dom.iter().find(|n| n.kind == ElementKind::Turn).unwrap().id);
+    let (writer, turn, _) = session(&owner, id);
     let attrs = [(attr::HARNESS, "opencode"), (attr::TYPE, "part")];
     let file = r#"{"type":"file","url":"file:///owner/private.txt"}"#;
     let native = writer.commit(Draft::insert(turn, ElementKind::Ext, attrs, file)).unwrap().node;
-    drive_and_fork(&owner.node, &guest.node, id).await;
-    let owner_key = owner.node.key().to_string();
+    let owner_key = drive_and_fork(&owner, &guest, id).await;
     let view = guest.node.open_remote(&owner_key, id).await.unwrap();
     let visible = view.writer().with_dom(|dom| {
         let part = dom.iter().find(|node| node.kind == ElementKind::Ext).unwrap();
@@ -144,8 +143,7 @@ async fn drive_preserves_native_file_identity_and_the_owner_payload() {
     assert_eq!(writer.seq(), before);
     assert_eq!(view.drive(Draft::set(visible, "x-label", "reviewed")).await.unwrap(), DriveOutcome::Applied { source_seq: before + 1 });
     writer.with_dom(|dom| assert_eq!(dom.get(native).unwrap().text, file));
-    let forked = guest.node.fork_remote(&owner_key, id).await.unwrap();
-    let fork = guest.library.store().open(&forked).unwrap().load().unwrap();
+    let fork = fork(&guest, &owner_key, id).await;
     let part = fork.iter().find(|node| node.kind == ElementKind::Ext).unwrap();
     assert_eq!(part.text, r#"{"type":"file"}"#);
     assert_eq!(part.str_attr("x-label"), Some("reviewed"));
@@ -154,7 +152,7 @@ async fn drive_preserves_native_file_identity_and_the_owner_payload() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn issuer_renewal_updates_the_deadline_and_replaces_the_holders_token() {
     let (owner, guest) = pair("owner", "guest").await;
-    let id = grant(&owner.node, &guest.node, Resource::Session { id: "shared".into() }, Action::View).await;
+    let id = share_session(&owner, &guest, "shared", Action::View).await;
     let deadline = now_ms() + 60_000;
     owner.node.renew_grant(&id, Some(deadline)).await.unwrap();
     assert_eq!(owner.node.grants()[0].until_ms, Some(deadline));
@@ -166,12 +164,11 @@ async fn a_successful_grant_delivery_also_delivers_waiting_grants_without_a_prob
     let (owner, guest) = (peer("owner").await, peer("guest").await);
     guest.node.add_peer(&owner.node.key().to_string(), Some(&addresses(&owner.node).0.to_string())).await.unwrap();
     owner.node.stop().await;
-    let resource = Resource::Session { id: "shared".into() };
-    let drive = grant(&owner.node, &guest.node, resource.clone(), Action::Drive).await;
+    let drive = share_session(&owner, &guest, "shared", Action::Drive).await;
     assert!(guest.node.grants().is_empty());
 
     owner.node.start().await.unwrap();
-    let fork = grant(&owner.node, &guest.node, resource, Action::Fork).await;
+    let fork = share_session(&owner, &guest, "shared", Action::Fork).await;
     let received = guest.node.grants();
     assert!(received.iter().any(|g| g.id == fork));
     assert!(received.iter().any(|g| g.id == drive));
@@ -180,7 +177,7 @@ async fn a_successful_grant_delivery_also_delivers_waiting_grants_without_a_prob
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_incoming_hello_delivers_waiting_grants_to_the_dial_back_address() {
     let (owner, guest) = (peer("owner").await, peer("guest").await);
-    let id = grant(&owner.node, &guest.node, Resource::Session { id: "shared".into() }, Action::Drive).await;
+    let id = share_session(&owner, &guest, "shared", Action::Drive).await;
     assert!(guest.node.grants().is_empty());
 
     expect_delivery(&guest.node, id, guest.node.add_peer(&owner.node.key().to_string(), Some(&addresses(&owner.node).0.to_string()))).await;
@@ -194,14 +191,13 @@ async fn a_shared_session_is_viewed_driven_prompted_forked_and_revoked() {
     assert_eq!((seen[0].app_version.as_deref(), seen[0].name.as_deref(), seen[0].shared_protocol), (Some("0.4.2"), Some("owner-box"), Some(true)));
     assert_eq!(seen[0].protocols, ["omp/control/1", "omp/session/1", "omp/folder/1"]);
 
-    let (writer, answer) = session(&owner, "s-shared");
+    let (writer, _, answer) = session(&owner, "s-shared");
     let mut owner_events = owner.node.events();
-    drive_and_fork(&owner.node, &guest.node, "s-shared").await;
+    let owner_key = drive_and_fork(&owner, &guest, "s-shared").await;
     let received: Vec<_> = guest.node.grants().into_iter().filter(|g| g.direction == GrantDirection::Received).collect();
     assert_eq!(received.len(), 2, "both grants were delivered over omp/control/1");
     assert!(received.iter().all(|g| g.peer == owner.node.key() && g.renews_at_ms.is_some()));
 
-    let owner_key = owner.node.key().to_string();
     let listed = guest.node.list_remote(&owner_key).await.unwrap();
     assert_eq!((listed.len(), listed[0].title.as_str()), (1, "Fix the parser"));
     assert!(listed[0].actions.contains(&Action::Drive) && listed[0].actions.contains(&Action::Fork));
@@ -237,8 +233,7 @@ async fn a_shared_session_is_viewed_driven_prompted_forked_and_revoked() {
     });
     assert_eq!(requested.await.unwrap(), (guest.node.key(), "s-shared".to_owned(), "Now write a test".to_owned()));
 
-    let forked = guest.node.fork_remote(&owner_key, "s-shared").await.unwrap();
-    let dom = guest.library.store().open(&forked).unwrap().load().unwrap();
+    let dom = fork(&guest, &owner_key, "s-shared").await;
     let root = dom.root().unwrap();
     assert_eq!((root.str_attr(attr::NODE), root.str_attr(attr::PARENT_SESSION)), (Some(guest.node.key().to_string().as_str()), Some("s-shared")));
     assert_eq!(text_of(&dom, "user").as_deref(), Some("Why does it fail?"));
@@ -263,7 +258,7 @@ async fn a_shared_session_is_viewed_driven_prompted_forked_and_revoked() {
 async fn local_editor_attributes_belong_to_the_owner_even_with_drive_and_fork_grants() {
     let (owner, guest) = pair("owner", "guest").await;
     let id = "s-editor-files";
-    let (writer, _) = session(&owner, id);
+    let (writer, _, _) = session(&owner, id);
     let message = writer.with_dom(first_message);
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
     writer.commit(Draft::set(message, attr::EDITOR_FILES, "owner file fixture")).unwrap();
@@ -274,8 +269,7 @@ async fn local_editor_attributes_belong_to_the_owner_even_with_drive_and_fork_gr
     for name in &root_fields[1..] { writer.commit(Draft::set(root, *name, "owner lineage")).unwrap(); }
     let message_fields = [attr::EDITOR_FILES, attr::ID, native::CLAUDE_UUID, native::OMP_ENTRY, "x-omgui-host-future-adapter"];
     for name in &message_fields[1..] { writer.commit(Draft::set(message, *name, "owner checkpoint")).unwrap(); }
-    drive_and_fork(&owner.node, &guest.node, id).await;
-    let owner_key = owner.node.key().to_string();
+    let owner_key = drive_and_fork(&owner, &guest, id).await;
     let view = guest.node.open_remote(&owner_key, id).await.unwrap();
     let visible_message = view.writer().with_dom(first_message);
     let visible_root = view.writer().with_dom(|dom| dom.root().unwrap().id);
@@ -296,8 +290,7 @@ async fn local_editor_attributes_belong_to_the_owner_even_with_drive_and_fork_gr
         assert_eq!(dom.get(root).unwrap().str_attr(attr::PENDING_REWIND), Some("owner editor fixture"));
     });
     assert_eq!(view.drive(Draft::set(visible_message, "x-shared", "public")).await.unwrap(), DriveOutcome::Applied { source_seq: before + 1 });
-    let forked = guest.node.fork_remote(&owner_key, id).await.unwrap();
-    let fork = guest.library.store().open(&forked).unwrap().load().unwrap();
+    let fork = fork(&guest, &owner_key, id).await;
     assert!(fork.iter().all(|node| node.attrs.keys().all(|name| !omgui_core_api::schema::is_host_only_attr(name))));
     assert_eq!(fork.get(first_message(&fork)).unwrap().str_attr("x-shared"), Some("public"));
 }
@@ -305,7 +298,7 @@ async fn local_editor_attributes_belong_to_the_owner_even_with_drive_and_fork_gr
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn view_only_grants_refuse_drive_and_hide_other_prompts() {
     let (owner, guest) = pair("owner", "guest").await;
-    let (writer, _) = session(&owner, "s-view");
+    let (writer, _, _) = session(&owner, "s-view");
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
     let second = writer.commit_at(Draft::insert(root, ElementKind::Turn, std::iter::empty::<(&str, Value)>(), ""), now_ms()).unwrap();
     writer.commit_at(Draft::insert(second.node, ElementKind::Message, [(attr::ROLE, Value::from("user"))], "only this one"), now_ms()).unwrap();
@@ -366,7 +359,7 @@ async fn grants_wait_for_offline_holders_renew_over_tcp_and_stop_after_revocatio
     owner.node.refresh_presence().await;
     assert!(!owner.node.peers()[0].online, "a peer that stops answering is offline");
 
-    let id = grant(&owner.node, &guest.node, Resource::Session { id: "s".into() }, Action::View).await;
+    let id = share_session(&owner, &guest, "s", Action::View).await;
     assert!(guest.node.grants().is_empty());
     guest.node.start().await.unwrap();
     owner.node.add_peer(&guest_key, Some(&addresses(&guest.node).0.to_string())).await.unwrap();
@@ -402,7 +395,7 @@ async fn journaled_library_sessions_are_listed_viewed_and_driven_by_peers() {
     assert!(owner.library.close("s-journaled").unwrap());
     assert!(owner.node.resources().iter().any(|(_, label)| label == "Journaled"), "closed sessions are grant resources");
 
-    grant(&owner.node, &guest.node, Resource::Session { id: "s-journaled".into() }, Action::Drive).await;
+    share_session(&owner, &guest, "s-journaled", Action::Drive).await;
     assert_eq!(owner.grants.issued().unwrap().len(), 1, "the node writes into the shared store");
     let owner_key = owner.node.key().to_string();
     let listed = guest.node.list_remote(&owner_key).await.unwrap();
@@ -455,9 +448,7 @@ async fn added_protocols_serve_only_peers_with_a_covering_grant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folder_grants_list_read_and_write_only_inside_the_folder() {
     let (owner, guest) = pair("owner-box", "guest-box").await;
-    let files = tempfile::tempdir().unwrap();
-    let base = omgui_exec::paths::canonicalize(files.path()).unwrap();
-    let share = base.join("share");
+    let (_files, base, share) = peers::shared_folder();
     std::fs::create_dir_all(share.join("docs")).unwrap();
     std::fs::write(base.join("secret.txt"), "outside").unwrap();
     let big: Vec<u8> = (0..1_300_000u32).map(|i| (i % 251) as u8).collect();
@@ -483,12 +474,10 @@ async fn folder_grants_list_read_and_write_only_inside_the_folder() {
 
     grant(&owner.node, g, Resource::Folder { path: folder.clone() }, Action::Write).await;
     eventually("the write grant at the guest", || g.shared_folders().first().is_some_and(|f| f.can_write)).await;
-    g.write_folder_file(&owner_key, &folder, "docs/copy.bin", &big).await.unwrap();
-    assert_eq!(std::fs::read(share.join("docs/copy.bin")).unwrap(), big);
-    g.write_folder_file(&owner_key, &folder, "empty.txt", b"").await.unwrap();
-    assert_eq!(std::fs::read(share.join("empty.txt")).unwrap(), b"");
-    g.write_folder_file(&owner_key, &folder, "notes.txt", b"updated").await.unwrap();
-    assert_eq!(std::fs::read(share.join("notes.txt")).unwrap(), b"updated");
+    for (path, bytes) in [("docs/copy.bin", big.as_slice()), ("empty.txt", b""), ("notes.txt", b"updated")] {
+        g.write_folder_file(&owner_key, &folder, path, bytes).await.unwrap();
+        assert_eq!(std::fs::read(share.join(path)).unwrap(), bytes);
+    }
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("notes.txt", share.join("link.txt")).unwrap();
@@ -521,17 +510,14 @@ async fn folder_operations_fail_closed_on_unsupported_platforms() {
     grant(&owner.node, g, Resource::Folder { path: folder.clone() }, Action::Write).await;
     eventually("the folder grant at the guest", || !g.shared_folders().is_empty()).await;
 
-    let list_err = g.list_folder(&owner_key, &folder, "").await.unwrap_err();
-    assert_eq!(list_err.code, Errc::Rejected);
-    assert!(list_err.message.contains("only supported on Linux and Windows"), "{list_err:?}");
-
-    let read_err = g.read_folder_file(&owner_key, &folder, "notes.txt").await.unwrap_err();
-    assert_eq!(read_err.code, Errc::Rejected);
-    assert!(read_err.message.contains("only supported on Linux and Windows"), "{read_err:?}");
-
-    let write_err = g.write_folder_file(&owner_key, &folder, "blocked.txt", b"denied").await.unwrap_err();
-    assert_eq!(write_err.code, Errc::Rejected);
-    assert!(write_err.message.contains("only supported on Linux and Windows"), "{write_err:?}");
+    for err in [
+        g.list_folder(&owner_key, &folder, "").await.unwrap_err(),
+        g.read_folder_file(&owner_key, &folder, "notes.txt").await.unwrap_err(),
+        g.write_folder_file(&owner_key, &folder, "blocked.txt", b"denied").await.unwrap_err(),
+    ] {
+        assert_eq!(err.code, Errc::Rejected);
+        assert!(err.message.contains("only supported on Linux and Windows"), "{err:?}");
+    }
     assert!(!share.join("blocked.txt").exists());
     assert_eq!(std::fs::read(share.join("notes.txt")).unwrap(), b"hello");
 }
@@ -567,8 +553,8 @@ async fn per_peer_stream_overload_does_not_starve_unrelated_peers_and_reclaims_o
     let session_id = "s-overload";
     session(&owner, session_id);
 
-    for g in [&guest_a.node, &guest_b.node] {
-        grant(&owner.node, g, Resource::Session { id: session_id.into() }, Action::View).await;
+    for guest in [&guest_a, &guest_b] {
+        share_session(&owner, guest, session_id, Action::View).await;
     }
 
     let owner_key = owner.node.key().to_string();
@@ -584,14 +570,9 @@ async fn per_peer_stream_overload_does_not_starve_unrelated_peers_and_reclaims_o
     drop(view_b);
 
     drop((view1, view2));
-    let mut recovered = false;
-    for _ in 0..100 {
-        if guest_a.node.list_remote(&owner_key).await.is_ok() {
-            recovered = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let recovered = peers::wait_until(100, Duration::from_millis(20), async || {
+        guest_a.node.list_remote(&owner_key).await.is_ok()
+    }).await;
     assert!(recovered, "stream slots were not reclaimed after disconnect");
 }
 

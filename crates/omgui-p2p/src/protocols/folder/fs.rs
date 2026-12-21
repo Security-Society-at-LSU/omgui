@@ -204,9 +204,7 @@ mod tests {
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn ordinary_operations_and_commit_rollback_work_within_anchored_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-        let share = base.join("share");
+        let (_temp, _, share) = crate::test_peers::shared_folder();
         std::fs::create_dir_all(share.join("docs")).unwrap();
         std::fs::write(share.join("notes.txt"), b"original").unwrap();
         std::fs::write(share.join("docs/guide.md"), b"hello").unwrap();
@@ -223,27 +221,19 @@ mod tests {
         let data = root.read(&RelativePath::parse("docs/guide.md", true).unwrap(), 1024).unwrap();
         assert_eq!(data, b"hello");
 
-        let rel_existing = RelativePath::parse("notes.txt", true).unwrap();
-        let err = root
-            .write_atomic_checked(&rel_existing, b"denied", || Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked")))
-            .unwrap_err();
-        assert!(err.format_op("notes.txt").contains("revoked"));
-        assert_eq!(std::fs::read(share.join("notes.txt")).unwrap(), b"original");
-        assert_eq!(std::fs::read_dir(&share).unwrap().count(), 2);
-
-        let rel_nested = RelativePath::parse("new_sub/nested/out.txt", true).unwrap();
-        let err = root
-            .write_atomic_checked(&rel_nested, b"denied", || Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked")))
-            .unwrap_err();
-        assert!(err.format_op("new_sub/nested/out.txt").contains("revoked"));
-        assert!(!share.join("new_sub").exists());
-        assert_eq!(std::fs::read_dir(&share).unwrap().count(), 2);
-
-        root.write_atomic_checked(&rel_nested, b"committed", || Ok(())).unwrap();
-        assert_eq!(std::fs::read(share.join("new_sub/nested/out.txt")).unwrap(), b"committed");
-
-        root.write_atomic_checked(&rel_existing, b"updated", || Ok(())).unwrap();
-        assert_eq!(std::fs::read(share.join("notes.txt")).unwrap(), b"updated");
+        let (existing, nested) = ("notes.txt", "new_sub/nested/out.txt");
+        for path in [existing, nested] {
+            let rel = RelativePath::parse(path, true).unwrap();
+            let err = root.write_atomic_checked(&rel, b"denied", || Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked"))).unwrap_err();
+            assert!(err.format_op(path).contains("revoked"));
+            assert_eq!(std::fs::read(share.join(existing)).unwrap(), b"original");
+            assert!(!share.join("new_sub").exists());
+            assert_eq!(std::fs::read_dir(&share).unwrap().count(), 2);
+        }
+        for (path, data) in [(nested, b"committed".as_slice()), (existing, b"updated")] {
+            root.write_atomic_checked(&RelativePath::parse(path, true).unwrap(), data, || Ok(())).unwrap();
+            assert_eq!(std::fs::read(share.join(path)).unwrap(), data);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -251,11 +241,8 @@ mod tests {
     fn linux_retained_root_stays_anchored_across_rename_and_rejects_links() {
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-        let share = base.join("share");
+        let (_temp, base, share) = crate::test_peers::shared_folder();
         let outside = base.join("outside");
-        std::fs::create_dir_all(&share).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(share.join("inside.txt"), b"inside").unwrap();
         std::fs::write(outside.join("secret.txt"), b"outside").unwrap();
@@ -285,11 +272,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_retained_root_stays_anchored_across_rename_and_replacement() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-        let share = base.join("share");
+        let (_temp, base, share) = crate::test_peers::shared_folder();
         let replacement = base.join("share_renamed");
-        std::fs::create_dir_all(&share).unwrap();
         std::fs::write(share.join("inside.txt"), b"inside").unwrap();
 
         let root = Root::open(&share).unwrap();

@@ -1,12 +1,11 @@
 use omgui_core::DomEdit;
 use super::writes_private_record;
-use omgui_core_api::{Dom, Draft, ElementKind as K, Value, attr};
+use omgui_core_api::{Dom, Draft, ElementKind as K, attr};
 
 #[test]
 fn native_record_identity_is_owner_managed() {
     let mut dom = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "opencode".into()), (attr::CREATED, Value::Int(1))];
-    let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), 1).unwrap().node;
+    let root = dom.commit(crate::test_peers::session_root("s", "opencode", "owner", 1, []), 1).unwrap().node;
     for kind in ["message", "part"] {
         let insert = Draft::insert(root, K::Ext, [(attr::HARNESS, "opencode"), (attr::TYPE, kind)], "{}");
         assert!(writes_private_record(&insert, &dom));

@@ -7,6 +7,12 @@ use omgui_core_api::schema::is_host_only_field;
 use omgui_core_api::Value;
 use omgui_trust::PublicKey;
 
+fn source_dom(harness: &str) -> (Dom, Patch) {
+    let mut source = Dom::new();
+    let root = source.commit(crate::test_peers::session_root("s", harness, "owner", 1, []), 1).unwrap();
+    (source, root)
+}
+
 fn accepted(projection: &mut Projection, patch: &Patch, access: Access<'_>) -> Option<Patch> {
     let mut patches = projection.accept(patch, access).unwrap();
     assert!(patches.len() <= 1);
@@ -16,10 +22,8 @@ fn accepted(projection: &mut Projection, patch: &Patch, access: Access<'_>) -> O
 #[test]
 fn job_call_references_follow_visible_node_numbers() {
     use ElementKind as K;
-    let mut source = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "omp".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), 1).unwrap().node;
-    let turn = source.commit(Draft::insert(root, K::Turn, Attrs::new(), ""), 1).unwrap().node;
+    let (mut source, root) = source_dom("omp");
+    let turn = source.commit(Draft::insert(root.node, K::Turn, Attrs::new(), ""), 1).unwrap().node;
     let mut add_call = || source.commit(Draft::insert(turn, K::Call, [(attr::TOOL, "bash")], ""), 1).unwrap().node;
     let hidden = add_call();
     let call = add_call();
@@ -46,16 +50,14 @@ fn job_call_references_follow_visible_node_numbers() {
 #[test]
 fn peer_forks_keep_todo_series_through_seed_live_updates_and_rewind() {
     use omgui_core_api::ElementKind as K;
-    let mut source = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "claude-code".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), 1).unwrap().node;
-    let hidden = source.commit(Draft::insert(root, K::Todo, [(attr::ID, "private-task")], "private"), 2).unwrap().node;
-    let a = source.commit(Draft::insert(root, K::Turn, [(attr::STATUS, "done")], ""), 3).unwrap().node;
+    let (mut source, root) = source_dom("claude-code");
+    let hidden = source.commit(Draft::insert(root.node, K::Todo, [(attr::ID, "private-task")], "private"), 2).unwrap().node;
+    let a = source.commit(Draft::insert(root.node, K::Turn, [(attr::STATUS, "done")], ""), 3).unwrap().node;
     let first = source.commit(Draft::insert(a, K::Todo, [(attr::TODO_SERIES, "series"), (attr::STATE, "pending")], "First"), 4).unwrap().node;
     source.commit(Draft::insert(a, K::Todo, [(attr::STATE, "pending")], "Unrelated"), 5).unwrap();
     let access = |_: &Dom, _: Action, node: Option<NodeId>| node != Some(hidden);
     let (mut live, mut history) = Projection::seeded(source.clone(), &access, true, &[Action::Fork]).unwrap();
-    let b = source.commit(Draft::insert(root, K::Turn, [(attr::STATUS, "done")], ""), 6).unwrap();
+    let b = source.commit(Draft::insert(root.node, K::Turn, [(attr::STATUS, "done")], ""), 6).unwrap();
     history.patches.push((&accepted(&mut live, &b, &access).unwrap()).into());
     let revision = source.commit(Draft::insert(b.node, K::Todo, [(attr::TODO_SERIES, "series"), (attr::STATE, "done")], "Renamed"), 7).unwrap();
     history.patches.push((&accepted(&mut live, &revision, &access).unwrap()).into());
@@ -81,9 +83,7 @@ fn peer_forks_keep_todo_series_through_seed_live_updates_and_rewind() {
 #[test]
 fn legacy_native_file_parts_and_checkpoints_are_private_on_seed_updates_and_receipt() {
     use omgui_core_api::schema::native_attr;
-    let mut source = Dom::new();
-    let attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "opencode".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, ""), 1).unwrap();
+    let (mut source, root) = source_dom("opencode");
     let private = r#"{"type":"file","url":"file:///owner/private-item"}"#;
     let file = source.commit(Draft::insert(root.node, ElementKind::Ext, [(attr::HARNESS,"opencode"), (attr::TYPE,"part"), ("x-part","private-part")], private), 2).unwrap();
     let message = source.commit(Draft::insert(root.node, ElementKind::Ext, [
@@ -118,9 +118,7 @@ fn legacy_native_file_parts_and_checkpoints_are_private_on_seed_updates_and_rece
 #[test]
 fn local_attachments_stay_out_of_seed_and_live_patches_and_older_peer_replicas() {
     use omgui_core_api::schema::native_attr;
-    let mut source = Dom::new();
-    let root_attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "omp".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, root_attrs, ""), 1).unwrap();
+    let (mut source, root) = source_dom("omp");
     let files = DraftAttachments { mentions: vec!["notes.md".into()], images: [(1, "fixture.png".into())].into(), files: vec!["report.pdf".into()] };
     let prompt = Prompt { text: "@notes.md [Image #1]".into(), editor_files: files.clone(), sent_images: vec!["private-key".into()], ..Default::default() };
     let message = || prompt.journal_message(root.node, [(attr::ROLE, "user"), ("x-shared", "tag")]).unwrap();
@@ -156,10 +154,8 @@ fn local_attachments_stay_out_of_seed_and_live_patches_and_older_peer_replicas()
 #[test]
 fn legacy_omp_subagent_session_paths_stay_private_while_delegated_links_survive() {
     use omgui_journal::agent_run::{Activity, RunDetails, RunTool};
-    let mut source = Dom::new();
-    let root_attrs = [(attr::ID, "s".into()), (attr::NODE, "owner".into()), (attr::HARNESS, "omp".into()), (attr::CREATED, Value::Int(1))];
-    let root = source.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, root_attrs, ""), 1).unwrap().node;
-    let turn = source.commit(Draft::insert(root, ElementKind::Turn, Attrs::new(), ""), 1).unwrap().node;
+    let (mut source, root) = source_dom("omp");
+    let turn = source.commit(Draft::insert(root.node, ElementKind::Turn, Attrs::new(), ""), 1).unwrap().node;
     let private_path = "file:///owner/.omp/sessions/private-run.jsonl";
     let details = RunDetails { activity: Some(Activity::RunningTool), current_tool: Some(RunTool { name: "bash".into(), preview: Some("file:///owner/private-preview".into()), ..Default::default() }), ..Default::default() };
     let hidden = source.commit(Draft::insert(turn, ElementKind::Job, [

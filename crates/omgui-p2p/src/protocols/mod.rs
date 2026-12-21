@@ -323,7 +323,7 @@ mod tests {
 
     impl PeerQuota {
         pub(super) async fn wait_empty(&self, attempts: usize, delay: Duration) {
-            crate::test_peers::wait_until(attempts, delay, || self.used() == (0, 0)).await;
+            crate::test_peers::wait_until(attempts, delay, async || self.used() == (0, 0)).await;
             assert_eq!(self.used(), (0, 0));
         }
     }

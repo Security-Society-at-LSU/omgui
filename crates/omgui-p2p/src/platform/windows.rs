@@ -604,21 +604,9 @@ mod tests {
     use crate::protocols::folder::fs::sort_entries;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn collect_visit(root: &Root, segments: &[String]) -> Result<Vec<WireEntry>, FsError> {
-        let mut entries = Vec::new();
-        root.visit(segments, |entry| {
-            entries.extend(entry);
-            Ok(())
-        })?;
-        sort_entries(&mut entries);
-        Ok(entries)
-    }
-
     #[test]
     fn visit_lists_shared_root_repeatedly_and_across_root_rename() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-        let share = base.join("share");
+        let (_temp, base, share) = crate::test_peers::shared_folder();
         let moved = base.join("share_moved");
         std::fs::create_dir_all(share.join("docs")).unwrap();
         std::fs::write(share.join("notes.txt"), b"hello").unwrap();
@@ -627,25 +615,29 @@ mod tests {
         let (root, _) = Root::open(&share).unwrap();
         root.check_list(&[]).unwrap();
 
-        let first = collect_visit(&root, &[]).unwrap();
-        let second = collect_visit(&root, &[]).unwrap();
-        let expected = [("docs", true, 0), ("notes.txt", false, 5)];
-        assert_eq!(first.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect::<Vec<_>>(), expected);
-        assert_eq!(second.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect::<Vec<_>>(), expected);
+        let check_listing = || {
+            let mut entries = Vec::new();
+            root.visit(&[], |entry| {
+                entries.extend(entry);
+                Ok(())
+            }).unwrap();
+            sort_entries(&mut entries);
+            let names = entries.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect::<Vec<_>>();
+            assert_eq!(names, [("docs", true, 0), ("notes.txt", false, 5)]);
+        };
+        check_listing();
+        check_listing();
 
         std::fs::rename(&share, &moved).unwrap();
         std::fs::create_dir_all(&share).unwrap();
         std::fs::write(share.join("replacement.txt"), b"other").unwrap();
 
-        let after_rename = collect_visit(&root, &[]).unwrap();
-        assert_eq!(after_rename.iter().map(|e| (e.name.as_str(), e.dir, e.size)).collect::<Vec<_>>(), expected);
+        check_listing();
     }
 
     #[test]
     fn descendant_directory_guards_block_moves_while_in_use_without_breaking_root_rename() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-        let share = base.join("share");
+        let (_temp, base, share) = crate::test_peers::shared_folder();
         std::fs::create_dir_all(share.join("a/b")).unwrap();
         std::fs::write(share.join("a/b/file.txt"), b"inside").unwrap();
 
@@ -677,42 +669,26 @@ mod tests {
 
     #[test]
     fn final_grant_callback_and_mkdir_rollback_clean_up_on_denial() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = omgui_exec::paths::canonicalize(temp.path()).unwrap();
-        let share = base.join("share");
-        std::fs::create_dir_all(&share).unwrap();
+        let (_temp, _, share) = crate::test_peers::shared_folder();
         std::fs::write(share.join("existing.txt"), b"old").unwrap();
-
         let (root, _) = Root::open(&share).unwrap();
-        let calls = AtomicUsize::new(0);
-        let err = root
-            .write_atomic_checked(&["existing.txt".to_owned()], b"new", || {
+        let reject_commit = |path: &[String]| {
+            let calls = AtomicUsize::new(0);
+            let err = root.write_atomic_checked(path, b"new", || {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     Ok(())
                 } else {
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked"))
                 }
-            })
-            .unwrap_err();
-        assert!(matches!(err, FsError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+            }).unwrap_err();
+            assert!(matches!(err, FsError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(std::fs::read_dir(&share).unwrap().count(), 1);
+        };
+        reject_commit(&["existing.txt".to_owned()]);
         assert_eq!(std::fs::read(share.join("existing.txt")).unwrap(), b"old");
-        assert_eq!(std::fs::read_dir(&share).unwrap().count(), 1);
-
-        let mkdir_calls = AtomicUsize::new(0);
-        let err = root
-            .write_atomic_checked(&["new_a".to_owned(), "new_b".to_owned(), "out.txt".to_owned()], b"new", || {
-                if mkdir_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked"))
-                }
-            })
-            .unwrap_err();
-        assert!(matches!(err, FsError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
-        assert_eq!(mkdir_calls.load(Ordering::SeqCst), 2);
+        reject_commit(&["new_a".to_owned(), "new_b".to_owned(), "out.txt".to_owned()]);
         assert!(!share.join("new_a").exists());
-        assert_eq!(std::fs::read_dir(&share).unwrap().count(), 1);
 
         std::thread::scope(|scope| {
             let t1 = scope.spawn(|| {
