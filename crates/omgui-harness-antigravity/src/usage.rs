@@ -132,29 +132,23 @@ impl State {
             return;
         };
         let mut cursor = after;
-        for step in steps {
-            if step.status != TERMINAL_STATUS {
+        for step in steps.into_iter().take_while(|step| step.status == TERMINAL_STATUS) {
+            let Ok(counters) = step.usage else {
+                self.warn(conversation, bad_format);
                 break;
-            }
-            match step.usage {
-                Err(()) => {
-                    self.warn(conversation, bad_format);
+            };
+            if let Some(tokens) = counters.filter(|tokens| !tokens.empty()) {
+                let call = Call {
+                    id: format!("{conversation}:{}", step.idx),
+                    model,
+                    ts,
+                    tokens,
+                    parent: self.parent.as_ref(),
+                };
+                if usage::append(&self.agent_dir, &call).is_err() {
+                    self.warn(conversation, "its usage couldn't be written to TokenMunchers' external usage file");
                     break;
                 }
-                Ok(Some(tokens)) if !tokens.empty() => {
-                    let call = Call {
-                        id: format!("{conversation}:{}", step.idx),
-                        model,
-                        ts,
-                        tokens,
-                        parent: self.parent.as_ref(),
-                    };
-                    if usage::append(&self.agent_dir, &call).is_err() {
-                        self.warn(conversation, "its usage couldn't be written to TokenMunchers' external usage file");
-                        break;
-                    }
-                }
-                _ => {}
             }
             cursor = step.idx;
         }

@@ -42,6 +42,27 @@ fn session() -> (tempfile::TempDir, MemorySink, AcpMapper) {
 }
 
 #[test]
+fn legacy_models_take_precedence_and_only_the_active_model_lists_efforts() {
+    let (_temp, sink, mut mapper) = session();
+    let w = DomWriter::new(&sink);
+    let offered = json!({
+        "models": {"currentModelId": "a", "availableModels": [{"modelId": "a"}, {"modelId": "b", "name": "Beta"}]},
+        "configOptions": [
+            {"id": "model", "type": "select", "options": [{"value": "other"}]},
+            {"id": "thought_level", "type": "select", "options": [{"value": "high"}]}
+        ]
+    });
+    mapper.response(&w, "init", Ok(&offered)).unwrap();
+    mapper.model_changed(&w, "a").unwrap();
+    let models = crate::offered_models(&mapper, "fixture").unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].name, "a");
+    assert_eq!(models[0].efforts, ["high"]);
+    assert!(models[1].efforts.is_empty());
+    assert_eq!((models[1].provider.as_str(), models[1].name.as_str()), ("fixture", "Beta"));
+}
+
+#[test]
 fn tool_call_update_completes_the_original_call() {
     let (_temp, sink, mut mapper) = session();
     let w = DomWriter::new(&sink);
@@ -59,22 +80,19 @@ fn advertised_commands_are_read_and_later_updates_remove_them() {
     let w = DomWriter::new(&sink);
     assert_eq!(latest_acp_commands(&sink.dom()), None);
 
-    mapper.update(&w, &json!({"sessionUpdate": "available_commands_update", "availableCommands": [
-        {"name": "modern-web-guidance", "description": "Modern web guidance", "input": {"hint": "url"}},
-        {"name": "chrome-extensions"},
-        {"description": "an advertisement without a name"}
-    ]})).unwrap();
-    assert_eq!(latest_acp_commands(&sink.dom()), Some(vec![
-        json!({"name": "modern-web-guidance", "description": "Modern web guidance", "input": {"hint": "url"}}),
-        json!({"name": "chrome-extensions"}),
-    ]));
+    let mut advertise = |commands: Vec<Json>| {
+        mapper.update(&w, &json!({"sessionUpdate": "available_commands_update", "availableCommands": commands})).unwrap();
+    };
+    let modern = json!({"name": "modern-web-guidance", "description": "Modern web guidance", "input": {"hint": "url"}});
+    let chrome = json!({"name": "chrome-extensions"});
+    advertise(vec![modern.clone(), chrome.clone(), json!({"description": "an advertisement without a name"})]);
+    assert_eq!(latest_acp_commands(&sink.dom()), Some(vec![modern, chrome]));
 
-    mapper.update(&w, &json!({"sessionUpdate": "available_commands_update", "availableCommands": [
-        {"name": "chrome-extensions", "description": "Chrome extensions"}
-    ]})).unwrap();
-    assert_eq!(latest_acp_commands(&sink.dom()), Some(vec![json!({"name": "chrome-extensions", "description": "Chrome extensions"})]));
+    let updated = json!({"name": "chrome-extensions", "description": "Chrome extensions"});
+    advertise(vec![updated.clone()]);
+    assert_eq!(latest_acp_commands(&sink.dom()), Some(vec![updated]));
 
-    mapper.update(&w, &json!({"sessionUpdate": "available_commands_update", "availableCommands": []})).unwrap();
+    advertise(Vec::new());
     assert_eq!(latest_acp_commands(&sink.dom()), Some(Vec::new()), "an empty advertisement removes every earlier command");
 }
 

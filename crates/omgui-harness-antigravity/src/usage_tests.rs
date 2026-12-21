@@ -76,11 +76,13 @@ fn the_fixture_reports_exactly_its_two_model_calls() {
     assert_eq!(steps(&db, 1).unwrap().iter().map(|step| step.idx).collect::<Vec<_>>(), [2, 3]);
 }
 
-pub(crate) fn recorder(dir: &Path, parent: Option<UsageParent>) -> Recorder {
+pub(crate) fn recorder(dir: &Path, parent: Option<UsageParent>, version: &str) -> Recorder {
     let conversations = dir.join("conversations");
     std::fs::create_dir_all(&conversations).unwrap();
     std::fs::create_dir_all(dir.join("agent").join("tokenmunchers")).unwrap();
-    Recorder::at(conversations, dir.join("usage-cursor.json"), Some(dir.join("agent")), parent)
+    let mut recorder = Recorder::at(conversations, dir.join("usage-cursor.json"), Some(dir.join("agent")), parent);
+    recorder.set_version(Some(version));
+    recorder
 }
 
 pub(crate) fn create_steps(dir: &Path, id: &str, rows: &str) -> PathBuf {
@@ -92,9 +94,8 @@ pub(crate) fn create_steps(dir: &Path, id: &str, rows: &str) -> PathBuf {
 }
 
 fn reported(dir: &Path, parent: Option<UsageParent>) -> Recorder {
-    let mut recorder = recorder(dir, parent);
+    let recorder = recorder(dir, parent, "1.5.25");
     std::fs::copy(FIXTURE, recorder.conversations.join(format!("{CONVERSATION}.db"))).unwrap();
-    recorder.set_version(Some("1.5.25"));
     recorder
 }
 
@@ -160,8 +161,7 @@ fn a_restarted_app_does_not_report_earlier_calls_again() {
 #[test]
 fn an_unfinished_row_is_reported_once_it_finishes() {
     let dir = tempfile::tempdir().unwrap();
-    let mut recorder = recorder(dir.path(), None);
-    recorder.set_version(Some("1.5.25"));
+    let mut recorder = recorder(dir.path(), None, "1.5.25");
     let db = create_steps(dir.path(), CONVERSATION, "(1, 3, x'4a080805100718034801'), (2, 1, x'4a080805100718034801')");
     assert_eq!(report(&mut recorder, None).len(), 1, "an unfinished step must not be reported");
     let connection = rusqlite::Connection::open(&db).unwrap();
@@ -228,11 +228,7 @@ fn candidate_161() -> omgui_harness_runtime::qualification::CandidateGuard {
 #[test]
 fn the_1_6_1_fixture_reports_its_model_calls_under_a_candidate_profile() {
     let dir = tempfile::tempdir().unwrap();
-    let run = || {
-        let mut session = recorder(dir.path(), None);
-        session.set_version(Some("1.6.2"));
-        session
-    };
+    let run = || recorder(dir.path(), None, "1.6.2");
     let mut unqualified = run();
     std::fs::copy(FIXTURE_161, unqualified.conversations.join(format!("{CONVERSATION}.db"))).unwrap();
     assert!(report(&mut unqualified, Some("gemini-helium-high")).is_empty(), "an unqualified version reports nothing");
@@ -382,8 +378,8 @@ async fn live_usage_async_reader_runs_agy_usage_json_with_bounded_timeout() {
         "name": "Gemini Models",
         "buckets": [{"window": "5h", "remaining_fraction": 0.4, "reset_time": "2026-01-02T03:04:05Z"}]
     }]));
-    let ok_agy = omgui_backend::account_support::fake_program(
-        dir.path(),
+    let program = |name: &str, script: &str| omgui_backend::account_support::fake_program(dir.path(), name, script);
+    let ok_agy = program(
         "agy-ok",
         &format!(
             "[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 5\n\
@@ -398,17 +394,17 @@ async fn live_usage_async_reader_runs_agy_usage_json_with_bounded_timeout() {
     assert_eq!(parsed[0].resets_at, Some(1_767_323_045_000));
 
     for payload in ["not-json", r#"{"command":{"data":{"groups":[{"buckets":"invalid"}]}}}"#] {
-        let malformed = omgui_backend::account_support::fake_program(dir.path(), "agy-bad-json", &format!("printf '%s\\n' '{payload}'"));
+        let malformed = program("agy-bad-json", &format!("printf '%s\\n' '{payload}'"));
         assert!(matches!(fetch_live(&malformed).await, Err(LiveUsageError::Read(_))));
     }
-    let empty = omgui_backend::account_support::fake_program(dir.path(), "agy-empty", r#"printf '%s\n' '{"command":{"data":{"groups":[]}}}'"#);
+    let empty = program("agy-empty", r#"printf '%s\n' '{"command":{"data":{"groups":[]}}}'"#);
     assert!(fetch_live(&empty).await.unwrap().is_empty());
 
-    let failing = omgui_backend::account_support::fake_program(dir.path(), "agy-fail", "echo private-account >&2; exit 2");
+    let failing = program("agy-fail", "echo private-account >&2; exit 2");
     let error = fetch_live(&failing).await.unwrap_err();
     assert!(matches!(error, LiveUsageError::Read(_)));
     assert!(!error.to_string().contains("private-account"));
 
-    let slow = omgui_backend::account_support::fake_program(dir.path(), "agy-slow", "sleep 2");
+    let slow = program("agy-slow", "sleep 2");
     assert!(matches!(fetch_live_with_timeout(&slow, Duration::from_millis(50)).await, Err(LiveUsageError::Timeout)));
 }

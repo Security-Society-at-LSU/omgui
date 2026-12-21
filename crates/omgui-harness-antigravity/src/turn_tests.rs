@@ -3,19 +3,11 @@ use omgui_harness_api::Prompt;
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
 use omgui_harness_runtime::insert_root;
-use usage::Recorder;
 
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(usage) = &self.usage { usage.flush(); }
     }
-}
-
-fn usage_recorder(temp: &std::path::Path) -> Recorder {
-    let mut recorder = usage::tests::recorder(temp, None);
-    usage::tests::create_steps(temp, "native-1", "(0, 3, x'4a080805100718034801')");
-    recorder.set_version(Some("1.5.25"));
-    recorder
 }
 
 fn report_turn(stop_reason: &str) -> Json {
@@ -25,7 +17,8 @@ fn report_turn(stop_reason: &str) -> Json {
     let root = insert_root(&w, HARNESS, &SessionConfig { session_id: "session".into(), ..SessionConfig::default() }).unwrap();
     let config = SessionConfig { model: Some("gemini-3.1-pro".into()), cwd: temp.path().into(), ..Default::default() };
     let mut session = Session::start(&config);
-    session.usage = Some(usage_recorder(temp.path()));
+    session.usage = Some(usage::tests::recorder(temp.path(), None, "1.5.25"));
+    usage::tests::create_steps(temp.path(), "native-1", "(0, 3, x'4a080805100718034801')");
     let mut mapper = (acp::DIALECT.new_mapper)(root, &config).unwrap().with_agent(&config, session);
     mapper.load("native-1");
     mapper.prompt(&w, "p1".into(), &Prompt::default()).unwrap();

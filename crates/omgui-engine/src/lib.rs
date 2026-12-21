@@ -26,7 +26,6 @@ pub enum Cmd {
     SetEffort(String),
     SetMode(SessionMode),
     Compact(Option<String>),
-    Models,
 }
 
 pub enum Start<'a> {
@@ -51,7 +50,7 @@ pub enum Frame<'a> {
 }
 
 pub enum Out {
-    Frame(Json),
+    Frames(Vec<Json>),
     Answer(Reply),
 }
 
@@ -84,11 +83,11 @@ pub struct Dialect<M: 'static> {
     pub caps: fn(Option<&M>) -> Capabilities,
     pub launch: fn(&mut Command, &SessionConfig, &Start<'_>) -> Result<()>,
     pub setup: for<'a> fn(&'a Engine<M>, &'a SessionConfig, &'a Start<'a>) -> Fut<'a, Option<String>>,
-    pub decode: fn(&mut M, &DomWriter<'_>, Frame<'_>) -> Result<Vec<Out>>,
+    pub decode: fn(&mut M, &DomWriter<'_>, Frame<'_>) -> Result<Out>,
     pub prompt: fn(&Engine<M>, Prompt) -> Fut<'_, (), DeliveryError>,
     pub command: fn(&Engine<M>, Cmd) -> Fut<'_, Json>,
     pub approval_mode: fn(&M, bool) -> Option<String>,
-    pub models: fn(Json) -> Result<Vec<HarnessModel>>,
+    pub models: fn(&Engine<M>) -> Fut<'_, Vec<HarnessModel>>,
     pub ledger: fn(&mut M) -> &mut TurnLedger<String>,
     pub quit: Option<fn() -> Json>,
     pub new_mapper: fn(NodeId, &SessionConfig) -> Result<M>,
@@ -132,14 +131,18 @@ impl<M: Send + 'static> Shared<M> {
         result
     }
 
+    fn send_frames(&self, frames: Vec<Json>) -> Result<()> {
+        frames.into_iter().try_for_each(|frame| self.writer.send(&frame).map_err(Error::from))
+    }
+
     fn inbound(&self, frame: Frame<'_>, raw: &Json) {
         let request = if let Frame::Request(id, method, _) = frame { Some((id, method)) } else { None };
         let result = self.with(|m, w| (self.dialect.decode)(m, w, frame))
-            .and_then(|outs| outs.into_iter().try_for_each(|out| match out {
-                Out::Frame(frame) => self.writer.send(&frame).map_err(Error::from),
+            .and_then(|out| match out {
+                Out::Frames(frames) => self.send_frames(frames),
                 Out::Answer(reply) => request.ok_or_else(|| err(Errc::Internal, "an answer outside a request"))
                     .map(|(id, method)| self.answer(id.clone(), method.to_owned(), reply)),
-            }));
+            });
         let (kind, message) = match result {
             Err(Error { code: Errc::Parse, message }) => ("unparsed", message),
             Err(Error { code: Errc::Protocol, message }) => ("untranslated", message),
@@ -236,7 +239,7 @@ impl<M: Send + 'static> Engine<M> {
     }
 
     pub fn feed(&self, f: impl FnOnce(&mut M, &DomWriter) -> Result<Vec<Json>>) -> Result<()> {
-        self.with(f)?.iter().try_for_each(|frame| self.send(frame))
+        self.shared.send_frames(self.with(f)?)
     }
 
     fn run(&self, cmd: Cmd) -> Fut<'_, Json> {
@@ -283,7 +286,7 @@ impl<M: Send + 'static> HarnessSession for Engine<M> {
     }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
-        (self.shared.dialect.models)(self.run(Cmd::Models).await?)
+        (self.shared.dialect.models)(self).await
     }
 
     async fn set_effort(&self, effort: String) -> Result<()> {

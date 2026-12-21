@@ -78,7 +78,7 @@ pub static DIALECT: Dialect<AcpMapper> = Dialect {
     prompt,
     command,
     approval_mode: |_, _| None,
-    models: |offered| Ok(offered_models(&offered)),
+    models: |e| Box::pin(async move { e.with(|m, _| offered_models(m, e.harness())) }),
     ledger: |m| &mut m.ledger,
     quit: None,
     new_mapper: AcpMapper::new,
@@ -245,15 +245,12 @@ fn antigravity_target_mode(access: AccessLevel, unverified: bool) -> &'static st
 async fn adopt(e: &Engine<AcpMapper>, config: &SessionConfig, offered: &Json, approval_modes: &[&str], required: Option<(AccessLevel, &'static str)>) -> Result<()> {
     let (models, modes) = (&offered["models"], &offered["modes"]);
     if let Some(current) = models["currentModelId"].as_str() {
-        let wanted = config.model.as_deref().filter(|wanted| *wanted != current);
-        match wanted {
-            Some(model) if legacy_model_values(models).any(|m| m["modelId"] == model) => {
-                switch(e, "model", model).await?;
-                e.with(|m, w| m.model_changed(w, model))?;
-            }
-            Some(model) => return fail(Errc::Protocol, format!("the agent doesn't offer model {model}")),
-            None => e.with(|m, w| m.model_changed(w, current))?,
+        let model = config.model.as_deref().unwrap_or(current);
+        if model != current {
+            require_model(models, model)?;
+            switch(e, "model", model).await?;
         }
+        e.with(|m, w| m.model_changed(w, model))?;
     }
     let model = config.model.as_deref().filter(|_| models.is_null());
     for (category, value) in [("model", model), ("thought_level", config.effort.as_deref())] {
@@ -401,22 +398,29 @@ fn legacy_model_values(models: &Json) -> impl Iterator<Item = &Json> {
     models["availableModels"].as_array().into_iter().flatten()
 }
 
-fn offered_models(offered: &Json) -> Vec<HarnessModel> {
-    let (options, provider) = (&offered["configOptions"], offered["harness"].as_str().unwrap_or(HARNESS));
-    let effort = select_option(options, "thought_level");
+fn require_model(models: &Json, wanted: &str) -> Result<()> {
+    if legacy_model_values(models).any(|m| m["modelId"] == wanted) {
+        return Ok(());
+    }
+    fail(Errc::Protocol, format!("the agent doesn't offer model {wanted}"))
+}
+
+fn offered_models(mapper: &AcpMapper, provider: &str) -> Result<Vec<HarnessModel>> {
+    let effort = select_option(&mapper.config_options, "thought_level");
     let model = |m: &Json, key: &str| {
         let id = m[key].as_str()?;
         let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
-        let efforts = effort.filter(|_| offered["current"] == id).into_iter().flat_map(select_values).filter_map(|o| o["value"].as_str().map(str::to_owned)).collect();
+        let efforts = effort.filter(|_| mapper.model.as_deref() == Some(id)).into_iter().flat_map(select_values).filter_map(|o| o["value"].as_str().map(str::to_owned)).collect();
         Some(HarnessModel { name: name.to_owned(), id: id.to_owned(), provider: provider.to_owned(), efforts })
     };
-    if !offered["models"].is_null() {
-        return legacy_model_values(&offered["models"]).filter_map(|m| model(m, "modelId")).collect();
+    if let Some(models) = &mapper.models {
+        return Ok(legacy_model_values(models).filter_map(|m| model(m, "modelId")).collect());
     }
-    select_option(options, "model").into_iter().flat_map(select_values).filter_map(|m| model(m, "value")).collect()
+    let option = select_option(&mapper.config_options, "model").ok_or_else(|| unsupported(HARNESS, "listing models"))?;
+    Ok(select_values(option).filter_map(|m| model(m, "value")).collect())
 }
 
-fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Vec<Out>> {
+fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Out> {
     let frames = match frame {
         Frame::Note("session/update", params) => {
             let before = m.mode_id().map(str::to_owned);
@@ -430,15 +434,15 @@ fn decode(m: &mut AcpMapper, w: &DomWriter, frame: Frame<'_>) -> Result<Vec<Out>
         Frame::Request(id, method, params) => {
             if m.delegated_access.is_some() && (client_action_refused(method) || (m.read_only() && method == "fs/read_text_file")) {
                 let refused = RpcError::Command { command: "request".into(), message: format!("`{method}` is not available to a delegated session"), code: Some(METHOD_NOT_FOUND.to_string()), data: None };
-                return Ok(vec![Out::Frame(DIALECT.framing.response(id.clone(), method, Err(refused)))]);
+                return Ok(Out::Frames(vec![DIALECT.framing.response(id.clone(), method, Err(refused))]));
             }
             let (host, method, params) = (m.host.clone(), method.to_owned(), params.clone());
-            return Ok(vec![Out::Answer(Box::pin(async move { host.serve(&method, params).await }))]);
+            return Ok(Out::Answer(Box::pin(async move { host.serve(&method, params).await })));
         }
         Frame::Response(id, result) => m.response(w, id, result.as_ref().map_err(ToString::to_string))?,
         Frame::Closed(shutdown) => m.closed(w, shutdown)?,
     };
-    Ok(frames.into_iter().map(Out::Frame).collect())
+    Ok(Out::Frames(frames))
 }
 
 fn prompt(e: &Engine<AcpMapper>, prompt: Prompt) -> Fut<'_, (), DeliveryError> {
@@ -471,20 +475,18 @@ fn command(e: &Engine<AcpMapper>, cmd: Cmd) -> Fut<'_, Json> {
                 let frame = e.with(|m, w| m.answer(decision, &answer, w))?;
                 e.send(&frame)?;
             }
+            Cmd::SetModel(selection) if selection.role.is_some() => return Err(unsupported(HARNESS, "model roles")),
             Cmd::SetModel(selection) => {
-                let offered = e.with(|m, _| Ok(m.models.as_ref().map(|models| legacy_model_values(models).any(|m| m["modelId"] == selection.model))))?;
-                match (offered, &selection.role) {
-                    (_, Some(_)) => return Err(unsupported(HARNESS, "model roles")),
-                    (None, None) => return set_config_option(e, "model", &selection.model).await,
-                    (Some(false), None) => return fail(Errc::Protocol, format!("the agent doesn't offer model {}", selection.model)),
-                    (Some(true), None) => {
-                        switch(e, "model", &selection.model).await?;
-                        e.with(|m, _| {
-                            m.model = Some(selection.model);
-                            Ok(())
-                        })?;
-                    }
+                let model = selection.model;
+                let legacy = e.with(|m, _| m.models.as_ref().map(|models| require_model(models, &model)).transpose())?;
+                if legacy.is_none() {
+                    return set_config_option(e, "model", &model).await;
                 }
+                switch(e, "model", &model).await?;
+                e.with(|m, _| {
+                    m.model = Some(model);
+                    Ok(())
+                })?;
             }
             Cmd::SetMode(mode) => {
                 let target = e.with(|m, _| {
@@ -498,12 +500,6 @@ fn command(e: &Engine<AcpMapper>, cmd: Cmd) -> Fut<'_, Json> {
                     switch_mode(e, &target).await?;
                 }
             }
-            Cmd::Models => return e.with(|m, _| {
-                if m.models.is_none() && select_option(&m.config_options, "model").is_none() {
-                    return Err(unsupported(HARNESS, "listing models"));
-                }
-                Ok(json!({ "harness": e.harness(), "current": m.model, "models": m.models, "configOptions": m.config_options }))
-            }),
             Cmd::SetEffort(effort) => return set_config_option(e, "thought_level", &effort).await,
             Cmd::Compact(_) => return Err(unsupported(HARNESS, "compact")),
         }

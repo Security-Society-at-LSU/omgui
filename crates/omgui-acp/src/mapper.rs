@@ -10,7 +10,7 @@ use omgui_core_api::schema::TEXT;
 use omgui_core_api::writer::DomWriter;
 use omgui_journal::todo::is_harness_root_todo;
 use omgui_core_api::{CallStatus, DecisionStatus, Dom, ElementKind as E, MessageKind, MessageStatus, Role, SessionMode, TodoState, TurnStatus, Value, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{Draft, NodeId};
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::error::{Errc, Result};
 use serde::Deserialize;
@@ -114,6 +114,14 @@ struct Todo {
     state: TodoState,
     priority: Option<String>,
     legacy: bool,
+}
+
+fn update_attr<T: Into<Value> + PartialEq>(w: &DomWriter, node: NodeId, name: &str, before: Option<T>, after: Option<T>) -> Result<bool> {
+    if before == after {
+        return Ok(false);
+    }
+    w.commit(Draft::Set { node, name: name.to_owned(), value: after.map(Into::into) })?;
+    Ok(true)
 }
 
 fn respond(id: Json, result: Json) -> Json {
@@ -225,14 +233,7 @@ impl AcpMapper {
             }
             let value = select_option(&options, category).and_then(|o| o["currentValue"].as_str());
             let previous = select_option(&self.config_options, category).and_then(|o| o["currentValue"].as_str());
-            if value == previous {
-                continue;
-            }
-            match value {
-                Some(value) => w.set(self.root(), key, value)?,
-                None => w.clear(self.root(), key)?,
-            }
-            if key == attr::MODEL {
+            if update_attr(w, self.root(), key, previous, value)? && key == attr::MODEL {
                 self.model = value.map(str::to_owned);
             }
         }
@@ -453,11 +454,10 @@ impl AcpMapper {
         let call = match self.turn.calls.entry(fields.tool_call_id) {
             Entry::Occupied(entry) => {
                 let call = entry.into_mut();
-                if let Some(title) = &fields.title {
-                    w.set(call.node, attr::TITLE, title.as_str())?;
-                }
-                if let Some(tool) = tool {
-                    w.set(call.node, attr::TOOL, tool)?;
+                for (key, value) in [(attr::TITLE, fields.title.as_deref()), (attr::TOOL, tool)] {
+                    if let Some(value) = value {
+                        w.set(call.node, key, value)?;
+                    }
                 }
                 call
             }
@@ -521,21 +521,12 @@ impl AcpMapper {
             if todo.legacy {
                 w.set(todo.node, attr::ORIGIN, "harness")?;
             }
-            if todo.text != entry.content {
-                w.set(todo.node, TEXT, entry.content.as_str())?;
-            }
-            if todo.state != state {
-                w.set(todo.node, attr::STATE, state)?;
-            }
-            if todo.priority != entry.priority {
-                match &entry.priority {
-                    Some(priority) => w.set(todo.node, X_PRIORITY, priority.as_str())?,
-                    None => w.clear(todo.node, X_PRIORITY)?,
-                }
-            }
+            update_attr(w, todo.node, TEXT, Some(todo.text.as_str()), Some(entry.content.as_str()))?;
+            update_attr(w, todo.node, attr::STATE, Some(todo.state), Some(state))?;
+            update_attr(w, todo.node, X_PRIORITY, todo.priority.as_deref(), entry.priority.as_deref())?;
             *todo = Todo { node: todo.node, text: entry.content, state, priority: entry.priority, legacy: false };
         }
-        for gone in self.todos.split_off(kept.min(self.todos.len())) {
+        for gone in self.todos.drain(kept..) {
             w.remove(gone.node)?;
         }
         Ok(())
