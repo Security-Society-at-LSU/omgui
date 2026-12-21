@@ -198,16 +198,20 @@ struct NoticeMessage<'a> {
     message: Cow<'a, str>,
 }
 
-fn notice_kind(node: &Node) -> Option<&str> {
+pub fn session_notice(node: &Node, chat: bool) -> Option<(&str, &str)> {
     let kind = node.str_attr(attr::TYPE)?;
-    matches!((node.str_attr(attr::HARNESS)?, kind),
-        ("codex" | "claude-code" | "acp" | "opencode" | "omp2", "error")
-        | ("omp", "prompt_error" | "notice")).then_some(kind)
+    match (node.str_attr(attr::HARNESS)?, kind) {
+        ("codex" | "claude-code" | "acp" | "opencode" | "omp2", "error") => return Some((kind, &node.text)),
+        ("omp", "prompt_error" | "notice") => {}
+        ("omp", "command_output" | "open_url") if chat => {}
+        _ => return None,
+    }
+    let raw = if node.text.is_empty() { node.str_attr(attr::RAW).unwrap_or_default() } else { &node.text };
+    Some((kind, raw))
 }
 
-fn notice_detail(node: &Node, kind: &str) -> Option<String> {
-    if kind == "error" { return metadata(&node.text); }
-    let raw = if node.text.is_empty() { node.str_attr(attr::RAW)? } else { &node.text };
+fn notice_detail(kind: &str, raw: &str) -> Option<String> {
+    if kind == "error" { return metadata(raw); }
     if raw.len() > MAX_NOTICE_BYTES { return None; }
     let notice: NoticeMessage<'_> = serde_json::from_str(raw).ok()?;
     metadata(&notice.message)
@@ -310,9 +314,9 @@ impl<'a> Projection<'a> {
                 (RowKind::Decision, label, node.str_attr(attr::TITLE).and_then(metadata), None)
             }
             E::Ext => {
-                let kind = notice_kind(node)?;
+                let (kind, raw) = session_notice(node, false)?;
                 let label = if kind == "notice" { "Session notice" } else { "Session error" };
-                let detail = notice_detail(node, kind);
+                let detail = notice_detail(kind, raw);
                 let chat = detail.as_ref().map(|_| node.id);
                 (RowKind::Error, label, detail, chat)
             }
@@ -452,7 +456,7 @@ pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUp
         if matches!((node.kind, change), (E::Job | E::Decision, Change::Link(_)) | (E::Message, Change::Identity(_)))
             && scanned.insert((id, E::Ext))
         {
-            for notice in dom.descendants(id).skip(1).filter(|n| n.kind == E::Ext && notice_kind(n).is_some()) {
+            for notice in dom.descendants(id).skip(1).filter(|n| n.kind == E::Ext && session_notice(n, false).is_some()) {
                 changed.entry(notice.id).or_default();
             }
         }

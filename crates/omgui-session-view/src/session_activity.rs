@@ -83,8 +83,7 @@ pub struct AgentDetailsView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentItem {
-    pub node_id: u64,
+pub struct AgentInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,30 +91,14 @@ pub struct AgentItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
     pub presence: AgentPresence,
-    pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub full_title: Option<String>,
-    pub status_label: String,
-    pub tone: ActivityTone,
-    pub running: bool,
     pub pending: bool,
     pub waiting_for_input: bool,
-    pub waiting_on: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegated_access: Option<String>,
-    pub detached: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<i64>,
-    pub output: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_preview: Option<String>,
     pub can_open: bool,
     pub can_open_session: bool,
     pub has_transcript: bool,
     pub can_detach: bool,
-    pub can_stop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<AgentSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,7 +146,7 @@ pub fn omp_bash_result<'a>(dom: &Dom, result: &'a Node) -> Option<&'a str> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BackgroundJobItem {
+pub struct JobItem<T> {
     pub node_id: u64,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,9 +164,25 @@ pub struct BackgroundJobItem {
     pub output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_preview: Option<String>,
+    #[serde(flatten)]
+    pub extra: T,
+}
+
+impl<T> std::ops::Deref for JobItem<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T { &self.extra }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_output: Option<FullOutputRef>,
 }
+
+pub type AgentItem = JobItem<AgentInfo>;
+pub type BackgroundJobItem = JobItem<ShellInfo>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -531,7 +530,7 @@ fn project_run(
     section.finish("Result");
 
     let sections = section.sections;
-    item.details = (!sections.is_empty()).then_some(AgentDetailsView { sections });
+    item.extra.details = (!sections.is_empty()).then_some(AgentDetailsView { sections });
     let activity = (running && !item.waiting_for_input)
         .then(|| agent_activity_text(details, current_tool))
         .flatten()
@@ -540,7 +539,7 @@ fn project_run(
         let context_percent = context_tokens.zip(context_window).and_then(|(used, window)| {
             (window > 0).then(|| (i128::from(used) * 100 / i128::from(window)) as i64)
         });
-        item.summary = Some(AgentSummary {
+        item.extra.summary = Some(AgentSummary {
             model: job_model.map(str::to_owned),
             model_short: job_model.map(|full| full.rsplit_once('/').map_or(full, |(_, id)| id).to_owned()),
             total_tokens, context_tokens, context_window, context_percent, cost, cost_label, activity,
@@ -558,10 +557,25 @@ fn status_presentation(job: &Node, running: bool, pending: bool) -> (&'static st
     }
 }
 
-fn titles(raw: &str) -> (String, Option<String>) {
-    match clip_text(raw, TITLE_CHARS) {
-        Some(short) => (short, Some(raw.to_owned())),
-        None => (raw.to_owned(), None),
+fn job_item<T>(job: &Node, title: &str, running: bool, pending: bool, elapsed_ms: Option<i64>, wait_blocked: bool, extra: T) -> JobItem<T> {
+    let (status_label, tone) = status_presentation(job, running, pending);
+    let detached = job_detached(job);
+    let short = clip_text(title, TITLE_CHARS);
+    JobItem {
+        node_id: job.id.0,
+        full_title: short.as_ref().map(|_| title.to_owned()),
+        title: short.unwrap_or_else(|| title.to_owned()),
+        status_label: status_label.to_owned(),
+        tone,
+        running,
+        detached,
+        exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
+        elapsed_ms,
+        waiting_on: wait_blocked && running,
+        can_stop: !detached && can_stop_job(job),
+        output: job.text.clone(),
+        output_preview: output_preview(&job.text),
+        extra,
     }
 }
 
@@ -616,39 +630,26 @@ pub fn project_session_activity(
         let mut details = RunDetails::from_job(job);
         let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
         let pending = running && details.as_ref().and_then(|d| d.pending) == Some(true);
-        let (status_label, tone) = status_presentation(job, running, pending);
-        let (title, full_title) = titles(agent_title(job, details.as_ref()));
+        let title = agent_title(job, details.as_ref());
         let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS))
             .or_else(|| elapsed(job, running, now_ms));
         let id = attr_of(job, attr::ID);
-        let mut item = AgentItem {
-            node_id: job.id.0,
+        let agent = AgentInfo {
             can_open: id.is_some(),
             id: id.map(str::to_owned),
             can_open_session: child_id.is_some(),
             child_session_id: child_id.map(str::to_owned),
             harness: attr_of(job, attr::HARNESS).map(str::to_owned),
             presence,
-            title,
-            full_title,
-            status_label: status_label.to_owned(),
-            tone,
-            running,
             pending,
             waiting_for_input,
-            waiting_on: wait_blocked && running,
             delegated_access: attr_of(job, attr::DELEGATED_ACCESS).map(str::to_owned),
-            detached,
-            exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
-            elapsed_ms,
-            output: job.text.clone(),
-            output_preview: output_preview(&job.text),
             has_transcript: transcript_ref(job).is_some(),
             can_detach: open_local && !detached,
-            can_stop: !detached && can_stop_job(job),
             summary: None,
             details: None,
         };
+        let mut item = job_item(job, title, running, pending, elapsed_ms, wait_blocked, agent);
         let tool = linked_call(dom, job).and_then(|call| attr_of(call, attr::TOOL));
         let parent = id.filter(|_| omp || details.is_some()).and_then(|id| {
             let (parent, _) = id.rsplit_once('.')?;
@@ -660,30 +661,11 @@ pub fn project_session_activity(
         item
     }).collect();
 
-    let jobs = shells.into_iter()
-        .map(|job| {
-            let detached = job_detached(job);
-            let running = !detached && job_status(job) == JobStatus::Running;
-            let (status_label, tone) = status_presentation(job, running, false);
-            let (title, full_title) = titles(job_label(job));
-            BackgroundJobItem {
-                node_id: job.id.0,
-                title,
-                full_title,
-                status_label: status_label.to_owned(),
-                tone,
-                running,
-                exit_code: job.int_attr(attr::EXIT_CODE).filter(|&c| c != 0 && !running),
-                elapsed_ms: elapsed(job, running, now_ms),
-                detached,
-                waiting_on: wait_blocked && running,
-                can_stop: !detached && can_stop_job(job),
-                output: job.text.clone(),
-                output_preview: output_preview(&job.text),
-                full_output: linked_call(dom, job).and_then(|call| full_output_ref(dom, call)),
-            }
-        })
-        .collect();
+    let jobs = shells.into_iter().map(|job| {
+        let running = !job_detached(job) && job_status(job) == JobStatus::Running;
+        let full_output = linked_call(dom, job).and_then(|call| full_output_ref(dom, call));
+        job_item(job, job_label(job), running, false, elapsed(job, running, now_ms), wait_blocked, ShellInfo { full_output })
+    }).collect();
 
     SessionActivitySnapshot {
         session_id: session_id.to_owned(),

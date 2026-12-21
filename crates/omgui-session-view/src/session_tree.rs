@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,7 +19,7 @@ pub struct TreeSessionInfo {
     pub title: String,
     pub harness: Option<String>,
     pub delegated: bool,
-    pub turns: Vec<TreeTurn>,
+    pub turns: Arc<[TreeTurn]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,16 +101,14 @@ pub fn project_session_tree(
         }
     }
     let mut parent = vec![None; n];
-    let mut rooted = vec![false; n];
     while let Some(i) = pending.pop() {
-        rooted[i] = true;
         for &child in &children[i] {
             parent[child] = Some(i);
             pending.push(child);
         }
     }
-    for (i, list) in children.iter_mut().enumerate() {
-        if !rooted[i] { list.clear(); }
+    for list in &mut children {
+        list.retain(|&child| parent[child].is_some());
         list.sort_by_key(|&c| (!sessions[c].delegated, sessions[c].forked_at.unwrap_or(0), &sessions[c].id));
     }
     let current = by_id.get(current_id).copied();

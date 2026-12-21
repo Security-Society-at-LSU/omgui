@@ -51,7 +51,7 @@ pub struct SessionRow {
 pub struct CatalogEntry {
     pub lineage: Option<SessionLineage>,
     pub row: Option<Option<SessionRow>>,
-    pub turns: Option<Vec<TreeTurn>>,
+    pub turns: Option<Arc<[TreeTurn]>>,
     title: TitleSource,
     metadata: Option<Metadata>,
 }

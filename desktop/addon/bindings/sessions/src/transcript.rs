@@ -728,20 +728,16 @@ fn project_job(job: &Node) -> Value {
 }
 
 fn project_notice(node: &Node) -> Option<Value> {
-    if node.str_attr(attr::TYPE) == Some("error")
-        && matches!(node.str_attr(attr::HARNESS), Some("codex" | "claude-code" | "acp" | "opencode" | "omp2"))
-    {
-        let detail = node.text.trim();
-        return (!detail.is_empty()).then(|| row(node, "system", format!("Session error: {detail}")));
-    }
-    if node.str_attr(attr::HARNESS) != Some("omp") { return None }
-    let field = match node.str_attr(attr::TYPE)? {
-        "prompt_error" | "notice" => "message",
+    let (kind, raw) = omgui_session_view::activity_timeline::session_notice(node, true)?;
+    let field = match kind {
+        "error" => {
+            let detail = raw.trim();
+            return (!detail.is_empty()).then(|| row(node, "system", format!("Session error: {detail}")));
+        }
         "command_output" => "text",
         "open_url" => "url",
-        _ => return None,
+        _ => "message",
     };
-    let raw = if node.text.is_empty() { node.str_attr(attr::RAW)? } else { &node.text };
     let data: Value = serde_json::from_str(raw).ok()?;
     let text = data.get(field)?.as_str()?.trim();
     (!text.is_empty()).then(|| row(node, "system", text))

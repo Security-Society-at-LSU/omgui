@@ -218,7 +218,7 @@ impl Application {
                 title: row.map(|r| r.title.clone()).unwrap_or_default(),
                 harness: row.and_then(|r| r.harness.clone()),
                 delegated: row.is_some_and(|r| r.delegated),
-                turns: if needs_turns { entry.turns.clone().unwrap_or_default() } else { Vec::new() },
+                turns: entry.turns.clone().unwrap_or_default(),
             });
         }
         drop(catalog);
