@@ -151,6 +151,10 @@ impl Connection {
         next_stream(&mut inbound, self.closed_watch()).await
     }
 
+    pub async fn serve(&self, cancelled: &'static str, work: impl Future<Output = Result<()>>) -> Result<()> {
+        while_connected(self.closed_watch(), work).await.ok_or_else(|| omgui_util_api::error::err(Errc::Cancelled, cancelled))?
+    }
+
     pub fn close(&self, code: u32, reason: &'static str) {
         self.done.send_replace(true);
         spawn_best_effort(close_conn(self.netd.clone(), self.conn_id, code, reason));

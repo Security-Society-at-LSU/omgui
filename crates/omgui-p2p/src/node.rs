@@ -125,7 +125,7 @@ pub(crate) struct Inner {
     key: NodeId,
     pub(crate) peers: Mutex<PeerDirectory>,
     pub(crate) grants: GrantService,
-    pub(crate) protocols: ProtocolState,
+    pub(crate) protocols: Arc<ProtocolState>,
     pub(crate) sessions: Sessions,
     remote: Mutex<HashMap<NodeId, Vec<RemoteSession>>>,
     net: Mutex<Option<Arc<Net>>>,
@@ -174,11 +174,10 @@ impl Node {
         let tailscale = system_tailscale(config.tailscale.mode);
         let mdns = Availability::Off(if config.mdns { "starts with the endpoint" } else { "turned off" }.into());
         let status = NodeStatus { key, name: config.name.clone(), app_version: config.app_version.clone(), key_source, endpoint: Endpoint::Stopped, mdns, tailscale, builtin_tailscale: BuiltinTailscaleState::Stopped };
-        let protocols = ProtocolState::new(&config.limits);
         Ok(Self(Arc::new(Inner {
             peers: Mutex::new(PeerDirectory::open(&config.data_dir.join("peers.sqlite"))?),
             grants: GrantService::with_limits(grants, config.renew_margin_ms, clock, config.limits.max_inactive_grant_peers),
-            protocols,
+            protocols: Arc::new(ProtocolState::new(config.limits.clone())),
             sessions: Sessions::new(library),
             remote: Mutex::default(),
             tailscale: tokio::sync::Mutex::new(config.tailscale.clone()),

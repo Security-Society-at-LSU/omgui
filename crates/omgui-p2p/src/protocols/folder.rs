@@ -1,4 +1,4 @@
-use super::{PeerQuota, QuotaReservation, ResourceLimits};
+use super::{ProtocolState, QuotaReservation};
 use crate::auth::{GrantAccess, GrantService};
 use crate::node::Node;
 use crate::transport::{Connection, SendHalf, Stream};
@@ -28,12 +28,12 @@ pub struct SharedFolder {
     pub can_write: bool,
 }
 
-omgui_util_api::str_enum! { Op { List => "list", Read => "read", Write => "write" } }
+omgui_util_api::str_enum! { pub(super) Op { List => "list", Read => "read", Write => "write" } }
 
 type Closed = watch::Receiver<bool>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     ListRelease,
     ReadRelease(usize),
     WriteCommit,
@@ -41,26 +41,7 @@ enum Stage {
     Blocking(Op),
 }
 
-#[cfg_attr(test, derive(Clone))]
-pub(super) struct State {
-    limits: ResourceLimits,
-    transfer_memory: Arc<PeerQuota>,
-    blocking_jobs: Arc<PeerQuota>,
-    #[cfg(test)]
-    on_stage: Option<Arc<super::tests::Barrier<Stage>>>,
-}
-
-impl State {
-    pub(super) fn new(limits: ResourceLimits) -> Self {
-        Self {
-            transfer_memory: PeerQuota::new(limits.max_transfer_bytes_per_peer, limits.max_transfer_bytes_global, "transfer memory"),
-            blocking_jobs: PeerQuota::new(limits.max_blocking_jobs_per_peer, limits.max_blocking_jobs_global, "blocking work"),
-            limits,
-            #[cfg(test)]
-            on_stage: None,
-        }
-    }
-
+impl ProtocolState {
     async fn hit(&self, _stage: Stage) {
         #[cfg(test)]
         if let Some((release, _)) = self.on_stage.as_ref().and_then(|gate| gate.enter(_stage)) {
@@ -86,7 +67,7 @@ struct FolderOperation {
     peer: NodeId,
     closed: Closed,
     dropped: AtomicBool,
-    state: Arc<State>,
+    state: Arc<ProtocolState>,
     access: Arc<GrantAccess>,
     grants: Vec<VerifiedGrant>,
     op: Option<Op>,
@@ -132,10 +113,10 @@ async fn run_cancellable<T>(closed: &Closed, fut: impl Future<Output = Result<T>
 }
 
 pub(crate) async fn serve(node: &Node, conn: &Connection, stream: &mut Stream) -> Result<()> {
-    serve_inner(&node.0.grants, conn.peer, stream, conn.closed_watch(), node.0.protocols.folder.clone()).await
+    serve_inner(&node.0.grants, conn.peer, stream, conn.closed_watch(), node.0.protocols.clone()).await
 }
 
-async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, closed: Closed, state: Arc<State>) -> Result<()> {
+async fn serve_inner(grants: &GrantService, peer: NodeId, stream: &mut Stream, closed: Closed, state: Arc<ProtocolState>) -> Result<()> {
     let handshake_limit = state.limits.handshake_idle_timeout;
     let request = run_cancellable(&closed, wire::recv_idle::<FolderRequest>(&mut stream.recv, handshake_limit))
         .await?
@@ -410,8 +391,11 @@ async fn send_upload(stream: &mut Stream, upload: &[u8], io_limit: std::time::Du
         return wire::expect_idle(&mut stream.recv, io_limit).await;
     }
     let send = async {
+        let mut request = FolderRequest { data: Vec::with_capacity(upload.len().min(CHUNK)), ..FolderRequest::default() };
         for chunk in upload.chunks(CHUNK) {
-            wire::send_idle(&mut stream.send, &FolderRequest { data: chunk.to_vec(), ..FolderRequest::default() }, io_limit).await?;
+            request.data.clear();
+            request.data.extend_from_slice(chunk);
+            wire::send_idle(&mut stream.send, &request, io_limit).await?;
         }
         Ok::<(), Error>(())
     };

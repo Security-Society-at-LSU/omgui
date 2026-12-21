@@ -10,7 +10,7 @@ use crate::transport::{Connection, SendHalf, Stream};
 use crate::wire::{self, Envelope};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -112,17 +112,17 @@ impl QuotaReservation {
             return Ok(());
         }
         let quota = &self.quota;
-        let mut state = quota.state.locked();
-        let peer_used = state.per_peer.get(&self.peer).copied().unwrap_or(0);
-        let busy = |scope| omgui_util_api::error::err(Errc::Busy, format!("server busy; {scope} {} limit reached", quota.resource));
-        if peer_used.checked_add(additional).is_none_or(|next| next > quota.per_peer_limit) {
-            return Err(busy("peer"));
-        }
-        if state.global_used.checked_add(additional).is_none_or(|next| next > quota.global_limit) {
-            return Err(busy("global"));
-        }
-        state.global_used += additional;
-        *state.per_peer.entry(self.peer).or_default() += additional;
+        let QuotaState { global_used, per_peer } = &mut *quota.state.locked();
+        let entry = per_peer.entry(self.peer);
+        let used = match &entry {
+            Entry::Occupied(peer) => *peer.get(),
+            Entry::Vacant(_) => 0,
+        };
+        let next = |used: usize, limit, scope| used.checked_add(additional).filter(|&n| n <= limit)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Busy, format!("server busy; {scope} {} limit reached", quota.resource)));
+        let peer_total = next(used, quota.per_peer_limit, "peer")?;
+        *global_used = next(*global_used, quota.global_limit, "global")?;
+        entry.insert_entry(peer_total);
         self.amount += additional;
         Ok(())
     }
@@ -135,29 +135,39 @@ impl Drop for QuotaReservation {
         }
         let mut state = self.quota.state.locked();
         state.global_used = state.global_used.saturating_sub(self.amount);
-        if let Some(used) = state.per_peer.get_mut(&self.peer) {
-            *used = used.saturating_sub(self.amount);
-            if *used == 0 {
-                state.per_peer.remove(&self.peer);
+        if let Entry::Occupied(mut peer) = state.per_peer.entry(self.peer) {
+            if *peer.get() <= self.amount {
+                peer.remove();
+            } else {
+                *peer.get_mut() -= self.amount;
             }
         }
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct ProtocolState {
+    limits: ResourceLimits,
     pub streams: Arc<PeerQuota>,
-    folder: Arc<folder::State>,
+    transfer_memory: Arc<PeerQuota>,
+    blocking_jobs: Arc<PeerQuota>,
     #[cfg(test)]
-    drive: std::sync::OnceLock<tests::Barrier<()>>,
+    drive: std::sync::OnceLock<Arc<tests::Barrier<()>>>,
+    #[cfg(test)]
+    on_stage: Option<Arc<tests::Barrier<folder::Stage>>>,
 }
 
 impl ProtocolState {
-    pub fn new(limits: &ResourceLimits) -> Self {
+    pub fn new(limits: ResourceLimits) -> Self {
         Self {
             streams: PeerQuota::new(limits.max_streams_per_peer, limits.max_streams_global, "stream"),
-            folder: Arc::new(folder::State::new(limits.clone())),
+            transfer_memory: PeerQuota::new(limits.max_transfer_bytes_per_peer, limits.max_transfer_bytes_global, "transfer memory"),
+            blocking_jobs: PeerQuota::new(limits.max_blocking_jobs_per_peer, limits.max_blocking_jobs_global, "blocking work"),
+            limits,
             #[cfg(test)]
             drive: Default::default(),
+            #[cfg(test)]
+            on_stage: None,
         }
     }
 }
@@ -236,23 +246,12 @@ impl Protocol {
                 if conn.alpn.as_slice() != wire::CONTROL {
                     node.peer_connected(peer);
                 }
-                let serve = async {
-                    match &protocol {
-                        Self::Control => control::serve(&node, &conn, &mut stream).await,
-                        Self::Session => session::serve(&node, peer, stream).await,
-                        Self::Folder => folder::serve(&node, &conn, &mut stream).await,
-                        Self::Added(added) => extra::serve(&node, peer, stream, added).await,
-                    }
+                let result = match &protocol {
+                    Self::Control => conn.serve("control stream closed", control::serve(&node, &conn, &mut stream)).await,
+                    Self::Session => conn.serve("session stream closed", session::serve(&node, peer, stream)).await,
+                    Self::Folder => conn.serve("folder request cancelled", folder::serve(&node, &conn, &mut stream)).await,
+                    Self::Added(added) => conn.serve("protocol stream closed", extra::serve(&node, peer, stream, added)).await,
                 };
-                let result = crate::transport::while_connected(conn.closed_watch(), serve).await.unwrap_or_else(|| {
-                    let message = match protocol {
-                        Self::Control => "control stream closed",
-                        Self::Session => "session stream closed",
-                        Self::Folder => "folder request cancelled",
-                        Self::Added(_) => "protocol stream closed",
-                    };
-                    Err(omgui_util_api::error::err(Errc::Cancelled, message))
-                });
                 if let Err(error) = result {
                     tracing::debug!(%peer, %error, "peer stream ended");
                 }
@@ -337,6 +336,10 @@ mod tests {
             assert!(err.message.contains("peer"), "{peer}: {err:?}");
             reservations
         });
+        let third = NodeIdentity::generate().unwrap().public_key();
+        let denied = quota.try_reserve(third, 1).err().unwrap();
+        assert_eq!(denied.code, Errc::Busy);
+        assert!(denied.message.contains("global"));
         assert_eq!(quota.used(), (4, 2));
 
         drop(held);

@@ -214,7 +214,7 @@ async fn cancelled_remote_view_call_reclaims_stream_quota() {
 
     let visible_msg = view.writer().with_dom(first_message);
     let (gate, entered_rx, release_tx, _) = crate::protocols::tests::Barrier::at(());
-    assert!(owner.node.0.protocols.drive.set(gate).is_ok());
+    assert!(owner.node.0.protocols.drive.set(Arc::new(gate)).is_ok());
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut drive_fut = Box::pin(view.drive(Draft::append(visible_msg, " cancelled")));
         tokio::select! {

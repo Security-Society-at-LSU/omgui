@@ -1,6 +1,6 @@
 use super::*;
 use omgui_trust::{GrantSpec, GrantStore, Narrowing, NodeIdentity};
-use crate::protocols::tests::Barrier;
+use crate::protocols::{PeerQuota, tests::Barrier};
 use tokio::sync::oneshot::{Receiver, Sender};
 use std::time::Duration;
 
