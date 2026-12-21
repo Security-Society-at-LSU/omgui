@@ -1,6 +1,5 @@
 import type {HistoryState, SessionSections, SessionGroups} from './api';
-import type { SessionRow } from '../../../app/shared/api';
-
+import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../shared/api';
 
 export function showSession(row: SessionRow, pins: ReadonlySet<string> | null, showDelegated: boolean) {
@@ -65,21 +64,20 @@ export function createSessionHistoryLoader(
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   function publishRows(current: SessionRow[]) {
-    publish(failure === undefined ? {status: 'ready', rows: current} : {status: 'error', detail: failure, rows: current});
+    rows = current;
+    publish(failure === undefined ? {status: 'ready', rows} : {status: 'error', detail: failure, rows});
   }
 
   function markSeen(id: string | null) {
     selection = id;
     if (id === null || !rows?.some(row => row.id === id && row.done)) return;
-    rows = rows.map(row => row.id === id ? {...row, done: false} : row);
-    publishRows(rows);
+    publishRows(rows.map(row => row.id === id ? {...row, done: false} : row));
   }
 
   function remove(id: string) {
     generation++;
     if (!rows?.some(row => row.id === id)) return;
-    rows = rows.filter(row => row.id !== id);
-    publishRows(rows);
+    publishRows(rows.filter(row => row.id !== id));
   }
 
   function refresh({background = false} = {}) {
@@ -124,9 +122,8 @@ export function createSessionHistoryLoader(
           if (!merged && rows.length === next.length && failure === undefined) continue;
           next = merged ?? (rows.length === next.length ? rows : rows.slice(0, next.length));
         }
-        rows = next;
         failure = undefined;
-        publishRows(rows);
+        publishRows(next);
       } catch (error) {
         if (request !== generation) continue;
         const detail = error instanceof Error ? error.message : '';

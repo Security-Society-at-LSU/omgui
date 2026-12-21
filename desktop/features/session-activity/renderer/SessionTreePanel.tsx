@@ -40,6 +40,7 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
     );
   }
 
+  const busy = busyRowId !== undefined;
   const rows = current.snapshot ? visibleTreeRows(current.snapshot.rows, collapsedIds) : [];
 
   return (
@@ -53,15 +54,9 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
       </HStack>
 
       {(current.error || actionError) && (
-        <Text type="supporting" role="alert" className="activity-error">
-          {actionError ?? current.error}
-        </Text>
+        <Text type="supporting" role="alert" className="activity-error">{actionError ?? current.error}</Text>
       )}
-      {statusMessage && (
-        <Text type="supporting" color="secondary" role="status">
-          {statusMessage}
-        </Text>
-      )}
+      {statusMessage && <Text type="supporting" color="secondary" role="status">{statusMessage}</Text>}
 
       {!current.snapshot && !current.error ? (
         <Spinner label="Loading session tree…" />
@@ -70,26 +65,19 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
       ) : (
         <VStack gap={1} className="tree-list">
           {rows.map(row => {
-            const style = {'--tree-depth': row.depth} as CSSProperties;
-            const collapsed = row.kind === 'session' && collapsedIds.has(row.sessionId);
-            const busy = busyRowId !== undefined;
-
+            const session = row.kind === 'session';
+            const forkPoint = row.kind === 'forkPoint';
+            const collapsed = session && collapsedIds.has(row.sessionId);
             return (
-              <section
-                key={row.rowId}
-                className="tree-row"
-                style={style}
-                data-kind={row.kind}
+              <section key={row.rowId} className="tree-row" data-kind={row.kind}
+                style={{'--tree-depth': row.depth} as CSSProperties}
                 data-current={row.isCurrent ? 'true' : undefined}
                 data-on-path={row.onPath ? 'true' : undefined}
               >
                 <StackItem size="fill">
                   <HStack gap={2} vAlign="center">
-                    {row.kind === 'session' && row.hasChildren && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        isIconOnly
+                    {session && row.hasChildren && (
+                      <Button size="sm" variant="ghost" isIconOnly
                         icon={<Icon icon={collapsed ? 'chevronRight' : 'chevronDown'} size="sm" />}
                         label={collapsed ? `Expand ${row.label}` : `Collapse ${row.label}`}
                         aria-expanded={!collapsed}
@@ -97,54 +85,27 @@ function SessionTreeContent({sessionId, shown, onSelectSession, onForked, onRewo
                       />
                     )}
                     <StackItem size="fill">
-                      <Text
-                        type={row.kind === 'forkPoint' ? 'supporting' : 'inherit'}
-                        color={row.kind === 'forkPoint' ? 'secondary' : 'inherit'}
-                        className="tree-row-label"
-                        maxLines={2}
-                      >
+                      <Text className="tree-row-label" maxLines={2}
+                        type={forkPoint ? 'supporting' : 'inherit'} color={forkPoint ? 'secondary' : 'inherit'}>
                         {row.label}
                       </Text>
                     </StackItem>
-                    {row.kind === 'session' && row.harness && (
-                      <Text type="supporting" color="secondary">
-                        {row.harness}
-                      </Text>
-                    )}
-                    {row.kind === 'session' && row.delegated && (
-                      <Text type="supporting" color="secondary">
-                        agent
-                      </Text>
-                    )}
+                    {session && row.harness && <Text type="supporting" color="secondary">{row.harness}</Text>}
+                    {session && row.delegated && <Text type="supporting" color="secondary">agent</Text>}
                   </HStack>
                 </StackItem>
 
                 <HStack gap={1} vAlign="center">
-                  {row.kind === 'session' && !row.isCurrent && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      label="Open"
-                      isDisabled={busy}
-                      onClick={() => onSelectSession(row.sessionId)}
-                    />
+                  {session && !row.isCurrent && (
+                    <Button size="sm" variant="secondary" label="Open" isDisabled={busy}
+                      onClick={() => onSelectSession(row.sessionId)} />
                   )}
                   {row.kind === 'turn' && row.turnNodeId !== undefined && (
                     <>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label={busyRowId === row.rowId ? 'Working…' : 'Fork'}
-                        isDisabled={busy}
-                        onClick={() => void forkAt(row)}
-                      />
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label="Rewind"
-                        isDisabled={busy}
-                        onClick={() => setConfirmRewind(row)}
-                      />
+                      <Button size="sm" variant="ghost" label={busyRowId === row.rowId ? 'Working…' : 'Fork'}
+                        isDisabled={busy} onClick={() => void forkAt(row)} />
+                      <Button size="sm" variant="ghost" label="Rewind" isDisabled={busy}
+                        onClick={() => setConfirmRewind(row)} />
                     </>
                   )}
                 </HStack>
@@ -169,35 +130,22 @@ export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTre
   const [statusMessage, setStatusMessage] = useState<string>();
   const [actionError, setActionError] = useState<string>();
 
-  const forkAt = async (row: TurnTarget) => {
+  async function run(row: TurnTarget, action: 'fork' | 'rewind') {
     if (!sessionId || row.turnNodeId === undefined) return;
     setActionError(undefined);
     setStatusMessage(undefined);
     setBusyRowId(row.rowId);
     try {
-      const forkedId = await client().sessionTreeFork(sessionId, row.turnNodeId);
-      if (canNavigate.current) onForked(forkedId);
-      refresh();
-    } catch (cause) {
-      setActionError(errorMessage(cause));
-    } finally {
-      setBusyRowId(undefined);
-    }
-  };
-
-  const rewindTo = async (row: TurnTarget) => {
-    if (!sessionId || row.turnNodeId === undefined) return;
-    setActionError(undefined);
-    setStatusMessage(undefined);
-    setBusyRowId(row.rowId);
-    try {
-      const result = await client().sessionTreeRewind(sessionId, row.turnNodeId);
-      setConfirmRewind(undefined);
-      if (canNavigate.current) onRewound(sessionId, result);
-      if (result.status === 'recovery') {
-        setStatusMessage(result.message ?? 'Rewind fell back to a new draft; original session preserved.');
+      if (action === 'fork') {
+        const forkedId = await client().sessionTreeFork(sessionId, row.turnNodeId);
+        if (canNavigate.current) onForked(forkedId);
       } else {
-        setStatusMessage(result.message ?? 'Rewound session to selected turn.');
+        const result = await client().sessionTreeRewind(sessionId, row.turnNodeId);
+        setConfirmRewind(undefined);
+        if (canNavigate.current) onRewound(sessionId, result);
+        setStatusMessage(result.message ?? (result.status === 'recovery'
+          ? 'Rewind fell back to a new draft; original session preserved.'
+          : 'Rewound session to selected turn.'));
       }
       refresh();
     } catch (cause) {
@@ -205,39 +153,26 @@ export function useTurnActions({sessionId, onForked, onRewound}: Pick<SessionTre
     } finally {
       setBusyRowId(undefined);
     }
-  };
+  }
+
+  const forkAt = (row: TurnTarget) => run(row, 'fork');
+  const busy = Boolean(busyRowId);
+  function onOpenChange(open: boolean) {
+    if (!open && !busy) setConfirmRewind(undefined);
+  }
 
   const dialog = confirmRewind && (
-    <Dialog
-      isOpen
-      aria-label="Rewind session"
-      purpose="info"
-      width="min(90vw, 27rem)"
-      onOpenChange={open => { if (!open && !busyRowId) setConfirmRewind(undefined); }}
-    >
-      <DialogHeader
-        title="Rewind session"
-        onOpenChange={open => { if (!open && !busyRowId) setConfirmRewind(undefined); }}
-      />
+    <Dialog isOpen aria-label="Rewind session" purpose="info" width="min(90vw, 27rem)" onOpenChange={onOpenChange}>
+      <DialogHeader title="Rewind session" onOpenChange={onOpenChange} />
       <VStack gap={3}>
         <Text>
           Rewind to turn “{confirmRewind.label}”? Turns after this point will be discarded and that prompt restored to your composer.
         </Text>
         <HStack gap={2} hAlign="end">
-          <Button
-            size="sm"
-            variant="secondary"
-            label="Cancel"
-            isDisabled={Boolean(busyRowId)}
-            onClick={() => setConfirmRewind(undefined)}
-          />
-          <Button
-            size="sm"
-            variant="destructive"
-            label={busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind'}
-            isDisabled={Boolean(busyRowId)}
-            onClick={() => void rewindTo(confirmRewind)}
-          />
+          <Button size="sm" variant="secondary" label="Cancel" isDisabled={busy}
+            onClick={() => setConfirmRewind(undefined)} />
+          <Button size="sm" variant="destructive" label={busyRowId === confirmRewind.rowId ? 'Rewinding…' : 'Rewind'}
+            isDisabled={busy} onClick={() => void run(confirmRewind, 'rewind')} />
         </HStack>
       </VStack>
     </Dialog>

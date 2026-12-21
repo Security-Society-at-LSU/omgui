@@ -13,36 +13,32 @@ const noProject = '\0';
 const actionNames = {rename: 'Rename session', move: 'Move to project', delete: 'Delete session'};
 
 export function SessionActionDialog({action: {kind, row}, onClose, onChanged}: SessionActionDialogProps) {
-  const session = sessionTitle(row);
+  const heading = actionNames[kind];
   const currentProject = row.project?.trim() || noProject;
   const [title, setTitle] = useState(row.title);
   const [project, setProject] = useState(currentProject);
-  const [projects, setProjects] = useState<string[]>();
-  const [loadError, setLoadError] = useState(false);
-  const [attempt, setAttempt] = useState(0);
+  const [projects, setProjects] = useState<string[] | null>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
 
   useEffect(() => {
-    if (kind !== 'move') return;
+    if (kind !== 'move' || projects !== undefined) return;
     let active = true;
-    void client().listNoteProjects().then(found => {
-      if (active) setProjects(found);
-    }, () => {
-      if (active) setLoadError(true);
+    void client().listNoteProjects().catch(() => null).then(result => {
+      if (active) setProjects(result);
     });
     return () => { active = false; };
-  }, [attempt, kind]);
+  }, [projects, kind]);
 
   const options = [{label: 'No project', value: noProject}, ...(projects ?? []).map(name => ({label: name, value: name}))];
   if (currentProject !== noProject && !projects?.includes(currentProject)) {
     options.push({label: currentProject, value: currentProject});
   }
-  const canSubmit = !pending && (kind === 'rename' ? !!title.trim() && title.trim() !== row.title.trim()
-    : kind === 'move' ? project !== currentProject : true);
+  const trimmed = title.trim();
+  const valid = kind === 'rename' ? !!trimmed && trimmed !== row.title.trim() : kind !== 'move' || project !== currentProject;
 
   async function submit() {
-    if (!canSubmit) return;
+    if (pending || !valid) return;
     setPending(true);
     setError(undefined);
     try {
@@ -58,26 +54,26 @@ export function SessionActionDialog({action: {kind, row}, onClose, onChanged}: S
     onClose();
   }
 
-  return <Dialog aria-label={actionNames[kind]} isOpen width="min(90vw, 27rem)" purpose={kind === 'delete' ? 'info' : 'form'}
+  return <Dialog aria-label={heading} isOpen width="min(90vw, 27rem)" purpose={kind === 'delete' ? 'info' : 'form'}
     onOpenChange={open => { if (!open && !pending) onClose(); }}>
     <VStack gap={3}>
-      <DialogHeader title={actionNames[kind]} />
+      <DialogHeader title={heading} />
       {kind === 'rename' && <TextInput label="Session name" value={title} onChange={setTitle}
         isReadOnly={pending} hasAutoFocus onEnter={() => void submit()} />}
       {kind === 'move' && <>
         <Selector label="Destination project" value={project} options={options} onChange={value => setProject(value ?? noProject)}
-          isDisabled={pending} isLoading={!projects && !loadError} hasSearch={options.length > 8} />
-        {loadError && <HStack gap={2} vAlign="center" wrap="wrap">
+          isDisabled={pending} isLoading={projects === undefined} hasSearch={options.length > 8} />
+        {projects === null && <HStack gap={2} vAlign="center" wrap="wrap">
           <Text type="supporting" role="alert">Could not load projects.</Text>
-          <Button label="Retry" size="sm" onClick={() => { setLoadError(false); setAttempt(n => n + 1); }} />
+          <Button label="Retry" size="sm" onClick={() => setProjects(undefined)} />
         </HStack>}
       </>}
-      {kind === 'delete' && <Text as="p">Delete “{session}” and its local transcript? This cannot be undone.</Text>}
+      {kind === 'delete' && <Text as="p">Delete “{sessionTitle(row)}” and its local transcript? This cannot be undone.</Text>}
       {error && <Text type="supporting" role="alert">{error}</Text>}
       <HStack gap={2} hAlign="end">
         <Button label="Cancel" variant="ghost" isDisabled={pending} onClick={onClose} />
-        <Button label={kind === 'move' ? 'Move session' : actionNames[kind]} isLoading={pending}
-          isDisabled={!canSubmit && !pending} variant={kind === 'delete' ? 'destructive' : 'primary'} onClick={() => void submit()} />
+        <Button label={kind === 'move' ? 'Move session' : heading} isLoading={pending}
+          isDisabled={!valid && !pending} variant={kind === 'delete' ? 'destructive' : 'primary'} onClick={() => void submit()} />
       </HStack>
     </VStack>
   </Dialog>;

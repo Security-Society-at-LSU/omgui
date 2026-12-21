@@ -8,17 +8,11 @@ import {ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {SessionRow} from '../../../app/shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
-import type {SessionExportFormat} from '../shared/api';
-import {sessionTitle} from '../shared/api';
+import {sessionTitle, type SessionExportFormat} from '../shared/api';
 import type {HistoryState, SessionAction} from './api';
 import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
 import {SessionActionDialog} from './SessionActionDialog';
-import {
-  canExportNativeSession,
-  filterSessions,
-  formatSessionMeta,
-  resolveExportTarget,
-} from './sessionsScreenModel';
+import {canExportNativeSession, filterSessions, formatSessionMeta, resolveExportTarget} from './sessionsScreenModel';
 
 interface SessionsScreenProps {
   history: HistoryState;
@@ -35,38 +29,23 @@ interface SessionsScreenProps {
   onRefresh: () => void;
 }
 
-type TransferNotice = {
-  message: string;
-  error?: boolean;
-};
+type TransferNotice = {message: string; error?: boolean};
 
 export function transferFailure(operation: 'import' | 'export', error: unknown): TransferNotice {
   return {message: `Can't ${operation}: ${errorMessage(error)}`, error: true};
 }
 
 export function SessionsScreen({
-  history,
-  rows,
-  hasDelegated,
-  showDelegated,
-  onShowDelegated,
-  pins,
-  activeSessionId,
-  onSelectSession,
-  onNewSession,
-  onPinSession,
-  onSessionChanged,
-  onRefresh,
+  history, rows, hasDelegated, showDelegated, onShowDelegated, pins, activeSessionId,
+  onSelectSession, onNewSession, onPinSession, onSessionChanged, onRefresh,
 }: SessionsScreenProps) {
   const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions);
   const [action, setAction] = useState<SessionAction>();
   const [exportTargetId, setExportTargetId] = useState<string | null>(null);
   const [transfer, setTransfer] = useState<'import' | SessionExportFormat | null>(null);
   const [notice, setNotice] = useState<TransferNotice>();
-  const exportTarget = useMemo(
-    () => resolveExportTarget(rows, activeSessionId, exportTargetId),
-    [activeSessionId, exportTargetId, rows],
-  );
+  const exportTarget = useMemo(() => resolveExportTarget(rows, activeSessionId, exportTargetId),
+    [activeSessionId, exportTargetId, rows]);
   const transferBusy = transfer !== null;
 
   async function handleTransfer(target?: {id: string; format: SessionExportFormat}) {
@@ -92,6 +71,14 @@ export function SessionsScreen({
     }
   }
 
+  function exportButton(row: SessionRow, format: SessionExportFormat, placement: 'row' | 'card') {
+    const inCard = placement === 'card';
+    const label = format === 'native' ? 'Export native file…' : 'Export XML (debug)…';
+    return <Button label={inCard ? label : 'Export…'} size="sm" variant={inCard ? 'secondary' : 'ghost'}
+      isLoading={inCard && transfer === format} isDisabled={transferBusy || (format === 'native' && !canExportNativeSession(row))}
+      onClick={() => void handleTransfer({id: row.id, format})} />;
+  }
+
   return (
     <VStack as="section" aria-label="Sessions" className="standalone-sessions" gap={3}>
       <ListHeader title="Sessions" count={rows.length} onRefresh={onRefresh}>
@@ -115,17 +102,8 @@ export function SessionsScreen({
                 </Text>
               </StackItem>
               <HStack gap={2} wrap="wrap">
-                {(['native', 'xml'] as const).map(format => (
-                  <Button
-                    key={format}
-                    label={format === 'native' ? 'Export native file…' : 'Export XML (debug)…'}
-                    size="sm"
-                    variant="secondary"
-                    isLoading={transfer === format}
-                    isDisabled={transferBusy || (format === 'native' && !canExportNativeSession(exportTarget))}
-                    onClick={() => void handleTransfer({id: exportTarget.id, format})}
-                  />
-                ))}
+                {exportButton(exportTarget, 'native', 'card')}
+                {exportButton(exportTarget, 'xml', 'card')}
               </HStack>
             </HStack>
           ) : (
@@ -138,56 +116,32 @@ export function SessionsScreen({
       </Card>
 
       <VStack gap={2}>
-        <HistoryList keepRowsWhileLoading
-          title="Sessions"
-          placeholder="Search sessions by title, project, or harness…"
-          query={query}
-          setQuery={setQuery}
+        <HistoryList keepRowsWhileLoading title="Sessions" query={query} setQuery={setQuery}
+          placeholder="Search sessions by title, project, or harness…" onRetry={onRefresh}
           onEnter={() => { if (filtered[0]) onSelectSession(filtered[0].id); }}
           controls={hasDelegated && <CheckboxInput size="sm" label="Show delegated sessions"
             value={showDelegated} onChange={onShowDelegated} />}
           loading={history.status === 'loading' && (rows.length ? 'refreshing' : true)}
-          error={history.status === 'error' ? `Could not load sessions. ${history.detail}` : undefined}
-          onRetry={onRefresh}
-        >
+          error={history.status === 'error' ? `Could not load sessions. ${history.detail}` : undefined}>
           {filtered.map(row => {
             const isPinned = pins?.has(row.id);
             const isActive = row.id === activeSessionId;
-            return (
-              <ListItem
-                key={row.id}
-                isSelected={isActive}
-                label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
-                description={formatSessionMeta(row, now, !!isPinned)}
-                endContent={
-                  <HStack gap={1} align="center" wrap="wrap">
-                    <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
-                    <PinButton id={row.id} pinned={isPinned} onPin={onPinSession} />
-                    <Button label="Move…" size="sm" variant="ghost" onClick={() => setAction({kind: 'move', row})} />
-                    <Button label="Rename…" size="sm" variant="ghost" onClick={() => setAction({kind: 'rename', row})} />
-                    <Button
-                      label="Export…"
-                      size="sm"
-                      variant="ghost"
-                      isDisabled={transferBusy || !canExportNativeSession(row)}
-                      onClick={() => void handleTransfer({id: row.id, format: 'native'})}
-                    />
-                    <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', row})} />
-                  </HStack>
-                }
-              />
-            );
+            return <ListItem key={row.id} isSelected={isActive}
+              label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
+              description={formatSessionMeta(row, now, !!isPinned)}
+              endContent={<HStack gap={1} align="center" wrap="wrap">
+                <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
+                <PinButton id={row.id} pinned={isPinned} onPin={onPinSession} />
+                <Button label="Move…" size="sm" variant="ghost" onClick={() => setAction({kind: 'move', row})} />
+                <Button label="Rename…" size="sm" variant="ghost" onClick={() => setAction({kind: 'rename', row})} />
+                {exportButton(row, 'native', 'row')}
+                <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', row})} />
+              </HStack>} />;
           })}
         </HistoryList>
       </VStack>
 
-      {action && (
-        <SessionActionDialog
-          action={action}
-          onChanged={onSessionChanged}
-          onClose={() => setAction(undefined)}
-        />
-      )}
+      {action && <SessionActionDialog action={action} onChanged={onSessionChanged} onClose={() => setAction(undefined)} />}
     </VStack>
   );
 }
