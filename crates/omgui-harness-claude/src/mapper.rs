@@ -1378,29 +1378,27 @@ impl Mapper {
     }
 
     pub(super) fn shell_tasks(&self, force_final: bool) -> Vec<ShellPoll> {
-        self.shell_tasks.iter().map(|(task, shell)| ShellPoll { cursor: shell.cursor.clone(), task: task.clone(), node: shell.node, final_read: force_final || shell.ended }).collect()
+        self.shell_tasks.iter().map(|(task, shell)| ShellPoll { cursor: shell.cursor, task: task.clone(), node: shell.node, final_read: force_final || shell.ended }).collect()
     }
 
-    pub(super) fn shell_output(&mut self, poll: ShellPoll, text: Option<String>) -> Result<()> {
-        let Some(shell) = self.shell_tasks.get(&poll.task).filter(|s| poll.final_read && s.node == poll.node) else { return Ok(()) };
+    pub(super) fn shell_output(&mut self, poll: ShellPoll, chunk: Option<task_output::Chunk>) -> Result<()> {
+        let Some(shell) = self.shell_tasks.get_mut(&poll.task).filter(|s| s.node == poll.node) else { return Ok(()) };
         let writer = DomWriter::new(&*self.sink);
-        let mut text = text.unwrap_or_else(|| shell.text.clone());
-        if let Some(summary) = &shell.summary {
-            if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
-            text.push_str(summary);
+        if poll.final_read {
+            let mut text = chunk.map_or(Cow::Borrowed(shell.text.as_str()), |chunk| Cow::Owned(chunk.text));
+            if let Some(summary) = &shell.summary {
+                let text = text.to_mut();
+                if !text.is_empty() && !text.ends_with('\n') { text.push('\n'); }
+                text.push_str(summary);
+            }
+            let needs_newline = !text.is_empty() && !text.ends_with('\n');
+            if let Cow::Owned(text) = text && text != shell.text { writer.set_text(shell.node, text)?; }
+            if !shell.ended { writer.close(shell.node, JobStatus::Cancelled)?; }
+            self.shell_tasks.remove(&poll.task);
+            self.terminal_tasks.entry(poll.task).or_insert_with(|| TerminalTask::new(JobStatus::Cancelled)).needs_newline = needs_newline;
+            return Ok(());
         }
-        let needs_newline = !text.is_empty() && !text.ends_with('\n');
-        if text != shell.text { writer.set_text(shell.node, text)?; }
-        if !shell.ended { writer.close(shell.node, JobStatus::Cancelled)?; }
-        self.shell_tasks.remove(&poll.task);
-        self.terminal_tasks.entry(poll.task).or_insert_with(|| TerminalTask::new(JobStatus::Cancelled)).needs_newline = needs_newline;
-        Ok(())
-    }
-
-    pub(super) fn shell_live_output(&mut self, poll: ShellPoll, chunk: task_output::Chunk) -> Result<()> {
-        let Some(shell) = self.shell_tasks.get_mut(&poll.task) else { return Ok(()) };
-        if shell.ended || shell.node != poll.node || shell.cursor != poll.cursor { return Ok(()) }
-        let writer = DomWriter::new(&*self.sink);
+        let Some(chunk) = chunk.filter(|_| !shell.ended && shell.cursor == poll.cursor) else { return Ok(()) };
         if chunk.append && shell.text.len() + chunk.text.len() <= task_output::LIMIT {
             if !chunk.text.is_empty() {
                 writer.append(shell.node, &chunk.text)?;

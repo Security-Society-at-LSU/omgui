@@ -982,9 +982,10 @@ impl Inbound for Shared {
 async fn read_shell_tasks(shared: &Shared, final_read: bool) {
     let (session, tasks) = {
         let mapper = shared.mapper.locked();
-        (mapper.native_id().map(str::to_owned), mapper.shell_tasks(final_read))
+        let tasks = mapper.shell_tasks(final_read);
+        if tasks.is_empty() { return }
+        (mapper.native_id().map(str::to_owned), tasks)
     };
-    if tasks.is_empty() { return }
     let source = task_output::Root::discover(&shared.config).zip(session);
     let reads = tokio::task::spawn_blocking(move || {
         tasks.into_iter().map(|poll| {
@@ -1001,14 +1002,7 @@ async fn read_shell_tasks(shared: &Shared, final_read: bool) {
     if let Ok(reads) = reads {
         let mut mapper = shared.mapper.locked();
         for (poll, chunk) in reads {
-            let result = if poll.final_read {
-                mapper.shell_output(poll, chunk.map(|chunk| chunk.text))
-            } else if let Some(chunk) = chunk {
-                mapper.shell_live_output(poll, chunk)
-            } else {
-                continue;
-            };
-            if let Err(err) = result {
+            if let Err(err) = mapper.shell_output(poll, chunk) {
                 tracing::warn!(%err, "could not record Claude background output");
             }
         }

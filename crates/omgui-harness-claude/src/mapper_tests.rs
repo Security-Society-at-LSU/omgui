@@ -72,7 +72,7 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
     let poll_once = |mapper: &mut Mapper| {
         let poll = mapper.shell_tasks(false).pop().unwrap();
         let chunk = root.read("s", "job", false, poll.cursor.as_ref()).unwrap();
-        mapper.shell_live_output(poll, chunk).unwrap();
+        mapper.shell_output(poll, Some(chunk)).unwrap();
         assert!(mapper.shell_tasks["job"].text.len() <= limit);
     };
     poll_once(&mut mapper);
@@ -252,7 +252,8 @@ fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
         if !drain_first {
             mapper.handle(notification.clone()).unwrap();
         }
-        mapper.shell_output(poll, Some("last line".into())).unwrap();
+        let chunk = task_output::Chunk { cursor: Default::default(), append: false, text: "last line".into() };
+        mapper.shell_output(poll, Some(chunk)).unwrap();
         mapper.handle(notification.clone()).unwrap();
         mapper.handle(notification).unwrap();
         let dom = sink.dom();
