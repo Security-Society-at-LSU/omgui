@@ -153,11 +153,7 @@ impl State {
                 Value::Array(items.collect())
             }
             "workspace/workspaceFolders" => self.folders.clone(),
-            "workspace/applyEdit" => {
-                message["id"] = id;
-                self.apply_edit(message).await;
-                return;
-            }
+            "workspace/applyEdit" => return self.apply_edit(id, message).await,
             "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create"
             | "workspace/semanticTokens/refresh" | "workspace/inlayHint/refresh" | "workspace/codeLens/refresh"
             | "workspace/codeAction/refresh" | "workspace/inlineValue/refresh" | "workspace/foldingRange/refresh"

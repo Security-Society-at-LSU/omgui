@@ -1,6 +1,5 @@
 use super::{Launch, LspConnection, LspMuxStrategy, router::Router};
 use std::collections::BTreeMap;
-use tokio::sync::mpsc;
 
 mod identity;
 use futures::future::BoxFuture;
@@ -37,23 +36,7 @@ impl LspMuxStrategy for OmpLspMux {
     }
 }
 
-struct Connection {
-    router: Router,
-    _daemon: Daemon,
-}
-
-impl LspConnection for Connection {
-    fn healthy(&self) -> bool { self.router.healthy() }
-
-    fn serve(&self, init_id: Value, incoming: mpsc::Receiver<Value>, outgoing: mpsc::Sender<Value>) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.router.serve(init_id, incoming, outgoing))
-    }
-}
-
-struct Daemon {
-    control: Option<BufReader<Socket>>,
-    process: Option<Worker>,
-}
+struct Daemon(Option<(BufReader<Socket>, Worker)>);
 
 struct Worker {
     child: Box<dyn ChildWrapper>,
@@ -70,7 +53,7 @@ impl Drop for Worker {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let (Some(mut control), Some(mut worker)) = (self.control.take(), self.process.take()) else { return; };
+        let Some((mut control, mut worker)) = self.0.take() else { return };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = timeout(Duration::from_secs(5), async {
@@ -92,8 +75,8 @@ impl OmpLspMux {
     async fn connect(&self, launch: &Launch, file: Option<std::fs::File>) -> Result<Box<dyn LspConnection>> {
         let connect = async {
             let (stream, daemon) = self.attach(launch, file).await?;
-            let router = Router::start(stream, launch.root.clone(), launch.init.clone()).await?;
-            Ok(Box::new(Connection { router, _daemon: daemon }) as Box<dyn LspConnection>)
+            let router = Router::start(stream, launch.root.clone(), launch.init.clone(), daemon).await?;
+            Ok(Box::new(router) as Box<dyn LspConnection>)
         };
         timeout(Duration::from_secs(30), connect).await
             .map_err(|_| omgui_util_api::error::err(Errc::Timeout, "OMP LSP mux startup timed out"))?
@@ -138,7 +121,7 @@ impl OmpLspMux {
         let channel = reservation["token"].as_str().ok_or_else(protocol)?;
         params["spawnEnv"] = serde_json::to_value(&launch.env)?;
         let opened = call(&mut control, json!({"id":"open", "op":"open", "kind":"lsp", "scope":reservation["scope"], "key":key, "params":params})).await?;
-        let daemon = Daemon { control: Some(control), process: Some(worker) };
+        let daemon = Daemon(Some((control, worker)));
         let unit = opened["unit"]["id"].as_str().ok_or_else(protocol)?;
         call(&mut stream, json!({"id":"attach", "op":"attach", "unit":unit, "channel":channel})).await?;
         Ok((stream, daemon))

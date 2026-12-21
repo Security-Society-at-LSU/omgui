@@ -19,7 +19,7 @@ async fn one_initialize_and_drop_cancels_only_the_disconnected_peer() {
     let root = tempfile::tempdir().unwrap();
     let (client, server) = duplex(4096);
     let mut server = BufReader::new(server);
-    let start = Router::start(client, root.path().to_owned(), json!({"capabilities":{}}));
+    let start = Router::start(client, root.path().to_owned(), json!({"capabilities":{}}), ());
     let handshake = async {
         let init = read(&mut server).await;
         assert_eq!(init["method"], "initialize");
@@ -64,6 +64,13 @@ struct Client {
     _wait: oneshot::Receiver<Result<()>>,
 }
 
+async fn clients(root: PathBuf) -> (State, Client, Client) {
+    let mut state = State::new(root);
+    let a = Client::join(&mut state).await;
+    let b = Client::join(&mut state).await;
+    (state, a, b)
+}
+
 impl Client {
     async fn join(state: &mut State) -> Self {
         let (outgoing, mut output) = mpsc::channel(64);
@@ -81,9 +88,7 @@ impl Client {
 #[tokio::test]
 async fn colliding_progress_and_cancellation_are_private_and_late_results_are_ignored() {
     let dir = tempfile::tempdir().unwrap();
-    let mut state = State::new(dir.path().to_owned());
-    let mut a = Client::join(&mut state).await;
-    let mut b = Client::join(&mut state).await;
+    let (mut state, mut a, mut b) = clients(dir.path().to_owned()).await;
     for id in [a.id, b.id] {
         state.client(id, request("same", "workspace/symbol", json!({"query":"name", "partialResultToken":1}))).await;
     }
@@ -120,9 +125,7 @@ async fn shared_documents_preserve_versions_fence_unsaved_text_and_resume_on_dis
     let file = root.join("lib.rs");
     let uri = Url::from_file_path(&file).unwrap().to_string();
     std::fs::write(&file, "old").unwrap();
-    let mut state = State::new(root);
-    let mut a = Client::join(&mut state).await;
-    let mut b = Client::join(&mut state).await;
+    let (mut state, mut a, mut b) = clients(root).await;
     for (peer, version) in [(a.id, 7), (b.id, 19)] {
         state.client(peer, notification("textDocument/didOpen", json!({"textDocument":{
             "uri":uri, "languageId":"rust", "version":version, "text":"old"
@@ -175,9 +178,7 @@ async fn workspace_edits_remain_with_command_owner_and_cannot_escape_root() {
     std::fs::write(&file, "text").unwrap();
     let uri = Url::from_file_path(&file).unwrap().to_string();
     let outside = Url::from_file_path(base.join("other.rs")).unwrap().to_string();
-    let mut state = State::new(root.clone());
-    let mut a = Client::join(&mut state).await;
-    let mut b = Client::join(&mut state).await;
+    let (mut state, mut a, mut b) = clients(root.clone()).await;
     state.client(a.id, notification("textDocument/didOpen", json!({"textDocument":{
         "uri":uri, "version":30, "text":"text", "languageId":"rust"
     }}))).await;
@@ -220,9 +221,18 @@ async fn workspace_edits_remain_with_command_owner_and_cannot_escape_root() {
     state.client(a.id, success(second_edit["id"].clone(), json!({"applied":true}))).await;
     assert_eq!(state.upstream.remove(0), success(json!("another"), json!({"applied":true})));
     assert_eq!(a.recv()["id"], 2);
-    assert_eq!(state.upstream.pop().unwrap()["method"], "workspace/executeCommand");
+    let second = state.upstream.pop().unwrap();
+    assert_eq!(second["method"], "workspace/executeCommand");
+    state.server(request(99, "workspace/applyEdit", json!("bad"))).await.unwrap();
+    assert_eq!(state.upstream.pop().unwrap()["result"]["applied"], false);
     state.server(apply(&uri)).await.unwrap();
     assert_eq!(b.recv()["method"], "workspace/applyEdit");
+    state.client(a.id, request(3, "workspace/executeCommand", json!({"command":"next"}))).await;
+    state.server(success(second["id"].clone(), Value::Null)).await.unwrap();
+    assert!(state.upstream.is_empty());
+    state.detach(b.id).await;
+    assert_eq!(state.upstream.remove(0)["result"]["applied"], false);
+    assert_eq!(state.upstream.remove(0)["params"]["command"], "next");
 }
 
 #[tokio::test]
@@ -250,9 +260,7 @@ async fn replay_tracks_active_and_finished_progress_and_dynamic_registrations() 
 #[tokio::test]
 async fn client_shutdown_does_not_reset_shared_settings_or_interrupt_reload() {
     let dir = tempfile::tempdir().unwrap();
-    let mut state = State::new(dir.path().to_owned());
-    let mut a = Client::join(&mut state).await;
-    let mut b = Client::join(&mut state).await;
+    let (mut state, mut a, mut b) = clients(dir.path().to_owned()).await;
     let configure = notification("workspace/didChangeConfiguration", json!({"settings":{"rust-analyzer":{"cargo":{"allTargets":false}}}}));
     for peer in [a.id, b.id] { state.client(peer, configure.clone()).await; }
     assert_eq!(state.upstream.remove(0), configure);

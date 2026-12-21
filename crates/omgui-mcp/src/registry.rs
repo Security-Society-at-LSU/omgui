@@ -19,18 +19,6 @@ fn position(specs: &[ServerSpec], name: &str) -> Result<usize> {
     specs.iter().position(|other| other.name == name).ok_or_else(|| unknown(name))
 }
 
-fn free(specs: &[ServerSpec], name: &str) -> Result<()> {
-    if specs.iter().any(|other| other.name == name) { Err(taken(name)) } else { Ok(()) }
-}
-
-fn editable(specs: &[ServerSpec], name: &str, new: &str) -> Result<usize> {
-    let index = position(specs, name)?;
-    if new != name {
-        free(specs, new)?;
-    }
-    Ok(index)
-}
-
 pub struct Registry {
     store: Arc<dyn McpStore>,
     manager: Manager,
@@ -71,20 +59,32 @@ impl Registry {
     }
 
     pub async fn add(&self, spec: ServerSpec) -> Result<Vec<Tool>> {
-        spec.validate()?;
-        free(&self.specs.lock().await, &spec.name)?;
-        let tools = self.manager.probe(&spec).await?;
-        self.commit(|specs| free(specs, &spec.name).map(|()| specs.push(spec.clone()))).await?;
-        self.manager.add(spec)?;
-        Ok(tools)
+        self.save(None, spec).await
     }
 
     pub async fn edit(&self, name: &str, spec: ServerSpec) -> Result<Vec<Tool>> {
+        self.save(Some(name), spec).await
+    }
+
+    async fn save(&self, original: Option<&str>, spec: ServerSpec) -> Result<Vec<Tool>> {
         spec.validate()?;
-        editable(&self.specs.lock().await, name, &spec.name)?;
+        let target = |specs: &[ServerSpec]| {
+            let index = original.map(|name| position(specs, name)).transpose()?;
+            if original != Some(spec.name.as_str()) && specs.iter().any(|other| other.name == spec.name) {
+                return Err(taken(&spec.name));
+            }
+            Ok(index)
+        };
+        target(&self.specs.lock().await)?;
         let tools = self.manager.probe(&spec).await?;
-        self.commit(|specs| editable(specs, name, &spec.name).map(|index| specs[index] = spec.clone())).await?;
-        self.manager.replace(name, spec).await?;
+        self.commit(|specs| target(specs).map(|index| match index {
+            Some(index) => specs[index] = spec.clone(),
+            None => specs.push(spec.clone()),
+        })).await?;
+        match original {
+            Some(name) => self.manager.replace(name, spec).await?,
+            None => self.manager.add(spec)?,
+        }
         Ok(tools)
     }
 

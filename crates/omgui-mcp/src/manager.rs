@@ -330,10 +330,7 @@ impl Shared {
         loop {
             self.set_status(Status::Starting);
             let connecting = connect(&spec, Client(self.clone()), &http, options.connect_timeout);
-            let connected = tokio::select! {
-                () = stop.cancelled() => break,
-                connected = connecting => connected,
-            };
+            let Some(connected) = stop.run_until_cancelled(connecting).await else { break };
             let failure = match connected {
                 Ok(connection) => {
                     let started = Instant::now();
@@ -349,41 +346,28 @@ impl Shared {
             let delay = options.backoff.delay(attempt);
             attempt = attempt.saturating_add(1);
             tracing::info!(server = spec.name, "restarting in {delay:?}");
-            tokio::select! {
-                () = stop.cancelled() => break,
-                () = tokio::time::sleep(delay) => {}
-            }
+            if stop.run_until_cancelled(tokio::time::sleep(delay)).await.is_none() { break; }
         }
         self.set_status(Status::Stopped);
     }
 
     async fn serve(&self, (mut service, stderr): Connection<Client>, stop: &CancellationToken) -> Option<String> {
-        let listed = tokio::select! {
-            () = stop.cancelled() => Err(None),
-            listed = service.list_all_tools() => listed.map_err(Some),
-        };
-        let tools = match listed {
-            Ok(tools) => tools,
-            Err(failure) => {
-                let _ = service.close().await;
-                return failure.map(|error| format!("listing tools: {error}"));
-            }
+        let listed = stop.run_until_cancelled(service.list_all_tools()).await;
+        let Some(Ok(tools)) = listed else {
+            let _ = service.close().await;
+            return listed?.err().map(|error| format!("listing tools: {error}"));
         };
         *self.tools.locked() = tools.into();
         *self.peer.locked() = Some(service.peer().clone());
         self.set_status(Status::Running);
 
         let cancel = service.cancellation_token();
-        let waiting = service.waiting();
-        tokio::pin!(waiting);
-        let stopped = tokio::select! {
-            _ = &mut waiting => false,
-            () = stop.cancelled() => {
-                cancel.cancel();
-                let _ = waiting.await;
-                true
-            }
-        };
+        let mut waiting = std::pin::pin!(service.waiting());
+        let stopped = stop.run_until_cancelled(&mut waiting).await.is_none();
+        if stopped {
+            cancel.cancel();
+            let _ = waiting.await;
+        }
         *self.peer.locked() = None;
         *self.tools.locked() = Arc::new([]);
         if stopped {

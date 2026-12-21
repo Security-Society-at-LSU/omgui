@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::{StreamExt, future::BoxFuture, stream};
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -11,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use omgui_task::OwnedTask;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::{read_frame, write_frame};
+use super::{LspConnection, read_frame, write_frame};
 
 mod documents;
 mod requests;
@@ -20,15 +21,16 @@ mod server;
 mod tests;
 
 use documents::Documents;
-use requests::{Command, Edit, Request};
+use requests::{Command, Request};
 use server::Replay;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 type Id = u64;
 
-pub(super) struct Router {
+pub(super) struct Router<G> {
     task: OwnedTask,
     join: mpsc::Sender<Join>,
+    _guard: G,
 }
 
 struct Join {
@@ -54,8 +56,9 @@ impl Peer {
     }
 }
 
-impl Router {
-    pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value) -> Result<Self>
+
+impl<G> Router<G> {
+    pub(super) async fn start<S>(stream: S, root: PathBuf, init: Value, guard: G) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -69,24 +72,23 @@ impl Router {
                 tracing::debug!(%error, "OMP LSP tunnel closed");
             }
         });
-        Ok(Self { task: OwnedTask::new(task), join })
+        Ok(Self { task: OwnedTask::new(task), join, _guard: guard })
     }
+}
 
-    pub(super) fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
+impl<G: Send + Sync> LspConnection for Router<G> {
+    fn healthy(&self) -> bool { !self.join.is_closed() && !self.task.is_finished() }
 
-    pub(super) async fn serve(
-        &self,
-        init_id: Value,
-        incoming: mpsc::Receiver<Value>,
-        outgoing: mpsc::Sender<Value>,
-    ) -> Result<()> {
-        let (done, wait) = oneshot::channel();
-        let sender = outgoing.clone();
-        self.join.send(Join { init_id, incoming, outgoing, done }).await.map_err(|_| closed())?;
-        tokio::select! {
-            result = wait => result.map_err(|_| closed())?,
-            _ = sender.closed() => Ok(()),
-        }
+    fn serve(&self, init_id: Value, incoming: mpsc::Receiver<Value>, outgoing: mpsc::Sender<Value>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let (done, wait) = oneshot::channel();
+            let sender = outgoing.clone();
+            self.join.send(Join { init_id, incoming, outgoing, done }).await.map_err(|_| closed())?;
+            tokio::select! {
+                result = wait => result.map_err(|_| closed())?,
+                _ = sender.closed() => Ok(()),
+            }
+        })
     }
 }
 
@@ -100,9 +102,8 @@ struct State {
     documents: Documents,
     replay: Replay,
     pending: HashMap<Id, Request>,
-    edits: HashMap<Id, Edit>,
     executing: Option<Command>,
-    commands: VecDeque<Value>,
+    commands: VecDeque<(Id, Value)>,
     upstream: Vec<Value>,
 }
 
@@ -167,35 +168,25 @@ impl State {
         mut writer: impl AsyncWrite + Unpin,
         mut joins: mpsc::Receiver<Join>,
     ) -> Result<()> {
+        let mut frames = std::pin::pin!(stream::unfold(&mut reader, |reader| async move {
+            Some((read_frame(reader).await, reader))
+        }));
         loop {
-            let mut frame = std::pin::pin!(read_frame(&mut reader));
-            loop {
-                let deadline = self.executing.as_ref().map(|command| command.deadline);
-                let received = tokio::select! {
-                    result = &mut frame => {
-                        self.server(result?).await?;
-                        true
-                    }
-                    join = joins.recv() => {
-                        let Some(join) = join else { return Ok(()) };
-                        self.attach(join);
-                        false
-                    }
-                    (peer, input) = poll_fn(|cx| self.poll_peer(cx)) => {
-                        match input {
-                            Some(message) => self.client(peer, message).await,
-                            None => self.detach(peer).await,
-                        }
-                        false
-                    }
-                    _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                        return Err(timed_out());
-                    }
-                };
-                if !self.upstream.is_empty() {
-                    timeout(DEADLINE, self.flush(&mut writer)).await.map_err(|_| timed_out())??;
-                }
-                if received { break; }
+            let deadline = self.executing.as_ref().map(|command| command.deadline);
+            tokio::select! {
+                Some(result) = frames.next() => self.server(result?).await?,
+                join = joins.recv() => match join {
+                    Some(join) => self.attach(join),
+                    None => return Ok(()),
+                },
+                (peer, input) = poll_fn(|cx| self.poll_peer(cx)) => match input {
+                    Some(message) => self.client(peer, message).await,
+                    None => self.detach(peer).await,
+                },
+                _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return Err(timed_out()),
+            }
+            if !self.upstream.is_empty() {
+                timeout(DEADLINE, self.flush(&mut writer)).await.map_err(|_| timed_out())??;
             }
         }
     }

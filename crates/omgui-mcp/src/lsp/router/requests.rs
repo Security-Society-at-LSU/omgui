@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -16,14 +17,14 @@ pub(super) struct Request {
 
 pub(super) struct Command {
     wire: Id,
+    peer: Id,
     pub(super) deadline: Instant,
+    edits: HashMap<Id, Value>,
     reply: Option<Value>,
 }
 
-pub(super) struct Edit {
-    peer: Id,
-    command: Id,
-    server_id: Value,
+fn cancellation(id: Id) -> Value {
+    notification("$/cancelRequest", json!({"id":id}))
 }
 
 fn token(wire: Id, kind: usize) -> Value { Value::String(format!("omgui:{wire}:{kind}")) }
@@ -41,42 +42,31 @@ fn declined(id: Value) -> Value {
 
 impl State {
     pub(super) async fn client(&mut self, peer: Id, mut message: Value) {
+        let client = self.peer(peer);
         if message["jsonrpc"] != "2.0" || message.get("id").is_some_and(|id| !valid_id(id)) {
-            self.peer(peer).failed = true;
+            client.failed = true;
             return;
         }
-        let Some(method) = message["method"].as_str() else {
-            self.edit_response(peer, message).await;
-            return;
-        };
-        if method == "exit" && message.get("id").is_none() {
-            self.detach(peer).await;
-            return;
-        }
-        if self.peer(peer).shutdown { return; }
-        if message.get("id").is_some() {
-            if method == "shutdown" {
-                let client = self.peer(peer);
+        let Some(method) = message["method"].as_str() else { return self.edit_response(peer, message).await };
+        match (method, message.get("id").is_some()) {
+            ("exit", false) => return self.detach(peer).await,
+            _ if client.shutdown => return,
+            ("shutdown", true) => {
                 client.ready = false;
                 client.shutdown = true;
                 client.send(success(message["id"].take(), Value::Null));
-                self.release(peer).await;
-            } else if !self.peer(peer).ready {
-                self.peer(peer).send(error(message["id"].take(), -32002, "Client not initialized"));
-            } else if method.starts_with("omp/") || method.starts_with("textDocument/did")
-                || method.starts_with("workspace/did") || matches!(method, "initialize" | "exit" | "initialized" | "workspace/applyEdit")
-            {
-                self.peer(peer).send(error(message["id"].take(), -32600, "Invalid LSP request"));
-            } else {
-                self.request(peer, message).await;
+                return self.release(peer).await;
             }
-            return;
+            (_, true) if !client.ready => return client.send(error(message["id"].take(), -32002, "Client not initialized")),
+            (_, true) if method.starts_with("omp/") || method.starts_with("textDocument/did") || method.starts_with("workspace/did")
+                || matches!(method, "initialize" | "exit" | "initialized" | "workspace/applyEdit") => {
+                return client.send(error(message["id"].take(), -32600, "Invalid LSP request"));
+            }
+            (_, true) => return self.request(peer, message).await,
+            ("initialized", false) if !client.ready => return self.ready(peer),
+            _ if !client.ready => return,
+            _ => {}
         }
-        if method == "initialized" {
-            if !self.peer(peer).ready { self.ready(peer); }
-            return;
-        }
-        if !self.peer(peer).ready { return; }
         let params = &message["params"];
         match method {
             "$/cancelRequest" => {
@@ -153,32 +143,32 @@ impl State {
         });
         self.pending.insert(wire, Request { peer, original, snapshot, tokens });
         if message["method"] == "workspace/executeCommand" {
-            self.commands.push_back(message);
-            self.next_command();
+            self.commands.push_back((peer, message));
+            if self.executing.is_none() { self.next_command(); }
         } else {
             self.upstream.push(message);
         }
     }
 
     fn next_command(&mut self) {
-        if self.executing.is_none() && let Some(message) = self.commands.pop_front() {
-            self.executing = Some(Command {
-                wire: message["id"].as_u64().unwrap(), deadline: Instant::now() + DEADLINE, reply: None,
-            });
+        self.executing = self.commands.pop_front().map(|(peer, message)| {
+            let wire = message["id"].as_u64().unwrap();
             self.upstream.push(message);
-        }
+            Command { wire, peer, deadline: Instant::now() + DEADLINE, edits: HashMap::new(), reply: None }
+        });
     }
 
     fn cancel(&mut self, wire: Id, reply: bool) {
         let request = self.pending.remove(&wire).unwrap();
-        if let Some(index) = self.commands.iter().position(|message| message["id"] == wire) {
+        if let Some(index) = self.commands.iter().position(|(_, message)| message["id"] == wire) {
             self.commands.remove(index);
-        } else if !self.executing.as_ref().is_some_and(|command| command.wire == wire && command.reply.is_some()) {
-            self.upstream.push(notification("$/cancelRequest", json!({"id":wire})));
-        }
-        for (&id, edit) in &self.edits {
-            if edit.command == wire && let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == edit.peer && peer.ready) {
-                peer.send(notification("$/cancelRequest", json!({"id":id})));
+        } else {
+            let active = self.executing.as_ref().filter(|command| command.wire == wire);
+            if active.is_none_or(|command| command.reply.is_none()) { self.upstream.push(cancellation(wire)); }
+            if let Some(command) = active && !command.edits.is_empty()
+                && let Some(peer) = self.peers.iter_mut().find(|p| p.id == command.peer && p.ready)
+            {
+                for &id in command.edits.keys() { peer.send(cancellation(id)); }
             }
         }
         if reply { self.peer(request.peer).send(error(request.original, -32800, "Request cancelled")); }
@@ -187,25 +177,19 @@ impl State {
     pub(super) fn cancel_all(&mut self, peer: Id) {
         let ids: Vec<_> = self.pending.iter().filter_map(|(&wire, request)| (request.peer == peer).then_some(wire)).collect();
         for wire in ids { self.cancel(wire, false); }
-        for (_, edit) in self.edits.extract_if(|_, edit| edit.peer == peer) {
-            self.upstream.push(declined(edit.server_id));
-        }
-        if self.edits.is_empty() && self.executing.as_ref().is_some_and(|command| {
-            command.reply.is_some() && !self.pending.contains_key(&command.wire)
-        }) {
-            self.executing = None;
-            self.next_command();
+        if let Some(command) = self.executing.as_mut().filter(|command| command.peer == peer) {
+            self.upstream.extend(command.edits.drain().map(|(_, id)| declined(id)));
+            if command.reply.is_some() { self.next_command(); }
         }
     }
 
     pub(super) async fn response(&mut self, mut message: Value) {
         let Some(wire) = message["id"].as_u64() else { return };
         if let Some(command) = self.executing.as_mut().filter(|command| command.wire == wire) {
-            if !self.edits.is_empty() {
+            if !command.edits.is_empty() {
                 command.reply = Some(message);
                 return;
             }
-            self.executing = None;
             self.next_command();
         }
         let Some(request) = self.pending.remove(&wire) else { return };
@@ -240,45 +224,40 @@ impl State {
         true
     }
 
-    pub(super) async fn apply_edit(&mut self, mut message: Value) {
-        let server_id = message["id"].take();
-        let Some(command) = self.executing.as_ref().map(|command| command.wire) else {
-            self.upstream.push(declined(server_id));
-            return;
-        };
-        let owner = self.pending.get(&command).map(|request| request.peer);
-        let edit = &mut message["params"]["edit"];
-        if let Some(peer) = owner && edit.is_object() && self.documents.output(peer, None, edit).await.is_ok()
-            && !self.peer(peer).link.done.is_closed()
+    pub(super) async fn apply_edit(&mut self, server_id: Value, mut message: Value) {
+        if let Some(command) = &self.executing && self.pending.contains_key(&command.wire)
+            && let Some(edit) = message.get_mut("params").and_then(|p| p.get_mut("edit")).filter(|e| e.is_object())
+            && self.documents.output(command.peer, None, edit).await.is_ok()
         {
-            let id = self.id();
-            self.edits.insert(id, Edit { peer, command, server_id });
-            message["id"] = Value::from(id);
-            self.peer(peer).send(message);
-        } else {
-            self.upstream.push(declined(server_id));
+            let peer = command.peer;
+            if !self.peer(peer).link.done.is_closed() {
+                let id = self.id();
+                self.executing.as_mut().unwrap().edits.insert(id, server_id);
+                message["id"] = Value::from(id);
+                self.peer(peer).send(message);
+                return;
+            }
         }
+        self.upstream.push(declined(server_id));
     }
 
     async fn edit_response(&mut self, peer: Id, mut message: Value) {
-        let Some(id) = message["id"].as_u64() else { return };
-        if self.edits.get(&id).is_none_or(|edit| edit.peer != peer) { return; }
-        let edit = self.edits.remove(&id).unwrap();
+        let Some(command) = self.executing.as_mut().filter(|command| command.peer == peer) else { return };
+        let Some(server_id) = message["id"].as_u64().and_then(|id| command.edits.remove(&id)) else { return };
         if message["result"]["applied"].is_boolean() || message.get("error").is_some() {
-            message["id"] = edit.server_id;
+            message["id"] = server_id;
             self.upstream.push(message);
         } else {
-            self.upstream.push(declined(edit.server_id));
+            self.upstream.push(declined(server_id));
         }
-        if self.edits.is_empty() && let Some(reply) = self.executing.as_mut().and_then(|command| command.reply.take()) {
+        if command.edits.is_empty() && let Some(reply) = command.reply.take() {
             self.response(reply).await;
         }
     }
 
     pub(super) fn cancel_edit(&mut self, original: &Value) {
-        if let Some((&id, edit)) = self.edits.iter().find(|(_, edit)| &edit.server_id == original) {
-            let peer = edit.peer;
-            self.peer(peer).send(notification("$/cancelRequest", json!({"id":id})));
+        if let Some(command) = &self.executing && let Some((&id, _)) = command.edits.iter().find(|(_, v)| *v == original) {
+            self.peer(command.peer).send(cancellation(id));
         }
     }
 }
