@@ -704,19 +704,18 @@ function WorkspaceContent() {
 
   const historyProps = {history, hasDelegated, showDelegated, onShowDelegated: setShowDelegated, pins, onSessionChanged: sessionChanged};
   const projectProps = {projectPins, onPinProject: pinProject, onProjectChanged: projectChanged};
-  const sidebarProps = (host?: HTMLElement) => ({
+  const sidebarProps = {
     ...historyProps, ...projectProps, sections, search, searching, onSearch: setSearch, onSetProjectExpanded: setProjectExpanded,
     selection: id, newSessionIcon, searchFocusRequest, pinError, onRetryPins: loadPins,
     projectListError: projectListError !== undefined, onRetryProjects: loadProjects, onPin: pinSession, onNewInProject: newInProject,
-    onMoveSession: async (session: string, project: string | null) => {
+    onMoveSession: useCallback(async (session: string, project: string | null) => {
       await client().moveSession(session, project);
       sessionChanged('move', session);
       if (project) setProjectExpanded(project, true);
-    },
-    onSelect: selectFromSidebar, onNewProject: () => createProject(host), onOpenProjects: () => openProjects(host),
-    onRetry: refreshHistory,
-    onOpenPage: (name: SidebarPage, selection?: UsageSelection) => openPage(name, selection, host ?? null),
-  });
+    }, [sessionChanged, setProjectExpanded]),
+    onSelect: selectFromSidebar, onNewProject: createProject, onOpenProjects: openProjects,
+    onRetry: refreshHistory, onOpenPage: openPage,
+  };
   const mobileTools = useMemo(() => ({
     waiting: inbox.length,
     onInbox: () => setInboxOpen(true),
@@ -821,7 +820,7 @@ function WorkspaceContent() {
   }, [active, projectsRevision]);
   const tiles: TileRenderers = {
     ...sharedTiles,
-    sidebar: ({host}) => <Sidebar {...sidebarProps(host)} />,
+    sidebar: ({host}) => <Sidebar {...sidebarProps} host={host} />,
     files: useCallback(view => <FilesTile mode={fileViews.get(view.instance) ?? 'files'} onChange={mode => setFileView(view.instance, mode)}
       files={projectTool('files', view)} diff={projectTool('diff', view)} />, [fileViews, setFileView, projectTool]),
     terminal: useCallback(view => <TerminalTile shown={view.shown} detached={view.detached}
@@ -903,7 +902,7 @@ function WorkspaceContent() {
       <NotesProvider project={active?.project ?? null} closeRequest={notesCloseRequest}>
       <SessionFeed value={sessionChanges}>
       <ActivitySessionProvider>
-        {tabletSidebar && <Sidebar {...sidebarProps()} mobile={mobileTools} />}
+        {tabletSidebar && <Sidebar {...sidebarProps} mobile={mobileTools} />}
         <ChatSurfaces.Provider value={chatSurfaces}>
           <SelectedTranscript store={transcripts} id={id}>
             <ComposerContext value={composerOptions}>
@@ -914,7 +913,7 @@ function WorkspaceContent() {
         {overlay}
         {compact && !tabletSidebar && <Dialog ref={sessionsPicker} aria-label="Sessions" isOpen={picker} onOpenChange={setPicker}
           variant={phone ? 'fullscreen' : 'standard'} width="min(90vw, 23rem)" maxHeight="min(75dvh, 38rem)" padding={0}>
-          <Sidebar {...sidebarProps()} mobile={phone ? mobileTools : undefined} onClose={closePicker} />
+          <Sidebar {...sidebarProps} mobile={phone ? mobileTools : undefined} onClose={closePicker} />
         </Dialog>}
       </ActivitySessionProvider>
       </SessionFeed>

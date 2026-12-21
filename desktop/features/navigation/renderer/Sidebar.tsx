@@ -18,6 +18,7 @@ import {formatShortcut, KEYMAP} from '../../../ui/keymap';
 import {CircleCheck, FolderIcon, NotebookPen, Pencil, Pin, PlusIcon, Settings2, SlidersHorizontal} from 'lucide-react';
 
 interface SidebarProps extends SessionHistoryProps {
+  host?: HTMLElement;
   sections: SessionSections;
   search: string;
   searching: boolean;
@@ -29,8 +30,8 @@ interface SidebarProps extends SessionHistoryProps {
   onPinProject: (project: string, pinned: boolean) => Promise<void>;
   projectListError: boolean;
   onRetryProjects: () => void;
-  onNewProject: () => void;
-  onOpenProjects: () => void;
+  onNewProject: (host?: HTMLElement) => void;
+  onOpenProjects: (host?: HTMLElement) => void;
   onNewInProject: (project: string) => void;
   onMoveSession: (session: string, project: string | null) => Promise<void>;
   onProjectChanged: (project: string, renamedTo?: string) => void;
@@ -39,7 +40,7 @@ interface SidebarProps extends SessionHistoryProps {
   newSessionIcon: ReactNode;
   onSelect: (id: string | null) => void;
   onRetry: () => void;
-  onOpenPage: (page: SidebarPage, selection?: UsageSelection) => void;
+  onOpenPage: (page: SidebarPage, selection?: UsageSelection, host?: HTMLElement | null) => void;
   onClose?: () => void;
   mobile?: {waiting: number; onInbox: () => void};
   searchFocusRequest?: number;
@@ -269,11 +270,11 @@ function SessionDragPill({drag, onTarget, onCancel}: {
 }
 
 export const Sidebar = memo(function Sidebar({
-  history, sections: {pinned, projects, recent}, search, searching, onSearch, onSetProjectExpanded,
+  host, history, sections: {pinned, projects, recent}, search, searching, onSearch, onSetProjectExpanded,
   hasDelegated, showDelegated, onShowDelegated,
   pins, pinError, onPin, onRetryPins, projectPins, onPinProject, projectListError, onRetryProjects,
   onNewProject, onOpenProjects, onNewInProject, onSessionChanged, onMoveSession, onProjectChanged,
-  selection, newSessionIcon, onSelect, onRetry, onOpenPage, onClose, searchFocusRequest, mobile,
+  selection, newSessionIcon, onSelect, onRetry, onOpenPage: openPage, onClose, searchFocusRequest, mobile,
 }: SidebarProps) {
   const {SessionActionDialog, ProjectActionDialog, NotesPanel, UsageSummary, UpdatesButton} = useSlots();
   const [action, setAction] = useState<SessionAction | ProjectAction>();
@@ -289,6 +290,10 @@ export const Sidebar = memo(function Sidebar({
   const [target, setTarget] = useState<string | null>();
   const [moveError, setMoveError] = useState<string>();
   const desktop = hostClient().host === 'desktop';
+
+  function onOpenPage(page: SidebarPage, selection?: UsageSelection) {
+    openPage(page, selection, host ?? null);
+  }
 
   const startDrag = useCallback((row: SessionRow, event: PointerEvent<HTMLElement>) => {
     if (!event.isPrimary || event.button !== 0 || event.pointerType === 'touch' || gesture.current) return;
@@ -414,7 +419,7 @@ export const Sidebar = memo(function Sidebar({
         </HStack>
         <Button label="Manage projects" tooltip="Manage projects" size="sm" variant="ghost"
           width="100%" className="sidebar-action" icon={<Icon icon={FolderIcon} size="sm" />}
-          aria-haspopup="dialog" onClick={onOpenProjects}>Projects</Button>
+          aria-haspopup="dialog" onClick={() => onOpenProjects(host)}>Projects</Button>
       </VStack>
       {drag && <SessionDragPill drag={drag} onTarget={setTarget} onCancel={cancelDrag} />}
       <SessionTimes enabled={!!mobile}>
@@ -448,7 +453,7 @@ export const Sidebar = memo(function Sidebar({
               </Text>
             </StackItem>
             {desktop && <Button label="New project" isIconOnly icon={newSessionIcon} size="sm" variant="ghost"
-              tooltip={projectShortcutHint()} onClick={() => { setProjectsCollapsed(false); onNewProject(); }} />}
+              tooltip={projectShortcutHint()} onClick={() => { setProjectsCollapsed(false); onNewProject(host); }} />}
           </HStack>
           {showProjects && projects.map(({project, rows, active, open, activity}) => {
             const isPinned = projectPins?.has(project);
