@@ -3,23 +3,16 @@ use super::theme::Colors;
 use super::xml::Node;
 
 pub(crate) fn parse_timing(node: &Node, colors: Colors<'_>) -> Timing {
-    let root = node.path(&["tnLst"]).and_then(|l| l.children.iter().find_map(|c| time_node(c, colors)));
-    let builds = node
-        .child("bldLst")
-        .map(|l| {
-            l.all("bldP")
-                .filter_map(|b| {
-                    Some(BuildParagraph {
-                        shape: b.attr("spid")?.parse().ok()?,
-                        group_id: b.int("grpId").unwrap_or(0) as u32,
-                        build: b.attr("build").unwrap_or("whole").to_owned(),
-                        animate_background: b.flag("animBg").unwrap_or(false),
-                        reverse: b.flag("rev").unwrap_or(false),
-                    })
-                })
-                .collect()
+    let root = node.child("tnLst").and_then(|l| l.children.iter().find_map(|c| time_node(c, colors)));
+    let builds = node.items("bldLst", "bldP").filter_map(|b| {
+        Some(BuildParagraph {
+            shape: b.attr("spid")?.parse().ok()?,
+            group_id: b.int("grpId").unwrap_or(0) as u32,
+            build: b.attr("build").unwrap_or("whole").to_owned(),
+            animate_background: b.flag("animBg").unwrap_or(false),
+            reverse: b.flag("rev").unwrap_or(false),
         })
-        .unwrap_or_default();
+    }).collect();
     Timing { root, builds }
 }
 
@@ -71,21 +64,11 @@ fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
             from: str_attr("from"),
             to: str_attr("to"),
             by: str_attr("by"),
-            keyframes: node
-                .child("tavLst")
-                .map(|l| {
-                    l.all("tav")
-                        .map(|tav| Keyframe {
-                            time: match tav.attr("tm") {
-                                Some("indefinite") | None => None,
-                                Some(t) => t.parse::<f32>().ok().map(|t| t / 100_000.0),
-                            },
-                            value: tav.child("val").map_or(AnimValue::None, |v| value(v, colors)),
-                            formula: tav.attr("fmla").map(str::to_owned),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            keyframes: node.items("tavLst", "tav").map(|tav| Keyframe {
+                time: tav.attr("tm").and_then(|t| t.parse::<f32>().ok()).map(|t| t / 100_000.0),
+                value: tav.child("val").map_or(AnimValue::None, |v| value(v, colors)),
+                formula: tav.attr("fmla").map(str::to_owned),
+            }).collect(),
         },
         "animEffect" => BehaviorKind::Effect {
             transition: str_attr("transition"),
@@ -119,10 +102,7 @@ fn behavior(node: &Node, colors: Colors<'_>) -> Option<Behavior> {
     Some(Behavior {
         common: common_time(bhvr.child("cTn")),
         target: bhvr.child("tgtEl").and_then(target),
-        attributes: bhvr
-            .child("attrNameLst")
-            .map(|l| l.all("attrName").map(|a| a.text.trim().to_owned()).collect())
-            .unwrap_or_default(),
+        attributes: bhvr.items("attrNameLst", "attrName").map(|a| a.text.trim().to_owned()).collect(),
         additive: bhvr.attr("additive").map(str::to_owned),
         kind,
     })
@@ -234,74 +214,61 @@ fn target(tgt: &Node) -> Option<Target> {
     Some(Target { shape, sub })
 }
 
-pub(crate) fn motion_path(path: &str) -> Vec<MotionSegment> {
-    let mut tokens = Vec::new();
-    let mut number = String::new();
-    for ch in path.chars() {
-        if ch.is_ascii_alphabetic() && ch != 'e' || ch == 'E' && number.is_empty() {
-            if !number.is_empty() {
-                tokens.push(std::mem::take(&mut number));
-            }
-            tokens.push(ch.to_string());
-        } else if ch.is_whitespace() || ch == ',' {
-            if !number.is_empty() {
-                tokens.push(std::mem::take(&mut number));
-            }
-        } else if ch == '-' && !number.is_empty() && !number.ends_with('e') {
-            tokens.push(std::mem::take(&mut number));
-            number.push(ch);
+pub(crate) fn motion_path(mut path: &str) -> Vec<MotionSegment> {
+    let separator = |c: char| c.is_whitespace() || c == ',';
+    let command = |c: char| c.is_ascii_alphabetic() && c != 'e';
+    let mut tokens = std::iter::from_fn(|| {
+        path = path.trim_start_matches(separator);
+        let end = if command(path.chars().next()?) {
+            1
         } else {
-            number.push(ch);
-        }
-    }
-    if !number.is_empty() {
-        tokens.push(number);
-    }
+            path.char_indices().skip(1).find(|&(i, c)| {
+                separator(c) || command(c) || c == '-' && path.as_bytes()[i - 1] != b'e'
+            }).map_or(path.len(), |(i, _)| i)
+        };
+        let (token, rest) = path.split_at(end);
+        path = rest;
+        Some(token)
+    });
     let mut out = Vec::new();
-    let (mut cmd, mut i, mut cur) = ('M', 0, (0.0f32, 0.0f32));
+    let mut cmd = 'M';
+    let mut cur = (0.0f32, 0.0f32);
     let mut start = cur;
-    while i < tokens.len() {
-        if let Some(c) = tokens[i].chars().next().filter(|c| c.is_ascii_alphabetic() && tokens[i].len() == 1) {
-            cmd = c;
-            i += 1;
-            if matches!(c, 'Z' | 'z') {
+    while let Some(token) = tokens.next() {
+        if let [c] = token.as_bytes() && c.is_ascii_alphabetic() {
+            cmd = char::from(*c);
+            if matches!(cmd, 'Z' | 'z') {
                 out.push(MotionSegment::Close);
                 cur = start;
             }
             continue;
         }
-        let rel = cmd.is_ascii_lowercase();
-        let need = match cmd.to_ascii_uppercase() {
-            'M' | 'L' => 2,
-            'C' => 6,
+        if !matches!(cmd, 'M' | 'm' | 'L' | 'l' | 'C' | 'c') {
+            continue;
+        }
+        let mut nums = std::iter::once(token).chain(&mut tokens).map_while(|s| s.parse::<f32>().ok());
+        let mut point = || {
+            let (x, y) = (nums.next()?, nums.next()?);
+            Some(if cmd.is_ascii_lowercase() { (cur.0 + x, cur.1 + y) } else { (x, y) })
+        };
+        let Some((x, y)) = point() else { break };
+        cur = match cmd {
+            'M' | 'm' => {
+                start = (x, y);
+                out.push(MotionSegment::Move(x, y));
+                cmd = if cmd == 'm' { 'l' } else { 'L' };
+                start
+            }
+            'C' | 'c' => {
+                let (Some(b), Some(end)) = (point(), point()) else { break };
+                out.push(MotionSegment::Cubic((x, y), b, end));
+                end
+            }
             _ => {
-                i += 1;
-                continue;
+                out.push(MotionSegment::Line(x, y));
+                (x, y)
             }
         };
-        let nums: Vec<f32> = tokens[i..].iter().take(need).map_while(|t| t.parse().ok()).collect();
-        if nums.len() < need {
-            break;
-        }
-        i += need;
-        let at = |k: usize| if rel { (cur.0 + nums[k], cur.1 + nums[k + 1]) } else { (nums[k], nums[k + 1]) };
-        match cmd.to_ascii_uppercase() {
-            'M' => {
-                cur = at(0);
-                start = cur;
-                out.push(MotionSegment::Move(cur.0, cur.1));
-                cmd = if rel { 'l' } else { 'L' };
-            }
-            'L' => {
-                cur = at(0);
-                out.push(MotionSegment::Line(cur.0, cur.1));
-            }
-            _ => {
-                let (a, b, c) = (at(0), at(2), at(4));
-                cur = c;
-                out.push(MotionSegment::Cubic(a, b, c));
-            }
-        }
     }
     out
 }

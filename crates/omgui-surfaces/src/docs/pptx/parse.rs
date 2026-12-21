@@ -245,7 +245,7 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
     let mut by_id = HashMap::new();
     let mut ids = Vec::new();
     let mut slide_parts = Vec::new();
-    for sld in root.child("sldIdLst").into_iter().flat_map(|l| l.all("sldId")) {
+    for sld in root.items("sldIdLst", "sldId") {
         let rid = sld.rel_attr("id").ok_or_else(|| pkg.invalid("p:sldId lacks r:id"))?;
         by_id.entry(sld.attr("id").unwrap_or_default()).or_insert(ids.len());
         ids.push(rid);
@@ -253,12 +253,10 @@ pub(crate) fn parse_presentation(bytes: &[u8]) -> Result<Presentation> {
     }
     let mut slide_sections = vec![None; ids.len()];
     let mut sections = Vec::new();
-    for ext in root.child("extLst").into_iter().flat_map(|l| l.all("ext")) {
-        for section in ext.child("sectionLst").into_iter().flat_map(|l| l.all("section")) {
+    for ext in root.items("extLst", "ext") {
+        for section in ext.items("sectionLst", "section") {
             let slides = section
-                .child("sldIdLst")
-                .into_iter()
-                .flat_map(|l| l.all("sldId"))
+                .items("sldIdLst", "sldId")
                 .filter_map(|s| by_id.get(s.attr("id")?).copied())
                 .inspect(|&i| { slide_sections[i].get_or_insert(sections.len()); })
                 .collect();
@@ -668,9 +666,7 @@ impl<'b> Loader<'b> {
             "solidFill" => Fill::Solid(colors.color_in(node).unwrap_or(Color([0, 0, 0, 255]))),
             "gradFill" => {
                 let mut stops: Vec<(f32, Color)> = node
-                    .child("gsLst")
-                    .into_iter()
-                    .flat_map(|l| l.all("gs"))
+                    .items("gsLst", "gs")
                     .filter_map(|g| Some((g.num("pos").unwrap_or(0.0) as f32 / 100_000.0, colors.color_in(g)?)))
                     .collect();
                 stops.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -849,7 +845,7 @@ fn notes_text(root: &Node) -> Option<String> {
         if placeholder_of(sp).is_none_or(|(kind, _)| kind != "body") {
             continue;
         }
-        for p in sp.child("txBody").into_iter().flat_map(|t| t.all("p")) {
+        for p in sp.items("txBody", "p") {
             let text: String = p
                 .children
                 .iter()
@@ -874,9 +870,7 @@ fn rect_geometry() -> Geometry {
 fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
     if let Some(p) = sp_pr.child("prstGeom") {
         let adjust = p
-            .child("avLst")
-            .into_iter()
-            .flat_map(|l| l.all("gd"))
+            .items("avLst", "gd")
             .filter_map(|g| {
                 let v = g.attr("fmla")?.strip_prefix("val ")?.trim().parse().ok()?;
                 Some((g.attr("name")?.to_owned(), v))
@@ -888,7 +882,7 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
     let (w, h) = (raw.cx, raw.cy);
     let mut guides = builtin_guides(w, h);
     for list in ["avLst", "gdLst"] {
-        for g in c.child(list).into_iter().flat_map(|l| l.all("gd")) {
+        for g in c.items(list, "gd") {
             if let (Some(name), Some(fmla)) = (g.attr("name"), g.attr("fmla")) {
                 let v = eval_guide(fmla, &guides);
                 guides.insert(name.to_owned(), v);
@@ -897,9 +891,7 @@ fn geometry(sp_pr: &Node, raw: &RawXfrm) -> Option<Geometry> {
     }
     let val = |s: Option<&str>| s.map_or(0.0, |s| s.trim().parse().unwrap_or_else(|_| guides.get(s).copied().unwrap_or(0.0)));
     let paths = c
-        .child("pathLst")
-        .into_iter()
-        .flat_map(|l| l.all("path"))
+        .items("pathLst", "path")
         .map(|p| {
             let commands = p
                 .children

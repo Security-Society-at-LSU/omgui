@@ -114,19 +114,6 @@ impl ShapeState {
     }
 }
 
-fn index_elements<'a>(elements: &'a [Element], anim: &mut SlideAnimation<'a>) {
-    for e in elements {
-        anim.elements.entry(e.id).or_insert(e);
-        match &e.kind {
-            ElementKind::Shape(s) => {
-                anim.paragraphs.entry(e.id).or_insert(s.text.as_ref().map_or(0, |t| t.paragraphs.len()));
-            }
-            ElementKind::Group(children) => index_elements(children, anim),
-            _ => {}
-        }
-    }
-}
-
 fn delay(c: &CommonTime) -> Option<f32> {
     if c.start.is_empty() {
         return Some(0.0);
@@ -254,7 +241,12 @@ impl<'a> SlideAnimation<'a> {
     pub fn new(pres: &Presentation, slide: &'a SlideModel) -> Self {
         let mut anim = Self { size: (pres.size.width, pres.size.height), ..Self::default() };
         let Some(root) = slide.timing.as_ref().and_then(|t| t.root.as_ref()) else { return anim };
-        index_elements(&slide.elements, &mut anim);
+        super::visit_elements(&slide.elements, false, &mut |e| {
+            anim.elements.entry(e.id).or_insert(e);
+            if let ElementKind::Shape(s) = &e.kind {
+                anim.paragraphs.entry(e.id).or_insert(s.text.as_ref().map_or(0, |t| t.paragraphs.len()));
+            }
+        });
         let mut seqs = Vec::new();
         let mut main = None;
         sequences(root, &mut main, &mut seqs, false);
@@ -597,42 +589,32 @@ fn eval(src: &str, vars: &Vars, dollar: Option<f32>) -> Option<f32> {
     if src.len() > MAX_FORMULA_LEN {
         return None;
     }
-    let mut parser = Expr { s: src.as_bytes(), i: 0, depth: 0, vars, dollar };
+    let mut parser = Expr { rest: src, depth: 0, vars, dollar };
     let v = parser.sum()?;
-    parser.ws();
-    (parser.i == parser.s.len()).then_some(v)
+    parser.rest.trim_ascii_start().is_empty().then_some(v)
 }
 
 struct Expr<'s> {
-    s: &'s [u8],
-    i: usize,
+    rest: &'s str,
     vars: &'s Vars,
     dollar: Option<f32>,
     depth: u32,
 }
 
 impl Expr<'_> {
-    fn ws(&mut self) {
-        while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
-            self.i += 1;
-        }
-    }
-
-    fn eat(&mut self, c: u8) -> bool {
-        self.ws();
-        let hit = self.s.get(self.i) == Some(&c);
-        if hit {
-            self.i += 1;
-        }
-        hit
+    fn eat(&mut self, c: char) -> bool {
+        self.rest = self.rest.trim_ascii_start();
+        let Some(rest) = self.rest.strip_prefix(c) else { return false };
+        self.rest = rest;
+        true
     }
 
     fn sum(&mut self) -> Option<f32> {
         let mut v = self.product()?;
         loop {
-            if self.eat(b'+') {
+            if self.eat('+') {
                 v += self.product()?;
-            } else if self.eat(b'-') {
+            } else if self.eat('-') {
                 v -= self.product()?;
             } else {
                 return Some(v);
@@ -641,91 +623,57 @@ impl Expr<'_> {
     }
 
     fn product(&mut self) -> Option<f32> {
-        let mut v = self.power()?;
+        let mut v = self.factor(true)?;
         loop {
-            if self.eat(b'*') {
-                v *= self.power()?;
-            } else if self.eat(b'/') {
-                v /= self.power()?;
-            } else if self.eat(b'%') {
-                v %= self.power()?;
+            if self.eat('*') {
+                v *= self.factor(true)?;
+            } else if self.eat('/') {
+                v /= self.factor(true)?;
+            } else if self.eat('%') {
+                v %= self.factor(true)?;
             } else {
                 return Some(v);
             }
         }
     }
 
-    fn power(&mut self) -> Option<f32> {
-        let base = self.unary()?;
-        if !self.eat(b'^') {
-            return Some(base);
-        }
+    fn factor(&mut self, allow_power: bool) -> Option<f32> {
         if self.depth >= MAX_FORMULA_DEPTH {
             return None;
         }
         self.depth += 1;
-        let exp = self.power();
-        self.depth -= 1;
-        Some(base.powf(exp?))
-    }
-
-    fn unary(&mut self) -> Option<f32> {
-        if self.depth >= MAX_FORMULA_DEPTH {
-            return None;
-        }
-        self.depth += 1;
-        let v = if self.eat(b'-') {
-            self.unary().map(|v| -v)
-        } else if self.eat(b'+') {
-            self.unary()
+        let mut v = if self.eat('-') {
+            -self.factor(false)?
+        } else if self.eat('+') {
+            self.factor(false)?
         } else {
-            self.atom()
+            self.atom()?
         };
+        if allow_power && self.eat('^') {
+            v = v.powf(self.factor(true)?);
+        }
         self.depth -= 1;
-        v
+        Some(v)
     }
 
     fn atom(&mut self) -> Option<f32> {
-        self.ws();
-        let c = *self.s.get(self.i)?;
-        if c == b'(' {
-            self.i += 1;
+        if self.eat('(') {
             let v = self.sum()?;
-            return self.eat(b')').then_some(v);
+            return self.eat(')').then_some(v);
         }
-        if c == b'$' {
-            self.i += 1;
+        if self.eat('$') {
             return self.dollar;
         }
-        if c.is_ascii_digit() || c == b'.' {
-            let start = self.i;
-            while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || *c == b'.') {
-                self.i += 1;
+        let token = self.rest;
+        if token.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+            self.rest = token.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+            if let Some(exp) = self.rest.strip_prefix(['e', 'E']) {
+                self.rest = exp.strip_prefix(['-', '+']).unwrap_or(exp).trim_start_matches(|c: char| c.is_ascii_digit());
             }
-            if self.s.get(self.i).is_some_and(|c| *c == b'e' || *c == b'E') {
-                let save = self.i;
-                self.i += 1;
-                if self.s.get(self.i).is_some_and(|c| *c == b'-' || *c == b'+') {
-                    self.i += 1;
-                }
-                if self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
-                    while self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
-                        self.i += 1;
-                    }
-                } else {
-                    self.i = save;
-                }
-            }
-            return std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok();
+            return token[..token.len() - self.rest.len()].parse().ok();
         }
-        let start = self.i;
-        if c == b'#' {
-            self.i += 1;
-        }
-        while self.s.get(self.i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
-            self.i += 1;
-        }
-        let name = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+        self.rest = token.strip_prefix('#').unwrap_or(token).trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let name = &token[..token.len() - self.rest.len()];
         let v = self.vars;
         match name {
             "#ppt_x" => Some(v.x),
@@ -736,15 +684,15 @@ impl Expr<'_> {
             "e" => Some(std::f32::consts::E),
             "" => None,
             func => {
-                if !self.eat(b'(') {
+                if !self.eat('(') {
                     return None;
                 }
                 let a = self.sum()?;
                 let mut second = None;
-                while self.eat(b',') {
+                while self.eat(',') {
                     second.get_or_insert(self.sum()?);
                 }
-                if !self.eat(b')') {
+                if !self.eat(')') {
                     return None;
                 }
                 Some(match (func, second) {

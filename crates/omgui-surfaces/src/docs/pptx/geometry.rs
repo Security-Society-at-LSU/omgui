@@ -1,6 +1,6 @@
 use super::model::{GeomPath, PathCommand};
 use std::f32::consts::PI;
-use tiny_skia::{Path, PathBuilder};
+use tiny_skia::{Path, PathBuilder, PathSegment, Point};
 
 pub(crate) struct SubPath {
     pub path: Path,
@@ -143,6 +143,38 @@ impl Pb {
 
     fn finish(self) -> Option<Path> {
         self.pb.finish()
+    }
+}
+
+pub(super) enum PathPosition {
+    Start,
+    Interior,
+    End,
+}
+
+pub(super) fn append_mapped(pb: &mut PathBuilder, path: &Path, map: impl Fn(Point, PathPosition) -> Point) {
+    use PathPosition::*;
+    for (i, segment) in path.segments().enumerate() {
+        let end = |p| map(p, if i + 1 == path.len() { End } else { Interior });
+        match segment {
+            PathSegment::MoveTo(p) => {
+                let p = map(p, if i == 0 { Start } else { Interior });
+                pb.move_to(p.x, p.y);
+            }
+            PathSegment::LineTo(p) => {
+                let p = end(p);
+                pb.line_to(p.x, p.y);
+            }
+            PathSegment::QuadTo(a, p) => {
+                let (a, p) = (map(a, Interior), end(p));
+                pb.quad_to(a.x, a.y, p.x, p.y);
+            }
+            PathSegment::CubicTo(a, b, p) => {
+                let (a, b, p) = (map(a, Interior), map(b, Interior), end(p));
+                pb.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y);
+            }
+            PathSegment::Close => pb.close(),
+        }
     }
 }
 

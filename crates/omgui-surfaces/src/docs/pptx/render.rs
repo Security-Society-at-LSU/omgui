@@ -4,6 +4,7 @@ use super::model::*;
 use super::text_layout::{self, Line as TextLine, TextLayout};
 use crate::docs::raster::Fonts;
 use crate::docs::{RenderOpts, Result, Rgba, TextBox, request};
+use omgui_util_api::LockExt;
 use resvg::usvg;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -80,28 +81,19 @@ pub(crate) fn text_boxes(pres: &Presentation, slide: &SlideModel, fonts: &Fonts)
 
 pub(crate) fn notices(slide: &SlideModel) -> Vec<String> {
     let mut out = Vec::new();
-    fn walk(elements: &[Element], out: &mut Vec<String>) {
-        for e in elements {
-            let geometry = match &e.kind {
-                ElementKind::Shape(s) => Some(&s.geometry),
-                ElementKind::Picture(p) => Some(&p.geometry),
-                ElementKind::Group(children) => {
-                    walk(children, out);
-                    None
-                }
-                _ => None,
-            };
-            if let Some(Geometry::Preset { name, .. }) = geometry
-                && !geometry::is_known(name)
-            {
-                let notice = format!("shape geometry \"{name}\" is drawn as a rectangle");
-                if !out.contains(&notice) {
-                    out.push(notice);
-                }
+    super::visit_elements(&slide.elements, false, &mut |e| {
+        let geometry = match &e.kind {
+            ElementKind::Shape(s) => &s.geometry,
+            ElementKind::Picture(p) => &p.geometry,
+            _ => return,
+        };
+        if let Geometry::Preset { name, .. } = geometry && !geometry::is_known(name) {
+            let notice = format!("shape geometry \"{name}\" is drawn as a rectangle");
+            if !out.contains(&notice) {
+                out.push(notice);
             }
         }
-    }
-    walk(&slide.elements, &mut out);
+    });
     out
 }
 
@@ -637,10 +629,10 @@ fn pattern_tile(preset: &str, fg: Color, bg: Color) -> Pixmap {
     tile
 }
 
-type ImageKey = (usize, usize, u64, u32, u32);
-static IMAGES: LazyLock<Mutex<HashMap<ImageKey, Option<Arc<Pixmap>>>>> = LazyLock::new(Mutex::default);
 type Fingerprint = (usize, usize, u64);
-static SVGS: LazyLock<Mutex<HashMap<Fingerprint, Option<Arc<usvg::Tree>>>>> = LazyLock::new(Mutex::default);
+type MediaCache<K, V> = Mutex<HashMap<K, Option<Arc<V>>>>;
+static IMAGES: LazyLock<MediaCache<(Fingerprint, u32, u32), Pixmap>> = LazyLock::new(Mutex::default);
+static SVGS: LazyLock<MediaCache<Fingerprint, usvg::Tree>> = LazyLock::new(Mutex::default);
 const CACHE_ENTRIES: usize = 96;
 
 fn fingerprint(data: &[u8]) -> Fingerprint {
@@ -675,55 +667,40 @@ fn decode_raster(data: &[u8]) -> Option<Pixmap> {
     premultiplied(w, h, rgba.into_raw())
 }
 
-fn image_pixmap(pres: &Presentation, fill: &ImageFill, want_w: u32, want_h: u32) -> Option<Arc<Pixmap>> {
-    if let Some(svg) = fill.svg.as_ref().and_then(|k| pres.media.get(k))
-        && let Some(tree) = svg_tree(svg)
-    {
-        let (w, h) = (want_w.clamp(1, 4096), want_h.clamp(1, 4096));
-        let (p, l, hash) = fingerprint(svg);
-        let key = (p, l, hash, w, h);
-        if let Some(hit) = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return hit.clone();
+fn cached<K: Eq + std::hash::Hash, V>(cache: &MediaCache<K, V>, key: K, cache_errors: bool, load: impl FnOnce() -> Option<V>) -> Option<Arc<V>> {
+    if let Some(hit) = cache.locked().get(&key) {
+        return hit.clone();
+    }
+    let value = load().map(Arc::new);
+    if cache_errors || value.is_some() {
+        let mut cache = cache.locked();
+        if cache.len() >= CACHE_ENTRIES {
+            cache.clear();
         }
-        let mut pixmap = Pixmap::new(w, h)?;
-        let size = tree.size();
-        resvg::render(&tree, Transform::from_scale(w as f32 / size.width(), h as f32 / size.height()), &mut pixmap.as_mut());
-        let out = Some(Arc::new(pixmap));
-        cache_insert(key, out.clone());
-        return out;
+        cache.insert(key, value.clone());
+    }
+    value
+}
+
+fn image_pixmap(pres: &Presentation, fill: &ImageFill, want_w: u32, want_h: u32) -> Option<Arc<Pixmap>> {
+    if let Some(svg) = fill.svg.as_ref().and_then(|k| pres.media.get(k)) {
+        let id = fingerprint(svg);
+        let tree = cached(&SVGS, id, true, || {
+            let options = usvg::Options { fontdb: text_layout::font_db(), ..usvg::Options::default() };
+            usvg::Tree::from_data(svg, &options).ok()
+        });
+        if let Some(tree) = tree {
+            let (w, h) = (want_w.clamp(1, 4096), want_h.clamp(1, 4096));
+            return cached(&IMAGES, (id, w, h), false, || {
+                let mut pixmap = Pixmap::new(w, h)?;
+                let size = tree.size();
+                resvg::render(&tree, Transform::from_scale(w as f32 / size.width(), h as f32 / size.height()), &mut pixmap.as_mut());
+                Some(pixmap)
+            });
+        }
     }
     let data = pres.media.get(fill.image.as_ref()?)?;
-    let (p, l, hash) = fingerprint(data);
-    let key = (p, l, hash, 0, 0);
-    if let Some(hit) = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return hit.clone();
-    }
-    let out = decode_raster(data).map(Arc::new);
-    cache_insert(key, out.clone());
-    out
-}
-
-fn cache_insert(key: ImageKey, value: Option<Arc<Pixmap>>) {
-    let mut cache = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= CACHE_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(key, value);
-}
-
-fn svg_tree(data: &[u8]) -> Option<Arc<usvg::Tree>> {
-    let key = fingerprint(data);
-    if let Some(hit) = SVGS.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return hit.clone();
-    }
-    let options = usvg::Options { fontdb: text_layout::font_db(), ..usvg::Options::default() };
-    let tree = usvg::Tree::from_data(data, &options).ok().map(Arc::new);
-    let mut cache = SVGS.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= CACHE_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(key, tree.clone());
-    tree
+    cached(&IMAGES, (fingerprint(data), 0, 0), true, || decode_raster(data))
 }
 
 fn draw_play_badge(px: &mut PixmapMut, media: &Media, w: f32, h: f32, ts: Transform, alpha: f32) {
@@ -825,29 +802,14 @@ fn path_ends(path: &Path) -> Option<((Point, Point), (Point, Point))> {
 fn shorten(path: &Path, head: f32, tail: f32, ends: ((Point, Point), (Point, Point))) -> Option<Path> {
     let ((_, hd), (_, td)) = ends;
     let mut pb = PathBuilder::with_capacity(path.len(), path.points().len());
-    for (i, s) in path.segments().enumerate() {
-        let last = i + 1 == path.len();
-        let pull = |p: Point, d: Point, by: f32| Point::from_xy(p.x - d.x * by, p.y - d.y * by);
-        match s {
-            PathSegment::MoveTo(p) => {
-                let p = if i == 0 { pull(p, hd, head) } else { p };
-                pb.move_to(p.x, p.y);
-            }
-            PathSegment::LineTo(p) => {
-                let p = if last { pull(p, td, tail) } else { p };
-                pb.line_to(p.x, p.y);
-            }
-            PathSegment::QuadTo(a, p) => {
-                let p = if last { pull(p, td, tail) } else { p };
-                pb.quad_to(a.x, a.y, p.x, p.y);
-            }
-            PathSegment::CubicTo(a, b, p) => {
-                let p = if last { pull(p, td, tail) } else { p };
-                pb.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y);
-            }
-            PathSegment::Close => pb.close(),
-        }
-    }
+    geometry::append_mapped(&mut pb, path, |p, position| {
+        let (dir, by) = match position {
+            geometry::PathPosition::Start => (hd, head),
+            geometry::PathPosition::End => (td, tail),
+            geometry::PathPosition::Interior => return p,
+        };
+        Point::from_xy(p.x - dir.x * by, p.y - dir.y * by)
+    });
     pb.finish()
 }
 

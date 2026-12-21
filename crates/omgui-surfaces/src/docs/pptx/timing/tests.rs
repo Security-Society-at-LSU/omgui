@@ -84,3 +84,9 @@ fn click_with_and_after_effects_form_a_tree_with_targets_and_behaviours() {
     let plain = parse_transition(&parse(r#"<p:transition spd="med"><p:push dir="u"/></p:transition>"#).unwrap());
     assert_eq!((plain.effect.as_deref(), plain.duration_ms, plain.advance_on_click), (Some("push"), 750, true));
 }
+
+#[test]
+fn motion_handles_relative_segments_exponents_and_partial_curves() {
+    use MotionSegment::*;
+    assert_eq!(motion_path("m10,2 3-1z l1e-1,2 C3 4 5 L6 7"), [Move(10.0, 2.0), Line(13.0, 1.0), Close, Line(10.1, 4.0)]);
+}

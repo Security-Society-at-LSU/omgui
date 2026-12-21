@@ -69,10 +69,15 @@ fn text_paragraphs(text: &model::TextBody) -> impl Iterator<Item = String> + '_ 
     text.paragraphs.iter().map(|p| p.runs.iter().map(|r| r.text.as_str()).collect())
 }
 
-fn collect_shapes(e: &Element, out: &mut Vec<Shape>) {
-    match &e.kind {
-        ElementKind::Group(children) => children.iter().for_each(|child| collect_shapes(child, out)),
-        _ => out.push(shape_view(e)),
+fn visit_elements<'a>(elements: impl IntoIterator<Item = &'a Element>, visible_only: bool, visit: &mut impl FnMut(&'a Element)) {
+    for e in elements {
+        if visible_only && e.hidden {
+            continue;
+        }
+        visit(e);
+        if let ElementKind::Group(children) = &e.kind {
+            visit_elements(children, visible_only, visit);
+        }
     }
 }
 
@@ -123,9 +128,12 @@ fn joined_text<'a>(paragraphs: impl Iterator<Item = &'a String>) -> Option<Strin
 
 fn slide_view(model: &Presentation, slide: &SlideModel) -> Slide {
     let mut shapes = Vec::new();
-    for e in slide.elements.iter().filter(|e| e.origin == model::Origin::Slide) {
-        collect_shapes(e, &mut shapes);
-    }
+    let own = slide.elements.iter().filter(|e| e.origin == model::Origin::Slide);
+    visit_elements(own, false, &mut |e| {
+        if !matches!(e.kind, ElementKind::Group(_)) {
+            shapes.push(shape_view(e));
+        }
+    });
     let title_at = shapes.iter().position(|s| is_title(s.placeholder.as_deref()));
     let title = title_at.and_then(|i| joined_text(shapes[i].paragraphs.iter()));
     let body = shapes
@@ -178,31 +186,6 @@ impl PptxDoc {
     }
 }
 
-fn collect_links(elements: &[Element], out: &mut Vec<PageLink>) {
-    for e in elements.iter().filter(|e| !e.hidden) {
-        let x = &e.xfrm;
-        let mut push = |target: &LinkTarget| {
-            if !out.iter().any(|l| l.target == *target && (l.x, l.y, l.width, l.height) == (x.x, x.y, x.width, x.height)) {
-                out.push(PageLink { x: x.x, y: x.y, width: x.width, height: x.height, target: target.clone() });
-            }
-        };
-        if let Some(target) = &e.link {
-            push(target);
-        }
-        match &e.kind {
-            ElementKind::Shape(s) => {
-                for run in s.text.iter().flat_map(|t| &t.paragraphs).flat_map(|p| &p.runs) {
-                    if let Some(target) = &run.props.link {
-                        push(target);
-                    }
-                }
-            }
-            ElementKind::Group(children) => collect_links(children, out),
-            _ => {}
-        }
-    }
-}
-
 impl Paged for PptxDoc {
     fn page_count(&self) -> usize {
         self.model.slides.len()
@@ -246,10 +229,23 @@ impl Paged for PptxDoc {
     }
 
     fn links(&self, index: usize) -> Vec<PageLink> {
+        let Some(slide) = self.model.slides.get(index) else { return Vec::new() };
         let mut out = Vec::new();
-        if let Some(slide) = self.model.slides.get(index) {
-            collect_links(&slide.elements, &mut out);
-        }
+        visit_elements(&slide.elements, true, &mut |e| {
+            let x = &e.xfrm;
+            let mut push = |target: &LinkTarget| {
+                if !out.iter().any(|l: &PageLink| l.target == *target && (l.x, l.y, l.width, l.height) == (x.x, x.y, x.width, x.height)) {
+                    out.push(PageLink { x: x.x, y: x.y, width: x.width, height: x.height, target: target.clone() });
+                }
+            };
+            if let Some(target) = &e.link {
+                push(target);
+            }
+            if let ElementKind::Shape(s) = &e.kind {
+                s.text.iter().flat_map(|t| &t.paragraphs).flat_map(|p| &p.runs)
+                    .filter_map(|r| r.props.link.as_ref()).for_each(push);
+            }
+        });
         out
     }
 

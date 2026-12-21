@@ -58,3 +58,10 @@ fn superscript_and_small_caps_shrink_only_their_glyphs() {
     let segs: Vec<(String, f32)> = l.lines[0].segs.iter().map(|s| (s.chars().collect(), s.size)).collect();
     assert_eq!(segs, [("A".to_owned(), 20.0), ("BCSS".to_owned(), 20.0 * SMALL_CAPS_SCALE)]);
 }
+
+#[test]
+fn long_words_tabs_and_final_breaks_wrap_independently() {
+    let text = layout(&body(&["abcd\nx\tz\n"]), (0.0, 0.0, 36.0, 200.0), &Fonts::none());
+    let lines: Vec<String> = text.lines.iter().map(|l| l.segs.iter().flat_map(Seg::chars).collect()).collect();
+    assert_eq!(lines, ["abc", "d", "x", "z", ""]);
+}

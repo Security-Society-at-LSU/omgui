@@ -89,7 +89,7 @@ impl Loader<'_> {
     }
 
     pub(crate) fn table(&self, s: &Scope<'_>, tbl: &Node) -> Table {
-        let columns: Vec<f32> = tbl.child("tblGrid").into_iter().flat_map(|g| g.all("gridCol")).map(|c| emu_attr(c, "w").unwrap_or(0.0)).collect();
+        let columns: Vec<f32> = tbl.items("tblGrid", "gridCol").map(|c| emu_attr(c, "w").unwrap_or(0.0)).collect();
         let pr = tbl.child("tblPr");
         let flag = |name| pr.and_then(|p| p.flag(name)).unwrap_or(false);
         let style = self.table_style(s, pr);
