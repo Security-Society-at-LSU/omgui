@@ -136,7 +136,7 @@ async fn waiting_card_does_not_retain_obsolete_alternating_edits() {
     }
 }
 
-async fn check_waiting_card_edits(rebind: bool) {
+async fn check_waiting_card_edits(should_rebind: bool) {
     let started = start(2, "obsolete", None).await;
     let Started { id, app, writer, mut feed, .. } = started;
     app.set_mode(id, SessionMode::Plan).await.unwrap();
@@ -147,14 +147,14 @@ async fn check_waiting_card_edits(rebind: bool) {
         let dom = app.snapshot(id).unwrap();
         dom.iter().any(|node| plan::is_app_plan(&dom, node.id)).then_some(())
     }).await;
-    if rebind {
+    if should_rebind {
         log.turn(TurnStatus::Cancelled);
         rebind(&app, id).await;
     }
     let order = app.library().live(id).unwrap().reviews;
     let (_, mut projected) = writer.watch(|_| ((), order), Change::project, Revision::apply);
     let guard = locked(&app, id, &app.binding(id).unwrap()).await;
-    for n in 0..if rebind { 1 } else { 8192 } {
+    for n in 0..if should_rebind { 1 } else { 8192 } {
         log.edit(if n % 2 == 0 { first } else { second }, if n % 4 < 2 { "x" } else { "y" });
     }
     let batch = projected.recv().await.unwrap();
