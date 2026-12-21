@@ -1,7 +1,5 @@
 use super::*;
-#[path = "../../tests/common/plan.rs"]
-mod fixture;
-use fixture::{Feed, History, Plan, journal, through};
+use crate::tests::fixture::{self, Feed, History, Plan, journal, through};
 
 mod handoff;
 
@@ -25,6 +23,12 @@ impl History {
 type Answers = tokio::sync::OwnedMutexGuard<()>;
 
 impl Plan {
+    async fn started(key: u8, id: &'static str) -> (Self, History, Feed, Arc<dyn HarnessSession>) {
+        let plan = Self::new(key, id);
+        let (log, feed, running) = plan.start(Some(SessionMode::Plan)).await;
+        (plan, log, feed, running)
+    }
+
     fn answers(&self, running: &Arc<dyn HarnessSession>) -> Arc<AsyncMutex<()>> {
         answer_lock(&self.app.slot(self.id).unwrap(), running).unwrap()
     }
@@ -62,8 +66,7 @@ async fn pass_answers(first: Answers, before_release: impl FnOnce()) -> Answers 
 
 #[tokio::test]
 async fn restored_head_cannot_lend_its_interval_to_a_new_successor() {
-    let plan = Plan::new(17, "restored");
-    let (log, _feed, _running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, _feed, _running) = Plan::started(17, "restored").await;
     let reviews = plan.app.library().live(plan.id).unwrap().reviews;
     let (a, message) = log.entry(TurnStatus::Done, "A");
     log.edit(message, "");
@@ -90,72 +93,64 @@ async fn restored_head_cannot_lend_its_interval_to_a_new_successor() {
 #[tokio::test]
 async fn pre_step_edits_publish_without_waiting_for_an_answer_and_only_the_new_plan_wins() {
     for remove_oldest in [false, true] {
-        check_pre_step_edits(remove_oldest).await;
-    }
-}
-
-async fn check_pre_step_edits(remove_oldest: bool) {
-    let plan = Plan::new(1, "history");
-    let (log, mut feed, _running) = plan.start(None).await;
-    let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
-    let (_, a) = log.entry(TurnStatus::Done, "A");
-    plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
-    if remove_oldest {
-        let step = log.writer.with_dom(plan::open_step).unwrap();
-        log.revise();
-        log.turn(TurnStatus::Cancelled);
-        plan.rebind(&plan.app.binding(plan.id).unwrap(), SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await;
-        log.edit(a, "before removal");
-        log.commit(Draft::remove(step));
-    }
-    through(&mut feed, log.writer.seq()).await;
-    let guard = plan.answers(&plan.app.binding(plan.id).unwrap()).lock_owned().await;
-    for (before, edits) in [(0, 256), (4096, 256), (4096, 4096)] {
-        log.flood(filler, TurnStatus::Cancelled, before);
-        log.alternate(a, edits, (before > 0).then_some(noise));
+        let plan = Plan::new(1, "history");
+        let (log, mut feed, _running) = plan.start(None).await;
+        let (filler, noise) = log.entry(TurnStatus::Cancelled, "");
+        let (_, a) = log.entry(TurnStatus::Done, "A");
+        plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
+        if remove_oldest {
+            let step = log.writer.with_dom(plan::open_step).unwrap();
+            log.revise();
+            log.turn(TurnStatus::Cancelled);
+            plan.rebind(&plan.app.binding(plan.id).unwrap(), SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await;
+            log.edit(a, "before removal");
+            log.commit(Draft::remove(step));
+        }
         through(&mut feed, log.writer.seq()).await;
+        let guard = plan.answers(&plan.app.binding(plan.id).unwrap()).lock_owned().await;
+        for (before, edits) in [(0, 256), (4096, 256), (4096, 4096)] {
+            log.flood(filler, TurnStatus::Cancelled, before);
+            log.alternate(a, edits, (before > 0).then_some(noise));
+            through(&mut feed, log.writer.seq()).await;
+        }
+        drop(guard);
+        log.entry(TurnStatus::Done, "B");
+        log.card(&mut feed).await;
+        log.writer.with_dom(|dom| fixture::only_card(dom, "B"));
+        plan.app.shutdown().await.unwrap();
     }
-    drop(guard);
-    log.entry(TurnStatus::Done, "B");
-    log.card(&mut feed).await;
-    log.writer.with_dom(|dom| fixture::only_card(dom, "B"));
-    plan.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn waiting_card_does_not_retain_obsolete_alternating_edits() {
-    for rebind in [false, true] {
-        check_waiting_card_edits(rebind).await;
-    }
-}
-
-async fn check_waiting_card_edits(should_rebind: bool) {
-    let plan = Plan::new(2, "obsolete");
-    let (log, mut feed, _running) = plan.start(None).await;
-    plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
-    let (_, first) = log.entry(TurnStatus::Done, "first");
-    let (_, second) = log.entry(TurnStatus::Done, "second");
-    fixture::observe(&mut feed, || {
+    for should_rebind in [false, true] {
+        let plan = Plan::new(2, "obsolete");
+        let (log, mut feed, _running) = plan.start(None).await;
+        plan.app.set_mode(plan.id, SessionMode::Plan).await.unwrap();
+        let (_, first) = log.entry(TurnStatus::Done, "first");
+        let (_, second) = log.entry(TurnStatus::Done, "second");
+        fixture::observe(&mut feed, || {
+            let dom = plan.app.snapshot(plan.id).unwrap();
+            dom.iter().any(|node| plan::is_app_plan(&dom, node.id)).then_some(())
+        }).await;
+        if should_rebind {
+            log.turn(TurnStatus::Cancelled);
+            plan.rebind(&plan.app.binding(plan.id).unwrap(), SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await;
+        }
+        let order = plan.app.library().live(plan.id).unwrap().reviews;
+        let (_, mut projected) = log.writer.watch(|_| ((), order), Change::project, Revision::apply);
+        let guard = plan.answers(&plan.app.binding(plan.id).unwrap()).lock_owned().await;
+        for n in 0..if should_rebind { 1 } else { 8192 } {
+            log.edit(if n % 2 == 0 { first } else { second }, if n % 4 < 2 { "x" } else { "y" });
+        }
+        let batch = projected.recv().await.unwrap();
+        assert!(batch.reviews.is_empty());
+        log.drain(&mut feed).await;
+        drop(guard);
         let dom = plan.app.snapshot(plan.id).unwrap();
-        dom.iter().any(|node| plan::is_app_plan(&dom, node.id)).then_some(())
-    }).await;
-    if should_rebind {
-        log.turn(TurnStatus::Cancelled);
-        plan.rebind(&plan.app.binding(plan.id).unwrap(), SessionConfig { mode: Some(SessionMode::Plan), ..Default::default() }).await;
+        assert_eq!(dom.iter().filter(|node| node.is_waiting_decision() && plan::is_app_plan(&dom, node.id)).count(), 1);
+        plan.app.shutdown().await.unwrap();
     }
-    let order = plan.app.library().live(plan.id).unwrap().reviews;
-    let (_, mut projected) = log.writer.watch(|_| ((), order), Change::project, Revision::apply);
-    let guard = plan.answers(&plan.app.binding(plan.id).unwrap()).lock_owned().await;
-    for n in 0..if should_rebind { 1 } else { 8192 } {
-        log.edit(if n % 2 == 0 { first } else { second }, if n % 4 < 2 { "x" } else { "y" });
-    }
-    let batch = projected.recv().await.unwrap();
-    assert!(batch.reviews.is_empty());
-    log.drain(&mut feed).await;
-    drop(guard);
-    let dom = plan.app.snapshot(plan.id).unwrap();
-    assert_eq!(dom.iter().filter(|node| node.is_waiting_decision() && plan::is_app_plan(&dom, node.id)).count(), 1);
-    plan.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -190,8 +185,7 @@ async fn answer_lock_handoff_rechecks_the_earlier_plan_before_the_competitor() {
     let schedules = ["continuous", "drained", "unpolled", "parked", "withdraw", "return", "expose"];
     let cuts = [0, 4095, 4096].into_iter().flat_map(|n| [(n, true), (n, false)]);
     for (schedule, (fillers, restore)) in schedules.into_iter().flat_map(|s| cuts.clone().map(move |cut| (s, cut))) {
-        let plan = Plan::new(4, "handoff");
-        let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+        let (plan, log, mut feed, running) = Plan::started(4, "handoff").await;
         let propose = |text| log.propose(TurnStatus::Done, text).1;
         let filler = log.turn(TurnStatus::Cancelled);
         let answers = plan.answers(&running);
@@ -310,8 +304,7 @@ async fn unusable_plan_does_not_hold_up_journal_publication_on_attach() {
 
 #[tokio::test]
 async fn blank_predecessors_leave_one_executable_plan() {
-    let plan = Plan::new(7, "prefix");
-    let (log, mut feed, _running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, mut feed, _running) = Plan::started(7, "prefix").await;
     through(&mut feed, log.writer.seq()).await;
     let messages = (0..64).map(|i| log.message(log.turn(TurnStatus::Done), format!("Plan {i}"))).collect::<Vec<_>>();
     for &message in &messages[..63] { log.edit(message, " "); }
@@ -321,8 +314,7 @@ async fn blank_predecessors_leave_one_executable_plan() {
 
 #[tokio::test]
 async fn cancelled_plans_stay_out_of_step_replay_but_recover_their_order_when_done() {
-    let plan = Plan::new(8, "withdrawn");
-    let (log, mut feed, _running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, mut feed, _running) = Plan::started(8, "withdrawn").await;
     let reviews = plan.app.library().live(plan.id).unwrap().reviews;
     let newer = log.revise();
     let propose = |text| log.propose(TurnStatus::Done, text).0;
@@ -369,8 +361,7 @@ async fn blank_tail_on_late_attach_uses_the_surviving_assistant_message() {
 #[tokio::test]
 async fn parked_plan_rechecks_withdrawal_and_the_active_step_before_submitting() {
     for change in ["cancel", "advance", "restore", "restore after cancel"] {
-        let plan = Plan::new(10, "permission");
-        let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+        let (plan, log, mut feed, running) = Plan::started(10, "permission").await;
         let propose = |text| log.propose(TurnStatus::Running, text).0;
         let answers = plan.answers(&running);
         let guard = answers.lock().await;

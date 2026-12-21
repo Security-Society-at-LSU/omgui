@@ -113,40 +113,26 @@ impl Application {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_bus::{Authorize, JournalOptions, SessionId, Store};
-    use omgui_bus_api::NodeKey;
-    use omgui_core_api::{Draft, ElementKind, Value};
+    use omgui_core_api::Value;
     use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
-    use omgui_session::library::Library;
     use omgui_settings::app::ApprovalPreference;
-    use omgui_util_api::error::Result;
-
-    struct Authorizer;
-
-    impl Authorize for Authorizer {
-        fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { Ok(()) }
-    }
 
     fn app() -> (tempfile::TempDir, Application) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().join("sessions"), JournalOptions::default()).unwrap();
-        let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(Authorizer)));
-        let app = Application::new(library, dir.path().to_owned(), "test-node".to_owned());
+        let (dir, app) = Application::test_local("test-node");
         app.register_adapter(Arc::new(OmpAdapter::new(OmpAdapterConfig::new("test-node", dir.path().join("omp")))), OMP_APPROVAL_MODES);
         (dir, app)
     }
 
-    fn journal(app: &Application, id: &str, mut attrs: Vec<(&str, Value)>) -> Dom {
+    fn journal(app: &Application, id: &str, attrs: impl IntoIterator<Item = (&'static str, Value)>) -> Dom {
         let writer = app.library().create(id).unwrap().writer;
-        attrs.extend([(attr::ID, id.into()), (attr::HARNESS, OMP.into()), (attr::NODE, app.node().into()), (attr::CREATED, 1i64.into())]);
-        writer.commit_if_revision(0, Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, attrs, "")).unwrap();
+        writer.commit_if_revision(0, crate::tests::session_root(id, OMP, app.node(), 1, attrs)).unwrap();
         writer.with_dom(Dom::clone)
     }
 
     #[test]
     fn workflow_instructions_follow_the_launch_role_not_a_previous_model_pick() {
         let (_dir, app) = app();
-        let dom = journal(&app, "previous", vec![(attr::MODEL_ROLE, "DEEP".into()), (attr::MODEL, "old/model".into())]);
+        let dom = journal(&app, "previous", [(attr::MODEL_ROLE, "DEEP".into()), (attr::MODEL, "old/model".into())]);
         let resumes = app.session_config(OMP, SessionConfig::default(), Some(&dom));
         assert_eq!(resumes.instructions.as_deref(), Some("The active model role is `DEEP`. Follow the RULES.md section for that role."));
         assert!(resumes.model.is_none(), "leave native model restoration to the adapter");
@@ -176,7 +162,7 @@ mod tests {
         assert_eq!(ordinary.approval_mode.as_deref(), Some("always-ask"));
         assert_eq!(ordinary.approval_selection.as_deref(), Some("caller-picker"));
 
-        let child = journal(&app, "child", vec![(attr::DELEGATED_ACCESS, "ask".into()), (attr::MODEL, "child/model".into()), (attr::EFFORT, "low".into())]);
+        let child = journal(&app, "child", [(attr::DELEGATED_ACCESS, "ask".into()), (attr::MODEL, "child/model".into()), (attr::EFFORT, "low".into())]);
         let opts = SessionConfig { session_id: "child".into(), delegated_access: Some(AccessLevel::Full), effort: Some("high".into()), ..options };
         let delegated = app.session_config(OMP, opts, Some(&child));
         assert_eq!(delegated.delegated_access, Some(AccessLevel::Ask));

@@ -179,10 +179,7 @@ mod tests {
     fn command_fixture(harness: &str) -> (MemorySink, NodeId) {
         let sink = MemorySink::new();
         let writer = DomWriter::new(&sink);
-        let root = writer.insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, "local".into()), (attr::HARNESS, harness.into()),
-            (attr::NODE, "fixture".into()), (attr::CREATED, omgui_core_api::Value::from(1i64)),
-        ], "").unwrap();
+        let root = writer.commit(crate::tests::session_root("local", harness, "fixture", 1, [])).unwrap();
         (sink, root)
     }
 

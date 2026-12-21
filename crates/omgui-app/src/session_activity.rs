@@ -394,6 +394,14 @@ mod tests {
         }
     }
 
+    fn running_record(id: &str, question: String) -> BtwRecord {
+        BtwRecord { id: id.into(), question, status: "running".into(), updated_at: 1.0, ..Default::default() }
+    }
+
+    fn complete(record: BtwRecord, answer: &str) -> SessionEvent {
+        SessionEvent::BtwRecord(BtwRecord { answer: answer.into(), status: "complete".into(), updated_at: 2.0, ..record })
+    }
+
     #[async_trait]
     impl HarnessSession for MockBtw {
         async fn send(&self, _prompt: Prompt) -> Result<()> {
@@ -409,18 +417,13 @@ mod tests {
         }
 
         async fn btw(&self, question: String, _record_id: Option<String>) -> Result<BtwRecord> {
-            let running = BtwRecord { id: "r1".into(), question, status: "running".into(), updated_at: 1.0, ..Default::default() };
+            let running = running_record("r1", question);
             if let Some(tx) = self.state.events_tx.locked().as_ref() {
                 let _ = tx.send(SessionEvent::BtwRecord(running.clone()));
                 for delta in ["Because ", "done."] {
                     let _ = tx.send(SessionEvent::BtwDelta { record_id: running.id.clone(), delta: delta.into() });
                 }
-                let _ = tx.send(SessionEvent::BtwRecord(BtwRecord {
-                    answer: "Because done.".into(),
-                    status: "complete".into(),
-                    updated_at: 2.0,
-                    ..running.clone()
-                }));
+                let _ = tx.send(complete(running.clone(), "Because done."));
             }
             self.state.ask_entered.notify_one();
             self.state.release_ask.notified().await;
@@ -457,8 +460,7 @@ mod tests {
     }
 
     async fn launch(app: &Application, id: &str) -> Result<()> {
-        let config = SessionConfig { session_id: id.into(), cwd: app.data_dir().to_owned(), ..Default::default() };
-        app.start("omp", config).await.map(drop)
+        app.start("omp", app.test_config(id)).await.map(drop)
     }
 
     async fn wait_for(reason: &str, ready: impl Fn() -> bool) {
@@ -470,13 +472,7 @@ mod tests {
     }
 
     fn session_root(id: &str, title: &str) -> Draft {
-        Draft::insert(omgui_core_api::DOCUMENT, omgui_core_api::ElementKind::Session, [
-            (attr::ID, omgui_core_api::Value::from(id)),
-            (attr::TITLE, title.into()),
-            (attr::NODE, "test-node".into()),
-            (attr::HARNESS, "omp".into()),
-            (attr::CREATED, 1_i64.into()),
-        ], "")
+        crate::tests::session_root(id, "omp", "test-node", 1, [(attr::TITLE, title.into())])
     }
 
     #[test]
@@ -664,10 +660,7 @@ mod tests {
     #[tokio::test]
     async fn btw_observer_drains_events_while_history_runs_and_merges() {
         let (_dir, app, state) = mock_app();
-        let live = BtwRecord {
-            id: "r-live".into(), question: "live".into(), status: "running".into(), updated_at: 1.0,
-            ..Default::default()
-        };
+        let live = running_record("r-live", "live".into());
         *state.history_records.locked() = vec![
             live.clone(),
             BtwRecord {
@@ -676,9 +669,7 @@ mod tests {
             },
         ];
         launch(&app, "s1").await.unwrap();
-        state.events_tx.locked().as_ref().unwrap().send(SessionEvent::BtwRecord(BtwRecord {
-            answer: "streamed answer".into(), status: "complete".into(), updated_at: 2.0, ..live
-        })).unwrap();
+        state.events_tx.locked().as_ref().unwrap().send(complete(live, "streamed answer")).unwrap();
         let snapshot = || app.btw_snapshot("s1").unwrap();
         wait_for("events should drain while btw_history is still pending", || {
             snapshot().records.first().is_some_and(|r| r.id == "r-live" && r.answer == "streamed answer")
@@ -724,13 +715,12 @@ mod tests {
     #[tokio::test]
     async fn failed_and_cancelled_launches_clear_starting_btw() {
         let (_dir, app, state) = mock_app();
+        let assert_closed = |action: &str| assert!(state.events_tx.locked().as_ref().unwrap().is_closed(),
+            "{action} launch must drop staged starting_btw receiver");
         *state.start.locked() = Some(Box::pin(std::future::ready(fail(Errc::Unsupported, "launch failed"))));
         let err = launch(&app, "s-fail").await.unwrap_err();
         assert_eq!(err.code, Errc::Unsupported);
-        assert!(
-            state.events_tx.locked().as_ref().unwrap().is_closed(),
-            "failed launch must drop staged starting_btw receiver"
-        );
+        assert_closed("failed");
 
         *state.start.locked() = Some(Box::pin(std::future::pending()));
         *state.events_tx.locked() = None;
@@ -739,10 +729,7 @@ mod tests {
         wait_for("start staged btw channel", || state.events_tx.locked().is_some()).await;
         handle.abort();
         let _ = handle.await;
-        assert!(
-            state.events_tx.locked().as_ref().unwrap().is_closed(),
-            "cancelled launch must drop staged starting_btw receiver"
-        );
+        assert_closed("cancelled");
         app.shutdown().await.unwrap();
     }
 }

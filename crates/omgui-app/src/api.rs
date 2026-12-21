@@ -64,17 +64,12 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use omgui_bus::SessionWriter;
-    use omgui_bus_api::NodeKey;
-    use omgui_core_api::{Draft, PatchSink, Value};
+    use omgui_core_api::{Draft, PatchSink};
 
     fn live_catalog() -> (tempfile::TempDir, Application, Arc<SessionWriter>, NodeId, NodeId) {
-        let temp = tempfile::tempdir().unwrap();
-        let app = Application::open_local(temp.path().into(), NodeKey([1; 32]), "local".into()).unwrap();
+        let (temp, app) = Application::test_local("local");
         let writer = app.library().create("s").unwrap().writer;
-        let root = writer.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-            (attr::ID, Value::from("s")), (attr::HARNESS, "omp".into()),
-            (attr::NODE, "local".into()), (attr::CREATED, 100_i64.into()),
-        ], "")).unwrap().node;
+        let root = writer.commit(crate::tests::session_root("s", "omp", "local", 100, [])).unwrap().node;
         let job = writer.commit(Draft::insert(root, ElementKind::Job, [(attr::KIND, "subagent")], "")).unwrap().node;
         (temp, app, writer, root, job)
     }

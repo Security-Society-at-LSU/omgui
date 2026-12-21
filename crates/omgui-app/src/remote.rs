@@ -263,17 +263,8 @@ async fn accept_peer_requests(app: Weak<Inner>, events: broadcast::Receiver<Node
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_bus_api::NodeKey;
     use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, Value, attr};
     use omgui_harness::testing::ScriptedAdapter;
-
-    impl Application {
-        pub(crate) fn test_local(node: &str) -> (tempfile::TempDir, Self) {
-            let dir = tempfile::tempdir().unwrap();
-            let app = Self::open_local(dir.path().into(), NodeKey([1; 32]), node.into()).unwrap();
-            (dir, app)
-        }
-    }
 
     async fn owner(session: &str) -> (tempfile::TempDir, Application, Arc<SessionWriter>) {
         let (dir, app) = Application::test_local("owner");
@@ -283,9 +274,7 @@ mod tests {
     }
 
     async fn start(app: &Application, session: &str) -> Arc<SessionWriter> {
-        app.start("omp", SessionConfig {
-            session_id: session.to_owned(), cwd: app.data_dir().to_owned(), ..Default::default()
-        }).await.unwrap();
+        app.start("omp", app.test_config(session)).await.unwrap();
         app.library().live(session).unwrap().writer
     }
 

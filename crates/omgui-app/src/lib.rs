@@ -180,3 +180,6 @@ pub fn omp_transcript(root: omgui_core_api::NodeId) -> impl omgui_harness::testi
     }
     Fixture(Mapper::new(root))
 }
+
+#[cfg(test)]
+mod tests;

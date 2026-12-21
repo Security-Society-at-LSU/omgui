@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::fixture::{journal, through};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::Prompt;
 use omgui_harness_runtime::SessionConfig;
@@ -18,8 +19,7 @@ fn test_session() -> (TempDir, Application) {
 
 async fn start(app: &Application, mode: Option<SessionMode>, delegated_access: Option<AccessLevel>) -> Arc<dyn HarnessSession> {
     app.start("omp", SessionConfig {
-        session_id: SESSION.into(), cwd: app.data_dir().into(), approval_mode: Some("always-ask".into()),
-        mode, delegated_access, ..Default::default()
+        approval_mode: Some("always-ask".into()), mode, delegated_access, ..app.test_config(SESSION)
     }).await.unwrap()
 }
 
@@ -29,12 +29,6 @@ async fn ask(app: &Application, access: Option<AccessLevel>) -> (Arc<dyn Harness
     let writer = app.library().live(SESSION).unwrap().writer;
     let id = writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id);
     (running, writer, id)
-}
-
-async fn wait_for_journal(feed: &mut tokio::sync::broadcast::Receiver<crate::AppEvent>, ready: impl Fn(u64) -> bool) {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(feed.recv().await.unwrap(), crate::AppEvent::Journal { seq, .. } if ready(seq)) {}
-    }).await.unwrap();
 }
 
 fn policy(value: &str) -> UnattendedSettings {
@@ -60,8 +54,7 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     let (_dir, app) = test_session();
     let mut feed = app.subscribe();
     let (_, writer, id) = ask(&app, None).await;
-    let mut wait_for = async |expected: u64| wait_for_journal(&mut feed, |seq| seq == expected).await;
-    wait_for(writer.seq()).await;
+    through(&mut feed, writer.seq()).await;
     let mut delayed = policy(answer::DENY);
     delayed.approval.as_mut().unwrap().timeout_secs = 600;
     app.set_unattended(delayed.clone());
@@ -74,14 +67,14 @@ async fn removing_a_decision_after_a_text_burst_disarms_its_timeout() {
     let msg = writer.commit(Draft::insert(turn, omgui_core_api::ElementKind::Message, [(attr::ROLE, "assistant")], "")).unwrap().node;
     for _ in 0..4097 { writer.commit(Draft::append(msg, "x")).unwrap(); }
     let removed = writer.commit(Draft::remove(id)).unwrap();
-    wait_for(removed.seq).await;
+    through(&mut feed, removed.seq).await;
     assert!(armed_token(&app, id).is_none());
 
     let next = writer.commit(Draft::insert(turn, omgui_core_api::ElementKind::Decision, [
         (attr::KIND, Value::from(DecisionKind::Approval)), (attr::STATUS, Value::from(DecisionStatus::Waiting)),
     ], "next")).unwrap().node;
     let removed = writer.commit(Draft::remove(msg)).unwrap();
-    wait_for(removed.seq).await;
+    through(&mut feed, removed.seq).await;
     assert!(armed_token(&app, next).is_some());
     app.shutdown().await.unwrap();
 }
@@ -207,7 +200,7 @@ async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
         let mut feed = app.subscribe();
         let running = start(&app, Some(SessionMode::Plan), None).await;
         let writer = app.library().live(SESSION).unwrap().writer;
-        wait_for_journal(&mut feed, |_| true).await;
+        journal(&mut feed, |_| true).await;
         let slot = app.slot(SESSION).unwrap();
         let lane = slot.lane.write().await;
         running.send(Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
@@ -242,7 +235,7 @@ async fn plan_refuses_the_live_approval_after_waiting_for_admission() {
         if let Some(retiring) = retiring {
             retiring.await.unwrap();
         } else {
-            wait_for_journal(&mut feed, |seq| seq >= through).await;
+            journal(&mut feed, |seq| seq >= through).await;
         }
         let answers = std::iter::from_fn(|| writes.try_recv()).filter(|event| {
             matches!(event, omgui_bus::Event::Patch(p) if p.node == id && matches!(&p.op, omgui_core_api::Op::Set { name, .. } if name == attr::ANSWER))

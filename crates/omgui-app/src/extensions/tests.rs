@@ -92,10 +92,8 @@ fn wrapped_acp_mcp_calls_are_never_auto_approved() {
     install(&app, manifest("sample"), Arc::default()).unwrap();
     let entry = app.with_orchestration(|runtime| runtime.state.interop.extensions.lookup("sample")).unwrap();
     let mut dom = Dom::new();
-    let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, ElementKind::Session, [
-        (attr::ID, Value::from("mine")), (attr::TITLE, "Title".into()), (attr::NODE, "node".into()),
-        (attr::HARNESS, "omp".into()), (attr::CREATED, 1_i64.into()),
-    ], ""), 1).unwrap();
+    let session = crate::tests::session_root("mine", "omp", "node", 1, [(attr::TITLE, "Title".into())]);
+    let root = dom.commit(session, 1).unwrap();
     let turn = dom.commit(Draft::insert(root.node, ElementKind::Turn, [(attr::STATUS, "running")], ""), 1).unwrap();
     for (tool, allowed) in [("call_mcp_tool", false), ("delegate", true)] {
         let call = dom.commit(Draft::insert(turn.node, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, "running")], ""), 1).unwrap().node;

@@ -27,8 +27,7 @@ async fn only_a_still_permitted_head_can_spend_an_answer_wait() {
 }
 
 async fn parked(change: &str, schedule: &str, restore: bool) -> (bool, String) {
-    let plan = Plan::new(11, "handoff");
-    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, mut feed, running) = Plan::started(11, "handoff").await;
     let propose = |text| log.propose(if change == "remove B" { TurnStatus::Done } else { TurnStatus::Running }, text);
     let first = plan.answers(&running).lock_owned().await;
     let (a, ma) = propose("A1");
@@ -85,8 +84,7 @@ async fn a_completed_blank_wait_survives_step_exposure_and_rebinding() {
 }
 
 async fn successor(change: &str, split: bool) {
-    let plan = Plan::new(12, "successor");
-    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, mut feed, running) = Plan::started(12, "successor").await;
     let propose = |text| log.propose(TurnStatus::Running, text);
     let first = plan.answers(&running).lock_owned().await;
     let (_, a) = propose("A1");
@@ -162,8 +160,7 @@ async fn reinstatement_keeps_rank_but_cannot_pass_an_advisor_or_denial() {
 
 async fn reinstated(effect: &str, parked: bool) -> String {
     use omgui_settings::app::SessionHook;
-    let plan = Plan::new(14, "reinstated");
-    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, mut feed, running) = Plan::started(14, "reinstated").await;
     let a = log.turn(if effect == "advisor" { TurnStatus::Running } else { TurnStatus::Done });
     catch_up(&log, &mut feed).await;
     let serial = plan.answers(&running);
@@ -224,8 +221,7 @@ async fn a_drain_between_adjacent_plan_wakes_cannot_change_the_approved_prompt()
 }
 
 async fn adjacent_wakes(restore_b: bool, early: bool) {
-    let plan = Plan::new(15, "adjacent");
-    let (log, mut feed, running) = plan.start(Some(SessionMode::Plan)).await;
+    let (plan, log, mut feed, running) = Plan::started(15, "adjacent").await;
     catch_up(&log, &mut feed).await;
     let propose = |text| log.propose(TurnStatus::Done, text);
     let first = plan.answers(&running).lock_owned().await;
