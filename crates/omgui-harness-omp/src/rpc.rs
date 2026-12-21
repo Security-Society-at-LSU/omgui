@@ -146,10 +146,13 @@ pub enum Command {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct QueuedMessages {
-    pub steering: Vec<String>,
-    pub follow_up: Vec<String>,
+pub struct MessageQueues<T> {
+    pub steering: Vec<T>,
+    pub follow_up: Vec<T>,
 }
+
+pub type QueuedMessages = MessageQueues<String>;
+pub type RestoredQueue = MessageQueues<RestoredMessage>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct RemoveQueuedResult {
@@ -203,13 +206,6 @@ pub(super) fn prompt_response(frame: &Value) -> Option<(&str, Result<PromptAck>)
 }
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RestoredQueue {
-    pub steering: Vec<RestoredMessage>,
-    pub follow_up: Vec<RestoredMessage>,
-}
-
-#[derive(Deserialize)]
 pub struct RestoredMessage {
     pub text: String,
 }
@@ -239,7 +235,6 @@ pub struct SessionState {
     pub session_file: Option<String>,
     #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub queued_messages: Option<QueuedMessages>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -523,7 +518,7 @@ impl Incoming {
             return UiRequest::deserialize(&frame).map_or_else(|_| Incoming::Event(Event::Unknown(frame)), Incoming::Ui);
         }
         if frame["type"].as_str().is_some_and(|kind| kind.starts_with("live_")) {
-            return Incoming::Audio(AudioEvent::deserialize(&frame).ok());
+            return Incoming::Audio(AudioEvent::deserialize(frame).ok());
         }
         Incoming::Event(Event::deserialize(&frame).unwrap_or(Event::Unknown(frame)))
     }
@@ -591,7 +586,7 @@ impl Inbound for OmpInbound {
         let incoming = match method {
             "ready" => {
                 if let Some(tx) = self.ready.locked().take() {
-                    let _ = tx.send(Ready::deserialize(&params).unwrap_or_default());
+                    let _ = tx.send(Ready::deserialize(params).unwrap_or_default());
                 }
                 return;
             }
@@ -617,7 +612,7 @@ impl Inbound for OmpInbound {
 pub(crate) fn host_tool_result(id: &Value, output: ToolOutput) -> Value {
     let content: Vec<Value> = output.blocks.into_iter().map(|block| match block {
         OutputBlock::Text(text) => json!({"type": "text", "text": text}),
-        OutputBlock::Image { mime, data } => json!({"type": "image", "data": STANDARD.encode(data), "mimeType": mime}),
+        OutputBlock::Image { mime, data } => json!(ImageContent { data: STANDARD.encode(data), mime_type: mime }),
     }).collect();
     let mut frame = json!({"type": "host_tool_result", "id": id, "result": {}});
     frame["result"]["content"] = Value::Array(content);
@@ -663,16 +658,11 @@ impl RpcClient {
         let command = track_tokio(command, owner).map_err(|error| fail("spawn", RpcError::Io(error)))?;
         let (rpc, _) = StdioRpc::spawn_filtered(command, OmpFrames::default(), |_| Arc::new(inbound), keep_stderr)
             .map_err(|error| fail("spawn", error))?;
-        let ready = match tokio::time::timeout(opts.ready_timeout, async {
-            tokio::select! {
-                biased;
-                Ok(ready) = ready_rx => Ok(ready),
-                error = rpc.closed() => Err(error),
-            }
-        }).await {
-            Ok(Ok(ready)) => ready,
-            Ok(Err(error)) => return Err(fail("ready", error)),
-            Err(_) => {
+        let ready = tokio::select! {
+            biased;
+            Ok(ready) = ready_rx => ready,
+            error = rpc.closed() => return Err(fail("ready", error)),
+            () = tokio::time::sleep(opts.ready_timeout) => {
                 rpc.kill();
                 return Err(fail("ready", RpcError::StartTimeout(opts.ready_timeout)));
             }
@@ -749,8 +739,9 @@ impl RpcClient {
     }
 
     pub(super) fn send_prompt_as(&self, id: &str, message: String, images: Vec<ImageContent>, streaming_behavior: Option<&'static str>) -> Result<()> {
-        let frame = self.frame(Command::Prompt { message, images, streaming_behavior })?;
-        self.rpc.send(&rpc::v1_command(&json!(id), "prompt", frame))
+        let mut frame = self.frame(Command::Prompt { message, images, streaming_behavior })?;
+        frame["id"] = id.into();
+        self.rpc.send(&frame)
     }
 
     pub async fn request_as<T: DeserializeOwned>(&self, id: String, command: Command) -> Result<T> {
@@ -779,7 +770,8 @@ impl RpcClient {
             UiResponse::Answers { id, answers } => (id, "answers", json!(answers)),
             UiResponse::Data { id, data } => (id, "data", json!(data)),
         };
-        let mut frame = json!({"type": "extension_ui_response", "id": id, key: value});
+        let mut frame = json!({"type": "extension_ui_response", "id": id});
+        frame[key] = value;
         if matches!(response, UiResponse::TimedOut { .. }) { frame["timedOut"] = json!(true); }
         self.rpc.send(&frame)
     }
@@ -822,16 +814,15 @@ impl Chunks {
     fn push(&mut self, msg: Value) -> Result<Option<Value>, String> {
         let open = self.open.take();
         let mut chunk = Chunk::deserialize(msg).map_err(|e| e.to_string())?;
-        let fits = match &open {
-            None => chunk.index == 0 && chunk.count > 0,
-            Some((last, _)) => last.chunk_id == chunk.chunk_id && last.index + 1 == chunk.index && last.count == chunk.count && last.byte_length == chunk.byte_length,
-        };
-        if !fits {
-            return Err(format!("chunk {} of `{}` arrived out of order", chunk.index, chunk.chunk_id));
-        }
         let mut bytes = match open {
-            Some((_, bytes)) => bytes,
-            None => Vec::with_capacity(usize::try_from(chunk.byte_length).ok().filter(|_| chunk.byte_length <= self.max_bytes).ok_or_else(|| format!("chunk sequence declares {} bytes, over the limit", chunk.byte_length))?),
+            Some((last, bytes)) if last.chunk_id == chunk.chunk_id && last.index + 1 == chunk.index
+                && last.count == chunk.count && last.byte_length == chunk.byte_length => bytes,
+            None if chunk.index == 0 && chunk.count > 0 => {
+                let capacity = usize::try_from(chunk.byte_length).ok().filter(|_| chunk.byte_length <= self.max_bytes)
+                    .ok_or_else(|| format!("chunk sequence declares {} bytes, over the limit", chunk.byte_length))?;
+                Vec::with_capacity(capacity)
+            }
+            _ => return Err(format!("chunk {} of `{}` arrived out of order", chunk.index, chunk.chunk_id)),
         };
         STANDARD.decode_vec(std::mem::take(&mut chunk.data).as_bytes(), &mut bytes).map_err(|_| "chunk data isn't valid base64".to_owned())?;
         let (got, last) = (bytes.len() as u64, chunk.index + 1 == chunk.count);
