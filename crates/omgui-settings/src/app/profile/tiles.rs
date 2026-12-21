@@ -47,8 +47,7 @@ impl ProfileStore {
     }
 
     pub fn load_tile_instance(&self, slug: &str, tab: &str) -> Option<TileInstance> {
-        let path = self.tile_instance_path(slug, tab).ok()?;
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        omgui_fs::read_json(&self.tile_instance_path(slug, tab).ok()?).ok().flatten()
     }
 
     pub fn save_tile_instance(&self, slug: &str, tab: &str, instance: &TileInstance) -> Result<()> {
@@ -59,10 +58,7 @@ impl ProfileStore {
 
     pub fn remove_tile_instance(&self, slug: &str, tab: &str) -> Result<()> {
         let path = self.tile_instance_path(slug, tab)?;
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(omgui_util_api::error::Error::from(e)).with_context(|| path.display()),
-            _ => Ok(()),
-        }
+        omgui_fs::optional(std::fs::remove_file(&path)).with_context(|| path.display()).map(drop)
     }
 }
 

@@ -85,7 +85,7 @@ fn creating_profiles_round_trip_collide_and_reserve_command_slugs() {
     }
 
     write_asset(store.path("new"), "version = 1\nname = \"External\"\n");
-    assert!(store.list().contains(&("new".to_owned(), "External".to_owned())));
+    assert!(store.list_with(None).contains(&("new".to_owned(), "External".to_owned())));
     assert_eq!(store.load("new").unwrap().name.as_str(), "External");
     assert_eq!(store.create("New", &Profile::default()).unwrap(), "new-4");
 
@@ -283,7 +283,7 @@ fn recover_never_touches_the_active_profile() {
     fs::write(dir.path().join("profiles/.recovery"), "not a directory").unwrap();
     assert!(store.recover(&slug, &complex_profile()).is_err());
     assert_eq!(store.load(&slug).unwrap().name.as_str(), "keep");
-    assert!(!store.list().iter().any(|(s, _)| s == ".recovery"), "list never reports .recovery");
+    assert!(!store.list_with(None).iter().any(|(s, _)| s == ".recovery"), "list never reports .recovery");
 }
 
 #[test]
@@ -294,11 +294,11 @@ fn manage_profiles_rename_delete_and_broken() {
     let active = store.create("active", &Profile::default()).unwrap();
     store.create("other", &Profile::default()).unwrap();
 
-    assert!(store.list().contains(&("broken".to_string(), "broken".to_string())));
+    assert!(store.list_with(None).contains(&("broken".to_string(), "broken".to_string())));
     assert_eq!(store.load("broken").unwrap_err().code, Errc::Parse);
 
     store.rename("good", "After").unwrap();
-    assert!(store.list().contains(&("good".to_string(), "After".to_string())));
+    assert!(store.list_with(None).contains(&("good".to_string(), "After".to_string())));
     assert!(store.rename("good", "   ").unwrap_err().code == Errc::InvalidArgument);
     assert_eq!(store.load("good").unwrap().name.as_str(), "After");
 
@@ -308,7 +308,7 @@ fn manage_profiles_rename_delete_and_broken() {
     assert!(!store.dir("broken").exists());
     store.delete("other", &active).unwrap();
     store.delete("good", &active).unwrap();
-    assert_eq!(store.list().len(), 1);
+    assert_eq!(store.list_with(None).len(), 1);
     assert!(store.delete(&active, "elsewhere").unwrap_err().code == Errc::Rejected);
     assert!(store.dir(&active).exists());
 }

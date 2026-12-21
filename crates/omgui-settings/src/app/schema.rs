@@ -6,7 +6,6 @@ use omgui_settings_api::{DEFAULT_PORT, DEFAULT_TAILSCALE, ProjectTools, RemoteHo
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use toml::Table;
 
 pub const CURRENT_VERSION: u32 = 1;
@@ -349,11 +348,7 @@ pub struct UpdaterSettings {
     #[serde(default = "six_hours")] pub check_interval_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub github_token: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub trusted_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "UpdateChannel::is_stable")] pub channel: UpdateChannel,
-}
-
-impl UpdaterSettings {
-    pub fn check_interval(&self) -> Duration { Duration::from_secs(self.check_interval_secs) }
+    #[serde(default, skip_serializing_if = "is_default")] pub channel: UpdateChannel,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,10 +357,6 @@ pub enum UpdateChannel {
     #[default]
     Stable,
     Nightly,
-}
-
-impl UpdateChannel {
-    pub fn is_stable(&self) -> bool { *self == Self::Stable }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

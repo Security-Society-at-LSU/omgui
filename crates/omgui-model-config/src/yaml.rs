@@ -65,19 +65,7 @@ impl YamlDocument {
         Some(items(value).iter().filter_map(Yaml::as_str))
     }
 
-    pub fn set(&mut self, path: &[&str], value: Yaml) -> Result<()> {
-        self.put(path, Some(value))
-    }
-
-    pub fn remove(&mut self, path: &[&str]) -> Result<bool> {
-        self.update(path, None)
-    }
-
-    pub fn put(&mut self, path: &[&str], value: Option<Yaml>) -> Result<()> {
-        self.update(path, value).map(drop)
-    }
-
-    pub(crate) fn update(&mut self, path: &[&str], value: Option<Yaml>) -> Result<bool> {
+    pub fn update(&mut self, path: &[&str], value: Option<Yaml>) -> Result<bool> {
         if path.is_empty() { return Err(unsupported(&self.what, "empty key path")); }
         if self.get(path) == value.as_ref() { return Ok(value.is_some()); }
         let mut expected = self.root.clone();
@@ -288,12 +276,12 @@ fn split_comment(rest: &str) -> (&str, Option<&str>) {
     (rest.trim(), None)
 }
 
-fn render_inline(value: &Yaml) -> Option<String> {
+fn render_inline(value: &Yaml) -> Option<Cow<'_, str>> {
     Some(match value {
         Yaml::String(s) => render_string(s),
-        Yaml::Integer(n) => n.to_string(),
-        Yaml::Real(r) => r.clone(),
-        Yaml::Boolean(b) => b.to_string(),
+        Yaml::Integer(n) => n.to_string().into(),
+        Yaml::Real(r) => Cow::Borrowed(r),
+        Yaml::Boolean(b) => b.to_string().into(),
         Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => "null".into(),
         Yaml::Array(a) if a.is_empty() => "[]".into(),
         Yaml::Hash(h) if h.is_empty() => "{}".into(),
@@ -301,7 +289,7 @@ fn render_inline(value: &Yaml) -> Option<String> {
     })
 }
 
-fn render_key(key: &Yaml) -> String { render_inline(key).unwrap_or_else(|| "null".into()) }
+fn render_key(key: &Yaml) -> Cow<'_, str> { render_inline(key).unwrap_or_else(|| "null".into()) }
 
 fn render_value(out: &mut String, value: &Yaml, comment: Option<&str>, indent: usize, unit: usize, newline: &str, after_dash: bool) {
     let inline = render_inline(value);
@@ -327,8 +315,8 @@ fn render_value(out: &mut String, value: &Yaml, comment: Option<&str>, indent: u
     }
 }
 
-fn render_string(s: &str) -> String {
-    if plain_safe(s) { s.to_owned() } else { serde_json::to_string(s).expect("JSON string") }
+fn render_string(s: &str) -> Cow<'_, str> {
+    if plain_safe(s) { Cow::Borrowed(s) } else { Cow::Owned(serde_json::to_string(s).expect("JSON string")) }
 }
 
 fn plain_safe(s: &str) -> bool {
@@ -374,7 +362,7 @@ pub fn to_json(value: &Yaml) -> serde_json::Value {
         Yaml::Real(r) => r.parse::<f64>().map_or(J::Null, J::from),
         Yaml::Boolean(b) => J::Bool(*b),
         Yaml::Array(a) => J::Array(a.iter().map(to_json).collect()),
-        Yaml::Hash(h) => J::Object(h.iter().map(|(k, v)| (k.as_str().map_or_else(|| render_key(k), str::to_owned), to_json(v))).collect()),
+        Yaml::Hash(h) => J::Object(h.iter().map(|(k, v)| (k.as_str().map_or_else(|| render_key(k).into_owned(), str::to_owned), to_json(v))).collect()),
         Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => J::Null,
     }
 }

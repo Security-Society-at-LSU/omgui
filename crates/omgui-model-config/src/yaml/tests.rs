@@ -29,7 +29,7 @@ fn edits_preserve_layout() {
     ];
     for (input, path, value, expected) in cases {
         let mut d = YamlDocument::parse(input, "x").unwrap();
-        d.put(path, value.clone()).unwrap();
+        d.update(path, value.clone()).unwrap();
         assert_eq!(d.text(), expected, "{path:?}");
         assert_eq!(d.get(path), value.as_ref());
     }
@@ -39,7 +39,7 @@ fn edits_preserve_layout() {
 fn misreadable_values_are_quoted_and_odd_files_refused() {
     let mut d = YamlDocument::parse("", "x").unwrap();
     for (k, v) in [("a", "yes"), ("b", "1.5"), ("c", "@smol"), ("d", "x: y"), ("e", "!op read"), ("hex", "0x20"), ("exp", "2e5"), ("inf", ".Inf")] {
-        d.set(&[k], ystr(v)).unwrap();
+        d.update(&[k], Some(ystr(v))).unwrap();
         assert_eq!(d.get(&[k]), Some(&ystr(v)));
     }
     assert!(d.text().contains("e: \"!op read\""));
@@ -52,10 +52,10 @@ fn misreadable_values_are_quoted_and_odd_files_refused() {
 fn unsupported_edits_do_not_change_the_document() {
     let input = "keep: 1\nbranch: {key: value, peer: 2}\n";
     let mut doc = YamlDocument::parse(input, "x").unwrap();
-    assert_eq!(doc.remove(&[]).unwrap_err().code, Errc::Unsupported);
-    assert_eq!(doc.remove(&["branch", "key"]).unwrap_err().code, Errc::Unsupported);
-    assert_eq!(doc.set(&["branch", "key"], ystr("new")).unwrap_err().code, Errc::Unsupported);
-    let error = doc.set(&["keep", "nested"], ystr("invalid")).unwrap_err();
+    assert_eq!(doc.update(&[], None).unwrap_err().code, Errc::Unsupported);
+    assert_eq!(doc.update(&["branch", "key"], None).unwrap_err().code, Errc::Unsupported);
+    assert_eq!(doc.update(&["branch", "key"], Some(ystr("new"))).unwrap_err().code, Errc::Unsupported);
+    let error = doc.update(&["keep", "nested"], Some(ystr("invalid"))).unwrap_err();
     assert_eq!(error.message, "cannot edit x: `keep` is not a mapping");
     assert_eq!(doc.text(), input);
     assert_eq!(doc.get(&["branch", "key"]), Some(&ystr("value")));

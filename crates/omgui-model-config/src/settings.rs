@@ -263,7 +263,7 @@ fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[Mo
 fn apply_custom_providers(models: &mut ModelsYml, before: &[CustomProvider], after: &[CustomProvider], errors: &mut Vec<ValidationError>) -> bool {
     let mut changed = false;
     for old in before.iter().filter(|old| !after.iter().any(|new| new.id == old.id)) {
-        changed |= tried(errors, &format!("Custom providers › {}", old.id), models.doc.remove(&["providers", old.id.as_str()]));
+        changed |= tried(errors, &format!("Custom providers › {}", old.id), models.doc.update(&["providers", old.id.as_str()], None));
     }
     for new in after {
         let old = before.iter().find(|old| old.id == new.id);
@@ -314,7 +314,7 @@ fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, n
     }
     let mut doc = models.doc.clone();
     for (key, value) in edits {
-        doc.put(&["providers", new.id.as_str(), key], value)?;
+        doc.update(&["providers", new.id.as_str(), key], value)?;
     }
     models.doc = doc;
     Ok(())

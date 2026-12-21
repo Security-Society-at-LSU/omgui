@@ -6,7 +6,7 @@ use omgui_fs::write_atomic;
 
 use omgui_settings_api::selector::invalid;
 use omgui_settings_api::selector::THINKING_LEVELS;
-use super::yaml::{YamlDocument, load_root, ystr, ystrs};
+use super::yaml::{Yaml, YamlDocument, load_root, ystr, ystrs};
 
 const MAX_NAME_LEN: usize = 64;
 
@@ -33,11 +33,11 @@ impl AgentDefinition {
     pub fn tools(&self) -> Option<Vec<String>> { self.list_key("tools") }
     pub fn spawns(&self) -> Option<Vec<String>> { self.list_key("spawns") }
     pub fn body(&self) -> &str { &self.body }
-    pub fn set_name(&mut self, name: &str) -> Result<()> { self.front.set(&["name"], ystr(name)) }
-    pub fn set_description(&mut self, description: &str) -> Result<()> { self.front.set(&["description"], ystr(description)) }
-    pub fn set_thinking_level(&mut self, level: Option<&str>) -> Result<()> { self.front.put(&["thinkingLevel"], level.map(ystr)) }
-    pub fn set_tools(&mut self, tools: Option<Vec<String>>) -> Result<()> { self.front.put(&["tools"], tools.map(ystrs)) }
-    pub fn set_spawns(&mut self, spawns: Option<Vec<String>>) -> Result<()> { self.front.put(&["spawns"], spawns.map(ystrs)) }
+    pub fn set_name(&mut self, name: &str) -> Result<()> { self.set("name", Some(ystr(name))) }
+    pub fn set_description(&mut self, description: &str) -> Result<()> { self.set("description", Some(ystr(description))) }
+    pub fn set_thinking_level(&mut self, level: Option<&str>) -> Result<()> { self.set("thinkingLevel", level.map(ystr)) }
+    pub fn set_tools(&mut self, tools: Option<Vec<String>>) -> Result<()> { self.set("tools", tools.map(ystrs)) }
+    pub fn set_spawns(&mut self, spawns: Option<Vec<String>>) -> Result<()> { self.set("spawns", spawns.map(ystrs)) }
     pub fn set_body(&mut self, body: impl Into<String>) { self.body = body.into() }
 
     pub fn model(&self) -> Option<Vec<String>> { self.list_key("model") }
@@ -51,7 +51,7 @@ impl AgentDefinition {
             1 => models.pop().map(ystr),
             _ => Some(ystrs(models)),
         };
-        self.front.put(&["model"], value)
+        self.set("model", value)
     }
 
     pub fn to_text(&self) -> String {
@@ -59,6 +59,10 @@ impl AgentDefinition {
         let crlf = self.open.ends_with("\r\n").then(|| front.replace('\n', "\r\n"));
         let front = crlf.as_deref().unwrap_or(front);
         format!("{}{front}{}{}", self.open, self.close, self.body)
+    }
+
+    fn set(&mut self, key: &str, value: Option<Yaml>) -> Result<()> {
+        self.front.update(&[key], value).map(drop)
     }
 
     fn str_key(&self, key: &str) -> Option<&str> {

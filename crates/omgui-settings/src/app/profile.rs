@@ -1,7 +1,7 @@
 use crate::app::schema::Appearance;
 use omgui_settings_api::theme::{valid_control_id, valid_slug};
 use super::{Button, Stamp, TileDef, invalid};
-use omgui_util_api::error::{Context, Errc, Error, Result, fail};
+use omgui_util_api::error::{Context, Errc, Result, fail};
 use omgui_fs::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -196,10 +196,6 @@ impl ProfileStore {
 
     fn slugs(&self) -> impl Iterator<Item = String> {
         self.entries().filter_map(|(slug, entry)| (valid_slug(&slug) && entry.path().is_dir()).then_some(slug))
-    }
-
-    pub fn list(&self) -> Vec<(String, String)> {
-        self.list_with(None)
     }
 
     pub fn list_with(&self, known: Option<(&str, &str)>) -> Vec<(String, String)> {
@@ -474,11 +470,7 @@ fn scan_dir(dir: &Path, out: &mut BTreeMap<PathBuf, Stamp>, fingerprint_scripts:
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    let meta = match std::fs::symlink_metadata(src) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(Error::from(err)).with_context(|| src.display()),
-    };
+    let Some(meta) = omgui_fs::optional(src.symlink_metadata()).with_context(|| src.display())? else { return Ok(()) };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
     }
