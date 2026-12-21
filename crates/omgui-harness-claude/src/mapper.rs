@@ -18,7 +18,7 @@ use omgui_util_api::time::now_ms;
 use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
@@ -117,12 +117,6 @@ fn token_window(value: &str) -> Option<i64> {
     number.parse::<i64>().ok()?.checked_mul(scale).filter(|window| *window >= 100_000)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Key {
-    Message(NodeId),
-    Call(String),
-}
-
 #[derive(Clone, Copy)]
 struct StreamBlock {
     kind: &'static str,
@@ -164,7 +158,7 @@ impl Streaming {
 
 struct Call {
     node: NodeId,
-    tool: String,
+    app_tool: Option<String>,
     input: Value,
     job: Option<NodeId>,
     task: Option<TaskProjection>,
@@ -259,7 +253,8 @@ pub struct Mapper {
     native: NativeHistory,
     sink: Arc<dyn PatchSink>,
     ledger: TurnLedger,
-    open: HashMap<Key, NodeId>,
+    open_messages: HashSet<NodeId>,
+    open_calls: HashMap<Arc<str>, NodeId>,
     title_revision: u64,
     permission_revision: u64,
     pub(super) caller: permission::CallerPermission,
@@ -268,7 +263,7 @@ pub struct Mapper {
     confirmed_permission: bool,
     launch_preference: Option<(String, String)>,
     stream: Option<Streaming>,
-    calls: HashMap<String, Call>,
+    calls: HashMap<Arc<str>, Call>,
     jobs: HashMap<String, NodeId>,
     pending: Vec<Pending>,
     steers: HashMap<String, Steer>,
@@ -435,7 +430,7 @@ impl Mapper {
                         job: node.id, tool: Some(tool.to_owned()), run: node.str_attr(AGENT_RUN_ID).map(str::to_owned), terminal: None,
                     });
                 }
-                if let Some((id, member)) = workflow::Snapshot::from_job(node) {
+                if let Some(member) = workflow::Snapshot::from_subagent(node, id) {
                     native.workflow_members.insert(id.to_owned(), (node.id, member));
                 }
             } else if turn == Some(node.parent) && confirmed_message(node) {
@@ -475,7 +470,8 @@ impl Mapper {
 
     fn new_attempt(sink: Arc<dyn PatchSink>, root: NodeId, session: SessionProjection, native: NativeHistory) -> Self {
         let (ledger, calls, jobs) = (TurnLedger::new(root), HashMap::new(), HashMap::new());
-        Self { activity: Activity::default(), sink, ledger, open: HashMap::new(), session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
+        Self { activity: Activity::default(), sink, ledger, open_messages: HashSet::new(), open_calls: HashMap::new(),
+            session, native, title_revision: 0, permission_revision: 0, confirmed_init: false, confirmed_permission: false, launch_preference: None, stream: None, calls, jobs, pending: Vec::new(), steers: HashMap::new(), foreground_agents: HashMap::new(), shell_tasks: HashMap::new(), subagents: HashMap::new(), discarded_agents: HashMap::new(), terminal_tasks: HashMap::new(), workflows: HashMap::new(), open_compaction: None, pending_opening: None, active_prompts: BTreeSet::new(), queued_opening_order: None, retry: None, stopping: None,
             caller: Default::default(), delegated_mode: None,
             mcp_auth_required: BTreeSet::new(), mcp_announced: BTreeSet::new(), app_capabilities: Default::default(), restore_plan: false, endpoint: None, version_warning: false, context: None, context_window: None, compact_window: None, compact_percent: None }
     }
@@ -714,7 +710,8 @@ impl Mapper {
 
     fn begin_turn(&mut self, id: &str) -> Result<NodeId> {
         let node = self.ledger.begin(&DomWriter::new(&*self.sink), None)?;
-        self.open.clear();
+        self.open_calls.clear();
+        self.open_messages.clear();
         self.w().set(node, attr::STARTED, now_ms())?;
         if !id.is_empty() {
             self.w().set(node, attr::ID, id)?;
@@ -762,14 +759,14 @@ impl Mapper {
         }
         let writer = DomWriter::new(&*self.sink);
         if status == TurnStatus::Done {
-            for (_, node) in self.open.extract_if(|key, _| matches!(key, Key::Message(_))) {
+            for node in self.open_messages.extract_if(|_| true) {
                 writer.set(node, attr::STATUS, MessageStatus::Done)?;
             }
         }
-        let open = std::mem::take(&mut self.open);
-        self.ledger.end_turn(&writer, status, open.values().copied(), |_| {})?;
-        for (key, node) in open {
-            let Key::Call(id) = key else { continue };
+        let open = std::mem::take(&mut self.open_calls);
+        let unfinished = self.open_messages.drain().chain(open.values().copied());
+        self.ledger.end_turn(&writer, status, unfinished, |_| {})?;
+        for (id, node) in open {
             self.calls.remove(&id);
             self.w().set(node, attr::ENDED, now_ms())?;
         }
@@ -1088,7 +1085,7 @@ impl Mapper {
     }
 
     pub(super) fn is_turn_progress(&self, kind: &str, raw: &Value) -> bool {
-        let active_call = |id: &Value| id.as_str().is_some_and(|id| self.open.contains_key(&Key::Call(id.to_owned())));
+        let active_call = |id: &Value| id.as_str().is_some_and(|id| self.open_calls.contains_key(id));
         match kind {
             "assistant" | "stream_event" => foreground_response(kind, raw),
             "user" => raw["parent_tool_use_id"].is_null() && raw["isReplay"] != true
@@ -1463,7 +1460,7 @@ impl Mapper {
 
     fn end_task(&mut self, task: &str, status: JobStatus, summary: Option<&str>) -> Result<()> {
         let Some(job) = self.jobs.get(task).copied() else { return Ok(()) };
-        if let Some(tool) = self.foreground_agents.remove(task) && let Some(call) = self.calls.get_mut(&tool) {
+        if let Some(tool) = self.foreground_agents.remove(task) && let Some(call) = self.calls.get_mut(tool.as_str()) {
             call.job = None;
         }
         let writer = DomWriter::new(&*self.sink);
@@ -1547,8 +1544,10 @@ impl Mapper {
             let attrs = [(attr::TOOL, V::from(tool)), (attr::CALL_ID, id.into()), (attr::STATUS, CallStatus::Running.into()), (attr::STARTED, V::Int(now_ms()))];
             let node = self.w().insert(turn, E::Call, attrs, "")?;
             let target = self.w().insert(node, E::Input, [(attr::FORMAT, "json")], text)?;
-            self.open.insert(Key::Call(id.to_owned()), node);
-            self.calls.insert(id.to_owned(), Call { node, tool: tool.into(), input: Value::Null, job: None, task: None });
+            let id = Arc::<str>::from(id);
+            self.open_calls.insert(id.clone(), node);
+            let app_tool = tool.starts_with("mcp__").then(|| tool.to_owned());
+            self.calls.insert(id, Call { node, app_tool, input: Value::Null, job: None, task: None });
             return Ok(StreamBlock { kind, node, target, streamed: false });
         }
         let model = match message {
@@ -1557,15 +1556,15 @@ impl Mapper {
         };
         let attrs = assistant_attrs(kind == "thinking", model, None);
         let node = self.w().insert(turn, E::Message, attrs, text)?;
-        self.open.insert(Key::Message(node), node);
+        self.open_messages.insert(node);
         Ok(StreamBlock { kind, node, target: node, streamed: false })
     }
 
     fn finish_message(&mut self, node: NodeId) -> Result<()> {
-        match self.open.remove(&Key::Message(node)) {
-            Some(_) => self.w().set(node, attr::STATUS, MessageStatus::Done),
-            None => Ok(()),
+        if self.open_messages.remove(&node) {
+            self.w().set(node, attr::STATUS, MessageStatus::Done)?;
         }
+        Ok(())
     }
 
     fn complete_call(&mut self, call: NodeId, mut block: Value) -> Result<()> {
@@ -1694,7 +1693,7 @@ impl Mapper {
         apps::strip_reference(&mut block);
         let id = block["tool_use_id"].as_str().unwrap_or_default();
         let Some(call) = self.calls.get_mut(id) else { return self.ext("tool_result", &block).map(|()| None) };
-        let candidate = (self.app_capabilities.capture && call.tool.starts_with("mcp__")).then(|| (call.tool.clone(), std::mem::take(&mut call.input)));
+        let candidate = call.app_tool.as_ref().filter(|_| self.app_capabilities.capture).map(|tool| (tool.clone(), call.input.take()));
         let (node, job, task) = (call.node, call.job, call.task.take());
         let content = &block["content"];
         let (text, json) = render_content(content);
@@ -1711,7 +1710,7 @@ impl Mapper {
         let result = insert_result(&w, node, text, Some(is_error), attrs)?;
         if uuid.is_some() && let Some(turn) = self.turn() { self.allocate_cursor(turn, result)?; }
         self.w().close(node, if is_error { CallStatus::Error } else { CallStatus::Done })?;
-        self.open.remove(&Key::Call(id.to_owned()));
+        self.open_calls.remove(id);
         let status = if is_error { JobStatus::Error } else { JobStatus::Done };
         if let Some(task) = self.foreground_agents.iter().find_map(|(task, tool)| (tool == id).then(|| task.clone())) {
             self.end_task(&task, status, None)?;

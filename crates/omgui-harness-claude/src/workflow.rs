@@ -1,3 +1,4 @@
+use omgui_codec::ledger::{sync_attr, update_attr};
 use omgui_harness_runtime::insert_root;
 use omgui_harness_runtime::SessionConfig;
 use omgui_harness_api::SubagentTranscript;
@@ -118,21 +119,16 @@ impl Member {
             writer.set(self.node, attr::STARTED, started)?;
             self.started = Some(started);
         }
-        if self.title != title {
-            writer.set(self.node, attr::TITLE, title.as_str())?;
-            self.title = title;
-        }
+        sync_attr(writer, self.node, attr::TITLE, &mut self.title, title)?;
         if let Some(agent) = row["agentId"].as_str().filter(|id| safe_id(id) && self.agent.as_deref() != Some(*id)) {
             writer.set(self.node, AGENT, agent)?;
             self.agent = Some(agent.to_owned());
         }
-        if let Some(prompt) = row["promptPreview"].as_str().filter(|text| !text.is_empty() && self.prompt != *text) {
-            writer.set(self.node, PROMPT, prompt)?;
-            self.prompt = prompt.to_owned();
-        }
-        if let Some(result) = row["resultPreview"].as_str().filter(|text| self.result != *text) {
-            writer.set_text(self.node, result)?;
-            self.result = result.to_owned();
+        let prompt = row["promptPreview"].as_str().filter(|text| !text.is_empty());
+        for (key, current, next) in [(PROMPT, &mut self.prompt, prompt), (omgui_core_api::schema::TEXT, &mut self.result, row["resultPreview"].as_str())] {
+            if let Some(next) = next && update_attr(writer, self.node, key, Some(current.as_str()), Some(next))? {
+                *current = next.to_owned();
+            }
         }
         self.show_status(writer, visible_status(status, coordinator))
     }
@@ -173,18 +169,16 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn from_job(node: &Node) -> Option<(&str, Self)> {
-        if node.kind != ElementKind::Job || node.str_attr(attr::KIND) != Some(JobKind::Subagent.as_str())
-            || node.bool_attr(attr::CANCELLABLE) != Some(false) { return None }
-        let id = node.str_attr(attr::ID)?;
+    pub fn from_subagent(node: &Node, id: &str) -> Option<Self> {
+        if node.bool_attr(attr::CANCELLABLE) != Some(false) { return None }
         let (task, index) = id.split_once('#')?;
         if !safe_id(task) || index.parse::<u64>().is_err() { return None }
         let status = node.str_attr(attr::STATUS).and_then(JobStatus::parse)?;
         let status = if status == JobStatus::Running { JobStatus::Cancelled } else { status };
         let location = node.str_attr(RUN).zip(node.str_attr(AGENT))
             .filter(|(run, agent)| safe_id(run) && safe_id(agent)).map(|(run, agent)| (run.into(), agent.into()));
-        Some((id, Self { title: node.str_attr(attr::TITLE).unwrap_or(id).to_owned(),
-            prompt: node.str_attr(PROMPT).unwrap_or_default().to_owned(), result: node.text.clone(), status, location }))
+        Some(Self { title: node.str_attr(attr::TITLE).unwrap_or(id).to_owned(),
+            prompt: node.str_attr(PROMPT).unwrap_or_default().to_owned(), result: node.text.clone(), status, location })
     }
 
     pub fn transcript_path(&self, subagents: &Path) -> Option<PathBuf> {
