@@ -16,10 +16,9 @@ use rmcp::service::{NotificationContext, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, Peer, RoleClient, ServiceExt};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::Filter;
 use crate::spec::ServerSpec;
@@ -85,11 +84,11 @@ pub fn surface_uri(resource: &Resource) -> Option<SurfaceUri> {
     resource.uri.parse().ok()
 }
 
-fn unknown(name: &str) -> Error {
+pub(crate) fn unknown(name: &str) -> Error {
     omgui_util_api::error::err(Errc::NotFound, format!("no server named `{name}`"))
 }
 
-fn taken(name: &str) -> Error {
+pub(crate) fn taken(name: &str) -> Error {
     omgui_util_api::error::err(Errc::AlreadyExists, format!("a server named `{name}` already exists"))
 }
 
@@ -112,7 +111,14 @@ struct Inner {
 struct Entry {
     spec: ServerSpec,
     shared: Arc<Shared>,
-    run: Option<(CancellationToken, JoinHandle<()>)>,
+    run: Option<(DropGuard, JoinHandle<()>)>,
+}
+
+impl Entry {
+    fn cancel(&mut self) -> Option<JoinHandle<()>> {
+        // Dropping the guard signals the supervisor before callers wait for it.
+        self.run.take().map(|(_, task)| task)
+    }
 }
 
 struct Shared {
@@ -192,8 +198,8 @@ impl Manager {
     }
 
     pub async fn remove(&self, name: &str) -> Result<ServerSpec> {
-        let entry = self.inner.servers.locked().remove(name).ok_or_else(|| unknown(name))?;
-        finish(entry.run).await;
+        let mut entry = self.inner.servers.locked().remove(name).ok_or_else(|| unknown(name))?;
+        if let Some(task) = entry.cancel() { let _ = task.await; }
         let _ = self.inner.events.send(Event::Removed { server: name.to_owned() });
         Ok(entry.spec)
     }
@@ -224,9 +230,9 @@ impl Manager {
             let mut servers = self.inner.servers.locked();
             let entry = servers.get_mut(name).ok_or_else(|| unknown(name))?;
             entry.spec.enabled = false;
-            entry.run.take()
+            entry.cancel()
         };
-        finish(run).await;
+        if let Some(task) = run { let _ = task.await; }
         Ok(())
     }
 
@@ -236,9 +242,8 @@ impl Manager {
     }
 
     pub async fn shutdown(&self) {
-        let runs: Vec<_> = self.inner.servers.locked().values_mut().filter_map(|entry| entry.run.take()).collect();
-        runs.iter().for_each(|(stop, _)| stop.cancel());
-        for (_, task) in runs {
+        let tasks: Vec<_> = self.inner.servers.locked().values_mut().filter_map(Entry::cancel).collect();
+        for task in tasks {
             let _ = task.await;
         }
     }
@@ -316,7 +321,7 @@ impl Manager {
         self.inner.servers.locked().get(server).map(|entry| entry.shared.clone()).ok_or_else(|| unknown(server))
     }
 
-    fn spawn(&self, entry: &Entry) -> (CancellationToken, JoinHandle<()>) {
+    fn spawn(&self, entry: &Entry) -> (DropGuard, JoinHandle<()>) {
         let stop = CancellationToken::new();
         let supervisor = Supervisor {
             spec: entry.spec.clone(),
@@ -325,20 +330,7 @@ impl Manager {
             options: self.inner.options.clone(),
             stop: stop.clone(),
         };
-        (stop, tokio::spawn(supervisor.run()))
-    }
-}
-
-async fn finish(run: Option<(CancellationToken, JoinHandle<()>)>) {
-    if let Some((stop, task)) = run {
-        stop.cancel();
-        let _ = task.await;
-    }
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        self.servers.locked().values().filter_map(|entry| entry.run.as_ref()).for_each(|(stop, _)| stop.cancel());
+        (stop.drop_guard(), tokio::spawn(supervisor.run()))
     }
 }
 
@@ -433,22 +425,6 @@ async fn last_line(stderr: Option<StderrTail>) -> Option<String> {
     stderr.joined().lines().rev().find(|line| !line.trim().is_empty()).map(str::to_owned)
 }
 
-fn logged(server: &str, stderr: impl AsyncRead + Unpin + Send + 'static) -> impl AsyncRead + Unpin + Send + 'static {
-    let (mut tx, rx) = tokio::io::duplex(8 << 10);
-    let server = server.to_owned();
-    tokio::spawn(async move {
-        let (mut reader, mut line) = (BufReader::new(stderr), Vec::new());
-        while reader.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
-            tracing::debug!(server, "stderr: {}", String::from_utf8_lossy(&line).trim_end());
-            if tx.write_all(&line).await.is_err() {
-                break;
-            }
-            line.clear();
-        }
-    });
-    rx
-}
-
 async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest::Client, timeout: Duration) -> Result<Connection<H>> {
     let failed = |message: String| omgui_util_api::error::err(Errc::Io, format!("couldn't connect to `{}`: {message}", spec.name));
     let (serving, stderr) = match &spec.transport {
@@ -462,7 +438,13 @@ async fn connect<H: ClientHandler>(spec: &ServerSpec, handler: H, http: &reqwest
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| failed(format!("can't run `{program}`: {e}")))?;
-            let stderr = stderr.map(|s| StderrTail::spawn(logged(&spec.name, s), 20));
+            let stderr = stderr.map(|s| {
+                let server = spec.name.clone();
+                StderrTail::spawn_filtered(s, 20, move |line| {
+                    tracing::debug!(server, "stderr: {}", String::from_utf8_lossy(line).trim_end());
+                    true
+                })
+            });
             (tokio::time::timeout(timeout, handler.serve(transport)).await, stderr)
         }
         McpTransport::Http { url, headers: extra } => {

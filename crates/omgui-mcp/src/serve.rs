@@ -24,7 +24,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{Filter, Manager, Status};
 
@@ -35,12 +35,12 @@ pub fn image(data: &str, mime: &str) -> Option<OutputBlock> {
 pub fn to_output(result: CallToolResult) -> ToolOutput {
     let mut blocks: Vec<OutputBlock> = result
         .content
-        .iter()
+        .into_iter()
         .map(|block| match block {
-            ContentBlock::Text(text) => OutputBlock::Text(text.text.clone()),
+            ContentBlock::Text(text) => OutputBlock::Text(text.text),
             ContentBlock::Image(i) => image(&i.data, &i.mime_type).unwrap_or_else(|| OutputBlock::Text(format!("[undecodable {} image]", i.mime_type))),
-            ContentBlock::Resource(embedded) => OutputBlock::Text(match &embedded.resource {
-                ResourceContents::TextResourceContents { text, .. } => text.clone(),
+            ContentBlock::Resource(embedded) => OutputBlock::Text(match embedded.resource {
+                ResourceContents::TextResourceContents { text, .. } => text,
                 ResourceContents::BlobResourceContents { uri, .. } => format!("[binary resource {uri}]"),
                 _ => "[resource]".to_owned(),
             }),
@@ -123,7 +123,7 @@ impl ServerHandler for ToolServer {
     async fn list_resources(&self, _: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
         let Some(resources) = &self.resources else { return Ok(ListResourcesResult::with_all_items(Vec::new())) };
         let infos = resources.list(owner_of(&context)).await;
-        Ok(ListResourcesResult::with_all_items(infos.into_iter().filter_map(crate::surfaces::resource).collect()))
+        Ok(ListResourcesResult::with_all_items(infos.into_iter().map(crate::surfaces::resource).collect()))
     }
 
     async fn read_resource(&self, request: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
@@ -214,7 +214,7 @@ type Tokens = Arc<Mutex<HashMap<String, CallCtx>>>;
 pub struct HttpHost {
     base: String,
     tokens: Tokens,
-    stop: CancellationToken,
+    _stop: DropGuard,
 }
 
 impl std::fmt::Debug for HttpHost {
@@ -256,7 +256,7 @@ impl HttpHost {
                 tracing::warn!("MCP HTTP server stopped: {e}");
             }
         });
-        Ok(Self { base, tokens, stop })
+        Ok(Self { base, tokens, _stop: stop.drop_guard() })
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -276,12 +276,6 @@ impl HttpHost {
 
     pub fn forget(&self, session_id: &str) {
         self.tokens.locked().retain(|_, ctx| ctx.session_id != session_id);
-    }
-}
-
-impl Drop for HttpHost {
-    fn drop(&mut self) {
-        self.stop.cancel();
     }
 }
 

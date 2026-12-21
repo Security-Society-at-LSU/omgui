@@ -7,43 +7,35 @@ use omgui_core_api::SurfaceMode;
 use omgui_tools_api::ToolOutput;
 use omgui_tools_api::mcp::{McpClient, Reply};
 use omgui_util_api::error::{Errc, Result, err};
-use rmcp::model::{Resource, ResourceContents};
-use serde::{Deserialize, Serialize};
+use rmcp::model::{MetaObject, Resource, ResourceContents};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 const META_KEY: &str = "omp/surface";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct SurfaceMeta {
     width: u32,
     height: u32,
     mode: String,
 }
 
-pub(crate) fn resource(info: SurfaceInfo) -> Option<Resource> {
-    let meta = SurfaceMeta { width: info.width, height: info.height, mode: <&str>::from(info.mode).to_owned() };
-    let mut resource = json!({ "uri": info.uri.as_str(), "name": info.name, "_meta": { META_KEY: meta } });
-    if let Some(mime) = info.mime {
-        resource["mimeType"] = Value::String(mime);
-    }
-    serde_json::from_value(resource).ok()
+pub(crate) fn resource(info: SurfaceInfo) -> Resource {
+    let mut meta = MetaObject::new();
+    meta.insert(META_KEY.into(), json!({"width": info.width, "height": info.height, "mode": info.mode}));
+    let mut resource = Resource::new(info.uri.as_str(), info.name).with_meta(meta);
+    resource.mime_type = info.mime;
+    resource
 }
 
 fn declared_info(uri: SurfaceUri, resource: Resource) -> SurfaceInfo {
-    let value = serde_json::to_value(&resource).unwrap_or_default();
-    let meta = value.get("_meta").and_then(|m| m.get(META_KEY)).and_then(|m| SurfaceMeta::deserialize(m).ok());
-    let mime = resource.mime_type.clone();
-    match meta.and_then(|m| Some((m.mode.parse().ok()?, m))) {
-        Some((mode, m)) => SurfaceInfo { uri, name: resource.name.clone(), width: m.width, height: m.height, mode, mime },
-        None => SurfaceInfo {
-            uri,
-            name: resource.title.clone().unwrap_or_else(|| resource.name.clone()),
-            width: 0,
-            height: 0,
-            mode: if mime.is_some() { SurfaceMode::Document } else { SurfaceMode::Pixel },
-            mime,
-        },
+    let meta = resource.meta.as_ref().and_then(|m| m.get(META_KEY)).and_then(|m| SurfaceMeta::deserialize(m).ok());
+    let mime = resource.mime_type;
+    if let Some(m) = meta && let Ok(mode) = m.mode.parse() {
+        return SurfaceInfo { uri, name: resource.name, width: m.width, height: m.height, mode, mime };
     }
+    let mode = if mime.is_some() { SurfaceMode::Document } else { SurfaceMode::Pixel };
+    SurfaceInfo { uri, name: resource.title.unwrap_or(resource.name), width: 0, height: 0, mode, mime }
 }
 
 impl McpClient for Manager {

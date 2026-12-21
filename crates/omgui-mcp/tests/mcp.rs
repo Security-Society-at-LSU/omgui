@@ -296,6 +296,11 @@ async fn http_tool_server_filter_applies_to_discovery_and_invocation() {
     let error = manager.call_tool("loa", "blocked", None, &allow_all).await.unwrap_err();
     assert!(error.message.contains("unknown tool: blocked"), "{}", error.message);
     manager.shutdown().await;
+    manager.start("loa").unwrap();
+    wait_status(&manager, "loa", running).await;
+    let mut status = manager.watch("loa").unwrap();
+    drop(manager);
+    assert_eq!(*tokio::time::timeout(LIMIT, status.wait_for(|s| *s == Status::Stopped)).await.unwrap().unwrap(), Status::Stopped);
 }
 
 mod fake {

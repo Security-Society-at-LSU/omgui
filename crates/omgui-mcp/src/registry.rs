@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use omgui_settings_api::mcp::{McpServer, McpStore};
 use omgui_settings_api::ProjectTools;
-use omgui_util_api::error::{Context, Errc, Result, fail};
+use omgui_util_api::error::{Context, Errc, Result};
 use rmcp::model::Tool;
 
-use crate::Manager;
+use crate::{Manager, manager::{taken, unknown}};
 use crate::import::{self, Found, ImportReport};
 use crate::spec::ServerSpec;
 
@@ -16,11 +16,11 @@ pub fn session_disabled_tools(settings: &ProjectTools) -> Vec<String> {
 }
 
 fn position(specs: &[ServerSpec], name: &str) -> Result<usize> {
-    specs.iter().position(|other| other.name == name).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, format!("no server named `{name}`")))
+    specs.iter().position(|other| other.name == name).ok_or_else(|| unknown(name))
 }
 
 fn free(specs: &[ServerSpec], name: &str) -> Result<()> {
-    if specs.iter().any(|other| other.name == name) { fail(Errc::AlreadyExists, format!("a server named `{name}` already exists")) } else { Ok(()) }
+    if specs.iter().any(|other| other.name == name) { Err(taken(name)) } else { Ok(()) }
 }
 
 fn editable(specs: &[ServerSpec], name: &str, new: &str) -> Result<usize> {
