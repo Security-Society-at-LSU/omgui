@@ -12,13 +12,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use omgui_mcp::{CancellationToken, ToolServer};
 use omgui_task::detached;
-use omgui_mcp::bridge::provider::{ScriptedProvider, call_prompt};
+use omgui_mcp::bridge::provider::{MODEL_ID, PROVIDER_ID, ScriptedProvider, call_prompt};
 
 const MUTATING_TOOLS: &[&str] = &["edit", "ast_edit", "debug", "write", "bash"];
 const INSTRUCTIONS: &str = "omp's own tools. `edit` takes hashline patches: read a file with this \
 server's `read` first and copy the `[path#TAG]` header it returns.";
-const PROVIDER_ID: &str = "omgui-omp-bridge";
-const MODEL_ID: &str = "scripted";
 const TOKEN_ENV: &str = "OMGUI_OMP_BRIDGE_TOKEN";
 const INHERITED_SESSION_ENV: &[&str] = &["PI_SESSION_FILE", "PI_SESSION_ID", "PI_TOOL_CALL_ID", "PI_TERMINAL_OWNER_PID"];
 const HISTORY_BUDGET_BYTES: usize = 8 << 20;
@@ -43,7 +41,12 @@ struct Session {
 
 impl OmpExecutor {
     pub async fn start(config: &OmpBridgeConfig) -> Result<Arc<Self>> {
+        Self::prepare(config).await.map(Arc::new)
+    }
+
+    async fn prepare(config: &OmpBridgeConfig) -> Result<Self> {
         let (session, dumped) = launch(config, Some(&config.tools)).await?;
+        let session = Arc::new(Mutex::new(session));
         let tools = select_tools(&dumped, config.tools.iter().map(String::as_str), |name, description, schema| {
             let (session, tool) = (session.clone(), Arc::<str>::from(name));
             ToolSpec {
@@ -55,7 +58,7 @@ impl OmpExecutor {
                 run: Arc::new(move |_, args| Self::call(session.clone(), tool.clone(), args).boxed()),
             }
         })?;
-        Ok(Arc::new(Self { tools, _session: session }))
+        Ok(Self { tools, _session: session })
     }
 
     pub fn tools(self: &Arc<Self>) -> Vec<ToolSpec> { self.tools.clone() }
@@ -81,14 +84,14 @@ pub async fn run_cli(args: impl Iterator<Item = String>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let served = match OmpExecutor::start(&config).await {
-        Ok(executor) => ToolServer::new(executor.tools(), SERVER_NAME).with_instructions(INSTRUCTIONS).serve_stdio().await,
+    let served = match OmpExecutor::prepare(&config).await {
+        Ok(executor) => ToolServer::new(executor.tools, SERVER_NAME).with_instructions(INSTRUCTIONS).serve_stdio().await,
         Err(error) => Err(error),
     };
     served.map_or_else(|error| { eprintln!("omgui-bridge omp-bridge: {error}"); ExitCode::FAILURE }, |()| ExitCode::SUCCESS)
 }
 
-async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(Arc<Mutex<Session>>, Vec<Value>)> {
+async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(Session, Vec<Value>)> {
     let token = omgui_id::random_hex(16);
     let provider = ScriptedProvider::start(&token).await?;
     let agent_dir = config.state_dir.join("agent");
@@ -118,8 +121,7 @@ async fn launch(config: &OmpBridgeConfig, tools: Option<&[String]>) -> Result<(A
     let (rpc, events) = RpcClient::spawn(options).await.map_err(rpc_failed)?;
     let mut state: SessionState = rpc.request(Command::GetState).await.map_err(rpc_failed)?;
     let Some(Value::Array(dumped)) = state.extra.remove("dumpTools") else { return fail(Errc::Protocol, "omp: get_state has no dumpTools") };
-    let session = Arc::new(Mutex::new(Session { rpc, events, calls: 0, history_bytes: 0, _provider: provider }));
-    Ok((session, dumped))
+    Ok((Session { rpc, events, calls: 0, history_bytes: 0, _provider: provider }, dumped))
 }
 
 impl Session {
@@ -129,7 +131,7 @@ impl Session {
             self.history_bytes = 0;
         }
         self.calls += 1;
-        let (call_id, id) = (format!("omgui-omp-bridge-call-{}", self.calls), self.rpc.reserve_id());
+        let (call_id, id) = (format!("{PROVIDER_ID}-call-{}", self.calls), self.rpc.reserve_id());
         let (rpc, message, prompt_id) = (self.rpc.clone(), call_prompt(&call_id, name, arguments), id.clone());
         let mut ack = tokio::spawn(async move { rpc.request_as::<PromptAck>(prompt_id, Command::Prompt { message, images: Vec::new(), streaming_behavior: None }).await }).fuse();
         let (mut aborted, mut output, mut rejection) = (false, None, None);

@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use axum::body::{Bytes, to_bytes};
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::handler::Handler;
 use axum::response::{IntoResponse, Response};
@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 use omgui_task::OwnedTask;
 
+pub const PROVIDER_ID: &str = "omgui-omp-bridge";
+pub const MODEL_ID: &str = "scripted";
 const CALL_PREFIX: &str = "omgui-omp-bridge-call ";
 const DONE_TEXT: &str = "Done.";
 
@@ -60,24 +62,25 @@ async fn handle(State(expected): State<Arc<str>>, request: Request) -> Response 
     ([(CONTENT_TYPE, "text/event-stream"), (CACHE_CONTROL, "no-cache")], stream).into_response()
 }
 
-fn completion(body: &[u8]) -> Option<Bytes> {
+fn completion(body: &[u8]) -> Option<String> {
     let request: Value = serde_json::from_slice(body).ok()?;
-    let model = request["model"].as_str().unwrap_or("scripted");
+    let model = request["model"].as_str().unwrap_or(MODEL_ID);
     let call = request.get("tools").and_then(|_| request["messages"].as_array()?.last().and_then(requested_call));
-    let (delta, finish) = match call {
-        Some(call) => {
-            let function = json!({"name": call.tool, "arguments": serde_json::to_string(&call.arguments).ok()?});
-            (json!({"role": "assistant", "tool_calls": [{"index": 0, "id": call.id, "type": "function", "function": function}]}), "tool_calls")
-        }
-        None => (json!({"role": "assistant", "content": DONE_TEXT}), "stop"),
+    let mut chunk = json!({"id": PROVIDER_ID, "object": "chat.completion.chunk", "created": 0, "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]});
+    let delta = &mut chunk["choices"][0]["delta"];
+    let finish = if let Some(call) = call {
+        delta["tool_calls"] = json!([{"index": 0, "id": call.id, "type": "function",
+            "function": {"name": call.tool, "arguments": serde_json::to_string(&call.arguments).ok()?}}]);
+        "tool_calls"
+    } else {
+        delta["content"] = DONE_TEXT.into();
+        "stop"
     };
-    let mut out = String::new();
-    for choice in [json!({"index": 0, "delta": delta, "finish_reason": null}), json!({"index": 0, "delta": {}, "finish_reason": finish})] {
-        let chunk = json!({"id": "omgui-omp-bridge", "object": "chat.completion.chunk", "created": 0, "model": model, "choices": [choice]});
-        out.push_str(&format!("data: {chunk}\n\n"));
-    }
-    out.push_str("data: [DONE]\n\n");
-    Some(Bytes::from(out))
+    let mut out = format!("data: {chunk}\n\n");
+    chunk["choices"][0] = json!({"index": 0, "delta": {}, "finish_reason": finish});
+    out.push_str(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+    Some(out)
 }
 
 fn requested_call(message: &Value) -> Option<CallMarker> {
