@@ -295,7 +295,7 @@ export async function exerciseLocalImages(contents, folder, setTheme, ui) {
     for (const image of localImages) await show(image, `Open ${image.file} — ${image.alt}`);
     for (const image of localImages) await show(image, `Open ${image.file} — Inspect ${image.alt} via link`, true);
     const tabs = await expectPage(contents, 'Surfaces tabs beside chat', ({visible, transcript, name}) =>
-      visible(transcript) && [...document.querySelectorAll('.surfaces-tile [data-tab-value]')].filter(visible).map(name));
+      visible(transcript) && [...document.querySelectorAll('[role="tablist"][aria-label="Open surfaces"] [role="tab"]')].filter(visible).map(name));
     for (const {file} of localImages) {
       assert.equal(tabs.filter(tab => tab === file).length, 1, `one ${file} tab among ${JSON.stringify(tabs)}`);
     }

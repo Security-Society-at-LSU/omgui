@@ -1015,7 +1015,7 @@ function WorkspaceContent() {
       </NotesProvider>
       {mobileWeb && inboxOpen && <MobileInbox inbox={inbox} onClose={() => setInboxOpen(false)}
         onSelect={session => { setInboxOpen(false); select(session); }} />}
-      {pages.map(page => page.name === 'Settings' || page.name === 'Configs' ? (
+      {pages.map(page => page.name !== 'Usage' ? (
         <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} className="preferences-dialog" isOpen variant={phone ? 'fullscreen' : 'standard'}
           width="min(92dvw, 64rem)" maxHeight="85dvh" padding={0}
           onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
@@ -1025,16 +1025,20 @@ function WorkspaceContent() {
             Reattach for native actions.
           </Text>}
           {page.editorError && <Text role="alert" type="supporting">{page.editorError}</Text>}
-          <PreferencesPanel page={page.name} initialConfig={page.rules ? 'Rules' : page.config}
-            chatRules={page.rules} harness={localHarness} harnesses={harnesses}
-            onAdvanced={() => openAppearance(page)} onOpenOmpEditor={tab => openOmpEditor(page, tab)}
-            initialSettings={page.settings} leaveRef={page.leave} />
+          {page.name === 'Updates' ? (
+            <section className="page-dialog-body"><UpdatesPanel inDialog /></section>
+          ) : (
+            <PreferencesPanel page={page.name} initialConfig={page.rules ? 'Rules' : page.config}
+              chatRules={page.rules} harness={localHarness} harnesses={harnesses}
+              onAdvanced={() => openAppearance(page)} onOpenOmpEditor={tab => openOmpEditor(page, tab)}
+              initialSettings={page.settings} leaveRef={page.leave} />
+          )}
         </Dialog>
       ) : (
         <Dialog key={page.key} host={page.host} data-workspace-page="" aria-label={page.name} isOpen width="min(90vw, 48rem)" maxHeight="85dvh"
           onOpenChange={open => { if (!open) changePage(null, undefined, page.host); }}>
           <section className="page-dialog-body">
-            {page.name === 'Usage' ? <UsagePanel selection={page.selection} session={id} revision={operation?.revision} /> : <UpdatesPanel />}
+            <UsagePanel selection={page.selection} session={id} revision={operation?.revision} />
           </section>
           <Button label="Close" size="sm" variant="secondary" onClick={() => changePage(null, undefined, page.host)} />
         </Dialog>

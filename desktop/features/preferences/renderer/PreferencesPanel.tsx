@@ -501,7 +501,7 @@ function ComposerGlowControls({glow, busy, save, notice, error}: {
   </VStack>;
 }
 
-export function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<SettingsLeaveGuard | null>; onAdvanced?: () => void} = {}) {
+function AppearanceSettings({leaveGuard, onAdvanced}: {leaveGuard?: RefObject<SettingsLeaveGuard | null>; onAdvanced?: () => void} = {}) {
   const {ThemeAppearance} = useSlots();
   const {value, error, reload, busy, notice, saveError, field, save} = useSettingsEditor();
   const [lengthDraft, setLengthDraft] = useState<string>();

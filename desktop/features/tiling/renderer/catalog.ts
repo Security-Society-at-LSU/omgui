@@ -5,7 +5,7 @@ import {builtinKind, isCoreTile, type BuiltinTile, type CoreTile} from '../share
 
 export type TileIcon = IconName | 'chat' | 'notes' | 'folder' | 'script';
 
-export type TileLifecycle = 'own' | 'slots' | 'retain' | 'pause';
+type TileLifecycle = 'own' | 'slots' | 'retain' | 'pause';
 
 export const tileCategories = ['View', 'Manage', 'Configuration'] as const;
 export type TileCategory = typeof tileCategories[number];
