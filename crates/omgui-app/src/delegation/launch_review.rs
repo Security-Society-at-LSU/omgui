@@ -6,7 +6,7 @@ use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_util_api::time::now_ms;
 
-use super::{HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, caller_access, check_capacity, finish, launch_wait_reason, sessions, show_queued, working};
+use super::{AccessLevel, HOST_CAPACITY, Operation, ParentJournal, Request, Runtime, Spawn, check_capacity, finish, launch_wait_reason, sessions, show_queued, working};
 use super::admission::{self, Attempt, Entry, SESSION_TASKS};
 
 pub(super) const REQUEST: &str = "loa-launch-review";
@@ -28,8 +28,8 @@ pub(super) struct Pending {
     pub graph: bool,
 }
 
-pub(super) fn raise(app: &Runtime, writer: &ParentJournal, parent: &str, harness: &str, files: &[LaunchReviewFile]) -> Result<NodeId, &'static str> {
-    if app.writer(parent).is_none() { return Err("parent_not_active"); }
+pub(super) fn raise(app: &Runtime, writer: &ParentJournal, harness: &str, files: &[LaunchReviewFile]) -> Result<NodeId, &'static str> {
+    if app.writer(writer.id()).is_none() { return Err("parent_not_active"); }
     let label = app.target_label(harness).unwrap_or(harness);
     let timeout = i64::try_from(timeout(app).as_millis()).unwrap_or(i64::MAX);
     let owner = writer.with_dom(|dom| dom.turns().next_back().filter(|turn| turn.is_open_turn()).map(|turn| turn.id)
@@ -104,24 +104,19 @@ pub(super) fn resume(app: &mut Runtime, id: &str) -> Attempt {
 
 fn validate(app: &Runtime, pending: &Spawn, graph: bool) -> Result<(), &'static str> {
     let id = &pending.config.session_id;
-    let child = app.state.interop.live.get(id).filter(|child| child.parent == pending.parent).ok_or("parent_not_active")?;
+    let child = app.state.interop.live.get(id).filter(|child| child.parent.id() == pending.parent).ok_or("parent_not_active")?;
     let config = app.handle.config().load_shared().map_err(|_| "interop_disabled")?;
     let policy = &config.interop;
-    if !policy.target(&pending.harness) || graph && !policy.inject("omp") { return Err("target_disabled"); }
+    let harness = pending.adapter.harness();
+    if !policy.target(harness) || graph && !policy.inject("omp") { return Err("target_disabled"); }
     if let Some((owner, _)) = &child.extension
-        && (!app.state.interop.extensions.enabled(owner) || !policy.inject(&pending.harness)) {
+        && (!app.state.interop.extensions.enabled(owner) || !policy.inject(harness)) {
         return Err("extension_disabled");
     }
-    if !app.target_adapter(&pending.harness).is_ok_and(|adapter| std::sync::Arc::ptr_eq(&adapter, &pending.adapter)) {
+    if !app.target_adapter(harness).is_ok_and(|adapter| std::sync::Arc::ptr_eq(&adapter, &pending.adapter)) {
         return Err("target_unavailable");
     }
-    let access = if graph {
-        let (owner, _) = child.extension.as_ref().ok_or("extension_disabled")?;
-        let cap = app.state.interop.extensions.access(owner, &pending.parent)?;
-        cap.min(child.graph_source_access(app, policy)?)
-    } else {
-        caller_access(app, &pending.parent, Some(&config))?
-    };
+    let access = child.parent_access(app, &config, graph, AccessLevel::ReadOnly)?;
     if pending.config.delegated_access.is_some_and(|grant| grant > access || pending.adapter.delegation_support().effective(grant) > access) {
         return Err("access_escalation_denied");
     }

@@ -190,30 +190,24 @@ struct Delegation {
 
 impl Delegation {
     fn from_job(child: &Child, ctx: &CallCtx) -> Option<Self> {
-        if ctx.parent.as_ref() != Some(&child.parent) { return None; }
-        child.writer.with_dom(|dom| {
+        if ctx.parent.as_deref() != Some(child.parent.id()) { return None; }
+        child.parent.with_dom(|dom| {
             let job = dom.get(child.job)?;
             if job.str_attr(attr::SESSION)? != ctx.session_id || job.str_attr(attr::HARNESS)? != OMP
                 || job.str_attr(attr::DELEGATED_ACCESS)? != "full" || job.attr(attr::DELEGATION_DETACHED).is_some() { return None; }
             let graph = super::runner_job(dom, job);
             let call = if graph { i64::try_from(job.id.0).ok()? } else { job.int_attr(attr::CALL)? };
-            Some(Self { parent: child.parent.clone(), call, graph })
+            Some(Self { parent: child.parent.id().to_owned(), call, graph })
         })
     }
 
     fn authorized(&self, runtime: &Runtime, id: &str, config: &omgui_settings::app::Config) -> bool {
         let interop = &runtime.state.interop;
         let Some(child) = interop.child(id) else { return false; };
-        if child.parent != self.parent || !config.interop.target(OMP) { return false; }
+        if child.parent.id() != self.parent || !config.interop.target(OMP) { return false; }
         let Some(ctx) = interop.caller(id) else { return false; };
         if ctx.approval_mode.as_deref() != Some("full") || ctx.parent.as_ref() != Some(&self.parent) { return false; }
-        if self.graph {
-            let Some((owner, _)) = &child.extension else { return false; };
-            if interop.extensions.access(owner, &self.parent) != Ok(AccessLevel::Full) { return false; }
-            child.graph_source_access(runtime, &config.interop) == Ok(AccessLevel::Full)
-        } else {
-            caller_access(runtime, &self.parent, Some(config)) == Ok(AccessLevel::Full)
-        }
+        child.parent_access(runtime, config, self.graph, AccessLevel::Full) == Ok(AccessLevel::Full)
     }
 }
 

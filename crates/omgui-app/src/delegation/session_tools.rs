@@ -211,7 +211,7 @@ impl Descendant {
     }
 
     fn status(&self, app: &Runtime) -> &'static str {
-        let live = app.state.interop.live.get(&self.id).is_some_and(|child| child.parent == self.parent);
+        let live = app.state.interop.live.get(&self.id).is_some_and(|child| child.parent.id() == self.parent);
         let idle = if live { "working" } else { self.status };
         let Some(session) = app.session(&self.id).filter(|session| session.live_harness().is_some()) else { return idle };
         self.with_transcript(app, |dom, _| {

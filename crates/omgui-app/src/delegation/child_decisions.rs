@@ -104,8 +104,8 @@ pub fn waiting(dom: &Dom) -> impl Iterator<Item = &Node> {
 
 pub fn parent_may_answer(child: &Child, id: &str, dom: &Dom, access: AccessLevel) -> bool {
     if child.answer_by != AnswerBy::Parent { return false; }
-    let Some(root) = dom.root().filter(|root| root.str_attr(attr::PARENT_SESSION) == Some(child.parent.as_str())) else { return false };
-    child.writer.with_dom(|parent| parent.get(child.job).is_some_and(|job|
+    let Some(root) = dom.root().filter(|root| root.str_attr(attr::PARENT_SESSION) == Some(child.parent.id())) else { return false };
+    child.parent.with_dom(|parent| parent.get(child.job).is_some_and(|job|
         job.str_attr(attr::SESSION) == Some(id)
             && job.int_attr(attr::CALL).is_some_and(|call| root.int_attr(attr::PARENT_CALL) == Some(call))
             && grant(job).is_some_and(|granted| granted <= access && grant(root) == Some(granted))))
@@ -141,16 +141,16 @@ pub(crate) fn status(app: &Runtime, id: &str, access: Option<AccessLevel>) -> Js
 }
 
 pub fn set_notice(child: &Child, waiting: bool) {
-    let marked = child.writer.with_dom(|dom| dom.get(child.job)
+    let marked = child.parent.with_dom(|dom| dom.get(child.job)
         .and_then(|job| job.bool_attr(attr::WAITING_FOR_INPUT)).unwrap_or_default());
     if waiting != marked {
-        let _ = child.writer.commit(omgui_core_api::Draft::set(child.job, attr::WAITING_FOR_INPUT, waiting));
+        let _ = child.parent.commit(omgui_core_api::Draft::set(child.job, attr::WAITING_FOR_INPUT, waiting));
     }
 }
 
 pub(super) fn changed(app: &mut Runtime, id: &str) {
     let Some(child) = app.state.interop.live.get(id) else { return };
-    let parent = child.parent.clone();
+    let parent = child.parent.id().to_owned();
     let access = if child.answer_by == AnswerBy::Parent {
         current_access(app, &parent).ok()
     } else { None };
@@ -168,7 +168,7 @@ pub(super) fn changed(app: &mut Runtime, id: &str) {
 
 pub(crate) fn release(app: &mut Runtime, parent: &str) -> Option<()> {
     let mut children = app.state.interop.live.iter()
-        .filter(|(_, child)| child.parent == parent && child.answer_by == AnswerBy::Parent)
+        .filter(|(_, child)| child.parent.id() == parent && child.answer_by == AnswerBy::Parent)
         .peekable();
     children.peek()?;
     let open = app.session(parent)?;
@@ -201,7 +201,7 @@ pub(crate) fn answer(app: &mut Runtime, parent: &str, args: Args, access: Access
     reply: &mut Option<oneshot::Sender<Reply>>) -> Result<(), &'static str> {
     let live = app.state.interop.live.get(&args.id);
     let child = live.or_else(|| app.state.interop.idle.get(&args.id))
-        .filter(|child| child.parent == parent).ok_or("task_not_found")?;
+        .filter(|child| child.parent.id() == parent).ok_or("task_not_found")?;
     if child.answer_by != AnswerBy::Parent { return Err("parent_answer_not_enabled"); }
     let session = app.session(&args.id).filter(|session| session.live_harness().is_some()).ok_or("task_not_active")?;
     let decision_id = NodeId(args.decision);

@@ -16,10 +16,10 @@ pub(super) async fn scripted(ids: &[&str]) -> (tempfile::TempDir, crate::Applica
 
 pub(super) fn job(runtime: &mut Runtime, writer: &Arc<SessionWriter>, id: &str, args: &Delegate, graph: bool) -> NodeId {
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    record_job(runtime, ParentJournal::Open(writer.clone()), JobRecord {
-        id, parent: "parent", graph, args, access: AccessLevel::ReadOnly, caveat: None,
-        title: id, role: "", call: None, container: root, wait: None,
-    }).unwrap()
+    let draft = args.job(id, root, None, ReadOnly, None, (id, ""));
+    let parent = if graph { ParentJournal::Graph(runtime.handle.library().clone(), "parent".into()) }
+        else { ParentJournal::Open(writer.clone()) };
+    record_job(runtime, parent, id, args, draft, None).unwrap()
 }
 
 #[test]

@@ -53,7 +53,7 @@ pub(super) fn spawn(app: &mut Runtime, mut spawn: Spawn, prompt: Prompt) {
     app.state.interop.starting = Some(Starting { id: id.clone(), cancelled: false });
     app.defer(move |app| async move {
         let launch = if capabilities.mcp_servers { app.ensure_interop_host().await } else { Ok(()) };
-        app.prepare_interop_config(&spawn.harness, &capabilities, &mut spawn.config, Some(spawn.parent.clone()));
+        app.prepare_interop_config(spawn.adapter.harness(), &capabilities, &mut spawn.config, Some(spawn.parent.clone()));
         let running = match launch {
             Ok(()) => app.launch_with(&id, async {
                 super::start_child(&app, spawn).await.map_err(|error| omgui_util_api::error::err(Errc::Internal, error))
