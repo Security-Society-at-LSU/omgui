@@ -15,13 +15,9 @@ use std::sync::Arc;
 mod parity_programs_tests;
 
 #[cfg(unix)]
-pub(super) async fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(6), async {
-        loop {
-            if let Some(value) = ready() { return value; }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.unwrap()
+pub(super) async fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
+    let poll = crate::runtime::test_host::poll(10, condition);
+    tokio::time::timeout(Duration::from_secs(6), poll).await.unwrap()
 }
 
 async fn desktop(dir: &str) -> AppHandle {
@@ -264,8 +260,8 @@ async fn archived_jam_reads_legacy_boards_without_activating_or_migrating() {
 
 #[tokio::test]
 async fn jam_snapshot_changes_after_a_post_but_not_a_library_read() {
-    with_session(async |dir, _, id| {
-        Lease::acquire(dir.into()).await.unwrap().application().unwrap().extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
+    with_session(async |dir, app, id| {
+        app.extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
         let snapshot = async |known| response(jam_snapshot(dir.into(), id.clone(), known, None, None, None).await);
         let first = snapshot(None).await;
         let revision = first["revision"].as_str().unwrap();

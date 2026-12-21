@@ -1,6 +1,6 @@
 use super::*;
 use omgui_trust::{GrantId, PublicKey, Scope};
-use crate::runtime::test_host::{local_app, response, with_workspace};
+use crate::runtime::test_host::{expect_reason, response, with_local, with_workspace};
 use serde_json::json;
 
 #[tokio::test]
@@ -39,15 +39,9 @@ async fn previewing_an_mcp_server_neither_registers_it_nor_reserves_its_name() {
     }).await;
 }
 
-#[track_caller]
-fn expect_reason<T: std::fmt::Debug>(result: napi::Result<T>, reason: &str) {
-    assert_eq!(result.unwrap_err().reason, reason);
-}
-
 #[tokio::test]
 async fn stale_server_actions_and_imports_cannot_register_servers() {
-    with_workspace(async |dir| {
-        local_app(dir).await;
+    with_local(async |dir, _| {
         let error = tools_server_action(dir.into(), "docs".into(), "stop".into()).await.unwrap_err();
         assert!(error.reason.starts_with("docs:"));
         expect_reason(tools_import_scan(dir.into(), "removed".into()).await, "Project not found");
@@ -59,8 +53,7 @@ async fn stale_server_actions_and_imports_cannot_register_servers() {
 
 #[tokio::test]
 async fn rejected_host_edits_leave_no_host_or_trust_question() {
-    with_workspace(async |dir| {
-        local_app(dir).await;
+    with_local(async |dir, _| {
         let form = json!({"alias":"build", "hostname":"build.invalid", "user":"", "port":"65536"});
         let rejected = response(tools_add_host(dir.into(), form.to_string()).await);
         assert_eq!(rejected["errors"]["port"], BAD_PORT);
@@ -79,8 +72,7 @@ async fn rejected_host_edits_leave_no_host_or_trust_question() {
 
 #[tokio::test]
 async fn cancelled_marketplace_plans_cannot_be_run() {
-    with_workspace(async |dir| {
-        local_app(dir).await;
+    with_local(async |dir, _| {
         expect_reason(tools_plugins(dir.into(), OMP.into(), "removed".into(), true).await, "Project not found");
         expect_reason(tools_plugin_details(dir.into(), OMP.into(), String::new(), "review@team".into(), None).await,
             "Refresh the plugins and try again");

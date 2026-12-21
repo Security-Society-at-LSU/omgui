@@ -403,80 +403,78 @@ mod tests {
 
     #[tokio::test]
     async fn session_timeline_rejects_grant_only_session_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().to_str().unwrap().to_owned();
-        let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
-        let journal = app.library().create("shared").unwrap();
-        let w = DomWriter::new(&*journal.writer).at(1);
-        let root = w.commit(session_root("shared", "omp", "local", 1, [])).unwrap();
-        w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
-        let peer = "peer:peer-a:shared";
-        let err = session_timeline(data_dir.clone(), peer.to_owned(), None).await.unwrap_err();
-        assert_eq!(err.status, napi::Status::InvalidArg);
-        let response = response(session_timeline(data_dir.clone(), "shared".into(), None).await);
-        assert_eq!(response["rows"][0]["kind"], "turn");
-        assert_eq!(response["harness"], "omp");
-        app.library().close("shared").unwrap();
-        omgui_napi::shutdown(data_dir).await.unwrap();
+        with_workspace(async |dir| {
+            let app = Lease::acquire(dir.into()).await.unwrap().open_history().unwrap();
+            let journal = app.library().create("shared").unwrap();
+            let w = DomWriter::new(&*journal.writer).at(1);
+            let root = w.commit(session_root("shared", "omp", "local", 1, [])).unwrap();
+            w.insert(root, ElementKind::Turn, [(attr::STATUS, "done")], "").unwrap();
+            let peer = "peer:peer-a:shared";
+            let err = session_timeline(dir.into(), peer.to_owned(), None).await.unwrap_err();
+            assert_eq!(err.status, napi::Status::InvalidArg);
+            let response = response(session_timeline(dir.into(), "shared".into(), None).await);
+            assert_eq!(response["rows"][0]["kind"], "turn");
+            assert_eq!(response["harness"], "omp");
+            app.library().close("shared").unwrap();
+        }).await;
     }
 
     #[tokio::test]
     async fn session_timeline_live_deltas_reopen_fork_and_rewind() {
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().to_str().unwrap().to_owned();
-        let app = Lease::acquire(data_dir.clone()).await.unwrap().open_history().unwrap();
-        let journal = app.library().create("source").unwrap();
-        let w = DomWriter::new(&*journal.writer).at(10);
-        let root = w.commit(session_root("source", "codex", "local", 1, [])).unwrap();
-        let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
-        let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "shell")], "").unwrap();
-        let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "inspect").unwrap();
-        let fork_at = journal.writer.seq();
-        let read = async |id: &str, after: Option<u64>| {
-            response(session_timeline(data_dir.clone(), id.into(), after.map(|n| n.to_string())).await)
-        };
-        let baseline = read("source", None).await;
-        assert_eq!(baseline["rows"][0]["chat"], user.to_string());
+        with_workspace(async |dir| {
+            let app = Lease::acquire(dir.into()).await.unwrap().open_history().unwrap();
+            let journal = app.library().create("source").unwrap();
+            let w = DomWriter::new(&*journal.writer).at(10);
+            let root = w.commit(session_root("source", "codex", "local", 1, [])).unwrap();
+            let turn = w.insert(root, ElementKind::Turn, [(attr::STATUS, "running")], "").unwrap();
+            let call = w.insert(turn, ElementKind::Call, [(attr::TOOL, "shell")], "").unwrap();
+            let user = w.insert(turn, ElementKind::Message, [(attr::ROLE, "user")], "inspect").unwrap();
+            let fork_at = journal.writer.seq();
+            let read = async |id: &str, after: Option<u64>| {
+                response(session_timeline(dir.into(), id.into(), after.map(|n| n.to_string())).await)
+            };
+            let baseline = read("source", None).await;
+            assert_eq!(baseline["rows"][0]["chat"], user.to_string());
 
-        let answer = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "answer").unwrap();
-        w.append(answer, " continued").unwrap();
-        w.set(call, attr::STATUS, "error").unwrap();
-        let changed = read("source", Some(fork_at)).await;
-        assert_eq!(changed["reset"], false);
-        assert_eq!(changed["rows"][0]["id"], call.to_string());
-        assert_eq!(changed["rows"][0]["status"], "error");
-        assert_eq!(changed["rows"][1]["id"], answer.to_string());
-        assert_eq!(changed["rows"].as_array().unwrap().len(), 2);
-        let before_stream = journal.writer.seq();
-        let current = read("source", Some(before_stream)).await;
-        assert_eq!(current["reset"], false);
-        assert_eq!(current["rows"], serde_json::json!([]));
+            let answer = w.insert(turn, ElementKind::Message, [(attr::ROLE, "assistant")], "answer").unwrap();
+            w.append(answer, " continued").unwrap();
+            w.set(call, attr::STATUS, "error").unwrap();
+            let changed = read("source", Some(fork_at)).await;
+            assert_eq!(changed["reset"], false);
+            assert_eq!(changed["rows"][0]["id"], call.to_string());
+            assert_eq!(changed["rows"][0]["status"], "error");
+            assert_eq!(changed["rows"][1]["id"], answer.to_string());
+            assert_eq!(changed["rows"].as_array().unwrap().len(), 2);
+            let before_stream = journal.writer.seq();
+            let current = read("source", Some(before_stream)).await;
+            assert_eq!(current["reset"], false);
+            assert_eq!(current["rows"], serde_json::json!([]));
 
-        journal.writer.commit_batch_if_revision(before_stream, (0..513).map(|_| Draft::append(answer, "x"))).unwrap();
-        assert_eq!(read("source", Some(before_stream)).await["reset"], true);
-        assert_eq!(read("source", Some(u64::MAX)).await["reset"], true);
-        let active = read("source", None).await;
-        app.library().close("source").unwrap();
-        let reopened = read("source", None).await;
-        assert_eq!(reopened["rows"], active["rows"]);
-        assert_eq!(reopened["revision"], active["revision"]);
+            journal.writer.commit_batch_if_revision(before_stream, (0..513).map(|_| Draft::append(answer, "x"))).unwrap();
+            assert_eq!(read("source", Some(before_stream)).await["reset"], true);
+            assert_eq!(read("source", Some(u64::MAX)).await["reset"], true);
+            let active = read("source", None).await;
+            app.library().close("source").unwrap();
+            let reopened = read("source", None).await;
+            assert_eq!(reopened["rows"], active["rows"]);
+            assert_eq!(reopened["revision"], active["revision"]);
 
-        app.library().fork("source", fork_at, "fork").unwrap();
-        assert_eq!(read("fork", None).await["rows"], baseline["rows"]);
-        let source = app.library().open("source").unwrap();
-        let before_rewind = source.writer.seq();
-        source.writer.commit_batch_if_revision(before_rewind, [
-            Draft::remove(turn),
-            Draft::insert(root, ElementKind::Turn, [(attr::STATUS, "running")], ""),
-        ]).unwrap();
-        let replacement = read("source", Some(before_rewind)).await;
-        assert_eq!(replacement["reset"], true);
-        assert_eq!(replacement["rows"].as_array().unwrap().len(), 1);
-        assert_ne!(replacement["rows"][0]["id"], turn.to_string());
-        assert_eq!(read("fork", None).await["rows"], baseline["rows"]);
-        app.library().close("source").unwrap();
-        app.library().close("fork").unwrap();
-        omgui_napi::shutdown(data_dir).await.unwrap();
+            app.library().fork("source", fork_at, "fork").unwrap();
+            assert_eq!(read("fork", None).await["rows"], baseline["rows"]);
+            let source = app.library().open("source").unwrap();
+            let before_rewind = source.writer.seq();
+            source.writer.commit_batch_if_revision(before_rewind, [
+                Draft::remove(turn),
+                Draft::insert(root, ElementKind::Turn, [(attr::STATUS, "running")], ""),
+            ]).unwrap();
+            let replacement = read("source", Some(before_rewind)).await;
+            assert_eq!(replacement["reset"], true);
+            assert_eq!(replacement["rows"].as_array().unwrap().len(), 1);
+            assert_ne!(replacement["rows"][0]["id"], turn.to_string());
+            assert_eq!(read("fork", None).await["rows"], baseline["rows"]);
+            app.library().close("source").unwrap();
+            app.library().close("fork").unwrap();
+        }).await;
     }
 
     #[test]

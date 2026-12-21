@@ -190,7 +190,7 @@ async fn import_session(data_dir: String, native_path: String) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{expect_message, local_app, response, seed_history, with_local, with_workspace};
+    use crate::runtime::test_host::{expect_message, expect_reason, local_app, response, seed_history, with_local, with_workspace};
     use serde_json::json;
     use std::path::Path;
 
@@ -209,8 +209,7 @@ mod tests {
             let path = folder.folder.unwrap();
             assert_eq!(Path::new(&path), omgui_exec::paths::canonicalize(checkout.path()).unwrap());
 
-            let error = move_session(dir.into(), "s".into(), Some("missing".into())).await.unwrap_err();
-            assert_eq!(error.reason, "Project not found");
+            expect_reason(move_session(dir.into(), "s".into(), Some("missing".into())).await, "Project not found");
             move_session(dir.into(), "s".into(), Some(project.clone())).await.unwrap();
             assert_eq!(response(crate::configuration::list_sessions(dir.into()).await)[0]["project"], project);
 
@@ -223,14 +222,14 @@ mod tests {
             let selected = |project| session_project_root(dir.into(), "s".into(), None, project);
             let moved = "This chat no longer belongs to the selected project";
             assert_eq!(selected(Some(project.clone())).await.unwrap(), path);
-            assert_eq!(selected(Some("elsewhere".into())).await.unwrap_err().reason, moved);
+            expect_reason(selected(Some("elsewhere".into())).await, moved);
             assert_eq!(selected(None).await.unwrap(), path);
 
             let nested = tempfile::tempdir_in(dir).unwrap();
             let other = store.register_folder(nested.path(), &Default::default()).unwrap();
             move_session(dir.into(), "s".into(), Some(other.clone())).await.unwrap();
             expect_message(access().await, "no longer matches");
-            assert_eq!(selected(Some(project.clone())).await.unwrap_err().reason, moved);
+            expect_reason(selected(Some(project.clone())).await, moved);
             expect_message(selected(Some(other.clone())).await, "no longer matches");
             let nested = omgui_exec::paths::canonicalize(nested.path()).unwrap();
             app.library().commit("s", Draft::set(root, attr::CWD, nested.to_str().unwrap())).unwrap();

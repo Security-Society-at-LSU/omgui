@@ -12,9 +12,7 @@ fn alive(pid: &str) -> bool {
 
 #[tokio::test]
 async fn jam_persists_reviewed_program_output_and_cancels_a_live_program() {
-    with_session(async |dir, _, session| {
-        let lease = crate::runtime::Lease::acquire(dir.into()).await.unwrap();
-        let app = lease.application().unwrap();
+    with_session(async |dir, app, session| {
         let call = |action: &str, mut payload: serde_json::Value| {
             payload["session"] = json!(&session);
             app.extension_action("jam", "jam".into(), action.into(), payload, true)
@@ -66,8 +64,7 @@ to = 'next'
 #[tokio::test]
 async fn cancel_kills_a_running_program() {
     with_session(async |dir, app, id| {
-        crate::runtime::Lease::acquire(dir.into()).await.unwrap().load().await.unwrap()
-            .extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
+        app.extension_action("jam", "jam".into(), "open".into(), json!({"session":id}), false).unwrap();
         let library = async |request: serde_json::Value| {
             response(jam_library(dir.into(), id.clone(), request.to_string()).await)
         };

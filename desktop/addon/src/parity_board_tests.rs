@@ -33,13 +33,9 @@ fn application(dir: &Path) -> Application {
     app
 }
 
-pub(super) async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if let Some(value) = condition() { return value; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("the orchestrated action settles")
+pub(super) async fn until<T>(condition: impl FnMut() -> Option<T>) -> T {
+    let poll = crate::runtime::test_host::poll(5, condition);
+    tokio::time::timeout(Duration::from_secs(4), poll).await.expect("the orchestrated action settles")
 }
 
 fn snapshot(app: &Application) -> Json {

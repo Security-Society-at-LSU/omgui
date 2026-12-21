@@ -428,7 +428,7 @@ pub async fn with_model_files(run: impl AsyncFnOnce(&str)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::response;
+    use omgui_napi::test_host::{expect_message, expect_reason, response};
 
     fn removed_provider(removal: Removal, signed_in: bool) -> ProviderEntry {
         ProviderEntry {
@@ -454,16 +454,13 @@ mod tests {
             assert_eq!(failed["phase"], "failed");
             assert!(failed["error"].as_str().unwrap().contains("unknown harness"));
             assert!(failed["seq"].as_u64().unwrap() > u64::from(seq));
-            assert_eq!(accounts_login_input(dir.into(), id.into(), "late".into()).await.unwrap_err().reason,
-                "No login prompt is waiting for input.");
+            expect_reason(accounts_login_input(dir.into(), id.into(), "late".into()).await, "No login prompt is waiting for input.");
             accounts_login_cancel(dir.into(), id.into()).await.unwrap();
             let after = accounts_login_updates(dir.into(), id.into(), None, None).await.unwrap();
             assert_eq!(after, Some(update));
 
-            let error = accounts_credentials(dir.into(), harness.clone(), provider.clone()).await.unwrap_err();
-            assert!(error.reason.contains("no removable sign in"));
-            let error = accounts_sign_out(dir.into(), harness, provider, id.into()).await.unwrap_err();
-            assert!(error.reason.contains("confirmation expired"));
+            expect_message(accounts_credentials(dir.into(), harness.clone(), provider.clone()).await, "no removable sign in");
+            expect_message(accounts_sign_out(dir.into(), harness, provider, id.into()).await, "confirmation expired");
 
             std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
             assert!(accounts_list(dir.into()).await.unwrap_err().reason.starts_with("Load account settings:"));
@@ -590,9 +587,9 @@ mod tests {
             let attempt = |provider: &str, digit: &str| accounts_sign_out(
                 dir.into(), "removed".into(), provider.into(), digit.repeat(32),
             );
-            assert!(attempt("other", "a").await.unwrap_err().reason.contains("confirmation expired"));
-            assert!(attempt("example", "a").await.unwrap_err().reason.contains("unknown harness"));
-            assert!(attempt("example", "b").await.unwrap_err().reason.contains("confirmation expired"));
+            expect_message(attempt("other", "a").await, "confirmation expired");
+            expect_message(attempt("example", "a").await, "unknown harness");
+            expect_message(attempt("example", "b").await, "confirmation expired");
         }).await;
     }
 

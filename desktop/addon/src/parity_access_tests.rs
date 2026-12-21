@@ -51,8 +51,7 @@ impl Fixture {
 
     async fn lead(approval: Option<&str>, board: &str) -> Self {
         let test = Self::new();
-        if let Some(mode) = approval { set_approval(&test.app, mode, "initial-selection"); }
-        test.start_lead("omp", test.dir.path(), None, board).await;
+        test.start_lead("omp", test.dir.path(), None, approval, board).await;
         test
     }
 
@@ -63,7 +62,8 @@ impl Fixture {
         test
     }
 
-    async fn start_lead(&self, harness: &str, cwd: &Path, project: Option<&str>, board: &str) {
+    async fn start_lead(&self, harness: &str, cwd: &Path, project: Option<&str>, approval: Option<&str>, board: &str) {
+        if let Some(mode) = approval { set_approval(&self.app, mode, "initial-selection"); }
         self.app.start(harness, SessionConfig {
             session_id: ROOT.into(), cwd: cwd.into(), project: project.map(str::to_owned), ..Default::default()
         }).await.unwrap();
@@ -99,9 +99,12 @@ impl Fixture {
         self.app.prepare_orchestrated_prompt(ROOT, &mut Prompt { text:text.into(), by:USER.into(), ..Default::default() });
     }
 
-    async fn launch_config(&self, path: &str) -> SessionConfig {
-        let id = self.child(path, None).await;
+    fn config(&self, id: &str) -> SessionConfig {
         self.harness.seen().configs.into_iter().find(|config| config.session_id == id).unwrap()
+    }
+
+    async fn launch_config(&self, path: &str) -> SessionConfig {
+        self.config(&self.child(path, None).await)
     }
 
     async fn child(&self, path: &str, previous: Option<&str>) -> String {
@@ -111,14 +114,18 @@ impl Fixture {
         }).await
     }
 
-    async fn wait_for_launch_attempts(&self, paths: &[&str]) -> Run {
+    async fn wait_for_run(&self, ready: impl Fn(&Run) -> bool) -> Run {
         until(|| {
             let run = self.record();
-            paths.iter().all(|path| {
-                let node = run.nodes.iter().find(|node| node.path == *path).unwrap();
-                node.state == NodeState::Faulted || node.session.as_deref().is_some_and(|id| self.app.binding(id).is_some())
-            }).then_some(run)
+            ready(&run).then_some(run)
         }).await
+    }
+
+    async fn wait_for_launch_attempts(&self, paths: &[&str]) -> Run {
+        self.wait_for_run(|run| paths.iter().all(|path| {
+            let node = run.nodes.iter().find(|node| node.path == *path).unwrap();
+            node.state == NodeState::Faulted || node.session.as_deref().is_some_and(|id| self.app.binding(id).is_some())
+        })).await
     }
 
     fn repository(&self, name: &str) -> std::path::PathBuf {
@@ -160,10 +167,7 @@ async fn finish(app: &Application, child: &str, summary: &str) {
 async fn assert_denied(test: &Fixture, source: &str) {
     let mut notices = test.app.subscribe_orchestration();
     test.apply(source);
-    let run = until(|| {
-        let run = test.record();
-        (run.nodes[0].session.is_some() || run.nodes[0].state == NodeState::Faulted).then_some(run)
-    }).await;
+    let run = test.wait_for_run(|run| run.nodes[0].session.is_some() || run.nodes[0].state == NodeState::Faulted).await;
     assert_eq!(run.nodes[0].state, NodeState::Faulted);
     assert_eq!(run.incidents[0].kind, FaultKind::LaunchRefused);
     assert!(run.incidents[0].detail.contains("access_escalation_denied"));
@@ -188,7 +192,7 @@ async fn explicit_access_reaches_the_worker_adapter_but_omission_stays_read_only
     test.apply(&(worker_graph("full") + "\n[[node]]\nid = 'observer'\nprompt = 'Observe.'\noutcomes = ['ok']\n"));
     let worker = test.launch_config("worker").await;
     let observer = test.launch_config("observer").await;
-    let lead = test.harness.seen().configs.into_iter().find(|config| config.session_id == ROOT).unwrap();
+    let lead = test.config(ROOT);
     assert_eq!(lead.approval_mode.as_deref(), Some("yolo"));
     assert_eq!(worker.delegated_access, Some(AccessLevel::Full));
     assert_eq!(observer.delegated_access, Some(AccessLevel::ReadOnly));
@@ -249,13 +253,9 @@ async fn disk_only_restart_rechecks_board_and_configured_lead_authority() {
         test.app.start_orchestration();
         if board == "full" && !remove_preference {
             let new = test.child("worker", Some(&old)).await;
-            let seen = test.harness.seen();
-            assert_eq!(seen.configs.iter().find(|config| config.session_id == new).unwrap().delegated_access, Some(AccessLevel::Full));
+            assert_eq!(test.config(&new).delegated_access, Some(AccessLevel::Full));
         } else {
-            let run = until(|| {
-                let run = test.record();
-                (run.nodes[0].state == NodeState::Faulted).then_some(run)
-            }).await;
+            let run = test.wait_for_run(|run| run.nodes[0].state == NodeState::Faulted).await;
             assert_eq!(run.incidents[0].kind, FaultKind::LaunchRefused);
             assert!(run.nodes[0].session.is_none());
             let board = test.boards().load(ROOT).unwrap();
@@ -277,16 +277,14 @@ fn commit_example(repo: &Path, example: &str) {
 #[tokio::test]
 async fn writable_worktree_launch_preserves_the_lead_checkout() {
     let mut test = Fixture::new();
-    let repo = test.dir.path().join("repo");
+    let repo = test.repository("repo");
     let subdir = repo.join("nested");
-    std::fs::create_dir_all(&subdir).unwrap();
-    git(&repo, &["init", "--template="], None).unwrap();
+    std::fs::create_dir(&subdir).unwrap();
     commit_example(&repo, "nested/example");
     std::fs::write(subdir.join("example"), "lead's changes").unwrap();
     test.app.config().edit(|config| config.projects.entry("worktree-policy".into())
         .or_default().disabled_tools.insert("web_search".into())).unwrap();
-    set_approval(&test.app, "yolo", "initial-selection");
-    test.start_lead("omp", &subdir, Some("worktree-policy"), "tools").await;
+    test.start_lead("omp", &subdir, Some("worktree-policy"), Some("yolo"), "tools").await;
     test.apply(&(worker_graph("edits") + "isolation = 'worktree'\n"));
     let config = test.launch_config("worker").await;
     let worker = config.session_id.as_str();
@@ -298,7 +296,7 @@ async fn writable_worktree_launch_preserves_the_lead_checkout() {
         assert!(launch.disabled_tools.iter().any(|tool| tool == "web_search"));
     };
     check_launch(&config);
-    let lead = test.harness.seen().configs.into_iter().find(|config| config.session_id == ROOT).unwrap();
+    let lead = test.config(ROOT);
     assert!(lead.disabled_tools.iter().any(|tool| tool == "web_search"));
     assert_eq!(std::fs::read_to_string(config.cwd.join("example")).unwrap(), "committed");
     std::fs::write(config.cwd.join("example"), "worker change").unwrap();
@@ -323,8 +321,7 @@ async fn agent_node_rejects_blank_rendered_cwd_before_starting_worker() {
         let repo = test.repository("repo");
         #[cfg(unix)]
         if checkout == Some(WHITESPACE) { std::fs::create_dir(repo.join(WHITESPACE)).unwrap(); }
-        set_approval(&test.app, "yolo", "initial-selection");
-        test.start_lead("omp", &repo, None, "tools").await;
+        test.start_lead("omp", &repo, None, Some("yolo"), "tools").await;
         let source = format!(
             "args = {{ checkout = '{kind}' }}\n[[node]]\nid = 'worker'\nprompt = 'Fix it.'\noutcomes = ['ok']\naccess = 'edits'\ncwd = '{{{{args.checkout}}}}'\n"
         );
@@ -349,8 +346,7 @@ async fn agent_node_cwd_starts_in_an_existing_checkout_of_the_lead_repository() 
     let checkout = repo.join(".claude/worktrees/issue-7");
     git(&repo, &["worktree", "add", "-q", "-b", "issue-7", "--"], Some(&checkout)).unwrap();
     std::fs::create_dir(repo.join(".claude/worktrees/issue-8")).unwrap();
-    set_approval(&test.app, "yolo", "initial-selection");
-    test.start_lead("omp", &repo, None, "tools").await;
+    test.start_lead("omp", &repo, None, Some("yolo"), "tools").await;
     let node = |id: &str, cwd: &str| format!("[[node]]\nid = '{id}'\nprompt = 'Fix it.'\noutcomes = ['ok']\naccess = 'edits'\ncwd = '{cwd}'\n\n");
     let rejected = [("stray", "../other"), ("stale", ".claude/worktrees/issue-8"), ("metadata", ".git")];
     let source = [("worker", ".claude/worktrees/issue-7"), ("local", ".")].into_iter()
@@ -379,7 +375,7 @@ async fn non_omp_lead_does_not_supply_native_read_provenance() {
     let test = Fixture::new();
     let claude = ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools());
     test.app.register_adapter(Arc::new(claude), &[]);
-    test.start_lead("claude", test.dir.path(), None, "ask").await;
+    test.start_lead("claude", test.dir.path(), None, None, "ask").await;
     test.apply(&worker_graph("read-only"));
     assert!(test.launch_config("worker").await.delegation_source_cwd.is_none());
     test.app.shutdown().await.unwrap();
@@ -526,7 +522,7 @@ async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes
     assert_eq!(test.record().status, RunStatus::Paused);
     assert_eq!(test.harness.seen().interrupts, 0, "pause does not interrupt ongoing work");
     finish(&test.app, &first, "First done").await;
-    until(|| (test.record().nodes[0].state == NodeState::Done).then_some(())).await;
+    test.wait_for_run(|run| run.nodes[0].state == NodeState::Done).await;
     assert!(test.boards().load(ROOT).unwrap().by_label("next").is_none());
     assert!(test.boards().load(ROOT).unwrap().by_label("also").is_none());
     until(|| (test.app.library().live(&first).is_none() && test.harness.seen().interrupts > 0).then_some(())).await;

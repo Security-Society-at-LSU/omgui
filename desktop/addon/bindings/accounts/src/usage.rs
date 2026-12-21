@@ -169,10 +169,11 @@ pub(crate) async fn usage_redeem_reset(data_dir: String, target: String) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omgui_napi::test_host::{expect_reason, response, with_workspace};
 
     #[tokio::test]
     async fn usage_requests_validate_before_consulting_the_configured_program() {
-        omgui_napi::test_host::with_workspace(async |dir| {
+        with_workspace(async |dir| {
             std::fs::write(Path::new(dir).join("config.toml"), "[").unwrap();
             let invalid = usage_report(dir.into(), "cached".into()).await.unwrap_err();
             assert_eq!(invalid.status, Status::InvalidArg);
@@ -181,9 +182,9 @@ mod tests {
 
             let message = "Could not read the workspace configuration.";
             for mode in ["live", "history"] {
-                assert_eq!(usage_report(dir.into(), mode.into()).await.unwrap_err().reason, message);
+                expect_reason(usage_report(dir.into(), mode.into()).await, message);
             }
-            assert_eq!(usage_redeem_reset(dir.into(), "example/1".into()).await.unwrap_err().reason, message);
+            expect_reason(usage_redeem_reset(dir.into(), "example/1".into()).await, message);
         }).await;
     }
 
@@ -214,7 +215,7 @@ mod tests {
         let mut cache = AgyQuota { source: (dir.path().into(), "agy".into()), ..AgyQuota::default() };
         cache.record(Ok(agy_limits()), REPORTED_AT).await;
         cache.record(Err(LiveUsageError::Timeout), REPORTED_AT + 30_000).await;
-        let report = omgui_napi::test_host::response(export(merged(&cache), true));
+        let report = response(export(merged(&cache), true));
         let limit = &report["providers"][0]["accounts"][0]["limits"][0];
         assert_eq!(report["providers"][0]["id"], "antigravity");
         assert_eq!(limit["window"], "5h");
@@ -226,7 +227,7 @@ mod tests {
         let limit = &usage.providers[0].accounts[0].limits[0];
         assert!(!limit.stale);
         assert_eq!(limit.reported_at, Some(REPORTED_AT + 60_000));
-        let report = omgui_napi::test_host::response(export(usage, true));
+        let report = response(export(usage, true));
         let account = &report["providers"][0]["accounts"][0];
         assert_eq!(account["status"], "signed-in");
         assert!(account["limits"][0].get("stale").is_none());
@@ -311,24 +312,22 @@ mod tests {
 
     #[test]
     fn merge_updates_single_existing_antigravity_account_or_adds_when_ambiguous() {
-        let mut single = quota::parse(r#"{"accountsWithoutUsage":[{"provider":"google-antigravity","email":"alice@example.org"}]}"#).unwrap();
-        merge_antigravity(&mut single, Some(&agy_sample()));
-        assert_eq!(single.providers.len(), 1);
-        assert_eq!(single.providers[0].accounts.len(), 1);
-        assert_eq!(single.providers[0].accounts[0].label, "a•••@e•••.org");
-        assert_eq!(single.providers[0].accounts[0].limits.len(), 1);
-        assert_eq!(single.providers[0].accounts[0].limits[0].fraction, Some(0.4));
-
-        let mut multi = quota::parse(r#"{"accountsWithoutUsage":[
+        let single = r#"{"accountsWithoutUsage":[{"provider":"google-antigravity","email":"alice@example.org"}]}"#;
+        let multi = r#"{"accountsWithoutUsage":[
             {"provider":"google-antigravity","email":"alice@example.org"},
             {"provider":"google-antigravity","email":"bob@example.org"}
-        ]}"#).unwrap();
-        merge_antigravity(&mut multi, Some(&agy_sample()));
-        assert_eq!(multi.providers.len(), 1);
-        assert_eq!(multi.providers[0].accounts.len(), 3);
-        assert!(multi.providers[0].accounts[0].limits.is_empty());
-        assert!(multi.providers[0].accounts[1].limits.is_empty());
-        assert_eq!(multi.providers[0].accounts[2].label, "Email unavailable");
-        assert_eq!(multi.providers[0].accounts[2].limits.len(), 1);
+        ]}"#;
+        for (report, count, label) in [(single, 1, "a•••@e•••.org"), (multi, 3, "Email unavailable")] {
+            let mut usage = quota::parse(report).unwrap();
+            merge_antigravity(&mut usage, Some(&agy_sample()));
+            assert_eq!(usage.providers.len(), 1);
+            let actual = &usage.providers[0].accounts;
+            assert_eq!(actual.len(), count);
+            let (updated, untouched) = actual.split_last().unwrap();
+            assert!(untouched.iter().all(|account| account.limits.is_empty()));
+            assert_eq!(updated.label, label);
+            assert_eq!(updated.limits.len(), 1);
+            assert_eq!(updated.limits[0].fraction, Some(0.4));
+        }
     }
 }

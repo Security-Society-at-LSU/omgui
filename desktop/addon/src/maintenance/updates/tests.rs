@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::test_host::{expect_message, response, with_workspace};
+use crate::runtime::test_host::{expect_message, expect_reason, response, with_workspace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -20,8 +20,7 @@ async fn stale_desktop_actions_cannot_stage_install_or_request_a_restart() {
             assert!(error.reason.contains(if ELECTRON_RELEASE_SUPPORTED { "no longer available" } else { "available only" }));
         }
         expect_message(updates_install(dir.into(), APP.into(), expected.into()).await, "desktop restart flow");
-        let error = updates_install(dir.into(), "unknown".into(), expected.into()).await.unwrap_err();
-        assert_eq!(error.reason, "Unknown update product");
+        expect_reason(updates_install(dir.into(), "unknown".into(), expected.into()).await, "Unknown update product");
         assert!(updates_app_handoff(dir.into()).await.unwrap().is_none());
         assert!(!Path::new(dir).join(STORE).join("versions").exists());
     }).await;
@@ -80,16 +79,14 @@ async fn direct_install_migrates_legacy_data_without_merging_workspaces() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("loa");
     let new = dir.path().join("omgui");
-    std::fs::create_dir(&old).unwrap();
-    std::fs::write(old.join("config.toml"), "legacy settings").unwrap();
-
-    crate::maintenance::migrate_legacy_data(new.to_str().unwrap().to_owned()).await.unwrap();
-    assert_eq!(std::fs::read_to_string(new.join("config.toml")).unwrap(), "legacy settings");
+    let migrate = async |contents: &str| {
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("config.toml"), contents).unwrap();
+        crate::maintenance::migrate_legacy_data(new.to_str().unwrap().to_owned()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(new.join("config.toml")).unwrap(), "legacy settings");
+    };
+    migrate("legacy settings").await;
     assert!(!old.exists());
-
-    std::fs::create_dir(&old).unwrap();
-    std::fs::write(old.join("config.toml"), "other workspace").unwrap();
-    crate::maintenance::migrate_legacy_data(new.to_str().unwrap().to_owned()).await.unwrap();
-    assert_eq!(std::fs::read_to_string(new.join("config.toml")).unwrap(), "legacy settings");
+    migrate("other workspace").await;
     assert_eq!(std::fs::read_to_string(old.join("config.toml")).unwrap(), "other workspace");
 }

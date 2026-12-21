@@ -19,7 +19,7 @@ async fn search_project_files(root: String, query: String) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omgui_napi::test_host::response;
+    use omgui_napi::test_host::{expect_reason, response};
     use serde_json::json;
     #[cfg(any(target_os = "linux", windows))]
     use {omgui_project_files::{MAX_FILE_BYTES, MAX_SEARCH_RESULTS}, std::fs};
@@ -29,10 +29,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("absent");
         let root = root.to_str().unwrap();
-        let read = project_files(root.into(), vec!["..".into(), "outside".into()], true);
-        assert_eq!(read.await.unwrap_err().reason, "Invalid project file path");
-        let search = search_project_files(root.into(), "src/../outside".into());
-        assert_eq!(search.await.unwrap_err().reason, "Invalid project file search query");
+        expect_reason(project_files(root.into(), vec!["..".into(), "outside".into()], true).await, "Invalid project file path");
+        expect_reason(search_project_files(root.into(), "src/../outside".into()).await, "Invalid project file search query");
         assert_eq!(response(project_files(root.into(), vec![], false).await), json!({"status":"unavailable"}));
         assert_eq!(response(search_project_files(root.into(), "src".into()).await), json!({"status":"unavailable"}));
     }

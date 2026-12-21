@@ -24,3 +24,14 @@ pub async fn run_in_workspace(path: &Path, run: impl AsyncFnOnce(&str)) {
 pub fn response(result: napi::Result<String>) -> Value {
     serde_json::from_str(&result.unwrap()).unwrap()
 }
+
+#[track_caller]
+pub fn expect_message<T: std::fmt::Debug>(result: napi::Result<T>, message: &str) {
+    let error = result.unwrap_err();
+    assert!(error.reason.contains(message), "expected {message:?} in {error}");
+}
+
+#[track_caller]
+pub fn expect_reason<T: std::fmt::Debug>(result: napi::Result<T>, reason: &str) {
+    assert_eq!(result.unwrap_err().reason, reason);
+}

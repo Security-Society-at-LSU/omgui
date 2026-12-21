@@ -306,12 +306,11 @@ async fn remote_shell_answer_host_key(data_dir: String, prompt: String, trust: b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::test_host::{expect_message, local_app, response, with_workspace};
+    use crate::runtime::test_host::{expect_message, response, with_local};
 
     #[tokio::test]
     async fn a_reattached_tile_can_finish_reading_and_dismiss_an_exited_shell() {
-        with_workspace(async |dir| {
-            local_app(dir).await;
+        with_local(async |dir, _| {
             let id = (1_u64 << 53) + 1;
             let mut output = Output::default();
             output.push("first\nlast é\n".as_bytes());

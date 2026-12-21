@@ -1,7 +1,15 @@
 use super::*;
 use omgui_trust::NodeIdentity;
 #[cfg(test)]
-pub use omgui_napi::test_host::{response, with_workspace};
+pub use omgui_napi::test_host::{expect_message, expect_reason, response, with_workspace};
+
+#[cfg(test)]
+pub async fn poll<T>(interval_ms: u64, mut condition: impl FnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(value) = condition() { return value; }
+        tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+    }
+}
 
 #[cfg(test)]
 pub async fn local_app(dir: &str) -> AppHandle {
@@ -24,13 +32,6 @@ pub fn session_root(
         (attr::NODE, node.into()), (attr::CREATED, created.into()),
     ];
     Draft::insert(DOCUMENT, ElementKind::Session, attrs.into_iter().chain(extra), "")
-}
-
-#[cfg(test)]
-#[track_caller]
-pub fn expect_message<T: std::fmt::Debug>(result: napi::Result<T>, message: &str) {
-    let error = result.unwrap_err();
-    assert!(error.reason.contains(message), "expected {message:?} in {error}");
 }
 
 #[cfg(test)]
