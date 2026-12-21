@@ -356,9 +356,8 @@ impl Application {
             let state = live.writer.with_dom(read)?;
             (live.writer, state)
         } else {
-            let open = self.open_session(id)?;
-            if let Some(reason) = crate::session::recovery_block(open.recovery?.as_ref()) { return fail(Errc::Busy, reason); }
-            (open.live.writer, read(&open.dom)?)
+            let (live, dom) = self.open_session(id)?.ready()?;
+            (live.writer, read(&dom)?)
         };
         let harness = root.str_attr(attr::HARNESS).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "Session has no recorded harness"))?;
         let reg = self.require_adapter(harness)?;

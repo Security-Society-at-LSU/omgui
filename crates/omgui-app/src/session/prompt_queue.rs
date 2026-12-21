@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use omgui_core_api::{Role, Value};
 use tokio::sync::{Notify, oneshot};
+use tokio::task::AbortHandle;
 
 use super::*;
 use crate::delegation::sessions::dom_busy;

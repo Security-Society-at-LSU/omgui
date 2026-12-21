@@ -49,6 +49,10 @@ use omgui_settings::app::ConfigStore;
 use omgui_util_api::LockExt;
 use tokio::sync::broadcast;
 
+fn delegated(dom: &omgui_core_api::Dom) -> bool {
+    dom.root().is_some_and(|root| root.attr(omgui_core_api::attr::DELEGATED_ACCESS).is_some())
+}
+
 fn read_journal<T>(library: &Library, id: &str, read: impl FnOnce(&omgui_core_api::Dom) -> T) -> omgui_util_api::error::Result<T> {
     match library.live(id) {
         Some(live) => Ok(live.writer.with_dom(read)),

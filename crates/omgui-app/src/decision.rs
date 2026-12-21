@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 use omgui_task::OwnedTask;
 
-use crate::Application;
+use crate::{Application, delegated};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Secs(pub u64);
@@ -51,8 +51,6 @@ pub fn unattended_answer(decision: &Decision, since: i64, policy: &UnattendedSet
     Some((since.saturating_add(delay), Answer { values, reason, by: TIMEOUT_BY.to_owned() }))
 }
 
-fn delegated(dom: &Dom) -> bool { dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some()) }
-
 fn harness_request(node: &omgui_core_api::Node) -> bool {
     node.is_waiting_decision()
         && node.str_attr(attr::REQUEST_ID).is_some_and(|request| !request.trim().is_empty())
@@ -60,7 +58,7 @@ fn harness_request(node: &omgui_core_api::Node) -> bool {
         && !crate::delegation::owns_decision(node)
 }
 
-fn waiting(dom: &Dom, id: NodeId) -> Result<&omgui_core_api::Node> {
+pub(super) fn waiting(dom: &Dom, id: NodeId) -> Result<&omgui_core_api::Node> {
     dom.get(id).filter(|node| node.is_waiting_decision()).ok_or_else(|| err(Errc::Conflict, "the decision is no longer waiting"))
 }
 
@@ -83,7 +81,7 @@ struct State {
 }
 
 pub(crate) struct DecisionWatch {
-    id: Arc<str>,
+    pub(super) id: Arc<str>,
     binding: Weak<dyn HarnessSession>,
     writer: Weak<SessionWriter>,
     first_request: NodeId,
@@ -309,7 +307,7 @@ impl Application {
 }
 
 impl DecisionWatch {
-    pub(crate) async fn settle(&self, id: &str, writer: &SessionWriter, answers: &AsyncMutex<()>) {
+    pub(crate) async fn settle(&self, writer: &SessionWriter, answers: &AsyncMutex<()>) {
         let _serial = answers.lock().await;
         let Some((reason, decisions)) = writer.with_dom(|dom| {
             let decisions = dom.waiting_decisions().filter(|node| self.includes(node.id) && harness_request(node)).map(|node| node.id).collect::<Vec<_>>();
@@ -321,9 +319,9 @@ impl DecisionWatch {
         for decision in decisions {
             if !pending(decision) { continue; }
             if let Err(error) = writer.commit(Draft::set(decision, attr::REASON, reason.as_str())) {
-                tracing::warn!(%id, decision = decision.0, %error, "could not settle the decision of a closing binding");
+                tracing::warn!(id = %self.id, decision = decision.0, %error, "could not settle the decision of a closing binding");
             } else if pending(decision) && let Err(error) = DomWriter::new(writer).close(decision, DecisionStatus::Cancelled) {
-                tracing::warn!(%id, decision = decision.0, %error, "could not close the decision of a closing binding");
+                tracing::warn!(id = %self.id, decision = decision.0, %error, "could not close the decision of a closing binding");
             }
         }
     }

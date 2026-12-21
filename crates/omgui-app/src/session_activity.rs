@@ -14,7 +14,7 @@ use omgui_session::rewind;
 use omgui_util_api::{LockExt, time::now_ms};
 use omgui_util_api::error::{Errc, Result, err, fail};
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::task::AbortHandle;
+use omgui_task::OwnedTask;
 
 use crate::Application;
 
@@ -28,8 +28,8 @@ pub(crate) fn spawn_btw_observer(
     running: Arc<dyn HarnessSession>,
     btw: Arc<Mutex<Vec<BtwRecord>>>,
     mut rx: UnboundedReceiver<SessionEvent>,
-) -> AbortHandle {
-    tokio::spawn(async move {
+) -> OwnedTask {
+    OwnedTask::new(tokio::spawn(async move {
         let mut history = std::pin::pin!(tokio::time::timeout(BTW_HISTORY_DEADLINE, running.btw_history()));
         let (mut streaming, mut loading) = (true, true);
         while streaming || loading {
@@ -60,7 +60,7 @@ pub(crate) fn spawn_btw_observer(
                 }
             }
         }
-    }).abort_handle()
+    }))
 }
 
 enum BtwSource { Stream, Snapshot }
@@ -157,7 +157,7 @@ impl Application {
                 Ok(())
             }
             JobTarget::Native(agent) => self.binding(session_id)
-                .ok_or_else(|| err(Errc::Closed, format!("Session {session_id} isn't running")))?
+                .ok_or_else(|| crate::session::missing_binding(session_id))?
                 .cancel_subagent(&agent).await.map(drop),
         }
     }
@@ -314,12 +314,7 @@ impl Application {
         let (running, btw) = self
             .bound_btw_handle(id)
             .ok_or_else(|| err(Errc::Closed, BTW_UNBOUND))?;
-        if !self
-            .adapter(running.harness())
-            .is_some_and(|a| a.capabilities().has(Feature::SessionExtras))
-        {
-            return fail(Errc::Unsupported, BTW_UNSUPPORTED);
-        }
+        Errc::Unsupported.reject_if(!self.supports_btw(running.harness()), BTW_UNSUPPORTED)?;
         Errc::Busy.reject_if(btw.locked().iter().any(BtwRecord::running),
             "A side question is already running")?;
         let record = running.btw(question.to_owned(), record_id).await?;
@@ -327,9 +322,7 @@ impl Application {
     }
 
     pub async fn btw_cancel(&self, id: &str, record_id: Option<String>) -> Result<bool> {
-        let (running, _) = self
-            .bound_btw_handle(id)
-            .ok_or_else(|| err(Errc::Closed, format!("Session {id} isn't running")))?;
+        let running = self.binding(id).ok_or_else(|| crate::session::missing_binding(id))?;
         running.btw_cancel(record_id).await
     }
 }

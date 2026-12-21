@@ -33,12 +33,10 @@ impl Application {
             self.stage_branch(harness, &mut config, false).await;
             self.stage_btw_events(harness, &mut config);
             let running = omgui_session::fork(adapter.as_ref(), self.library(), source, config).await?;
-            if let Some(pref) = saved
-                && let Err(error) = self.library().live(&id).ok_or_else(no_harness)
-                    .and_then(|live| crate::session_controls::record_launch_approval(&live.writer, Some(&pref)))
-            {
-                let _ = running.shutdown().await;
-                return Err(error);
+            if let Some(pref) = saved {
+                let admission = self.library().live(&id).ok_or_else(no_harness)
+                    .and_then(|live| crate::session_controls::record_launch_approval(&live.writer, Some(&pref)));
+                crate::session::check_admission(running.as_ref(), admission).await?;
             }
             Ok(Arc::from(running))
         }).await
@@ -102,7 +100,7 @@ impl Application {
 }
 
 fn branch_allowed(dom: &Dom, verb: &str) -> Result<()> {
-    if dom.root().is_some_and(|root| root.attr(attr::DELEGATED_ACCESS).is_some()) {
+    if crate::delegated(dom) {
         return fail(Errc::PermissionDenied, format!("Can't {verb} a delegated session"));
     }
     Ok(())

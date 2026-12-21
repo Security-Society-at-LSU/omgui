@@ -18,7 +18,7 @@ use omgui_session::{library::{Closing, Creating, Live}, plan, rewind};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result, fail};
 use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
-use tokio::task::AbortHandle;
+use omgui_task::OwnedTask;
 
 use crate::policy::{effective_access, missing_resume_folder, plan_access_block};
 use crate::decision::DecisionWatch;
@@ -117,6 +117,7 @@ struct Staged {
 type BtwHistory = Arc<Mutex<Vec<BtwRecord>>>;
 
 struct Bound {
+    _observers: (Option<OwnedTask>, OwnedTask, OwnedTask),
     running: Arc<dyn HarnessSession>,
     writer: Arc<SessionWriter>,
     managed: Option<ManagedLaunch>,
@@ -127,7 +128,6 @@ struct Bound {
     answer: Arc<AsyncMutex<()>>,
     prompts: PromptQueue,
     btw: BtwHistory,
-    observers: [Option<AbortHandle>; 3],
 }
 
 impl Bound {
@@ -138,22 +138,16 @@ impl Bound {
         Some(launch.ordinary)
     }
 
-    async fn settle(&mut self, id: &str, delete: bool) {
+    async fn settle(&mut self, delete: bool) {
         drop(self.stop_requests());
         if !delete { self.prompts.reject_undelivered(&self.writer); }
-        self.decisions.settle(id, &self.writer, &self.answer).await;
+        self.decisions.settle(&self.writer, &self.answer).await;
     }
 
     fn closed_reason(&self) -> Option<String> {
         (self.running.state() == SessionState::Closed).then(|| {
             self.running.disconnect_reason().unwrap_or_else(|| "The harness connection closed.".into())
         })
-    }
-}
-
-impl Drop for Bound {
-    fn drop(&mut self) {
-        for task in self.observers.iter().flatten() { task.abort(); }
     }
 }
 
@@ -246,7 +240,7 @@ impl CloseSession {
             None => Ok(()),
         };
         let shutdown = if let Some(mut bound) = bound {
-            bound.settle(&self.id, delete).await;
+            bound.settle(delete).await;
             self.app.forget_decisions(&self.id, &bound.decisions);
             if interrupt { let _ = tokio::time::timeout(Duration::from_secs(5), bound.running.interrupt()).await; }
             bound.running.shutdown().await
@@ -430,9 +424,7 @@ impl Application {
                 if let Some(reason) = rewind::recovery_block(&dom)? { return fail(Errc::Busy, reason); }
                 (live, dom)
             } else {
-                let OpenSession { live, dom, recovery } = self.open_session(id)?;
-                if let Some(reason) = recovery_block(recovery?.as_ref()) { return fail(Errc::Busy, reason); }
-                (live, dom)
+                self.open_session(id)?.ready()?
             };
             let missing_harness = || omgui_util_api::error::err(Errc::NotFound, "session has no recorded harness");
             let root = dom.root().ok_or_else(missing_harness)?;
@@ -507,7 +499,7 @@ impl Application {
         };
         self.run_close_hooks(id).await;
         if let Some(mut closed) = closed {
-            closed.settle(id, false).await;
+            closed.settle(false).await;
             self.forget_decisions(id, &closed.decisions);
             self.forget_host_prompts(id);
             let _ = closed.running.shutdown().await;
@@ -520,20 +512,18 @@ impl Application {
         impl Drop for ClearStagedLaunch<'_> {
             fn drop(&mut self) { self.0.state.locked().staged = Staged::default(); }
         }
-        let clear_staged = ClearStagedLaunch(slot);
-        let result = start.await.map(|(running, creation, managed)| {
+        let result = async {
+            let clear_staged = ClearStagedLaunch(slot);
+            let (running, creation, managed) = start.await?;
             let admission = if expect_plan.is_some_and(|plan| plan != running.plan_only()) {
                 fail(Errc::Unsupported, "the harness didn't apply the requested Plan restriction")
             } else {
                 self.bind_slot(id, slot, running.clone(), creation, managed)
             };
-            (running, admission)
-        });
-        drop(clear_staged);
-        let result = match result {
-            Ok((running, admission)) => check_admission(running.as_ref(), admission).await.map(|()| running),
-            Err(error) => Err(error),
-        };
+            drop(clear_staged);
+            check_admission(running.as_ref(), admission).await?;
+            Ok(running)
+        }.await;
         if result.is_err() && self.library().live(id).is_none() { self.prune_slot(id, slot); }
         result
     }
@@ -578,8 +568,7 @@ impl Application {
         let first_request = state.retiring.as_ref().filter(|old| old.writer.as_ptr() == Arc::as_ptr(&writer))
             .map_or(omgui_core_api::DOCUMENT, |old| old.next_request);
         let ((seq, delegated, orchestration_revision), revisions) = writer.watch(|dom| {
-            let root = dom.root();
-            let delegated = root.is_some_and(|node| node.attr(attr::DELEGATED_ACCESS).is_some());
+            let delegated = crate::delegated(dom);
             let revision = Arc::new(AtomicU64::new(dom.seq()));
             ((dom.seq(), delegated, revision.clone()), (order.clone(), revision))
         }, Change::project, |batch: &mut Revision, (order, revision), dom, patches, changes| {
@@ -592,13 +581,13 @@ impl Application {
         let decisions = self.install_decision_watch(id, &running, &writer, delegated, first_request);
         let prompts = PromptQueue::default();
         let observer = BindingObserver {
-            id: id.to_owned(), state: Arc::downgrade(&slot.state), running: running.clone(), writer: writer.clone(),
+            state: Arc::downgrade(&slot.state), running: running.clone(), writer: writer.clone(),
             decisions: decisions.clone(), changed: prompts.changed.clone(), order,
         };
-        let task = tokio::spawn(observer.run(Arc::downgrade(&self.0), seq, revisions, ready));
+        let task = OwnedTask::new(tokio::spawn(observer.run(Arc::downgrade(&self.0), seq, revisions, ready)));
         let exit_observer = {
-            let (app, id, binding) = (Arc::downgrade(&self.0), id.to_owned(), Arc::clone(&running));
-            tokio::spawn(async move {
+            let (app, id, binding) = (Arc::downgrade(&self.0), decisions.id.clone(), Arc::clone(&running));
+            OwnedTask::new(tokio::spawn(async move {
                 binding.wait_closed().await;
                 let Some(app) = app.upgrade().map(Application) else { return; };
                 let Some(slot) = app.existing_slot(&id) else { return; };
@@ -607,7 +596,7 @@ impl Application {
                         if let Err(error) = close.finish(false, false).await { tracing::warn!(%id, %error, "closing exited harness"); }
                     });
                 }
-            }).abort_handle()
+            }))
         };
         let Staged { policy, lsp, btw: events } = std::mem::take(&mut state.staged);
         let btw = Arc::new(Mutex::new(Vec::new()));
@@ -615,7 +604,7 @@ impl Application {
         state.disconnect = None;
         state.bound = Some(Bound {
             running, writer, managed, lsp, decisions, orchestration_revision, turn_policy: Arc::new(Mutex::new(policy)),
-            observers: [btw_observer, Some(task.abort_handle()), Some(exit_observer)], answer: Arc::default(), prompts, btw,
+            _observers: (btw_observer, task, exit_observer), answer: Arc::default(), prompts, btw,
         });
         drop(state);
         self.publish(AppEvent::Bound { session: id.to_owned() });
@@ -638,12 +627,11 @@ impl Application {
         let next_request = bound.writer.with_dom(Dom::next_id);
         decisions.retire(next_request);
         let previous = state.retiring.take();
-        let session = id.to_owned();
         let hooks = self.take_close_hooks(id);
         let retire = async move {
             if let Some(previous) = previous { let _ = previous.shutdown.await; }
             futures::future::join_all(hooks.into_iter().map(|hook| hook())).await;
-            bound.settle(&session, false).await;
+            bound.settle(false).await;
             bound.running.shutdown().await
         }.boxed().shared();
         state.retiring = Some(Retiring { shutdown: retire.clone(), writer, next_request });
@@ -658,7 +646,7 @@ impl Application {
         self.run_close_hooks(id).await;
         let closed = self.existing_slot(id).and_then(|slot| slot.state.locked().bound.take());
         if let Some(mut bound) = closed {
-            bound.settle(id, false).await;
+            bound.settle(false).await;
             self.forget_decisions(id, &bound.decisions);
             self.forget_host_prompts(id);
             self.publish(AppEvent::Unbound { session: id.to_owned() });
@@ -675,13 +663,12 @@ impl Application {
         }
     }
 
+    pub(super) fn supports_btw(&self, harness: &str) -> bool {
+        self.adapter(harness).is_some_and(|adapter| adapter.capabilities().has(Feature::SessionExtras))
+    }
+
     pub(super) fn stage_btw_events(&self, harness: &str, config: &mut SessionConfig) {
-        if config.session_events.is_some()
-            || config.delegated_access.is_some()
-            || !self.registered(harness).is_some_and(|reg| reg.adapter.capabilities().has(Feature::SessionExtras))
-        {
-            return;
-        }
+        if config.session_events.is_some() || config.delegated_access.is_some() || !self.supports_btw(harness) { return; }
         if let Some(slot) = self.existing_slot(&config.session_id) {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             config.session_events = Some(tx);
@@ -818,13 +805,16 @@ impl Application {
             None => running.send_with_delivery(prompt).await,
         };
         if result.is_err() {
-            self.clear_orchestration_send(id);
-            if let Some(policy) = turn_policy { policy.locked().hooks.clear_rules(); }
-        }
-        if result.is_ok() && let Some(root) = role_note && let Err(error) = session_controls::finish_role_note(&live.writer, root) {
+            self.failed_send(id, turn_policy);
+        } else if let Some(root) = role_note && let Err(error) = session_controls::finish_role_note(&live.writer, root) {
             tracing::warn!(%error, "could not clear delivered role note");
         }
         result.map(|()| PromptDelivery::Sent)
+    }
+
+    pub(super) fn failed_send(&self, id: &str, policy: Option<Arc<Mutex<TurnPolicy>>>) {
+        self.clear_orchestration_send(id);
+        if let Some(policy) = policy { policy.locked().hooks.clear_rules(); }
     }
 
     pub async fn interrupt(&self, id: &str) -> Result<()> {
@@ -866,7 +856,7 @@ impl Application {
         let busy = executes && binding_busy(slot, &running);
         let restricted = running.plan_only();
         let (app_plan, answer) = live.writer.with_dom(|dom| -> Result<_> {
-            let node = dom.get(decision).filter(|n| waiting(n)).ok_or_else(|| omgui_util_api::error::err(Errc::Conflict, "the decision is no longer waiting"))?;
+            let node = crate::decision::waiting(dom, decision)?;
             let planning = self.registered(running.harness()).is_some_and(|reg| app_plan_active(&reg, dom));
             let review = plan::is_app_plan(dom, decision);
             if planning && review {
@@ -1069,7 +1059,7 @@ fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<&Arc<dyn Ha
     Ok(())
 }
 
-fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")) }
+pub(super) fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")) }
 
 fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected: Option<NodeId>) -> Result<NodeId> {
     let state = running.state();
@@ -1106,11 +1096,13 @@ fn answer_lock(slot: &Slot, running: &Arc<dyn HarnessSession>) -> Result<Arc<Asy
         .ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the selected binding was retired"))
 }
 
-pub(super) fn recovery_block(recovery: Option<&rewind::Recovery>) -> Option<&'static str> {
-    match recovery {
-        Some(rewind::Recovery::Unconfirmed { .. }) => Some("Resolve the previous rewind before using this session"),
-        Some(rewind::Recovery::DeliveryUncertain { .. }) => Some("Resolve the recovered draft delivery before using this session"),
-        _ => None,
+impl OpenSession {
+    pub(super) fn ready(self) -> Result<(Live, Dom)> {
+        match self.recovery? {
+            Some(rewind::Recovery::Unconfirmed { .. }) => fail(Errc::Busy, "Resolve the previous rewind before using this session"),
+            Some(rewind::Recovery::DeliveryUncertain { .. }) => fail(Errc::Busy, "Resolve the recovered draft delivery before using this session"),
+            _ => Ok((self.live, self.dom)),
+        }
     }
 }
 
@@ -1245,7 +1237,6 @@ impl Revision {
 
 struct BindingObserver {
     state: Weak<Mutex<SlotState>>,
-    id: String,
     running: Arc<dyn HarnessSession>,
     writer: Arc<SessionWriter>,
     decisions: Arc<DecisionWatch>,
@@ -1260,7 +1251,8 @@ impl BindingObserver {
         if ready.await.is_err() { return; }
         let Some(app) = inner.upgrade().map(Application) else { return; };
         if !self.current().await { return; }
-        app.rescan_decisions(&self.id, &self.decisions);
+        let id = self.decisions.id.as_ref();
+        app.rescan_decisions(id, &self.decisions);
         self.publish(&app, seq);
         self.reconcile_plan(&app, seq).await;
         drop(app);
@@ -1269,23 +1261,21 @@ impl BindingObserver {
                 biased;
                 _ = self.decisions.released.notified() => {
                     let Some(app) = inner.upgrade().map(Application) else { return; };
-                    for node in app.released_denials(&self.id, &self.decisions) {
+                    for node in app.released_denials(id, &self.decisions) {
                         if !self.current().await { return; }
-                        if app.library().live_for_read(&self.id).is_some_and(|live| Arc::ptr_eq(&live.writer, &self.writer)) {
+                        if app.library().live_for_read(id).is_some_and(|live| Arc::ptr_eq(&live.writer, &self.writer)) {
                             self.deny(&app, node).await;
                         }
                     }
                     continue;
                 }
-                next = revisions.recv() => match next {
-                    Some(batch) => batch,
-                    None => return,
-                }
+                next = revisions.recv() => next,
             };
+            let Some(batch) = batch else { return; };
             let Some(app) = inner.upgrade().map(Application) else { return; };
-            if batch.decisions || batch.removed && app.has_watched_decisions(&self.id, &self.decisions) {
+            if batch.decisions || batch.removed && app.has_watched_decisions(id, &self.decisions) {
                 if !self.current().await { return; }
-                app.rescan_decisions(&self.id, &self.decisions);
+                app.rescan_decisions(id, &self.decisions);
             }
             self.review(&app, batch.reviews.into_iter()).await;
             if !self.current().await { return; }
@@ -1307,7 +1297,7 @@ impl BindingObserver {
     }
 
     fn publish(&self, app: &Application, seq: u64) {
-        app.publish(AppEvent::Journal { session: self.id.clone(), seq });
+        app.publish(AppEvent::Journal { session: self.decisions.id.to_string(), seq });
         self.changed.notify_one();
     }
 
@@ -1331,7 +1321,7 @@ impl BindingObserver {
                 Review::Advisor(turn) if self.writer.with_dom(|dom| dom.get(turn).is_some_and(|node|
                     node.kind == ElementKind::Turn && node.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))) =>
                 {
-                    app.observe_advisor(&self.id, &self.running, &self.writer, turn);
+                    app.observe_advisor(&self.decisions.id, &self.running, &self.writer, turn);
                 }
                 _ => {}
             }
@@ -1339,10 +1329,11 @@ impl BindingObserver {
     }
 
     async fn deny(&self, app: &Application, event: NodeId) {
-        let Self { id, running, writer, .. } = self;
+        let Self { running, writer, decisions, .. } = self;
+        let id = decisions.id.as_ref();
         let Some(reg) = app.registered(running.harness()) else { return; };
         if writer.with_dom(|dom| app_plan_active(&reg, dom) && dom.get(event).is_some_and(|node| node.is_waiting_approval()))
-            && let Err(error) = app.deny_for_plan(id, &self.decisions, event).await
+            && let Err(error) = app.deny_for_plan(id, decisions, event).await
             && !matches!(error.code, Errc::Busy | Errc::Conflict | Errc::Closed)
         {
             app.publish(AppEvent::Problem { session: id.to_owned(), message: error.message });
@@ -1351,7 +1342,8 @@ impl BindingObserver {
 
     async fn submit(&self, app: &Application, through: u64) {
         let Some(reg) = app.registered(self.running.harness()) else { return; };
-        let Self { id, running, writer, .. } = self;
+        let Self { running, writer, decisions, .. } = self;
+        let id = decisions.id.as_ref();
         while let Some(wait) = writer.with_dom(|dom| {
             if !app_plan_active(&reg, dom) { return None; }
             self.order.opportunity(dom, through)
