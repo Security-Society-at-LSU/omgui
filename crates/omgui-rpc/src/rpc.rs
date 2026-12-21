@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 use std::{collections::{HashMap, hash_map::Entry}, process::ExitStatus, sync::atomic::{AtomicU64, Ordering}};
 use std::{sync::{Arc, Mutex}, time::Duration};
-use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, sync::{mpsc, oneshot, watch}, task::AbortHandle};
+use tokio::{io::AsyncWriteExt, sync::{mpsc, oneshot, watch}, task::AbortHandle};
 
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -334,15 +334,12 @@ impl Core {
     }
 
     fn exited(&self, exit: &Arc<Exit>) {
-        {
-            let mut state = self.state.locked();
-            state.exit = Some(exit.clone());
-            for tx in state.pending.drain().filter_map(|(_, tx)| tx) {
-                let _ = tx.send(Err(exit.clone()));
-            }
-            state.tasks.drain().for_each(|(_, task)| task.abort());
-        }
+        let state = std::mem::replace(&mut *self.state.locked(), State { exit: Some(exit.clone()), ..State::default() });
         self.out.locked().take();
+        for tx in state.pending.into_values().flatten() {
+            let _ = tx.send(Err(exit.clone()));
+        }
+        state.tasks.into_values().for_each(|task| task.abort());
     }
 }
 
@@ -448,16 +445,8 @@ impl StdioRpc {
             };
             let status = async {
                 let read = async {
-                    let mut stdout = BufReader::new(stdout);
-                    let mut line = Vec::with_capacity(4096);
-                    loop {
-                        match stdout.read_until(b'\n', &mut line).await {
-                            Ok(0) => return None,
-                            Err(error) => return Some(format!("reading the harness output failed ({:?})", error.kind())),
-                            Ok(_) => core.dispatch(&line, &inbound).await,
-                        }
-                        line.clear();
-                    }
+                    omgui_exec::exec::read_lines(stdout, 4096, async |line: &[u8]| core.dispatch(line, &inbound).await)
+                        .await.err().map(|error| format!("reading the harness output failed ({:?})", error.kind()))
                 };
                 let (status, failure) = wait_for_exit(&mut child, &mut kill_rx, stdin_failure, read).await;
                 let closing = core.out.locked().is_none();

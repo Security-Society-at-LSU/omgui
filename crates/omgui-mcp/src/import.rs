@@ -161,12 +161,12 @@ impl ImportReport {
     }
 }
 
-pub fn plan_found(existing: &[ServerSpec], found: impl IntoIterator<Item = Found>) -> ImportReport {
+pub fn plan_found<'a>(existing: impl IntoIterator<Item = &'a ServerSpec>, found: impl IntoIterator<Item = Found>) -> ImportReport {
     let mut entries: Vec<_> = found.into_iter().map(|Found { app, file, name, spec }| {
         let outcome = spec.map_or_else(|reason| Outcome::Unsupported { reason }, Outcome::Imported);
         ImportEntry { app, file, name, outcome }
     }).collect();
-    let mut known: Vec<_> = existing.iter().collect();
+    let mut known: Vec<&ServerSpec> = existing.into_iter().collect::<Vec<_>>();
     for entry in &mut entries {
         if let Outcome::Imported(spec) = &entry.outcome
             && let Some(other) = known.iter().find(|other| other.name == spec.name || other.same_server(spec))

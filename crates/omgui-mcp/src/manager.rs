@@ -108,14 +108,14 @@ struct Inner {
 }
 
 struct Entry {
-    spec: ServerSpec,
+    spec: Arc<ServerSpec>,
     shared: Arc<Shared>,
     run: Option<(DropGuard, JoinHandle<()>)>,
 }
 
 impl Entry {
     fn start(&mut self, owner: &Inner) {
-        self.spec.enabled = true;
+        if !self.spec.enabled { Arc::make_mut(&mut self.spec).enabled = true; }
         if self.run.as_ref().is_some_and(|(_, task)| !task.is_finished()) { return; }
         let stop = CancellationToken::new();
         let run = self.shared.clone().supervise(self.spec.clone(), owner.http.clone(), owner.options.clone(), stop.clone());
@@ -179,12 +179,13 @@ impl Manager {
         self.inner.events.subscribe()
     }
 
-    pub fn add(&self, spec: ServerSpec) -> Result<()> {
+    pub fn add(&self, spec: impl Into<Arc<ServerSpec>>) -> Result<()> {
+        let spec = spec.into();
         spec.validate()?;
         self.insert(spec)
     }
 
-    fn insert(&self, spec: ServerSpec) -> Result<()> {
+    fn insert(&self, spec: Arc<ServerSpec>) -> Result<()> {
         let mut servers = self.inner.servers.locked();
         let std::collections::btree_map::Entry::Vacant(slot) = servers.entry(spec.name.clone()) else {
             return Err(taken(&spec.name));
@@ -203,17 +204,18 @@ impl Manager {
     }
 
     pub async fn remove(&self, name: &str) -> Result<ServerSpec> {
-        self.remove_if_present(name).await.ok_or_else(|| unknown(name))
+        self.remove_if_present(name).await.map(Arc::unwrap_or_clone).ok_or_else(|| unknown(name))
     }
 
-    pub(crate) async fn remove_if_present(&self, name: &str) -> Option<ServerSpec> {
+    pub(crate) async fn remove_if_present(&self, name: &str) -> Option<Arc<ServerSpec>> {
         let mut entry = self.inner.servers.locked().remove(name)?;
         if let Some(task) = entry.cancel() { let _ = task.await; }
         let _ = self.inner.events.send(Event::Removed { server: name.to_owned() });
         Some(entry.spec)
     }
 
-    pub async fn replace(&self, name: &str, spec: ServerSpec) -> Result<()> {
+    pub async fn replace(&self, name: &str, spec: impl Into<Arc<ServerSpec>>) -> Result<()> {
+        let spec = spec.into();
         spec.validate()?;
         if spec.name != name && self.inner.servers.locked().contains_key(&spec.name) {
             return Err(taken(&spec.name));
@@ -229,7 +231,7 @@ impl Manager {
 
     pub async fn stop(&self, name: &str) -> Result<()> {
         let run = self.inner.servers.locked().get_mut(name).map(|entry| {
-            entry.spec.enabled = false;
+            if entry.spec.enabled { Arc::make_mut(&mut entry.spec).enabled = false; }
             entry.cancel()
         }).ok_or_else(|| unknown(name))?;
         if let Some(task) = run { let _ = task.await; }
@@ -249,7 +251,7 @@ impl Manager {
     }
 
     pub fn specs(&self) -> Vec<ServerSpec> {
-        self.inner.servers.locked().values().map(|entry| entry.spec.clone()).collect()
+        self.inner.servers.locked().values().map(|entry| (*entry.spec).clone()).collect()
     }
 
     pub fn status(&self, name: &str) -> Option<Status> {
@@ -268,11 +270,12 @@ impl Manager {
     }
 
     pub fn catalog<R>(&self, project: impl Fn(&ServerSpec, Status, Arc<[Tool]>) -> R) -> Vec<R> {
-        self.inner.servers.locked().values().map(|entry| {
+        let snapshots: Vec<_> = self.inner.servers.locked().values().map(|entry| {
             let tools = entry.shared.tools.locked().clone();
             let status = entry.shared.status.borrow().clone();
-            project(&entry.spec, status, tools)
-        }).collect()
+            (entry.spec.clone(), status, tools)
+        }).collect();
+        snapshots.into_iter().map(|(spec, status, tools)| project(&spec, status, tools)).collect()
     }
 
     pub fn view(&self, filter: &Filter) -> Vec<ServerView> {
@@ -332,7 +335,7 @@ impl Manager {
 }
 
 impl Shared {
-    async fn supervise(self: Arc<Self>, spec: ServerSpec, http: reqwest::Client, options: Options, stop: CancellationToken) {
+    async fn supervise(self: Arc<Self>, spec: Arc<ServerSpec>, http: reqwest::Client, options: Options, stop: CancellationToken) {
         let mut attempt = 0;
         loop {
             self.set_status(Status::Starting);

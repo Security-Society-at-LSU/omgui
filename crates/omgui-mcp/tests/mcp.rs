@@ -200,6 +200,9 @@ async fn registry_saves_probes_edits_and_imports() {
     registry.set_enabled("two", false).await.unwrap();
     assert_eq!(manager.status("two"), Some(Status::Stopped));
     assert!(!store.load().unwrap().mcp_servers["two"].enabled);
+    for specs in [registry.specs().await, manager.specs()] {
+        assert!(!specs.iter().find(|spec| spec.name == "two").unwrap().enabled);
+    }
     registry.remove("two").await.unwrap();
     assert_eq!(manager.remove("two").await.unwrap_err().code, Errc::NotFound);
     assert_eq!(registry.set_enabled("two", true).await.unwrap_err().code, Errc::NotFound);

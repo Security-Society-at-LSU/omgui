@@ -15,14 +15,14 @@ pub fn session_disabled_tools(settings: &ProjectTools) -> Vec<String> {
     settings.disabled_tools.iter().cloned().chain(mcp).collect()
 }
 
-fn position(specs: &[ServerSpec], name: &str) -> Result<usize> {
+fn position(specs: &[Arc<ServerSpec>], name: &str) -> Result<usize> {
     specs.iter().position(|other| other.name == name).ok_or_else(|| unknown(name))
 }
 
 pub struct Registry {
     store: Arc<dyn McpStore>,
     manager: Manager,
-    specs: tokio::sync::Mutex<Vec<ServerSpec>>,
+    specs: tokio::sync::Mutex<Vec<Arc<ServerSpec>>>,
 }
 
 impl Registry {
@@ -30,7 +30,7 @@ impl Registry {
         let store = Arc::new(store);
         let loading = store.clone();
         let servers = tokio::task::spawn_blocking(move || loading.load_servers()).await.map_err(omgui_task::join_error)?.context("server config store")?;
-        let specs: Vec<_> = servers.into_iter().map(|(name, server)| ServerSpec { name, enabled: server.enabled, transport: server.transport }).collect();
+        let specs: Vec<_> = servers.into_iter().map(|(name, server)| Arc::new(ServerSpec { name, enabled: server.enabled, transport: server.transport })).collect();
         for spec in &specs {
             if let Err(e) = manager.add(spec.clone()) {
                 tracing::warn!(server = spec.name, "not starting a stored server: {e}");
@@ -44,10 +44,10 @@ impl Registry {
     }
 
     pub async fn specs(&self) -> Vec<ServerSpec> {
-        self.specs.lock().await.clone()
+        self.specs.lock().await.iter().map(|spec| (**spec).clone()).collect()
     }
 
-    async fn commit<T>(&self, change: impl FnOnce(&mut Vec<ServerSpec>) -> Result<T>) -> Result<T> {
+    async fn commit<T>(&self, change: impl FnOnce(&mut Vec<Arc<ServerSpec>>) -> Result<T>) -> Result<T> {
         let mut specs = self.specs.lock().await;
         let mut next = specs.clone();
         let out = change(&mut next)?;
@@ -68,7 +68,8 @@ impl Registry {
 
     async fn save(&self, original: Option<&str>, spec: ServerSpec) -> Result<Vec<Tool>> {
         spec.validate()?;
-        let target = |specs: &[ServerSpec]| {
+        let spec = Arc::new(spec);
+        let target = |specs: &[Arc<ServerSpec>]| {
             let index = original.map(|name| position(specs, name)).transpose()?;
             if original != Some(spec.name.as_str()) && specs.iter().any(|other| other.name == spec.name) {
                 return Err(taken(&spec.name));
@@ -95,19 +96,18 @@ impl Registry {
     }
 
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<()> {
-        self.commit(|specs| position(specs, name).map(|index| specs[index].enabled = enabled)).await?;
+        self.commit(|specs| position(specs, name).map(|index| Arc::make_mut(&mut specs[index]).enabled = enabled)).await?;
         if enabled { self.manager.start(name) } else { self.manager.stop(name).await }
     }
 
     pub async fn import_found(&self, found: Vec<Found>) -> Result<ImportReport> {
-        let report = self
-            .commit(|specs| {
-                let report = import::plan_found(specs, found);
-                specs.extend(report.imported().cloned());
-                Ok(report)
-            })
-            .await?;
-        report.imported().try_for_each(|spec| self.manager.add(spec.clone()))?;
+        let (report, added) = self.commit(|specs| {
+            let report = import::plan_found(specs.iter().map(Arc::as_ref), found);
+            let added: Vec<_> = report.imported().cloned().map(Arc::new).collect();
+            specs.extend(added.iter().cloned());
+            Ok((report, added))
+        }).await?;
+        added.into_iter().try_for_each(|spec| self.manager.add(spec))?;
         Ok(report)
     }
 }
