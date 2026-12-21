@@ -1,9 +1,7 @@
 import {useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
-import {useClipboard} from '@astryxdesign/core/hooks';
-import {Icon} from '@astryxdesign/core/Icon';
-import {Heading} from '@astryxdesign/core/Text';
+import {
+  Button, DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuSubMenu, Heading, Icon, useClipboard,
+} from '@astryxdesign/core';
 import {CornerUpRight, GitFork, Pencil, Pin, PinOff, Trash2} from 'lucide-react';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../shared/api';

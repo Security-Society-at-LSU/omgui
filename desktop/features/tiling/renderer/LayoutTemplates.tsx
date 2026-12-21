@@ -1,10 +1,6 @@
 import {useState} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {ClickableCard} from '@astryxdesign/core/ClickableCard';
+import {Banner, ClickableCard, HStack, Text, TextInput, VStack} from '@astryxdesign/core';
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ProfileLayoutTile} from '../../profiles/shared/api';
 import {useSlots} from './slots';
 import {isBuiltinTile, type BuiltinTile} from '../shared/api';

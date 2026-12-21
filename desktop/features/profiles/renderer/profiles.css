@@ -56,13 +56,3 @@
     flex-grow: 1;
   }
 }
-
-.buttons-tile .preferences-error {
-  color: var(--color-text-error);
-  overflow-wrap: anywhere;
-}
-
-.buttons-tile .buttons-step-code {
-  font-family: var(--font-family-code);
-  overflow-wrap: anywhere;
-}

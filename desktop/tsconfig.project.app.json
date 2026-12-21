@@ -24,6 +24,7 @@
     "app/renderer/WorkspaceManager.tsx",
     "app/renderer/bootstrap.tsx",
     "app/renderer/index.tsx",
+    "app/renderer/pins.ts",
     "app/web/WebApp.tsx",
     "app/web/api.ts",
     "app/web/connection.ts",

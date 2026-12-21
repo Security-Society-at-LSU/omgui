@@ -55,7 +55,7 @@ fn a_darwin_bundle_needs_every_inventoried_file_and_exact_framework_links() {
     assert!(super::darwin_executable(dir.path(), &version).is_err(), "a missing helper is refused");
 
     let (dir, bundle) = build();
-    std::fs::remove_file(bundle.join("Contents/Resources/app/dist/renderer/index.css")).unwrap();
+    std::fs::remove_file(bundle.join("Contents/Resources/app/dist/renderer/workspace.css")).unwrap();
     assert!(super::darwin_executable(dir.path(), &version).is_err(), "a missing renderer stylesheet is refused");
 
     let (dir, bundle) = build();

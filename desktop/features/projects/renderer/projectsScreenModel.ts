@@ -10,41 +10,27 @@ export const filterProjects = historyFilter<ProjectSummary>(
   project => `${project.name} ${project.cwd ?? ''}`,
 );
 
-export function formatProjectSummaryMeta(project: ProjectSummary, nowMs: number): string {
-  const parts = [
-    project.cwd ?? 'No folder',
-    sessionCountLabel(project.sessions),
-  ];
-  if (project.lastActive > 0) {
-    parts.push(formatRelativeTime(project.lastActive, nowMs));
-  }
-  return parts.join(' · ');
+export function projectLocation(cwd: string | null, sessions: number): string {
+  return `${cwd ?? 'No folder'} · ${sessionCountLabel(sessions)}`;
+}
+
+export function formatProjectSummaryMeta({cwd, sessions, lastActive}: ProjectSummary, nowMs: number): string {
+  const location = projectLocation(cwd, sessions);
+  return lastActive > 0 ? `${location} · ${formatRelativeTime(lastActive, nowMs)}` : location;
 }
 
 export function digestStatusText(session: ProjectSessionItem): {text: string; tone: 'muted' | 'warn'} {
   if (session.excluded) return {text: 'not in context', tone: 'muted'};
-  switch (session.digestState) {
-    case 'fresh':
-      return {
-        text: session.digestModel ? `digest by ${session.digestModel}` : 'digest up to date',
-        tone: 'muted',
-      };
-    case 'stale':
-      return {text: 'digest out of date', tone: 'warn'};
-    case 'missing':
-      return {text: 'no digest yet', tone: 'muted'};
-  }
+  if (session.digestState === 'stale') return {text: 'digest out of date', tone: 'warn'};
+  if (session.digestState === 'missing') return {text: 'no digest yet', tone: 'muted'};
+  const text = session.digestModel ? `digest by ${session.digestModel}` : 'digest up to date';
+  return {text, tone: 'muted'};
 }
 
 export function formatProjectSessionMeta(session: ProjectSessionItem, nowMs: number, status = digestStatusText(session)): string {
   const turns = session.turns === 1 ? '1 turn' : `${session.turns} turns`;
-  const parts = [
-    ...(session.harness ? [session.harness] : []),
-    turns,
-    formatRelativeTime(session.lastActive, nowMs),
-    status.text,
-  ];
-  return parts.join(' · ');
+  const harness = session.harness ? `${session.harness} · ` : '';
+  return `${harness}${turns} · ${formatRelativeTime(session.lastActive, nowMs)} · ${status.text}`;
 }
 
 export function deleteProjectDescription(sessionCount: number | null): string {
@@ -84,15 +70,11 @@ export function addPinnedFile(
 ): {pinned: PinnedProjectFile[]; added: boolean} {
   const path = rawPath.trim();
   const note = rawNote.trim();
-  if (!path || pinned.some(item => item.path === path)) {
-    return {pinned: pinned.slice(), added: false};
-  }
-  const entry: PinnedProjectFile = note ? {path, note} : {path};
-  return {pinned: [...pinned, entry], added: true};
+  if (!path || pinned.some(item => item.path === path)) return {pinned: pinned.slice(), added: false};
+  return {pinned: [...pinned, note ? {path, note} : {path}], added: true};
 }
 
 export function removePinnedFile(pinned: readonly PinnedProjectFile[], index: number): PinnedProjectFile[] {
-  if (index < 0 || index >= pinned.length) return pinned.slice();
   return pinned.filter((_, i) => i !== index);
 }
 

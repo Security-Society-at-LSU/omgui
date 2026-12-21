@@ -1,12 +1,7 @@
 import {useLayoutEffect, useState, useSyncExternalStore, type Context, type ReactNode} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {Heading} from '@astryxdesign/core/Heading';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Text} from '@astryxdesign/core/Text';
+import {
+  Banner, Button, Dialog, DialogHeader, HStack, Heading, Selector, Spinner, Text, VStack, useMediaQuery,
+} from '@astryxdesign/core';
 import {projectChoice, type ProjectChoice} from './api';
 import type {WebClient, WebConnection} from './connection';
 import {useMobileBrowser} from '../../ui/responsive';
@@ -54,63 +49,52 @@ function MountedWorkspace({attachTheme, children}: Pick<WebAppProps, 'attachThem
 }
 
 function InstallHint() {
-  const [standalone] = useState(() => matchMedia('(display-mode: standalone)'));
-  const installed = useSyncExternalStore(listener => {
-    standalone.addEventListener('change', listener);
-    return () => standalone.removeEventListener('change', listener);
-  }, () => standalone.matches);
-  return installed ? null : <Text as="p" type="supporting" color="secondary">
-    Want an app icon? Choose Install app in your browser menu or Share → Add to Home Screen, then request access from the installed app. It may need separate approval.
+  const installed = useMediaQuery('(display-mode: standalone)');
+  return installed ? null : <Text as="p" type="supporting">
+    For a home screen icon, use Install app or Share → Add to Home Screen. The installed app may need its own approval.
   </Text>;
 }
 
 function Access({state, web: {pair, retry}}: {state: WebConnection; web: WebClient}) {
+  function prompt(label: string, message: string, action = pair) {
+    return <>
+      <Text as="p">{message}</Text>
+      <Button label={label} variant="primary" size="lg" width="100%" onClick={() => void action()} />
+      {state.phase === 'unpaired' && <InstallHint />}
+    </>;
+  }
+
   switch (state.phase) {
     case 'checking':
       return <Spinner label="Connecting to Oh My GUI…" />;
     case 'requesting':
       return <Spinner label="Requesting access…" />;
     case 'unpaired':
-      return <>
-        <Text as="p">Request access, then approve this browser in Oh My GUI on your computer.</Text>
-        <Button label="Request access" variant="primary" onClick={() => void pair()} />
-        <InstallHint />
-      </>;
+      return prompt('Request access', 'Keep Oh My GUI open on your computer to approve this browser.');
     case 'pending':
       return <>
-        <Text as="p">On your computer, approve the Oh My GUI prompt only if it shows this code:</Text>
-        <Heading level={2}>{state.code ?? 'No code received'}</Heading>
+        <Text as="p">Approve on your computer only if these six digits match.</Text>
+        <Heading level={2} aria-label={state.code?.split('').join(' ')}>{state.code ?? 'No code received'}</Heading>
         <Spinner label="Waiting for approval…" />
       </>;
     case 'busy':
+      return prompt('Try again', 'Another browser is waiting for approval. Approve or deny it on the computer first.');
     case 'full':
-      return <>
-        <Text as="p">{state.phase === 'busy'
-          ? 'Another browser is waiting for approval. Approve or deny it on the computer first.'
-          : 'All 32 browser slots are in use. Revoke a browser in Settings → Web app on the computer first.'}</Text>
-        <Button label="Try again" variant="primary" onClick={() => void pair()} />
-      </>;
+      return prompt('Try again', 'All 32 browser slots are in use. Revoke a browser in Settings → Web app on the computer first.');
     case 'denied':
-      return <>
-        <Text as="p">The request for this browser was denied on your computer.</Text>
-        <Button label="Request access again" variant="primary" onClick={() => void pair()} />
-      </>;
+      return prompt('Request access again', 'Your request expired or was declined.');
     case 'revoked':
-      return <>
-        <Text as="p">This browser can no longer use Oh My GUI. Request access again only if you still need it.</Text>
-        <Button label="Request access again" variant="primary" onClick={() => void pair()} />
-      </>;
+      return prompt('Request access again', 'This browser can no longer use Oh My GUI. Request access again only if you still need it.');
     default:
-      return <>
-        <Text as="p">Make sure Oh My GUI is running on your computer and this device is connected to your tailnet. This page keeps trying while it is open.</Text>
-        <Button label="Try again" variant="primary" onClick={() => void retry()} />
-      </>;
+      return prompt('Try again',
+        'Make sure Oh My GUI is running on your computer and this device is connected to your tailnet. This page keeps trying while it is open.',
+        retry);
   }
 }
 
 const titles: Partial<Record<WebConnection['phase'], string>> = {
   pending: 'Approve this browser',
-  denied: 'Access denied',
+  denied: 'Access not approved',
   revoked: 'Access revoked',
   offline: 'Cannot reach Oh My GUI',
 };
@@ -120,7 +104,7 @@ function ProjectChooser({choice}: {choice: ProjectChoice}) {
   const cancel = () => choice.resolve(null);
   return <Dialog isOpen aria-label="Choose a project" purpose="info" width="min(90vw, 30rem)" onOpenChange={open => { if (!open) cancel(); }}>
     <DialogHeader title="Choose a project" onOpenChange={open => { if (!open) cancel(); }} />
-    <VStack gap={3} padding={3}>
+    <VStack className="page-dialog-body web-prompt" gap={3} padding={3}>
       <Text as="p">Chats started from a browser run in a saved project folder on your computer.</Text>
       {choice.projects.length
         ? <Selector label="Project" value={project} width="100%" hasSearch={choice.projects.length > 8}
@@ -138,6 +122,7 @@ export function WebApp({web, WebConnected, attachTheme, children}: WebAppProps) 
   const {connection} = web;
   const state = useSyncExternalStore(connection.subscribe, connection.get);
   const choice = useSyncExternalStore(projectChoice.subscribe, projectChoice.get);
+  const title = titles[state.phase] ?? 'Connect this browser';
   const blocked = state.phase !== 'connected' && state.phase !== 'reconnecting';
   return <>
     <WebWorkspace state={state} WebConnected={WebConnected}>
@@ -146,10 +131,10 @@ export function WebApp({web, WebConnected, attachTheme, children}: WebAppProps) 
     {state.workspace && choice && <ProjectChooser key={choice.id} choice={choice} />}
     {state.phase === 'reconnecting' &&
       <div className="web-status"><Banner status="warning" role="status" title="Reconnecting to Oh My GUI…" /></div>}
-    {blocked && <Dialog isOpen aria-label={titles[state.phase] ?? 'Connect this browser'} purpose="info"
+    {blocked && <Dialog isOpen aria-label={title} purpose="info"
       width="min(90vw, 30rem)" onOpenChange={() => {}}>
-      <DialogHeader title={titles[state.phase] ?? 'Connect this browser'} />
-      <VStack gap={3} padding={3} align="start">
+      <DialogHeader title={title} />
+      <VStack className="page-dialog-body web-prompt" role="status" aria-atomic="true" gap={3} padding={3} align="start">
         <Access state={state} web={web} />
       </VStack>
     </Dialog>}

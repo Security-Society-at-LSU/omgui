@@ -27,11 +27,6 @@ export function usagePeaks(accounts: Iterable<UsageAccount>, now: number) {
   return windows;
 }
 
-export function* usageAccounts(report: UsageReport | undefined): Iterable<UsageAccount> {
-  if (!report) return;
-  for (const provider of report.providers) yield* provider.accounts;
-}
-
 export function percent(fraction: number) {
   const rounded = Math.round(fraction * 100);
   return fraction > 0 && rounded === 0 ? '<1%' : `${rounded}%`;
@@ -43,28 +38,22 @@ export function selectedAccount(selection: UsageSelection, report?: UsageReport)
   if (provider === selection.provider) return selection.account;
   const {label} = selection.account;
   if (selection.provider.accounts.some(row => row !== selection.account && row.label === label)) return;
-  let match: UsageAccount | undefined;
-  for (const row of provider.accounts) {
-    if (row.label !== label) continue;
-    if (match) return;
-    match = row;
-  }
-  return match;
+  const matches = provider.accounts.filter(row => row.label === label);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function duration(ms: number) {
+  const mins = Math.floor(ms / 60_000);
+  if (mins <= 0) return 'less than a minute';
+  const h = Math.floor(mins / 60);
+  if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h`;
+  return `${h ? `${h}h ` : ''}${mins % 60}m`;
 }
 
 export function reportedAge(at: number, now: number) {
-  const mins = Math.floor((now - at) / 60_000);
-  if (mins <= 0) return 'less than a minute ago';
-  const h = Math.floor(mins / 60);
-  if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h ago`;
-  return `${h ? `${h}h ` : ''}${mins % 60}m ago`;
+  return `${duration(now - at)} ago`;
 }
 
 export function resetCaption(at: number, now: number) {
-  if (at <= now) return 'Reported reset time passed';
-  const mins = Math.floor((at - now) / 60_000);
-  if (mins === 0) return 'Resets in less than a minute';
-  const h = Math.floor(mins / 60);
-  if (h >= 24) return `Resets in ${Math.floor(h / 24)}d ${h % 24}h`;
-  return `Resets in ${h ? `${h}h ` : ''}${mins % 60}m`;
+  return at <= now ? 'Reported reset time passed' : `Resets in ${duration(at - now)}`;
 }

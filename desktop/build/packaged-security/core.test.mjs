@@ -39,7 +39,16 @@ function packagedFixture(t, platform = process.platform) {
   mkdirSync(join(app, 'native'), { recursive: true });
   writeFileSync(executable, 'binary', { mode: 0o755 });
   writeFileSync(join(app, 'package.json'), JSON.stringify({ name: 'omgui', main: 'dist/main.cjs' }));
-  for (const relative of ['dist/main.cjs', 'dist/preload.cjs', 'dist/renderer/index.html', 'dist/renderer/index.js', 'native/omgui_app.node']) {
+  for (const relative of [
+    'dist/main.cjs',
+    'dist/preload.cjs',
+    'dist/renderer/index.html',
+    'dist/renderer/index.js',
+    'dist/renderer/workspace.js',
+    'dist/renderer/workspace.css',
+    'dist/renderer/temml.js',
+    'native/omgui_app.node',
+  ]) {
     writeFileSync(join(app, relative), 'fixture');
   }
   return { root, executable, app };
@@ -99,6 +108,16 @@ test('packaged inspection requires the manifest, main, preload, renderer and nat
   await assert.rejects(() => inspectPackagedApp(fixture.executable), /native\/omgui_app\.node/);
   await assert.rejects(() => inspectPackagedApp(join(fixture.root, 'missing')), /does not exist/);
 });
+
+for (const asset of ['workspace.js', 'workspace.css', 'temml.js']) {
+  test(`packaged inspection rejects a missing shared ${asset}`, async t => {
+    const { app, executable } = packagedFixture(t);
+    rmSync(join(app, 'dist', 'renderer', asset));
+    await assert.rejects(() => inspectPackagedApp(executable), {
+      message: `Missing packaged file: resources/app/dist/renderer/${asset}`,
+    });
+  });
+}
 
 test('isolated environments drop inherited execution switches and redirect all user paths', t => {
   const root = temporary(t);

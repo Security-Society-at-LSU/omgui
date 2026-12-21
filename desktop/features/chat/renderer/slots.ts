@@ -20,7 +20,7 @@ type Galleries = ReadonlyMap<string, readonly SurfaceReferenceItem[]>;
 
 interface ChatSlots extends Pick<SharedSlots, 'MessageContent'> {
   DecisionCards: ComponentType<DecisionCardsProps>;
-  useLiveTranscript(): TranscriptRead;
+  useLiveTranscript(visible: boolean): TranscriptRead | null;
   useSelectedTranscript(id: string | null): {read: TranscriptRead; retry(): void; outputRate(): number | undefined};
   useDelegatedTranscript(id: string): {read: TranscriptRead; retry(): void};
   useConversationStatus(read: TranscriptRead): {needsInput: boolean; status?: string};

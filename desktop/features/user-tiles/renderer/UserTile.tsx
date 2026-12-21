@@ -1,11 +1,8 @@
+import {fitsUtf8} from '../../../app/shared/validation';
 import {client} from './client';
 import {useSlots} from './slots';
 import {preview, workerHost} from './workerHost';
-import {Button} from '@astryxdesign/core/Button';
-import {Stack, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Button, List, ListItem, Stack, Text, TextInput, VStack, type SpacingStep} from '@astryxdesign/core';
 import {useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {MAX_USER_TILE_SOURCE_BYTES, type TileEvent, type TileNode, type UserTileDef, type UserTileInstance} from '../shared/api';
 import {fitsTileEventBudget} from '../shared/tileEvent';
@@ -15,16 +12,6 @@ type View = {node: TileNode} | {error: string};
 type LiveView = {node: TileNode; acknowledged: number} | {error: string};
 type Emit = (event: TileEvent) => number | undefined;
 type Interaction = {emit: Emit; acknowledged: number};
-interface TileViewProps {
-  node: TileNode;
-  interaction?: Interaction;
-}
-
-interface Runner {
-  emit: Emit;
-  retry(): boolean;
-  dispose(): void;
-}
 
 const refreshMs = 1_000;
 const maxQueuedEvents = 64;
@@ -33,7 +20,7 @@ const inFlight = new Map<UserTileInstance, Promise<boolean>>();
 
 function startRunner(instance: UserTileInstance, session: string | null, activeSession: string | null,
   definition: UserTileDef, publish: (view: LiveView) => void,
-  reportBackpressure: (full: boolean) => void): Runner {
+  reportBackpressure: (full: boolean) => void) {
   const {source, sessionRead, revision} = definition;
   const initialize = {protocol: 1 as const, manifest: definition.manifest,
     grants: definition.extension?.granted ?? [], settings: {}};
@@ -87,7 +74,7 @@ function startRunner(instance: UserTileInstance, session: string | null, activeS
 
   run(null);
   return {
-    emit(event) {
+    emit(event: TileEvent) {
       if (disposed) return;
       if (busy && queue.length === maxQueuedEvents) {
         reportBackpressure(true);
@@ -123,21 +110,9 @@ function length(value: unknown) {
   return value === 'fill' ? '100%' : value === 'shrink' ? 'fit-content' : undefined;
 }
 
-function spacing(value: unknown) {
-  switch (value) {
-    case 'xs': return 1;
-    case 's': return 2;
-    case 'm': return 3;
-    case 'l': return 4;
-    case 'xl': return 6;
-  }
-}
-
-function TileChildren({node, interaction}: TileViewProps) {
-  return node.children?.map((child, index) => (
-    <TileView key={child.id == null ? index : `id:${child.id}`} node={child} interaction={interaction} />
-  ));
-}
+const spacing = new Map<unknown, SpacingStep>([
+  ['xs', 1], ['s', 2], ['m', 3], ['l', 4], ['xl', 6],
+]);
 
 function TileInput({id, props, interaction}: {id: string; props: Record<string, unknown>; interaction?: Interaction}) {
   const [draft, setDraft] = useState<{value: string; sequence: number; wasControlled: boolean}>();
@@ -188,11 +163,14 @@ interface TileListItem {
   tone?: string;
 }
 
-function TileView({node, interaction}: TileViewProps): ReactNode {
+function TileView({node, interaction}: {node: TileNode; interaction?: Interaction}): ReactNode {
   const {MessageContent} = useSlots();
   const emit = interaction?.emit;
   const props = node.props ?? noProps;
   const id = node.id;
+  const children = () => node.children?.map((child, index) => (
+    <TileView key={child.id == null ? index : `id:${child.id}`} node={child} interaction={interaction} />
+  ));
   switch (node.type) {
     case 'column':
     case 'row':
@@ -202,8 +180,8 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
       const align = props.align;
       return (
         <Stack className={card ? 'user-tile-card' : undefined}
-          direction={row ? 'horizontal' : 'vertical'} gap={spacing(props.spacing) ?? 2}
-          padding={spacing(props.padding) ?? (card ? 2 : 0)}
+          direction={row ? 'horizontal' : 'vertical'} gap={spacing.get(props.spacing) ?? 2}
+          padding={spacing.get(props.padding) ?? (card ? 2 : 0)}
           align={align === 'start' || align === 'center' || align === 'end' ? align : row ? 'center' : 'stretch'}
           wrap={row && props.wrap === true ? 'wrap' : undefined}
           width={length(props.width)} height={length(props.height)} maxWidth="100%"
@@ -212,15 +190,15 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
             <Button size="sm" variant="ghost" label={text(props.label) ?? 'Open card'} isDisabled={!emit}
               onClick={() => emit?.({kind: 'press', id, value: null})} />
           )}
-          <TileChildren node={node} interaction={interaction} />
+          {children()}
         </Stack>
       );
     }
     case 'stack':
-      return <section className="user-tile-stack"><TileChildren node={node} interaction={interaction} /></section>;
+      return <section className="user-tile-stack">{children()}</section>;
     case 'scroll':
       return <section className="user-tile-scroll" aria-label="Scrollable tile content" data-direction={text(props.direction)}
-        tabIndex={0} style={{height: length(props.height)}}><TileChildren node={node} interaction={interaction} /></section>;
+        tabIndex={0} style={{height: length(props.height)}}>{children()}</section>;
     case 'spacer':
       return <VStack aria-hidden="true" width={length(props.width)} height={length(props.height)} />;
     case 'divider':
@@ -232,7 +210,7 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
         <VStack as="section" gap={2} align="start">
           <Button size="sm" variant="ghost" label={text(props.title) ?? ''} aria-expanded={open} isDisabled={!emit}
             onClick={() => emit?.({kind: 'toggle', id, value: !open})} />
-          {open && <TileChildren node={node} interaction={interaction} />}
+          {open && children()}
         </VStack>
       );
     }
@@ -298,15 +276,16 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
   return <p className="user-tile-unsupported">Unsupported tile element: <code>{node.type}</code></p>;
 }
 
-export function UserTileBody({definition, instance, session, revision}: {
+export function UserTileBody(props: {
   definition: UserTileDef;
   instance: UserTileInstance;
   session: string | null;
   revision?: number;
 }) {
+  const {definition} = props;
   if (definition.outdated) return <p role="status">Outdated tile: open in editor</p>;
   if (definition.extension && !definition.extension.enabled) return <p role="status">This tile is disabled. Review its permissions in Extensions.</p>;
-  return <ActiveTile {...{definition, instance, session, revision}} />;
+  return <ActiveTile {...props} />;
 }
 
 function ActiveTile({definition, instance, session, revision}: Parameters<typeof UserTileBody>[0]) {
@@ -315,7 +294,7 @@ function ActiveTile({definition, instance, session, revision}: Parameters<typeof
   const target = definition.manifest.permissions.some(cap => cap === 'exec.gated' || cap === 'sessions.send') ? session : null;
   const scope = useMemo(() => ({instance, selected, target, revision: definition.revision}),
     [instance, selected, target, definition.revision, definition.granted, definition.extension?.granted.join(','), refreshRevision]);
-  const runner = useRef<Runner | null>(null);
+  const runner = useRef<ReturnType<typeof startRunner> | null>(null);
   const [result, setResult] = useState<{scope: typeof scope; view: LiveView} | null>(null);
   const [backpressure, setBackpressure] = useState<typeof scope | null>(null);
 
@@ -347,14 +326,12 @@ function ActiveTile({definition, instance, session, revision}: Parameters<typeof
 }
 
 const previewDelayMs = 250;
-const previewEncoder = new TextEncoder();
 
 export function UserTilePreview({source, sessionRead}: {source: string; sessionRead: boolean}) {
   const draft = useMemo(() => ({source, sessionRead}), [source, sessionRead]);
   const [result, setResult] = useState<{draft: typeof draft; view: View} | null>(null);
   const inProgress = useRef(Promise.resolve());
-  const available = useMemo(() => source.length <= MAX_USER_TILE_SOURCE_BYTES && !!source.trim() &&
-    previewEncoder.encode(source).byteLength <= MAX_USER_TILE_SOURCE_BYTES, [source]);
+  const available = useMemo(() => fitsUtf8(source, MAX_USER_TILE_SOURCE_BYTES) && !!source.trim(), [source]);
 
   useEffect(() => {
     if (!available) return;

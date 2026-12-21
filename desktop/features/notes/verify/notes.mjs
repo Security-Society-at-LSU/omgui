@@ -31,6 +31,7 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
   };
   const noteState = (text, shared) => ({until: noteMatches, untilArgs: [text, shared]});
   const waitNote = (target, text, shared) => expectPage(target, 'the expected note and sharing setting', noteMatches, text, shared);
+  const savedNote = ({notes}) => notes?.innerText.includes('All changes saved');
   const writableNote = ({notes}) => notes?.querySelector('textarea:not([readonly])');
   const selectNote = async (target, draft = null) => {
     await click(target, 'a writable note', writableNote, {
@@ -95,6 +96,55 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
   if (phase === 'check') {
     assert.equal(await readFile(notePath, 'utf8'), saved);
     assert.equal(await isSharedOnDisk(), false);
+
+    const renameProject = async () => {
+      await clickButton(contents, 'Rename…', 'projectDialog');
+      const field = () => document.querySelector('dialog[open][aria-label="Rename project"] input');
+      await press(contents, 'A', {in: field, modifiers: ['control']});
+      await type(contents, 'a new project name', field, 'Garden');
+      await clickButton(contents, 'Rename project');
+    };
+    await toggleSharing(contents, saved, true);
+    await hideNotes();
+    await clickButton(contents, 'Manage projects', 'nav');
+    for (const action of ['Rename', 'Delete']) {
+      if (action === 'Rename') await renameProject();
+      else {
+        await clickButton(contents, 'Delete…', 'projectDialog');
+        await clickButton(contents, 'Delete project');
+      }
+      await expectPage(contents, `unsaved notes blocking ${action}`, (_, action, name) => {
+        const alert = document.querySelector(`dialog[open][aria-label="${action} project"] [role="alert"]`);
+        return alert?.innerText.includes(name) && /unsaved notes/i.test(alert.innerText);
+      }, action, project);
+      await clickButton(contents, 'Cancel');
+    }
+    await clickButton(contents, 'Close projects', 'projectDialog');
+    await openNotes();
+    await waitNote(contents, saved, true);
+    assert.equal(await isSharedOnDisk(), false);
+    await clickButton(contents, 'Arrange layout', {pane: 'session'});
+    await clickButton(contents, 'Split vertically', 'menu');
+    await clickButton(contents, 'View', 'menu');
+    await clickButton(contents, 'Session', 'menu');
+    await click(contents, 'Notes in a second Session tile', ({paneFor}) =>
+      paneFor('session#2')?.querySelector('.session-tile [role="tab"][data-value="notes"]'));
+    const bothNotes = ({paneFor, visible}, text, status) => ['session', 'session#2'].every(tile => {
+      const panel = paneFor(tile)?.querySelector('section[aria-label="Project notes"]');
+      return visible(panel) && panel.querySelector('textarea')?.value === text &&
+        panel.querySelector('input[type="checkbox"]')?.checked && panel.innerText.includes(status);
+    });
+    await expectPage(contents, 'both editors show the unsaved sharing change', bothNotes, saved, 'Unsaved changes');
+    await clickButton(contents, 'Save', 'notes', {until: savedNote});
+    await clickButton(contents, 'Manage projects', 'nav');
+    await renameProject();
+    await clickButton(contents, 'Close projects', 'projectDialog', {until: ({notes}) => notes?.innerText.includes('Notes for Garden')});
+    await waitNote(contents, saved, true);
+    await expectPage(contents, 'both editors follow the renamed project', bothNotes, saved, 'Notes for Garden');
+    await edit(contents, 'A draft under the new name', true);
+    await expectPage(contents, 'both editors share the draft under the new name', bothNotes, 'A draft under the new name', 'Unsaved changes');
+    await clickButton(contents, 'Save', 'notes', {until: savedNote});
+    assert.equal(await readFile(join(data, 'projects', 'Garden.ideas.md'), 'utf8'), 'A draft under the new name');
     expectExit();
     window.close();
     return;
@@ -122,7 +172,6 @@ export async function exerciseNotesClose(window, {app, BrowserWindow, clipboard,
   }
 
   await edit(contents, original, false);
-  const savedNote = ({notes}) => notes?.innerText.includes('All changes saved');
   await clickButton(contents, 'Save', 'notes', {until: savedNote});
   assert.equal(await readFile(notePath, 'utf8'), original);
   await writeFile(notePath, external);

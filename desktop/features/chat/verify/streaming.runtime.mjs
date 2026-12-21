@@ -3,7 +3,7 @@ import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {ready, evaluate, expectPage, press, screenshot, selectSession, typeMessage, traceScrollReversal, wheel} from '../../../../tooling/driver/ui.mjs';
 import {assertStopped} from '../../../../tooling/driver/fixtures/journal.mjs';
-import {orchard, station, streamingTurn} from '../../../../tooling/driver/fixtures/codex.mjs';
+import {mathTurn, orchard, station, streamingTurn} from '../../../../tooling/driver/fixtures/codex.mjs';
 
 export const turns = 7;
 let transcriptReads = 0;
@@ -19,6 +19,10 @@ export function before({ipcMain}) {
 }
 
 async function exerciseStreaming(window, reads) {
+  let mathLoads = 0;
+  window.webContents.session.webRequest.onCompleted(({url}) => {
+    if (new URL(url).pathname.endsWith('/temml.js')) mathLoads++;
+  });
   const contents = await ready(window);
   const editor = ({composer}) => composer;
   await selectSession(contents, orchard, station);
@@ -70,6 +74,15 @@ async function exerciseStreaming(window, reads) {
   await press(contents, 'Enter', {in: editor, until: replyIs, untilArgs: [orchard.reply, false]});
   assert.equal(await evaluate(contents, ({transcript}) => transcript.closest('.chat-layout').scrollTop),
     0, 'Sending while reading history keeps the reading position');
+
+  assert.equal(mathLoads, 0, 'Plain transcript messages must not fetch Temml');
+  await typeMessage(contents, mathTurn.prompt);
+  await press(contents, 'Enter', {in: editor});
+  await expectPage(contents, 'both formulas rendered as MathML with their original sources', ({button, transcript}) =>
+    !button('Interrupt') && ['$x^2$', '$y^2$'].every(source =>
+      transcript.querySelector(`[data-transcript-math="${source}"] > math msup`)));
+  assert.equal(mathLoads, 1, 'The first formulas must share one Temml load');
+
   console.log(`Streaming passed: gate-to-visible ${timings.join(', ')} ms; no append-only refetches; final reply exact; ` +
     `send reversal ${reversal}px; reading position preserved.`);
 }

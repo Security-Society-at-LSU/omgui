@@ -1,13 +1,9 @@
 import {client} from './client';
 import {createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
+import {
+  Button, CheckboxInput, Dialog, DialogHeader, HStack, Selector, Text, TextArea, VStack,
+} from '@astryxdesign/core';
 import {PROJECT_NOTE_STALE, type NotesCloseAnswer, type ProjectNote} from '../shared/api';
 
 const followActive = '\0';
@@ -43,28 +39,31 @@ function NotesError({children}: {children: string}) {
 
 type CloseRequest = RefObject<((id: number) => void) | null>;
 
+function useImmediateState<T>(initial: T) {
+  const [value, setValue] = useState(initial);
+  const ref = useRef(initial);
+  const write = useCallback((next: T) => {
+    ref.current = next;
+    setValue(next);
+  }, []);
+  return [value, ref, write] as const;
+}
+
 function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   const [visited, setVisited] = useState(false);
-  const picking = useRef(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [projects, setProjects] = useState<string[]>([]);
   const [listError, setListError] = useState<string>();
   const [listAttempt, setListAttempt] = useState(0);
-  const [choosing, setChoosing] = useState(false);
+  const [choosing, picking, setChoosing] = useImmediateState(false);
+  const [changing, changingProject, setChanging] = useImmediateState<string | null>(null);
   const [chooseError, setChooseError] = useState<string>();
-  const [editor, setEditor] = useState<Editor | null>(null);
-  const currentEditor = useRef<Editor | null>(null);
-  const writeEditor = useCallback((next: Editor | null) => {
-    currentEditor.current = next;
-    setEditor(next);
-  }, []);
+  const [editor, currentEditor, writeEditor] = useImmediateState<Editor | null>(null);
   const promptDescription = useId();
   const operation = useRef<Promise<boolean> | null>(null);
-  const closeId = useRef<number | null>(null);
-  const resolving = useRef(false);
-  const [closing, setClosing] = useState(false);
+  const [request, closeId, setRequest] = useImmediateState<number | null>(null);
+  const [answering, resolving, setAnswering] = useImmediateState(false);
   const [prompt, setPrompt] = useState(false);
-  const [answering, setAnswering] = useState(false);
   const [closeError, setCloseError] = useState<string>();
   const [loadError, setLoadError] = useState<{project: string; text: string}>();
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -73,14 +72,37 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   const requested = visited ? selected ?? project : null;
   const target = editor && (dirty || editor.pending) ? editor.project : requested;
   const note = editor?.project === target ? editor : null;
-  const locked = dirty || !!note?.pending || closing;
+  const closing = request !== null;
+  const readOnly = !!note?.pending || choosing || closing || (changing !== null && changing === target);
+  const locked = dirty || !!note?.pending || closing || changing !== null;
   const unavailable = loadError?.project === target ? loadError.text : undefined;
 
+  const blocked = useCallback((duringClose = false) =>
+    picking.current || operation.current || (!duringClose && closeId.current !== null), [picking, closeId]);
+
+  async function guardProjectChange(name: string, renamedTo: string | undefined, change: () => Promise<void>) {
+    if (changingProject.current || picking.current) throw new Error('Wait for the current project action to finish.');
+    const current = currentEditor.current;
+    if (current?.project === name) {
+      if (current.pending) throw new Error('Wait for Notes to finish saving or reloading, then try again.');
+      if (hasChanges(current)) throw new Error(`Save or reload your unsaved notes for “${name}” in Session → Notes first.`);
+    }
+    setChanging(name);
+    try {
+      await change();
+      setSelected(value => value === name ? renamedTo ?? null : value);
+      setProjects(values => values.filter(value => value !== name));
+      setListAttempt(n => n + 1);
+    } finally {
+      setChanging(null);
+    }
+  }
+
   const selectProject = useCallback((value: string) => {
-    if (picking.current || closeId.current !== null || operation.current || hasChanges(currentEditor.current)) return;
+    if (changingProject.current || blocked() || hasChanges(currentEditor.current)) return;
     setChooseError(undefined);
     setSelected(value === followActive ? null : value);
-  }, []);
+  }, [blocked, changingProject, currentEditor]);
 
   const visit = useCallback((requestedProject?: string | null) => {
     setVisited(true);
@@ -123,8 +145,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   }, [project, projects, selected]);
 
   async function choose() {
-    if (picking.current || closeId.current !== null || operation.current || hasChanges(currentEditor.current)) return;
-    picking.current = true;
+    if (changingProject.current || blocked() || hasChanges(currentEditor.current)) return;
     setChoosing(true);
     setChooseError(undefined);
     try {
@@ -136,21 +157,20 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
     } catch (error) {
       setChooseError(`Could not open the project folder. ${message(error)}`);
     } finally {
-      picking.current = false;
       setChoosing(false);
     }
   }
 
   function edit(values: Partial<Pick<Editor, 'text' | 'shared'>>) {
     const current = currentEditor.current;
-    if (current && current.project === target && !operation.current && closeId.current === null && !picking.current) {
+    if (current && current.project === target && changingProject.current !== target && !blocked()) {
       writeEditor({...current, ...values});
     }
   }
 
   function finish(action: 'save' | 'reload', duringClose = false): Promise<boolean> | undefined {
     const current = currentEditor.current;
-    if (!current || current.project !== target || operation.current || picking.current || (!duringClose && closeId.current !== null) ||
+    if (!current || current.project !== target || changingProject.current === target || blocked(duringClose) ||
         (!hasChanges(current) && (action === 'save' || !current.error))) return;
     const working = {...current, pending: action, error: undefined};
     writeEditor(working);
@@ -164,7 +184,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
       } catch (error) {
         const details = message(error);
         const text = action === 'save' && details.endsWith(PROJECT_NOTE_STALE) ? PROJECT_NOTE_STALE
-          : `Could not ${action === 'save' ? 'save' : 'reload'} notes. ${details}`;
+          : `Could not ${action} notes. ${details}`;
         if (currentEditor.current === working) writeEditor({...current, error: text});
         return false;
       } finally {
@@ -178,33 +198,25 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   const answerClose = useCallback(async (answer: NotesCloseAnswer) => {
     const id = closeId.current;
     if (id === null || resolving.current) return;
-    resolving.current = true;
     setAnswering(true);
-    let accepted = false;
     try {
       await client().answerNotesClose(id, answer);
-      accepted = true;
+      if (answer === 'allow') return;
       if (answer === 'cancel') {
-        closeId.current = null;
+        setRequest(null);
         setPrompt(false);
-        setClosing(false);
         setCloseError(undefined);
       }
     } catch (error) {
       setCloseError(`Could not complete the window close request. ${message(error)}`);
-    } finally {
-      if (!accepted || answer !== 'allow') {
-        resolving.current = false;
-        setAnswering(false);
-      }
     }
-  }, []);
+    setAnswering(false);
+  }, [closeId, resolving, setAnswering, setRequest]);
 
   useLayoutEffect(() => {
     if (!visited || !closeRequest) return;
     closeRequest.current = async id => {
-      closeId.current = id;
-      setClosing(true);
+      setRequest(id);
       await operation.current;
       if (!hasChanges(currentEditor.current)) {
         void answerClose('allow');
@@ -214,7 +226,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
       await answerClose('prompt');
     };
     return () => { closeRequest.current = null; };
-  }, [visited, closeRequest, answerClose]);
+  }, [visited, closeRequest, answerClose, setRequest, currentEditor]);
 
   const status = note?.pending === 'save' ? 'Saving notes…'
     : note?.pending === 'reload' ? 'Reloading notes…'
@@ -248,12 +260,18 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
 
   return {
     visit, selected, selectProject, options, locked, choosing, choose, chooseError,
-    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, closing,
-    edit, finish, status, closeDialog,
+    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty,
+    edit, finish, status, closeDialog, guardProjectChange, readOnly,
   };
 }
 
 const NotesContext = createContext<ReturnType<typeof useProjectNotes> | null>(null);
+
+export function useProjectNotesGuard() {
+  const workspace = useContext(NotesContext);
+  if (!workspace) throw new Error('Project actions require a NotesProvider');
+  return workspace.guardProjectChange;
+}
 
 export function NotesProvider({project, closeRequest, children}: {
   project: string | null; closeRequest?: CloseRequest; children: ReactNode;
@@ -270,19 +288,24 @@ export function NotesPanel({project, onClose, closeRequest}: {
 }) {
   const workspace = useContext(NotesContext);
   const visit = workspace?.visit;
-  useLayoutEffect(() => { visit?.(project); }, [visit, project]);
+  const openedFor = useRef<string | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!visit || openedFor.current === (project ?? null)) return;
+    openedFor.current = project ?? null;
+    visit(project);
+  }, [visit, project]);
   if (!workspace) return <NotesProvider project={project ?? null} closeRequest={closeRequest}>
     <NotesPanel onClose={onClose} />
   </NotesProvider>;
 
   const {
     selected, selectProject, options, locked, choosing, choose, chooseError,
-    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, closing, edit, finish, status,
+    listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, readOnly, edit, finish, status,
   } = workspace;
   return (
     <VStack as="section" aria-label="Project notes" width="100%" minHeight={0} isScrollable padding={3} gap={3}
       style={{minWidth: 0, overflowWrap: 'anywhere'}}>
-      {project && project !== target && <VStack gap={1} hAlign="start">
+      {project && project !== target && options.some(option => option.value === project) && <VStack gap={1} hAlign="start">
         <Text type="supporting">All Notes views share one project. {locked && 'Finish editing the current note before switching.'}</Text>
         <Button label={`Open notes for ${project}`} size="sm" isDisabled={locked || choosing} onClick={() => workspace.visit(project)} />
       </VStack>}
@@ -295,27 +318,27 @@ export function NotesPanel({project, onClose, closeRequest}: {
       {listError && <NotesError>{listError}</NotesError>}
       {chooseError && <NotesError>{chooseError}</NotesError>}
       {target === null ? <Text as="p" color="secondary">Select a project or choose a folder to write notes without starting a session.</Text> : <>
-        <Text as="p" type="supporting" color="secondary" maxLines={2} wordBreak="break-all">Notes for {target}</Text>
+        <Text as="p" type="supporting" maxLines={2} wordBreak="break-all">Notes for {target}</Text>
         {unavailable ? <VStack gap={2} align="start">
           <NotesError>{unavailable}</NotesError>
           <Button label="Retry loading notes" size="sm" onClick={() => setLoadAttempt(n => n + 1)} />
         </VStack> : <>
           {note && <>
             <TextArea key={note.project} label="Project notes" isLabelHidden width="100%" rows={8}
-              placeholder="Features to try, open questions, plans…" value={note.text} isReadOnly={!!note.pending || choosing || closing}
+              placeholder="Features to try, open questions, plans…" value={note.text} isReadOnly={readOnly}
               onChange={text => edit({text})} />
-            <CheckboxInput label="Use notes as agent context" size="sm" value={note.shared} isDisabled={!!note.pending || choosing || closing}
+            <CheckboxInput label="Use notes as agent context" size="sm" value={note.shared} isDisabled={readOnly}
               description="Only saved notes with this setting enabled are shared with the agent."
               onChange={shared => edit({shared})} />
             <HStack gap={2} wrap="wrap">
-              <Button label="Save" size="sm" variant="primary" isDisabled={!dirty || choosing || closing || !!note.pending}
+              <Button label="Save" size="sm" variant="primary" isDisabled={!dirty || readOnly}
                 isLoading={note.pending === 'save'} onClick={() => void finish('save')} />
               <Button label="Reload saved notes" size="sm" variant="ghost"
-                isDisabled={(!dirty && !note.error) || choosing || closing || !!note.pending} onClick={() => void finish('reload')} />
+                isDisabled={(!dirty && !note.error) || readOnly} onClick={() => void finish('reload')} />
             </HStack>
-            {dirty && note.error !== PROJECT_NOTE_STALE && <Text type="supporting" color="secondary">{replacementWarning}</Text>}
+            {dirty && note.error !== PROJECT_NOTE_STALE && <Text type="supporting">{replacementWarning}</Text>}
           </>}
-          <VStack role="status"><Text type="supporting" color="secondary">{status}</Text></VStack>
+          <VStack role="status"><Text type="supporting">{status}</Text></VStack>
           {note?.error && <NotesError>{note.error === PROJECT_NOTE_STALE && dirty
             ? `${note.error} Copy any text you want to keep. ${replacementWarning}`
             : note.error}</NotesError>}

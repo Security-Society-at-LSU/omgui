@@ -1,4 +1,4 @@
-export {createSessionHistoryLoader, groupSessions, sessionSections, showSession} from './history';
+export {createSessionCatalog, groupSessions, sessionSections, showSession} from './history';
 export {createSessionChangeFeed} from './sessionChanges';
 export {sessionDestination} from './sessionNavigation';
 export {SessionTitleMenu} from './SessionTitleMenu';
