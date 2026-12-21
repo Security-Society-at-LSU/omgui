@@ -11,6 +11,8 @@ const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const SCRIPT_EXTENSIONS: &[&str] = &["ts", "js", "rhai"];
 const FONT_EXTS: &[&str] = &["ttf", "otf", "ttc"];
 const THEME_EXT: &str = "toml";
+const MEDIA: [(&str, &str); 2] = [("images", "Image"), ("icons", "Icon")];
+type Assets = Vec<(PathBuf, Vec<u8>)>;
 const BUILTIN_THEMES: &[&str] = &[ThemeRef::SYSTEM, "dark", "light", ThemeRef::AURORA_GLASS];
 
 fn zip_error(e: zip::result::ZipError) -> Error {
@@ -265,14 +267,13 @@ impl Bundle {
             let (path, folder) = theme_path(&themes, &id);
             if !self.read(&path, "Theme", Path::new(&id), format_args!("`{id}`")) { break; }
             let parent = theme_extends(&self.bytes);
-            let [images, icons] = ["images", "icons"].map(|sub| {
-                folder.as_ref().map_or_else(Vec::new, |dir| collect(&dir.join(sub), &[]))
-            });
-            let name = if images.is_empty() && icons.is_empty() { format!("themes/{id}.toml") } else { format!("themes/{id}/theme.toml") };
+            let media = MEDIA.map(|(sub, _)| folder.as_ref().map_or_else(Vec::new, |dir| collect(&dir.join(sub), &[])));
+            let name = if media.iter().all(Vec::is_empty) { format!("themes/{id}.toml") } else { format!("themes/{id}/theme.toml") };
             self.write(name)?;
             if let Some(folder) = folder {
-                self.media(&folder, &id, "images", "Image", images)?;
-                self.media(&folder, &id, "icons", "Icon", icons)?;
+                for ((sub, kind), files) in MEDIA.into_iter().zip(media) {
+                    self.media(&folder, &id, sub, kind, files)?;
+                }
                 self.theme_fonts(&folder.join("fonts"), &id, &mut fonts)?;
             }
             let Some(parent) = parent.map(toml::Spanned::into_inner) else { break };
@@ -332,16 +333,15 @@ fn install_theme_folder_exclusive(
     id: &str,
     slug: &str,
     toml: &[u8],
-    images: &[(PathBuf, Vec<u8>)],
-    icons: &[(PathBuf, Vec<u8>)],
+    media: &[Assets; MEDIA.len()],
 ) -> Result<String> {
     std::fs::create_dir_all(dir).with_context(|| dir.display())?;
     let original = dir.join(id);
-    let media = [("images", images), ("icons", icons)];
+    let media = MEDIA.into_iter().zip(media);
     let occupied = std::fs::symlink_metadata(dir.join(format!("{id}.toml"))).is_ok()
         || std::fs::symlink_metadata(&original).is_ok();
     if occupied && same_bytes(&original.join("theme.toml"), toml)
-        && media.iter().all(|(sub, files)| files.iter().all(|(rel, bytes)| same_bytes(&original.join(sub).join(rel), bytes)))
+        && media.clone().all(|((sub, _), files)| files.iter().all(|(rel, bytes)| same_bytes(&original.join(sub).join(rel), bytes)))
     {
         return Ok(id.to_owned());
     }
@@ -350,7 +350,7 @@ fn install_theme_folder_exclusive(
     std::fs::create_dir_all(&target).with_context(|| target.display())?;
     let file = target.join("theme.toml");
     write_new(&file, toml).with_context(|| file.display())?;
-    for (sub, files) in media {
+    for ((sub, _), files) in media {
         write_assets(&target.join(sub), files)?;
     }
     Ok(installed)
@@ -383,8 +383,7 @@ fn same_file_bytes(a: &Path, b: &Path) -> bool {
 struct ArchivedTheme {
     flat: Option<Vec<u8>>,
     toml: Option<Vec<u8>>,
-    images: Vec<(PathBuf, Vec<u8>)>,
-    icons: Vec<(PathBuf, Vec<u8>)>,
+    media: [Assets; MEDIA.len()],
 }
 
 fn append_theme_suffix(bytes: &mut Vec<u8>, span: std::ops::Range<usize>, suffix: &str) {
@@ -397,11 +396,11 @@ fn append_theme_suffix(bytes: &mut Vec<u8>, span: std::ops::Range<usize>, suffix
 #[derive(Default)]
 struct Contents {
     profile: Option<Vec<u8>>,
-    assets: Vec<(PathBuf, Vec<u8>)>,
+    assets: Assets,
     themes: HashMap<String, ArchivedTheme>,
 }
 
-fn asset(files: &mut Vec<(PathBuf, Vec<u8>)>, path: PathBuf) -> &mut Vec<u8> {
+fn asset(files: &mut Assets, path: PathBuf) -> &mut Vec<u8> {
     files.push((path, Vec::new()));
     &mut files.last_mut().expect("just added").1
 }
@@ -426,14 +425,8 @@ impl Contents {
         if rest.to_str()?.eq_ignore_ascii_case("theme.toml") {
             return Some(self.themes.entry(first.to_owned()).or_default().toml.insert(Vec::new()));
         }
-        let (files, subpath) = if let Ok(image) = rest.strip_prefix("images") {
-            (&mut self.themes.entry(first.to_owned()).or_default().images, image)
-        } else if let Ok(icon) = rest.strip_prefix("icons") {
-            (&mut self.themes.entry(first.to_owned()).or_default().icons, icon)
-        } else {
-            return None;
-        };
-        Some(asset(files, subpath.to_owned()))
+        let (index, subpath) = MEDIA.into_iter().enumerate().find_map(|(index, (dir, _))| Some((index, rest.strip_prefix(dir).ok()?)))?;
+        Some(asset(&mut self.themes.entry(first.to_owned()).or_default().media[index], subpath.to_owned()))
     }
 }
 
@@ -504,14 +497,14 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
 
     let Contents { profile: profile_bytes, mut assets, mut themes } = contents;
     for (id, theme) in &mut themes {
-        if theme.flat.is_some() && (theme.toml.is_some() || !theme.images.is_empty() || !theme.icons.is_empty()) {
+        let has_media = theme.media.iter().any(|files| !files.is_empty());
+        if theme.flat.is_some() && (theme.toml.is_some() || has_media) {
             return Err(invalid("archive", format!("theme `{id}` is archived both as a flat file and a folder")));
         }
-        if theme.toml.is_none() && (!theme.images.is_empty() || !theme.icons.is_empty()) {
+        if theme.toml.is_none() && has_media {
             notices.push(format!("Theme `{id}` has `images/` or `icons/` entries but no `theme.toml`; they were ignored"));
         }
-        theme.images.sort_by(|a, b| a.0.cmp(&b.0));
-        theme.icons.sort_by(|a, b| a.0.cmp(&b.0));
+        for files in &mut theme.media { files.sort_by(|a, b| a.0.cmp(&b.0)); }
     }
 
     let Some(bytes) = profile_bytes else {
@@ -561,7 +554,7 @@ pub(super) fn import(store: &ProfileStore, src: &Path) -> Result<(String, Vec<St
                     append_theme_suffix(bytes, span, &parent_suffix);
                 }
                 let installed = if folder {
-                    install_theme_folder_exclusive(&themes_dir, &id, &slug, bytes, &theme.images, &theme.icons)?
+                    install_theme_folder_exclusive(&themes_dir, &id, &slug, bytes, &theme.media)?
                 } else {
                     install_theme_exclusive(&themes_dir, &id, &slug, bytes)?
                 };

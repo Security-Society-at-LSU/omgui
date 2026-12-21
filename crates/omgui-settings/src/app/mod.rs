@@ -20,6 +20,7 @@ pub use schema::{
     NetworkSettings, Relay, SessionHook, SurfaceSettings, UnattendedSettings, UpdateChannel, UpdaterSettings, valid_chat_text_size,
 };
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -43,6 +44,7 @@ pub(crate) struct UnknownKey {
 }
 
 pub type Stamp = (SystemTime, u64);
+type CachedConfig = (Stamp, Arc<Config>);
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
@@ -52,7 +54,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     path: PathBuf,
-    cache: Arc<Mutex<Option<(Stamp, Config)>>>,
+    cache: Arc<Mutex<Option<CachedConfig>>>,
 }
 
 impl ConfigStore {
@@ -62,7 +64,9 @@ impl ConfigStore {
 
     pub fn path(&self) -> &Path { &self.path }
 
-    pub fn load(&self) -> Result<Config> {
+    pub fn load(&self) -> Result<Config> { self.load_shared().map(Arc::unwrap_or_clone) }
+
+    pub fn load_shared(&self) -> Result<Arc<Config>> {
         let on_disk = stamp(&self.path);
         if let Some((cached, config)) = self.cache.locked().as_ref()
             && Some(*cached) == on_disk
@@ -71,9 +75,9 @@ impl ConfigStore {
         }
         let Some(text) = omgui_fs::read_optional(&self.path).with_context(|| format!("can't read {}", self.path.display()))? else {
             *self.cache.locked() = None;
-            return Ok(Config::default());
+            return Ok(Arc::default());
         };
-        let config = Self::decode(&text)?;
+        let config = Arc::new(Self::decode(&text)?);
         *self.cache.locked() = on_disk.map(|at| (at, config.clone()));
         Ok(config)
     }
@@ -87,23 +91,25 @@ impl ConfigStore {
         }
     }
 
-    pub fn save(&self, config: &Config) -> Result<()> {
+    pub fn save(&self, config: &Config) -> Result<()> { self.persist(Cow::Borrowed(config)) }
+
+    fn persist(&self, config: Cow<'_, Config>) -> Result<()> {
         config.validate()?;
         *self.cache.locked() = None;
-        omgui_fs::write_atomic(&self.path, encode(config)?.as_bytes(), None).with_context(|| format!("can't write {}", self.path.display()))?;
-        let mut cached = config.clone();
-        cached.legacy_theme = None;
-        *self.cache.locked() = stamp(&self.path).map(|at| (at, cached));
+        omgui_fs::write_atomic(&self.path, encode(&config)?.as_bytes(), None).with_context(|| format!("can't write {}", self.path.display()))?;
+        *self.cache.locked() = stamp(&self.path).map(|at| {
+            let mut cached = config.into_owned();
+            cached.legacy_theme = None;
+            (at, Arc::new(cached))
+        });
         Ok(())
     }
 
     pub fn edit<R>(&self, change: impl FnOnce(&mut Config) -> R) -> Result<R> {
-        let mut config = self.load()?;
-        let before = config.clone();
+        let before = self.load_shared()?;
+        let mut config = (*before).clone();
         let out = change(&mut config);
-        if config != before {
-            self.save(&config)?;
-        }
+        if config != *before { self.persist(Cow::Owned(config))?; }
         Ok(out)
     }
 

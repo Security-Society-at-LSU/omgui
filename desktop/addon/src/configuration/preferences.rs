@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use napi::{Error, Result};
 use napi_derive::napi;
-use omgui_harness_runtime::{Adapter, LevelStatus};
+use omgui_harness_runtime::{Adapter, LevelStatus, registry::Harness};
 use omgui_harness_api::Feature;
 use omgui_settings::app::{BrowserCapture, BusySendMode, CHAT_TEXT_SIZE_DEFAULT,
         CURRENT_VERSION, ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource, Config, ConfigStore, SessionHook};
@@ -26,53 +26,59 @@ use omgui_napi::{blocking, Operation, validate_session_id};
 const MAX_DOCUMENT: usize = 256 * 1024;
 const MAX_DOCUMENTS: usize = 1024;
 
-#[derive(Clone)]
-struct HarnessSupport {
-    native_rules: bool, inject: bool, target: bool,
-    caller_restriction: Option<&'static str>, target_restriction: Option<&'static str>,
-    target_reason: Option<String>, levels: Vec<LevelBadge>, has_unverified: bool,
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HarnessSetting {
+    id: &'static str,
+    label: &'static str,
+    app_rules: Option<bool>,
+    interop_inject: Option<bool>,
+    interop_caller_mode: Option<bool>,
+    interop_target: Option<bool>,
+    interop_restriction: Option<&'static str>,
+    interop_caller_restriction: Option<&'static str>,
+    interop_target_reason: Option<String>,
+    interop_allow_unverified: Option<bool>,
+    interop_levels: Vec<LevelBadge>,
 }
 
 #[derive(Clone, Serialize)]
 struct LevelBadge { level: &'static str, status: &'static str, caveat: Option<String>, reason: Option<String> }
 
-impl HarnessSupport {
-    fn caller_mode(&self, harness: &str) -> bool {
-        self.inject && matches!(harness, "antigravity" | "claude-code" | "codex")
-    }
-}
-
-fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
+fn harness_support(harness: &Harness, adapter: &dyn Adapter) -> HarnessSetting {
     let caps = adapter.capabilities();
     let target_restriction = adapter.interop_restriction();
     let caller_restriction = adapter.caller_restriction();
     let support = adapter.delegation_support();
     let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || !support.allowed(true).is_empty());
+    let inject = caller_restriction.is_none() && (caps.host_tools || caps.mcp_servers);
     let has_unverified = support.0.iter().any(|s| matches!(s, LevelStatus::Unverified { .. }));
     let levels = support.into_levels().map(|(level, status)| match status {
         LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
         LevelStatus::Unverified { caveat, .. } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat), reason: None },
         LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason) },
     }).collect();
-    HarnessSupport {
-        native_rules: caps.has(Feature::AdvisorRules),
-        inject: caller_restriction.is_none() && (caps.host_tools || caps.mcp_servers),
-        target,
-        caller_restriction,
-        target_restriction,
-        target_reason: adapter.delegation_reason(),
-        levels,
-        has_unverified,
+    HarnessSetting {
+        id: harness.id,
+        label: harness.label,
+        app_rules: (!caps.has(Feature::AdvisorRules)).then_some(false),
+        interop_inject: inject.then_some(false),
+        interop_caller_mode: (inject && matches!(harness.id, "antigravity" | "claude-code" | "codex")).then_some(false),
+        interop_target: target.then_some(false),
+        interop_restriction: target_restriction,
+        interop_caller_restriction: caller_restriction,
+        interop_target_reason: adapter.delegation_reason(),
+        interop_allow_unverified: has_unverified.then_some(false),
+        interop_levels: levels,
     }
 }
 
-static HARNESS_SUPPORT: LazyLock<BTreeMap<&'static str, HarnessSupport>> = LazyLock::new(|| omgui_app::HARNESSES.entries.iter()
-    .map(|h| (h.id, harness_support((h.build)(&Default::default(), None).as_ref()))).collect());
+static HARNESS_SUPPORT: LazyLock<BTreeMap<&'static str, HarnessSetting>> = LazyLock::new(|| omgui_app::HARNESSES.entries.iter()
+    .map(|h| (h.id, harness_support(h, (h.build)(&Default::default(), None).as_ref()))).collect());
 
-fn support_for(lease: &Lease, harness: &str) -> Option<HarnessSupport> {
-    let entry = omgui_app::HARNESSES.find(harness)?;
-    Some(lease.application().and_then(|app| app.adapter(harness))
-        .map_or_else(|| HARNESS_SUPPORT[entry.id].clone(), |adapter| harness_support(adapter.as_ref())))
+fn support_for(lease: Option<&Lease>, entry: &Harness) -> HarnessSetting {
+    lease.and_then(Lease::application).and_then(|app| app.adapter(entry.id))
+        .map_or_else(|| HARNESS_SUPPORT[entry.id].clone(), |adapter| harness_support(entry, adapter.as_ref()))
 }
 type Io<T> = io::Result<T>;
 
@@ -289,22 +295,23 @@ fn edit_rule(roots: &Roots, edit: RuleEdit) -> Io<Document> {
         return Err(invalid("Rule text must be at most 256 KiB and contain no NUL"));
     }
     let path = roots.path(&key, false)?;
-    let current = read_document(&path)?;
-    if current.revision != revision {
-        return Err(invalid("The rule changed on disk. Reopen it before editing."));
-    }
+    let current = |path: &Path| {
+        let saved = read_document(path)?;
+        if saved.revision == revision { Ok(saved) } else { Err(invalid("The rule changed on disk. Reopen it before editing.")) }
+    };
+    let saved = current(&path)?;
     let Some(mut text) = text else {
         if revision.is_none() { return Err(invalid("There is no saved rule to delete")); }
         fs::remove_file(&path)?;
         sync_dir(path.parent().expect("rule has a parent"))?;
         return Ok(Document { text: String::new(), revision: None });
     };
-    let mut endings = current.text.match_indices('\n').peekable();
-    if endings.peek().is_some() && endings.all(|(i, _)| i > 0 && current.text.as_bytes()[i - 1] == b'\r') && !text.contains('\r') {
+    let mut endings = saved.text.match_indices('\n').peekable();
+    if endings.peek().is_some() && endings.all(|(i, _)| i > 0 && saved.text.as_bytes()[i - 1] == b'\r') && !text.contains('\r') {
         text = text.replace('\n', "\r\n");
         if text.len() > MAX_DOCUMENT { return Err(invalid("The document exceeds 256 KiB")); }
     }
-    if revision.is_some() && text == current.text { return Ok(current); }
+    if revision.is_some() && text == saved.text { return Ok(saved); }
     let path = roots.path(&key, true)?;
     let parent = path.parent().expect("rule has a parent");
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -312,9 +319,7 @@ fn edit_rule(roots: &Roots, edit: RuleEdit) -> Io<Document> {
     if let Some(meta) = entry(&path, false)? { temp.as_file().set_permissions(meta.permissions())?; }
     temp.as_file().sync_all()?;
     if revision.is_some() {
-        if read_document(&roots.path(&key, false)?)?.revision != revision {
-            return Err(invalid("The rule changed on disk. Reopen it before editing."));
-        }
+        current(&roots.path(&key, false)?)?;
         temp.persist(&path).map_err(|e| e.error)?;
     } else {
         temp.persist_noclobber(&path).map_err(|e| e.error)?;
@@ -360,22 +365,6 @@ pub(crate) async fn preferences_edit_rule(data_dir: String, project: Option<Stri
     }).await
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HarnessSetting {
-    id: &'static str,
-    label: &'static str,
-    app_rules: Option<bool>,
-    interop_inject: Option<bool>,
-    interop_caller_mode: Option<bool>,
-    interop_target: Option<bool>,
-    interop_restriction: Option<&'static str>,
-    interop_caller_restriction: Option<&'static str>,
-    interop_target_reason: Option<String>,
-    interop_allow_unverified: Option<bool>,
-    interop_levels: Vec<LevelBadge>,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Limits { depth: String, children: String, live: String }
@@ -401,28 +390,25 @@ pub fn store(dir: &Path) -> Result<ConfigStore> {
     Ok(store)
 }
 
-fn load(store: &ConfigStore) -> Result<Config> {
-    store.load().operation("Read app config")
+fn load(dir: &Path) -> Result<Config> {
+    let config = store(dir)?.load_shared().operation("Read app config")?;
+    Ok(Arc::unwrap_or_clone(config))
 }
 
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
     let harnesses = omgui_app::HARNESSES.entries.iter().map(|h| {
-        let support = support_for(lease, h.id).expect("registered harness");
-        let opted_in = |injection| config.interop.harness.get(h.id)
-            .is_some_and(|policy| if injection { policy.inject } else { policy.target } == Some(true));
-        HarnessSetting {
-            id: h.id, label: h.label,
-            app_rules: (!support.native_rules).then(|| config.interop.hook(h.id, SessionHook::Rules)),
-            interop_inject: (support.inject || opted_in(true)).then(|| config.interop.allows(h.id, true)),
-            interop_caller_mode: support.caller_mode(h.id).then(|| config.interop.follows_caller_mode(h.id)),
-            interop_target: (support.target || opted_in(false)).then(|| config.interop.allows(h.id, false)),
-            interop_restriction: support.target_restriction,
-            interop_caller_restriction: support.caller_restriction,
-            interop_target_reason: support.target_reason,
-            interop_allow_unverified: (support.has_unverified || config.interop.allow_unverified_levels(h.id))
-                .then(|| config.interop.allow_unverified_levels(h.id)),
-            interop_levels: support.levels,
+        let mut row = support_for(Some(lease), h);
+        let interop = &config.interop;
+        let saved = interop.harness.get(h.id);
+        row.app_rules = row.app_rules.map(|_| interop.hook(h.id, SessionHook::Rules));
+        row.interop_caller_mode = row.interop_caller_mode.map(|_| interop.follows_caller_mode(h.id));
+        for (field, injection) in [(&mut row.interop_inject, true), (&mut row.interop_target, false)] {
+            let opted_in = saved.and_then(|policy| if injection { policy.inject } else { policy.target }) == Some(true);
+            *field = (field.is_some() || opted_in).then(|| interop.allows(h.id, injection));
         }
+        let unverified = interop.allow_unverified_levels(h.id);
+        row.interop_allow_unverified = (row.interop_allow_unverified.is_some() || unverified).then_some(unverified);
+        row
     }).collect();
     encode(Settings {
         default_harness: &config.harness.default,
@@ -445,7 +431,7 @@ fn settings(lease: &Lease, config: &Config) -> Result<String> {
 #[napi]
 pub(crate) async fn preferences_settings(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
-    blocking(move || settings(&lease, &load(&store(lease.data_dir())?)?)).await
+    blocking(move || settings(&lease, &load(lease.data_dir())?)).await
 }
 
 #[derive(Deserialize)]
@@ -518,13 +504,14 @@ fn set_scalar<T: PartialEq>(snapshot: Snapshot, keys: &[&str], field: &mut T, ne
     write_setting(snapshot, keys, encode(field))
 }
 
-fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSupport>, setting: Setting) -> Result<Config> {
+fn edit_setting(store: &ConfigStore, lease: Option<&Lease>, setting: Setting) -> Result<Config> {
     let (mut snapshot, mut config) = config_snapshot(store)?;
-    let support = |id: &str| support(id).ok_or_else(|| Error::from_reason("Unknown harness"));
+    let known = |id: &str| omgui_app::HARNESSES.find(id).ok_or_else(|| Error::from_reason("Unknown harness"));
+    let support = |id: &str| known(id).map(|entry| support_for(lease, entry));
     let save_policy = |snapshot, harness: &str, field: &str, item| write_setting(snapshot, &["interop", "harness", harness, field], item);
     match setting {
         Setting::DefaultHarness { value: id } => {
-            if omgui_app::HARNESSES.find(&id).is_none() { return Err(Error::from_reason("Unknown harness")); }
+            known(&id)?;
             set_scalar(snapshot, &["harness", "default"], &mut config.harness.default, id, |id| Some(value(id.as_str())))?;
         }
         Setting::ColorScheme { value: scheme } => set_scalar(snapshot, &["color_scheme"], &mut config.color_scheme, scheme,
@@ -568,11 +555,11 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
         Setting::InteropHarness { harness, injection, value: enabled } => {
             let field = if injection { "inject" } else { "target" };
             let support = support(&harness)?;
-            if enabled && !(if injection { support.inject } else { support.target }) {
+            if enabled && (if injection { support.interop_inject } else { support.interop_target }).is_none() {
                 let fallback = if injection {
-                    support.caller_restriction.unwrap_or("This harness does not accept session tools.")
+                    support.interop_caller_restriction.unwrap_or("This harness does not accept session tools.")
                 } else {
-                    support.target_restriction.or(support.target_reason.as_deref()).unwrap_or("This harness does not support delegated access.")
+                    support.interop_restriction.or(support.interop_target_reason.as_deref()).unwrap_or("This harness does not support delegated access.")
                 };
                 return Err(Error::from_reason(fallback));
             }
@@ -585,7 +572,7 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
         }
         Setting::InteropUnverified { harness, value: enabled } => {
             let support = support(&harness)?;
-            if enabled && !support.has_unverified {
+            if enabled && support.interop_allow_unverified.is_none() {
                 return Err(Error::from_reason("This harness has no unverified access levels to allow."));
             }
             if config.interop.allow_unverified_levels(&harness) != enabled {
@@ -595,8 +582,8 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
         }
         Setting::InteropCallerMode { harness, value: enabled } => {
             let support = support(&harness)?;
-            if !support.caller_mode(&harness) {
-                return Err(Error::from_reason(support.caller_restriction.unwrap_or("This harness does not support caller mode settings.")));
+            if support.interop_caller_mode.is_none() {
+                return Err(Error::from_reason(support.interop_caller_restriction.unwrap_or("This harness does not support caller mode settings.")));
             }
             if config.interop.follows_caller_mode(&harness) != enabled {
                 config.interop.follow_caller_mode(&harness, enabled);
@@ -622,7 +609,7 @@ fn edit_setting(store: &ConfigStore, support: &dyn Fn(&str) -> Option<HarnessSup
         }
         Setting::AppRules { harness, value: enabled } => {
             let support = support(&harness)?;
-            if support.native_rules {
+            if support.app_rules.is_none() {
                 return Err(Error::from_reason("This harness reads rules natively"));
             }
             if config.interop.hook(&harness, SessionHook::Rules) != enabled {
@@ -657,12 +644,12 @@ pub fn with_config_edit<T>(edit: impl FnOnce() -> Result<T>) -> Result<T> {
 
 pub fn set_harness_default(data_dir: &Path, id: &str) -> Result<()> {
     let _edit = omgui_napi::config_edit();
-    edit_setting(&store(data_dir)?, &|harness| HARNESS_SUPPORT.get(harness).cloned(), Setting::DefaultHarness { value: id.to_owned() })?;
+    edit_setting(&store(data_dir)?, None, Setting::DefaultHarness { value: id.to_owned() })?;
     Ok(())
 }
 
 pub fn browser_capture(data_dir: &Path) -> Result<BrowserCapture> {
-    Ok(load(&store(data_dir)?)?.surfaces.browser_capture)
+    Ok(load(data_dir)?.surfaces.browser_capture)
 }
 
 pub fn set_browser_capture(data_dir: &Path, capture: BrowserCapture) -> Result<()> {
@@ -705,7 +692,7 @@ pub(crate) async fn preferences_edit_setting(data_dir: String, input: String) ->
     let change = decode(&input)?;
     blocking(move || {
         let _edit = omgui_napi::config_edit();
-        let config = edit_setting(&store(lease.data_dir())?, &|harness| support_for(&lease, harness), change)?;
+        let config = edit_setting(&store(lease.data_dir())?, Some(&lease), change)?;
         settings(&lease, &config)
     }).await
 }
@@ -713,7 +700,7 @@ pub(crate) async fn preferences_edit_setting(data_dir: String, input: String) ->
 #[napi]
 pub async fn list_session_pins(data_dir: String) -> Result<Vec<String>> {
     let lease = Lease::acquire(data_dir).await?;
-    blocking(move || Ok(load(&store(lease.data_dir())?)?.pinned.into_iter().collect())).await
+    blocking(move || Ok(load(lease.data_dir())?.pinned.into_iter().collect())).await
 }
 
 #[napi]
@@ -726,7 +713,7 @@ pub async fn set_session_pinned(data_dir: String, id: String, pinned: bool) -> R
 #[napi]
 pub(crate) async fn list_project_pins(data_dir: String) -> Result<Vec<String>> {
     let lease = Lease::acquire(data_dir).await?;
-    lease.projects(|lease| Ok(load(&store(lease.data_dir())?)?.pinned_projects.into_iter().collect())).await
+    lease.projects(|lease| Ok(load(lease.data_dir())?.pinned_projects.into_iter().collect())).await
 }
 
 #[napi]
@@ -782,7 +769,7 @@ pub fn edit_app_config<R>(data_dir: &Path, change: impl FnOnce(&mut Config) -> R
 pub(crate) async fn preferences_tools(data_dir: String) -> Result<String> {
     let lease = Lease::acquire(data_dir).await?;
     blocking(move || {
-        let config = load(&store(lease.data_dir())?)?;
+        let config = load(lease.data_dir())?;
         let servers: Vec<_> = config.mcp_servers.iter().map(|(name, server)| serde_json::json!({"name": name, "enabled": server.enabled})).collect();
         let remote_hosts: Vec<_> = config.remote_hosts.keys().collect();
         encode(serde_json::json!({"servers": servers, "remoteHosts": remote_hosts}))
@@ -808,7 +795,7 @@ struct RoleInventory<'a> { target: String, revision: String, roles: Vec<Role<'a>
 struct RoleEdit { target: String, role: String, before: Selectors, after: Selectors }
 
 pub(crate) fn omp_executable(lease: &Lease) -> Result<PathBuf> {
-    let config = load(&store(lease.data_dir())?)?;
+    let config = load(lease.data_dir())?;
     let executable = config.harness.executable("omp").unwrap_or_else(|| Path::new("omp"));
     Ok(executable.to_path_buf())
 }

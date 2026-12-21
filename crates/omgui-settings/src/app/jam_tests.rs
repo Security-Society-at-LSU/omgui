@@ -23,4 +23,8 @@ max_depth = 4
     assert!(!saved.contains("[jam]"));
     assert!(saved.contains("[extensions.jam.settings]"));
     assert_eq!(ConfigStore::decode(saved.as_bytes()).unwrap(), loaded);
+    let snapshot = store.load_shared().unwrap();
+    store.edit(|config| config.extensions.get_mut("jam").unwrap().enabled = Some(true)).unwrap();
+    assert_eq!(snapshot.extensions["jam"].enabled, Some(false));
+    assert_eq!(store.load_shared().unwrap().extensions["jam"].enabled, Some(true));
 }

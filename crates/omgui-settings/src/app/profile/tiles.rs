@@ -1,7 +1,6 @@
 use super::{ProfileStore, valid_control_id};
 use crate::app::invalid;
 use omgui_util_api::error::{Context, Result};
-use omgui_fs::write_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -42,13 +41,8 @@ pub fn next_tile_tab<'a>(id: &str, existing: impl IntoIterator<Item = &'a str>) 
 impl ProfileStore {
     fn tile_instance_path(&self, slug: &str, tab: &str) -> Result<PathBuf> {
         Self::check_slug(slug)?;
-        let Some((id, n)) = parse_tile_tab(tab) else {
-            return Err(invalid("tab", format!("{tab:?} is not a tile tab id")));
-        };
-        let name = match n {
-            Some(n) => format!("{PREFIX}{id}.{n}.json"),
-            None => format!("{PREFIX}{id}.json"),
-        };
+        parse_tile_tab(tab).ok_or_else(|| invalid("tab", format!("{tab:?} is not a tile tab id")))?;
+        let name = format!("{}.json", tab.replace('#', "."));
         Ok(self.dir(slug).join("tiles").join(name))
     }
 
@@ -60,7 +54,7 @@ impl ProfileStore {
     pub fn save_tile_instance(&self, slug: &str, tab: &str, instance: &TileInstance) -> Result<()> {
         let path = self.tile_instance_path(slug, tab)?;
         let bytes = serde_json::to_vec_pretty(instance).expect("JSON values serialize");
-        write_atomic(&path, &bytes, None).with_context(|| format!("can't write {}", path.display()))
+        omgui_fs::write_atomic(&path, &bytes, None).with_context(|| format!("can't write {}", path.display()))
     }
 
     pub fn remove_tile_instance(&self, slug: &str, tab: &str) -> Result<()> {

@@ -230,7 +230,7 @@ fn agent_dir_check(agent_dir: &Path, project: Option<&Path>) -> Result<()> {
 struct AgentRef { id: String, revision: String }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AgentDraft { name: String, description: String, model: Vec<String>, thinking: String, tools: Vec<String>, spawns: Vec<String>, body: String }
+struct AgentDraft<Text = String> { name: Text, description: Text, model: Vec<String>, thinking: Text, tools: Vec<String>, spawns: Vec<String>, body: Text }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum AgentChange {
@@ -240,10 +240,12 @@ enum AgentChange {
 }
 
 fn agent_revision(def: &AgentDefinition) -> String { digest(def.to_text()) }
-fn agent_draft(def: &AgentDefinition) -> Value {
-    json!({"name": def.name(), "description": def.description(), "model": def.model().as_ref().map_or(&[][..], ModelSpec::entries),
-        "thinking": def.thinking_level().unwrap_or_default(), "tools": def.tools().unwrap_or_default(),
-        "spawns": def.spawns().unwrap_or_default(), "body": def.body()})
+fn agent_draft(def: &AgentDefinition) -> AgentDraft<&str> {
+    let model = match def.model() { Some(ModelSpec::One(id)) => vec![id], Some(ModelSpec::Chain(ids)) => ids, None => Vec::new() };
+    AgentDraft {
+        name: def.name(), description: def.description(), model, thinking: def.thinking_level().unwrap_or_default(),
+        tools: def.tools().unwrap_or_default(), spawns: def.spawns().unwrap_or_default(), body: def.body(),
+    }
 }
 
 fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> Result<(Value, Option<Value>)> {
@@ -251,7 +253,7 @@ fn agents_json(dir: &Path, project: Option<&Path>, selected: Option<&Path>) -> R
     let (files, broken) = agents::list(dir, project);
     let mut draft = None;
     let listed = files.iter().map(|file| {
-        if Some(file.path.as_path()) == selected { draft = Some(agent_draft(&file.definition)); }
+        if Some(file.path.as_path()) == selected { draft = Some(json!(agent_draft(&file.definition))); }
         json!({ "id": path_id(&file.path), "revision": agent_revision(&file.definition), "name": file.definition.name(),
             "scope": if file.source == AgentSource::User { "user" } else { "project" }, "enabled": file.enabled })
     }).collect::<Vec<_>>();
@@ -304,13 +306,17 @@ pub(crate) async fn agent_definition_draft(data_dir: String, project: Option<Str
     }).await
 }
 
+fn hash_path(hash: &mut Sha256, path: &Path) {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    hash.update(bytes.len().to_le_bytes());
+    hash.update(bytes);
+}
+
 #[cfg(not(test))]
 fn routing_stamp(discovery: &agents::Discovery) -> Option<String> {
     let mut hash = Sha256::new();
     for (path, meta) in discovery.metadata()? {
-        let path = path.as_os_str().as_encoded_bytes();
-        hash.update(path.len().to_le_bytes());
-        hash.update(path);
+        hash_path(&mut hash, path);
         crate::platform::configuration::hash_routing_metadata(&mut hash, meta)?;
     }
     Some(hex_digest(hash.finalize()))
@@ -363,8 +369,7 @@ fn edit_agent(dir: &Path, project: Option<&Path>, change: AgentChange, tools: &[
             let base = base.as_ref().map(find).transpose()?;
             let template = template.as_ref().map(find).transpose()?;
             let replace = replace.as_ref().map(find).transpose()?;
-            let original = base.or(template);
-            let mut def = match original {
+            let mut def = match base.or(template) {
                 Some(file) => file.definition.clone(),
                 None => AgentDefinition::new("", "").map_err(err)?,
             };
@@ -437,9 +442,7 @@ enum WorkflowChange { Save { previous_role: Option<String>, workflow: Box<Workfl
 pub(crate) fn file_revision<const N: usize>(files: [&omgui_fs::Snapshot; N]) -> String {
     let mut hash = Sha256::new();
     for file in files {
-        let path = file.path().as_os_str().as_encoded_bytes();
-        hash.update(path.len().to_le_bytes());
-        hash.update(path);
+        hash_path(&mut hash, file.path());
         let content = file.contents();
         hash.update([u8::from(content.is_some())]);
         let content = content.unwrap_or_default();

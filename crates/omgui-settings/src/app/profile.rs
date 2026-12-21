@@ -127,31 +127,18 @@ impl Profile {
     }
 
     pub fn new(appearance: Appearance, chat_first: bool) -> Self {
-        Self {
-            version: PROFILE_VERSION,
-            name: "Default".to_owned(),
-            origin: Origin::Local,
-            chat_first,
-            transcript_style: TilePresentation::Preset,
-            composer_style: TilePresentation::Preset,
-            sidebar_style: TilePresentation::Preset,
-            show_usage_summary: true,
-            show_single_tab: true,
-            activity_bar: ActivityBarPlacement::default(),
-            activity_labels: true,
-            compact_sessions: true,
-            activity_pins: Self::default_activity_pins(),
-            appearance,
-            layout: if chat_first { Layout::chat_first() } else { Layout::default() },
-            bars: Vec::new(),
-            buttons: Vec::new(),
-            tiles: Vec::new(),
-        }
+        let mut profile = Self { appearance, chat_first, ..Self::default() };
+        if chat_first { profile.layout = Layout::chat_first(); }
+        profile
     }
 }
 
 impl Default for Profile {
-    fn default() -> Self { Self::new(Appearance::default(), false) }
+    fn default() -> Self {
+        let mut fields = Table::new();
+        fields.insert("name".into(), Value::String("Default".into()));
+        fields.try_into().expect("profile defaults deserialize")
+    }
 }
 
 fn current_version() -> u32 { PROFILE_VERSION }
@@ -259,15 +246,9 @@ impl ProfileStore {
     }
 
     fn encode(profile: &Profile) -> Result<String> {
-        let mut current;
-        let profile = if profile.version == PROFILE_VERSION {
-            profile
-        } else {
-            current = profile.clone();
-            current.version = PROFILE_VERSION;
-            &current
-        };
-        toml::to_string(profile).map_err(|e| omgui_util_api::error::err(Errc::Internal, format!("can't serialize the profile: {e}")))
+        let mut profile = std::borrow::Cow::Borrowed(profile);
+        if profile.version != PROFILE_VERSION { profile.to_mut().version = PROFILE_VERSION; }
+        toml::to_string(profile.as_ref()).map_err(|e| omgui_util_api::error::err(Errc::Internal, format!("can't serialize the profile: {e}")))
     }
 
     pub fn save(&self, slug: &str, profile: &Profile) -> Result<()> {
@@ -280,6 +261,7 @@ impl ProfileStore {
         let slug = self.free_slug(slug_from_name(name));
         let mut profile = profile.clone();
         profile.name = name.to_owned();
+        profile.version = PROFILE_VERSION;
         self.stage(&slug, |staging| {
             fill(staging)?;
             write_atomic(&staging.join(PROFILE_FILE), Self::encode(&profile)?.as_bytes(), None)
