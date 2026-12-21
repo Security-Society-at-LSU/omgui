@@ -7,7 +7,6 @@ use std::sync::LazyLock;
 use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_harness_runtime::{Adapter, LevelStatus};
-use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::Feature;
 use omgui_settings::app::{BrowserCapture, BusySendMode, CHAT_LINE_LENGTH_MAX, CHAT_LINE_LENGTH_MIN, CHAT_TEXT_SIZE_DEFAULT, CHAT_TEXT_SIZE_MAX, CHAT_TEXT_SIZE_MIN, CHAT_TEXT_SIZE_STEP,
         CURRENT_VERSION, ComposerGlowPalette, ComposerGlowSettings, ComposerGlowSource, Config, ConfigStore, SessionHook, valid_chat_text_size};
@@ -50,7 +49,7 @@ fn harness_support(adapter: &dyn Adapter) -> HarnessSupport {
     let support = adapter.delegation_support();
     let target = target_restriction.is_none() && (adapter.can_be_delegation_target() || !support.allowed(true).is_empty());
     let has_unverified = support.0.iter().any(|s| matches!(s, LevelStatus::Unverified { .. }));
-    let levels = AccessLevel::ALL.into_iter().zip(support.0).map(|(level, status)| match status {
+    let levels = support.into_levels().map(|(level, status)| match status {
         LevelStatus::Verified => LevelBadge { level: level.as_str(), status: "verified", caveat: None, reason: None },
         LevelStatus::Unverified { caveat, .. } => LevelBadge { level: level.as_str(), status: "unverified", caveat: Some(caveat), reason: None },
         LevelStatus::Unsupported { reason } => LevelBadge { level: level.as_str(), status: "unsupported", caveat: None, reason: Some(reason) },

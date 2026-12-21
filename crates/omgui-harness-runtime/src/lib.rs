@@ -103,8 +103,8 @@ impl DelegationSupport {
         &self.0[index]
     }
 
-    pub fn levels(&self) -> impl Iterator<Item = (AccessLevel, &LevelStatus)> {
-        AccessLevel::ALL.into_iter().zip(&self.0)
+    pub fn into_levels(self) -> impl Iterator<Item = (AccessLevel, LevelStatus)> {
+        AccessLevel::ALL.into_iter().zip(self.0)
     }
 
     pub fn allowed(&self, opt_in: bool) -> Vec<AccessLevel> {
