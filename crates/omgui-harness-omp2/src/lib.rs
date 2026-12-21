@@ -135,8 +135,8 @@ async fn prompt_params(prompt: &Prompt) -> Result<Json> {
     Ok(params)
 }
 
-fn models(data: Json) -> Result<Vec<HarnessModel>> {
-    let models = Vec::<ModelEntry>::deserialize(&data["models"]).map_err(|e| err(Errc::Protocol, format!("get_available_models: {e}")))?;
+fn models(mut data: Json) -> Result<Vec<HarnessModel>> {
+    let models = Vec::<ModelEntry>::deserialize(data.get_mut("models").map(Json::take).unwrap_or_default()).map_err(|e| err(Errc::Protocol, format!("get_available_models: {e}")))?;
     let efforts = |reasoning: bool| if reasoning { omgui_settings_api::selector::EFFORTS.map(str::to_owned).into() } else { Vec::new() };
     Ok(models.into_iter().map(|m| HarnessModel { id: format!("{}/{}", m.provider, m.id), name: if m.name.is_empty() { m.id } else { m.name }, efforts: efforts(m.reasoning), provider: m.provider }).collect())
 }
