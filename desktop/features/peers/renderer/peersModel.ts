@@ -114,6 +114,19 @@ export function scanNotice(found: number): string {
   return `Tailnet scan found ${found} node${found === 1 ? '' : 's'}`;
 }
 
+export interface ForkNavigation {
+  navigation: {current: number};
+  select(session: string): void;
+  invalidateHistory(): void;
+}
+
+export async function forkRemoteSession(fork: () => Promise<{sessionId: string}>, {navigation, select, invalidateHistory}: ForkNavigation) {
+  const request = navigation.current;
+  const {sessionId} = await fork();
+  if (navigation.current === request) select(sessionId);
+  invalidateHistory();
+}
+
 const savingFiles = new Set<string>();
 
 export async function saveFolderDraft<T>(screen: string, path: string, base: string,

@@ -885,7 +885,7 @@ function WorkspaceContent() {
       </>}
     />, [workspaceTarget, switchProfile, applyProfileLayout, currentProfileLayout, workspaceButtons, runButton]),
     peers: useCallback(({instance}) => <PeersTile request={instance === 'peers' ? peerRequest : undefined}
-      onSessionForked={sessionForked} />, [peerRequest, sessionForked]),
+      navigation={navigation} select={select} invalidateHistory={invalidateHistory} />, [peerRequest, navigation, select, invalidateHistory]),
     tools: useCallback(({detached, instance}) => <section className="standalone-tools" aria-label="Tools">
       <ToolsPanel detached={detached} pluginsRequest={instance === 'tools' ? pluginsRequest : undefined} harness={localHarness} harnesses={harnesses} />
     </section>, [pluginsRequest, localHarness, harnesses]),

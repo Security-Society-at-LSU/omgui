@@ -13,8 +13,8 @@ import {isLatestNotice, type Transcript} from '../../transcript/shared/api';
 import {remoteFeed} from '../../../ui/remoteFeed';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {
-  arrangeContacts, chosenFolderResource, emptyGrantForm, filterContacts, formatBytes, folderCrumbs, grantRequest, joinFolderPath,
-  keyProblem, PEER_SORTS, saveFolderDraft, scanNotice, selectResource, type PeerSort,
+  arrangeContacts, chosenFolderResource, emptyGrantForm, filterContacts, forkRemoteSession, formatBytes, folderCrumbs, grantRequest, joinFolderPath,
+  keyProblem, PEER_SORTS, saveFolderDraft, scanNotice, selectResource, type ForkNavigation, type PeerSort,
 } from './peersModel';
 
 const peersFeed = remoteFeed(() => client().peersSnapshot(), PEERS_REFRESH_MS);
@@ -119,7 +119,7 @@ export function PeerMenu({remote, onNew, onManage, onOpen}: {
   </DropdownMenu>;
 }
 
-export function PeersTile({request: viewRequest, onSessionForked}: {request?: {manage: boolean}; onSessionForked?: (session: string) => void}) {
+export function PeersTile({request: viewRequest, ...forkNavigation}: {request?: {manage: boolean}} & ForkNavigation) {
   const [managing, setManaging] = useState(viewRequest?.manage ?? false);
   const handled = useRef(viewRequest);
   useEffect(() => {
@@ -200,10 +200,9 @@ export function PeersTile({request: viewRequest, onSessionForked}: {request?: {m
 
   const copyKey = (key: string) => command(() => client().peersCopyKey(key), 'Key copied');
   const openShared = (work: Work) => command(work, undefined, () => setManaging(false));
-  const fork = (peer: string, session: string) => command(async () => {
-    const result = await client().peersForkRemoteSession(peer, session);
-    onSessionForked?.(result.sessionId);
-  }, 'Forked into a session on this node');
+  const fork = (peer: string, session: string) => command(
+    () => forkRemoteSession(() => client().peersForkRemoteSession(peer, session), forkNavigation),
+    'Forked into a session on this node');
 
   const clearConfirm = () => setConfirm(current => current === confirm ? undefined : current);
   function confirmation(kind: Confirmation['kind'], id: string) {

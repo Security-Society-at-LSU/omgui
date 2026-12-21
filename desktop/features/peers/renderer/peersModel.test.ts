@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Permission, ResourceRow} from '../shared/api';
 import {
-  arrangeContacts, chosenFolderResource, emptyGrantForm, folderCrumbs, formatBytes, grantRequest, joinFolderPath,
+  arrangeContacts, chosenFolderResource, emptyGrantForm, folderCrumbs, forkRemoteSession, formatBytes, grantRequest, joinFolderPath,
   keyProblem, saveFolderDraft, selectResource, type Contact,
 } from './peersModel';
 
@@ -88,4 +88,24 @@ test('two editors cannot overwrite a newer shared file or save over an in-flight
   assert.equal(saved, 'first edit');
   await save('first edit', 'merged');
   assert.equal(saved, 'merged');
+});
+
+test('a completed fork refreshes history but only selects the new chat if navigation stayed put', async () => {
+  const selected: string[] = [];
+  let refreshes = 0;
+  const navigation = {current: 1};
+  const fork = (sessionId: string) => forkRemoteSession(async () => ({sessionId}), {
+    navigation,
+    select: session => selected.push(session),
+    invalidateHistory: () => { refreshes++; },
+  });
+  const pending = fork('late');
+  navigation.current++;
+  await pending;
+  assert.deepEqual(selected, []);
+  assert.equal(refreshes, 1);
+
+  await fork('current');
+  assert.deepEqual(selected, ['current']);
+  assert.equal(refreshes, 2);
 });
