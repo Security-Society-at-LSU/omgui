@@ -33,13 +33,6 @@ pub fn adapters() -> Adapters {
     }
 }
 
-struct Resumed {
-    rpc: Arc<RpcClient>,
-    file: PathBuf,
-    expected: Vec<Value>,
-    _dir: TempDir,
-}
-
 async fn spawn(executable: &Path, args: impl IntoIterator<Item = String>, cwd: &Path) -> std::result::Result<Arc<RpcClient>, RpcError> {
     let mut opts = SpawnOptions::new(executable);
     opts.args = args.into_iter().map(Into::into).collect();
@@ -53,7 +46,7 @@ async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(PROBE_TIMEOUT, work).await.map_err(|_| omgui_util_api::error::err(Errc::Timeout, format!("omp did not answer within {PROBE_TIMEOUT:?}")))?
 }
 
-async fn resume(executable: &Path, name: &str, jsonl: &str) -> Result<Resumed> {
+async fn golden_fork(executable: &Path, name: &str, jsonl: &str, validate: bool) -> Result<(Vec<Value>, Vec<ContractFailure>)> {
     let mut expected = parse_lines(jsonl)?;
     let dir = workdir()?;
     let sessions = dir.path().join("sessions");
@@ -71,27 +64,13 @@ async fn resume(executable: &Path, name: &str, jsonl: &str) -> Result<Resumed> {
     expected.retain(is_entry);
     let args = QUIET.map(String::from).into_iter().chain(["--session-dir".into(), path_arg(&sessions)?, "--resume".into(), path_arg(&file)?]);
     let rpc = spawn(executable, args, dir.path()).await?;
-    Ok(Resumed { rpc, file, expected, _dir: dir })
-}
-
-async fn fork(resumed: &Resumed) -> Result<Vec<Value>> {
-    resumed.rpc.request::<CancellationResult>(Command::Fork { entry_id: None }).await.context("fork")?;
-    let state = resumed.rpc.request::<SessionState>(Command::GetState).await.context("get_state")?;
-    let file = state.session_file.ok_or_else(|| protocol("get_state after fork has no sessionFile"))?;
-    Errc::Protocol.reject_if(Path::new(&file) == resumed.file,
-        "fork did not switch to a new session file")?;
-    parse_lines(&std::fs::read_to_string(&file).with_context(|| format!("reading forked {file}"))?)
-}
-
-async fn round_trip(executable: &Path, name: &str, jsonl: &str) -> Result<Vec<ContractFailure>> {
-    let resumed = resume(executable, name, jsonl).await?;
-    let data = resumed.rpc.request::<Value>(Command::GetEntries).await.context("get_entries");
-    let forked = fork(&resumed).await;
-    resumed.rpc.kill();
+    let data = if validate { Some(rpc.request::<Value>(Command::GetEntries).await.context("get_entries")) } else { None };
+    let forked = fork(&rpc, &file).await;
+    rpc.kill();
+    let Some(data) = data else { return Ok((forked?, Vec::new())) };
     let data = data?;
     let all = data.get("entries").and_then(Value::as_array).ok_or_else(|| protocol("get_entries has no entries"))?;
     let leaf = content_leaf(all, data.get("leafId").and_then(Value::as_str));
-    let expected = &resumed.expected;
     let mut forked = forked?;
     forked.retain(is_entry);
 
@@ -101,16 +80,25 @@ async fn round_trip(executable: &Path, name: &str, jsonl: &str) -> Result<Vec<Co
             failures.push(ContractFailure { test: format!("{name}: {test}"), diff: diff.join("\n") });
         }
     };
-    fail("read back", diff_entries(expected, all));
+    fail("read back", diff_entries(&expected, all));
     let expected_leaf = expected.last().and_then(entry_id);
     if leaf != expected_leaf {
         fail("leaf", vec![format!("- leaf {}", expected_leaf.unwrap_or("none")), format!("+ leaf {}", leaf.unwrap_or("none"))]);
     }
-    let mut required: BTreeSet<_> = branch(expected, expected_leaf).filter_map(entry_id).collect();
+    let mut required: BTreeSet<_> = branch(&expected, expected_leaf).filter_map(entry_id).collect();
     required.extend(forked.iter().filter(|e| !is_bookkeeping(e)).filter_map(entry_id));
     let expected_fork = expected.iter().filter(|e| entry_id(e).is_some_and(|id| required.contains(id)));
     fail("fork round trip", diff_entries(expected_fork, &forked));
-    Ok(failures)
+    Ok((forked, failures))
+}
+
+async fn fork(rpc: &RpcClient, original: &Path) -> Result<Vec<Value>> {
+    rpc.request::<CancellationResult>(Command::Fork { entry_id: None }).await.context("fork")?;
+    let state = rpc.request::<SessionState>(Command::GetState).await.context("get_state")?;
+    let file = state.session_file.ok_or_else(|| protocol("get_state after fork has no sessionFile"))?;
+    Errc::Protocol.reject_if(Path::new(&file) == original,
+        "fork did not switch to a new session file")?;
+    parse_lines(&std::fs::read_to_string(&file).with_context(|| format!("reading forked {file}"))?)
 }
 
 async fn tools(executable: PathBuf) -> Result<Vec<ToolSchema>> {
@@ -136,13 +124,7 @@ async fn tools(executable: PathBuf) -> Result<Vec<ToolSchema>> {
 
 async fn session_version(executable: PathBuf) -> Result<u32> {
     let (name, jsonl) = GOLDENS[0];
-    let forked = timed(async {
-        let resumed = resume(&executable, name, jsonl).await?;
-        let forked = fork(&resumed).await;
-        resumed.rpc.kill();
-        forked
-    })
-    .await?;
+    let (forked, _) = timed(golden_fork(&executable, name, jsonl, false)).await?;
     let header = forked.iter().find(|l| l["type"] == "session").ok_or_else(|| protocol("forked session file has no session header"))?;
     let version = header["version"].as_u64().ok_or_else(|| protocol("session header has no version"))?;
     u32::try_from(version).map_err(|_| protocol(format!("session version {version} out of range")))
@@ -172,10 +154,11 @@ async fn protocol_versions(executable: PathBuf) -> Result<Vec<u32>> {
 }
 
 async fn contract(executable: PathBuf) -> Result<Vec<ContractFailure>> {
-    let runs = GOLDENS.iter().map(|(name, jsonl)| timed(round_trip(&executable, name, jsonl)));
+    let runs = GOLDENS.iter().map(|(name, jsonl)| timed(golden_fork(&executable, name, jsonl, true)));
     let mut failures = Vec::new();
     for ((name, _), result) in GOLDENS.iter().zip(futures::future::join_all(runs).await) {
-        failures.extend(result.context(name)?);
+        let (_, diffs) = result.context(name)?;
+        failures.extend(diffs);
     }
     Ok(failures)
 }
