@@ -97,10 +97,8 @@ pub struct ReviewWindow {
 
 impl ReviewWindow {
     pub fn new(dom: &Dom) -> Self {
-        let recorded = dom.root().and_then(|root| root.str_attr(attr::PLAN_REVIEWED))
-            .and_then(|id| id.parse::<u64>().ok()).map(NodeId).unwrap_or(omgui_core_api::DOCUMENT);
         let last_card = dom.root().into_iter().flat_map(|root| dom.children_of_kind(root.id, ElementKind::Decision))
-            .filter(|node| is_app_plan(dom, node.id)).map(|node| node.id).max().unwrap_or(omgui_core_api::DOCUMENT).max(recorded);
+            .filter(|node| is_app_plan(dom, node.id)).map(|node| node.id).fold(recorded_review(dom), NodeId::max);
         let mut window = Self {
             step: None, reconsider: false, last_card,
             ready: BTreeMap::new(), withdrawn: BTreeMap::new(), candidates: BTreeMap::new(),
@@ -109,7 +107,7 @@ impl ReviewWindow {
         if let Some(root) = dom.root().filter(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())) {
             window.step = open_step(dom);
             for &turn in root.children.iter().rev() {
-                if turn > last_card && dom.get(turn).is_some_and(|node| node.kind == ElementKind::Turn) && ready_turn(dom, turn) {
+                if turn > last_card && ready_turn(dom, turn) {
                     window.offer(turn, 0, 0);
                 }
             }
@@ -199,18 +197,14 @@ impl ReviewWindow {
                 self.offer(turn, seq, since);
             }
         }
-        if patches.iter().any(|patch| matches!(&patch.op, Op::Set { name, .. } if name == attr::PLAN_REVIEWED))
-            && let Some(recorded) = dom.root().and_then(|root| root.str_attr(attr::PLAN_REVIEWED))
-                .and_then(|id| id.parse::<u64>().ok()).map(NodeId)
-        {
-            self.last_card = self.last_card.max(recorded);
+        if patches.iter().any(|patch| matches!(&patch.op, Op::Set { name, .. } if name == attr::PLAN_REVIEWED)) {
+            self.last_card = self.last_card.max(recorded_review(dom));
         }
         if self.last_card != previous {
             self.ready.retain(|turn, _| *turn > self.last_card);
             self.withdrawn.retain(|turn, _| *turn > self.last_card);
             self.candidates.retain(|&(_, Reverse(turn)), _| turn > self.last_card);
-        }
-        if previous == self.last_card && patches.iter().any(|patch| patch.node == self.last_card)
+        } else if patches.iter().any(|patch| patch.node == self.last_card)
             && !dom.get(self.last_card).is_some_and(Node::is_waiting_decision)
         {
             self.reconsider = !self.candidates.is_empty();
@@ -323,6 +317,11 @@ pub fn submit(sink: &dyn PatchSink, session: NodeId, step: NodeId, plan: &str) -
     Ok(card)
 }
 
+fn recorded_review(dom: &Dom) -> NodeId {
+    dom.root().and_then(|root| root.str_attr(attr::PLAN_REVIEWED))
+        .and_then(|id| id.parse().ok()).map(NodeId).unwrap_or(omgui_core_api::DOCUMENT)
+}
+
 pub fn is_app_plan(dom: &Dom, decision: NodeId) -> bool {
     let Some(node) = dom.get(decision) else { return false };
     node.kind == ElementKind::Decision
@@ -345,12 +344,12 @@ pub fn plan_text(dom: &Dom, turn: NodeId) -> Option<&str> {
     dom.get(turn)?.children.iter().rev().find_map(|&id| message_text(dom.get(id)?))
 }
 
-fn done(dom: &Dom, turn: NodeId) -> bool {
-    dom.get(turn).is_some_and(|n| n.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))
+fn done_turn(turn: &Node) -> bool {
+    turn.kind == ElementKind::Turn && turn.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str())
 }
 
 fn ready_turn(dom: &Dom, turn: NodeId) -> bool {
-    done(dom, turn)
+    dom.get(turn).is_some_and(done_turn)
         && dom.root().is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
         && dom.children(turn).any(|message| message_text(message).is_some())
 }
@@ -358,7 +357,7 @@ fn ready_turn(dom: &Dom, turn: NodeId) -> bool {
 pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
     match &patch.op {
         Op::Set { name, .. } if name == attr::STATUS => {
-            return (dom.get(patch.node)?.kind == ElementKind::Turn && ready_turn(dom, patch.node)).then_some(patch.node);
+            return ready_turn(dom, patch.node).then_some(patch.node);
         }
         Op::Insert { kind: ElementKind::Message, .. } | Op::Append { .. } => {}
         Op::Set { name, .. } if matches!(name.as_str(), omgui_core_api::schema::TEXT | attr::ROLE | attr::KIND) => {}
@@ -367,7 +366,7 @@ pub fn ready_patch(dom: &Dom, patch: &Patch) -> Option<NodeId> {
     if dom.root()?.str_attr(attr::MODE) != Some(SessionMode::Plan.as_str()) { return None; }
     let message = dom.get(patch.node)?;
     let turn = dom.get(message.parent)?;
-    if turn.kind != ElementKind::Turn || turn.str_attr(attr::STATUS) != Some(TurnStatus::Done.as_str()) { return None; }
+    if !done_turn(turn) { return None; }
     if let Op::Append { text } = &patch.op
         && (text.trim().is_empty() || message.text.trim_start().len() > text.len())
     {

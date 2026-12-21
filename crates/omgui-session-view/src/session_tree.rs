@@ -103,18 +103,13 @@ pub fn project_session_tree(
         .iter()
         .map(|s| s.parent.as_deref().and_then(|p| by_id.get(p).copied()))
         .collect();
-    let mut parent = declared.clone();
-    for (i, edge) in parent.iter_mut().enumerate() {
-        if (0..=n).try_fold(i, |at, _| declared[at]).is_some() {
-            *edge = None;
-        }
-    }
     let mut children = vec![Vec::new(); n];
-    for (i, p) in parent.iter().enumerate() {
-        if let Some(p) = *p {
-            children[p].push(i);
-        }
-    }
+    let parent: Vec<_> = declared.iter().enumerate().map(|(i, &edge)| {
+        let p = edge?;
+        if (0..n).try_fold(p, |at, _| declared[at]).is_some() { return None; }
+        children[p].push(i);
+        Some(p)
+    }).collect();
     for list in &mut children {
         list.sort_by_key(|&c| (!sessions[c].delegated, sessions[c].forked_at.unwrap_or(0), &sessions[c].id));
     }

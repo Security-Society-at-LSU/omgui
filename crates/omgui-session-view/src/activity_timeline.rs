@@ -1,3 +1,4 @@
+use crate::session_activity::{attr_of, linked_call};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -222,29 +223,23 @@ impl Notice {
     }
 }
 
-fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
-    node_id(node.int_attr(attr::CALL)?).and_then(|id| dom.get(id)).filter(|call| call.kind == E::Call)
-}
-
-fn parent_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
-    let parent = dom.get(node.parent)?;
-    if parent.kind == E::Call { return Some(parent); }
-    linked_call(dom, node).filter(|call| match parent.kind {
-        E::Turn => call.parent == parent.id,
-        E::Session => dom.get(call.parent).is_some_and(|turn| turn.kind == E::Turn && turn.parent == parent.id),
-        _ => false,
-    })
-}
-
-fn nesting(dom: &Dom, node: &Node) -> (Option<String>, Vec<String>) {
+fn nesting(dom: &Dom, node: &Node, chat: &mut Option<NodeId>) -> (Option<String>, Vec<String>) {
     let mut ids = Vec::new();
     if node.kind == E::Turn { return (None, ids); }
     let mut record = node;
     while let Some(parent) = dom.get(record.parent) {
-        let next = match record.kind {
-            E::Job | E::Decision => parent_call(dom, record).unwrap_or(parent),
+        let next = match (record.kind, parent.kind) {
+            (E::Job | E::Decision, E::Turn | E::Session) => linked_call(dom, record).filter(|call| {
+                call.id.0 != 0 && match parent.kind {
+                    E::Turn => call.parent == parent.id,
+                    _ => dom.get(call.parent).is_some_and(|turn| turn.kind == E::Turn && turn.parent == parent.id),
+                }
+            }).unwrap_or(parent),
             _ => parent,
         };
+        if record.id == node.id && node.kind == E::Decision && next.kind == E::Call && direct(dom, next) {
+            *chat = Some(next.id);
+        }
         match next.kind {
             E::Session => break,
             E::Turn => {
@@ -275,11 +270,11 @@ impl<'a> Projection<'a> {
     }
 
     fn usage_group(&mut self, node: &Node) -> Option<String> {
-        let native = node.str_attr(attr::ID).filter(|id| !id.is_empty())?;
+        let native = attr_of(node, attr::ID)?;
         let group = self.groups.entry(node.parent).or_insert_with(|| {
             let mut ids = HashMap::new();
             for sibling in self.dom.children_of_kind(node.parent, E::Message).filter(|n| assistant(n)) {
-                if let Some(native) = sibling.str_attr(attr::ID).filter(|id| !id.is_empty()) {
+                if let Some(native) = attr_of(sibling, attr::ID) {
                     ids.entry(native).and_modify(|first: &mut NodeId| *first = (*first).min(sibling.id)).or_insert(sibling.id);
                 }
             }
@@ -290,8 +285,7 @@ impl<'a> Projection<'a> {
 
     fn mirrors_shell(&mut self, node: &Node) -> bool {
         if node.str_attr(attr::KIND) != Some(JobKind::Shell.as_str()) { return false; }
-        if node.attr(attr::CALL).is_some() { return linked_call(self.dom, node).is_some(); }
-        if self.dom.get(node.parent).is_some_and(|parent| parent.kind == E::Call) { return true; }
+        if node.attr(attr::CALL).is_some() { return linked_call(self.dom, node).is_some_and(|call| call.id.0 != 0); }
         let Some(native) = node.str_attr(attr::ID).filter(|_| self.harness == "omp") else { return false; };
         self.legacy_shells.entry(node.parent).or_insert_with(|| {
             self.dom.children_of_kind(node.parent, E::Call).filter_map(|call| call.str_attr(attr::CALL_ID)).collect()
@@ -300,7 +294,7 @@ impl<'a> Projection<'a> {
 
     fn row(&mut self, node: &'a Node) -> Option<ActivityRow> {
         let dom = self.dom;
-        let (kind, label, detail, chat) = match node.kind {
+        let (kind, label, detail, mut chat) = match node.kind {
             E::Turn => (RowKind::Turn, "Turn", None, dom.children_of_kind(node.id, E::Message).find(|n| n.is_user_message()).map(|n| n.id)),
             E::Message if assistant(node) && direct(dom, node) => {
                 let label = if node.is_thinking() { "Model reasoning" } else { "Model response" };
@@ -325,7 +319,7 @@ impl<'a> Projection<'a> {
                     Some("form") => "Form decision",
                     _ => "Decision",
                 };
-                (RowKind::Decision, label, node.str_attr(attr::TITLE).and_then(metadata), parent_call(dom, node).filter(|call| direct(dom, call)).map(|call| call.id))
+                (RowKind::Decision, label, node.str_attr(attr::TITLE).and_then(metadata), None)
             }
             E::Ext => {
                 let notice = Notice::of(node)?;
@@ -339,7 +333,7 @@ impl<'a> Projection<'a> {
                 (!node.text.trim_start().is_empty()).then_some(node.id)),
             _ => return None,
         };
-        let (turn, ancestors) = nesting(dom, node);
+        let (turn, ancestors) = nesting(dom, node, &mut chat);
         let started = match kind {
             RowKind::Decision | RowKind::Compaction | RowKind::Error => created(node),
             _ => number(node, attr::STARTED),
@@ -449,22 +443,20 @@ pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUp
             _ => continue,
         }
         let may_disappear = !matches!(change, Change::Insert(_) | Change::Text(_)) && matches!(node.kind, E::Message | E::Ext);
-        changed.entry(id).and_modify(|gone| *gone |= may_disappear).or_insert(may_disappear);
-        if node.kind == E::Message {
-            if matches!(change, Change::Identity(_)) {
+        *changed.entry(id).or_default() |= may_disappear;
+        let identity = matches!(change, Change::Identity(_));
+        let inserted = matches!(change, Change::Insert(_));
+        if node.kind == E::Message && (identity || inserted && node.is_user_message()) {
+            if identity {
                 for sibling in dom.children_of_kind(node.parent, E::Message).filter(|n| assistant(n)) {
                     changed.entry(sibling.id).or_default();
                 }
-                if dom.get(node.parent).is_some_and(|parent| parent.kind == E::Turn) {
-                    changed.entry(node.parent).or_default();
-                }
-            } else if matches!(change, Change::Insert(_)) && node.is_user_message()
-                && dom.get(node.parent).is_some_and(|parent| parent.kind == E::Turn)
-            {
+            }
+            if dom.get(node.parent).is_some_and(|parent| parent.kind == E::Turn) {
                 changed.entry(node.parent).or_default();
             }
         }
-        if projection.harness == "omp" && node.kind == E::Call && matches!(change, Change::Insert(_) | Change::Identity(_)) {
+        if projection.harness == "omp" && node.kind == E::Call && (inserted || identity) {
             for job in dom.children_of_kind(node.parent, E::Job)
                 .filter(|job| job.str_attr(attr::KIND) == Some(JobKind::Shell.as_str()) && job.attr(attr::CALL).is_none() && job.attr(attr::ID).is_some())
             {
@@ -472,7 +464,7 @@ pub fn delta(dom: &Dom, changes: impl IntoIterator<Item = Change>) -> TimelineUp
             }
         }
         if matches!(node.kind, E::Job | E::Decision) && matches!(change, Change::Link(_))
-            || node.kind == E::Message && matches!(change, Change::Identity(_))
+            || node.kind == E::Message && identity
         {
             for notice in dom.descendants(id).skip(1).filter(|n| n.kind == E::Ext && Notice::of(n).is_some()) {
                 changed.entry(notice.id).or_default();

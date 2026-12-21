@@ -3,7 +3,8 @@ use omgui_core_api::{CallStatus, Dom, ElementKind, JobKind, JobStatus, Node, att
 use omgui_core_api::NodeId;
 use omgui_core_api::schema::native_attr::OMP_FULL_OUTPUT;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
 
 const TITLE_CHARS: usize = 240;
 const PREVIEW_CHARS: usize = 200;
@@ -221,33 +222,30 @@ pub fn job_detached(job: &Node) -> bool {
     job.bool_attr(attr::DELEGATION_DETACHED) == Some(true)
 }
 
-pub fn running_job(job: &Node) -> bool {
-    job.kind == ElementKind::Job && job.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str())
-}
-
-pub fn allows_cancel(job: &Node) -> bool {
-    job.bool_attr(attr::CANCELLABLE) != Some(false)
-}
-
 pub fn can_stop_job(job: &Node) -> bool {
-    running_job(job) && allows_cancel(job)
+    job.kind == ElementKind::Job && job.str_attr(attr::STATUS) == Some(JobStatus::Running.as_str())
+        && job.bool_attr(attr::CANCELLABLE) != Some(false)
 }
 
-pub fn jobs(dom: &Dom, kind: JobKind) -> impl Iterator<Item = &Node> {
-    dom.iter().filter(move |n| job_kind(n) == Some(kind))
+fn newest_first(jobs: &mut [&Node]) {
+    jobs.reverse();
+    jobs.sort_by_key(|n| std::cmp::Reverse(n.int_attr(attr::STARTED).unwrap_or(i64::MAX)));
 }
 
 pub fn recent_jobs(dom: &Dom, kind: JobKind) -> Vec<&Node> {
-    let mut v: Vec<_> = jobs(dom, kind).collect();
-    v.reverse();
-    v.sort_by_key(|n| std::cmp::Reverse(n.int_attr(attr::STARTED).unwrap_or(i64::MAX)));
-    v
+    let mut jobs: Vec<_> = dom.iter().filter(|n| job_kind(n) == Some(kind)).collect();
+    newest_first(&mut jobs);
+    jobs
 }
 
 pub fn latest_subagent_jobs(dom: &Dom) -> Vec<&Node> {
+    latest_runs(&recent_jobs(dom, JobKind::Subagent))
+}
+
+fn latest_runs<'a>(jobs: &[&'a Node]) -> Vec<&'a Node> {
     let mut positions = HashMap::new();
     let mut latest: Vec<&Node> = Vec::new();
-    for job in recent_jobs(dom, JobKind::Subagent) {
+    for &job in jobs {
         let index = attr_of(job, attr::ID).map_or(latest.len(), |id| *positions.entry(id).or_insert(latest.len()));
         if index == latest.len() {
             latest.push(job);
@@ -256,41 +254,6 @@ pub fn latest_subagent_jobs(dom: &Dom) -> Vec<&Node> {
         }
     }
     latest
-}
-
-pub fn is_wait_blocked(dom: &Dom) -> bool {
-    dom.iter().any(|n| {
-        n.kind == ElementKind::Call
-            && n.str_attr(attr::TOOL) == Some("wait")
-            && matches!(
-                n.str_attr(attr::STATUS).and_then(CallStatus::parse),
-                Some(CallStatus::Pending | CallStatus::Running)
-            )
-    })
-}
-
-pub fn resolve_agent_presence(
-    job: &Node,
-    parent_live: bool,
-    child_state: impl FnOnce(&str) -> ChildSessionState,
-) -> AgentPresence {
-    let running = !job_detached(job) && job_status(job) == JobStatus::Running;
-    if job.attr(attr::DELEGATED_ACCESS).is_none() {
-        return if running && parent_live {
-            AgentPresence::Live
-        } else {
-            AgentPresence::Asleep
-        };
-    }
-    let Some(id) = attr_of(job, attr::SESSION) else {
-        return AgentPresence::Asleep;
-    };
-    match child_state(id) {
-        ChildSessionState::Busy => AgentPresence::Live,
-        ChildSessionState::Idle => AgentPresence::Idle,
-        ChildSessionState::Starting if running => AgentPresence::Live,
-        _ => AgentPresence::Asleep,
-    }
 }
 
 pub fn clip_text(s: &str, max: usize) -> Option<String> {
@@ -373,32 +336,14 @@ pub fn agent_activity_text(job: &Node, details: Option<&RunDetails>) -> Option<S
     }
 }
 
-pub fn parent_call_tool<'a>(dom: &'a Dom, job: &Node) -> Option<&'a str> {
-    attr_of(linked_call(dom, job)?, attr::TOOL)
-}
-
 pub fn linked_call<'a>(dom: &'a Dom, node: &Node) -> Option<&'a Node> {
     let id = NodeId(node.int_attr(attr::CALL)?.try_into().ok()?);
     dom.get(id).filter(|call| call.kind == ElementKind::Call)
 }
 
-pub fn parent_agent_label<'a>(dom: &'a Dom, job: &Node, has_details: bool) -> Option<&'a str> {
-    if !has_details && dom.root().and_then(|n| n.str_attr(attr::HARNESS)) != Some("omp") {
-        return None;
-    }
-    let (parent, _) = attr_of(job, attr::ID)?.rsplit_once('.')?;
-    dom.iter()
-        .filter(|n| {
-            n.id < job.id
-                && job_kind(n) == Some(JobKind::Subagent)
-                && attr_of(n, attr::ID) == Some(parent)
-        })
-        .max_by_key(|n| n.id)
-        .map(job_label)
-}
-
 #[derive(Default)]
 struct SectionBuilder {
+    sections: Vec<AgentDetailSection>,
     fields: Vec<AgentDetailField>,
 }
 
@@ -407,14 +352,12 @@ impl SectionBuilder {
         self.value(label, value.filter(|s| !s.trim().is_empty()));
     }
 
+    fn push(&mut self, label: &str, value: String, timestamp_ms: Option<i64>) {
+        self.fields.push(AgentDetailField { label: label.to_owned(), value, timestamp_ms });
+    }
+
     fn value(&mut self, label: &str, value: Option<impl std::fmt::Display>) {
-        if let Some(value) = value {
-            self.fields.push(AgentDetailField {
-                label: label.to_owned(),
-                value: value.to_string(),
-                timestamp_ms: None,
-            });
-        }
+        if let Some(value) = value { self.push(label, value.to_string(), None); }
     }
 
     fn flag(&mut self, label: &str, value: Option<bool>) {
@@ -423,24 +366,19 @@ impl SectionBuilder {
 
     fn time(&mut self, label: &str, value: Option<i64>) {
         if let Some(ms) = value {
-            self.fields.push(AgentDetailField {
-                label: label.to_owned(),
-                value: format!("{ms} ms since epoch"),
-                timestamp_ms: (ms > 0).then_some(ms),
-            });
+            self.push(label, format!("{ms} ms since epoch"), (ms > 0).then_some(ms));
         }
     }
 
     fn retry(&mut self, label: &str, retry: Option<&RunRetry>) {
         let Some(retry) = retry else { return };
-        self.value(
-            label,
-            retry.attempt.map(|n| match retry.max_attempts {
+        if let Some(n) = retry.attempt {
+            let value = match retry.max_attempts {
                 Some(max) => format!("attempt {n} of {max}"),
                 None => format!("attempt {n}"),
-            }),
-        );
-        if retry.attempt.is_none() {
+            };
+            self.push(label, value, None);
+        } else {
             self.value("Maximum attempts", retry.max_attempts);
         }
         self.value("Retry delay", retry.delay_ms.map(format_duration));
@@ -467,149 +405,155 @@ impl SectionBuilder {
         self.value("Lines removed", tool.removed);
     }
 
-    fn finish(self, title: &str) -> Option<AgentDetailSection> {
-        (!self.fields.is_empty()).then(|| AgentDetailSection {
-            title: title.to_owned(),
-            fields: self.fields,
-        })
+    fn finish(&mut self, title: &str) {
+        if !self.fields.is_empty() {
+            self.sections.push(AgentDetailSection { title: title.to_owned(), fields: std::mem::take(&mut self.fields) });
+        }
     }
 }
 
-pub fn project_agent_details(
-    dom: &Dom,
+fn project_run(
+    item: &mut AgentItem,
     job: &Node,
     details: Option<&RunDetails>,
-    running: bool,
+    usage: Option<&Node>,
+    parent_tool: Option<&str>,
+    parent_agent: Option<&str>,
     now_ms: i64,
-) -> Option<AgentDetailsView> {
-    let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
-    let mut sections = Vec::new();
-    let mut identity = SectionBuilder::default();
-    identity.field("Run ID", attr_of(job, attr::ID));
-    identity.field("Agent type", attr_of(job, attr::AGENT));
-    identity.field("Parent tool call", parent_call_tool(dom, job));
-    identity.field("Parent agent", parent_agent_label(dom, job, details.is_some()));
-    identity.flag(
-        "Transcript available",
-        details
-            .and_then(|d| d.transcript_available)
-            .or_else(|| transcript_ref(job).map(|_| true)),
-    );
+) {
+    let running = item.running;
+    let mut section = SectionBuilder::default();
+    section.field("Run ID", item.id.as_deref());
+    section.field("Agent type", attr_of(job, attr::AGENT));
+    section.field("Parent tool call", parent_tool);
+    section.field("Parent agent", parent_agent);
+    section.flag("Transcript available", details.and_then(|d| d.transcript_available).or(item.has_transcript.then_some(true)));
     if let Some(d) = details {
-        identity.field("Definition source", d.source.as_deref());
-        identity.field("Description", d.description.as_deref());
-        identity.field("Task", d.task.as_deref());
+        section.field("Definition source", d.source.as_deref());
+        section.field("Description", d.description.as_deref());
+        section.field("Task", d.task.as_deref());
         if d.assignment.as_deref().map(str::trim) != d.task.as_deref().map(str::trim) {
-            identity.field("Assignment", d.assignment.as_deref());
+            section.field("Assignment", d.assignment.as_deref());
         }
-        identity.value("Batch position", d.index.map(|i| i.saturating_add(1)));
-        identity.flag("Spawned in background", d.background);
+        section.value("Batch position", d.index.map(|i| i.saturating_add(1)));
+        section.flag("Spawned in background", d.background);
     }
-    sections.extend(identity.finish("Assignment"));
+    section.finish("Assignment");
 
-    let mut state = SectionBuilder::default();
     if running {
-        let activity = details.and_then(|d| d.activity.as_ref());
-        state.field(
-            "Activity",
-            activity.map(activity_label).or_else(|| {
-                (job.bool_attr(attr::WAITING_FOR_INPUT) == Some(true)).then_some("Waiting for input")
-            }),
-        );
+        let activity = details.and_then(|d| d.activity.as_ref()).map(activity_label);
+        section.field("Activity", activity.or(item.waiting_for_input.then_some("Waiting for input")));
     }
     if let Some(d) = details {
-        state.time("Last update", d.last_update_ms);
-        state.field(if running { "Stage" } else { "Last reported stage" }, d.stage.as_deref());
-        state.field("Last intent", d.last_intent.as_deref());
-        state.value(
+        section.time("Last update", d.last_update_ms);
+        section.field(if running { "Stage" } else { "Last reported stage" }, d.stage.as_deref());
+        section.field("Last intent", d.last_intent.as_deref());
+        section.value(
             "Agent-reported completion estimate",
             d.completion_percent.map(|p| format!("{p}%")),
         );
         if running {
-            state.retry("Retry", d.retry.as_ref());
+            section.retry("Retry", d.retry.as_ref());
         }
-        state.retry("Retry failure", d.retry_failure.as_ref());
+        section.retry("Retry failure", d.retry_failure.as_ref());
     }
-    sections.extend(state.finish("State and activity"));
+    section.finish("State and activity");
 
-    let job_model = attr_of(job, attr::MODEL).or_else(|| usage.and_then(|u| attr_of(u, attr::MODEL)));
-    let mut model = SectionBuilder::default();
-    model.field("Model", job_model);
+    let usage_model = usage.and_then(|u| attr_of(u, attr::MODEL));
+    let job_model = attr_of(job, attr::MODEL).or(usage_model);
+    let total_tokens = usage.and_then(|u| u.int_attr(attr::TOTAL_TOKENS));
+    let cost = usage.and_then(|u| u.attr(attr::COST)).and_then(|c| c.as_float());
+    let cost_label = cost.map(format_cost);
+    let context_tokens = job.int_attr(attr::CONTEXT_TOKENS);
+    let context_window = job.int_attr(attr::CONTEXT_WINDOW);
+    section.field("Model", job_model);
     if let Some(d) = details {
-        model.field("Thinking level", d.thinking_level.as_deref());
-        model.field("Model role", d.model_role.as_deref());
-        model.value(
+        section.field("Thinking level", d.thinking_level.as_deref());
+        section.field("Model role", d.model_role.as_deref());
+        section.value(
             "Model override",
             (!d.model_override.is_empty()).then(|| d.model_override.join(", ")),
         );
-        model.flag("Fallback model", d.model_fallback);
-        model.field("Routing note", d.model_route.as_deref());
-        model.flag("Advisor attached", d.advisor);
-        model.value("Requests", d.requests);
-        model.value("Tool calls", d.tool_count);
+        section.flag("Fallback model", d.model_fallback);
+        section.field("Routing note", d.model_route.as_deref());
+        section.flag("Advisor attached", d.advisor);
+        section.value("Requests", d.requests);
+        section.value("Tool calls", d.tool_count);
     }
     if let Some(u) = usage {
+        section.value("Total tokens", total_tokens);
         for (title, key) in [
-            ("Total tokens", attr::TOTAL_TOKENS),
             ("Input tokens", attr::INPUT_TOKENS),
             ("Output tokens", attr::OUTPUT_TOKENS),
             ("Cache read tokens", attr::CACHE_READ_TOKENS),
             ("Cache write tokens", attr::CACHE_WRITE_TOKENS),
         ] {
-            model.value(title, u.int_attr(key));
+            section.value(title, u.int_attr(key));
         }
-        model.value("Runtime", u.int_attr(attr::DURATION_MS).map(format_duration));
-        model.value("Cost", u.attr(attr::COST).and_then(|c| c.as_float()).map(format_cost));
-        if job.str_attr(attr::MODEL).is_some_and(|m| !m.is_empty()) && attr_of(u, attr::MODEL) != job_model {
-            model.field("Usage model", attr_of(u, attr::MODEL));
-        }
+        section.value("Runtime", u.int_attr(attr::DURATION_MS).map(format_duration));
+        section.field("Cost", cost_label.as_deref());
+        if usage_model != job_model { section.field("Usage model", usage_model); }
     }
-    model.value("Occupied context tokens", job.int_attr(attr::CONTEXT_TOKENS));
-    model.value("Context window tokens", job.int_attr(attr::CONTEXT_WINDOW));
-    sections.extend(model.finish("Model and usage"));
+    section.value("Occupied context tokens", context_tokens);
+    section.value("Context window tokens", context_window);
+    section.finish("Model and usage");
 
-    let mut recent = SectionBuilder::default();
     if running {
         if let Some(tool) = details.and_then(|d| d.current_tool.as_ref()) {
-            recent.tool("Current tool", tool, Some(now_ms));
+            section.tool("Current tool", tool, Some(now_ms));
         } else {
-            recent.field("Current tool", attr_of(job, attr::CURRENT_TOOL));
+            section.field("Current tool", attr_of(job, attr::CURRENT_TOOL));
         }
     }
     if let Some(d) = details {
         for tool in &d.recent_tools {
-            recent.tool("Recent tool", tool, None);
+            section.tool("Recent tool", tool, None);
         }
         for output in &d.recent_output {
-            recent.field("Recent output preview", Some(output.as_str()));
+            section.field("Recent output preview", Some(output.as_str()));
         }
     }
-    sections.extend(recent.finish("Recent activity"));
+    section.finish("Recent activity");
 
-    let mut result = SectionBuilder::default();
-    result.value("Exit code", job.int_attr(attr::EXIT_CODE));
+    let exit_code = job.int_attr(attr::EXIT_CODE);
+    section.value("Exit code", exit_code);
     let outcome = details.and_then(|d| d.result.as_ref());
     if let Some(r) = outcome {
-        result.field("Outcome", outcome_label(r, job.int_attr(attr::EXIT_CODE)).as_deref());
-        result.field("Error", r.error.as_deref());
-        result.flag("Aborted", r.aborted);
-        result.field("Abort reason", r.abort_reason.as_deref());
-        result.field("Output preview", r.output.as_deref());
+        section.field("Outcome", outcome_label(r, exit_code).as_deref());
+        section.field("Error", r.error.as_deref());
+        section.flag("Aborted", r.aborted);
+        section.field("Abort reason", r.abort_reason.as_deref());
+        section.field("Output preview", r.output.as_deref());
         if r.stderr != r.output {
-            result.field("Stderr preview", r.stderr.as_deref());
+            section.field("Stderr preview", r.stderr.as_deref());
         }
-        result.field("Structured result validation", r.structured_status.as_deref());
-        result.flag("Isolated", r.isolated);
-        result.flag("Branch available", r.branch_available);
-        result.flag("Patch available", r.patch_available);
+        section.field("Structured result validation", r.structured_status.as_deref());
+        section.flag("Isolated", r.isolated);
+        section.flag("Branch available", r.branch_available);
+        section.flag("Patch available", r.patch_available);
     }
-    result.flag(
+    section.flag(
         "Output truncated",
         outcome.and_then(|r| r.truncated).or_else(|| job.bool_attr(attr::TRUNCATED)),
     );
-    sections.extend(result.finish("Result"));
+    section.finish("Result");
 
-    (!sections.is_empty()).then_some(AgentDetailsView { sections })
+    let sections = section.sections;
+    item.details = (!sections.is_empty()).then_some(AgentDetailsView { sections });
+    let activity = (running && !item.waiting_for_input)
+        .then(|| agent_activity_text(job, details))
+        .flatten()
+        .map(|hint| clip_text(&hint, PREVIEW_CHARS).unwrap_or(hint));
+    if job_model.is_some() || total_tokens.is_some() || context_tokens.zip(context_window).is_some() || cost.is_some() || activity.is_some() {
+        let context_percent = context_tokens.zip(context_window).and_then(|(used, window)| {
+            (window > 0).then(|| (i128::from(used) * 100 / i128::from(window)) as i64)
+        });
+        item.summary = Some(AgentSummary {
+            model: job_model.map(str::to_owned),
+            model_short: job_model.map(|full| full.rsplit_once('/').map_or(full, |(_, id)| id).to_owned()),
+            total_tokens, context_tokens, context_window, context_percent, cost, cost_label, activity,
+        });
+    }
 }
 
 fn status_presentation(job: &Node, running: bool, pending: bool) -> (&'static str, ActivityTone) {
@@ -620,52 +564,6 @@ fn status_presentation(job: &Node, running: bool, pending: bool) -> (&'static st
         JobStatus::Error => ("Failed", ActivityTone::Danger),
         JobStatus::Done => ("Done", ActivityTone::Ok),
     }
-}
-
-fn project_agent_summary(
-    job: &Node,
-    usage: Option<&Node>,
-    details: Option<&RunDetails>,
-    running: bool,
-    waiting_for_input: bool,
-) -> Option<AgentSummary> {
-    let model = attr_of(job, attr::MODEL)
-        .or_else(|| usage.and_then(|u| attr_of(u, attr::MODEL)))
-        .map(str::to_owned);
-    let model_short = model
-        .as_deref()
-        .map(|full| full.rsplit_once('/').map_or(full, |(_, id)| id).to_owned());
-    let total_tokens = usage.and_then(|u| u.int_attr(attr::TOTAL_TOKENS));
-    let context_tokens = job.int_attr(attr::CONTEXT_TOKENS);
-    let context_window = job.int_attr(attr::CONTEXT_WINDOW);
-    let context_percent = context_tokens.zip(context_window).and_then(|(used, window)| {
-        (window > 0).then(|| (i128::from(used) * 100 / i128::from(window)) as i64)
-    });
-    let cost = usage.and_then(|u| u.attr(attr::COST)).and_then(|c| c.as_float());
-    let cost_label = cost.map(format_cost);
-    let activity = (running && !waiting_for_input)
-        .then(|| agent_activity_text(job, details))
-        .flatten()
-        .map(|hint| clip_text(&hint, PREVIEW_CHARS).unwrap_or(hint));
-    if model.is_none()
-        && total_tokens.is_none()
-        && context_tokens.zip(context_window).is_none()
-        && cost.is_none()
-        && activity.is_none()
-    {
-        return None;
-    }
-    Some(AgentSummary {
-        model,
-        model_short,
-        total_tokens,
-        context_tokens,
-        context_window,
-        context_percent,
-        cost,
-        cost_label,
-        activity,
-    })
 }
 
 fn titles(raw: &str) -> (String, Option<String>) {
@@ -688,36 +586,55 @@ pub fn project_session_activity(
     now_ms: i64,
     child_state: impl Fn(&str) -> (ChildSessionState, bool),
 ) -> SessionActivitySnapshot {
-    let wait_blocked = is_wait_blocked(dom);
-    let mut ordered: Vec<_> = latest_subagent_jobs(dom).into_iter().map(|job| {
-        let mut open_local = false;
-        let presence = resolve_agent_presence(job, parent_live, |child_id| {
-            let (state, open) = child_state(child_id);
-            open_local = open;
-            state
-        });
+    let (mut subagents, mut shells) = (Vec::new(), Vec::new());
+    let mut wait_blocked = false;
+    for node in dom.iter() {
+        match job_kind(node) {
+            Some(JobKind::Subagent) => subagents.push(node),
+            Some(JobKind::Shell) => shells.push(node),
+            _ if node.kind == ElementKind::Call && node.str_attr(attr::TOOL) == Some("wait")
+                && matches!(node.str_attr(attr::STATUS).and_then(CallStatus::parse), Some(CallStatus::Pending | CallStatus::Running)) =>
+                wait_blocked = true,
+            _ => {}
+        }
+    }
+    newest_first(&mut subagents);
+    newest_first(&mut shells);
+    let by_id = OnceCell::new();
+    let mut ordered: Vec<_> = latest_runs(&subagents).into_iter().map(|job| {
+        let detached = job_detached(job);
+        let active = !detached && job_status(job) == JobStatus::Running;
+        let delegated = job.attr(attr::DELEGATED_ACCESS).is_some();
+        let child_id = attr_of(job, attr::SESSION).filter(|_| delegated);
+        let (state, local) = child_id.map(&child_state).unwrap_or((ChildSessionState::Asleep, false));
+        let presence = match state {
+            ChildSessionState::Busy => AgentPresence::Live,
+            ChildSessionState::Idle => AgentPresence::Idle,
+            ChildSessionState::Starting if active => AgentPresence::Live,
+            _ if !delegated && active && parent_live => AgentPresence::Live,
+            _ => AgentPresence::Asleep,
+        };
         let waiting = presence == AgentPresence::Live && job.bool_attr(attr::WAITING_FOR_INPUT) == Some(true);
-        (job, presence, waiting, open_local)
+        ((presence, waiting), job, child_id, local, detached)
     }).collect();
-    ordered.sort_by_key(|&(_, presence, waiting, _)| (presence, waiting));
-    let agents = ordered.into_iter().map(|(job, presence, waiting_for_input, open_local)| {
+    ordered.sort_by_key(|&(key, ..)| key);
+    let omp = dom.root().and_then(|n| n.str_attr(attr::HARNESS)) == Some("omp");
+    let agents = ordered.into_iter().map(|((presence, waiting_for_input), job, child_id, open_local, detached)| {
         let running = presence == AgentPresence::Live;
         let details_data = RunDetails::from_job(job);
         let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
-        let detached = job_detached(job);
         let pending = running && details_data.as_ref().and_then(|d| d.pending) == Some(true);
         let (status_label, tone) = status_presentation(job, running, pending);
         let (title, full_title) = titles(agent_title(job, details_data.as_ref()));
         let elapsed_ms = usage.filter(|_| !running).and_then(|u| u.int_attr(attr::DURATION_MS))
             .or_else(|| elapsed(job, running, now_ms));
         let id = attr_of(job, attr::ID).map(str::to_owned);
-        let child_session_id = job.attr(attr::DELEGATED_ACCESS).and_then(|_| attr_of(job, attr::SESSION)).map(str::to_owned);
-        AgentItem {
+        let mut item = AgentItem {
             node_id: job.id.0,
             can_open: id.is_some(),
             id,
-            can_open_session: child_session_id.is_some(),
-            child_session_id,
+            can_open_session: child_id.is_some(),
+            child_session_id: child_id.map(str::to_owned),
             harness: attr_of(job, attr::HARNESS).map(str::to_owned),
             presence,
             title,
@@ -737,13 +654,21 @@ pub fn project_session_activity(
             has_transcript: transcript_ref(job).is_some(),
             can_detach: open_local && !detached,
             can_stop: !detached && can_stop_job(job),
-            summary: project_agent_summary(job, usage, details_data.as_ref(), running, waiting_for_input),
-            details: project_agent_details(dom, job, details_data.as_ref(), running, now_ms),
-        }
+            summary: None,
+            details: None,
+        };
+        let tool = linked_call(dom, job).and_then(|call| attr_of(call, attr::TOOL));
+        let parent = attr_of(job, attr::ID).filter(|_| omp || details_data.is_some()).and_then(|id| {
+            let (parent, _) = id.rsplit_once('.')?;
+            let runs = by_id.get_or_init(|| subagents.iter()
+                .filter_map(|&n| Some(((attr_of(n, attr::ID)?, n.id), n))).collect::<BTreeMap<_, _>>());
+            runs.range((parent, NodeId(0))..(parent, job.id)).next_back().map(|(_, &n)| job_label(n))
+        });
+        project_run(&mut item, job, details_data.as_ref(), usage, tool, parent, now_ms);
+        item
     }).collect();
 
-    let jobs = recent_jobs(dom, JobKind::Shell)
-        .into_iter()
+    let jobs = shells.into_iter()
         .map(|job| {
             let detached = job_detached(job);
             let running = !detached && job_status(job) == JobStatus::Running;

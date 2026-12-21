@@ -149,6 +149,24 @@ async fn sessions_persist_fork_import_and_export() {
 }
 
 #[test]
+fn child_activity_uses_the_parent_run_that_preceded_it() {
+    use omgui_session_view::session_activity::project_session_activity;
+    use omgui_core::DomEdit;
+
+    let mut dom = Dom::new();
+    let attrs = [(attr::ID, "s".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "me".into()), (attr::CREATED, Value::Int(1))];
+    let root = dom.commit(Draft::insert(omgui_core_api::DOCUMENT, K::Session, attrs, ""), 1).unwrap().node;
+    for (id, title) in [("a", "first"), ("a", "middle"), ("a.b", "child"), ("a", "last")] {
+        dom.commit(Draft::insert(root, K::Job, [(attr::KIND, "subagent"), (attr::ID, id), (attr::TITLE, title)], ""), 1).unwrap();
+    }
+    let snapshot = project_session_activity("s", &dom, true, 2, |_| panic!("no delegated access"));
+    let [latest, child] = snapshot.agents.as_slice() else { panic!("expected two runs") };
+    assert_eq!(latest.title, "last");
+    let field = child.details.as_ref().unwrap().sections.iter().flat_map(|s| &s.fields).find(|f| f.label == "Parent agent").unwrap();
+    assert_eq!(field.value, "middle");
+}
+
+#[test]
 fn deferred_close_keeps_the_journal_writable_and_never_closes_a_reopened_writer() {
     let dir = tempfile::tempdir().unwrap();
     let library = Arc::new(library(dir.path()));

@@ -6,6 +6,7 @@ use omgui_core_api::{DecisionKind as K, answer};
 use serde::{Deserialize, de::value::{Error, StrDeserializer}};
 
 use form::Form;
+use omgui_session_view::session_activity::linked_call;
 
 pub const TIMEOUT_BY: &str = "timeout";
 
@@ -25,8 +26,7 @@ impl Decision {
         }
         let strings = |name: &str| -> Vec<String> { node.attr(name).map(|v| v.str_items().map(str::to_owned).collect()).unwrap_or_default() };
         let attr_text = |name: &str| node.str_attr(name).map(str::to_owned);
-        let named = node.int_attr(attr::CALL).and_then(|id| dom.get(NodeId(u64::try_from(id).ok()?))).filter(|n| n.kind == ElementKind::Call);
-        let call = named.or_else(|| dom.ancestors(node.id).find(|n| n.kind == ElementKind::Call));
+        let call = linked_call(dom, node).or_else(|| dom.ancestors(node.id).find(|n| n.kind == ElementKind::Call));
         let kind = K::deserialize(StrDeserializer::<Error>::new(node.str_attr(attr::KIND)?)).ok()?;
         let tool = call.and_then(|c| c.str_attr(attr::TOOL)).map(str::to_owned);
         let target = call.filter(|_| kind == K::Approval).zip(tool.as_deref()).and_then(|(call, tool)| file_target(dom, call, tool));
