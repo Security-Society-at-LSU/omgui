@@ -507,13 +507,8 @@ pub(super) fn release_held(app: &mut Runtime, root: &str) {
     let keys: Vec<_> = active_runs(app, root)
         .filter(|(_, run)| run.nodes.iter().any(|node| node.state == NodeState::Held))
         .map(|(key, _)| key.clone()).collect();
-    for key in keys { advance(app, &key, release_held_programs); }
+    for key in keys { advance(app, &key, Run::release_held_programs); }
     drive(app);
-}
-
-fn release_held_programs(run: &mut Run) -> Vec<Action> {
-    let paths: Vec<_> = run.nodes.iter().filter(|node| node.state == NodeState::Held).map(|node| node.path.clone()).collect();
-    paths.iter().flat_map(|path| run.release(path)).collect()
 }
 
 pub fn boot(app: &mut Runtime) {
@@ -537,7 +532,7 @@ pub fn boot(app: &mut Runtime) {
         for key in restored {
             advance(app, &key, |run| {
                 let mut actions = run.restarted();
-                if board.permissions.as_deref() == Some("full") { actions.extend(release_held_programs(run)); }
+                if board.permissions.as_deref() == Some("full") { actions.extend(run.release_held_programs()); }
                 actions
             });
         }
@@ -772,16 +767,18 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
     match app.call(HostCall::Spawn(spawn)) {
         Ok(result) => {
             let Some(session) = result["session"].as_str().map(str::to_owned) else { return refuse(app, key, path, "missing session"); };
-            if let Err(reason) = enroll(app, key, path, &session, &label) {
-                app.closing.push(session);
-                return refuse(app, key, path, reason);
-            }
-            let runs = &mut app.state.runs;
-            let run = &mut runs.active.get_mut(key).unwrap().run;
-            let (start, _) = run.pending_agent(path).unwrap();
-            runs.sessions.insert(session.clone(), Binding {
+            let start = match enroll(app, key, path, &session, &label) {
+                Ok(start) => start,
+                Err(reason) => {
+                    app.closing.push(session);
+                    return refuse(app, key, path, reason);
+                }
+            };
+            let binding = Binding {
                 key: key.clone(), path: path.into(), main: start.main.clone(), channel: start.channel.clone(), terminal: false,
-            });
+            };
+            app.state.runs.sessions.insert(session.clone(), binding);
+            let run = run_mut(app, key).unwrap();
             run.set_clock(now_ms());
             run.started(path, &session, settings.model, settings.effort);
             report_step(app, key);
@@ -828,15 +825,14 @@ fn start_args(app: &Runtime, key: &Key, start: &Start) -> Result<(Value, AgentSe
     Ok((args, AgentSettings { model, effort }))
 }
 
-fn enroll(app: &mut Runtime, key: &Key, path: &str, session: &str, label: &str) -> Result<(), &'static str> {
-    let result = (|| {
-        let (root, id) = key;
-        join_as(app, root, session, label)?;
+fn enroll<'a>(app: &'a mut Runtime<'_>, key: &Key, path: &str, session: &str, label: &str) -> Result<&'a Start, &'static str> {
+    let (root, id) = key;
+    join_as(app, root, session, label).and_then(|()| {
         app.services.boards.set_member_node(root, session, id, path).map_err(|e| e.to_string())?;
         let (start, _) = run(app, key).unwrap().pending_agent(path).unwrap();
-        enroll_channels(app, key, path, &start.main, start.channel.as_deref(), &[session.to_owned()])
-    })();
-    result.map_err(|error| {
+        enroll_channels(app, key, path, &start.main, start.channel.as_deref(), &[session.to_owned()])?;
+        Ok(start)
+    }).map_err(|error| {
         app.notify(error);
         "board_membership_unavailable"
     })

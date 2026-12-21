@@ -79,14 +79,10 @@ pub fn approve(app: &mut Runtime, key: &Key, path: &str, yes: bool, reviewed: Op
     let mut released = None;
     runner::advance(app, key, |run| {
         run.program_approved(path, USER);
-        released = run.release(path).pop();
+        released = run.release_program(path).map(|exec| exec.path.clone());
         Vec::new()
     });
-    match released {
-        Some(Action::Exec(exec)) => app.queue(key, exec.path, true),
-        None => {},
-        Some(_) => unreachable!("releasing a program only emits a program launch"),
-    }
+    if let Some(path) = released { app.queue(key, path, true); }
     runner::drive(app);
 }
 

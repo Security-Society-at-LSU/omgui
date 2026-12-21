@@ -1042,6 +1042,21 @@ fn program_timeout_uses_failed_even_if_stdout_looks_successful() {
 }
 
 #[test]
+fn releasing_held_programs_preserves_launch_order_and_skips_running_workers() {
+    let source = ["z", "active", "a"].map(|id| source::program(id, "['check-tool']", &["pass"])).concat();
+    let mut run = source_run(&source, &[], 3);
+    let started = run.start();
+    for path in ["a", "z"] {
+        let invocation = run.running_exec(path).unwrap().resolve(Path::new("/project"));
+        run.hold(path, &invocation);
+    }
+    run.set_clock(42);
+    assert_eq!(run.release_held_programs(), [started[0].clone(), started[2].clone()]);
+    assert_eq!(run.nodes.iter().map(|node| node.visits[0].started).collect::<Vec<_>>(), [42, 0, 42]);
+    assert!(run.release_held_programs().is_empty());
+}
+
+#[test]
 fn held_program_survives_restart_and_keeps_exact_command_on_release() {
     let (run, initial) = held_check();
     assert_eq!(run.nodes[0].state, NodeState::Held);

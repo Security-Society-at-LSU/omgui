@@ -39,9 +39,11 @@ pub(super) fn route(app: &Runtime, key: &Key, start: &Start, args: &Value) -> Re
 pub(super) fn launch(app: &mut Runtime, key: &Key, path: &str, mut args: Value, settings: AgentSettings) -> Attempt {
     let member = run(app, key).unwrap().member_id(path);
     let attempt_id = match app.unique() { Ok(id) => id, Err(e) => return refuse(app, key, path, &e) };
-    if let Err(reason) = enroll(app, key, path, &member, args["title"].as_str().expect("Jam starts have a label")) { return refuse(app, key, path, reason); }
+    let main = match enroll(app, key, path, &member, args["title"].as_str().expect("Jam starts have a label")) {
+        Ok(start) => start.main.clone(),
+        Err(reason) => return refuse(app, key, path, reason),
+    };
     let active = app.state.runs.active.get_mut(key).unwrap();
-    let main = active.run.pending_agent(path).unwrap().0.main.clone();
     active.run.set_clock(super::now_ms());
     if !active.run.native_intent(path, &key.0, &attempt_id) { return Attempt::Done; }
     let saved = app.services.save_run(&key.0, &active.run);

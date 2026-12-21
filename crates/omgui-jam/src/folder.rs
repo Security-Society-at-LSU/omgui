@@ -12,12 +12,15 @@ pub fn save_as(graph: &Graph, into: &Path, name: &str) -> Result<(), String> {
     save_source_as(&graph::to_toml(graph), &graph.path, into, name, |_| Ok(()))
 }
 
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    if valid_name(name) && !name.trim().is_empty() { return Ok(()); }
+    Err("Enter a valid jam config name without a path.".into())
+}
+
 pub fn save_source_as(
     text: &str, origin: &Path, into: &Path, name: &str, validate: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    if name.trim().is_empty() || !valid_name(name) {
-        return Err("Enter a valid jam config name without a path.".into());
-    }
+    check_name(name)?;
     let source = origin.parent().filter(|_| origin.extension().is_some_and(|ext| ext == JAM_EXT))
         .map(|dir| omgui_exec::paths::canonicalize(dir).map_err(|e| at(dir, e))).transpose()?;
     let into = if let Some(source) = &source {

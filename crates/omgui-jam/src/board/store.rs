@@ -227,7 +227,7 @@ impl Boards {
                 drafts.push(Draft::set(node.id, attr::MENTIONS, mentions));
             }
             drafts.push(Draft::set(node.id, attr::EDITED, now_ms()));
-            Ok(Change::batch(drafts, || Event::Edited { root: root.into(), post: field(post, attr::ID).to_owned(),
+            Ok(Change::batch(drafts, Event::Edited { root: root.into(), post: field(post, attr::ID).to_owned(),
                 reply: (node.kind == K::Reply).then(|| id.to_owned()) }))
         })
     }
@@ -302,9 +302,8 @@ impl Boards {
     pub fn set_channel_origin(&self, root: &str, name: &str, node: &str) -> Result<()> {
         self.change(root, |dom, board| {
             let channel = require_channel(dom, board, name)?;
-            if channel.str_attr(attr::ORIGIN) == Some(node) { return Ok(Change::unchanged(())); }
-            Ok(Change::one((), Draft::set(channel.id, attr::ORIGIN, node),
-                Event::Channel { root: root.into(), name: name.into(), by: USER.into(), added: Vec::new() }))
+            Ok(Change::fields(channel, [(attr::ORIGIN, Some(node))],
+                || Event::Channel { root: root.into(), name: name.into(), by: USER.into(), added: Vec::new() }))
         })
     }
 
@@ -315,7 +314,7 @@ impl Boards {
             let status = (!text.is_empty()).then_some(text);
             let Some(draft) = changed(node, attr::STATUS, status) else { return Ok(Change::unchanged(())) };
             Ok(Change::batch(vec![draft, Draft::set(node.id, attr::CREATED, now_ms())],
-                || Event::Status { root: root.into(), member: member.into() }))
+                Event::Status { root: root.into(), member: member.into() }))
         })
     }
 
@@ -411,8 +410,8 @@ impl Boards {
     pub fn set_permissions(&self, root: &str, mode: &str) -> Result<()> {
         validate_permissions(mode)?;
         self.change(root, |dom, board| {
-            if dom.get(board).expect("board root").str_attr(attr::PERMISSIONS) == Some(mode) { return Ok(Change::unchanged(())); }
-            Ok(Change::one((), Draft::set(board, attr::PERMISSIONS, mode), Event::Permissions { root: root.into() }))
+            Ok(Change::fields(dom.get(board).expect("board root"), [(attr::PERMISSIONS, Some(mode))],
+                || Event::Permissions { root: root.into() }))
         })
     }
 
@@ -420,10 +419,8 @@ impl Boards {
         crate::settings::validate_jam_overrides(settings)?;
         let json = if crate::settings::jam_overrides_empty(settings) { None } else { Some(serde_json::to_string(settings)?) };
         self.change(root, |dom, board| {
-            let Some(draft) = changed(dom.get(board).expect("board root"), attr::JAM_SETTINGS, json.as_deref()) else {
-                return Ok(Change::unchanged(()));
-            };
-            Ok(Change::one((), draft, Event::Settings { root: root.into() }))
+            Ok(Change::fields(dom.get(board).expect("board root"), [(attr::JAM_SETTINGS, json.as_deref())],
+                || Event::Settings { root: root.into() }))
         })
     }
 
@@ -467,15 +464,14 @@ impl<T> Change<T> {
 
 impl Change<()> {
     fn fields<const N: usize>(node: &Node, fields: [(&str, Option<&str>); N], event: impl FnOnce() -> Event) -> Self {
-        Self::batch(fields.into_iter().filter_map(|(name, value)| changed(node, name, value)).collect(), event)
+        let mut drafts = fields.into_iter().filter_map(|(name, value)| changed(node, name, value));
+        let Some(first) = drafts.next() else { return Self::unchanged(()) };
+        let Some(second) = drafts.next() else { return Self::one((), first, event()) };
+        Self::batch([first, second].into_iter().chain(drafts).collect(), event())
     }
 
-    fn batch(mut drafts: Vec<Draft>, event: impl FnOnce() -> Event) -> Self {
-        match drafts.len() {
-            0 => Self::unchanged(()),
-            1 => Self::one((), drafts.pop().unwrap(), event()),
-            _ => Self { value: (), write: Some((Drafts::Batch(drafts), event())) },
-        }
+    fn batch(drafts: Vec<Draft>, event: Event) -> Self {
+        Self { value: (), write: Some((Drafts::Batch(drafts), event)) }
     }
 }
 

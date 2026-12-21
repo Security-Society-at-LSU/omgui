@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, fs, io, path::{Path, PathBuf}};
 
-use crate::{folder, graph::{self, JAM_EXT}};
+use crate::{folder::{self, at, check_name}, graph::{self, JAM_EXT}};
 use serde::{Deserialize, Serialize};
 
 use super::Runtime;
@@ -66,11 +66,6 @@ pub(super) fn handle(app: &mut Runtime, root: &str, request: serde_json::Value) 
 
 fn changed() -> String { "The saved jam changed on disk. Reopen it before running.".into() }
 
-fn check_name(name: &str) -> Result<(), String> {
-    if graph::valid_name(name) && !name.trim().is_empty() { return Ok(()); }
-    Err("Enter a valid jam config name without a path.".into())
-}
-
 fn project_dir(cwd: &Path, relative: &Path) -> Result<PathBuf, String> {
     let root = omgui_exec::paths::canonicalize(cwd).map_err(|error| at(cwd, error))?;
     let dir = omgui_fs::confined(&root, relative).map_err(|error| at(relative, error))?;
@@ -129,9 +124,6 @@ fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 fn regular_file(path: &Path) -> io::Result<bool> {
     Ok(metadata(path)?.is_some_and(|meta| meta.is_file() && !is_link(&meta)))
 }
-
-
-fn at(path: &Path, error: io::Error) -> String { format!("{}: {error}", path.display()) }
 
 #[cfg(test)]
 mod tests;

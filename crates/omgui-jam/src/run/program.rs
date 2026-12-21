@@ -1,7 +1,7 @@
 use crate::platform::{interpreter, resolve_executable};
 use super::{Action, NodeState, Run, RunStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -246,16 +246,34 @@ impl Run {
     }
 
     pub fn release(&mut self, path: &str) -> Vec<Action> {
-        let Some(row) = self.held_program(path) else { return Vec::new() };
-        self.nodes[row].state = NodeState::Running;
+        self.release_program(path).cloned().map(Action::Exec).into_iter().collect()
+    }
+
+    pub(crate) fn release_program(&mut self, path: &str) -> Option<&Exec> {
+        self.release_row(self.program_row(path)?)
+    }
+
+    pub(crate) fn release_held_programs(&mut self) -> Vec<Action> {
+        let mut first = HashMap::new();
+        for (&row, program) in &self.programs {
+            if !program.faulted { first.entry(program.exec.path.as_str()).or_insert(row); }
+        }
+        let rows: Vec<_> = self.nodes.iter().filter(|node| node.state == NodeState::Held)
+            .filter_map(|node| first.remove(node.path.as_str())).collect();
+        rows.into_iter().filter_map(|row| self.release_row(row).cloned().map(Action::Exec)).collect()
+    }
+
+    fn release_row(&mut self, row: usize) -> Option<&Exec> {
+        let node = &mut self.nodes[row];
+        if node.state != NodeState::Held { return None; }
+        node.state = NodeState::Running;
         let program = self.programs.get_mut(&row).unwrap();
         if self.status == RunStatus::Paused {
             program.restart = true;
-            Vec::new()
-        } else {
-            self.nodes[row].current_visit().started = self.clock;
-            vec![Action::Exec(program.exec.clone())]
+            return None;
         }
+        node.current_visit().started = self.clock;
+        Some(&program.exec)
     }
 
     pub(super) fn program_row(&self, path: &str) -> Option<usize> {
