@@ -15,15 +15,15 @@ fn todo_attrs(state: TodoState) -> [(&'static str, V); 2] {
     [(attr::ORIGIN, "harness".into()), (attr::STATE, state.into())]
 }
 
-pub(super) fn root_todos(dom: &Dom, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    dom.children_of_kind(root, E::Todo)
-        .filter(|node| node.str_attr(attr::ORIGIN) == Some("harness")).map(|node| node.id)
+pub(super) fn harness_todo(node: &super::Node) -> bool {
+    node.str_attr(attr::ORIGIN) == Some("harness")
 }
 
 pub(crate) fn fork_todos(dom: &Dom, root: NodeId) -> impl Iterator<Item = Draft> + '_ {
     let snapshot = dom.descendants(root).filter(|node| node.kind == E::Result && node.attr(TODO_SNAPSHOT).is_some())
         .max_by_key(|node| node.id).and_then(|node| node.attr(TODO_SNAPSHOT)?.as_list()).unwrap_or_default();
-    root_todos(dom, root).map(Draft::remove).chain(snapshot.as_chunks::<2>().0.iter().filter_map(move |row| {
+    let removals = dom.children_of_kind(root, E::Todo).filter(|n| harness_todo(n)).map(|n| Draft::remove(n.id));
+    removals.chain(snapshot.as_chunks::<2>().0.iter().filter_map(move |row| {
         Some(Draft::insert(root, E::Todo, todo_attrs(TodoState::parse(row[1].as_str()?)?), row[0].as_str()?))
     }))
 }
@@ -46,11 +46,15 @@ pub(crate) enum TaskProjection {
 
 impl TaskProjection {
     pub(crate) fn from_call(tool: &str, input: &Value) -> Option<Self> {
+        Self::prepare(tool, || input.clone())
+    }
+
+    pub(super) fn prepare(tool: &str, input: impl FnOnce() -> Value) -> Option<Self> {
         match tool {
-            "TodoWrite" => Some(Self::ReplaceTodos(input.clone())),
+            "TodoWrite" => Some(Self::ReplaceTodos(input())),
             "TaskCreate" => Some(Self::Create),
             "TaskList" => Some(Self::List),
-            "TaskUpdate" => Some(Self::Update(input.clone())),
+            "TaskUpdate" => Some(Self::Update(input())),
             _ => None,
         }
     }
@@ -198,6 +202,7 @@ impl TaskLists {
                 None => return Ok(TaskOutcome::Unrecognized),
             }
         }
+        let valid_task = |id: &str, subject: &str| !id.is_empty() && !id.contains(char::is_whitespace) && !subject.trim().is_empty();
         match task {
             TaskProjection::ReplaceTodos(input) => {
                 let todos = if let Some(todos) = structured.get("newTodos") {
@@ -225,19 +230,13 @@ impl TaskLists {
                     let task = &structured["task"];
                     task["id"].as_str().zip(task["subject"].as_str())
                 };
-                let Some((id, subject)) = created.filter(|(id, subject)| {
-                    !id.is_empty() && !id.contains(char::is_whitespace) && !subject.trim().is_empty()
-                }) else {
-                    return Ok(TaskOutcome::Unrecognized);
-                };
+                let Some((id, subject)) = created.filter(|(id, subject)| valid_task(id, subject)) else { return Ok(TaskOutcome::Unrecognized) };
                 self.store_task(w, turn, id, subject, TodoState::Pending)?;
             }
             TaskProjection::List => {
                 let Some(tasks) = listed_tasks(structured, text) else { return Ok(TaskOutcome::Unrecognized) };
-                let listed: HashSet<_> = tasks.iter().map(|task| task.id).collect();
-                if listed.len() != tasks.len() || tasks.iter().any(|task| {
-                    task.id.is_empty() || task.id.contains(char::is_whitespace) || task.subject.trim().is_empty()
-                }) {
+                let mut listed = HashSet::with_capacity(tasks.len());
+                if tasks.iter().any(|task| !valid_task(task.id, task.subject) || !listed.insert(task.id)) {
                     return Ok(TaskOutcome::Unrecognized);
                 }
                 let missing: Vec<_> = self.tasks.iter().filter_map(|(id, rows)| {

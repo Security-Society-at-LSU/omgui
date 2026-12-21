@@ -59,6 +59,15 @@ fn present_narration(w: &DomWriter, node: NodeId, block: &Json) -> Result<()> {
     w.set(node, attr::KIND, MessageKind::Text)
 }
 
+#[derive(Debug)]
+enum Dialog {
+    Select(Vec<String>),
+    Text,
+    Confirm,
+    Ask(Vec<AskQuestion>),
+    Form(super::form::ParsedForm),
+}
+
 #[derive(Debug, Default)]
 struct Open {
     primary: Option<String>,
@@ -69,8 +78,8 @@ struct Open {
     tool_blocks: HashMap<u32, NodeId>,
     last_block: HashMap<Arc<str>, NodeId>,
     last_anonymous: Option<NodeId>,
-    decisions: HashMap<String, NodeId>,
-    requests: HashMap<NodeId, UiRequest>,
+    decisions: HashMap<Arc<str>, NodeId>,
+    requests: HashMap<NodeId, (Arc<str>, Dialog)>,
     blocks: Vec<TextBlock>,
     late_blocks: Vec<TextBlock>,
     typed: Option<String>,
@@ -136,28 +145,27 @@ impl ToolCall {
 
     fn snapshot(&mut self, w: &DomWriter, call: NodeId, args: &Json) -> Result<()> {
         let text = args.to_string();
-        if let Some(input) = &mut self.input {
-            if input.raw {
-                w.set(input.node, attr::FORMAT, "json")?;
-                input.raw = false;
+        let node = match &mut self.input {
+            Some(ToolInput::Snapshot(node)) => return w.reconcile_text(*node, TextUpdate::Final(text.into())),
+            Some(ToolInput::Stream { node, raw }) => {
+                if *raw {
+                    w.set(*node, attr::FORMAT, "json")?;
+                    *raw = false;
+                }
+                w.set_text(*node, text)?;
+                *node
             }
-            if input.snapshot.as_ref() != Some(&text) {
-                w.set_text(input.node, text.as_str())?;
-                input.snapshot = Some(text);
-            }
-        } else {
-            let node = w.insert(call, K::Input, [(attr::FORMAT, "json")], text.as_str())?;
-            self.input = Some(ToolInput { node, snapshot: Some(text), raw: false });
-        }
+            None => w.insert(call, K::Input, [(attr::FORMAT, "json")], text)?,
+        };
+        self.input = Some(ToolInput::Snapshot(node));
         Ok(())
     }
 }
 
 #[derive(Debug)]
-struct ToolInput {
-    node: NodeId,
-    snapshot: Option<String>,
-    raw: bool,
+enum ToolInput {
+    Stream { node: NodeId, raw: bool },
+    Snapshot(NodeId),
 }
 
 #[derive(Clone, Copy)]
@@ -187,40 +195,13 @@ struct SubagentJob {
 struct PendingPrompt {
     id: String,
     prompt: Prompt,
-    first_target: Option<PromptTarget>,
-    later_targets: VecDeque<PromptTarget>,
+    targets: VecDeque<PromptTarget>,
 }
 
 impl PendingPrompt {
-    fn observe_primary(&mut self, target: PromptTarget) {
-        match self.first_target {
-            None => self.first_target = Some(target),
-            Some(PromptTarget::Steer { .. }) => {}
-            Some(_) => self.later_targets.push_back(target),
-        }
+    fn target(&self, agent_invoked: Option<bool>) -> Option<PromptTarget> {
+        self.targets.iter().copied().find(|target| agent_invoked.is_none_or(|agent| target.invokes_agent() == agent))
     }
-
-    fn latest_target_mut(&mut self) -> Option<&mut PromptTarget> {
-        self.later_targets.back_mut().or(self.first_target.as_mut())
-    }
-
-    fn target_for(&self, agent_invoked: bool) -> Option<PromptTarget> {
-        self.first_target.into_iter().chain(self.later_targets.iter().copied())
-            .find(|target| target.invokes_agent() == agent_invoked)
-    }
-
-    fn disprove_primary(&mut self) -> Option<NodeId> {
-        let target = self.first_target.filter(|target| !matches!(target, PromptTarget::Steer { .. }))?;
-        self.first_target = self.later_targets.pop_front();
-        Some(target.turn())
-    }
-}
-
-#[derive(Debug)]
-struct QueuedPrompt {
-    id: String,
-    prompt: Prompt,
-    local_output: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,7 +233,7 @@ pub struct Mapper {
     ledger: TurnLedger<String>,
     open: Open,
     subagents: HashMap<String, Vec<SubagentJob>>,
-    queued: VecDeque<QueuedPrompt>,
+    queued: VecDeque<PendingPrompt>,
     pending: Option<PendingPrompt>,
     delivered: HashMap<String, PromptTarget>,
     turns: Vec<NodeId>,
@@ -276,7 +257,7 @@ impl Mapper {
     pub fn apply(&mut self, input: Input, w: &DomWriter) -> Result<Vec<Reply>> {
         match input {
             Input::Sent { id, prompt } => {
-                self.pending = Some(PendingPrompt { id, prompt, first_target: None, later_targets: VecDeque::new() });
+                self.pending = Some(PendingPrompt { id, prompt, targets: VecDeque::new() });
             }
             Input::Frame(Incoming::Event(event)) => self.event(w, &event)?,
             Input::Frame(Incoming::Ui(request)) => {
@@ -346,7 +327,7 @@ impl Mapper {
     }
 
     pub fn withdraw(&mut self, w: &DomWriter, id: &str) -> Result<()> {
-        if let Some(PromptTarget::LocalOutput(turn)) = self.take_pending(id).and_then(|mut pending| pending.latest_target_mut().copied())
+        if let Some(PromptTarget::LocalOutput(turn)) = self.take_pending(id).and_then(|pending| pending.targets.back().copied())
             && self.turn() == Some(turn)
         {
             self.finish(w, TurnStatus::Done)?;
@@ -358,18 +339,14 @@ impl Mapper {
         self.pending.take_if(|pending| pending.id == id)
     }
 
-    fn pop_queued_prompt(&mut self) -> Option<QueuedPrompt> {
-        let index = self.queued.iter().position(|queued| queued.local_output.is_none())?;
+    fn pop_queued_prompt(&mut self) -> Option<PendingPrompt> {
+        let index = self.queued.iter().position(|queued| queued.targets.is_empty())?;
         self.queued.remove(index)
     }
 
     fn expects_command_output(&self) -> bool {
-        let mut queued = self.queued.iter().filter(|queued| queued.local_output.is_none());
-        match (queued.next(), self.pending.as_ref()) {
-            (None, Some(pending)) => pending.prompt.text.starts_with('/'),
-            (Some(prompt), None) => prompt.prompt.text.starts_with('/') && queued.next().is_none(),
-            _ => false,
-        }
+        let mut prompts = self.queued.iter().filter(|p| p.targets.is_empty()).chain(&self.pending);
+        prompts.next().is_some_and(|p| p.prompt.text.starts_with('/')) && prompts.next().is_none()
     }
 
     pub fn reset_after_rewind(&mut self) {
@@ -386,12 +363,12 @@ impl Mapper {
     fn open_turn(&mut self, w: &DomWriter, local_output: bool) -> Result<NodeId> {
         self.finish(w, TurnStatus::Done)?;
         let turn = self.ledger.begin(w, None)?;
-        if let Some(QueuedPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+        if let Some(PendingPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
             self.journal_prompt(w, turn, &prompt, None)?;
             self.open.echo = true;
             self.open.primary = Some(id);
-        } else if let Some(pending) = &mut self.pending {
-            pending.observe_primary(if local_output {
+        } else if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. })) {
+            pending.targets.push_back(if local_output {
                 PromptTarget::LocalOutput(turn)
             } else {
                 PromptTarget::Start { turn, echoed: false }
@@ -405,7 +382,7 @@ impl Mapper {
     fn ensure_turn(&mut self, w: &DomWriter) -> Result<NodeId> {
         if let Some(turn) = self.turn() {
             if let Some(pending) = &mut self.pending
-                && let Some(target @ PromptTarget::LocalOutput(_)) = pending.latest_target_mut()
+                && let Some(target @ PromptTarget::LocalOutput(_)) = pending.targets.back_mut()
                 && matches!(*target, PromptTarget::LocalOutput(node) if node == turn)
             {
                 *target = PromptTarget::Start { turn, echoed: false };
@@ -523,14 +500,14 @@ impl Mapper {
         if self.open.echo {
             self.open.echo = false;
         } else if let Some(turn) = self.turn() {
-            if let Some(QueuedPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
+            if let Some(PendingPrompt { id, prompt, .. }) = self.pop_queued_prompt() {
                 let index = self.open.children;
                 self.journal_prompt(w, turn, &prompt, None)?;
                 self.delivered.insert(id, PromptTarget::Steer { turn, index });
             } else if let Some(pending) = &mut self.pending {
-                match pending.latest_target_mut() {
+                match pending.targets.back_mut() {
                     Some(PromptTarget::Start { turn: started, echoed }) if *started == turn => *echoed = true,
-                    None => pending.first_target = Some(PromptTarget::Steer { turn, index: self.open.children }),
+                    None => pending.targets.push_back(PromptTarget::Steer { turn, index: self.open.children }),
                     _ => {}
                 }
             }
@@ -671,7 +648,7 @@ impl Mapper {
             }
             tool.status = if is_error { CallStatus::Error } else { CallStatus::Done };
             w.set(call, attr::STATUS, tool.status)?;
-            tool.input.take_if(|input| input.snapshot.is_some());
+            tool.input.take_if(|input| matches!(input, ToolInput::Snapshot(_)));
             if let Some(job) = tool.job {
                 w.set(job, attr::STATUS, if is_error { JobStatus::Error } else { JobStatus::Done })?;
             }
@@ -779,15 +756,14 @@ impl Mapper {
                 let call = self.insert_call(w, turn, id, tool, block["intent"].as_str(), None)?;
                 let raw = block["customWireName"].is_string();
                 let node = w.insert(call, K::Input, [(attr::FORMAT, if raw { "text" } else { "json" })], "")?;
-                self.open.tools.get_mut(&call).unwrap().input = Some(ToolInput { node, snapshot: None, raw });
+                self.open.tools.get_mut(&call).unwrap().input = Some(ToolInput::Stream { node, raw });
                 self.open.tool_blocks.insert(*content_index, call);
             }
             AssistantEvent::ToolcallDelta { content_index, delta } => {
                 if !delta.is_empty()
-                    && let Some(input) = self.open.tool_blocks.get(content_index).and_then(|call| self.open.tools[call].input.as_ref())
-                    && input.snapshot.is_none()
+                    && let Some(ToolInput::Stream { node, .. }) = self.open.tool_blocks.get(content_index).and_then(|call| self.open.tools[call].input.as_ref())
                 {
-                    w.append(input.node, delta.as_str())?;
+                    w.append(*node, delta.as_str())?;
                 }
             }
             AssistantEvent::ToolcallEnd { content_index, tool_call } => {
@@ -939,7 +915,7 @@ impl Mapper {
     fn ui(&mut self, w: &DomWriter, request: UiRequest) -> Result<()> {
         if !request.is_dialog() {
             return match &request {
-                UiRequest::Cancel { target_id, .. } => match self.open.decisions.get(target_id).copied() {
+                UiRequest::Cancel { target_id, .. } => match self.open.decisions.get(target_id.as_str()).copied() {
                     Some(id) => {
                         self.open.requests.remove(&id);
                         self.ledger.answered(id);
@@ -965,17 +941,18 @@ impl Mapper {
             };
         }
         let turn = self.ensure_turn(w)?;
-        let mut default_values: Vec<String> = Vec::new();
+        let id = Arc::<str>::from(request.id());
+        let mut default_value = None;
         let mut fields_schema: Option<String> = None;
         let mut session_scope: Option<String> = None;
-        let (kind, title, body, options, multi, timeout) = match &request {
-            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match Approval::of(options) {
+        let (kind, title, body, options, multi, timeout, dialog) = match request {
+            UiRequest::Select { title, options, option_details, initial_index, selection_marker, checked_indices, markable_count, timeout, .. } => match Approval::of(&options) {
                 Some(approval) => {
                     session_scope = approval.scope();
-                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title.clone(), approval.answers(), false, *timeout)
+                    (DecisionKind::Approval, title.lines().next().unwrap_or_default().to_owned(), title, approval.answers(), false, timeout, Dialog::Select(options))
                 }
                 None => {
-                    if let Some(opt) = initial_index.and_then(|i| options.get(i)) { default_values.push(opt.clone()); }
+                    default_value = initial_index.and_then(|i| options.get(i)).cloned();
                     let mut extra: Vec<String> = options.iter().enumerate().filter_map(|(i, opt)| {
                         let desc = option_details.get(i)?.description.as_deref()?.trim();
                         (!desc.is_empty()).then(|| format!("{opt} — {desc}"))
@@ -986,43 +963,39 @@ impl Mapper {
                         if !checked.is_empty() { extra.push(format!("Checked: {}", checked.join(", "))); }
                     }
                     let body = if extra.is_empty() { title.clone() } else { format!("{title}\n\n{}", extra.join("\n")) };
-                    (DecisionKind::Question, title.clone(), body, options.clone(), false, *timeout)
+                    (DecisionKind::Question, title, body, options.clone(), false, timeout, Dialog::Select(options))
                 }
             },
-            UiRequest::Confirm { title, message, timeout, .. } => (DecisionKind::Approval, title.clone(), message.clone(), vec!["yes".into(), "no".into()], false, *timeout),
-            UiRequest::Input { title, timeout, .. } => (DecisionKind::Question, title.clone(), title.clone(), Vec::new(), false, *timeout),
-            UiRequest::Editor { title, prefill, .. } => (DecisionKind::Plan, title.clone(), prefill.clone().unwrap_or_default(), Vec::new(), false, None),
+            UiRequest::Confirm { title, message, timeout, .. } => (DecisionKind::Approval, title, message, vec!["yes".into(), "no".into()], false, timeout, Dialog::Confirm),
+            UiRequest::Input { title, timeout, .. } => (DecisionKind::Question, title.clone(), title, Vec::new(), false, timeout, Dialog::Text),
+            UiRequest::Editor { title, prefill, .. } => (DecisionKind::Plan, title, prefill.unwrap_or_default(), Vec::new(), false, None, Dialog::Text),
             UiRequest::Ask { questions, timeout, .. } => match questions.as_slice() {
-                [q] => (DecisionKind::Question, q.header.clone().unwrap_or_else(|| q.question.clone()), q.question.clone(), labels(q), q.multi, *timeout),
+                [q] => (DecisionKind::Question, q.header.clone().unwrap_or_else(|| q.question.clone()), q.question.clone(), labels(q), q.multi, timeout, Dialog::Ask(questions)),
                 _ => {
-                    fields_schema = Some(form_fields(questions));
-                    (DecisionKind::Form, "Questions".into(), questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n"), Vec::new(), false, *timeout)
+                    fields_schema = Some(form_fields(&questions));
+                    (DecisionKind::Form, "Questions".into(), questions.iter().map(|q| q.question.as_str()).collect::<Vec<_>>().join("\n"), Vec::new(), false, timeout, Dialog::Ask(questions))
                 }
             },
             UiRequest::Form { html, timeout, .. } => {
-                let parsed = super::form::parse(html);
-                fields_schema = Some(parsed.schema);
-                let title = parsed.title.unwrap_or_else(|| "Form".into());
-                (DecisionKind::Form, title, parsed.body, Vec::new(), false, *timeout)
+                let mut form = super::form::parse(&html);
+                fields_schema = Some(take(&mut form.schema));
+                let title = form.title.take().unwrap_or_else(|| "Form".into());
+                (DecisionKind::Form, title, take(&mut form.body), Vec::new(), false, timeout, Dialog::Form(form))
             }
             _ => return Ok(()),
         };
-        let call = if kind == DecisionKind::Approval && matches!(request, UiRequest::Select { .. }) {
+        let call = if kind == DecisionKind::Approval && matches!(dialog, Dialog::Select(_)) {
             self.approval_call(&title)
         } else { None };
-        let mut attrs = vec![(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, request.id().into()), (attr::TITLE, title.into()), (attr::OPTIONS, options.into()), (attr::MULTI, multi.into())];
+        let mut attrs = vec![(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, id.as_ref().into()), (attr::TITLE, title.into()), (attr::OPTIONS, options.into()), (attr::MULTI, multi.into())];
         attrs.extend(call.map(|call| (attr::CALL, call.into())));
         attrs.extend(session_scope.map(|scope| (attr::SESSION_SCOPE, Value::from(scope))));
         attrs.extend(timeout.map(|t| (attr::TIMEOUT_MS, Value::Int(t as i64))));
-        if !default_values.is_empty() {
-            attrs.push((attr::DEFAULT, default_values.into()));
-        }
-        if let Some(schema) = fields_schema {
-            attrs.push((attr::FIELDS, schema.into()));
-        }
+        attrs.extend(default_value.map(|v| (attr::DEFAULT, vec![v].into())));
+        attrs.extend(fields_schema.map(|schema| (attr::FIELDS, schema.into())));
         let node = self.insert(w, turn, K::Decision, attrs, body)?;
-        self.open.decisions.insert(request.id().to_owned(), node);
-        self.open.requests.insert(node, request);
+        self.open.decisions.insert(id.clone(), node);
+        self.open.requests.insert(node, (id, dialog));
         self.ledger.wait(node);
         w.set(turn, attr::STATUS, TurnStatus::Waiting)
     }
@@ -1046,49 +1019,42 @@ impl Mapper {
         if text.is_empty() { w.clear(self.session(), attr::STATUS) } else { w.set(self.session(), attr::STATUS, text.as_str()) }
     }
 
-    fn reply(&self, decision: NodeId, answer: &Answer) -> Result<Reply> {
+    fn reply(&self, decision: NodeId, answer: &Answer) -> Result<(Reply, Option<String>)> {
         let unknown_decision = || omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}"));
-        let request = self.open.requests.get(&decision).ok_or_else(unknown_decision)?;
-        let id = request.id().to_owned();
-        let cancelled = |id: String| if answer.by == "timeout" { UiResponse::TimedOut { id } } else { UiResponse::Cancelled { id } };
+        let (id, dialog) = self.open.requests.get(&decision).ok_or_else(unknown_decision)?;
+        let cancelled = || if answer.by == "timeout" { UiResponse::TimedOut { id: id.to_string() } } else { UiResponse::Cancelled { id: id.to_string() } };
         let first = answer.values.first().map(String::as_str);
         let unknown = || omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` isn't an answer to this decision", first.unwrap_or_default()));
-        let value = |id: String, value: &str| UiResponse::Value { id, value: value.to_owned() };
-        let (response, approval) = match request {
-            UiRequest::Select { options, .. } => match (Approval::of(options), first) {
-                (_, None) => (cancelled(id), false),
-                (None, _) if answer.by == "timeout" => (cancelled(id), false),
-                (Some(approval), Some(v)) => (value(id, approval.label(v).ok_or_else(unknown)?), true),
-                (None, Some(v)) if !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER) => (value(id, OTHER), false),
-                (None, Some(v)) => (value(id, v), false),
+        let value = |value: &str| UiResponse::Value { id: id.to_string(), value: value.to_owned() };
+        let mut typed = None;
+        let (response, approval) = match dialog {
+            Dialog::Select(options) => match (Approval::of(options), first) {
+                (_, None) => (cancelled(), false),
+                (Some(approval), Some(v)) => (value(approval.label(v).ok_or_else(unknown)?), true),
+                (None, Some(v)) => {
+                    let other = !options.iter().any(|o| o == v) && options.iter().any(|o| o == OTHER);
+                    typed = other.then(|| v.to_owned());
+                    let response = if answer.by == "timeout" { cancelled() } else { value(if other { OTHER } else { v }) };
+                    (response, false)
+                }
             },
-            UiRequest::Input { .. } | UiRequest::Editor { .. } => (first.map_or_else(|| cancelled(id.clone()), |v| value(id.clone(), v)), false),
-            UiRequest::Confirm { .. } => (UiResponse::Confirmed { id, confirmed: matches!(first, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION | answer::APPROVE | "yes" | "true")) }, true),
-            UiRequest::Ask { questions, .. } => (ask_answers(questions, &answer.values).map_or_else(|| cancelled(id.clone()), |answers| UiResponse::Answers { id: id.clone(), answers }), false),
-            UiRequest::Form { html, .. } => match super::form::parse(html).reply(&answer.values)? {
-                Some(data) => (UiResponse::Data { id, data }, false),
-                None => (cancelled(id), false),
-            },
-            _ => return Err(unknown_decision()),
+            Dialog::Text => (first.map_or_else(cancelled, value), false),
+            Dialog::Confirm => (UiResponse::Confirmed { id: id.to_string(), confirmed: matches!(first, Some(answer::ALLOW_ONCE | answer::ALLOW_SESSION | answer::APPROVE | "yes" | "true")) }, true),
+            Dialog::Ask(questions) => (ask_answers(questions, &answer.values).map_or_else(cancelled, |answers| UiResponse::Answers { id: id.to_string(), answers }), false),
+            Dialog::Form(form) => (form.reply(&answer.values)?.map_or_else(cancelled, |data| UiResponse::Data { id: id.to_string(), data }), false),
         };
         let reason = answer.reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty());
         let steer = reason.filter(|_| approval && first == Some(answer::DENY)).map(|reason| format!("I denied that tool call: {reason}"));
-        Ok(Reply { response, steer })
+        Ok((Reply { response, steer }, typed))
     }
 
     pub fn answer(&mut self, id: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
-        let reply = self.reply(id, answer)?;
+        let (reply, typed) = self.reply(id, answer)?;
         w.answer(id, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.ledger.answered(id);
         self.turn().iter().try_for_each(|turn| w.set(*turn, attr::STATUS, TurnStatus::Running))?;
-        if let Some(UiRequest::Select { options, .. }) = self.open.requests.remove(&id)
-            && let Some(value) = answer.values.first()
-            && Approval::of(&options).is_none()
-            && !options.contains(value)
-            && options.iter().any(|o| o == OTHER)
-        {
-            self.open.typed = Some(value.clone());
-        }
+        self.open.requests.remove(&id);
+        if typed.is_some() { self.open.typed = typed; }
         Ok(Some(reply))
     }
 
@@ -1096,10 +1062,10 @@ impl Mapper {
         if agent_invoked == Some(false) {
             return self.prompt_result(w, Some(id), false, PromptStatus::Completed, None);
         }
-        let Some(pending) = self.take_pending(id) else { return Ok(()) };
-        let target = if agent_invoked == Some(true) { pending.target_for(true) } else { pending.first_target };
-        let PendingPrompt { id, prompt, .. } = pending;
+        let Some(mut pending) = self.take_pending(id) else { return Ok(()) };
+        let target = pending.target(agent_invoked);
         if let Some(target) = target.filter(|target| target.invokes_agent()) {
+            let PendingPrompt { id, prompt, .. } = pending;
             let turn = target.turn();
             self.journal_prompt(w, turn, &prompt, Some(target.index()))?;
             if let PromptTarget::Start { echoed, .. } = target && self.turn() == Some(turn) {
@@ -1109,8 +1075,8 @@ impl Mapper {
                 self.delivered.insert(id, target);
             }
         } else {
-            let local_output = target.map(PromptTarget::turn);
-            self.queued.push_back(QueuedPrompt { id, prompt, local_output });
+            pending.targets.truncate(usize::from(target.is_some()));
+            self.queued.push_back(pending);
         }
         Ok(())
     }
@@ -1131,22 +1097,22 @@ impl Mapper {
     }
 
     fn take_unjournaled(&mut self, id: &str, agent_invoked: bool) -> Option<(Prompt, Option<PromptTarget>)> {
-        if let Some(pending) = self.take_pending(id) {
-            let target = pending.target_for(agent_invoked);
-            return Some((pending.prompt, target));
-        }
-        let index = self.queued.iter().position(|queued| queued.id == id)?;
-        let queued = self.queued.remove(index)?;
-        let target = if agent_invoked { None } else { queued.local_output.map(PromptTarget::LocalOutput) };
-        Some((queued.prompt, target))
+        let pending = self.take_pending(id).or_else(|| {
+            let index = self.queued.iter().position(|p| p.id == id)?;
+            self.queued.remove(index)
+        })?;
+        let target = pending.target(Some(agent_invoked));
+        Some((pending.prompt, target))
     }
 
     fn unknown_prompt_turn(&mut self, agent_invoked: bool) -> Option<NodeId> {
         if !agent_invoked {
             return None;
         }
-        if let Some(turn) = self.pending.as_mut().and_then(PendingPrompt::disprove_primary) {
-            return Some(turn);
+        if let Some(pending) = &mut self.pending && !matches!(pending.targets.front(), Some(PromptTarget::Steer { .. }))
+            && let Some(target) = pending.targets.pop_front()
+        {
+            return Some(target.turn());
         }
         if self.open.primary.is_none() { self.turn() } else { None }
     }
@@ -1203,8 +1169,7 @@ impl Mapper {
     }
 
     pub(super) fn mark(&self) -> (Option<NodeId>, Option<String>) {
-        let id = self.pending.as_ref().map(|pending| &pending.id).or_else(|| self.queued.back().map(|queued| &queued.id));
-        (self.turn(), id.cloned())
+        (self.turn(), self.pending.as_ref().or_else(|| self.queued.back()).map(|p| p.id.clone()))
     }
 
     pub(super) fn cancel_turn(&mut self, w: &DomWriter, mark: &(Option<NodeId>, Option<String>)) -> Result<()> {

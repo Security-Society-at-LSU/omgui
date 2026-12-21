@@ -182,6 +182,14 @@ fn shell_job_references_its_tool_call() {
     let call = dom.iter().find(|node| node.kind == K::Call).unwrap();
     let job = dom.iter().find(|node| node.kind == K::Job).unwrap();
     assert_eq!(job.attr(attr::CALL), Some(&Value::from(call.id)));
+    for command in ["pwd", "ls"] {
+        let args = json!({"command":command});
+        mapper.tool_update(&w, "run", Some(&args), None).unwrap();
+        let snapshot = sink.dom();
+        assert_eq!(snapshot.children_of_kind(call.id, K::Input).next().unwrap().text, args.to_string());
+        mapper.tool_update(&w, "run", Some(&args), None).unwrap();
+        assert_eq!(sink.with_dom(omgui_core_api::Dom::seq), snapshot.seq());
+    }
 }
 
 fn select(mapper: &mut Mapper, sink: &MemorySink, id: &str, title: &str, options: &[&str]) -> NodeId {
@@ -278,7 +286,7 @@ fn check_approval(state: &mut (MemorySink, Mapper), id: &str, title: &str, label
     });
     for (key, label) in choices {
         let answer = Answer { values: vec![key.into()], ..Answer::default() };
-        let reply = mapper.reply(node, &answer).unwrap();
+        let (reply, _) = mapper.reply(node, &answer).unwrap();
         assert_eq!(reply.response, UiResponse::Value { id: id.into(), value: label.into() }, "{id}: {key}");
     }
 }
@@ -350,12 +358,12 @@ fn form_and_status_requests() {
     mapper.apply(Input::Frame(Incoming::from_json(json!({"type": "extension_ui_request", "id": "f1", "method": "form", "html": html}))), &w).unwrap();
     let node = sink.dom().iter().find(|n| n.kind == K::Decision).unwrap().id;
     let ok = Answer { values: vec![json!({"db__other": "mysql", "agree": true}).to_string()], by: "user".into(), reason: None };
-    match mapper.reply(node, &ok).unwrap().response {
+    match mapper.reply(node, &ok).unwrap().0.response {
         UiResponse::Data { id, data } => assert_eq!((id.as_str(), data["db"].as_str(), data["agree"].as_str()), ("f1", Some("mysql"), Some("yes"))),
         other => panic!("expected Data, got {other:?}"),
     }
-    assert_eq!(mapper.reply(node, &Answer { values: vec![], by: "user".into(), reason: None }).unwrap().response, UiResponse::Cancelled { id: "f1".into() });
-    assert_eq!(mapper.reply(node, &Answer { values: vec![], by: "timeout".into(), reason: None }).unwrap().response, UiResponse::TimedOut { id: "f1".into() });
+    assert_eq!(mapper.reply(node, &Answer { values: vec![], by: "user".into(), reason: None }).unwrap().0.response, UiResponse::Cancelled { id: "f1".into() });
+    assert_eq!(mapper.reply(node, &Answer { values: vec![], by: "timeout".into(), reason: None }).unwrap().0.response, UiResponse::TimedOut { id: "f1".into() });
 
     for f in [
         json!({"type": "extension_ui_request", "id": "p1", "method": "setStatus", "statusKey": "k1", "statusText": "Indexing"}),

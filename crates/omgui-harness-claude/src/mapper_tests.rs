@@ -302,6 +302,23 @@ impl Mapper {
     }
 }
 
+#[test]
+fn finalized_tool_keeps_the_streamed_input_and_records_the_assistant_cursor() {
+    let (sink, mut mapper) = mapper_fixture("streamed-call");
+    let turn = mapper.open_turn(&owner_prompt("work"), "turn").unwrap();
+    mapper.stream(json!({"type":"message_start","message":{"id":"m"}}));
+    let block = json!({"type":"tool_use","id":"c","name":"Read","input":{"path":"file"}});
+    mapper.stream(json!({"type":"content_block_start","index":0,"content_block":block}));
+    let partial = r#"{  "path": "file" }"#;
+    mapper.stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":partial}}));
+    mapper.handle(json!({"type":"assistant","uuid":"a","message":{"id":"m","content":[block]}})).unwrap();
+    let dom = sink.dom();
+    let call = dom.children_of_kind(turn, E::Call).next().unwrap();
+    assert_eq!(dom.children_of_kind(turn, E::Call).count(), 1);
+    assert_eq!(dom.children_of_kind(call.id, E::Input).next().unwrap().text, partial);
+    assert_eq!(mapper.native.assistant_cursors["a"].node, call.id);
+}
+
 fn context_rows(dom: &Dom) -> Vec<&str> {
     dom.iter().filter(|node| node.str_attr(attr::TYPE) == Some("Context usage")).map(|node| node.text.as_str()).collect()
 }
