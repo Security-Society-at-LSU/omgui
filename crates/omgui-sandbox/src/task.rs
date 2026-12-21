@@ -261,12 +261,6 @@ impl SandboxService {
             }
         });
         spec.input_schema["properties"]["kind"]["enum"] = serde_json::json!(kinds);
-        if let Some(isolation) = spec.input_schema.pointer_mut("/properties/isolation") {
-            isolation["default"] = serde_json::json!(true);
-            isolation["description"] = serde_json::json!(
-                "Use an isolated Git checkout and return a patch. Defaults to true; omitted isolation is refused when the workspace is not a Git repository. Set `isolation: false` explicitly to write directly to the workspace."
-            );
-        }
         if lock_options && let Some(properties) = spec.input_schema.get_mut("properties").and_then(serde_json::Value::as_object_mut) {
             properties.remove("options");
         }
@@ -291,6 +285,7 @@ struct SandboxTaskArgs {
     #[serde(default)]
     options: SandboxOptions,
     #[serde(default = "default_isolation")]
+    #[schemars(description = "Use an isolated Git checkout and return a patch. Defaults to true; omitted isolation is refused when the workspace is not a Git repository. Set `isolation: false` explicitly to write directly to the workspace.")]
     isolation: bool,
     agent: Option<String>,
     model_role: Option<String>,
@@ -514,10 +509,6 @@ struct ApprovalsSink {
 }
 
 impl PatchSink for ApprovalsSink {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
-
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let patch = self.writer.commit_at(draft, ts)?;
         let touches_status = matches!(&patch.op, Op::Insert { kind: ElementKind::Decision, .. })

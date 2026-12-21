@@ -359,7 +359,9 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     });
     let spec = service.host_tool(adapter.clone(), &template).expect("the local provider is available");
     assert_eq!(spec.name, "sandbox_task");
-    let kinds = spec.input_schema["properties"]["kind"]["enum"].as_array().unwrap();
+    let properties = &spec.input_schema["properties"];
+    assert!(properties["isolation"]["description"].as_str().unwrap().contains("Set `isolation: false` explicitly"));
+    let kinds = properties["kind"]["enum"].as_array().unwrap();
     assert!(kinds.contains(&"local".into()) && !kinds.contains(&"firecracker".into()), "{kinds:?}");
 
     let args = json!({"task": "Write the notes", "kind": "local", "isolation": true});
