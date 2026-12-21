@@ -1,4 +1,4 @@
-use omgui_core_api::{Dom, Draft, Patch, attr};
+use omgui_core_api::{Dom, attr};
 use omgui_core_api::projects::ProjectSessions;
 use omgui_util_api::error::{Errc, Error, Result};
 use std::collections::HashMap;
@@ -10,11 +10,6 @@ pub(crate) fn session_project(dom: &Dom) -> Option<&str> {
 
 pub(crate) fn is_excluded(dom: &Dom) -> bool {
     dom.root().and_then(|r| r.bool_attr(attr::EXCLUDED)) == Some(true)
-}
-
-pub(crate) fn exclude_draft(dom: &Dom, excluded: bool) -> Option<Draft> {
-    let root = dom.root()?;
-    (is_excluded(dom) != excluded).then(|| if excluded { Draft::set(root.id, attr::EXCLUDED, true) } else { Draft::clear(root.id, attr::EXCLUDED) })
 }
 
 pub(crate) fn not_found(session: &str) -> Error {
@@ -50,14 +45,5 @@ impl LiveSessions {
 
     pub(crate) fn get(&self, session: &str) -> Result<Arc<Dom>> {
         self.load(session)?.ok_or_else(|| not_found(session))
-    }
-
-    pub(crate) fn in_project(&self, project: &str, id: &str) -> Result<Arc<Dom>> {
-        let dom = self.get(id)?;
-        (session_project(&dom) == Some(project)).then_some(dom).ok_or_else(|| not_found(id))
-    }
-
-    pub(crate) fn commit(&self, session: &str, draft: Draft) -> Result<Patch> {
-        self.library.commit(session, draft)
     }
 }

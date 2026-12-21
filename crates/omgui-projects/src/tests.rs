@@ -69,7 +69,7 @@ fn turn(w: &SessionWriter, user: &str, assistant: &str, ended: i64) -> NodeId {
 fn digest(w: &SessionWriter, summary: &str) {
     let dom = w.with_dom(Dom::clone);
     let content = DigestContent { summary: summary.into(), ..Default::default() };
-    crate::digest::write_drafts(&dom, &content, dom.seq(), None, 0).into_iter().for_each(|d| {
+    crate::digest::write_drafts(&dom, content, None, 0).into_iter().for_each(|d| {
         w.commit_at(d, 0).unwrap();
     });
 }
@@ -87,7 +87,7 @@ async fn digest_open_items_follow_surviving_todo_versions() {
     add(&writer, Some(a), K::Todo, vec![(attr::ID, "1".into())], "independent");
     add(&writer, Some(a), K::Todo, vec![], "anonymous");
     add(&writer, Some(a), K::Decision, vec![(attr::KIND, "question".into()), (attr::STATUS, "waiting".into())], "which?");
-    let open_items = || writer.with_dom(|dom| build_prompt(dom).unwrap().text.lines()
+    let open_items = || writer.with_dom(|dom| build_prompt(dom).unwrap().0.lines()
         .filter(|line| line.starts_with("- ")).map(str::to_owned).collect::<Vec<_>>());
     let initial = open_items();
     assert_eq!(initial, ["- todo: original", "- todo: independent", "- todo: anonymous", "- waiting for an answer: which?"]);
@@ -236,11 +236,13 @@ fn candidate(session: &str, summary: &str, last_active: i64) -> Candidate {
 #[test]
 fn ranking_mixes_relevance_and_recency_within_the_budget() {
     let day = 24 * 3600 * 1000;
-    let order = |pool: Vec<Candidate>, query: &str, now: i64, budget: usize| rank_and_pack(pool, query, now, budget).into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+    let order = |pool: Vec<Candidate>, query: &str, now: i64, budget: usize| rank_and_pack(pool, query, now, budget).map(|(s, _)| s).collect::<Vec<_>>();
     let pool = || vec![candidate("old", "Configured the iroh relay and iroh endpoint", 0), candidate("new", "Styled buttons", 10 * day)];
     assert_eq!(order(pool(), "iroh", 10 * day, 10_000), ["old", "new"]);
     assert_eq!(order(pool(), "", 10 * day, 10_000), ["new", "old"]);
     assert!(order(pool(), "iroh", 10 * day, 1).is_empty());
+    let mixed = vec![candidate("large", &"x".repeat(500), 1), candidate("small", "fits", 0)];
+    assert_eq!(order(mixed, "", 1, 40), ["small"]);
     let terms = vec![candidate("unrelated", "unrelated", 0), candidate("once", "common", 0), candidate("twice", "common common", 0), candidate("both", "common rare", 0)];
     assert_eq!(order(terms, "common rare", 0, usize::MAX), ["both", "twice", "once", "unrelated"]);
 }
@@ -275,13 +277,13 @@ async fn digests_rebuild_once_per_burst_and_failures_flag_them_stale() {
     env.service.notify("s");
     assert_eq!(env.outcomes.recv().await, Some(RebuildOutcome::Skipped { session: "s".into() }));
 
-    let prompt = build_prompt(&dom()).unwrap();
-    assert!(prompt.text.contains("### T2"));
+    let (prompt, labels) = build_prompt(&dom()).unwrap();
+    assert!(prompt.contains("### T2"));
     let answer = |summary: &str, pointers: &str| format!(r#"x {{"summary":"{summary}","decisions":[" d "],"files":[],"open_items":[],"pointers":[{pointers}]}} y"#);
-    let ok = parse_answer(&answer("did it", r#""T1","t1""#), &prompt).unwrap();
+    let ok = parse_answer(&answer("did it", r#""T1","t1""#), &labels).unwrap();
     assert_eq!((ok.pointers, ok.decisions), (vec![t1], vec!["d".to_owned()]));
     for bad in [answer("", ""), answer("s", r#""T3""#), answer("s", r#""X1""#), "no json".into()] {
-        assert_eq!(parse_answer(&bad, &prompt).unwrap_err().code, Errc::Parse, "{bad}");
+        assert_eq!(parse_answer(&bad, &labels).unwrap_err().code, Errc::Parse, "{bad}");
     }
 }
 

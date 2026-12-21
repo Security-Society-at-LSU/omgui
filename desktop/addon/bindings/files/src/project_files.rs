@@ -86,5 +86,10 @@ mod tests {
         let mut expected = vec!["src/Main".to_owned()];
         expected.extend((0..MAX_SEARCH_RESULTS - 1).map(|i| format!("main-{i:02}")));
         assert_eq!(limited["paths"], json!(expected));
+        let deep = (0..16).fold(root.join("src"), |parent, _| parent.join("x"));
+        fs::create_dir_all(deep).unwrap();
+        let truncated = response(search("main").await);
+        assert_eq!(truncated["limit"], "traversal");
+        assert_eq!(truncated["paths"], limited["paths"]);
     }
 }

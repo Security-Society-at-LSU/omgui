@@ -89,7 +89,7 @@ fn bm25(ranked: &mut [(f64, Candidate)], query: &str) {
     if best > 0.0 { for (score, _) in ranked { *score /= best; } }
 }
 
-pub(crate) fn rank_and_pack(candidates: Vec<Candidate>, query: &str, now: i64, budget: usize) -> Vec<(String, String)> {
+pub(crate) fn rank_and_pack(candidates: Vec<Candidate>, query: &str, now: i64, mut budget: usize) -> impl Iterator<Item = (String, String)> {
     let mut ranked: Vec<_> = candidates.into_iter().map(|c| (0.0, c)).collect();
     bm25(&mut ranked, query);
     for (score, c) in &mut ranked {
@@ -97,17 +97,11 @@ pub(crate) fn rank_and_pack(candidates: Vec<Candidate>, query: &str, now: i64, b
         *score = RELEVANCE * *score + (1.0 - RELEVANCE) * recency;
     }
     ranked.sort_unstable_by(|(sa, a), (sb, b)| sb.total_cmp(sa).then(b.last_active.cmp(&a.last_active)).then_with(|| a.session.cmp(&b.session)));
-    let mut left = budget;
-    let mut packed = Vec::new();
-    for (_, c) in ranked {
+    ranked.into_iter().filter_map(move |(_, c)| {
         let section = c.section();
-        let cost = section.len().div_ceil(4);
-        if cost <= left {
-            left -= cost;
-            packed.push((c.session, section));
-        }
-    }
-    packed
+        budget = budget.checked_sub(section.len().div_ceil(4))?;
+        Some((c.session, section))
+    })
 }
 
 pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, project: &str, session: Option<&str>, query: &str) -> Result<Option<String>> {
@@ -125,12 +119,13 @@ pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, proje
     })?;
     let mut out = render_header(project, &settings, notes.as_deref());
     let budget = CONTEXT_BUDGET.saturating_sub((out.len() + DIGEST_HEADER.len()).div_ceil(4));
-    let digests = rank_and_pack(candidates, query, omgui_util_api::time::now_ms(), budget);
-    if digests.is_empty() && settings.instructions.trim().is_empty() && settings.pinned.is_empty() && notes.is_none() {
+    let mut digests = rank_and_pack(candidates, query, omgui_util_api::time::now_ms(), budget).peekable();
+    if digests.peek().is_some() {
+        out.push_str(DIGEST_HEADER);
+        out.extend(digests.map(|(_, section)| section));
+    } else if settings.instructions.trim().is_empty() && settings.pinned.is_empty() && notes.is_none() {
         return Ok(None);
     }
-    if !digests.is_empty() { out.push_str(DIGEST_HEADER); }
-    digests.iter().for_each(|(_, section)| out.push_str(section));
     Ok(Some(out))
 }
 

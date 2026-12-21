@@ -215,7 +215,9 @@ fn label(node: &Node) -> String {
 }
 
 fn read(sessions: &LiveSessions, caller: &str, args: ReadArgs) -> Result<ToolOutput> {
-    let dom = sessions.in_project(&project_of(sessions, caller)?, &args.session)?;
+    let project = project_of(sessions, caller)?;
+    let dom = sessions.get(&args.session)?;
+    if session_project(&dom) != Some(project.as_str()) { return Err(not_found(&args.session)); }
     let node = args.node.map(NodeId).or(dom.root().map(|r| r.id)).ok_or_else(|| not_found(&args.session))?;
     if !dom.contains(node) {
         return fail(Errc::NotFound, format!("node {node} not found in session {}", args.session));

@@ -44,13 +44,14 @@ impl FileNote {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DigestContent {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename = "Answer")]
+pub struct DigestContent<Pointers = Vec<NodeId>> {
     pub summary: String,
     pub decisions: Vec<String>,
     pub files: Vec<FileNote>,
     pub open_items: Vec<String>,
-    pub pointers: Vec<NodeId>,
+    pub pointers: Pointers,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]

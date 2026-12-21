@@ -1,6 +1,6 @@
 use crate::Summarizers;
 use crate::digest::{RebuildOutcome, digest_node, spawn_rebuilds};
-use crate::sessions::{LiveSessions, blocking, exclude_draft, is_excluded, not_found};
+use crate::sessions::{LiveSessions, blocking, is_excluded, not_found, session_project};
 use crate::settings::FileSettingsStore;
 use omgui_tools_api::ToolSpec;
 use omgui_core_api::{Dom, Draft, ElementKind, attr};
@@ -212,7 +212,7 @@ impl ProjectService {
             for member in &members {
                 let id = &member.id;
                 attempted += 1;
-                self.sessions.commit(id, Draft::set(member.root, attr::PROJECT, to))
+                self.sessions.library.commit(id, Draft::set(member.root, attr::PROJECT, to))
                     .with_context(|| format!("can't rename the project of session {id}"))?;
             }
             files.apply()
@@ -222,7 +222,7 @@ impl ProjectService {
                 let id = &member.id;
                 let restored = self.sessions.get(id).and_then(|dom| {
                     let Some(root) = dom.root().filter(|root| root.str_attr(attr::PROJECT) == Some(to)) else { return Ok(()) };
-                    self.sessions.commit(id, Draft::set(root.id, attr::PROJECT, member.project.as_str())).map(drop)
+                    self.sessions.library.commit(id, Draft::set(root.id, attr::PROJECT, member.project.as_str())).map(drop)
                 });
                 if let Err(rollback) = restored {
                     error.message.push_str(&format!("; can't restore the project of session {id}: {rollback}"));
@@ -259,7 +259,7 @@ impl ProjectService {
         let folder = if self.manage_links && files[0].is_some() { self.settings.load(project)?.folder } else { None };
         let moved = sessions.len();
         for info in sessions {
-            self.sessions.commit(&info.id, Draft::clear(info.root, attr::PROJECT))?;
+            self.sessions.library.commit(&info.id, Draft::clear(info.root, attr::PROJECT))?;
         }
         self.settings.remove(files)?;
         if let Some(folder) = folder {
@@ -273,14 +273,14 @@ impl ProjectService {
         let _write = self.settings_write.locked();
         let dom = self.sessions.get(session)?;
         let root = dom.root().ok_or_else(|| not_found(session))?;
-        if root.str_attr(attr::PROJECT).map(str::trim).filter(|name| !name.is_empty()) == project {
+        if session_project(&dom) == project {
             return Ok(());
         }
         let draft = match project {
             Some(name) => Draft::set(root.id, attr::PROJECT, name),
             None => Draft::clear(root.id, attr::PROJECT),
         };
-        self.sessions.commit(session, draft).map(drop)
+        self.sessions.library.commit(session, draft).map(drop)
     }
 
     pub fn overview(&self, project: &str) -> Result<ProjectOverview> {
@@ -325,8 +325,11 @@ impl ProjectService {
     }
 
     pub fn set_excluded(&self, session: &str, excluded: bool) -> Result<bool> {
-        let Some(draft) = exclude_draft(&*self.sessions.get(session)?, excluded) else { return Ok(false) };
-        self.sessions.commit(session, draft)?;
+        let dom = self.sessions.get(session)?;
+        let Some(root) = dom.root().filter(|_| is_excluded(&dom) != excluded) else { return Ok(false) };
+        let draft = if excluded { Draft::set(root.id, attr::EXCLUDED, true) } else { Draft::clear(root.id, attr::EXCLUDED) };
+        drop(dom);
+        self.sessions.library.commit(session, draft)?;
         if !excluded {
             self.notify(session);
         }
