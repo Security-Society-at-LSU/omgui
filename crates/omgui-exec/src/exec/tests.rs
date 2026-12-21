@@ -25,7 +25,7 @@ async fn versions_quoting_and_running_programs() {
 
 #[tokio::test]
 async fn stderr_tail_reads_on_a_thread() {
-    let tail = StderrTail::spawn_reader(std::io::Cursor::new(b"one\ntwo\nthree\n".to_vec()), 2);
+    let tail = StderrTail::spawn_reader(&b"one\ntwo\nthree\n"[..], 2);
     tail.closed().await;
     assert_eq!(tail.joined(), "two\nthree");
 }

@@ -12,9 +12,8 @@ use omgui_sandbox::proto::{self, ExecRequest};
 use omgui_sandbox::{Admission, Approvals, Channel, Machine, OpenJournal, PeerLink, Sandbox, SandboxEvent, SandboxKind, SandboxService, SandboxSpec, SandboxTaskResult, StubClient};
 use omgui_util_api::error::{Errc, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::{Duration, timeout};
 use serde_json::json;
 
@@ -81,6 +80,11 @@ fn service() -> SandboxService {
         Ok(Arc::new(SessionWriter::new(WriterConfig { session: SessionId::new(id), owner: key, local: key, dom: Dom::new(), persist: Box::new(NoPersist), authorize: Arc::new(AllowAll) })))
     });
     SandboxService::new(omgui_settings::app::default_sandbox(), journal).with_stub(Some(STUB.clone()))
+}
+
+fn observed_service() -> (SandboxService, mpsc::UnboundedReceiver<SandboxEvent>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (service().with_observer(Arc::new(move |event| tx.send(event).unwrap())), rx)
 }
 
 fn peer_service() -> SandboxService {
@@ -239,6 +243,16 @@ async fn run_task(spec: ToolSpec, args: serde_json::Value) -> Result<SandboxTask
     Ok(serde_json::from_str(&output.joined_text())?)
 }
 
+async fn isolated_patch(spec: ToolSpec, args: serde_json::Value, mut events: broadcast::Receiver<SandboxEvent>) -> String {
+    let result = run_task(spec, args).await.unwrap();
+    let patch = result.patch.expect("isolated runs return a patch");
+    let SandboxEvent::Started(run) = events.recv().await.unwrap() else { panic!("a start first") };
+    assert_eq!((run.parent.as_str(), run.kind, run.isolated, run.worker.as_str()), ("parent", SandboxKind::Local, true, result.session_id.as_str()));
+    let SandboxEvent::Finished { run: finished, patch: Some(sent), .. } = events.recv().await.unwrap() else { panic!("the finish with its patch") };
+    assert_eq!((finished, &sent), (run.run, &patch));
+    patch
+}
+
 async fn cancel_worker(
     workspace: &tempfile::TempDir, service: SandboxService, adapter: &Arc<Scripted>, ready: &Notify,
     mut admission: Admission, args: serde_json::Value,
@@ -324,7 +338,7 @@ async fn copied_workspaces_go_in_and_come_back_without_git_data() {
 async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
     let repo = repository();
     let service = service();
-    let mut events = service.subscribe();
+    let events = service.subscribe();
     let mut template = parent(&repo);
     template.env.insert("HOST_API_KEY".into(), "host-only-value".into());
     let adapter = Arc::new(Scripted {
@@ -343,30 +357,23 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
         }),
         ..Scripted::default()
     });
-    let log = Arc::clone(&adapter.log);
-    let spec = service.host_tool(adapter, &template).expect("the local provider is available");
+    let spec = service.host_tool(adapter.clone(), &template).expect("the local provider is available");
     assert_eq!(spec.name, "sandbox_task");
     let kinds = spec.input_schema["properties"]["kind"]["enum"].as_array().unwrap();
     assert!(kinds.contains(&"local".into()) && !kinds.contains(&"firecracker".into()), "{kinds:?}");
 
     let args = json!({"task": "Write the notes", "kind": "local", "isolation": true});
-    let result = run_task(spec, args).await.unwrap();
-    let log = log.lock().unwrap().clone();
+    let patch = isolated_patch(spec, args, events).await;
+    let log = adapter.log.lock().unwrap();
     assert_eq!(log[0], "allow_once by host", "the worker answers its one approval");
     assert!(log[1].contains("unset"), "the sandbox inherited the host environment: {}", log[1]);
     assert!(log[4].contains("hello.txt") && log[5] == "from" && log.len() == 6, "{log:?}");
 
-    let patch = result.patch.expect("isolated runs return a patch");
     assert!(patch.contains("+from the sandbox") && patch.contains("-original") && patch.contains("+changed"), "{patch}");
     let files: Vec<_> = patch_files(&patch).into_iter().map(|file| file.path).collect();
     assert_eq!(files, ["notes/hello.txt", "tracked.txt"]);
     assert!(!repo.path().join("notes").exists());
     assert_checkout_removed(&repo);
-
-    let SandboxEvent::Started(run) = events.recv().await.unwrap() else { panic!("a start first") };
-    assert_eq!((run.parent.as_str(), run.kind, run.isolated, run.worker.as_str()), ("parent", SandboxKind::Local, true, result.session_id.as_str()));
-    let SandboxEvent::Finished { run: finished, patch: Some(sent), .. } = events.recv().await.unwrap() else { panic!("the finish with its patch") };
-    assert_eq!((finished, &sent), (run.run, &patch));
 
     apply_patch(repo.path(), patch.as_bytes()).unwrap();
     assert_eq!(std::fs::read_to_string(repo.path().join("notes/hello.txt")).unwrap().replace("\r\n", "\n"), "from the sandbox\n");
@@ -376,10 +383,8 @@ async fn an_isolated_run_keeps_secrets_on_the_host_and_returns_the_patch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_admitted_run_is_rechecked_before_any_provider_starts() {
     let repo = repository();
-    let seen = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&seen);
-    let service = service().with_stub(Some(std::env::temp_dir().join("omgui-missing-sandbox-stub")))
-        .with_observer(Arc::new(move |_| { observed.fetch_add(1, Ordering::Relaxed); }));
+    let (service, seen) = observed_service();
+    let service = service.with_stub(Some(std::env::temp_dir().join("omgui-missing-sandbox-stub")));
     let mut events = service.subscribe();
     let template = SessionConfig { session_id: "parent".into(), cwd: repo.path().into(), ..SessionConfig::default() };
     let admission = Admission {
@@ -391,17 +396,17 @@ async fn an_admitted_run_is_rechecked_before_any_provider_starts() {
     let spec = service.host_tool_admitted(Arc::new(Scripted::default()), &template, admission).expect("the local provider is offered");
     assert!(spec.input_schema["properties"].get("options").is_none(), "a locked tool advertises no options");
 
-    let denied = (spec.run)(CallCtx { session_id: "delegate".into(), ..Default::default() }, json!({"task": "x", "kind": "local"}))
-        .await.unwrap_err();
-    assert_eq!((denied.code, denied.message.as_str()), (Errc::PermissionDenied, "the caller is not admitted"));
-    assert!(events.try_recv().is_err(), "a denied caller starts nothing and emits no run");
-    assert_eq!(seen.load(Ordering::Relaxed), 0, "a denied caller never reaches the run lifecycle");
-
-    let refused = (spec.run)(CallCtx { session_id: "parent".into(), ..Default::default() },
-        json!({"task": "x", "kind": "local", "options": {"network": true}})).await.unwrap_err();
-    assert_eq!(refused.code, Errc::PermissionDenied);
-    assert!(events.try_recv().is_err(), "a refused option emits no run");
-    assert_eq!(seen.load(Ordering::Relaxed), 0, "a refused option never reaches the run lifecycle");
+    for (caller, args, message) in [
+        ("delegate", json!({"task": "x", "kind": "local"}), "the caller is not admitted"),
+        ("parent", json!({"task": "x", "kind": "local", "options": {"network": true}}),
+            "sandbox_task options aren't available in this session; the saved sandbox settings decide its access"),
+    ] {
+        let error = (spec.run)(CallCtx { session_id: caller.into(), ..Default::default() }, args).await.unwrap_err();
+        assert_eq!(error.code, Errc::PermissionDenied, "{caller}");
+        assert_eq!(error.message, message);
+        assert!(events.try_recv().is_err(), "a refused request by {caller} emits no run");
+        assert!(seen.is_empty(), "a refused request by {caller} never reaches the run lifecycle");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -416,30 +421,23 @@ async fn cancellation_stops_the_worker_and_waits_for_its_teardown() {
 #[tokio::test(flavor = "multi_thread")]
 async fn denied_worker_approvals_are_refused_and_observed_natively() {
     let workspace = tempfile::tempdir().unwrap();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let observed = Arc::clone(&seen);
-    let service = service().with_observer(Arc::new(move |event: SandboxEvent| {
-        observed.lock().unwrap().push(match event {
-            SandboxEvent::Started(_) => "started",
-            SandboxEvent::Finished { .. } => "finished",
-            SandboxEvent::Failed { .. } => "failed",
-        });
-    }));
+    let (service, mut seen) = observed_service();
     let adapter = Arc::new(Scripted {
         asks: true,
         check: Some(|config| assert!(config.allowed_tools.is_empty() && config.session_events.is_none(), "an admitted worker inherits no exemptions or event sinks")),
         ..Scripted::default()
     });
-    let log = Arc::clone(&adapter.log);
-    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _) = mpsc::unbounded_channel();
     let template = SessionConfig {
         allowed_tools: vec!["Bash".into()], session_events: Some(events), ..parent(&workspace)
     };
-    let spec = service.host_tool_admitted(adapter, &template, admission()).unwrap();
+    let spec = service.host_tool_admitted(adapter.clone(), &template, admission()).unwrap();
     let args = json!({"task": "Write the notes", "kind": "local", "isolation": false});
     run_task(spec, args).await.unwrap();
-    assert_eq!(log.lock().unwrap().clone(), ["deny by host"], "a worker approval is refused, never blanket-allowed");
-    assert_eq!(seen.lock().unwrap().clone(), ["started", "finished"], "a native observer sees the run without a subscriber");
+    assert_eq!(adapter.log.lock().unwrap().as_slice(), ["deny by host"], "a worker approval is refused, never blanket-allowed");
+    assert!(matches!(seen.try_recv(), Ok(SandboxEvent::Started(_))));
+    assert!(matches!(seen.try_recv(), Ok(SandboxEvent::Finished { .. })));
+    assert!(seen.is_empty(), "a native observer sees exactly one run without a subscriber");
 }
 
 #[test]
@@ -474,7 +472,7 @@ async fn omitted_isolation_uses_a_git_checkout_and_preserves_existing_edits() {
     std::fs::write(repo.path().join("tracked.txt"), "host draft\n").unwrap();
     std::fs::write(repo.path().join("draft.txt"), "untracked host\n").unwrap();
     let service = service();
-    let mut events = service.subscribe();
+    let events = service.subscribe();
     let (spec, adapter) = scripted_tool(&service, &repo, vec![
         read("tracked.txt"),
         read("draft.txt"),
@@ -483,20 +481,15 @@ async fn omitted_isolation_uses_a_git_checkout_and_preserves_existing_edits() {
     ]);
     assert_eq!(spec.input_schema["properties"]["isolation"]["default"], true);
     let args = json!({"task": "Edit the notes", "kind": "local"});
-    let result = run_task(spec, args).await.unwrap();
-    let log = adapter.log.lock().unwrap().clone();
+    let patch = isolated_patch(spec, args, events).await;
+    let log = adapter.log.lock().unwrap();
     assert_eq!(log[0], "host draft\n");
     assert_eq!(log[1], "untracked host\n");
-    let patch = result.patch.expect("omitted isolation returns a patch");
     assert!(patch.contains("-host draft") && patch.contains("+worker edit") && patch.contains("+worker file"), "{patch}");
     assert!(!patch.contains("draft.txt"), "{patch}");
     assert_eq!(std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(), "host draft\n");
     assert_eq!(std::fs::read_to_string(repo.path().join("draft.txt")).unwrap(), "untracked host\n");
     assert!(!repo.path().join("new.txt").exists());
-    let SandboxEvent::Started(run) = events.recv().await.unwrap() else { panic!("a start first") };
-    assert!(run.isolated);
-    let SandboxEvent::Finished { patch: Some(sent), .. } = events.recv().await.unwrap() else { panic!("the finish with its patch") };
-    assert_eq!(sent, patch);
 }
 
 #[tokio::test(flavor = "multi_thread")]

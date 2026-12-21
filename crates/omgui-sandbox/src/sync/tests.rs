@@ -60,47 +60,45 @@ fn apply_touches_only_what_the_sandbox_changed() {
 fn copy_back_refuses_a_replaced_workspace_directory() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
-    let staging = root.path().join("staging");
     let elsewhere = root.path().join("other");
     std::fs::create_dir_all(workspace.join("nested")).unwrap();
-    std::fs::create_dir_all(staging.join("nested")).unwrap();
     std::fs::create_dir(&elsewhere).unwrap();
     let baseline = manifest(&workspace, LIMITS).unwrap();
     std::fs::remove_dir(workspace.join("nested")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, workspace.join("nested")).unwrap();
-    std::fs::write(staging.join("nested/guest.txt"), b"guest content").unwrap();
+    let staging = tree(root.path(), "staging", &[("nested/guest.txt", "guest content")]);
     let error = apply(&workspace, &staging, &baseline).unwrap_err();
     assert_eq!(error.code, Errc::Conflict);
     assert!(!elsewhere.join("guest.txt").exists(), "copy-back must not follow the replacement link");
 }
 
+fn conflict(root: &Path, initial: &[(&str, &str)], (path, edit): (&str, &str), returned: &[(&str, &str)]) -> (PathBuf, Error) {
+    let workspace = tree(root, "ws", initial);
+    let base = manifest(&workspace, LIMITS).unwrap();
+    let host_file = workspace.join(path);
+    std::fs::write(&host_file, edit).unwrap();
+    let staging = tree(root, "staging", returned);
+    let error = apply(&workspace, &staging, &base).unwrap_err();
+    assert_eq!(error.code, Errc::Conflict);
+    assert_eq!(std::fs::read_to_string(host_file).unwrap(), edit);
+    (workspace, error)
+}
+
 #[test]
 fn apply_keeps_host_edits_and_reports_them() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = tree(root.path(), "ws", &[("changed.txt", "a")]);
-    let base = manifest(&workspace, LIMITS).unwrap();
-    std::fs::write(workspace.join("changed.txt"), "host!").unwrap();
-    let staging = tree(root.path(), "staging", &[("changed.txt", "sb")]);
-
-    let error = apply(&workspace, &staging, &base).unwrap_err();
-    assert_eq!(error.code, Errc::Conflict);
+    let (_, error) = conflict(root.path(), &[("changed.txt", "a")], ("changed.txt", "host!"), &[("changed.txt", "sb")]);
     assert!(error.message.contains("changed.txt changed on this machine during the run"), "{error}", error = error.message);
-    assert_eq!(std::fs::read_to_string(workspace.join("changed.txt")).unwrap(), "host!");
 }
 
 #[test]
 fn apply_refuses_every_change_when_any_file_conflicts() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = tree(root.path(), "ws", &[("changed.txt", "a"), ("other.txt", "a"), ("gone.txt", "a")]);
-    let base = manifest(&workspace, LIMITS).unwrap();
-    std::fs::write(workspace.join("changed.txt"), "host!").unwrap();
-    let staging = tree(root.path(), "staging", &[("changed.txt", "sb"), ("other.txt", "sb"), ("new.txt", "new")]);
-
-    let error = apply(&workspace, &staging, &base).unwrap_err();
-    assert_eq!(error.code, Errc::Conflict);
+    let initial = [("changed.txt", "a"), ("other.txt", "a"), ("gone.txt", "a")];
+    let returned = [("changed.txt", "sb"), ("other.txt", "sb"), ("new.txt", "new")];
+    let (workspace, error) = conflict(root.path(), &initial, ("changed.txt", "host!"), &returned);
     assert!(error.to_string().contains("changed.txt changed on this machine during the run"), "{error}");
     assert!(error.to_string().contains("no sandbox changes were applied"), "the error must not imply the rest landed: {error}");
-    assert_eq!(std::fs::read_to_string(workspace.join("changed.txt")).unwrap(), "host!");
     assert_eq!(std::fs::read_to_string(workspace.join("other.txt")).unwrap(), "a");
     assert_eq!(std::fs::read_to_string(workspace.join("gone.txt")).unwrap(), "a");
     assert!(!workspace.join("new.txt").exists());
@@ -123,13 +121,8 @@ fn apply_handles_file_and_directory_replacements() {
 #[test]
 fn directory_replacement_refuses_new_host_files_before_removing_anything() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = tree(root.path(), "ws", &[("dir/sub/old", "old")]);
-    let base = manifest(&workspace, LIMITS).unwrap();
-    std::fs::write(workspace.join("dir/sub/new"), "host").unwrap();
-    let staging = tree(root.path(), "staging", &[("dir", "guest")]);
-    assert_eq!(apply(&workspace, &staging, &base).unwrap_err().code, Errc::Conflict);
+    let (workspace, _) = conflict(root.path(), &[("dir/sub/old", "old")], ("dir/sub/new", "host"), &[("dir", "guest")]);
     assert_eq!(std::fs::read_to_string(workspace.join("dir/sub/old")).unwrap(), "old");
-    assert_eq!(std::fs::read_to_string(workspace.join("dir/sub/new")).unwrap(), "host");
 }
 
 #[test]
