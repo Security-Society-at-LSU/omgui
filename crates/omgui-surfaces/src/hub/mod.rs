@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 #[derive(Clone, Debug)]
 pub struct HubConfig {
@@ -151,23 +151,7 @@ pub enum HubEvent {
 struct Admission {
     closed: bool,
     retired: HashSet<String>,
-    pending: HashMap<Option<String>, usize>,
-}
-
-struct Admit<'a> {
-    hub: &'a SurfaceHub,
-    owner: Option<String>,
-}
-
-impl Drop for Admit<'_> {
-    fn drop(&mut self) {
-        let mut admission = self.hub.admission.locked();
-        let count = admission.pending.get_mut(&self.owner).expect("admitted open");
-        *count -= 1;
-        if *count == 0 { admission.pending.remove(&self.owner); }
-        drop(admission);
-        self.hub.admission_changed.notify_waiters();
-    }
+    pending: HashMap<Option<String>, watch::Sender<()>>,
 }
 
 pub struct SurfaceHub {
@@ -181,7 +165,6 @@ pub struct SurfaceHub {
     declared: Mutex<BTreeMap<String, Vec<SurfaceInfo>>>,
     open: Mutex<Vec<Opened>>,
     admission: Mutex<Admission>,
-    admission_changed: Notify,
     vm_slots: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     events: broadcast::Sender<HubEvent>,
 }
@@ -198,7 +181,6 @@ impl SurfaceHub {
             declared: Mutex::default(),
             open: Mutex::new(Vec::new()),
             admission: Mutex::default(),
-            admission_changed: Notify::new(),
             vm_slots: Mutex::default(),
             events: broadcast::channel(64).0,
             config,
@@ -217,7 +199,7 @@ impl SurfaceHub {
         let _ = self.events.send(event);
     }
 
-    fn admit(&self, owner: Option<&str>) -> Result<Admit<'_>> {
+    fn admit(&self, owner: Option<&str>) -> Result<watch::Receiver<()>> {
         let mut admission = self.admission.locked();
         Errc::Closed.reject_if(admission.closed, "the surface hub is closed")?;
         if let Some(owner) = owner
@@ -225,29 +207,33 @@ impl SurfaceHub {
         {
             return Err(omgui_util_api::error::err(Errc::Rejected, format!("session {owner} has no surfaces to open")));
         }
-        *admission.pending.entry(owner.map(str::to_owned)).or_default() += 1;
-        Ok(Admit { hub: self, owner: owner.map(str::to_owned) })
-    }
-
-    async fn wait_until(&self, done: impl Fn(&Admission) -> bool) {
-        loop {
-            let changed = self.admission_changed.notified();
-            if done(&self.admission.locked()) { return; }
-            changed.await;
+        let pending = &mut admission.pending;
+        if pending.len() == pending.capacity() {
+            pending.retain(|_, owner| !owner.is_closed());
         }
+        Ok(pending.entry(owner.map(str::to_owned)).or_insert_with(|| watch::Sender::new(())).subscribe())
     }
 
     pub async fn retire_owner(&self, owner: &str) {
-        self.admission.locked().retired.insert(owner.to_owned());
-        self.admission_changed.notify_waiters();
-        let owner = Some(owner.to_owned());
-        self.wait_until(|admission| !admission.pending.contains_key(&owner)).await;
+        let pending = {
+            let mut admission = self.admission.locked();
+            admission.retired.insert(owner.to_owned());
+            admission.pending.get(&Some(owner.to_owned())).cloned()
+        };
+        if let Some(pending) = pending {
+            pending.closed().await;
+        }
     }
 
     pub async fn close_admission(&self) {
-        self.admission.locked().closed = true;
-        self.admission_changed.notify_waiters();
-        self.wait_until(|admission| admission.pending.is_empty()).await;
+        let pending = {
+            let mut admission = self.admission.locked();
+            admission.closed = true;
+            admission.pending.values().cloned().collect::<Vec<_>>()
+        };
+        for owner in pending {
+            owner.closed().await;
+        }
     }
 
     fn vm_slot(&self, address: &str) -> Arc<AsyncMutex<()>> {

@@ -1,11 +1,11 @@
 use super::*;
 
 fn ptr(mask: u8, x: u16, y: u16) -> Vec<u8> {
-    Msg::Pointer { mask, x, y }.bytes()
+    [5, mask].into_iter().chain(x.to_be_bytes()).chain(y.to_be_bytes()).collect()
 }
 
 fn key(down: bool, keysym: u32) -> Vec<u8> {
-    Msg::Key { down, keysym }.bytes()
+    [4, u8::from(down), 0, 0].into_iter().chain(keysym.to_be_bytes()).collect()
 }
 
 #[test]

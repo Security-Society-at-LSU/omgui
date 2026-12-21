@@ -122,24 +122,17 @@ pub(crate) enum ModifierKey {
     Meta,
 }
 
-impl TryFrom<MouseButton> for ClickButton {
-    type Error = MouseButton;
-    fn try_from(b: MouseButton) -> std::result::Result<Self, MouseButton> {
-        match b {
-            MouseButton::Left => Ok(Self::Left),
-            MouseButton::Middle => Ok(Self::Middle),
-            MouseButton::Right => Ok(Self::Right),
-            MouseButton::Back | MouseButton::Forward => Err(b),
-        }
+impl ClickButton {
+    pub(crate) fn from_mouse(button: MouseButton) -> Result<Self> {
+        [Self::Left, Self::Middle, Self::Right].into_iter().find(|b| b.mouse() == button)
+            .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("{CLICK} takes left, middle and right clicks")))
     }
-}
 
-impl From<ClickButton> for MouseButton {
-    fn from(b: ClickButton) -> Self {
-        match b {
-            ClickButton::Left => Self::Left,
-            ClickButton::Middle => Self::Middle,
-            ClickButton::Right => Self::Right,
+    fn mouse(self) -> MouseButton {
+        match self {
+            Self::Left => MouseButton::Left,
+            Self::Middle => MouseButton::Middle,
+            Self::Right => MouseButton::Right,
         }
     }
 }
@@ -246,7 +239,7 @@ pub(crate) fn scoped(hub: &Arc<SurfaceHub>, scope: Option<&'static str>) -> Vec<
             }
             let opened = c.pixel(&a.uri).await?;
             let modifiers = modifiers(&a.modifiers);
-            let button = MouseButton::from(a.button);
+            let button = a.button.mouse();
             let presses = (0..a.count).flat_map(|_| [true, false]);
             let clicks = presses.map(|pressed| Input::MouseButton { x: a.x, y: a.y, button, pressed, modifiers });
             c.input(&opened, std::iter::once(Input::MouseMove { x: a.x, y: a.y }).chain(clicks)).await?;

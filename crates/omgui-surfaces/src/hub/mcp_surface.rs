@@ -54,7 +54,7 @@ impl Shared {
         *self.size.locked() = (width, height);
         let region = Rect { x: 0, y: 0, width, height };
         let frame = Frame { seq: 0, captured_us: now_us(), input_seq, width, height, region, encoding: Encoding::Png, keyframe: true, data: png };
-        self.feed.publish(frame);
+        self.feed.publish_live(frame);
         Ok(())
     }
 
@@ -67,9 +67,7 @@ impl Shared {
             }
             Input::MouseButton { x, y, button, pressed: false, modifiers } => {
                 if self.press.locked().take() != Some(button) { return Ok(()); }
-                let Ok(button) = ClickButton::try_from(button) else {
-                    return fail(Errc::Unsupported, format!("{CLICK} takes left, middle and right clicks"));
-                };
+                let button = ClickButton::from_mouse(button)?;
                 let args = ClickArgs { uri: uri(), x, y, button, count: 1, modifiers: modifier_keys(modifiers) };
                 (CLICK, serde_json::to_value(args)?)
             }
@@ -105,7 +103,7 @@ impl McpSurface {
             wake: Notify::new(),
             press: Mutex::new(None),
         });
-        let poll = pixel.then(|| OwnedTask::new(tokio::spawn(poll(Arc::downgrade(&shared)))));
+        let poll = pixel.then(|| OwnedTask::new(tokio::spawn(poll(shared.clone()))));
         Self { _poll: poll, shared }
     }
 
@@ -118,8 +116,8 @@ impl McpSurface {
     }
 }
 
-async fn poll(surface: std::sync::Weak<Shared>) {
-    while let Some(shared) = surface.upgrade() {
+async fn poll(shared: Arc<Shared>) {
+    loop {
         if shared.feed.viewers() > 0
             && let Err(error) = shared.publish().await
         {

@@ -1,4 +1,5 @@
 use crate::protocol;
+use crate::vnc::decode::ENCODINGS;
 use omgui_util_api::error::{Errc, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -68,9 +69,10 @@ pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S,
     let name = read_string(stream).await?;
 
     let mut setup = Vec::with_capacity(64);
-    for msg in [Msg::SetPixelFormat, Msg::SetEncodings(&crate::vnc::decode::ENCODINGS), Msg::UpdateRequest { incremental: false, width, height }] {
-        msg.write(&mut setup);
-    }
+    setup.extend([0, 0, 0, 0].iter().chain(&PIXEL_FORMAT));
+    setup.extend([2, 0].into_iter().chain((ENCODINGS.len() as u16).to_be_bytes()));
+    setup.extend(ENCODINGS.into_iter().flat_map(i32::to_be_bytes));
+    update_request(&mut setup, false, width, height);
     stream.write_all(&setup).await?;
     Ok(ServerInit { width, height, name })
 }
@@ -106,37 +108,8 @@ async fn read_string<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Msg<'a> {
-    SetPixelFormat,
-    SetEncodings(&'a [i32]),
-    UpdateRequest { incremental: bool, width: u16, height: u16 },
-    Key { down: bool, keysym: u32 },
-    Pointer { mask: u8, x: u16, y: u16 },
-}
-
-impl Msg<'_> {
-    pub fn write(self, buf: &mut Vec<u8>) {
-        match self {
-            Self::SetPixelFormat => buf.extend([0, 0, 0, 0].iter().chain(&PIXEL_FORMAT)),
-            Self::SetEncodings(list) => {
-                buf.extend([2, 0].into_iter().chain((list.len() as u16).to_be_bytes()));
-                buf.extend(list.iter().flat_map(|e| e.to_be_bytes()));
-            }
-            Self::UpdateRequest { incremental, width, height } => {
-                buf.extend([3, u8::from(incremental), 0, 0, 0, 0].into_iter().chain(width.to_be_bytes()).chain(height.to_be_bytes()));
-            }
-            Self::Key { down, keysym } => buf.extend([4, u8::from(down), 0, 0].into_iter().chain(keysym.to_be_bytes())),
-            Self::Pointer { mask, x, y } => buf.extend([5, mask].into_iter().chain(x.to_be_bytes()).chain(y.to_be_bytes())),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn bytes(self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        self.write(&mut buf);
-        buf
-    }
+pub(super) fn update_request(buf: &mut Vec<u8>, incremental: bool, width: u16, height: u16) {
+    buf.extend([3, u8::from(incremental), 0, 0, 0, 0].into_iter().chain(width.to_be_bytes()).chain(height.to_be_bytes()));
 }
 
 pub(crate) fn vnc_response(password: &[u8], challenge: &[u8; 16]) -> [u8; 16] {

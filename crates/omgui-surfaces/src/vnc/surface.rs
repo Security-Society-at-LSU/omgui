@@ -1,9 +1,9 @@
 use crate::feed::FrameFeed;
 use crate::mode_error;
-use crate::pixels::{RgbaImage, encode_png, region_fits};
+use crate::pixels::{RgbaImage, region_fits};
 use crate::vnc::decode::{Decoders, Update, read_rect, skip};
 use crate::vnc::input::InputState;
-use crate::vnc::proto::{self, Msg};
+use crate::vnc::proto;
 use crate::protocol;
 use crate::vnc::server::Endpoint;
 use async_trait::async_trait;
@@ -101,8 +101,7 @@ impl Surface for RfbSurface {
 
     async fn screenshot(&self) -> Result<Bytes> {
         let fb = self.shared.picture.locked().fb.clone();
-        let png = tokio::task::spawn_blocking(move || encode_png(fb.width, fb.height, &fb.data)).await.map_err(omgui_task::join_error)??;
-        Ok(Bytes::from(png))
+        tokio::task::spawn_blocking(move || fb.to_png()).await.map_err(omgui_task::join_error)?.map(Bytes::from)
     }
 }
 
@@ -211,7 +210,7 @@ impl Shared {
                 }
                 Update::Copy { x, y } if inside(Rect { x, y, ..r }) => self.picture.locked().fb.copy_rect(x, y, r),
                 Update::Copy { x, y } => return Err(protocol(format!("CopyRect source {x},{y} outside"))),
-                Update::Blit => self.picture.locked().fb.blit(r, &dec.scratch.data)?,
+                Update::Blit(data) => self.picture.locked().fb.blit(r, data)?,
             }
             if r.width > 0 && r.height > 0 {
                 dirty = Some(union(dirty, r));
@@ -233,7 +232,7 @@ impl Shared {
         if full.width == 0 || full.height == 0 {
             return;
         }
-        self.feed.publish(Frame {
+        self.feed.publish_live(Frame {
             seq: 0,
             captured_us: now_us(),
             input_seq: pic.input_seq,
@@ -258,7 +257,7 @@ impl Shared {
                 return Ok(());
             }
         }
-        Msg::UpdateRequest { incremental: true, width: width as u16, height: height as u16 }.write(buf);
+        proto::update_request(buf, true, width as u16, height as u16);
         stream.write_all(buf).await?;
         if let Some(event) = event { self.requested_input_seq.store(event.seq, Ordering::Release); }
         Ok(())

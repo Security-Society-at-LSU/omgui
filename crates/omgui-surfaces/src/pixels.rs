@@ -9,17 +9,6 @@ fn codec(format: &'static str) -> impl Fn(String) -> Error {
 
 pub const MAX_EDGE: u32 = 8192;
 
-#[derive(Default)]
-pub struct Decoder {}
-
-impl Decoder {
-    pub fn apply(&mut self, frame: &Frame, dst: &mut [u8], width: u32, height: u32) -> Result<bool> {
-        apply_still(dst, width, height, frame).map(|()| true)
-    }
-
-    pub fn reset(&mut self) {}
-}
-
 pub fn rgba_len(width: u32, height: u32) -> Option<usize> {
     (width as usize).checked_mul(height as usize)?.checked_mul(4)
 }

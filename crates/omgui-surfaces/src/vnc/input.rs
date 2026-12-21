@@ -1,6 +1,5 @@
 use crate::vnc::keysym::{self, ALT_L, CONTROL_L, SHIFT_L, SUPER_L};
 use omgui_util_api::error::{Errc, Result, fail};
-use crate::vnc::proto::Msg;
 use omgui_base_api::surface::{Input, Modifiers, MouseButton};
 
 const WHEEL_UP: u8 = 1 << 3;
@@ -16,6 +15,10 @@ pub(crate) struct InputState {
     scroll_y: f32,
 }
 
+fn key_event(buf: &mut Vec<u8>, down: bool, sym: u32) {
+    buf.extend([4, u8::from(down), 0, 0].into_iter().chain(sym.to_be_bytes()));
+}
+
 impl InputState {
     pub fn encode(&mut self, input: &Input, width: u32, height: u32, scroll_step: f32, buf: &mut Vec<u8>) -> Result<()> {
         let wanted = match input {
@@ -25,11 +28,15 @@ impl InputState {
         };
         let extra = wanted.map_or([None; 4], |m| self.extra(m));
         for &sym in extra.iter().flatten() {
-            Msg::Key { down: true, keysym: sym }.write(buf);
+            key_event(buf, true, sym);
         }
-        let pointer = |mask, x, y| Msg::Pointer { mask, x: coordinate(x, width), y: coordinate(y, height) };
+        let pointer = |mask, x, y| {
+            let [xh, xl] = coordinate(x, width).to_be_bytes();
+            let [yh, yl] = coordinate(y, height).to_be_bytes();
+            [5, mask, xh, xl, yh, yl]
+        };
         match input {
-            Input::MouseMove { x, y } => pointer(self.buttons, *x, *y).write(buf),
+            Input::MouseMove { x, y } => buf.extend(pointer(self.buttons, *x, *y)),
             Input::MouseButton { x, y, button, pressed, .. } => {
                 let bit = match button {
                     MouseButton::Left => 1,
@@ -39,17 +46,17 @@ impl InputState {
                     MouseButton::Forward => return fail(Errc::Unsupported, "RFB pointer events have no forward button"),
                 };
                 if *pressed { self.buttons |= bit } else { self.buttons &= !bit }
-                pointer(self.buttons, *x, *y).write(buf);
+                buf.extend(pointer(self.buttons, *x, *y));
             }
             Input::Scroll { x, y, dx, dy, .. } => {
                 let release = pointer(self.buttons, *x, *y);
-                release.write(buf);
+                buf.extend(release);
                 let mut wheel = |clicks: i32, positive: u8, negative: u8| {
                     let bit = if clicks > 0 { positive } else { negative };
                     let press = pointer(self.buttons | bit, *x, *y);
                     for _ in 0..clicks.unsigned_abs() {
-                        press.write(buf);
-                        release.write(buf);
+                        buf.extend(press);
+                        buf.extend(release);
                     }
                 };
                 wheel(take_clicks(&mut self.scroll_y, *dy, scroll_step), WHEEL_DOWN, WHEEL_UP);
@@ -66,7 +73,7 @@ impl InputState {
                     "Meta" => held.meta = *pressed,
                     _ => {}
                 }
-                Msg::Key { down: *pressed, keysym: sym }.write(buf);
+                key_event(buf, *pressed, sym);
             }
             Input::Text { text } => {
                 let mut chars = text.chars().peekable();
@@ -75,14 +82,14 @@ impl InputState {
                         continue;
                     }
                     let sym = keysym::char_keysym(c).ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("no X11 keysym for key {c:?}")))?;
-                    Msg::Key { down: true, keysym: sym }.write(buf);
-                    Msg::Key { down: false, keysym: sym }.write(buf);
+                    key_event(buf, true, sym);
+                    key_event(buf, false, sym);
                 }
             }
             Input::Resize { .. } => {}
         }
         for &sym in extra.iter().rev().flatten() {
-            Msg::Key { down: false, keysym: sym }.write(buf);
+            key_event(buf, false, sym);
         }
         Ok(())
     }
