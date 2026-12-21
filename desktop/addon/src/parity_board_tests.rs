@@ -8,7 +8,7 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolOutput};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_harness_api::{Availability, Capabilities, Prompt};
-use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind, Patch, PatchSink, TextUpdate, TurnStatus, Value, attr};
+use omgui_core_api::{CallStatus, DecisionStatus, Dom, Draft, ElementKind, PatchSink, TurnStatus, Value, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
 use omgui_harness::testing::ScriptedAdapter;
@@ -17,26 +17,29 @@ use omgui_mcp::{Manager, ServerSpec, allow_all, to_output};
 use omgui_util_api::error::{Errc, Result, fail};
 use serde_json::{Value as Json, json};
 
-const LEAD: &str = "lead";
+pub(super) const LEAD: &str = "lead";
 
-fn application(dir: &Path) -> Application {
+pub(super) fn configured_app(dir: &Path) -> Application {
     let app = Application::open_local(dir.into(), NodeKey([1; 32]), "test-node".into()).unwrap();
     app.config().edit(|config| {
-        for harness in ["omp", "claude"] {
-            config.set_session_hook(harness, SessionHook::Advisor, false);
-        }
+        for harness in ["omp", "claude"] { config.set_session_hook(harness, SessionHook::Advisor, false); }
     }).unwrap();
+    app
+}
+
+fn application(dir: &Path) -> Application {
+    let app = configured_app(dir);
     crate::install_extensions(&app).unwrap();
     app
 }
 
-async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
+pub(super) async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if let Some(value) = condition() { return value; }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }).await.expect("the board action settles")
+    }).await.expect("the orchestrated action settles")
 }
 
 fn snapshot(app: &Application) -> Json {
@@ -56,18 +59,23 @@ fn permissions(app: &Application, session: &str, mode: &str) {
         "request":{"kind":"permissions", "mode":mode}}), true).unwrap();
 }
 
-fn boards(app: &Application) -> Boards {
+pub(super) fn boards(app: &Application) -> Boards {
     Boards::open(app.data_dir().join("extensions/jam/boards")).unwrap()
 }
 
-fn omp_app(dir: &Path) -> (Application, ScriptedAdapter) {
-    let app = application(dir);
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    add_omp(&app, adapter.clone());
-    (app, adapter)
+fn omp() -> ScriptedAdapter {
+    ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
 }
 
-fn add_omp(app: &Application, adapter: impl Adapter + 'static) {
+async fn jam(lead: ScriptedAdapter) -> (tempfile::TempDir, Application, ScriptedAdapter) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = application(dir.path());
+    add_omp(&app, lead.clone());
+    session(&app, LEAD).await;
+    (dir, app, lead)
+}
+
+fn add_omp(app: &Application, adapter: ScriptedAdapter) {
     app.register_adapter(Arc::new(adapter), &["always-ask"]);
 }
 
@@ -82,10 +90,10 @@ fn lead_context(app: &Application, text: &str) -> Option<String> {
     message.str_attr(attr::APP_CONTEXT).map(str::to_owned)
 }
 
-async fn session(app: &Application, id: &str, text: &str) {
+async fn session(app: &Application, id: &str) {
     app.start("omp", SessionConfig { session_id: id.into(), cwd: app.data_dir().into(),
         approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
-    prompt(app, id, text).await;
+    prompt(app, id, "jammin").await;
 }
 
 async fn host_call(app: &Application, session: &str, name: &str, args: Json) -> ToolOutput {
@@ -110,8 +118,8 @@ async fn board_call(app: &Application, session: &str, name: &str, args: Json, un
 
 fn posted(text: &str) -> &str { text.strip_prefix("Posted ").unwrap().split_whitespace().next().unwrap() }
 
-fn writer(app: &Application, session: &str) -> Arc<SessionWriter> {
-    app.library().live(session).unwrap().writer
+fn writer(app: &Application) -> Arc<SessionWriter> {
+    app.library().live(LEAD).unwrap().writer
 }
 
 fn start_turn(writer: &SessionWriter) -> NodeId {
@@ -119,23 +127,23 @@ fn start_turn(writer: &SessionWriter) -> NodeId {
     writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap().node
 }
 
-async fn delegate(app: &Application, root: &str) -> (String, ScriptedAdapter) {
+async fn delegate(app: &Application) -> (String, ScriptedAdapter) {
     let child = ScriptedAdapter::new("omp").capabilities(Capabilities { queue_mid_turn: true, ..Capabilities::host_tools() })
         .with_delegation_access(&[AccessLevel::ReadOnly]);
     add_omp(app, child.clone());
     let args = json!({"harness":"omp", "role":"reviewer", "title":"Design review", "task":"Review the proposal", "request_id":"review"});
-    let result = delegate_call(app, root, args).await;
+    let result = delegate_call(app, args).await;
     assert_eq!(result["status"], "done");
     (result["id"].as_str().unwrap().to_owned(), child)
 }
 
-async fn delegate_call(app: &Application, root: &str, args: Json) -> Json {
-    let writer = writer(app, root);
+async fn delegate_call(app: &Application, args: Json) -> Json {
+    let writer = writer(app);
     let turn = writer.with_dom(|dom| dom.children_of_kind(dom.root().unwrap().id, ElementKind::Turn).last().unwrap().id);
     let call = writer.commit(Draft::insert(turn, ElementKind::Call,
         [(attr::TOOL, Value::from("mcp__loa__delegate")), (attr::STATUS, CallStatus::Running.into())], "")).unwrap().node;
     writer.commit(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")], args.to_string())).unwrap();
-    let result = serde_json::from_str(&ok(host_call(app, root, "delegate", args).await)).unwrap();
+    let result = serde_json::from_str(&ok(host_call(app, LEAD, "delegate", args).await)).unwrap();
     writer.commit(Draft::set(call, attr::STATUS, CallStatus::Done)).unwrap();
     result
 }
@@ -165,12 +173,10 @@ impl Adapter for RejectedLaunch {
 
 #[tokio::test]
 async fn a_delegate_that_fails_to_launch_never_appears_in_history_or_joins_the_board() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = omp_app(dir.path());
-    session(&app, LEAD, "jammin").await;
+    let (dir, app, _) = jam(omp()).await;
     let adapter = Arc::new(RejectedLaunch::default());
     app.register_adapter(adapter.clone(), &["always-ask"]);
-    let launch = delegate_call(&app, LEAD, json!({"harness":"omp", "role":"reviewer", "task":"Review the proposal"}));
+    let launch = delegate_call(&app, json!({"harness":"omp", "role":"reviewer", "task":"Review the proposal"}));
     let (result, ()) = tokio::join!(launch, async {
         tokio::time::timeout(Duration::from_secs(4), adapter.inserted.notified()).await.unwrap();
         let rows = app.list().unwrap();
@@ -190,9 +196,7 @@ async fn a_delegate_that_fails_to_launch_never_appears_in_history_or_joins_the_b
 
 #[tokio::test]
 async fn jammin_attaches_the_board_and_second_send_keeps_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, lead) = omp_app(dir.path());
-    session(&app, LEAD, "jammin").await;
+    let (_dir, app, lead) = jam(omp()).await;
     assert_eq!(snapshot(&app)["root"], LEAD);
     assert!(lead.seen().prompts[0].contains("board_titles"));
     assert!(lead_context(&app, "jammin").unwrap().contains("board_titles"));
@@ -211,13 +215,9 @@ async fn jammin_attaches_the_board_and_second_send_keeps_it() {
 
 #[tokio::test]
 async fn authored_text_survives_jam_context() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, lead) = omp_app(dir.path());
-    session(&app, LEAD, "jammin").await;
+    let (_dir, app, lead) = jam(omp()).await;
     let titles = ["Review brief", "Release checklist", "Test report"];
-    let ids: Vec<_> = titles.iter()
-        .map(|title| post(&app, title, "Detail"))
-        .collect();
+    let ids = titles.map(|title| post(&app, title, "Detail"));
 
     let authored = "Jam board: 0 unread";
     prompt(&app, LEAD, authored).await;
@@ -238,12 +238,10 @@ async fn authored_text_survives_jam_context() {
 
 #[tokio::test]
 async fn delegate_receives_the_task_and_public_titles_but_not_post_bodies() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _) = omp_app(dir.path());
-    session(&app, LEAD, "jammin").await;
+    let (_dir, app, _) = jam(omp()).await;
     board_call(&app, LEAD, "board_post", json!({"title":"Release preview", "content":"Public body marker"}), 0).await;
     board_call(&app, LEAD, "board_post", json!({"title":"Later discussion", "content":"Another public note"}), 0).await;
-    let (child, adapter) = delegate(&app, LEAD).await;
+    let (child, adapter) = delegate(&app).await;
     let opening = &adapter.seen().prompts[0];
     for fragment in ["Review the proposal", "board_titles", "board_status", "Release preview", "Later discussion"] {
         assert!(opening.contains(fragment), "missing {fragment:?} in {opening:?}");
@@ -254,19 +252,17 @@ async fn delegate_receives_the_task_and_public_titles_but_not_post_bodies() {
     app.shutdown().await.unwrap();
 }
 
-fn status_is(app: &Application, root: &str, state: &str) -> bool {
-    snapshot(app)["members"].as_array().unwrap().iter().any(|m| m["id"] == root && m["state"] == state)
+fn status_is(app: &Application, state: &str) -> bool {
+    snapshot(app)["members"].as_array().unwrap().iter().any(|m| m["id"] == LEAD && m["state"] == state)
 }
 
 #[tokio::test]
 async fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, lead) = omp_app(dir.path());
-    session(&app, LEAD, "jammin").await;
+    let (_dir, app, lead) = jam(omp()).await;
     let first = board_call(&app, LEAD, "board_post", json!({"title":"Initial proposal", "content":"Proposal"}), 0).await;
-    let (child, adapter) = delegate(&app, LEAD).await;
+    let (child, adapter) = delegate(&app).await;
     let reply = board_call(&app, &child, "board_reply", json!({"post_id":posted(&first), "content":"Looks good"}), 1).await;
-    until(|| (lead.seen().prompts.len() >= 2 && status_is(&app, LEAD, "idle")).then_some(())).await;
+    until(|| (lead.seen().prompts.len() >= 2 && status_is(&app, "idle")).then_some(())).await;
     let seen = lead.seen();
     assert_eq!(seen.prompts.len(), 2);
     let reply_notice = &seen.prompts[1];
@@ -275,9 +271,9 @@ async fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
 
     add_omp(&app, lead.clone());
 
-    let writer = writer(&app, LEAD);
+    let writer = writer(&app);
     let turn = start_turn(&writer);
-    until(|| status_is(&app, LEAD, "working").then_some(())).await;
+    until(|| status_is(&app, "working").then_some(())).await;
 
     let one = post(&app, "Build finished", "See this, @lead.");
     let two = post(&app, "Tests passed", "See this too, @lead.");
@@ -288,11 +284,11 @@ async fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
     let decision = writer.commit(Draft::insert(turn, ElementKind::Decision,
         [(attr::KIND, Value::from(DecisionKind::Question)), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::TITLE, "Confirm the release".into())], "Proceed?")).unwrap().node;
     writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Waiting)).unwrap();
-    until(|| status_is(&app, LEAD, "waiting on input").then_some(())).await;
+    until(|| status_is(&app, "waiting on input").then_some(())).await;
 
     writer.commit(Draft::set(decision, attr::STATUS, DecisionStatus::Cancelled)).unwrap();
     writer.commit(Draft::set(turn, attr::STATUS, TurnStatus::Done)).unwrap();
-    until(|| (lead.seen().prompts.len() >= 3 && status_is(&app, LEAD, "idle")).then_some(())).await;
+    until(|| (lead.seen().prompts.len() >= 3 && status_is(&app, "idle")).then_some(())).await;
     let seen = lead.seen();
     assert_eq!(seen.prompts.len(), 3);
     assert!(seen.prompts[2].contains(&format!("#main {one} @user mentioned you: Build finished")));
@@ -300,23 +296,19 @@ async fn idle_replies_wake_the_author_and_busy_mentions_wait_for_one_notice() {
     assert_eq!(lead_context(&app, &seen.prompts[2]), None);
     assert_eq!(seen.interrupts, 0);
     app.close(LEAD, false).await.unwrap();
-    until(|| status_is(&app, LEAD, "done").then_some(())).await;
+    until(|| status_is(&app, "done").then_some(())).await;
     app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn mention_steers_busy_lead() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
-    let lead = ScriptedAdapter::new("omp")
-        .capabilities(Capabilities { queue_mid_turn: true, ..Capabilities::host_tools() });
+    let lead = omp().capabilities(Capabilities { queue_mid_turn: true, ..Capabilities::host_tools() });
+    let (_dir, app, lead) = jam(lead).await;
+    let (child, _) = delegate(&app).await;
     add_omp(&app, lead.clone());
-    session(&app, LEAD, "jammin").await;
-    let (child, _) = delegate(&app, LEAD).await;
-    add_omp(&app, lead.clone());
-    let writer = writer(&app, LEAD);
+    let writer = writer(&app);
     let turn = start_turn(&writer);
-    until(|| status_is(&app, LEAD, "working").then_some(())).await;
+    until(|| status_is(&app, "working").then_some(())).await;
 
     let post = board_call(&app, &child, "board_post", json!({"title":"Worker update", "content":"Ready for @lead."}), 0).await;
     let expected = format!("Jam board pings:\n- #main {} @reviewer mentioned you: Worker update", posted(&post));
@@ -360,46 +352,6 @@ async fn claude_uses_its_authenticated_loa_board_tools() {
     app.shutdown().await.unwrap();
 }
 
-struct ApprovalTool(ScriptedAdapter, &'static str);
-struct ApprovalCall(Arc<dyn PatchSink>, &'static str);
-
-impl PatchSink for ApprovalCall {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
-
-    fn commit_at(&self, mut draft: Draft, ts: i64) -> Result<Patch> {
-        if let Draft::Insert { parent, kind: ElementKind::Decision, .. } = &mut draft {
-            *parent = self.0.commit_at(Draft::insert(*parent, ElementKind::Call, [(attr::TOOL, self.1)], ""), ts)?.node;
-        }
-        self.0.commit_at(draft, ts)
-    }
-
-    fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
-        self.0.reconcile_text_at(node, update, ts)
-    }
-}
-
-#[async_trait::async_trait]
-impl Adapter for ApprovalTool {
-    fn harness(&self) -> &'static str { self.0.harness() }
-    fn capabilities(&self) -> Capabilities { Adapter::capabilities(&self.0) }
-    async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.0.start(config, Arc::new(ApprovalCall(sink, self.1))).await
-    }
-    async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.0.resume(config, dom, Arc::new(ApprovalCall(sink, self.1))).await
-    }
-}
-
-async fn approval_jam(dir: &Path, tool: &'static str) -> Application {
-    let app = application(dir);
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    add_omp(&app, ApprovalTool(adapter, tool));
-    session(&app, LEAD, "jammin").await;
-    app
-}
-
 async fn raise_approval(app: &Application) {
     app.binding(LEAD).unwrap().send(Prompt { text: "ask".into(), ..Default::default() }).await.unwrap();
 }
@@ -410,12 +362,12 @@ fn approval_status(dom: &Dom) -> Option<DecisionStatus> {
 }
 
 async fn expect_waiting(app: &Application) {
-    until(|| status_is(app, LEAD, "waiting on input").then_some(())).await;
-    assert_eq!(writer(app, LEAD).with_dom(approval_status), Some(DecisionStatus::Waiting));
+    until(|| status_is(app, "waiting on input").then_some(())).await;
+    assert_eq!(writer(app).with_dom(approval_status), Some(DecisionStatus::Waiting));
 }
 
 async fn expect_allowed_once(app: &Application) {
-    let writer = writer(app, LEAD);
+    let writer = writer(app);
     until(|| (writer.with_dom(approval_status) == Some(DecisionStatus::Answered)).then_some(())).await;
     writer.with_dom(|dom| {
         let decision = dom.iter().find(|node| node.kind == ElementKind::Decision).unwrap();
@@ -425,8 +377,7 @@ async fn expect_allowed_once(app: &Application) {
 
 #[tokio::test]
 async fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = approval_jam(dir.path(), "delegate").await;
+    let (_dir, app, _) = jam(omp().with_approval_call(("delegate", None))).await;
     raise_approval(&app).await;
     expect_waiting(&app).await;
     permissions(&app, LEAD, "tools");
@@ -437,8 +388,7 @@ async fn raising_jam_permissions_sweeps_a_waiting_delegate_approval() {
 #[tokio::test]
 async fn agent_modes_auto_answer_new_app_tool_approvals() {
     for (mode, tool) in [("tools", "delegate"), ("full", "mcp__loa__delegate")] {
-        let dir = tempfile::tempdir().unwrap();
-        let app = approval_jam(dir.path(), tool).await;
+        let (_dir, app, _) = jam(omp().with_approval_call((tool, None))).await;
         permissions(&app, LEAD, mode);
         raise_approval(&app).await;
         expect_allowed_once(&app).await;
@@ -449,13 +399,12 @@ async fn agent_modes_auto_answer_new_app_tool_approvals() {
 #[tokio::test]
 async fn jam_permissions_never_answer_a_harness_tool_approval() {
     for mode in ["ask", "tools", "full"] {
-        let dir = tempfile::tempdir().unwrap();
-        let app = approval_jam(dir.path(), "bash").await;
+        let (_dir, app, _) = jam(omp().with_approval_call(("bash", None))).await;
         permissions(&app, LEAD, mode);
         raise_approval(&app).await;
         expect_waiting(&app).await;
         permissions(&app, LEAD, "full");
-        assert_eq!(writer(&app, LEAD).with_dom(approval_status), Some(DecisionStatus::Waiting));
+        assert_eq!(writer(&app).with_dom(approval_status), Some(DecisionStatus::Waiting));
         app.shutdown().await.unwrap();
     }
 }
@@ -463,14 +412,16 @@ async fn jam_permissions_never_answer_a_harness_tool_approval() {
 #[tokio::test]
 async fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, _) = omp_app(dir.path());
-    session(&app, "first", "jammin").await;
-    session(&app, "second", "jammin").await;
+    let app = application(dir.path());
+    add_omp(&app, omp());
+    session(&app, "first").await;
+    session(&app, "second").await;
     permissions(&app, "first", "tools");
     app.shutdown().await.unwrap();
     drop(app);
-    let (reopened, _) = omp_app(dir.path());
-    session(&reopened, "third", "jammin").await;
+    let reopened = application(dir.path());
+    add_omp(&reopened, omp());
+    session(&reopened, "third").await;
     let boards = boards(&reopened);
     assert_eq!(boards.load("first").unwrap().permissions.as_deref(), Some("tools"));
     assert_eq!(boards.load("second").unwrap().permissions.as_deref(), Some("ask"));
@@ -478,53 +429,19 @@ async fn jam_permissions_persist_and_seed_new_boards_without_changing_old_ones()
     reopened.shutdown().await.unwrap();
 }
 
-struct WrappedApproval(ScriptedAdapter);
-struct WrappedCall(Arc<dyn PatchSink>);
-
-impl PatchSink for WrappedCall {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
-
-    fn commit_at(&self, mut draft: Draft, ts: i64) -> Result<Patch> {
-        if let Draft::Insert { parent, kind: ElementKind::Decision, .. } = &mut draft {
-            let call = self.0.commit_at(Draft::insert(*parent, ElementKind::Call, [
-                (attr::TOOL, "call_mcp_tool"), (attr::STATUS, "running"),
-            ], ""), ts)?.node;
-            self.0.commit_at(Draft::insert(call, ElementKind::Input, [(attr::FORMAT, "json")],
-                r#"{"ServerName":"loa","ToolName":"delegate","Arguments":{"task":"x","harness":"omp"}}"#), ts)?;
-            *parent = call;
-        }
-        self.0.commit_at(draft, ts)
-    }
-    fn reconcile_text_at(&self, node: NodeId, update: TextUpdate<'_>, ts: i64) -> Result<Option<u64>> {
-        self.0.reconcile_text_at(node, update, ts)
-    }
-}
-
-#[async_trait::async_trait]
-impl Adapter for WrappedApproval {
-    fn harness(&self) -> &'static str { self.0.harness() }
-    fn capabilities(&self) -> Capabilities { Adapter::capabilities(&self.0) }
-    async fn start(&self, config: SessionConfig, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.0.start(config, Arc::new(WrappedCall(sink))).await
-    }
-    async fn resume(&self, config: SessionConfig, dom: &Dom, sink: Arc<dyn PatchSink>) -> Result<Box<dyn HarnessSession>> {
-        self.0.resume(config, dom, Arc::new(WrappedCall(sink))).await
-    }
-}
-
 #[tokio::test]
 async fn jam_permissions_never_auto_approve_wrapped_acp_tool_approvals() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = application(dir.path());
-    let adapter = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    add_omp(&app, WrappedApproval(adapter));
-    session(&app, LEAD, "jammin").await;
+    let input = r#"{"ServerName":"loa","ToolName":"delegate","Arguments":{"task":"x","harness":"omp"}}"#;
+    let (_dir, app, _) = jam(omp().with_approval_call(("call_mcp_tool", Some(input)))).await;
     permissions(&app, LEAD, "tools");
     raise_approval(&app).await;
     expect_waiting(&app).await;
+    writer(&app).with_dom(|dom| {
+        let call = dom.iter().find(|node| node.str_attr(attr::TOOL) == Some("call_mcp_tool")).unwrap();
+        assert!(dom.children_of_kind(call.id, ElementKind::Decision).next().is_some());
+        assert_eq!(dom.children_of_kind(call.id, ElementKind::Input).next().unwrap().text, input);
+    });
     permissions(&app, LEAD, "full");
-    assert_eq!(writer(&app, LEAD).with_dom(approval_status), Some(DecisionStatus::Waiting));
+    assert_eq!(writer(&app).with_dom(approval_status), Some(DecisionStatus::Waiting));
     app.shutdown().await.unwrap();
 }

@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
-use omgui_bus_api::NodeKey;
+use super::parity_board_tests::{LEAD as ROOT, boards, configured_app, until};
 use omgui_tools_api::CallCtx;
 use serde_json::json;
 use omgui_app::{Application, delegation::{OrchestrationEvent, delegations, git}};
@@ -12,19 +12,9 @@ use omgui_core_api::{DecisionKind, DecisionStatus, NodeId};
 use omgui_jam::run::{Resolution, RunStatus};
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_jam::{USER, board::Boards, run::{FaultKind, NodeState, Run, RunStore}, settings::JamOverrides};
-use omgui_settings::app::{ApprovalPreference, SessionHook};
+use omgui_settings::app::ApprovalPreference;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if let Some(value) = condition() { return value; }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }).await.expect("the orchestrated action settles")
-}
-
-const ROOT: &str = "lead";
 const FULL: &str = "[[node]]\nid = 'worker'\nprompt = 'Run the check.'\noutcomes = ['ok']\naccess = 'full'\n";
 
 struct Fixture {
@@ -43,10 +33,7 @@ impl Fixture {
     }
 
     fn open(dir: &Path, harness: &ScriptedAdapter) -> Application {
-        let app = Application::open_local(dir.into(), NodeKey([1; 32]), "test-node".into()).unwrap();
-        app.config().edit(|config| {
-            for name in ["omp", "claude"] { config.set_session_hook(name, SessionHook::Advisor, false); }
-        }).unwrap();
+        let app = configured_app(dir);
         let adapter: Arc<dyn Adapter> = Arc::new(harness.clone());
         app.register_adapter(adapter.clone(), &["always-ask", "write", "yolo"]);
         app.set_delegation_target(&adapter, "omp", true, Some(dir.join("no-omp")));
@@ -60,9 +47,18 @@ impl Fixture {
         assert!(self.app.library().live(ROOT).is_none());
     }
 
-    async fn lead(&self, approval: Option<&str>, board: &str) {
-        if let Some(mode) = approval { set_approval(&self.app, mode, "initial-selection"); }
-        self.start_lead("omp", self.dir.path(), None, board).await;
+    async fn lead(approval: Option<&str>, board: &str) -> Self {
+        let test = Self::new();
+        if let Some(mode) = approval { set_approval(&test.app, mode, "initial-selection"); }
+        test.start_lead("omp", test.dir.path(), None, board).await;
+        test
+    }
+
+    async fn run(name: &str, source: &str) -> Self {
+        let test = Self::lead(None, "ask").await;
+        test.project_file(&format!("jams/{name}.toml"), source);
+        test.invoke(&format!("jammin {name}"));
+        test
     }
 
     async fn start_lead(&self, harness: &str, cwd: &Path, project: Option<&str>, board: &str) {
@@ -72,7 +68,7 @@ impl Fixture {
         self.boards().create(ROOT, "lead", board).unwrap();
     }
 
-    fn boards(&self) -> Boards { Boards::open(self.app.data_dir().join("extensions/jam/boards")).unwrap() }
+    fn boards(&self) -> Boards { boards(&self.app) }
 
     fn record(&self) -> Run {
         let board = self.boards().load(ROOT).unwrap();
@@ -162,8 +158,7 @@ async fn assert_denied(test: &Fixture, mut notices: broadcast::Receiver<Orchestr
 
 #[tokio::test]
 async fn explicit_access_reaches_the_worker_adapter_but_omission_stays_read_only() {
-    let test = Fixture::new();
-    test.lead(Some("yolo"), "full").await;
+    let test = Fixture::lead(Some("yolo"), "full").await;
     test.apply(&(FULL.to_owned() + "\n[[node]]\nid = 'observer'\nprompt = 'Observe.'\noutcomes = ['ok']\n"));
     let worker = test.child("worker", None).await;
     let observer = test.child("observer", None).await;
@@ -185,8 +180,7 @@ async fn board_and_lead_both_cap_access_before_enrollment_or_launch() {
         (Some("yolo"), "full", "ask", Some((attr::MODE, "plan"))),
         (Some("yolo"), "full", "ask", Some((attr::DELEGATED_ACCESS, "read-only"))),
     ] {
-        let test = Fixture::new();
-        test.lead(approval, board).await;
+        let test = Fixture::lead(approval, board).await;
         if let Some((name, value)) = restriction {
             let writer = test.app.library().live(ROOT).unwrap().writer;
             let node = writer.with_dom(|dom| dom.root().unwrap().id);
@@ -202,8 +196,7 @@ async fn board_and_lead_both_cap_access_before_enrollment_or_launch() {
 
 #[tokio::test]
 async fn configured_upgrade_does_not_elevate_the_live_lead() {
-    let test = Fixture::new();
-    test.lead(None, "full").await;
+    let test = Fixture::lead(None, "full").await;
     set_approval(&test.app, "yolo", "new-selection");
     let notices = test.app.subscribe_orchestration();
     test.apply(FULL);
@@ -213,8 +206,7 @@ async fn configured_upgrade_does_not_elevate_the_live_lead() {
 
 #[tokio::test]
 async fn ask_board_launches_worker_with_explicit_ask_policy() {
-    let test = Fixture::new();
-    test.lead(Some("yolo"), "ask").await;
+    let test = Fixture::lead(Some("yolo"), "ask").await;
     test.apply(&FULL.replace("access = 'full'", "access = 'ask'"));
     let worker = test.child("worker", None).await;
     let seen = test.harness.seen();
@@ -227,8 +219,7 @@ async fn ask_board_launches_worker_with_explicit_ask_policy() {
 #[tokio::test]
 async fn disk_only_restart_rechecks_board_and_configured_lead_authority() {
     for (board, remove_preference) in [("full", false), ("tools", false), ("full", true)] {
-        let mut test = Fixture::new();
-        test.lead(Some("yolo"), "full").await;
+        let mut test = Fixture::lead(Some("yolo"), "full").await;
         test.apply(FULL);
         let old = test.child("worker", None).await;
         test.boards().set_permissions(ROOT, board).unwrap();
@@ -401,8 +392,7 @@ async fn non_omp_lead_does_not_supply_native_read_provenance() {
 
 #[tokio::test]
 async fn invocation_starts_a_read_only_child_with_the_agent_and_board_prompt() {
-    let test = Fixture::new();
-    test.lead(None, "ask").await;
+    let test = Fixture::lead(None, "ask").await;
     test.project_file("agents/planner.md", "---\nname: planner\ndescription: Plans verification\nmodel: [test/planner, test/fallback]\nthinkingLevel: medium\n---\nDraft the verification checklist.");
     test.project_file("jams/check.toml", r#"
 args = { block = 'required' }
@@ -492,10 +482,7 @@ async fn close_incident_worker(test: &Fixture, worker: &str, id: u32) -> (String
 
 #[tokio::test]
 async fn dead_worker_raises_an_incident() {
-    let test = Fixture::new();
-    test.lead(None, "ask").await;
-    test.project_file("jams/incident.toml", INCIDENT_GRAPH);
-    test.invoke("jammin incident");
+    let test = Fixture::run("incident", INCIDENT_GRAPH).await;
     let worker = test.child("worker", None).await;
     let (id, card) = close_incident_worker(&test, &worker, 1).await;
     let run = test.record();
@@ -521,11 +508,7 @@ async fn dead_worker_raises_an_incident() {
     }
 
     test.app.answer(ROOT, card, Answer { values: vec!["Retry".into()], by: USER.into(), ..Default::default() }).await.unwrap();
-    let retried = until(|| {
-        let run = test.record();
-        let session = run.nodes[0].session.as_deref()?;
-        (session != worker && decision(&test.app, session).is_some()).then(|| session.to_owned())
-    }).await;
+    let retried = test.child("worker", Some(&worker)).await;
     let run = test.record();
     assert!(matches!(&run.incidents[0].resolution, Some(Resolution::Retried { by, .. }) if by == USER));
     assert_eq!(run.nodes[0].visits.last().map(|visit| visit.n), Some(2));
@@ -542,11 +525,8 @@ async fn dead_worker_raises_an_incident() {
 
 #[tokio::test]
 async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
-    let test = Fixture::new();
-    test.lead(None, "ask").await;
     let graph = format!("{CHAIN}\n[[node]]\nid = 'also'\nprompt = 'Concurrent step.'\noutcomes = ['ok']\nafter = ['first']\n");
-    test.project_file("jams/control.toml", &graph);
-    test.invoke("jammin control");
+    let test = Fixture::run("control", &graph).await;
     let first = test.child("first", None).await;
     let id = test.record().id;
     test.control(&id, "pause");
@@ -571,37 +551,28 @@ async fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes
 
 #[tokio::test]
 async fn restart_continues_an_unfinished_run_without_replaying_finished_nodes() {
-    let mut test = Fixture::new();
-    test.lead(None, "ask").await;
-    test.project_file("jams/restart.toml", CHAIN);
-    test.invoke("jammin restart");
+    let mut test = Fixture::run("restart", CHAIN).await;
     let first = test.child("first", None).await;
     finish(&test.app, &first, "ok", "First done").await;
     let unfinished = test.child("next", None).await;
     let before = test.record();
     test.reopen().await;
-    let after = until(|| {
-        let run = test.record();
-        let id = run.nodes[1].session.as_deref()?;
-        (id != unfinished && decision(&test.app, id).is_some()).then_some(run)
-    }).await;
+    let restarted = test.child("next", Some(&unfinished)).await;
+    let after = test.record();
     assert_eq!(before.id, after.id);
     assert_eq!(before.nodes[0], after.nodes[0]);
     let seen = test.harness.seen();
     assert_eq!(seen.prompts.iter().filter(|text| text.starts_with("First step.")).count(), 1);
     assert_eq!(seen.prompts.iter().filter(|text| text.starts_with("Next step.")).count(), 2);
-    let restarted = after.nodes[1].session.as_deref().unwrap();
-    finish(&test.app, restarted, "ok", "Second done after restart").await;
+    assert_eq!(after.nodes[1].session.as_deref(), Some(restarted.as_str()));
+    finish(&test.app, &restarted, "ok", "Second done after restart").await;
     test.result("Run restart finished: ok").await;
     test.app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn finished_session_worker_is_closed() {
-    let test = Fixture::new();
-    test.lead(None, "ask").await;
-    test.project_file("jams/close-worker.toml", CHAIN);
-    test.invoke("jammin close-worker");
+    let test = Fixture::run("close-worker", CHAIN).await;
     let worker = test.child("first", None).await;
     assert!(test.app.binding(&worker).is_some());
 
@@ -620,10 +591,7 @@ async fn finished_session_worker_is_closed() {
 
 #[tokio::test]
 async fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
-    let test = Fixture::new();
-    test.lead(None, "ask").await;
-    test.project_file("jams/background.toml", CHAIN);
-    test.invoke("jammin background");
+    let test = Fixture::run("background", CHAIN).await;
     let first = test.child("first", None).await;
     test.app.close(ROOT, false).await.unwrap();
     assert!(test.app.binding(ROOT).is_none());
@@ -632,8 +600,7 @@ async fn a_graph_can_finish_and_update_its_jobs_after_the_lead_closes() {
     finish(&test.app, &first, "ok", "First done without the lead").await;
     let next = test.child("next", None).await;
     finish(&test.app, &next, "ok", "Second done without the lead").await;
-    let boards = test.boards();
-    until(|| boards.load(ROOT).ok()?.posts.iter().any(|post| post.content.starts_with("Run background finished: ok")).then_some(())).await;
+    test.result("Run background finished: ok").await;
     let board = test.boards().load(ROOT).unwrap();
     let summary = board.posts.iter().find(|post| post.content.starts_with("Run background finished: ok")).unwrap();
     assert!(summary.content.contains("First done without the lead"));

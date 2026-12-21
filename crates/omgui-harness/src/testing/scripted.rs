@@ -40,6 +40,7 @@ macro_rules! scripted_adapter {
 scripted_adapter! {
     hold: bool => holding() = true;
     question: bool => with_question() = true;
+    approval_call: Option<(&'static str, Option<&'static str>)> => with_approval_call(call: (&'static str, Option<&'static str>)) = Some(call);
     effort: bool => effort() = true;
     capabilities: Capabilities => capabilities(caps: Capabilities) = caps;
     after_probe: Option<Capabilities> => capabilities_after_probe(caps: Capabilities) = Some(caps);
@@ -147,7 +148,17 @@ impl HarnessSession for ScriptedSession {
             } else {
                 return Self::end(w, turn);
             };
-            w.insert(turn, ElementKind::Decision, [
+            let decision = w.at(w.now());
+            let parent = match (kind, self.adapter.approval_call) {
+                (DecisionKind::Approval, Some((tool, Some(input)))) => {
+                    let call = decision.insert(turn, ElementKind::Call, [(attr::TOOL, tool), (attr::STATUS, "running")], "")?;
+                    decision.insert(call, ElementKind::Input, [(attr::FORMAT, "json")], input)?;
+                    call
+                }
+                (DecisionKind::Approval, Some((tool, None))) => decision.insert(turn, ElementKind::Call, [(attr::TOOL, tool)], "")?,
+                _ => turn,
+            };
+            decision.insert(parent, ElementKind::Decision, [
                 (attr::OPTIONS, Value::List(options.into_iter().map(Value::from).collect())),
                 (attr::KIND, kind.into()),
                 (attr::STATUS, DecisionStatus::Waiting.into()),
