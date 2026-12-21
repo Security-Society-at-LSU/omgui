@@ -24,12 +24,10 @@ fn session_id(dom: &Dom) -> Result<&str> {
     dom.root().and_then(|node| node.str_attr(attr::ID)).ok_or_else(no_session)
 }
 
-fn append_context(config: &mut SessionConfig, text: &str) {
+fn append_context(config: &mut SessionConfig) -> &mut String {
     let context = config.context.get_or_insert_with(String::new);
-    if !context.is_empty() {
-        context.push_str("\n\n");
-    }
-    context.push_str(text);
+    if !context.is_empty() { context.push_str("\n\n"); }
+    context
 }
 
 fn translated_history(dom: &Dom) -> Result<String> {
@@ -76,7 +74,7 @@ const HISTORY_HEADING: &str = "The conversation so far, continued from an earlie
 history and carry on from where it ends:";
 
 async fn start_linked(adapter: &dyn Adapter, library: &Library, mut config: SessionConfig, history: &str, parent: &str, seq: u64) -> Result<Box<dyn HarnessSession>> {
-    append_context(&mut config, &format!("{HISTORY_HEADING}\n\n{history}"));
+    let _ = write!(append_context(&mut config), "{HISTORY_HEADING}\n\n{history}");
     let sink = library.create(&config.session_id)?.writer;
     let harness = adapter.start(config, sink.clone()).await?;
     sink.commit(Draft::set(NodeId(1), attr::PARENT_SESSION, parent))?;

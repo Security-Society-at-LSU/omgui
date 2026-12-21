@@ -199,9 +199,8 @@ pub fn attr_of<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
 }
 
 pub fn job_kind(node: &Node) -> Option<JobKind> {
-    (node.kind == ElementKind::Job)
-        .then(|| node.str_attr(attr::KIND).and_then(JobKind::parse))
-        .flatten()
+    if node.kind != ElementKind::Job { return None; }
+    JobKind::parse(node.str_attr(attr::KIND)?)
 }
 
 pub fn job_status(node: &Node) -> JobStatus {
@@ -304,13 +303,9 @@ pub fn outcome_label(r: &RunResult, exit_code: Option<i64>) -> Option<String> {
 }
 
 pub fn agent_title<'a>(job: &'a Node, details: Option<&'a RunDetails>) -> &'a str {
-    details
-        .and_then(|d| {
-            attr_of(job, attr::TITLE)
-                .or(d.description.as_deref())
-                .or_else(|| attr_of(job, attr::ID))
-        })
-        .unwrap_or_else(|| job_label(job))
+    let Some(details) = details else { return job_label(job); };
+    attr_of(job, attr::TITLE).or(details.description.as_deref())
+        .or_else(|| attr_of(job, attr::ID)).unwrap_or_else(|| job_label(job))
 }
 
 fn agent_activity_text(details: &RunDetails, tool: Option<&str>) -> Option<String> {
@@ -389,12 +384,8 @@ impl SectionBuilder {
         self.field("Arguments preview", tool.preview.as_deref());
         self.time("Tool started", tool.started_ms);
         self.time("Finished", tool.end_ms);
-        self.value(
-            "Tool elapsed",
-            tool.started_ms
-                .zip(tool.end_ms.or(now_ms))
-                .map(|(start, end)| format_duration(end.saturating_sub(start).max(0))),
-        );
+        let elapsed = tool.started_ms.zip(tool.end_ms.or(now_ms)).map(|(start, end)| end.saturating_sub(start));
+        self.value("Tool elapsed", elapsed.map(format_duration));
         self.flag("Tool error", tool.error);
         self.value("Lines added", tool.added);
         self.value("Lines removed", tool.removed);
@@ -453,7 +444,7 @@ fn project_run(
     let usage_model = usage.and_then(|u| attr_of(u, attr::MODEL));
     let job_model = attr_of(job, attr::MODEL).or(usage_model);
     let total_tokens = usage.and_then(|u| u.int_attr(attr::TOTAL_TOKENS));
-    let cost = usage.and_then(|u| u.attr(attr::COST)).and_then(|c| c.as_float());
+    let cost = usage.and_then(|u| u.attr(attr::COST)?.as_float());
     let cost_label = cost.map(format_cost);
     let context_tokens = job.int_attr(attr::CONTEXT_TOKENS);
     let context_window = job.int_attr(attr::CONTEXT_WINDOW);
@@ -614,7 +605,7 @@ pub fn project_session_activity(
         let active = !detached && job_status(job) == JobStatus::Running;
         let delegated = job.attr(attr::DELEGATED_ACCESS).is_some();
         let child_id = attr_of(job, attr::SESSION).filter(|_| delegated);
-        let (state, local) = child_id.map(&child_state).unwrap_or((ChildSessionState::Asleep, false));
+        let (state, local) = child_id.map_or((ChildSessionState::Asleep, false), &child_state);
         let presence = match state {
             ChildSessionState::Busy => AgentPresence::Live,
             ChildSessionState::Idle => AgentPresence::Idle,

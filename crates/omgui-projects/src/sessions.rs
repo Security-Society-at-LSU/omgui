@@ -19,25 +19,11 @@ pub(crate) async fn blocking<S: Send + 'static, T: Send + 'static>(source: S, wo
     tokio::task::spawn_blocking(move || work(&source)).await.map_err(omgui_task::join_error)?
 }
 
-#[derive(Clone)]
-pub struct LiveSessions {
-    pub(crate) library: Arc<dyn ProjectSessions>,
-}
+pub type LiveSessions = Arc<dyn ProjectSessions>;
 
-impl LiveSessions {
-    pub fn new(library: Arc<impl ProjectSessions + 'static>) -> Self {
-        Self { library }
-    }
-
-    pub(crate) fn load(&self, session: &str) -> Result<Option<Arc<Dom>>> {
-        match self.library.load(session) {
-            Ok(dom) => Ok(Some(dom)),
-            Err(e) if matches!(e.code, Errc::NotFound | Errc::InvalidArgument) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub(crate) fn get(&self, session: &str) -> Result<Arc<Dom>> {
-        self.load(session)?.ok_or_else(|| not_found(session))
-    }
+pub(crate) fn require_session(sessions: &LiveSessions, id: &str) -> Result<Arc<Dom>> {
+    sessions.load(id).map_err(|error| match error.code {
+        Errc::NotFound | Errc::InvalidArgument => not_found(id),
+        _ => error,
+    })
 }

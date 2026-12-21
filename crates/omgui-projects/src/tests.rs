@@ -1,7 +1,7 @@
 use crate::context::{Candidate, rank_and_pack};
 use crate::digest::{build_prompt, digest_of, digest_node, parse_answer};
 use crate::*;
-use omgui_bus::{Authorize, JournalOptions, SessionId, SessionWriter, Store};
+use omgui_bus::{JournalOptions, LocalOnly, SessionWriter, Store};
 use omgui_bus_api::NodeKey;
 use omgui_session::library::Library;
 use omgui_tools_api::CallCtx;
@@ -11,14 +11,8 @@ use omgui_core_api::NodeId;
 use crate::model::{DigestContent, DigestState, PinnedFile, ProjectSettings};
 use omgui_util_api::error::{Errc, Result};
 use serde_json::{Value as Json, json};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-struct AllowAll;
-impl Authorize for AllowAll {
-    fn authorize(&self, _: &SessionId, _: &NodeKey, _: &Draft, _: &Dom) -> Result<()> { Ok(()) }
-}
 
 struct Env {
     _dir: tempfile::TempDir,
@@ -31,19 +25,19 @@ struct Env {
 fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().join("sessions"), JournalOptions::default()).unwrap();
-    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(AllowAll)));
+    let library = Arc::new(Library::new(store, NodeKey([1; 32]), Arc::new(LocalOnly("local only"))));
     let calls = Arc::new(AtomicUsize::new(0));
     let summarizers: Summarizers = Arc::new(move |model: Option<&str>| {
         let (calls, fail) = (calls.clone(), model == Some("broken"));
-        let summarize: omgui_base_api::Summarize = Arc::new(move |_: String, _: String| -> Pin<Box<dyn Future<Output = Result<String>> + Send>> {
+        let summarize: omgui_base_api::Summarize = Arc::new(move |_, _| {
             let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
             let answer = format!(r#"{{"summary":"digest {n}","decisions":[],"files":[],"open_items":[],"pointers":["T1"]}}"#);
             Box::pin(async move { if fail { omgui_util_api::error::fail(Errc::Closed, "model unavailable") } else { Ok(answer) } })
         });
         (summarize, model.map(str::to_owned))
     });
-    let sessions = LiveSessions::new(library.clone());
-    let (service, outcomes) = ProjectService::start(sessions.clone(), FileSettingsStore::new(dir.path().join("projects")), summarizers);
+    let sessions: LiveSessions = library.clone();
+    let (service, outcomes) = ProjectService::start(sessions.clone(), FileSettingsStore::in_data_dir(dir.path()), summarizers);
     Env { _dir: dir, library, sessions, service, outcomes }
 }
 
@@ -341,9 +335,9 @@ async fn projects_are_listed_created_moved_and_deleted_with_their_folders_links_
     assert!(!moved.join(LINKS_DIR).exists());
     let rows = rows();
     assert!(rows.len() == 2 && rows[0] == "docs 1 /u/docs" && rows[1].starts_with("my/proj 0 "), "{rows:?}");
-    assert!(env.sessions.load("a").unwrap().is_some(), "sessions are kept");
+    assert!(env.sessions.load("a").is_ok(), "sessions are kept");
     let settings = FileSettingsStore::in_data_dir(env._dir.path());
-    let context = || project_context(&env.sessions, &settings, "docs", None, "").unwrap();
+    let context = || project_context(env.sessions.as_ref(), &settings, "docs", None, "").unwrap();
     let seen = settings.load_note_snapshot("docs").unwrap();
     assert_eq!(settings.save_note_checked("other", seen.clone(), "x", false).unwrap_err().code, Errc::InvalidArgument);
     let stale_settings = svc.overview("docs").unwrap().settings;
@@ -417,10 +411,10 @@ async fn native_sessions_ignore_copied_journals_without_a_project() {
     std::fs::copy(store.join("z/journal.loaj"), store.join("backup/journal.loaj")).unwrap();
 
     for _ in 0..2 {
-        assert_eq!(env.sessions.library.native_sessions("omp").unwrap()["imported"], "z");
+        assert_eq!(env.sessions.native_sessions("omp").unwrap()["imported"], "z");
     }
     env.library.delete("z").unwrap();
-    assert!(env.sessions.library.native_sessions("omp").unwrap().is_empty());
+    assert!(env.sessions.native_sessions("omp").unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -428,7 +422,7 @@ async fn warm_project_queries_follow_live_and_closing_edits_without_turn_end() {
     let env = env();
     let (_writer, root) = closed_import(&env, "s", "/before");
     assert!(env.service.projects().unwrap().is_empty());
-    assert_eq!(env.sessions.library.native_sessions("omp").unwrap()["imported"], "s");
+    assert_eq!(env.sessions.native_sessions("omp").unwrap()["imported"], "s");
 
     let writer = env.library.open("s").unwrap().writer;
     writer.commit(Draft::set(root, attr::PROJECT, "one")).unwrap();
@@ -492,7 +486,7 @@ async fn rename_preserves_project_files_and_live_and_closed_sessions() {
 
     env.library.close("live").unwrap();
     let store = env.library.store();
-    let reopened = Library::new(store.with_root(store.root()).unwrap(), NodeKey([1; 32]), Arc::new(AllowAll));
+    let reopened = Library::new(store.with_root(store.root()).unwrap(), NodeKey([1; 32]), Arc::new(LocalOnly("local only")));
     for id in ["closed", "live"] {
         let dom = reopened.load(id).unwrap();
         let root = dom.root().unwrap();

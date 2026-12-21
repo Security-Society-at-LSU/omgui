@@ -330,9 +330,7 @@ impl Library {
     }
 
     pub fn commit(&self, id: &str, draft: Draft) -> Result<Patch> {
-        if let Some(Live { writer, .. }) = self.live(id) {
-            return writer.commit_at(draft, now_ms());
-        }
+        if let Some(live) = self.live(id) { return live.writer.commit(draft); }
         let journal = self.store.open(id)?;
         let mut dom = journal.load()?;
         let patch = dom.commit(draft, now_ms())?;
@@ -364,12 +362,9 @@ impl Library {
 
     fn each_patch(&self, id: &str, mut f: impl FnMut(&omgui_core_api::Patch)) -> Result<()> {
         let journal = self.live.locked().get(id).map(|entry| Arc::clone(&entry.live.journal));
-        if let Some(journal) = journal {
-            for patch in journal.patches(1)? { f(&patch?); }
-            Ok(())
-        } else {
-            self.store.visit_patches(id, f)
-        }
+        let Some(journal) = journal else { return self.store.visit_patches(id, f); };
+        for patch in journal.patches(1)? { f(&patch?); }
+        Ok(())
     }
 
     pub fn turn_seqs(&self, id: &str) -> Result<Vec<(NodeId, u64)>> {
@@ -418,22 +413,19 @@ impl Library {
         let live = self.create(id)?;
         let writer = &live.writer;
         let imported = adapter.import(native, writer.as_ref()).and_then(|()| {
-            let root = writer.with_dom(|dom| dom.root().cloned()).ok_or_else(no_session)?;
-            if let Some(native_id) = root.str_attr(attr::ID).filter(|n| *n != id) {
-                if root.attr(attr::NATIVE_ID).is_none() {
-                    writer.commit(Draft::set(root.id, attr::NATIVE_ID, native_id))?;
-                }
-                writer.commit(Draft::set(root.id, attr::ID, id))?;
-            }
-            if root.str_attr(attr::NODE) != Some(node) {
-                writer.commit(Draft::set(root.id, attr::NODE, node))?;
-            }
+            let edits = writer.with_dom(|dom| {
+                let root = dom.root()?;
+                let foreign = root.str_attr(attr::ID).filter(|name| *name != id);
+                Some([
+                    foreign.filter(|_| root.attr(attr::NATIVE_ID).is_none()).map(|name| Draft::set(root.id, attr::NATIVE_ID, name)),
+                    foreign.map(|_| Draft::set(root.id, attr::ID, id)),
+                    (root.str_attr(attr::NODE) != Some(node)).then(|| Draft::set(root.id, attr::NODE, node)),
+                ])
+            }).ok_or_else(no_session)?;
+            for edit in edits.into_iter().flatten() { writer.commit(edit)?; }
             live.journal.sync()
         });
-        if let Err(error) = imported {
-            let _ = self.delete(id);
-            return Err(error);
-        }
+        imported.inspect_err(|_| { let _ = self.delete(id); })?;
         Ok(live)
     }
 

@@ -1,5 +1,6 @@
 use crate::digest::digest_of;
-use crate::sessions::{LiveSessions, is_excluded};
+use crate::sessions::is_excluded;
+use omgui_core_api::projects::ProjectSessions;
 use crate::settings::FileSettingsStore;
 use crate::model::{DigestContent, DigestState};
 use omgui_util_api::error::{Error, Result};
@@ -105,7 +106,7 @@ pub(crate) fn rank_and_pack<'a>(candidates: &'a [Candidate], query: &str, now: i
     })
 }
 
-pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, project: &str, session: Option<&str>, query: &str) -> Result<Option<String>> {
+pub fn project_context(sessions: &dyn ProjectSessions, store: &FileSettingsStore, project: &str, session: Option<&str>, query: &str) -> Result<Option<String>> {
     let settings = store.load(project)?;
     let mut out = format!("# Project context: {project}\n");
     let title_len = out.len();
@@ -130,7 +131,7 @@ pub fn project_context(sessions: &LiveSessions, store: &FileSettingsStore, proje
     let header_len = out.len();
     let budget = CONTEXT_BUDGET.saturating_sub((header_len + DIGEST_HEADER.len()).div_ceil(4));
     let mut candidates = Vec::new();
-    sessions.library.visit_project(project, &mut |info, dom| {
+    sessions.visit_project(project, &mut |info, dom| {
         if budget > 0 && session != Some(&info.id) && !is_excluded(dom) && let Some((digest, state)) = digest_of(dom) {
             candidates.push(Candidate { session: info.id.clone(), title: omgui_core_api::session::title(dom), digest, state, last_active: info.last_active });
         }

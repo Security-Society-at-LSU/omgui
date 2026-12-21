@@ -1,5 +1,5 @@
 use crate::Summarizers;
-use crate::sessions::{LiveSessions, blocking, is_excluded, session_project};
+use crate::sessions::{LiveSessions, require_session, blocking, is_excluded, session_project};
 use crate::settings::FileSettingsStore;
 use omgui_journal::todo::latest_todos;
 use omgui_core_api::{CallStatus, Dom, Draft, ElementKind as K, JobStatus, Node, Role, TodoState, Value, attr};
@@ -254,7 +254,7 @@ pub(crate) fn spawn_rebuilds(
 
 async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarizers: &Summarizers, session: String) -> RebuildOutcome {
     let id = session.clone();
-    let dom = match blocking(sessions.clone(), move |s| s.get(&id)).await {
+    let dom = match blocking(sessions.clone(), move |s| require_session(s, &id)).await {
         Ok(dom) => dom,
         Err(e) => return RebuildOutcome::Failed { session, error: e.to_string() },
     };
@@ -269,7 +269,7 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         let answer = summarize(INSTRUCTIONS.to_owned(), prompt).await.context("summarizer failed")?;
         let content = parse_answer(&answer, &labels)?;
         for draft in write_drafts(&dom, content, model.as_deref(), omgui_util_api::time::now_ms()) {
-            sessions.library.commit(&session, draft)?;
+            sessions.commit(&session, draft)?;
         }
         Ok::<_, Error>(dom.seq())
     };
@@ -278,7 +278,7 @@ async fn handle(sessions: &LiveSessions, settings: &FileSettingsStore, summarize
         Err(error) => {
             let mut error = error.to_string();
             let stale = previous.filter(|node| node.bool_attr(attr::STALE) != Some(true)).map(|node| Draft::set(node.id, attr::STALE, true));
-            if let Some(Err(e)) = stale.map(|draft| sessions.library.commit(&session, draft)) {
+            if let Some(Err(e)) = stale.map(|draft| sessions.commit(&session, draft)) {
                 error = format!("{error}; flagging the old digest stale failed: {e}");
             }
             tracing::warn!(%session, %error, "digest rebuild failed");

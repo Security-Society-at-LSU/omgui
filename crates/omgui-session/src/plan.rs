@@ -392,9 +392,8 @@ pub async fn answer_plan(session: &dyn HarnessSession, dom: &Dom, sink: &dyn Pat
         Verdict::Edit(edited) => edited,
         Verdict::Approve => dom.get(decision).map(|d| d.text.clone()).unwrap_or_default(),
     };
-    match session.set_mode(SessionMode::Normal).await {
-        Err(error) if error.code != Errc::Unsupported => return Err(error),
-        _ => {}
+    if let Err(error) = session.set_mode(SessionMode::Normal).await && error.code != Errc::Unsupported {
+        return Err(error);
     }
     sink.commit(Draft::set(root, attr::MODE, SessionMode::Normal))?;
     Ok(Outcome::Execute { prompt: format!("The user approved this plan. Carry it out now.\n\n{plan}") })

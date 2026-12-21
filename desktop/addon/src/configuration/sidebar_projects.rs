@@ -6,7 +6,7 @@ use std::sync::Arc;
 use napi::{Error, Result};
 use napi_derive::napi;
 use omgui_projects::model::{PinnedFile, ProjectOverview, ProjectSettings, SessionRow};
-use omgui_projects::{FileSettingsStore, LiveSessions, ProjectService, ProjectSummary};
+use omgui_projects::{FileSettingsStore, ProjectService, ProjectSummary};
 use omgui_trust::{GrantStore, Resource};
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +48,7 @@ fn project_service(lease: &Lease, store: FileSettingsStore) -> Result<ProjectSer
         Some(app) => Arc::clone(app.library()),
         None => Arc::clone(lease.open_history()?.library()),
     };
-    Ok(ProjectService::local(LiveSessions::new(library), store))
+    Ok(ProjectService::local(library, store))
 }
 
 async fn edit_project(data_dir: String, project: String, destination: Option<String>) -> Result<()> {
@@ -160,7 +160,7 @@ fn validate_project_folder(raw: &str) -> Result<PathBuf> {
 async fn list_projects(data_dir: String) -> Result<String> {
     super::with_projects(data_dir, |lease, store| {
         let rows = if let Some(app) = lease.application_history()? {
-            let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
+            let service = ProjectService::local(app.library().clone(), store);
             let mut rows = service.projects().operation("List projects")?;
             rows.retain(|summary| valid_project(&summary.name));
             rows
@@ -189,7 +189,7 @@ async fn project_overview(data_dir: String, project: String) -> Result<String> {
             require_session_project(app.as_ref(), &project)?;
         }
         let overview = if let Some(app) = app {
-            let service = ProjectService::local(LiveSessions::new(Arc::clone(app.library())), store);
+            let service = ProjectService::local(app.library().clone(), store);
             service.overview(&project).operation("Load project overview")?
         } else {
             let settings = store.load(&project).operation("Load project settings")?;

@@ -83,7 +83,7 @@ pub struct TurnHooks {
 
 impl TurnHooks {
     pub fn start(config: &mut SessionConfig, rules: String) -> Self {
-        append_context(config, &rules);
+        append_context(config).push_str(&rules);
         Self { rules: Some(rules), note: None }
     }
 
@@ -92,19 +92,15 @@ impl TurnHooks {
 
     pub fn before_turn(&mut self, rules: Option<Option<String>>, advisor: bool, text: &mut String) {
         let mut prefix = String::new();
-        if let Some(next) = rules {
-            if self.rules != next {
-                if let Some(body) = &next {
-                    let header = if self.rules.is_some() { "The project rules changed" } else { "Project rules" };
-                    let _ = write!(prefix, "[{header}]\n{body}\n\n");
-                } else {
-                    prefix.push_str("[The project rules were removed]\n\n");
-                }
-                self.rules = next;
+        match rules.as_ref() {
+            Some(Some(body)) if self.rules.as_ref() != Some(body) => {
+                let header = if self.rules.is_some() { "The project rules changed" } else { "Project rules" };
+                let _ = write!(prefix, "[{header}]\n{body}\n\n");
             }
-        } else {
-            self.clear_rules();
+            Some(None) if self.rules.is_some() => prefix.push_str("[The project rules were removed]\n\n"),
+            _ => {}
         }
+        self.rules = rules.flatten();
         if let Some(note) = self.note.take().filter(|_| advisor) {
             let _ = write!(prefix, "[Advisor note on your last turn]\n{note}\n\n");
         }

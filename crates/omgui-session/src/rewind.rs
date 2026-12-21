@@ -146,11 +146,9 @@ fn editor_draft(live: &Live, operation: NodeId) -> Result<EditorDraft> {
 }
 
 fn write(live: &Live, state: Option<Record>, expected: Option<u64>) -> Result<()> {
-    let root = live.writer.with_dom(|dom| dom.root().map(|n| n.id)).ok_or_else(crate::no_session)?;
-    let patch = match state {
-        Some(op) => Draft::set(root, MARKER, serde_json::to_string(&op)?),
-        None => Draft::clear(root, MARKER),
-    };
+    let node = live.writer.with_dom(|dom| dom.root().map(|n| n.id)).ok_or_else(crate::no_session)?;
+    let value = state.map(|record| serde_json::to_string(&record)).transpose()?.map(Value::Str);
+    let patch = Draft::Set { node, name: MARKER.into(), value };
     match expected {
         Some(seq) => live.writer.commit_if_revision(seq, patch)?,
         None => live.writer.commit(patch)?,
@@ -178,7 +176,7 @@ pub fn begin(live: &Live, source_revision: u64, target: NodeId, draft: &str) -> 
         Errc::Busy.reject_if(read(dom)?.is_some(), "the previous rewind still needs recovery")?;
         let message = match dom.get(target) {
             Some(node) if node.is_user_message() => Some(node),
-            Some(node) if node.kind == ElementKind::Turn => dom.children(target).find(|node| node.is_user_message()),
+            Some(node) if node.kind == ElementKind::Turn => dom.first_user_message(target),
             _ => return fail(Errc::InvalidArgument, "rewind requires a user message or turn"),
         };
         let attachments = message.map(DraftAttachments::from_message).transpose()?.unwrap_or_default();
@@ -278,25 +276,22 @@ fn restore_omp_todos(drafts: &mut Vec<Draft>, dom: &Dom, root: NodeId, todos: &[
     let mut nodes = omp_root_todos(dom);
     for (index, OmpRewindTodo(text, state, phase)) in todos.iter().enumerate() {
         let id = index.to_string();
+        let attrs = [
+            (attr::ID, Some(id.as_str())),
+            (attr::STATE, Some(state.as_str())),
+            (attr::ORIGIN, Some("harness")),
+            (attr::PHASE, phase.as_deref()),
+        ];
         if let Some(node) = nodes.next() {
             if node.text != *text { drafts.push(Draft::set_text(node.id, text.as_str())); }
-            for (attr, value) in [
-                (attr::ID, Some(id.as_str())),
-                (attr::STATE, Some(state.as_str())),
-                (attr::ORIGIN, Some("harness")),
-                (attr::PHASE, phase.as_deref()),
-            ] {
-                if node.str_attr(attr) != value {
-                    drafts.push(match value {
-                        Some(value) => Draft::set(node.id, attr, value),
-                        None => Draft::clear(node.id, attr),
-                    });
+            for (name, value) in attrs {
+                if node.str_attr(name) != value {
+                    drafts.push(Draft::Set { node: node.id, name: name.into(), value: value.map(Value::from) });
                 }
             }
         } else {
-            let attrs = [(attr::ID, Value::from(id)), (attr::STATE, Value::from(*state)), (attr::ORIGIN, Value::from("harness"))];
-            let phase = phase.as_deref().map(|phase| (attr::PHASE, Value::from(phase)));
-            drafts.push(Draft::insert(root, ElementKind::Todo, attrs.into_iter().chain(phase), text.as_str()));
+            let fields = attrs.into_iter().filter_map(|(name, value)| Some((name, value?)));
+            drafts.push(Draft::insert(root, ElementKind::Todo, fields, text.as_str()));
         }
     }
     drafts.extend(nodes.map(|node| Draft::remove(node.id)));
@@ -323,9 +318,8 @@ pub fn recover(live: &Live) -> Result<Option<Recovery>> {
             let source = before.root().ok_or_else(crate::no_session)?;
             let root = source.id;
             let revision = verified_revision(live, &op, source, receipt, &removals)?;
-            let mut drafts: Vec<_> = receipt.root_attrs.iter().map(|(name, value)| match value {
-                Some(text) => Draft::set(root, name, text.as_str()),
-                None => Draft::clear(root, name),
+            let mut drafts: Vec<_> = receipt.root_attrs.iter().map(|(name, value)| Draft::Set {
+                node: root, name: name.clone(), value: value.clone().map(Value::Str),
             }).collect();
             live.writer.with_dom(|dom| {
                 drafts.extend(removals.into_iter().filter(|id| dom.contains(*id)).map(Draft::remove));
@@ -463,19 +457,14 @@ pub fn resolve_delivery(live: &Live, operation: NodeId, id: NodeId, restore: boo
 
 fn recover_draft(live: &Live, saved: EditorDraft) -> Result<Option<Recovery>> {
     let operation = saved.operation;
-    let Some(submission) = &saved.submission else {
-        return if saved.text.is_empty() && saved.attachments.files.is_empty() {
-            settle_draft(live, saved, false).map(|_| None)
-        } else {
-            Ok(Some(Recovery::Completed { operation, draft: saved.text }))
+    let restore = match saved.submission {
+        Some(Submission { state: DeliveryState::Dispatched, id, text, .. }) => {
+            return Ok(Some(Recovery::DeliveryUncertain { operation, delivery: id, draft: saved.text, submitted: text }));
         }
+        Some(ref submission) => submission.state != DeliveryState::Accepted,
+        None if saved.text.is_empty() && saved.attachments.files.is_empty() => false,
+        None => return Ok(Some(Recovery::Completed { operation, draft: saved.text })),
     };
-    if submission.state == DeliveryState::Dispatched {
-        return Ok(Some(Recovery::DeliveryUncertain {
-            operation, delivery: submission.id, draft: saved.text, submitted: submission.text.clone(),
-        }));
-    }
-    let restore = submission.state != DeliveryState::Accepted;
     Ok(settle_draft(live, saved, restore)?.map(|draft| Recovery::Completed { operation, draft }))
 }
 

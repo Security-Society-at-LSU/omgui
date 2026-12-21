@@ -6,7 +6,7 @@ use omgui_harness_runtime::SessionConfig;
 use omgui_harness_api::UsageParent;
 use omgui_core_api::{Dom, SessionMode, attr, schema::native_attr::OMP_SESSION_FILE};
 use omgui_harness_omp::HARNESS as OMP;
-use omgui_projects::{FileSettingsStore, LiveSessions, project_context};
+use omgui_projects::{FileSettingsStore, project_context};
 
 use crate::{AppEvent, Application};
 
@@ -75,10 +75,10 @@ impl Application {
     pub async fn add_project_context(&self, config: &mut SessionConfig) {
         if config.delegated_access.is_some() { return; }
         let Some(project) = &config.project else { return };
-        let sessions = LiveSessions::new(Arc::clone(self.library()));
+        let sessions = Arc::clone(self.library());
         let settings = FileSettingsStore::in_data_dir(self.data_dir());
         let (name, id) = (project.clone(), config.session_id.clone());
-        let result = tokio::task::spawn_blocking(move || project_context(&sessions, &settings, &name, Some(&id), ""))
+        let result = tokio::task::spawn_blocking(move || project_context(sessions.as_ref(), &settings, &name, Some(&id), ""))
             .await.map_err(omgui_task::join_error).and_then(|context| context);
         match result {
             Ok(Some(context)) => match &mut config.context {

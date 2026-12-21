@@ -1,6 +1,6 @@
 use crate::Summarizers;
 use crate::digest::{RebuildOutcome, digest_node, spawn_rebuilds};
-use crate::sessions::{LiveSessions, is_excluded, not_found, session_project};
+use crate::sessions::{LiveSessions, require_session, is_excluded, not_found, session_project};
 use crate::settings::FileSettingsStore;
 use omgui_tools_api::ToolSpec;
 use omgui_core_api::{Dom, Draft, ElementKind, attr};
@@ -102,7 +102,7 @@ fn sync_links(folder: &Path, mut wanted: BTreeSet<&Path>) -> std::io::Result<()>
 
 fn isolated(folder: PathBuf) -> Result<PathBuf> {
     let temp = std::env::temp_dir();
-    let same = |a: &Path, b: &Path| a == b || a.canonicalize().ok().is_some_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+    let same = |a: &Path, b: &Path| a == b || a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
     if !same(&folder, &temp) {
         return Ok(folder);
     }
@@ -146,7 +146,7 @@ impl ProjectService {
         for name in &names {
             projects.insert(name.as_str(), Project { folder: self.settings.load(name)?.folder, ..Project::default() });
         }
-        let members = self.sessions.library.project_members(None)?;
+        let members = self.sessions.project_members(None)?;
         for info in &members {
             let project = projects.entry(info.project.trim()).or_insert_with(|| Project { last_active: info.last_active, ..Project::default() });
             project.sessions += 1;
@@ -175,7 +175,8 @@ impl ProjectService {
         if self.settings.names(false)?.contains(name) {
             return fail(Errc::AlreadyExists, format!("a project named {name} already exists"));
         }
-        let settings = ProjectSettings { folder: settings.folder.clone().map(isolated).transpose()?, ..settings.clone() };
+        let mut settings = settings.clone();
+        settings.folder = settings.folder.map(isolated).transpose()?;
         self.settings.save(name, &settings)?;
         Ok(settings.folder)
     }
@@ -185,7 +186,7 @@ impl ProjectService {
         Errc::InvalidArgument.reject_if(from.trim().is_empty() || to.is_empty(),
             "the project name is empty")?;
         let _write = self.settings_write.locked();
-        let mut members = self.sessions.library.project_members(None)?;
+        let mut members = self.sessions.project_members(None)?;
         if from != to && members.iter().any(|info| info.project.trim() == to) {
             return fail(Errc::AlreadyExists, format!("a project named {to} already exists"));
         }
@@ -200,7 +201,7 @@ impl ProjectService {
             for member in &members {
                 let id = &member.id;
                 attempted += 1;
-                self.sessions.library.commit(id, Draft::set(member.root, attr::PROJECT, to))
+                self.sessions.commit(id, Draft::set(member.root, attr::PROJECT, to))
                     .with_context(|| format!("can't rename the project of session {id}"))?;
             }
             files.apply()
@@ -208,9 +209,9 @@ impl ProjectService {
         if let Err(mut error) = result {
             for member in members[..attempted].iter().rev() {
                 let id = &member.id;
-                let restored = self.sessions.get(id).and_then(|dom| {
+                let restored = require_session(&self.sessions, id).and_then(|dom| {
                     let Some(root) = dom.root().filter(|root| root.str_attr(attr::PROJECT) == Some(to)) else { return Ok(()) };
-                    self.sessions.library.commit(id, Draft::set(root.id, attr::PROJECT, member.project.as_str())).map(drop)
+                    self.sessions.commit(id, Draft::set(root.id, attr::PROJECT, member.project.as_str())).map(drop)
                 });
                 if let Err(rollback) = restored {
                     error.message.push_str(&format!("; can't restore the project of session {id}: {rollback}"));
@@ -240,13 +241,13 @@ impl ProjectService {
     pub fn delete(&self, project: &str) -> Result<usize> {
         let _write = self.settings_write.locked();
         let files = self.settings.project_files(project)?;
-        let sessions = self.sessions.library.project_members(Some(project))?;
+        let sessions = self.sessions.project_members(Some(project))?;
         Errc::NotFound.reject_if(files.iter().all(Option::is_none) && sessions.is_empty(),
             "Project not found")?;
         let folder = if self.manage_links && files[0].is_some() { self.settings.load(project)?.folder } else { None };
         let moved = sessions.len();
         for info in sessions {
-            self.sessions.library.commit(&info.id, Draft::clear(info.root, attr::PROJECT))?;
+            self.sessions.commit(&info.id, Draft::clear(info.root, attr::PROJECT))?;
         }
         self.settings.remove(files)?;
         if let Some(folder) = folder {
@@ -258,16 +259,11 @@ impl ProjectService {
     pub fn move_session(&self, session: &str, project: Option<&str>) -> Result<()> {
         let project = project.map(str::trim).filter(|name| !name.is_empty());
         let _write = self.settings_write.locked();
-        let dom = self.sessions.get(session)?;
+        let dom = require_session(&self.sessions, session)?;
         let root = dom.root().ok_or_else(|| not_found(session))?;
-        if session_project(&dom) == project {
-            return Ok(());
-        }
-        let draft = match project {
-            Some(name) => Draft::set(root.id, attr::PROJECT, name),
-            None => Draft::clear(root.id, attr::PROJECT),
-        };
-        self.sessions.library.commit(session, draft).map(drop)
+        if session_project(&dom) == project { return Ok(()); }
+        let draft = Draft::Set { node: root.id, name: attr::PROJECT.into(), value: project.map(Into::into) };
+        self.sessions.commit(session, draft).map(drop)
     }
 
     pub fn overview(&self, project: &str) -> Result<ProjectOverview> {
@@ -275,8 +271,8 @@ impl ProjectService {
         let mut sessions = Vec::new();
         let mut latest: Option<Arc<ProjectMember>> = None;
         let priority = |m: &ProjectMember| (m.last_active, std::cmp::Reverse(m.created));
-        self.sessions.library.visit_project(project, &mut |member, dom| {
-            if member.cwd.is_some() && latest.as_ref().is_none_or(|old|
+        self.sessions.visit_project(project, &mut |member, dom| {
+            if settings.folder.is_none() && member.cwd.is_some() && latest.as_ref().is_none_or(|old|
                 priority(member).cmp(&priority(old)).then_with(|| member.id.cmp(&old.id)).is_gt())
             {
                 latest = Some(Arc::clone(member));
@@ -297,11 +293,11 @@ impl ProjectService {
     }
 
     pub fn set_excluded(&self, session: &str, excluded: bool) -> Result<bool> {
-        let dom = self.sessions.get(session)?;
+        let dom = require_session(&self.sessions, session)?;
         let Some(root) = dom.root().filter(|_| is_excluded(&dom) != excluded) else { return Ok(false) };
         let draft = if excluded { Draft::set(root.id, attr::EXCLUDED, true) } else { Draft::clear(root.id, attr::EXCLUDED) };
         drop(dom);
-        self.sessions.library.commit(session, draft)?;
+        self.sessions.commit(session, draft)?;
         if !excluded {
             self.notify(session);
         }

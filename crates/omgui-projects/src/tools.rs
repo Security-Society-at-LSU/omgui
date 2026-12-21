@@ -1,4 +1,4 @@
-use crate::sessions::{LiveSessions, blocking, is_excluded, not_found, session_project};
+use crate::sessions::{LiveSessions, require_session, blocking, is_excluded, not_found, session_project};
 use omgui_journal::shared::shared_text;
 use omgui_core_api::schema::is_shared_field;
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
@@ -29,7 +29,7 @@ pub(crate) fn tools(sessions: LiveSessions) -> Vec<ToolSpec> {
 }
 
 fn project_of(sessions: &LiveSessions, session: &str) -> Result<String> {
-    session_project(&*sessions.get(session)?).map(str::to_owned).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "this session is not in a project"))
+    session_project(&*require_session(sessions, session)?).map(str::to_owned).ok_or_else(|| omgui_util_api::error::err(Errc::InvalidArgument, "this session is not in a project"))
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -92,12 +92,14 @@ fn search(sessions: &LiveSessions, caller: &str, mut args: SearchArgs) -> Result
     let wanted = |id: &String| args.sessions.as_ref().map_or(id != caller, |only| only.contains(id));
     let (mut hits, mut total) = (Vec::new(), 0);
     let mut pending = Vec::with_capacity(needles.len());
-    let mut members = sessions.library.project_members(Some(&project))?;
+    let mut members = sessions.project_members(Some(&project))?;
     members.retain(|info| wanted(&info.id));
     members.sort_unstable_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
     for info in members {
-        let Ok(Some(dom)) = sessions.load(&info.id).inspect_err(|error| {
-            tracing::warn!(session = %info.id, %error, "skipping an unreadable session journal");
+        let Ok(dom) = sessions.load(&info.id).inspect_err(|error| {
+            if !matches!(error.code, Errc::NotFound | Errc::InvalidArgument) {
+                tracing::warn!(session = %info.id, %error, "skipping an unreadable session journal");
+            }
         }) else { continue };
         if dom.root().and_then(|r| r.str_attr(attr::ID)) != Some(info.id.as_str())
             || session_project(&dom) != Some(project.as_str()) || (!args.include_excluded && is_excluded(&dom)) { continue; }
@@ -213,7 +215,7 @@ fn label(node: &Node) -> String {
 
 fn read(sessions: &LiveSessions, caller: &str, args: ReadArgs) -> Result<ToolOutput> {
     let project = project_of(sessions, caller)?;
-    let dom = sessions.get(&args.session)?;
+    let dom = require_session(sessions, &args.session)?;
     if session_project(&dom) != Some(project.as_str()) { return Err(not_found(&args.session)); }
     let node = args.node.map(NodeId).or(dom.root().map(|r| r.id)).ok_or_else(|| not_found(&args.session))?;
     if !dom.contains(node) {
