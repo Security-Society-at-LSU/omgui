@@ -208,21 +208,21 @@ pub struct Run {
     #[serde(default)]
     clock: i64,
     initial_author: Option<String>,
-    scopes: Vec<Scope>,
+    pub(crate) scopes: Vec<Scope>,
     groups: Vec<Group>,
     queue: VecDeque<Job>,
     settled: VecDeque<usize>,
-    agents: BTreeMap<usize, Agent>,
+    pub(crate) agents: BTreeMap<usize, Agent>,
     #[serde(default)]
-    programs: BTreeMap<usize, program::LiveProgram>,
+    pub(crate) programs: BTreeMap<usize, program::LiveProgram>,
     terminal: Option<String>,
     terminal_failure: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Scope {
-    graph: PathBuf,
-    prefix: String,
+pub(crate) struct Scope {
+    pub graph: PathBuf,
+    pub prefix: String,
     main: String,
     args: BTreeMap<String, String>,
     parent: Option<(usize, usize)>,
@@ -270,9 +270,9 @@ struct Job {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Agent {
+pub(crate) struct Agent {
     group: usize,
-    start: Arc<Start>,
+    pub start: Arc<Start>,
     restart: bool,
     #[serde(default)]
     faulted: bool,

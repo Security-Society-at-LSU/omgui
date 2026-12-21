@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use crate::USER;
 use crate::board::{AutoState, Board, BoardSnapshot, Boards, Post};
-use crate::graph::{Edge, prerequisites};
-use crate::run::{qualify, FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore, Sequence};
-use serde::{Deserialize, Serialize};
+use crate::graph::{AgentNode, Node, NodeKind, ProgramNode, prerequisites};
+use crate::run::{qualify, FaultKind, NodeRun, NodeState, Resolution, Run, RunStatus, RunStore, Sequence};
+use serde::Serialize;
 
 use super::Runtime;
 
@@ -113,20 +114,15 @@ struct NodeSnapshot {
     label: Arc<str>,
     state: &'static str,
     detail: String,
-    definition: Option<Arc<DeclaredNode>>,
-    runtime: Option<Arc<RuntimeSnapshot>>,
+    definition: Option<Arc<Definition>>,
+    runtime: Option<RuntimeSnapshot>,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase", rename_all_fields = "camelCase")]
 enum RuntimeSnapshot {
-    Agent(AgentStartRecord),
-    Program {
-        #[serde(flatten)]
-        exec: ProgramExecRecord,
-        command: Option<String>,
-        command_state: Option<CommandState>,
-    },
+    Agent { agent: Option<String>, harness: String, prompt: String },
+    Program { argv: Option<Vec<String>>, shell: Option<String>, command: Option<String>, command_state: Option<CommandState> },
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -143,152 +139,43 @@ struct EdgeSnapshot {
     max_visits: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct ActivitySnapshot {
     at: i64,
     text: String,
 }
 
-#[derive(Deserialize)]
-struct RunState {
-    #[serde(default)]
-    graph_revision: u32,
-    status: RunStatus,
-    nodes: Vec<NodeRecord>,
-    #[serde(default)]
-    scopes: Vec<ScopeRecord>,
-    #[serde(default)]
-    activity: Vec<ActivitySnapshot>,
-    #[serde(default)]
-    agents: BTreeMap<usize, AgentRecord>,
-    #[serde(default)]
-    programs: BTreeMap<usize, ProgramRecord>,
-    #[serde(default)]
-    incidents: Vec<Incident>,
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Definition {
+    Agent { agent: Option<String>, harness: Option<String>, prompt: String, description: Option<String> },
+    Program { argv: Option<Vec<String>>, shell: Option<String>, description: Option<String> },
+    Graph { graph: String, description: Option<String> },
 }
 
-#[derive(Deserialize)]
-struct GraphIndex {
-    root: String,
-    graphs: BTreeMap<String, GraphRecord>,
-    #[serde(default)]
-    targets: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-#[derive(Deserialize)]
-struct GraphRecord {
-    nodes: Vec<Arc<DeclaredNode>>,
-    edges: Vec<Edge>,
-}
-
-#[derive(Deserialize)]
-struct DeclaredNode {
-    id: String,
-    kind: KindRecord,
-    after: Vec<String>,
-    for_each: Option<String>,
-    description: Option<String>,
-}
-
-impl Serialize for DeclaredNode {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Definition<'a, T> {
-            kind: &'static str,
-            #[serde(flatten)]
-            fields: &'a T,
-            description: &'a Option<String>,
-        }
-        let description = &self.description;
-        match &self.kind {
-            KindRecord::Agent(fields) => Definition { kind: "agent", fields, description }.serialize(serializer),
-            KindRecord::Program(fields) => Definition { kind: "program", fields, description }.serialize(serializer),
-            KindRecord::Graph(fields) => Definition { kind: "graph", fields, description }.serialize(serializer),
+impl From<&Node> for Definition {
+    fn from(node: &Node) -> Self {
+        let description = node.description.clone();
+        match node.kind.clone() {
+            NodeKind::Agent(AgentNode { agent, harness, prompt, .. }) => Self::Agent { agent, harness, prompt, description },
+            NodeKind::Program(ProgramNode { argv, shell, .. }) => Self::Program { argv, shell, description },
+            NodeKind::Graph { graph, .. } => Self::Graph { graph, description },
         }
     }
 }
 
-#[derive(Deserialize)]
-enum KindRecord {
-    Agent(AgentStartRecord<Option<String>>),
-    Program(ProgramExecRecord),
-    Graph(GraphTarget),
-}
-
-#[derive(Deserialize, Serialize)]
-struct GraphTarget {
-    graph: String,
-}
-
-#[derive(Deserialize)]
-struct ScopeRecord {
-    prefix: String,
-    graph: String,
-}
-
-#[derive(Deserialize)]
-struct NodeRecord {
-    path: String,
-    instance: String,
-    node: String,
-    visit: u32,
-    item: Option<String>,
-    state: NodeState,
-    outcome: Option<String>,
-    summary: Option<String>,
-    waiting: Option<String>,
-    session: Option<String>,
-    pending: Option<CommandRecord>,
-    invocation: Option<CommandRecord>,
-    #[serde(skip)]
-    runtime: Option<Arc<RuntimeSnapshot>>,
-    #[serde(default)]
-    visits: Vec<VisitRecord>,
-}
-
-#[derive(Deserialize)]
-struct VisitRecord {
-    exit: Option<i32>,
-}
-
-#[derive(Deserialize)]
-struct AgentRecord {
-    start: AgentStartRecord,
-}
-
-#[derive(Deserialize, Serialize)]
-struct AgentStartRecord<H = String> {
-    agent: Option<String>,
-    harness: H,
-    prompt: String,
-}
-
-#[derive(Deserialize)]
-struct ProgramRecord {
-    exec: ProgramExecRecord,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct ProgramExecRecord {
-    argv: Option<Vec<String>>,
-    shell: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CommandRecord {
-    command: String,
-}
-
-impl NodeRecord {
-    fn take_runtime(&mut self, agent: Option<AgentRecord>, program: Option<ProgramRecord>) -> Option<RuntimeSnapshot> {
-        if let Some(agent) = agent { return Some(RuntimeSnapshot::Agent(agent.start)); }
-        let command = self.pending.take().map(|record| (record.command, CommandState::Pending))
-            .or_else(|| self.invocation.take().map(|record| (record.command, CommandState::Dispatched)));
-        if program.is_none() && command.is_none() { return None; }
-        let exec = program.map(|record| record.exec).unwrap_or_default();
-        let (command, command_state) = command.unzip();
-        Some(RuntimeSnapshot::Program { exec, command, command_state })
+fn runtime(run: &Run, index: usize, row: &NodeRun) -> Option<RuntimeSnapshot> {
+    if let Some(agent) = run.agents.get(&index) {
+        let start = &agent.start;
+        return Some(RuntimeSnapshot::Agent { agent: start.agent.clone(), harness: start.harness.clone(), prompt: start.prompt.clone() });
     }
+    let command = row.pending.as_ref().map(|exec| (exec.command.clone(), CommandState::Pending))
+        .or_else(|| row.invocation.as_ref().map(|exec| (exec.command.clone(), CommandState::Dispatched)));
+    let exec = run.programs.get(&index).map(|program| &program.exec);
+    if exec.is_none() && command.is_none() { return None; }
+    let (command, command_state) = command.unzip();
+    let (argv, shell) = exec.map(|exec| (exec.argv.clone(), exec.shell.clone())).unwrap_or_default();
+    Some(RuntimeSnapshot::Program { argv, shell, command, command_state })
 }
 
 pub(super) fn session_board_root(runtime: &Runtime<'_>, session_id: &str) -> Result<Option<String>, String> {
@@ -299,7 +186,7 @@ pub(super) fn session_board_root(runtime: &Runtime<'_>, session_id: &str) -> Res
     }
 }
 
-pub(super) fn review_token(root: &str, run: &Run, node: &crate::run::NodeRun) -> Option<String> {
+pub(super) fn review_token(root: &str, run: &Run, node: &NodeRun) -> Option<String> {
     static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
     let key = node.pending.as_ref()?.reviewed_key()?;
     let token = KEYS.hash_one((root, &run.id, run.graph_revision, &node.path, node.visit, key));
@@ -524,54 +411,41 @@ fn run_snapshots<'a>(
 
 fn run_detail(run_store: &RunStore, board: &Board, id: &str) -> Result<Option<RunDetail>, String> {
     let root = &board.root;
-    let Some(state_json) = run_store.read_state(root, id).map_err(|error| error.to_string())? else {
-        return Ok(None);
-    };
-    let RunState { graph_revision, status, nodes: mut recorded, scopes, activity, mut agents, mut programs, incidents } =
-        serde_json::from_str(&state_json).map_err(|error| format!("Read jam run {id}: {error}"))?;
-    let graph_json = run_store.read_graph(root, id, graph_revision).map_err(|error| error.to_string())?;
-    let incidents = incident_snapshots(id, incidents, &state_json, &graph_json)?;
-    let loaded: GraphIndex = serde_json::from_str(&graph_json)
-        .map_err(|error| format!("Read graph for jam run {id}: {error}"))?;
-    if !loaded.graphs.contains_key(&loaded.root) {
+    if !run_store.exists(root, id) { return Ok(None); }
+    let run = run_store.load(root, id).map_err(|error| error.to_string())?;
+    if !run.loaded.graphs.contains_key(&run.loaded.root) {
         return Err(format!("Jam run {id} has no root graph"));
     }
-    let pending = if matches!(status, RunStatus::Cancelled | RunStatus::Failed) { NodeState::Cancelled } else { NodeState::Waiting };
+    let pending = if matches!(run.status, RunStatus::Cancelled | RunStatus::Failed) { NodeState::Cancelled } else { NodeState::Waiting };
     let mut graph = GraphProjection {
         board,
-        loaded: &loaded,
-        opened: scopes.iter().filter(|scope| !scope.prefix.is_empty())
-            .map(|scope| (scope.prefix.as_str(), scope.graph.as_str())).collect(),
+        run: &run,
+        opened: run.scopes.iter().filter(|scope| !scope.prefix.is_empty())
+            .map(|scope| (scope.prefix.as_str(), scope.graph.as_path())).collect(),
         rows: BTreeMap::new(),
         pending,
-        nodes: Vec::with_capacity(recorded.len()),
+        nodes: Vec::with_capacity(run.nodes.len()),
         edges: Vec::new(),
     };
-    for (index, row) in recorded.iter_mut().enumerate() {
-        row.runtime = row.take_runtime(agents.remove(&index), programs.remove(&index)).map(Arc::new);
-        graph.rows.entry(&row.instance).or_default().entry(&row.node).or_default().push(row);
+    for row in run.nodes.iter().enumerate() {
+        graph.rows.entry(&row.1.instance).or_default().entry(&row.1.node).or_default().push(row);
     }
-    graph.scope(&loaded.root, "");
+    graph.scope(&run.loaded.root, "");
     while let Some((prefix, key)) = graph.opened.pop_first() { graph.scope(key, prefix); }
     for row in std::mem::take(&mut graph.rows).into_values().flat_map(BTreeMap::into_values).flatten() {
-        graph.push_node(&row.path, None, Some(row), None);
+        graph.push_node(&row.1.path, None, Some(row), None);
     }
     let layout = run_store.layout(root, id).map_err(|error| error.to_string())?;
     let mut positions: BTreeMap<String, (f32, f32)> = layout.as_deref()
         .and_then(|layout| serde_json::from_str(layout).ok()).unwrap_or_default();
     positions.retain(|_, (x, y)| x.is_finite() && y.is_finite());
-    Ok(Some(RunDetail { nodes: graph.nodes, edges: graph.edges, positions, activity, incidents }))
+    let activity = run.activity.iter().map(|entry| ActivitySnapshot { at: entry.at, text: entry.text.clone() }).collect();
+    Ok(Some(RunDetail { nodes: graph.nodes, edges: graph.edges, positions, activity, incidents: incident_snapshots(&run) }))
 }
 
-fn incident_snapshots(id: &str, incidents: Vec<Incident>, state: &str, graph: &str) -> Result<Vec<IncidentSnapshot>, String> {
-    let run = if incidents.iter().any(|incident| incident.resolution.is_none()) {
-        let loaded = serde_json::from_str(graph).map_err(|error| format!("Read graph for jam run {id}: {error}"))?;
-        Some(Run::from_parts(state, loaded).map_err(|error| format!("Read jam run {id}: {error}"))?)
-    } else {
-        None
-    };
-    Ok(incidents.into_iter().map(|incident| IncidentSnapshot {
-        id: incident.id, path: incident.path, kind: incident.kind, detail: incident.detail, at: incident.at,
+fn incident_snapshots(run: &Run) -> Vec<IncidentSnapshot> {
+    run.incidents.iter().map(|incident| IncidentSnapshot {
+        id: incident.id, path: incident.path.clone(), kind: incident.kind, detail: incident.detail.clone(), at: incident.at,
         resolved: incident.resolution.as_ref().map(|resolution| match resolution {
             Resolution::Graph => "graph",
             Resolution::Retried { .. } => "retried",
@@ -579,78 +453,80 @@ fn incident_snapshots(id: &str, incidents: Vec<Incident>, state: &str, graph: &s
             Resolution::Failed { .. } => "failed",
             Resolution::Cancelled { .. } => "cancelled",
         }),
-        options: run.as_ref().filter(|_| incident.resolution.is_none())
-            .map_or_else(Vec::new, |run| incidents::options(run, incident.id)),
-    }).collect())
+        options: if incident.resolution.is_none() { incidents::options(run, incident.id) } else { Vec::new() },
+    }).collect()
 }
+
+type Row<'a> = (usize, &'a NodeRun);
 
 struct GraphProjection<'a> {
     board: &'a Board,
-    loaded: &'a GraphIndex,
-    opened: BTreeMap<&'a str, &'a str>,
-    rows: BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a NodeRecord>>>,
+    run: &'a Run,
+    opened: BTreeMap<&'a str, &'a Path>,
+    rows: BTreeMap<&'a str, BTreeMap<&'a str, Vec<Row<'a>>>>,
     pending: NodeState,
     nodes: Vec<NodeSnapshot>,
     edges: Vec<EdgeSnapshot>,
 }
 
 impl GraphProjection<'_> {
-    fn scope(&mut self, key: &str, scope: &str) {
-        let Some(graph) = self.loaded.graphs.get(key) else { return; };
-        let targets = self.loaded.targets.get(key);
+    fn scope(&mut self, key: &Path, scope: &str) {
+        let loaded = &self.run.loaded;
+        let Some(graph) = loaded.graphs.get(key) else { return; };
         let mut recorded = self.rows.remove(scope).unwrap_or_default();
         for node in &graph.nodes {
             let id = qualify(scope, &node.id);
             let rows = recorded.remove(node.id.as_str()).unwrap_or_default();
-            let latest = rows.iter().copied().max_by_key(|row| (row.visit, node_state(row.state).1));
-            let workers = latest.filter(|row| row.item.is_some()).map(|latest| {
-                rows.iter().filter(|row| row.visit == latest.visit).fold((0, 0), |(done, total), row| {
+            let latest = rows.iter().copied().max_by_key(|(_, row)| (row.visit, node_state(row.state).1));
+            let workers = latest.filter(|(_, row)| row.item.is_some()).map(|(_, latest)| {
+                rows.iter().filter(|(_, row)| row.visit == latest.visit).fold((0, 0), |(done, total), (_, row)| {
                     let complete = matches!(row.state, NodeState::Done | NodeState::Failed | NodeState::Cancelled);
                     (done + usize::from(complete), total + 1)
                 })
             });
-            self.push_node(&id, Some(node), latest, workers);
-            for row in rows.iter().filter(|row| row.path != id) {
-                self.push_node(&row.path, Some(node), Some(row), None);
+            let definition = Arc::new(Definition::from(node));
+            self.push_node(&id, Some(&definition), latest, workers);
+            for &row in rows.iter().filter(|(_, row)| row.path != id) {
+                self.push_node(&row.1.path, Some(&definition), Some(row), None);
             }
             let dependencies = prerequisites(&node.after, node.for_each.as_deref());
             self.edges.extend(dependencies.map(|(from, fanout)| EdgeSnapshot {
                 from: qualify(scope, from), to: id.clone(), label: if fanout { "for each" } else { "after" }.into(), max_visits: None,
             }));
-            if let KindRecord::Graph(GraphTarget { graph }) = &node.kind {
+            if let NodeKind::Graph { graph, .. } = &node.kind {
                 let mut opened = false;
-                for row in &rows {
+                for (_, row) in &rows {
                     if let Some(actual) = self.opened.remove(row.path.as_str()) {
                         self.scope(actual, &row.path);
                         opened = true;
                     }
                 }
                 if !opened {
-                    let target = targets.and_then(|targets| targets.get(&node.id)).unwrap_or(graph);
+                    let target = loaded.instance_key(key, node).unwrap_or(Path::new(graph));
                     self.scope(target, &id);
                 }
             }
         }
-        for row in recorded.into_values().flatten() { self.push_node(&row.path, None, Some(row), None); }
+        for row in recorded.into_values().flatten() { self.push_node(&row.1.path, None, Some(row), None); }
         self.edges.extend(graph.edges.iter().map(|edge| EdgeSnapshot {
             from: qualify(scope, &edge.from), to: qualify(scope, &edge.to), label: edge.on.clone(), max_visits: edge.max_visits,
         }));
     }
 
-    fn push_node(&mut self, id: &str, definition: Option<&Arc<DeclaredNode>>, row: Option<&NodeRecord>, workers: Option<(usize, usize)>) {
+    fn push_node(&mut self, id: &str, definition: Option<&Arc<Definition>>, row: Option<Row>, workers: Option<(usize, usize)>) {
         let id = Arc::<str>::from(id);
         let (label, detail, runtime) = match (workers, row) {
             (Some((done, total)), _) => (format!("{id}[×{total}]").into(), format!("{done}/{total} done"), None),
-            (None, Some(row)) => (id.clone(), self.detail(definition.map(|node| &node.kind), row), row.runtime.clone()),
+            (None, Some((index, row))) => (id.clone(), self.detail(definition.map(Arc::as_ref), row), runtime(self.run, index, row)),
             (None, None) => (id.clone(), String::new(), None),
         };
         self.nodes.push(NodeSnapshot {
-            id, label, state: node_state(row.map_or(self.pending, |row| row.state)).0,
+            id, label, state: node_state(row.map_or(self.pending, |(_, row)| row.state)).0,
             detail, definition: definition.cloned(), runtime,
         });
     }
 
-    fn detail(&self, definition: Option<&KindRecord>, row: &NodeRecord) -> String {
+    fn detail(&self, definition: Option<&Definition>, row: &NodeRun) -> String {
         if row.waiting.as_deref() == Some("host capacity") {
             return "Waiting for host capacity".into();
         }
@@ -661,10 +537,10 @@ impl GraphProjection<'_> {
                 if let Some(text) = row.session.as_deref().and_then(|id| self.board.member(id)?.status.as_deref()) {
                     return text.to_owned();
                 }
-                if matches!(definition, Some(KindRecord::Graph(_)))
+                if matches!(definition, Some(Definition::Graph { .. }))
                     && let Some(children) = self.rows.get(row.path.as_str())
                 {
-                    let (done, total) = children.values().flatten().fold((0, 0), |(done, total), row|
+                    let (done, total) = children.values().flatten().fold((0, 0), |(done, total), (_, row)|
                         (done + usize::from(row.state == NodeState::Done), total + 1));
                     return format!("graph  {done}/{total} done");
                 }

@@ -148,7 +148,7 @@ impl Status {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct LiveProgram {
+pub(crate) struct LiveProgram {
     pub group: usize,
     pub exec: Arc<Exec>,
     pub exit: BTreeMap<String, String>,
