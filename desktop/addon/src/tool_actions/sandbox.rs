@@ -50,7 +50,7 @@ struct Snapshot<'a> {
     default_image: String,
     isolation_backend: &'static str,
     statuses: &'a [ProviderRow],
-    runs: &'a [RunRow],
+    runs: &'a [RunView<Summary>],
 }
 
 fn guest_path(value: String) -> std::result::Result<Option<PathBuf>, &'static str> {
@@ -158,14 +158,32 @@ impl Board {
         }
     }
 
-    fn rows(&self) -> Vec<RunRow> { self.runs.locked().entries().iter().rev().map(RunRow::of).collect() }
+    fn rows(&self) -> Vec<RunView<Summary>> {
+        self.runs.locked().entries().iter().rev().map(|entry| {
+            run_view(entry, first_line(&entry.run.task, 200), 2048, |files, _, _| {
+                let mut summary = Summary { files: files.len(), ..Default::default() };
+                for file in files {
+                    summary.added += file.added;
+                    summary.removed += file.removed;
+                }
+                summary
+            })
+        }).collect()
+    }
 
     fn parent(&self, run: u64) -> Option<String> { self.runs.locked().get(run).map(|entry| entry.run.parent.clone()) }
 
-    fn detail(&self, run: u64) -> AppResult<RunDetail> {
+    fn detail(&self, run: u64) -> AppResult<RunView<Detail>> {
         let runs = self.runs.locked();
         let entry = runs.get(run).ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "That sandbox run is no longer here"))?;
-        Ok(RunDetail::of(entry))
+        let task = clip(&entry.run.task, MAX_MESSAGE).to_owned();
+        Ok(run_view(entry, task, MAX_MESSAGE, |files, message, patch| Detail {
+            final_message: message.map(|message| clip(message, MAX_MESSAGE).to_owned()),
+            files: files[..files.len().min(MAX_FILES)].to_vec(),
+            files_total: files.len(),
+            patch: patch.map(|patch| clip(patch, MAX_PATCH).to_owned()),
+            patch_truncated: patch.is_some_and(|patch| patch.len() > MAX_PATCH),
+        }))
     }
 
     fn claim(&self, run: u64) -> AppResult<std::sync::MutexGuard<'_, ()>> {
@@ -212,50 +230,22 @@ struct Detail {
     patch_truncated: bool,
 }
 
-type RunRow = RunView<Summary>;
-type RunDetail = RunView<Detail>;
-
-impl<T> RunView<T> {
-    fn new(entry: &RunEntry, task: String, error_limit: usize, result: T) -> Self {
-        let run = &entry.run;
-        let (state, error, applied) = match &entry.state {
-            RunState::Running => ("running", None, false),
-            RunState::Failed(error) => ("failed", Some(clip(error, error_limit).to_owned()), false),
-            RunState::Finished { applied, .. } => ("finished", None, *applied),
-        };
-        Self {
-            run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: run.kind, label: provider(run.kind).0,
-            task, isolated: run.isolated, workspace: run.workspace.display().to_string(), state, error, result,
-            pending: entry.pending_patch().is_some(), applied,
+fn run_view<T: Default>(
+    entry: &RunEntry, task: String, error_limit: usize,
+    finished: impl FnOnce(&[PatchFile], Option<&str>, Option<&str>) -> T,
+) -> RunView<T> {
+    let run = &entry.run;
+    let (state, error, result, applied) = match &entry.state {
+        RunState::Running => ("running", None, T::default(), false),
+        RunState::Failed(error) => ("failed", Some(clip(error, error_limit).to_owned()), T::default(), false),
+        RunState::Finished { files, final_message, patch, applied } => {
+            ("finished", None, finished(files, final_message.as_deref(), patch.as_deref()), *applied)
         }
-    }
-}
-
-impl RunRow {
-    fn of(entry: &RunEntry) -> Self {
-        let mut summary = Summary::default();
-        if let RunState::Finished { files, .. } = &entry.state {
-            summary.files = files.len();
-            for file in files {
-                summary.added += file.added;
-                summary.removed += file.removed;
-            }
-        }
-        Self::new(entry, first_line(&entry.run.task, 200), 2048, summary)
-    }
-}
-
-impl RunDetail {
-    fn of(entry: &RunEntry) -> Self {
-        let mut detail = Detail::default();
-        if let RunState::Finished { final_message, patch, files, .. } = &entry.state {
-            detail.final_message = final_message.as_deref().map(|message| clip(message, MAX_MESSAGE).to_owned());
-            detail.files_total = files.len();
-            detail.files = files[..files.len().min(MAX_FILES)].to_vec();
-            detail.patch = patch.as_deref().map(|patch| clip(patch, MAX_PATCH).to_owned());
-            detail.patch_truncated = patch.as_ref().is_some_and(|patch| patch.len() > MAX_PATCH);
-        }
-        Self::new(entry, clip(&entry.run.task, MAX_MESSAGE).to_owned(), MAX_MESSAGE, detail)
+    };
+    RunView {
+        run: run.run, parent: run.parent.clone(), worker: run.worker.clone(), kind: run.kind, label: provider(run.kind).0,
+        task, isolated: run.isolated, workspace: run.workspace.display().to_string(), state, error, result,
+        pending: entry.pending_patch().is_some(), applied,
     }
 }
 
@@ -417,7 +407,7 @@ fn revision(settings: &SandboxSettings) -> Result<String> {
     Ok(preferences::digest(&json))
 }
 
-fn snapshot(settings: &SandboxSettings, statuses: &[ProviderRow], runs: &[RunRow]) -> Result<String> {
+fn snapshot(settings: &SandboxSettings, statuses: &[ProviderRow], runs: &[RunView<Summary>]) -> Result<String> {
     let view = Snapshot {
         settings: Edit {
             docker_image: &settings.docker_image,
@@ -513,7 +503,7 @@ mod tests {
     use crate::runtime::test_host::{expect_message, response, session_root, with_local, with_workspace};
     use omgui_bus_api::NodeKey;
     use omgui_harness_api::{Answer, Prompt, SessionState};
-    use omgui_core_api::{Dom, Draft, PatchSink, Value};
+    use omgui_core_api::{Draft, PatchSink, Value};
     use omgui_core_api::{NodeId, writer::DomWriter};
     use omgui_sandbox::isolation::CheckoutIdentity;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -616,8 +606,12 @@ mod tests {
         board.record(started(1, PathBuf::from("/work")));
         let error = format!("{}é{}é", "a".repeat(2047), "b".repeat(MAX_MESSAGE - 2050));
         board.record(SandboxEvent::Failed { run: 1, error });
-        assert_eq!(board.rows()[0].error.as_ref().unwrap().len(), 2047);
-        assert_eq!(board.detail(1).unwrap().error.unwrap().len(), MAX_MESSAGE - 1);
+        let row = &board.rows()[0];
+        assert_eq!(row.error.as_ref().unwrap().len(), 2047);
+        assert_eq!(row.result.files, 0);
+        let detail = board.detail(1).unwrap();
+        assert_eq!(detail.error.unwrap().len(), MAX_MESSAGE - 1);
+        assert!(detail.result.patch.is_none() && !detail.pending && !detail.applied);
     }
 
     #[tokio::test]
@@ -768,15 +762,6 @@ mod tests {
         }
     }
 
-    fn set_attr(app: &AppHandle, name: &str, value: Option<&str>) {
-        let writer = app.library().live("parent").unwrap().writer;
-        let root = writer.with_dom(|dom| dom.root().unwrap().id);
-        writer.commit(match value {
-            Some(value) => Draft::set(root, name, value),
-            None => Draft::clear(root, name),
-        }).unwrap();
-    }
-
     #[test]
     fn the_guard_refuses_a_session_that_is_not_live() {
         let dir = tempfile::tempdir().unwrap();
@@ -796,7 +781,9 @@ mod tests {
             let (app, _) = bound(dir.path(), cwd.path(), before);
             let guard = guard_for(&app, cwd.path(), before);
             guard.check(&ctx).unwrap();
-            set_attr(&app, attr::PROJECT, after);
+            let writer = app.library().live("parent").unwrap().writer;
+            let node = writer.with_dom(|dom| dom.root().unwrap().id);
+            writer.commit(Draft::Set { node, name: attr::PROJECT.into(), value: after.map(Value::from) }).unwrap();
             let error = guard.check(&ctx).unwrap_err();
             assert!(error.message.contains("project changed"), "{}", error.message);
         }
@@ -906,18 +893,17 @@ mod tests {
 
     #[test]
     fn delegated_child_and_plan_roots_are_blocked() {
-        let session = |attrs: Vec<(&'static str, Value)>| -> Dom {
+        let blocked = |attrs: Vec<(&'static str, Value)>| {
             let sink = omgui_core::MemorySink::new();
             sink.commit(session_root("parent", "omp", "host", 0, attrs)).unwrap();
-            sink.dom()
+            sink.with_dom(|dom| blocked_root(dom.root().unwrap()))
         };
-        let blocked = |dom: &Dom| blocked_root(dom.root().unwrap());
-        assert!(!blocked(&session(Vec::new())));
-        assert!(blocked(&session(vec![(attr::DELEGATED_ACCESS, Value::Str("edits".into()))])));
-        assert!(blocked(&session(vec![(attr::PARENT_CALL, Value::Int(1))])));
-        assert!(blocked(&session(vec![(attr::PARENT_SESSION, Value::Str("parent".into()))])));
-        assert!(!blocked(&session(vec![(attr::PARENT_SESSION, Value::Str("parent".into())), (attr::FORKED_AT, Value::Int(1))])));
-        assert!(blocked(&session(vec![(attr::MODE, Value::Str("plan".into()))])));
+        assert!(!blocked(Vec::new()));
+        assert!(blocked(vec![(attr::DELEGATED_ACCESS, Value::Str("edits".into()))]));
+        assert!(blocked(vec![(attr::PARENT_CALL, Value::Int(1))]));
+        assert!(blocked(vec![(attr::PARENT_SESSION, Value::Str("parent".into()))]));
+        assert!(!blocked(vec![(attr::PARENT_SESSION, Value::Str("parent".into())), (attr::FORKED_AT, Value::Int(1))]));
+        assert!(blocked(vec![(attr::MODE, Value::Str("plan".into()))]));
     }
 
     #[tokio::test]
