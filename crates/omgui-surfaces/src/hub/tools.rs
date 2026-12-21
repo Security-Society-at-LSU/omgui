@@ -39,19 +39,13 @@ impl Ctx {
         {
             return fail(Errc::InvalidArgument, format!("{uri} isn't a {scope} surface"));
         }
-        if let Some(opened) = self.hub.opened(&uri)
-            && !super::visible_to(opened.owner.as_deref(), self.owner.as_deref())
-        {
-            return fail(Errc::Rejected, format!("{uri} belongs to another session"));
-        }
+        if let Some(opened) = self.hub.opened(&uri) { opened.check_owner(self.owner.as_deref())?; }
         Ok(uri)
     }
 
     async fn opened(&self, uri: &str) -> Result<Opened> {
         let opened = self.hub.open(&self.uri(uri)?, self.owner.clone()).await?;
-        if !super::visible_to(opened.owner.as_deref(), self.owner.as_deref()) {
-            return fail(Errc::Rejected, format!("{} belongs to another session", opened.info.uri));
-        }
+        opened.check_owner(self.owner.as_deref())?;
         Ok(opened)
     }
 
@@ -261,9 +255,10 @@ pub(crate) fn scoped(hub: &Arc<SurfaceHub>, scope: Option<&'static str>) -> Vec<
         tools.push(c.tool(TYPE, "Type text into the focused element of the surface.", |c, a: TypeArgs| async move {
             let opened = c.pixel(&a.uri).await?;
             let enter = |pressed| Input::Key { key: "Enter".into(), code: "Enter".into(), pressed, modifiers: Modifiers::default() };
-            let submit = if a.submit { vec![enter(true), enter(false)] } else { Vec::new() };
-            c.input(&opened, std::iter::once(Input::Text { text: a.text.clone() }).chain(submit)).await?;
-            Ok(ToolOutput::text(format!("Typed {} characters on {}", a.text.chars().count(), opened.info.uri)))
+            let count = a.text.chars().count();
+            let submit = [true, false].into_iter().take(if a.submit { 2 } else { 0 }).map(enter);
+            c.input(&opened, std::iter::once(Input::Text { text: a.text }).chain(submit)).await?;
+            Ok(ToolOutput::text(format!("Typed {count} characters on {}", opened.info.uri)))
         }));
         tools.push(c.tool(SCROLL, "Scroll at a point of the surface. Positive dy scrolls the content down.", |c, a: ScrollArgs| async move {
             let opened = c.pixel(&a.uri).await?;

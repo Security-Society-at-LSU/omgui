@@ -62,11 +62,12 @@ impl Tab {
     }
 
     pub async fn page_text(&self) -> Result<String> {
-        structured::page_text(&self.page).await
+        let value = self.page.evaluate_expression("document.body ? document.body.innerText : ''").await.map_err(cdp)?;
+        value.into_value().or_code(Errc::Protocol)
     }
 
     pub async fn page_source(&self) -> Result<String> {
-        structured::page_source(&self.page).await
+        self.page.content().await.map_err(cdp)
     }
 
     pub async fn outline(&self) -> Result<Vec<OutlineNode>> {
@@ -76,21 +77,6 @@ impl Tab {
     pub(super) fn size(&self) -> (u32, u32) {
         *self.size.locked()
     }
-
-    async fn dispatch(&self, event: &InputEvent) -> Result<()> {
-        let slots = if matches!(event.input, Input::Scroll { .. }) { 1 } else { WHEEL_WINDOW };
-        let _permit = self.input_slots.acquire_many(slots).await.expect("tab input semaphore is never closed");
-        let Some(command) = self.mapper.locked().map(&event.input, Instant::now()) else { return Ok(()) };
-        match command {
-            Command::Mouse(params) => drop(self.page.execute(params).await.map_err(cdp)?),
-            Command::Key(params) => drop(self.page.execute(params).await.map_err(cdp)?),
-            Command::Text(params) => drop(self.page.execute(params).await.map_err(cdp)?),
-            Command::Resize { width, height } => self.resize(width, height).await?,
-        }
-        self.log.locked().record(event.seq, now_us());
-        Ok(())
-    }
-
 }
 
 impl Drop for Tab {
@@ -121,7 +107,17 @@ impl Surface for Tab {
     }
 
     async fn input(&self, event: InputEvent) -> Result<()> {
-        self.dispatch(&event).await
+        let slots = if matches!(event.input, Input::Scroll { .. }) { 1 } else { WHEEL_WINDOW };
+        let _permit = self.input_slots.acquire_many(slots).await.expect("tab input semaphore is never closed");
+        let Some(command) = self.mapper.locked().map(&event.input, Instant::now()) else { return Ok(()) };
+        match command {
+            Command::Mouse(params) => drop(self.page.execute(params).await.map_err(cdp)?),
+            Command::Key(params) => drop(self.page.execute(params).await.map_err(cdp)?),
+            Command::Text(params) => drop(self.page.execute(params).await.map_err(cdp)?),
+            Command::Resize { width, height } => self.resize(width, height).await?,
+        }
+        self.log.locked().record(event.seq, now_us());
+        Ok(())
     }
 
     fn wheel_pipeline_depth(&self) -> usize { WHEEL_WINDOW as usize }

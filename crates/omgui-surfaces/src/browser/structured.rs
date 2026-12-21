@@ -1,9 +1,8 @@
-use omgui_util_api::error::OrCode;
 use crate::browser::cdp;
 use chromiumoxide::Page;
 use chromiumoxide::cdp::browser_protocol::accessibility::{AxNode, GetFullAxTreeParams};
 use chromiumoxide::cdp::browser_protocol::dom_snapshot::{CaptureSnapshotParams, DocumentSnapshot};
-use omgui_util_api::error::{Errc, Result};
+use omgui_util_api::error::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -43,15 +42,6 @@ pub struct OutlineNode {
 pub(crate) async fn page_info(page: &Page) -> Result<PageInfo> {
     let (url, title) = futures::try_join!(page.url(), page.get_title()).map_err(cdp)?;
     Ok(PageInfo { url: url.unwrap_or_default(), title: title.unwrap_or_default() })
-}
-
-pub(crate) async fn page_text(page: &Page) -> Result<String> {
-    let value = page.evaluate_expression("document.body ? document.body.innerText : ''").await.map_err(cdp)?;
-    value.into_value::<String>().or_code(Errc::Protocol)
-}
-
-pub(crate) async fn page_source(page: &Page) -> Result<String> {
-    page.content().await.map_err(cdp)
 }
 
 pub(crate) async fn outline(page: &Page, surface: (u32, u32)) -> Result<Vec<OutlineNode>> {

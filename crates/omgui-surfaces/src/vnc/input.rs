@@ -11,22 +11,12 @@ const WHEEL_RIGHT: u8 = 1 << 6;
 #[derive(Debug, Default)]
 pub(crate) struct InputState {
     buttons: u8,
-    x: u16,
-    y: u16,
     held: Modifiers,
     scroll_x: f32,
     scroll_y: f32,
 }
 
 impl InputState {
-    pub fn reset(&mut self) {
-        *self = Self {
-            x: self.x,
-            y: self.y,
-            ..Self::default()
-        };
-    }
-
     pub fn encode(&mut self, input: &Input, width: u32, height: u32, scroll_step: f32, buf: &mut Vec<u8>) -> Result<()> {
         let wanted = match input {
             Input::MouseButton { modifiers, .. } | Input::Scroll { modifiers, .. } => Some(modifiers),
@@ -37,8 +27,9 @@ impl InputState {
         for &sym in extra.iter().flatten() {
             Msg::Key { down: true, keysym: sym }.write(buf);
         }
+        let pointer = |mask, x, y| Msg::Pointer { mask, x: coordinate(x, width), y: coordinate(y, height) };
         match input {
-            Input::MouseMove { x, y } => self.pointer(buf, *x, *y, width, height),
+            Input::MouseMove { x, y } => pointer(self.buttons, *x, *y).write(buf),
             Input::MouseButton { x, y, button, pressed, .. } => {
                 let bit = match button {
                     MouseButton::Left => 1,
@@ -48,14 +39,21 @@ impl InputState {
                     MouseButton::Forward => return fail(Errc::Unsupported, "RFB pointer events have no forward button"),
                 };
                 if *pressed { self.buttons |= bit } else { self.buttons &= !bit }
-                self.pointer(buf, *x, *y, width, height);
+                pointer(self.buttons, *x, *y).write(buf);
             }
             Input::Scroll { x, y, dx, dy, .. } => {
-                self.pointer(buf, *x, *y, width, height);
-                let clicks_y = take_clicks(&mut self.scroll_y, *dy, scroll_step);
-                self.wheel(buf, clicks_y, WHEEL_DOWN, WHEEL_UP);
-                let clicks_x = take_clicks(&mut self.scroll_x, *dx, scroll_step);
-                self.wheel(buf, clicks_x, WHEEL_RIGHT, WHEEL_LEFT);
+                let release = pointer(self.buttons, *x, *y);
+                release.write(buf);
+                let mut wheel = |clicks: i32, positive: u8, negative: u8| {
+                    let bit = if clicks > 0 { positive } else { negative };
+                    let press = pointer(self.buttons | bit, *x, *y);
+                    for _ in 0..clicks.unsigned_abs() {
+                        press.write(buf);
+                        release.write(buf);
+                    }
+                };
+                wheel(take_clicks(&mut self.scroll_y, *dy, scroll_step), WHEEL_DOWN, WHEEL_UP);
+                wheel(take_clicks(&mut self.scroll_x, *dx, scroll_step), WHEEL_RIGHT, WHEEL_LEFT);
             }
             Input::Key { key, code, pressed, .. } => {
                 let no_key = || omgui_util_api::error::err(Errc::Unsupported, format!("no X11 keysym for key {key:?}"));
@@ -89,11 +87,6 @@ impl InputState {
         Ok(())
     }
 
-    fn pointer(&mut self, buf: &mut Vec<u8>, x: f32, y: f32, width: u32, height: u32) {
-        (self.x, self.y) = (coordinate(x, width), coordinate(y, height));
-        Msg::Pointer { mask: self.buttons, x: self.x, y: self.y }.write(buf);
-    }
-
     fn extra(&self, wanted: &Modifiers) -> [Option<u32>; 4] {
         let held = &self.held;
         [
@@ -102,14 +95,6 @@ impl InputState {
             (wanted.alt && !held.alt).then_some(ALT_L),
             (wanted.meta && !held.meta).then_some(SUPER_L),
         ]
-    }
-
-    fn wheel(&self, buf: &mut Vec<u8>, clicks: i32, positive: u8, negative: u8) {
-        let bit = if clicks > 0 { positive } else { negative };
-        for _ in 0..clicks.unsigned_abs() {
-            Msg::Pointer { mask: self.buttons | bit, x: self.x, y: self.y }.write(buf);
-            Msg::Pointer { mask: self.buttons, x: self.x, y: self.y }.write(buf);
-        }
     }
 }
 

@@ -13,6 +13,8 @@ async fn retirement_waits_for_admitted_opens_and_refuses_later_ones() {
     let dir = tempfile::tempdir().unwrap();
     let hub = hub(dir.path());
     let admitted = hub.admit(Some("gone")).unwrap();
+    let first = hub.admit(Some("gone")).unwrap();
+    let _unrelated = hub.admit(Some("other")).unwrap();
     let mut retiring = tokio::spawn({
         let hub = Arc::clone(&hub);
         async move { hub.retire_owner("gone").await }
@@ -21,6 +23,8 @@ async fn retirement_waits_for_admitted_opens_and_refuses_later_ones() {
         tokio::time::timeout(Duration::from_millis(100), &mut retiring).await.is_err(),
         "retirement waits for the open it admitted",
     );
+    drop(first);
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut retiring).await.is_err(), "both opens must finish");
     drop(admitted);
     tokio::time::timeout(Duration::from_secs(5), &mut retiring).await.expect("retirement finishes").unwrap();
     assert!(hub.admit(Some("gone")).is_err(), "a deleted session opens nothing more");

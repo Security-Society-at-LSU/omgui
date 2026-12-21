@@ -1,8 +1,6 @@
 mod browser_backend;
-mod catalog;
 pub mod dom;
 mod endpoint;
-mod mcp_backend;
 mod mcp_surface;
 mod tools;
 #[cfg(test)]
@@ -10,10 +8,8 @@ mod tests;
 
 pub use endpoint::{McpEndpoint, SERVER_PREFIX};
 
-use browser_backend::BrowserBackend;
-use catalog::Catalog;
-use mcp_backend::McpBackend;
-use crate::browser::{BrowserConfig, Tab};
+use mcp_surface::McpSurface;
+use crate::browser::{BrowserConfig, BrowserServer};
 use crate::docs::{DocSurface, DocsServer, Fonts};
 use crate::not_found;
 use crate::vnc::RfbServer;
@@ -23,11 +19,11 @@ use omgui_tools_api::ToolSpec;
 use omgui_tools_api::mcp::McpClient;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 
 #[derive(Clone, Debug)]
 pub struct HubConfig {
@@ -112,6 +108,13 @@ impl Opened {
     pub fn new(surface: Arc<dyn Surface>, origin: Origin, owner: Option<String>) -> Self {
         Self { info: surface.info(), origin, surface, owner }
     }
+
+    fn check_owner(&self, owner: Option<&str>) -> Result<()> {
+        if !visible_to(self.owner.as_deref(), owner) {
+            return Err(omgui_util_api::error::err(Errc::Rejected, format!("{} belongs to another session", self.info.uri)));
+        }
+        Ok(())
+    }
 }
 
 pub fn visible_to(owner: Option<&str>, session: Option<&str>) -> bool {
@@ -149,7 +152,6 @@ struct Admission {
     closed: bool,
     retired: HashSet<String>,
     pending: HashMap<Option<String>, usize>,
-    total: usize,
 }
 
 struct Admit<'a> {
@@ -160,28 +162,26 @@ struct Admit<'a> {
 impl Drop for Admit<'_> {
     fn drop(&mut self) {
         let mut admission = self.hub.admission.locked();
-        if let Some(count) = admission.pending.get_mut(&self.owner) {
-            *count -= 1;
-            if *count == 0 {
-                admission.pending.remove(&self.owner);
-            }
-        }
-        admission.total = admission.total.saturating_sub(1);
+        let count = admission.pending.get_mut(&self.owner).expect("admitted open");
+        *count -= 1;
+        if *count == 0 { admission.pending.remove(&self.owner); }
         drop(admission);
-        self.hub.admission_changed();
+        self.hub.admission_changed.notify_waiters();
     }
 }
 
 pub struct SurfaceHub {
     config: HubConfig,
     tool_input_seq: AtomicU64,
-    browser: BrowserBackend,
+    capture: Mutex<CaptureMode>,
+    browser: AsyncMutex<Option<Arc<BrowserServer>>>,
     docs: DocsServer,
     vnc: RfbServer,
-    mcp: McpBackend,
+    mcp: Mutex<Option<Arc<dyn McpClient>>>,
+    declared: Mutex<BTreeMap<String, Vec<SurfaceInfo>>>,
     open: Mutex<Vec<Opened>>,
     admission: Mutex<Admission>,
-    admission_changed: watch::Sender<u64>,
+    admission_changed: Notify,
     vm_slots: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     events: broadcast::Sender<HubEvent>,
 }
@@ -190,13 +190,15 @@ impl SurfaceHub {
     pub fn new(config: HubConfig) -> Arc<Self> {
         Arc::new(Self {
             tool_input_seq: AtomicU64::new(0),
-            browser: BrowserBackend::new(config.capture),
+            capture: Mutex::new(config.capture),
+            browser: AsyncMutex::default(),
             docs: DocsServer::new(config.fonts.clone()),
             vnc: RfbServer::default(),
-            mcp: McpBackend::default(),
+            mcp: Mutex::default(),
+            declared: Mutex::default(),
             open: Mutex::new(Vec::new()),
             admission: Mutex::default(),
-            admission_changed: watch::channel(0).0,
+            admission_changed: Notify::new(),
             vm_slots: Mutex::default(),
             events: broadcast::channel(64).0,
             config,
@@ -215,10 +217,6 @@ impl SurfaceHub {
         let _ = self.events.send(event);
     }
 
-    fn admission_changed(&self) {
-        self.admission_changed.send_modify(|version| *version += 1);
-    }
-
     fn admit(&self, owner: Option<&str>) -> Result<Admit<'_>> {
         let mut admission = self.admission.locked();
         Errc::Closed.reject_if(admission.closed, "the surface hub is closed")?;
@@ -228,29 +226,28 @@ impl SurfaceHub {
             return Err(omgui_util_api::error::err(Errc::Rejected, format!("session {owner} has no surfaces to open")));
         }
         *admission.pending.entry(owner.map(str::to_owned)).or_default() += 1;
-        admission.total += 1;
         Ok(Admit { hub: self, owner: owner.map(str::to_owned) })
     }
 
     async fn wait_until(&self, done: impl Fn(&Admission) -> bool) {
-        let mut changed = self.admission_changed.subscribe();
-        while !done(&self.admission.locked()) {
-            if changed.changed().await.is_err() {
-                return;
-            }
+        loop {
+            let changed = self.admission_changed.notified();
+            if done(&self.admission.locked()) { return; }
+            changed.await;
         }
     }
 
     pub async fn retire_owner(&self, owner: &str) {
         self.admission.locked().retired.insert(owner.to_owned());
-        self.admission_changed();
-        self.wait_until(|admission| !admission.pending.get(&Some(owner.to_owned())).is_some_and(|count| *count > 0)).await;
+        self.admission_changed.notify_waiters();
+        let owner = Some(owner.to_owned());
+        self.wait_until(|admission| !admission.pending.contains_key(&owner)).await;
     }
 
     pub async fn close_admission(&self) {
         self.admission.locked().closed = true;
-        self.admission_changed();
-        self.wait_until(|admission| admission.total == 0).await;
+        self.admission_changed.notify_waiters();
+        self.wait_until(|admission| admission.pending.is_empty()).await;
     }
 
     fn vm_slot(&self, address: &str) -> Arc<AsyncMutex<()>> {
@@ -270,7 +267,7 @@ impl SurfaceHub {
 
     pub async fn open_browser(&self, url: &str, owner: Option<String>) -> Result<Opened> {
         let _admitted = self.admit(owner.as_deref())?;
-        let tab = self.browser.open_tab(url, &self.config).await?;
+        let tab = self.browser().await?.open_tab(&normalize_url(url)).await?;
         Ok(self.register(Opened::new(tab, Origin::Browser, owner)))
     }
 
@@ -306,49 +303,25 @@ impl SurfaceHub {
         let _handshake = slot.lock_owned().await;
         let _admitted = self.admit(owner.as_deref())?;
         if let Some(existing) = self.opened(&uri) {
-            if !visible_to(existing.owner.as_deref(), owner.as_deref()) {
-                return Err(omgui_util_api::error::err(Errc::Rejected, format!("{uri} belongs to another session")));
-            }
+            existing.check_owner(owner.as_deref())?;
             return Ok(existing);
         }
         let uri = self.vnc.add(address, password)?;
         self.open(&uri, owner).await
     }
 
-    fn catalogs(&self) -> [&dyn Catalog; 2] {
-        [&self.vnc, &self.mcp]
-    }
-
     pub async fn open(&self, uri: &SurfaceUri, owner: Option<String>) -> Result<Opened> {
         let _admitted = self.admit(owner.as_deref())?;
-        if let Some(opened) = self.opened(uri) {
-            return Ok(opened);
+        if let Some(opened) = self.opened(uri) { return Ok(opened); }
+        if let Some(vm) = self.vnc.open_registered(uri).await? {
+            return Ok(self.register(Opened::new(vm, Origin::Vm, owner)));
         }
-        let mut listed = Vec::new();
-        for catalog in self.catalogs() {
-            catalog.list(&mut listed);
-            if let Some(found) = listed.drain(..).find(|l| &l.info.uri == uri) {
-                let surface = catalog.open(found.origin.server(), found.info).await?;
-                return Ok(self.register(Opened::new(surface, found.origin, owner)));
-            }
-        }
-        Err(not_found(uri))
-    }
-
-    pub fn capture(&self) -> CaptureMode {
-        self.browser.capture()
-    }
-
-    pub fn set_capture(&self, mode: CaptureMode) -> Result<()> {
-        self.browser.set_capture(mode, &self.config)
-    }
-
-    pub async fn capture_pending(&self) -> bool {
-        self.browser.capture_pending().await
-    }
-
-    pub async fn tab(&self, uri: &SurfaceUri) -> Result<Arc<Tab>> {
-        self.browser.tab(uri).await
+        let (server, info) = self.declared.locked().iter().find_map(|(server, infos)| {
+            infos.iter().find(|info| &info.uri == uri).map(|info| (server.clone(), info.clone()))
+        }).ok_or_else(|| not_found(uri))?;
+        let manager = self.mcp.locked().clone().ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "the MCP servers aren't connected"))?;
+        let surface = Arc::new(McpSurface::new(manager, server.clone(), info));
+        Ok(self.register(Opened::new(surface, Origin::Mcp(server), owner)))
     }
 
     pub async fn page_source(&self, uri: &SurfaceUri) -> Result<String> {
@@ -390,7 +363,10 @@ impl SurfaceHub {
             open.remove(index)
         };
         match opened.origin {
-            Origin::Browser => self.browser.close(uri).await?,
+            Origin::Browser => {
+                let server = self.browser.lock().await.clone();
+                if let Some(server) = server { server.close_tab(uri).await?; }
+            }
             Origin::Document => self.docs.close(uri),
             Origin::Vm | Origin::Mcp(_) => {}
         }
@@ -404,15 +380,32 @@ impl SurfaceHub {
             .iter()
             .map(|o| Listed { info: o.surface.info(), origin: o.origin.clone(), open: true, owner: o.owner.clone() })
             .collect();
-        for catalog in self.catalogs() {
-            catalog.list(&mut listed);
+        listed.extend(self.vnc.list().into_iter().map(|info| Listed { info, origin: Origin::Vm, open: false, owner: None }));
+        for (server, infos) in self.declared.locked().iter() {
+            listed.extend(infos.iter().map(|info| Listed {
+                info: info.clone(), origin: Origin::Mcp(server.clone()), open: false, owner: None,
+            }));
         }
-        listed.retain(|item| item.open || !open.iter().any(|o| o.info.uri == item.info.uri));
+        if listed.len() > open.len() {
+            let registered: HashSet<_> = open.iter().map(|o| &o.info.uri).collect();
+            listed.retain(|item| item.open || !registered.contains(&item.info.uri));
+        }
         listed
     }
 
     pub async fn refresh_declared(&self, manager: &(impl McpClient + Clone + 'static)) -> Vec<(String, String)> {
-        let failed = self.mcp.refresh_declared(Arc::new(manager.clone())).await;
+        let manager: Arc<dyn McpClient> = Arc::new(manager.clone());
+        *self.mcp.locked() = Some(manager.clone());
+        let mut declared = BTreeMap::new();
+        let mut failed = Vec::new();
+        for name in manager.running_servers() {
+            match manager.declared(&name).await {
+                Ok(infos) if !infos.is_empty() => { declared.insert(name, infos); }
+                Ok(_) => {}
+                Err(error) => failed.push((name, error.to_string())),
+            }
+        }
+        *self.declared.locked() = declared;
         self.emit(HubEvent::Declared);
         failed
     }

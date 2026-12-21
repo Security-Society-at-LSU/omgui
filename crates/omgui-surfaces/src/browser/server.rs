@@ -82,17 +82,20 @@ pub struct BrowserServer {
 
 impl BrowserServer {
     pub async fn launch(config: BrowserConfig) -> Result<Self> {
-        let shared = match config.xvfb {
-            None => Some(Instance::launch(&config, None, false).await?),
-            Some(_) => None,
-        };
-        Ok(Self { config, shared, tabs: Mutex::default(), next: AtomicU64::new(0), closed: AtomicBool::new(false) })
+        Self::start(config, false).await
     }
 
     pub(super) async fn launch_app(mut config: BrowserConfig) -> Result<Self> {
         config.xvfb = None;
         config.sandbox = true;
-        let shared = Some(Instance::launch(&config, None, true).await?);
+        Self::start(config, true).await
+    }
+
+    async fn start(config: BrowserConfig, app: bool) -> Result<Self> {
+        let shared = match config.xvfb {
+            None => Some(Instance::launch(&config, None, app).await?),
+            Some(_) => None,
+        };
         Ok(Self { config, shared, tabs: Mutex::default(), next: AtomicU64::new(0), closed: AtomicBool::new(false) })
     }
 
@@ -149,6 +152,10 @@ impl BrowserServer {
         let feed = Arc::new(FrameFeed::new(FRAME_BACKLOG));
         let pump = tokio::spawn(screencast::pump(page.clone(), events, feed.clone(), log));
         Ok((instance, page, Capture::Screencast { feed, pump }))
+    }
+
+    pub(crate) fn has_tabs(&self) -> bool {
+        !self.tabs.locked().is_empty()
     }
 
     pub fn tab(&self, uri: &SurfaceUri) -> Result<Arc<Tab>> {

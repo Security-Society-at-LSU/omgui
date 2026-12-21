@@ -117,12 +117,7 @@ struct TileData<'a>(&'a [u8]);
 
 impl<'a> TileData<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.0.len() < n {
-            return Err(protocol("ZRLE data ends inside a tile"));
-        }
-        let (head, rest) = self.0.split_at(n);
-        self.0 = rest;
-        Ok(head)
+        self.0.split_off(..n).ok_or_else(|| protocol("ZRLE data ends inside a tile"))
     }
 
     fn u8(&mut self) -> Result<u8> {

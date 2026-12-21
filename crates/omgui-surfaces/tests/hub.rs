@@ -224,6 +224,9 @@ async fn surface_ownership_filters_list_and_rejects_other_sessions() {
     hub.close(&vm.info.uri).await.unwrap();
     call(&tools, CallCtx { session_id: "s2".into(), ..Default::default() }, "surface_screenshot", json!({ "uri": vm.info.uri.as_str() })).await.unwrap();
     assert_eq!(hub.opened(&vm.info.uri).unwrap().owner.as_deref(), Some("s2"));
+    let denied = hub.open_vm(&address, Some("replacement".into()), Some("s1".into())).await.unwrap_err();
+    assert_eq!(denied.code, Errc::Rejected);
+    assert_eq!(hub.opened(&vm.info.uri).unwrap().owner.as_deref(), Some("s2"));
 
     let endpoint = McpEndpoint::start(hub.clone(), omgui_mcp::HttpServer).await.unwrap();
     let token_of = |owner| match &endpoint.specs(owner)[0].transport {

@@ -5,11 +5,11 @@ use crate::vnc::decode::{Decoders, Update, read_rect, skip};
 use crate::vnc::input::InputState;
 use crate::vnc::proto::{self, Msg};
 use crate::protocol;
-use crate::vnc::server::Passwords;
+use crate::vnc::server::Endpoint;
 use async_trait::async_trait;
 use bytes::Bytes;
 use crate::stream::{Document, Frame, Surface};
-use omgui_base_api::surface::{Encoding, InputEvent, Rect, SurfaceInfo, SurfaceUri};
+use omgui_base_api::surface::{Encoding, InputEvent, Rect, SurfaceInfo};
 use omgui_core_api::SurfaceMode;
 use omgui_util_api::LockExt;
 use omgui_util_api::error::{Errc, Error, Result};
@@ -41,13 +41,11 @@ struct Picture {
 struct Link {
     stream: Option<OwnedWriteHalf>,
     input: InputState,
-    last_input_seq: u64,
     buf: Vec<u8>,
 }
 
 struct Shared {
-    uri: SurfaceUri,
-    passwords: Passwords,
+    endpoint: Arc<Endpoint>,
     picture: std::sync::Mutex<Picture>,
     feed: FrameFeed,
     link: tokio::sync::Mutex<Link>,
@@ -60,10 +58,9 @@ pub struct RfbSurface {
 }
 
 impl RfbSurface {
-    pub(crate) async fn connect(uri: SurfaceUri, passwords: Passwords) -> Result<Self> {
+    pub(super) async fn connect(endpoint: Arc<Endpoint>) -> Result<Self> {
         let shared = Arc::new(Shared {
-            uri,
-            passwords,
+            endpoint,
             feed: FrameFeed::new(FRAME_BACKLOG),
             picture: Default::default(),
             link: Default::default(),
@@ -79,9 +76,9 @@ impl RfbSurface {
 impl Surface for RfbSurface {
     fn info(&self) -> SurfaceInfo {
         let pic = self.shared.picture.locked();
-        let name = if pic.desktop.is_empty() { self.shared.uri.name() } else { pic.desktop.as_str() };
+        let name = if pic.desktop.is_empty() { self.shared.endpoint.uri.name() } else { pic.desktop.as_str() };
         let (width, height) = (pic.fb.width, pic.fb.height);
-        SurfaceInfo { uri: self.shared.uri.clone(), name: name.to_owned(), width, height, mode: SurfaceMode::Pixel, mime: None }
+        SurfaceInfo { uri: self.shared.endpoint.uri.clone(), name: name.to_owned(), width, height, mode: SurfaceMode::Pixel, mime: None }
     }
 
     fn frames(&self) -> Result<broadcast::Receiver<Arc<Frame>>> {
@@ -99,7 +96,7 @@ impl Surface for RfbSurface {
     }
 
     async fn document(&self) -> Result<Document> {
-        Err(mode_error(&self.shared.uri, SurfaceMode::Pixel))
+        Err(mode_error(&self.shared.endpoint.uri, SurfaceMode::Pixel))
     }
 
     async fn screenshot(&self) -> Result<Bytes> {
@@ -126,8 +123,8 @@ impl Shared {
     }
 
     async fn establish(&self) -> Result<Reader> {
-        let address = self.uri.name();
-        let password = self.passwords.locked().get(address).cloned();
+        let address = self.endpoint.uri.name();
+        let password = self.endpoint.password.locked().clone();
         let connect = async {
             let mut stream = TcpStream::connect(address).await?;
             stream.set_nodelay(true)?;
@@ -147,13 +144,12 @@ impl Shared {
         }
         let mut link = self.link.lock().await;
         link.stream = Some(wr);
-        link.input.reset();
-        self.requested_input_seq.store(link.last_input_seq, Ordering::Release);
+        link.input = InputState::default();
         Ok(BufReader::with_capacity(1 << 16, rd))
     }
 
     async fn supervise(self: Arc<Self>, mut reader: Reader) {
-        let endpoint = self.uri.name();
+        let endpoint = self.endpoint.uri.name();
         loop {
             let Err(error) = self.read_messages(&mut reader, &mut Decoders::new()).await;
             tracing::debug!(endpoint, %error, "RFB connection lost");
@@ -180,17 +176,12 @@ impl Shared {
                     self.read_update(rd, dec, &mut full).await?;
                     self.write(None).await?;
                 }
-                1 => {
+                kind @ (1 | 3) => {
                     skip(rd, 3).await?;
-                    let count = rd.read_u16().await?;
-                    skip(rd, u64::from(count) * 6).await?;
+                    let bytes = if kind == 1 { u64::from(rd.read_u16().await?) * 6 } else { u64::from(rd.read_u32().await?) };
+                    skip(rd, bytes).await?;
                 }
                 2 => {}
-                3 => {
-                    skip(rd, 3).await?;
-                    let len = rd.read_u32().await?;
-                    skip(rd, u64::from(len)).await?;
-                }
                 other => return Err(protocol(format!("unknown server message type {other}"))),
             }
         }
@@ -258,7 +249,7 @@ impl Shared {
     async fn write(&self, event: Option<&InputEvent>) -> Result<()> {
         let (width, height) = self.size();
         let mut link = self.link.lock().await;
-        let Link { stream, input, last_input_seq, buf } = &mut *link;
+        let Link { stream, input, buf } = &mut *link;
         let stream = stream.as_mut().ok_or_else(|| omgui_util_api::error::err(Errc::Closed, "not connected, reconnecting"))?;
         buf.clear();
         if let Some(event) = event {
@@ -269,8 +260,7 @@ impl Shared {
         }
         Msg::UpdateRequest { incremental: true, width: width as u16, height: height as u16 }.write(buf);
         stream.write_all(buf).await?;
-        *last_input_seq = event.map_or(*last_input_seq, |e| e.seq);
-        self.requested_input_seq.store(*last_input_seq, Ordering::Release);
+        if let Some(event) = event { self.requested_input_seq.store(event.seq, Ordering::Release); }
         Ok(())
     }
 }
