@@ -826,11 +826,7 @@ impl Shared {
         let (out, progress) = f(&mut mapper);
         let state = mapper.state();
         let deadline = mapper.deadline(progress);
-        self.deadline.send_if_modified(|current| {
-            if *current == deadline { return false }
-            *current = deadline;
-            true
-        });
+        self.deadline.send_if_modified(|current| std::mem::replace(current, deadline) != deadline);
         self.state.send_replace(state);
         out
     }
@@ -989,10 +985,10 @@ async fn read_shell_tasks(shared: &Shared, final_read: bool) {
         (mapper.native_id().map(str::to_owned), mapper.shell_tasks(final_read))
     };
     if tasks.is_empty() { return }
-    let root = task_output::Root::discover(&shared.config);
+    let source = task_output::Root::discover(&shared.config).zip(session);
     let reads = tokio::task::spawn_blocking(move || {
         tasks.into_iter().map(|poll| {
-            let text = root.as_ref().zip(session.as_deref()).and_then(|(root, session)| {
+            let text = source.as_ref().and_then(|(root, session)| {
                 let read = || root.read(session, &poll.task, poll.final_read, poll.cursor.as_ref());
                 match read() {
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && poll.final_read => read().ok(),
@@ -1057,12 +1053,7 @@ async fn watch_activity(
     shared: Weak<Shared>,
     rpc: Weak<StdioRpc>,
 ) {
-    loop {
-        let current = *deadline.borrow_and_update();
-        let Some(current) = current else {
-            if deadline.changed().await.is_err() { return }
-            continue;
-        };
+    while let Ok(Some(current)) = deadline.wait_for(Option::is_some).await.map(|value| *value) {
         tokio::select! {
             _ = tokio::time::sleep_until(current.at) => {
                 let (Some(shared), Some(rpc)) = (shared.upgrade(), rpc.upgrade()) else { return };
@@ -1207,24 +1198,19 @@ impl ClaudeSession {
 
     async fn rename_title(&self, title: &str, source: Rename<'_>) -> Result<(), DeliveryError> {
         use DeliveryError::{Rejected, Uncertain};
-        if title.is_empty() {
-            return Err(Rejected(omgui_util_api::error::err(Errc::Parse, "Enter a Claude session title")));
-        }
+        Errc::Parse.reject_if(title.is_empty(), "Enter a Claude session title").map_err(Rejected)?;
         let until = Instant::now() + EXIT_GRACE;
         let _rename = tokio::time::timeout_at(until, self.rename.lock()).await
             .map_err(|_| Rejected(omgui_util_api::error::err(Errc::Busy, "A previous Claude rename is still pending")))?;
         let (revision, destination, request) = {
             let mut mapper = self.shared.mapper.locked();
-            if mapper.state() == SessionState::Closed {
-                return Err(Rejected(omgui_util_api::error::err(Errc::Closed, "the session is closed")));
-            }
+            Errc::Closed.reject_if(mapper.state() == SessionState::Closed, "the session is closed").map_err(Rejected)?;
             let destination = match source {
                 Rename::Live => None,
                 Rename::Recovered => Some(mapper.bind_recovered_control().map_err(Rejected)?),
                 Rename::Offline(expected) => {
-                    if mapper.confirmed_destination() != Some(expected) {
-                        return Err(Rejected(omgui_util_api::error::err(Errc::Conflict, "Claude has not confirmed the destination for the offline rename")));
-                    }
+                    Errc::Conflict.reject_if(mapper.confirmed_destination() != Some(expected),
+                        "Claude has not confirmed the destination for the offline rename").map_err(Rejected)?;
                     if mapper.title_revision() != 0 { return Ok(()) }
                     Some(expected.to_owned())
                 }
@@ -1237,42 +1223,37 @@ impl ClaudeSession {
         match tokio::time::timeout_at(until, request).await {
             Ok(Ok(_)) => {}
             Ok(Err(RpcError::Command { message, .. })) if message.trim().eq_ignore_ascii_case("unsupported control request subtype: rename_session") => {
-                if matches!(source, Rename::Recovered) {
-                    return Err(Rejected(omgui_util_api::error::err(Errc::Unsupported, "This Claude Code version cannot rename sessions")));
-                }
+                Errc::Unsupported.reject_if(matches!(source, Rename::Recovered),
+                    "This Claude Code version cannot rename sessions").map_err(Rejected)?;
             }
             Ok(Err(error @ RpcError::Command { .. })) => return Err(Rejected(control_error(error))),
             Ok(Err(error)) => return Err(Uncertain(control_error(error))),
             Err(_) => return Err(Uncertain(omgui_util_api::error::err(Errc::Timeout, "Claude did not acknowledge the session rename"))),
         }
         self.shared.mapped(|mapper| {
-            if destination.as_deref().is_some_and(|id| mapper.confirmed_destination() != Some(id)) {
-                return Err(Uncertain(omgui_util_api::error::err(Errc::Protocol, "Claude did not confirm the rename in this session")));
-            }
+            Errc::Protocol.reject_if(destination.as_deref().is_some_and(|id| mapper.confirmed_destination() != Some(id)),
+                "Claude did not confirm the rename in this session").map_err(Uncertain)?;
             mapper.acknowledge_title(revision, title).map_err(Uncertain)
         })
     }
 
     async fn enqueue_prompt(&self, prompt: Prompt, uuid: &str, intent: PromptIntent) -> Result<(), DeliveryError> {
+        use DeliveryError::{Rejected, Uncertain};
+        const RECOVERY_BUSY: &str = "Wait for the current turn to finish before sending the recovered draft";
         let mut used_pdf_bytes = self.changes.lock().await;
-        if self.state() == SessionState::Closed {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Closed, "the session is closed")));
-        }
+        Errc::Closed.reject_if(self.state() == SessionState::Closed, "the session is closed").map_err(Rejected)?;
         let mut pdf_bytes = *used_pdf_bytes;
         let text = prompt.model_text();
         let content = if prompt.attachments.is_empty() {
             Value::String(text.into_owned())
         } else {
             let mut blocks = vec![json!({"type": "text", "text": text})];
-            blocks.extend(attachments::blocks(&prompt.attachments, &mut pdf_bytes).await.map_err(DeliveryError::Rejected)?);
+            blocks.extend(attachments::blocks(&prompt.attachments, &mut pdf_bytes).await.map_err(Rejected)?);
             Value::Array(blocks)
         };
-        if matches!(&intent, PromptIntent::Recovered(_)) && self.shared.mapper.locked().turn_open() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "Wait for the current turn to finish before sending the recovered draft")));
-        }
-        if self.shared.mapper.locked().stopping() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "the current turn is stopping")));
-        }
+        let recovered = matches!(&intent, PromptIntent::Recovered(_));
+        Errc::Busy.reject_if(recovered && self.shared.mapper.locked().turn_open(), RECOVERY_BUSY).map_err(Rejected)?;
+        Errc::Busy.reject_if(self.shared.mapper.locked().stopping(), "the current turn is stopping").map_err(Rejected)?;
         if !matches!(&intent, PromptIntent::Steer(_)) { self.background_agents().await; }
         let mut submitted = false;
         let mut write = |line: &Value| -> Result<()> {
@@ -1292,8 +1273,7 @@ impl ClaudeSession {
             let mut line = json!({"type": "user", "message": {"role": "user"}, "parent_tool_use_id": null, "session_id": session_id, "uuid": uuid});
             line["message"]["content"] = content;
             if mapper.turn_open() || mapper.has_pending_steers() {
-                Errc::Busy.reject_if(matches!(&intent, PromptIntent::Recovered(_)),
-                    "Wait for the current turn to finish before sending the recovered draft")?;
+                Errc::Busy.reject_if(recovered, RECOVERY_BUSY)?;
                 line["priority"] = "next".into();
                 mapper.steer(prompt, uuid)?;
                 if let Err(error) = write(&line) {
@@ -1310,7 +1290,7 @@ impl ClaudeSession {
             };
             mapper.submit_opening_prompt(&prompt, uuid, evidence, || write(&line))?;
             Ok(())
-        }).map_err(|error| if submitted { DeliveryError::Uncertain(error) } else { DeliveryError::Rejected(error) })
+        }).map_err(|error| if submitted { Uncertain(error) } else { Rejected(error) })
     }
 
     fn rewind_target<'a>(&self, binding: &RewindBinding, source: &'a Dom, user_index: usize, text: &str) -> Result<(NodeId, &'a str)> {
@@ -1468,9 +1448,8 @@ impl HarnessSession for ClaudeSession {
     }
 
     async fn steer_with_delivery(&self, turn: NodeId, prompt: Prompt) -> Result<(), DeliveryError> {
-        if Self::prompt_title(&prompt).is_some() {
-            return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Unsupported, "Use Send or Queue for the /rename command.")));
-        }
+        Errc::Unsupported.reject_if(Self::prompt_title(&prompt).is_some(),
+            "Use Send or Queue for the /rename command.").map_err(DeliveryError::Rejected)?;
         let _gate = self.app_permit().map_err(DeliveryError::Rejected)?;
         self.enqueue_prompt(prompt, &Uuid::new_v4().to_string(), PromptIntent::Steer(turn)).await
     }

@@ -35,19 +35,13 @@ pub(super) struct Activity {
 
 impl Activity {
     pub fn observe(&mut self, turn: Option<NodeId>, retry: Option<NodeId>, progress: bool) -> Option<Deadline> {
-        let Some(turn) = turn else {
+        if self.stall.map(|(id, _)| id) != turn {
             *self = Self::default();
-            return None;
-        };
+        }
+        let turn = turn?;
         let now = Instant::now();
-        let stall = match self.stall {
-            Some((old, at)) if old == turn => if progress { now + STALL_LIMIT } else { at },
-            _ => {
-                self.retry = None;
-                now + STALL_LIMIT
-            }
-        };
-        self.stall = Some((turn, stall));
+        if progress { self.stall = None; }
+        let (_, stall) = *self.stall.get_or_insert_with(|| (turn, now + STALL_LIMIT));
         self.retry = retry.map(|id| self.retry.filter(|(old, _)| *old == id).unwrap_or((id, now + RETRY_LIMIT)));
         let (at, failure) = match self.retry {
             Some((_, retry)) if retry <= stall => (retry, Failure::RetryExpired),

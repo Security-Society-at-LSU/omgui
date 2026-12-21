@@ -6,7 +6,7 @@ use crate::apps::{self, Candidate};
 use crate::activity::{Activity, Deadline};
 use crate::{HARNESS, USAGE, call_title, task_output, workflow::{self, Workflow}};
 use super::permission::{self, LaunchPermission};
-use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result};
+use omgui_codec::ledger::{TurnLedger, assistant_attrs, insert_result, sync_attr};
 use omgui_harness_runtime::insert_root;
 use omgui_harness_api::{Answer, Prompt, SessionState};
 use omgui_harness_runtime::SessionConfig;
@@ -1280,12 +1280,14 @@ impl Mapper {
         let max = raw["maxAttempts"].as_u64().unwrap_or_default();
         let delay = raw["retryDelayMs"].as_u64().unwrap_or_default();
         let text = format!("Claude API retry {attempt}/{max}, waiting {} seconds", delay as f64 / 1000.0);
-        if let Some(retry) = self.retry {
-            return self.w().set_text(retry, text);
-        }
-        self.retry = Some(self.w().insert(turn, E::Ext, [
-            (attr::HARNESS, HARNESS), (attr::TYPE, "API retry"), (attr::STATUS, "running"),
-        ], text)?);
+        Self::update_notice(&*self.sink, turn, &mut self.retry, "API retry", text, Some("running"))
+    }
+
+    fn update_notice(sink: &dyn PatchSink, turn: NodeId, node: &mut Option<NodeId>, kind: &str, text: String, status: Option<&str>) -> Result<()> {
+        let w = DomWriter::new(sink);
+        if let Some(id) = *node { return w.set_text(id, text); }
+        let attrs = [(attr::HARNESS, HARNESS), (attr::TYPE, kind)].into_iter().chain(status.map(|s| (attr::STATUS, s)));
+        *node = Some(w.insert(turn, E::Ext, attrs, text)?);
         Ok(())
     }
 
@@ -1406,15 +1408,13 @@ impl Mapper {
             }
         } else {
             let text = if chunk.append {
-                let joined = format!("{}{}", shell.text, chunk.text);
-                task_output::suffix(&joined, task_output::LIMIT / 2).to_owned()
+                let limit = task_output::LIMIT / 2;
+                let prefix = task_output::suffix(&shell.text, limit.saturating_sub(chunk.text.len()));
+                format!("{prefix}{}", task_output::suffix(&chunk.text, limit))
             } else {
                 chunk.text
             };
-            if text != shell.text {
-                writer.set_text(shell.node, &text)?;
-                shell.text = text;
-            }
+            sync_attr(&writer, shell.node, omgui_core_api::schema::TEXT, &mut shell.text, text)?;
         }
         shell.cursor = Some(chunk.cursor);
         Ok(())
@@ -1820,12 +1820,7 @@ impl Mapper {
         } else if let Some(window) = window.filter(|_| self.compact_window.is_some()) {
             text.push_str(&format!(", auto-compact window {window} tokens"));
         }
-        if let Some(node) = self.context {
-            return self.w().set_text(node, text);
-        }
-        self.context = Some(self.w().insert(turn, E::Ext,
-            [(attr::HARNESS, HARNESS), (attr::TYPE, "Context usage")], text)?);
-        Ok(())
+        Self::update_notice(&*self.sink, turn, &mut self.context, "Context usage", text, None)
     }
 
     fn on_result(&mut self, raw: &Value) -> Result<()> {
