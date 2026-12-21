@@ -1,26 +1,28 @@
 import {client} from './client';
 import {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
-import type {LayoutState} from '../shared/api';
+import type {LayoutRecovery, LayoutState, LoadedLayout} from '../shared/api';
 import {updateLayout, type LayoutAction, type LayoutSnapshot} from './model';
 import {restoreLayoutSnapshot, storedLayout} from './profileLayout';
 
 export function useLayout(profileSlug?: string) {
   const [snapshot, setSnapshot] = useState<LayoutSnapshot>();
+  const [recovery, setRecovery] = useState<LayoutRecovery | null>(null);
   const sent = useRef<LayoutSnapshot>(undefined);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      let raw: unknown;
+      let saved: LoadedLayout;
       try {
-        raw = await client().loadLayout();
+        saved = await client().loadLayout();
       } catch {
-        raw = null;
+        saved = {layout: null, recovery: null};
       }
-      const loaded = restoreLayoutSnapshot(raw);
+      const loaded = restoreLayoutSnapshot(saved.layout);
       if (cancelled || sent.current) return;
       sent.current = loaded;
       setSnapshot(current => current ?? loaded);
+      setRecovery(saved.recovery);
     })();
     return () => { cancelled = true; };
   }, []);
@@ -49,5 +51,5 @@ export function useLayout(profileSlug?: string) {
   const markSaved = useCallback((saved: LayoutSnapshot) => {
     setSnapshot(current => current === saved && current.dirty ? {...current, dirty: false} : current);
   }, []);
-  return {snapshot, dispatch, replaceLayout, markSaved};
+  return {snapshot, recovery, dispatch, replaceLayout, markSaved};
 }

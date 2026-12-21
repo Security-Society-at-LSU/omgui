@@ -88,8 +88,11 @@ export function resolveTileId(raw: string): Tile | null {
   return isTile(mapped) ? mapped : null;
 }
 
+export type LayoutRecovery = {kind: 'repaired' | 'unreadable'; backup: string | null};
+export type LoadedLayout = {layout: unknown; recovery: LayoutRecovery | null};
+
 export interface LayoutApi {
-  loadLayout(): Promise<unknown>;
+  loadLayout(): Promise<LoadedLayout>;
   saveLayout(state: unknown): Promise<void>;
   authorizeTileWindow(tile: Tile): string | null;
 }
