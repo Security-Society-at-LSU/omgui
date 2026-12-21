@@ -14,11 +14,6 @@ import {errorMessage} from '../../../app/shared/errorMessage';
 
 const SCROLLBACK = 256 * 1024;
 
-function append(previous: string, next: string): string {
-  const value = previous + next;
-  return value.length > SCROLLBACK ? value.slice(value.length - SCROLLBACK) : value;
-}
-
 export function RemoteShellPanel() {
   const {TerminalView} = useSlots();
   const [overview, setOverview] = useState<RemoteShellOverview>();
@@ -53,7 +48,8 @@ export function RemoteShellPanel() {
         setRead(previous => {
           if (previous?.id !== shellId || next.truncated) return {...next, id: shellId};
           if (!next.output && next.state === previous.state && next.message === previous.message) return previous;
-          return {...next, id: shellId, output: append(previous.output, next.output), truncated: previous.truncated};
+          const output = (previous.output + next.output).slice(-SCROLLBACK);
+          return {...next, id: shellId, output, truncated: previous.truncated};
         });
       }, setOutputError);
   }, [shellId]);
@@ -62,7 +58,9 @@ export function RemoteShellPanel() {
   const state = read?.id === shellId ? read : undefined;
   const status = state?.state ?? selected?.state;
   const statusMessage = state?.message ?? selected?.message;
-  const running = status === 'running';
+  const shellHost = selected?.host ?? host;
+  const disabled = status !== 'running' || busy;
+  const canSubmit = !disabled && !!command?.text.trim();
 
   const run = async (work: () => Promise<void>, success?: string) => {
     setBusy(true);
@@ -84,20 +82,24 @@ export function RemoteShellPanel() {
     void shells.refresh();
   });
 
+  function clearCommand(id: string, submitted?: {text: string}) {
+    setCommands(current => {
+      if (submitted && current[id] !== submitted) return current;
+      const next = {...current};
+      delete next[id];
+      return next;
+    });
+  }
+
   const submit = async () => {
-    if (!shellId || !running || busy || !command?.text.trim()) return;
+    if (!shellId || !command || !canSubmit) return;
     setError(undefined);
     try {
       assertTerminalCommand(command.text);
       await client().remoteShellSubmit(shellId, command.text);
-      setCommands(current => {
-        if (current[shellId] !== command) return current;
-        const next = {...current};
-        delete next[shellId];
-        return next;
-      });
+      clearCommand(shellId, command);
     } catch (cause) {
-      setError(`${selected?.host ?? host}: ${errorMessage(cause)}`);
+      setError(`${shellHost}: ${errorMessage(cause)}`);
     }
   };
 
@@ -147,28 +149,22 @@ export function RemoteShellPanel() {
             variant={row.id === shellId ? 'secondary' : 'ghost'}
             label={`${row.host} · ${row.state === 'running' ? 'shell' : row.state}`}
             onClick={() => setShellId(row.id)} />)}
-          {shellId && <Button label="Close shell" size="sm" variant="ghost" isDisabled={busy} onClick={() => {
-            const id = shellId;
-            void run(async () => {
-              await client().remoteShellClose(id);
-              setShellId(current => current === id ? undefined : current);
-              setCommands(current => {
-                const next = {...current};
-                delete next[id];
-                return next;
-              });
+          {shellId && <Button label="Close shell" size="sm" variant="ghost" isDisabled={busy}
+            onClick={() => void run(async () => {
+              await client().remoteShellClose(shellId);
+              setShellId(current => current === shellId ? undefined : current);
+              clearCommand(shellId);
               void shells.refresh();
-            }, 'Shell closed');
-          }} />}
+            }, 'Shell closed')} />}
         </HStack>}
 
         {shellId && <VStack gap={2} width="100%" minHeight={0} style={{flex: '1 1 auto'}}>
           <HStack gap={2} wrap="wrap" vAlign="center">
             <Text weight="semibold">Remote shell</Text>
-            <Text type="supporting">{selected?.host ?? host} · {status ?? 'connecting'}</Text>
-            <Button label="Interrupt (Ctrl+C)" size="sm" variant="ghost" isDisabled={!running || busy}
+            <Text type="supporting">{shellHost} · {status ?? 'connecting'}</Text>
+            <Button label="Interrupt (Ctrl+C)" size="sm" variant="ghost" isDisabled={disabled}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'interrupt'))} />
-            <Button label="End input (Ctrl+D)" size="sm" variant="ghost" isDisabled={!running || busy}
+            <Button label="End input (Ctrl+D)" size="sm" variant="ghost" isDisabled={disabled}
               onClick={() => void run(() => client().remoteShellKey(shellId, 'eof'))} />
           </HStack>
           {statusMessage && <Text type="supporting">{statusMessage}</Text>}
@@ -178,11 +174,11 @@ export function RemoteShellPanel() {
             <HStack className="terminal-action" gap={2} vAlign="end" wrap="wrap">
               <TextArea label="Command" size="sm" isLabelHidden placeholder="Command" controlClassName="terminal-command reserves-keyboard" width="100%" rows={1} value={command?.text ?? ''}
                 enterKeyHint="go" hasAutoCorrect={false} hasSpellCheck={false} autoCapitalize="none"
-                isDisabled={!running || busy} onChange={text => {
+                isDisabled={disabled} onChange={text => {
                   setCommands(current => ({...current, [shellId]: {text}}));
                   setError(undefined);
                 }} />
-              <Button type="submit" label="Run command" size="sm" isDisabled={!running || busy || !command?.text.trim()}
+              <Button type="submit" label="Run command" size="sm" isDisabled={!canSubmit}
                 isLoading={busy} />
             </HStack>
           </form>

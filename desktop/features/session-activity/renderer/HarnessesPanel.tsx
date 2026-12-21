@@ -17,12 +17,6 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
     setOverview(await client().harnessesOverview());
   }), [run]);
 
-  function update(request: () => Promise<HarnessesOverview>, id: string) {
-    return run('busyId', id, async () => {
-      setOverview(await request());
-    });
-  }
-
   useEffect(() => {
     if (shown) void recheck();
   }, [shown, recheck]);
@@ -50,7 +44,15 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
           {overview.harnesses.map(harness => {
             const {id, label, version, isDefault, detail, executable, recoveryHint} = harness;
             const status = harnessStatusPresentation(harness.status);
-            const busy = busyId === id || Boolean(loading);
+            function action(request: () => Promise<HarnessesOverview>) {
+              return {
+                size: 'sm',
+                isDisabled: busyId === id || Boolean(loading),
+                onClick: () => void run('busyId', id, async () => {
+                  setOverview(await request());
+                }),
+              } as const;
+            }
             return (
               <Card
                 key={id}
@@ -70,8 +72,7 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
                       New sessions
                     </Text>
                   ) : (
-                    <Button size="sm" label={busyId === id ? 'Updating…' : 'Use'}
-                      isDisabled={busy} onClick={() => void update(() => client().harnessesSetDefault(id), id)} />
+                    <Button {...action(() => client().harnessesSetDefault(id))} label={busyId === id ? 'Updating…' : 'Use'} />
                   )}
                 </HStack>
 
@@ -85,17 +86,10 @@ export function HarnessesPanel({shown}: {shown: boolean}) {
 
                 {!harness.serverUrl && (
                   <HStack gap={2} wrap="wrap" vAlign="center">
-                    <Button size="sm" label="Choose program…" isDisabled={busy}
-                      tooltip={`Pick the ${label} program instead of ${harness.program} on PATH`}
-                      onClick={() => void update(() => client().harnessesChooseExecutable(id), id)} />
+                    <Button {...action(() => client().harnessesChooseExecutable(id))} label="Choose program…"
+                      tooltip={`Pick the ${label} program instead of ${harness.program} on PATH`} />
                     {harness.configured && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label="Use default"
-                        isDisabled={busy}
-                        onClick={() => void update(() => client().harnessesResetExecutable(id), id)}
-                      />
+                      <Button {...action(() => client().harnessesResetExecutable(id))} variant="ghost" label="Use default" />
                     )}
                   </HStack>
                 )}

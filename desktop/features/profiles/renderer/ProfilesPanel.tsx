@@ -22,6 +22,7 @@ interface ProfilesPanelProps {
   toggleLayoutLock: () => void;
 }
 
+const banner = {container: 'section', collapsible: false} as const;
 const titles = {
   rename: 'Rename profile', copy: 'Save profile as', preview: 'Chat-first preview', delete: 'Delete profile',
 };
@@ -132,13 +133,13 @@ export function ProfilesPanel({switchProfile, applyLayout, currentLayout, openTe
         </DropdownMenu>
       </HStack>
 
-      {error && !title && <Banner status="error" container="section" role="alert" collapsible={false}
+      {error && !title && <Banner {...banner} status="error" role="alert"
         title="Profile action failed" description={error} />}
-      {snapshot?.activeError && <Banner status="warning" container="section" role="alert" collapsible={false}
+      {snapshot?.activeError && <Banner {...banner} status="warning" role="alert"
         title={`Can't load profile ${snapshot.activeSlug}`} description={snapshot.activeError} />}
-      {snapshot && snapshot.notices.length > 0 && <Banner status="warning" container="section" role="status" collapsible={false}
+      {snapshot && snapshot.notices.length > 0 && <Banner {...banner} status="warning" role="status"
         title="Profile notices" description={snapshot.notices.join('. ')} />}
-      {notice && <Banner status="info" container="section" role="status" collapsible={false} title={notice} />}
+      {notice && <Banner {...banner} status="info" role="status" title={notice} />}
       {imported && snapshot?.activeSlug !== imported && (
         <HStack gap={2} wrap="wrap">
           <Button label="Switch now" size="sm" isDisabled={busy} onClick={() => switchTo(imported)} />

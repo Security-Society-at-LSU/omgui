@@ -2,8 +2,8 @@ import {useId, useLayoutEffect, useRef, useState, type KeyboardEvent} from 'reac
 import {Text} from '@astryxdesign/core/Text';
 
 export type ComposerSuggestion = {key: string; label: string; description?: string};
-type Popup = 'commands' | 'files' | null;
-type Selection = {popup: NonNullable<Popup>; key: string};
+type Popup = 'commands' | 'files';
+type Selection = {popup: Popup; key: string};
 type Surface = 'options' | 'status' | null;
 
 type SuggestionKey = Pick<KeyboardEvent<HTMLTextAreaElement>,
@@ -24,7 +24,7 @@ export function suggestionKeyAction(event: SuggestionKey, surface: Surface) {
   }
 }
 
-export function suggestionIndex(rows: readonly ComposerSuggestion[], popup: Popup, selection: Selection | null, step = 0) {
+export function suggestionIndex(rows: readonly ComposerSuggestion[], popup: Popup | null, selection: Selection | null, step = 0) {
   if (!popup || !rows.length) return -1;
   const index = selection?.popup === popup ? rows.findIndex(row => row.key === selection.key) : -1;
   return (rows.length + Math.max(0, index) + step) % rows.length;
@@ -57,8 +57,7 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
   const selected = rows[suggestionIndex(rows, popup, selection)];
   if (selection && (selection.popup !== popup || selection.key !== selected?.key)) setSelection(null);
   const hasList = selected !== undefined;
-  const statusMessage = popup ? status : undefined;
-  const surface: Surface = hasList ? 'options' : statusMessage ? 'status' : null;
+  const surface: Surface = hasList ? 'options' : status ? 'status' : null;
   const hasPopup = surface !== null;
   const optionId = (key: string) => `${listboxId}-option-${encodeURIComponent(key)}`;
   const activeDescendant = hasList ? optionId(selected.key) : undefined;
@@ -104,11 +103,11 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
     };
   }, [hasPopup]);
 
-  useLayoutEffect(revealSelected, [activeDescendant, rows, statusMessage]);
+  useLayoutEffect(revealSelected, [activeDescendant, rows, status]);
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     const action = suggestionKeyAction(event, surface);
-    if (!action || !popup) return false;
+    if (!action) return false;
     let accepted: ComposerSuggestion | undefined;
     if (action === 'previous' || action === 'next') {
       const step = action === 'previous' ? -1 : 1;
@@ -149,8 +148,8 @@ export function useComposerSuggestions({rows, popup, status, accept, dismiss}: {
           })}
         </ul>
       )}
-      {statusMessage && <Text as="p" role="status" type="supporting" className="composer-suggestions-status"
-        onMouseDown={event => event.preventDefault()}>{statusMessage}</Text>}
+      {status && <Text as="p" role="status" type="supporting" className="composer-suggestions-status"
+        onMouseDown={event => event.preventDefault()}>{status}</Text>}
     </section>
   ) : null;
 

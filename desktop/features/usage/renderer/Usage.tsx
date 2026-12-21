@@ -1,5 +1,6 @@
+import {Gauge} from 'lucide-react';
 import {client} from './client';
-import {useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type SVGProps} from 'react';
+import {useCallback, useEffect, useId, useRef, useState, useSyncExternalStore} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack, StackItem} from '@astryxdesign/core/Layout';
@@ -108,12 +109,13 @@ function CompactMeters({peaks, now, stale = false}: {peaks: UsagePeaks; now: num
     {usageWindows.map(window => {
       const peak = peaks[window];
       const period = window === '5h' ? '5-hour' : '7-day';
+      const amount = peak ? percent(peak.fraction) : '—';
       const lastReported = peak?.fallbackAt !== undefined ? `, last reported ${reportedAge(peak.fallbackAt, now)}`
-        : stale || peak?.stale ? ', last reported' : '';
-      const label = peak === null ? `${period} usage not reported` : `${period} usage: ${percent(peak.fraction)}${lastReported}`;
+        : peak && (stale || peak.stale) ? ', last reported' : '';
+      const label = peak ? `${period} usage: ${amount}${lastReported}` : `${period} usage not reported`;
       return <VStack key={window} gap={0.5} className="usage-meter">
         <Text type="supporting" hasTabularNumbers textWrap="nowrap" aria-label={label}>
-          {window} {peak === null ? '—' : percent(peak.fraction)}{peak && (stale || peak.stale) ? '*' : ''}
+          {window} {amount}{lastReported && '*'}
         </Text>
         {peak && <Meter fraction={peak.fraction} label={label} />}
       </VStack>;
@@ -121,29 +123,35 @@ function CompactMeters({peaks, now, stale = false}: {peaks: UsagePeaks; now: num
   </HStack>;
 }
 
-// Lucide glyph (ISC).
-function GaugeIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" {...props}>
-    <path d="m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0" />
-  </svg>;
+function chevron(expanded = false) {
+  return <Icon className="usage-row-chevron" icon={expanded ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" />;
+}
+
+function useDisclosure(initiallyExpanded: boolean) {
+  const [expanded, setExpanded] = useState(initiallyExpanded);
+  const id = useId();
+  const trigger = {
+    'aria-expanded': expanded,
+    'aria-controls': id,
+    onClick: () => setExpanded(value => !value),
+    endContent: chevron(expanded),
+  };
+  return {id, expanded, trigger};
 }
 
 function ProviderSummary({provider, now, stale, onOpen}: {
-  provider: UsageProvider; now: number; stale: boolean; onOpen: (selection?: UsageSelection) => void;
+  provider: UsageProvider; now: number; stale: boolean; onOpen: UsageSummaryProps['onOpen'];
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const accountsId = useId();
+  const {id, expanded, trigger} = useDisclosure(false);
   return <VStack gap={0.5} className="usage-sidebar-provider" data-provider={provider.id}>
     {provider.accounts.length > 0
-      ? <Button label={provider.name} size="sm" variant="ghost" className="usage-row-control"
-          aria-expanded={expanded} aria-controls={accountsId} onClick={() => setExpanded(value => !value)}
-          endContent={<Icon className="usage-row-chevron" icon={expanded ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" />} />
+      ? <Button {...trigger} label={provider.name} size="sm" variant="ghost" className="usage-row-control" />
       : <StackItem className="usage-provider-name"><Text type="label">{provider.name}</Text></StackItem>}
     <CompactMeters peaks={usagePeaks(provider.accounts, now)} now={now} stale={stale} />
-    <section id={accountsId} hidden={!expanded} className="usage-sidebar-accounts" aria-label={`${provider.name} accounts`}>
+    <section id={id} hidden={!expanded} className="usage-sidebar-accounts" aria-label={`${provider.name} accounts`}>
       {expanded && provider.accounts.map((account, index) => <VStack key={index} gap={0.5} className="usage-sidebar-account">
         <Button label={account.label} size="sm" variant="ghost" className="usage-row-control" aria-haspopup="dialog"
-          endContent={<Icon className="usage-row-chevron" icon="chevronRight" size="xsm" color="secondary" />}
+          endContent={chevron()}
           onClick={() => onOpen({provider, account})} />
         <CompactMeters peaks={usagePeaks([account], now)} now={now} stale={stale} />
       </VStack>)}
@@ -153,14 +161,15 @@ function ProviderSummary({provider, now, stale, onOpen}: {
 
 export function UsageSummary({onOpen, compact}: UsageSummaryProps) {
   const {history, live, now} = useUsage('history');
-  const [expanded, setExpanded] = useState(true);
-  const providersId = useId();
-  const showLive = live.current && !live.current.reportError && (live.receivedAt ?? 0) + USAGE_REFRESH_MS > now;
+  const {id, expanded, trigger} = useDisclosure(true);
+  const liveAt = live.receivedAt ?? 0;
+  const showLive = live.current && !live.current.reportError && liveAt + USAGE_REFRESH_MS > now;
   const report = showLive ? live.current : history.lastGood ?? live.lastGood;
   const providers = report?.providers;
   const error = history.current?.reportError;
   const stale = !showLive && (!!error || (!history.lastGood && !!live.lastGood));
-  const showMeters = (live.receivedAt ?? 0) > (history.receivedAt ?? 0) ? live.current?.showSummary : history.current?.showSummary;
+  const latest = liveAt > (history.receivedAt ?? 0) ? live : history;
+  const showMeters = latest.current?.showSummary !== false;
   const peaks = usagePeaks(providers?.flatMap(provider => provider.accounts) ?? [], now);
   const anyStale = peaks['5h']?.stale || peaks['7d']?.stale;
   const caption = stale && providers?.length ? 'Last reported usage' : !showLive && error ? 'Usage unavailable'
@@ -169,32 +178,34 @@ export function UsageSummary({onOpen, compact}: UsageSummaryProps) {
   const recorded = !showLive && !caption;
   if (compact) {
     const peak = peaks['5h'] ?? peaks['7d'];
-    return <Button label="Usage" variant="ghost" icon={<Icon icon={GaugeIcon} />} aria-haspopup="dialog" onClick={() => onOpen()}
-      endContent={showMeters !== false && peak ? <Text type="supporting" hasTabularNumbers>
+    return <Button label="Usage" variant="ghost" icon={<Icon icon={Gauge} />} aria-haspopup="dialog" onClick={() => onOpen()}
+      endContent={showMeters && peak ? <Text type="supporting" hasTabularNumbers>
         {peaks['5h'] ? '5h' : '7d'} · {percent(peak.fraction)}{peak.stale || stale ? ' · Last reported' : ''}
       </Text> : undefined} />;
   }
   return <VStack gap={1} className="usage-summary">
     <HStack gap={1} align="center" wrap="wrap" className="usage-header">
       <StackItem size="fill" className="usage-toggle-item">
-        <Button label="Usage" size="sm" width="100%" variant="ghost" className="usage-row-control usage-toggle"
-          aria-expanded={expanded} aria-controls={providersId} onClick={() => setExpanded(value => !value)}
+        <Button {...trigger} label="Usage" size="sm" width="100%" variant="ghost" className="usage-row-control usage-toggle"
           tooltip={recorded ? 'Recorded usage' : undefined}
-          icon={<Icon icon={GaugeIcon} />}
-          endContent={<Icon className="usage-row-chevron" icon={expanded ? 'chevronDown' : 'chevronRight'} size="xsm" color="secondary" />}>
+          icon={<Icon icon={Gauge} />}>
           <Text type="inherit" weight="semibold">Usage</Text>
         </Button>
       </StackItem>
       <Button label="Details" size="sm" variant="ghost" className="usage-details" aria-haspopup="dialog" onClick={() => onOpen()} />
     </HStack>
-    {showMeters !== false && <CompactMeters peaks={peaks} now={now} stale={stale} />}
-    <section id={providersId} hidden={!expanded || !providers?.length} aria-label="Usage providers">
+    {showMeters && <CompactMeters peaks={peaks} now={now} stale={stale} />}
+    <section id={id} hidden={!expanded || !providers?.length} aria-label="Usage providers">
       {expanded && providers?.length ? <VStack gap={1} isScrollable className="usage-sidebar-providers">
         {providers.map(provider => <ProviderSummary key={provider.id} provider={provider} now={now} stale={stale} onOpen={onOpen} />)}
       </VStack> : null}
     </section>
     {caption && <Text type="supporting" role="status" className="usage-summary-note">{caption}</Text>}
   </VStack>;
+}
+
+function note(message: string) {
+  return <Text type="supporting">{message}</Text>;
 }
 
 function LimitRow({limit, now, stale}: {limit: UsageLimit; now: number; stale: boolean}) {
@@ -205,10 +216,10 @@ function LimitRow({limit, now, stale}: {limit: UsageLimit; now: number; stale: b
   return <VStack gap={0.5} className="usage-limit">
     <HStack gap={2} justify="between" align="center">
       <Text>{label}</Text>
-      <Text type="supporting">{amount}</Text>
+      {note(amount)}
     </HStack>
     {fraction !== null && <Meter fraction={fraction} label={`${label}: ${amount}`} />}
-    {resetsAt !== null && <Text type="supporting">{resetCaption(resetsAt, now)}</Text>}
+    {resetsAt !== null && note(resetCaption(resetsAt, now))}
   </VStack>;
 }
 
@@ -228,15 +239,15 @@ function AccountRow({account, now, spending, recorded, selected = false}: {
       <VStack gap={0.5}>
         {selected && <Text type="supporting" color="accent">Selected account</Text>}
         <Text as="h3" tabIndex={selected ? -1 : undefined}>{account.label}</Text>
-        {status === 'unlinked-report' && <Text type="supporting">Unlinked quota report</Text>}
-        {status === 'unlinked-sign-in' && <Text type="supporting">Unlinked sign-in</Text>}
-        {reported && (!recorded || usableResets > 0) && <Text type="supporting">{resetLabel}</Text>}
-        {reported && reason && <Text type="supporting">{reason}</Text>}
+        {status === 'unlinked-report' && note('Unlinked quota report')}
+        {status === 'unlinked-sign-in' && note('Unlinked sign-in')}
+        {reported && (!recorded || usableResets > 0) && note(resetLabel)}
+        {reported && reason && note(reason)}
       </VStack>
       {canRedeem && resetTarget && <Button label={busy ? 'Using…' : 'Use a reset'} size="sm" isLoading={busy}
         isDisabled={!!spending && !busy} clickAction={() => redeem(resetTarget)} />}
     </HStack>
-    {account.limits.length === 0 && <Text type="supporting">Quota not reported</Text>}
+    {account.limits.length === 0 && note('Quota not reported')}
     {account.limits.map((limit, index) => <LimitRow key={index} limit={limit} now={now} stale={recorded} />)}
   </VStack>;
 }
@@ -261,7 +272,7 @@ function Providers({providers, now, spending, recorded = false, selection, selec
 function SessionTotals({session, revision}: {session: string | null; revision: number}) {
   const load = useCallback(() => session ? client().sessionUsage(session) : undefined, [session, revision]);
   const {value, error} = useDomainResource(load);
-  if (!session) return <Text type="supporting">Select a session to see its spend and tokens.</Text>;
+  if (!session) return note('Select a session to see its spend and tokens.');
   if (error !== undefined) return <Text role="alert">Could not read saved session usage.</Text>;
   if (!value) return <Text role="status">Reading saved session usage…</Text>;
   const {cost, tokens} = value;
@@ -300,13 +311,13 @@ export function UsagePanel({selection, session = null, revision = 0}: {selection
       <Button label="Refresh" size="sm" isLoading={live.loading} isDisabled={!!spending} onClick={() => void refresh('live', true)} />
     </HStack>
     <SessionTotals session={session} revision={revision} />
-    <Text type="supporting">Account limits span chats. Session totals cover this chat.</Text>
+    {note('Account limits span chats. Session totals cover this chat.')}
     {resetError && <Text role="alert" className="usage-error">{resetError}</Text>}
     {report?.reportError && <Text role="alert" className="usage-error">{report.reportError}</Text>}
     {report && !failed && report.providers.length === 0 && <Text color="secondary">No subscriptions or usage reported.</Text>}
     {unmatched && <section aria-label="Selected recorded account" className="usage-recorded">
       <Text>{selection.provider.name} · Last reported usage</Text>
-      <Text type="supporting">This account could not be identified in the current report.</Text>
+      {note('This account could not be identified in the current report.')}
       <AccountRow account={selection.account} now={now} recorded selected />
     </section>}
     {report && <Providers providers={report.providers} now={now} spending={spending} selection={selection} selected={!fallback ? selected : undefined} />}

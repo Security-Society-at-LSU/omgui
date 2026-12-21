@@ -84,14 +84,15 @@ function Members({members, channel, onMention}: {members: Member[]; channel?: Ch
     groups[index < 0 ? 3 : index].push(member);
     total++;
   }
+  const count = `${total} ${total === 1 ? 'member' : 'members'}`;
   const now = Date.now();
   return <VStack as="aside" className="jam-board-members" aria-label="Members" data-expanded={expanded}>
     <h3 className="jam-board-rail-title jam-board-members-heading">Members <Text type="inherit">{total}</Text></h3>
     <Button className="jam-board-row jam-board-members-toggle" size="sm" variant="ghost"
-      aria-expanded={expanded} aria-controls={listId} label={`${total} ${total === 1 ? 'member' : 'members'}`}
+      aria-expanded={expanded} aria-controls={listId} label={count}
       onClick={() => setExpanded(!expanded)}>
       <HStack as="span" className="jam-board-row-content" gap={2} align="center">
-        <Text type="inherit">{total} {total === 1 ? 'member' : 'members'}</Text>
+        <Text type="inherit">{count}</Text>
         <HStack as="span" className="jam-board-member-counts" wrap="wrap">
           {!expanded && [2, 1, 0, 3, 4].map(index => groups[index].length > 0 &&
             <Text type="inherit" key={index} data-state={memberGroups[index][0]}>{groups[index].length} {index === 1 ? 'waiting' : memberGroups[index][0]}</Text>)}
@@ -229,10 +230,6 @@ function collectChannels(posts: JamSnapshot['posts']) {
   return channels;
 }
 
-function readIds(post: Post) {
-  return [post.id, ...post.replies.map(reply => reply.id)];
-}
-
 export function JamBoard({snapshot, act}: Props) {
   const [channelName, setChannelName] = useState('#main');
   const [picker, setPicker] = useState(false);
@@ -248,34 +245,29 @@ export function JamBoard({snapshot, act}: Props) {
   const feed = useRef<HTMLElement>(null);
   const channels = useMemo(() => collectChannels(snapshot.posts), [snapshot.posts]);
   const channel = snapshot.channels.find(item => item.name === channelName) ?? snapshot.channels[0];
-  const data = channel && channels.get(channel.name);
+  const name = channel?.name;
+  const data = channel && channels.get(name);
   const {unread = 0, mentions = 0} = data ?? {};
-  const draft = channel ? drafts[channel.name] ?? emptyDraft : emptyDraft;
+  const draft = channel ? drafts[name] ?? emptyDraft : emptyDraft;
+  const markKey = `mark:${name}`;
+  const postKey = `post:${name}`;
 
-  function choose(name: string) {
+  function choose(next: string) {
     setPicker(false);
-    if (name === channel?.name) return;
-    setChannelName(name);
+    if (next === name) return;
+    setChannelName(next);
     setComposing(undefined);
     setOpen(undefined);
     if (feed.current) feed.current.scrollTop = 0;
   }
 
-  function toggle(post: Post) {
-    if (open === post.id) { setOpen(undefined); return; }
-    setOpen(post.id);
-    if (post.unread) void run({kind: 'read', ids: readIds(post)}, `read:${post.id}`);
-  }
-
-  function markRead() {
-    if (!channel || !data) return;
-    const ids = data.posts.flatMap(post => post.unread ? readIds(post) : []);
-    if (ids.length) void run({kind: 'read', ids}, `mark:${channel.name}`);
+  function markRead(posts: Post[], key: string) {
+    const ids = posts.flatMap(post => post.unread ? [post.id, ...post.replies.map(reply => reply.id)] : []);
+    if (ids.length) void run({kind: 'read', ids}, key);
   }
 
   function mention(label: string) {
-    if (!channel || pending.has(`post:${channel.name}`)) return;
-    const name = channel.name;
+    if (!channel || pending.has(postKey)) return;
     setDrafts(current => {
       const prior = current[name] ?? emptyDraft;
       return {...current, [name]: {...prior, body: `${prior.body}${prior.body && !/\s$/u.test(prior.body) ? ' ' : ''}@${label} `}};
@@ -336,7 +328,8 @@ export function JamBoard({snapshot, act}: Props) {
               variant={unreadOnly ? 'primary' : 'secondary'} onClick={() => setUnreadOnly(!unreadOnly)} />
             <Button label={mentions > 0 ? `Mentions me ${mentions}` : 'Mentions me'} aria-pressed={mentionsOnly} size="sm"
               variant={mentionsOnly ? 'primary' : 'secondary'} onClick={() => setMentionsOnly(!mentionsOnly)} />
-            <Button label="Mark all read" size="sm" variant="ghost" isDisabled={!unread} isLoading={pending.has(`mark:${channel.name}`)} onClick={markRead} />
+            <Button label="Mark all read" size="sm" variant="ghost" isDisabled={!unread} isLoading={pending.has(markKey)}
+              onClick={() => markRead(data?.posts ?? [], markKey)} />
           </HStack>
         </HStack>}
         {error && <HStack className="jam-board-alert" gap={2} align="center" justify="between" paddingBlock={1} paddingInline={3}><p className="jam-board-error" role="alert">{error}</p>
@@ -344,26 +337,30 @@ export function JamBoard({snapshot, act}: Props) {
         </HStack>}
         <StackItem ref={feed} className="jam-board-scroll jam-board-feed" size="fill" isScrollable aria-label="Threads">
           {creating && <CreateChannel snapshot={snapshot} busy={pending.has('channel')} cancel={() => setCreating(false)}
-            create={(name, memberIds) => void run({kind: 'channel', name, members: memberIds}, 'channel', () => { setCreating(false); choose(name); })} />}
-          {channel && (composing === channel.name ? <Composer key={channel.name} draft={draft} busy={pending.has(`post:${channel.name}`)}
-            onChange={next => setDrafts(current => ({...current, [channel.name]: next}))}
+            create={(created, members) => void run({kind: 'channel', name: created, members}, 'channel', () => { setCreating(false); choose(created); })} />}
+          {channel && (composing === name ? <Composer key={name} draft={draft} busy={pending.has(postKey)}
+            onChange={next => setDrafts(current => ({...current, [name]: next}))}
             cancel={() => setComposing(undefined)}
-            send={() => void run({kind: 'post', channel: channel.name, ...draft}, `post:${channel.name}`, () => {
-              setDrafts(current => { const next = {...current}; delete next[channel.name]; return next; });
-              setComposing(current => current === channel.name ? undefined : current);
-            })} /> : <Button className="jam-board-row jam-board-compose" label={`New post in ${channel.name}…`}
-            icon={<Icon icon={Plus} />} size="sm" onClick={() => setComposing(channel.name)} />)}
+            send={() => void run({kind: 'post', channel: name, ...draft}, postKey, () => {
+              setDrafts(current => { const next = {...current}; delete next[name]; return next; });
+              setComposing(current => current === name ? undefined : current);
+            })} /> : <Button className="jam-board-row jam-board-compose" label={`New post in ${name}…`}
+            icon={<Icon icon={Plus} />} size="sm" onClick={() => setComposing(name)} />)}
           {!visible?.length && <p className="jam-board-empty">{!channel ? 'No channels yet.' : unreadOnly || mentionsOnly
             ? 'No matching posts. Turn off a filter to see all.'
-            : `Nothing in ${channel.name} yet. Agents post here when they plan, get blocked or finish.`}</p>}
-          {visible?.map(post => <Thread key={post.id} post={post} open={post.id === open} toggle={() => toggle(post)}
+            : `Nothing in ${name} yet. Agents post here when they plan, get blocked or finish.`}</p>}
+          {visible?.map(post => <Thread key={post.id} post={post} open={post.id === open}
+            toggle={() => {
+              setOpen(open === post.id ? undefined : post.id);
+              if (open !== post.id) markRead([post], `read:${post.id}`);
+            }}
             reply={replies[post.id] ?? ''} editReply={body => setReplies(current => ({...current, [post.id]: body}))}
             busy={pending.has(`reply:${post.id}`)} send={() => void run({kind: 'reply', post: post.id, body: replies[post.id]}, `reply:${post.id}`, () => {
               setReplies(current => { const next = {...current}; delete next[post.id]; return next; });
             })} />)}
         </StackItem>
       </VStack>
-      <Members key={channel?.name} members={snapshot.members} channel={channel} onMention={mention} />
+      <Members key={name} members={snapshot.members} channel={channel} onMention={mention} />
     </StackItem>
   </StackItem>;
 }

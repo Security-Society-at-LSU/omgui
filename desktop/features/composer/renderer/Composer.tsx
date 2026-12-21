@@ -257,13 +257,16 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
       readCompletion(input);
     });
   }
-  const mentioning = mentionQuery !== undefined;
   const argumentStatus = needsModelChoices(active) && !commandRows.length
     ? applicableControls?.state.modelUnavailable ?? 'No model choices are available yet. Use the Model picker or try again.'
     : undefined;
-  const suggestions = useComposerSuggestions({rows: mentioning ? fileSuggestions.rows : commandRows,
-    popup: mentioning ? 'files' : commandRows.length || argumentStatus ? 'commands' : null,
-    status: mentioning ? fileSuggestions.status : argumentStatus, accept: acceptCompletion, dismiss: () => setCompletion(null)});
+  const mentioning = mentionQuery !== undefined;
+  const suggestions = useComposerSuggestions({
+    popup: mentioning ? 'files' : 'commands',
+    rows: mentioning ? fileSuggestions.rows : commandRows,
+    status: mentioning ? fileSuggestions.status : argumentStatus,
+    accept: acceptCompletion, dismiss: () => setCompletion(null),
+  });
   const acknowledgement = sending ? 'Sending message…' : !feedback?.failed ? feedback?.message : undefined;
   const shortcuts = useId();
   const promptHarness = harness && (id ? harness : harnessNames[harness] ?? harness);
@@ -407,8 +410,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
   const toolbar = (
     <HStack gap={1} vAlign="center" wrap="wrap" role="group" aria-label="Chat controls" className="composer-toolbar">
       <HStack ref={chatSettings.attach} gap={0} className="session-settings-slot" />
-      {!options.mobile && !isNonlocal && <HarnessPicker {...newSession} current={id ? harness ?? undefined : undefined}
-        chooseHarness={id ? options.newWithHarness : newSession.chooseHarness} />}
+      {!options.mobile && !isNonlocal && <HarnessPicker />}
       <HStack gap={2} vAlign="center" hAlign="center" className="composer-progress">
         {startedAt !== undefined && <WorkingIndicator outputRate={outputRate} stream={simpleWorking || transcript?.composerActivity?.kind === 'thinking' ? stream : undefined} />}
         {acknowledgement ? <Text type="supporting" maxLines={1} aria-hidden="true">{acknowledgement}</Text> : status}
@@ -509,7 +511,7 @@ export function Composer({read, voice, voiceTrigger, voiceLabel, outputRate, sig
           <>
             <AttachFiles key={id} isNonlocal={isNonlocal} insert={attachFiles}
               mention={canMention ? startMention : undefined} folder={options.chooseFolder ? addFolder : undefined}
-              slash={availableCommands?.length ? startCommand : undefined} plugins={options.pluginMenu} rules={options.openRules}
+              slash={availableCommands?.length ? startCommand : undefined}
               controls={applicableControls} />
             {newChat && toolbar}
             {options.composerControls}

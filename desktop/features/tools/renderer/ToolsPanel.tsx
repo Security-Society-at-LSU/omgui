@@ -244,15 +244,47 @@ function RunDetailCard({detail, applying, onApply}: {detail: SandboxRunDetail; a
   </>;
 }
 
-function Chips({items, paths, busy, onChange}: {
-  items: string[]; paths?: boolean; busy: boolean; onChange: (items: string[]) => void;
+function Chips({items, paths, busy, input, setInput, onChange, onError}: {
+  items: string[]; paths?: boolean; busy: boolean; input: string; setInput: (input: string) => void;
+  onChange: (items: string[]) => void; onError: (error?: string) => void;
 }) {
-  return <HStack as="ul" className="tools-chips" gap={1} wrap="wrap">{items.map(item =>
-    <HStack as="li" key={item} align="center" gap={1} paddingBlock={1} paddingInline={2}>
-      <Inline className={paths ? 'tools-mono' : undefined}>{item}</Inline>
-      <ToolButton label={paths ? `Remove ${item}` : 'Remove'} aria-label={`Remove ${item}`} isDisabled={busy}
-        onClick={() => onChange(items.filter(other => other !== item))} />
-    </HStack>)}</HStack>;
+  function add() {
+    const item = input.trim();
+    if (paths) {
+      const next = addAllowedPath(items, item);
+      if ('error' in next) return onError(next.error);
+      onChange(next.paths);
+    } else {
+      if (!item || item.length > 255 || /\s/u.test(item) || item.startsWith('-')) {
+        return onError('The host must be one alias without spaces');
+      }
+      if (items.includes(item)) return onError('That host is already listed');
+      onChange([...items, item]);
+    }
+    onError(undefined);
+    setInput('');
+  }
+  return <>
+    {!items.length ? <Note>{paths ? 'No paths allowed.' : 'No SSH hosts saved for sandbox runs.'}</Note>
+      : <HStack as="ul" className="tools-chips" gap={1} wrap="wrap">{items.map(item =>
+        <HStack as="li" key={item} align="center" gap={1} paddingBlock={1} paddingInline={2}>
+          <Inline className={paths ? 'tools-mono' : undefined}>{item}</Inline>
+          <ToolButton label={paths ? `Remove ${item}` : 'Remove'} aria-label={`Remove ${item}`} isDisabled={busy}
+            onClick={() => onChange(items.filter(other => other !== item))} />
+        </HStack>)}</HStack>}
+    <HStack className="tools-inline" gap={2} align="end" wrap="wrap" width={paths ? undefined : '100%'}>
+      <input aria-label={paths ? 'Allowed path' : 'SSH host alias'} value={input} maxLength={paths ? 1024 : 255}
+        autoComplete="off" disabled={busy} placeholder={paths ? '/srv/app' : 'build'}
+        onChange={event => setInput(event.currentTarget.value)}
+        onKeyDown={event => {
+          if (paths || event.key !== 'Enter') return;
+          event.preventDefault();
+          add();
+        }} />
+      <ToolButton type="button" variant="secondary" label={paths ? 'Add path' : 'Add host'}
+        isDisabled={busy || !input.trim()} onClick={add} />
+    </HStack>
+  </>;
 }
 
 const GUEST_FIELDS = [
@@ -312,19 +344,7 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
     });
   }
 
-  function addHost() {
-    if (!draft) return;
-    const alias = host.trim();
-    if (!alias || alias.length > 255 || /\s/u.test(alias) || alias.startsWith('-')) {
-      return setPathError('The host must be one alias without spaces');
-    }
-    if (draft.sshHosts.includes(alias)) return setPathError('That host is already listed');
-    setPathError(undefined);
-    update({sshHosts: [...draft.sshHosts, alias]});
-    setHost('');
-  }
-
-  if (!draft) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>Checking which sandboxes this machine can run…</Note>}</Card>;
+  if (!draft) return <Card title="Sandbox">{snapshot.error ? <Alert>{snapshot.error}</Alert> : <Note>{sandboxEmptyText(null)}</Note>}</Card>;
   return <Card title="Sandbox" actions={
     <ToolButton variant="secondary" label="Check again" isDisabled={busy} onClick={() => void run(async () => {
       await fetchSandbox('recheck');
@@ -379,18 +399,8 @@ export function SandboxPanel({detached = false}: {detached?: boolean}) {
         onChange={value => update({[key]: value})} />)}
       <Inline className="tools-field-label">Saved SSH hosts</Inline>
       <Note>These aliases are saved in your configuration. Desktop sessions cannot run sandbox workers over SSH.</Note>
-      {draft.sshHosts.length === 0 ? <Note>No SSH hosts saved for sandbox runs.</Note>
-        : <Chips items={draft.sshHosts} busy={busy} onChange={sshHosts => update({sshHosts})} />}
-      <HStack className="tools-inline" gap={2} align="end" wrap="wrap" width="100%">
-        <input aria-label="SSH host alias" value={host} maxLength={255} autoComplete="off" disabled={busy} placeholder="build"
-          onChange={event => setHost(event.currentTarget.value)}
-          onKeyDown={event => {
-            if (event.key !== 'Enter') return;
-            event.preventDefault();
-            addHost();
-          }} />
-        <ToolButton type="button" variant="secondary" label="Add host" isDisabled={busy || !host.trim()} onClick={addHost} />
-      </HStack>
+      <Chips items={draft.sshHosts} busy={busy} input={host} setInput={setHost} onError={setPathError}
+        onChange={sshHosts => update({sshHosts})} />
       <Alert>{pathError}</Alert>
       <ActionPair label="Save sandbox settings" cancelLabel="Discard changes" size="sm" busy={busy}
         onCancel={() => void run(async () => {
@@ -669,21 +679,8 @@ function HostCard({host, visible, busy}: {host: RemoteHostRow; visible: boolean;
       {LIMIT_SWITCHES.map(([key, label]) => <Switch key={key} label={label} value={limits[key]} isDisabled={working}
         onChange={value => editLimits({[key]: value})} />)}
       <Inline className="tools-field-label">Allowed paths</Inline>
-      {limits.allowedPaths.length === 0 ? <Note>No paths allowed.</Note>
-        : <Chips paths items={limits.allowedPaths} busy={working} onChange={allowedPaths => editLimits({allowedPaths})} />}
-      <HStack className="tools-inline" gap={2} align="end" wrap="wrap">
-        <input aria-label="Allowed path" value={input} maxLength={1024} autoComplete="off" disabled={working}
-          placeholder="/srv/app"
-          onChange={event => setInput(event.currentTarget.value)} />
-        <ToolButton type="button" variant="secondary" label="Add path" isDisabled={working || !input.trim()}
-          onClick={() => {
-            const next = addAllowedPath(limits.allowedPaths, input);
-            if ('error' in next) return setError(next.error);
-            setError(undefined);
-            editLimits({allowedPaths: next.paths});
-            setInput('');
-          }} />
-      </HStack>
+      <Chips paths items={limits.allowedPaths} busy={working} input={input} setInput={setInput} onError={setError}
+        onChange={allowedPaths => editLimits({allowedPaths})} />
       <ActionPair label="Save limits" busy={working} onCancel={() => {setLimits(undefined); setError(undefined);}} />
     </ToolForm>}
     {auditRequest > 0 && <Grid className="tools-audit" gap={1}>
@@ -793,10 +790,10 @@ function usePluginReads<T>() {
 }
 
 function capabilityNote(id: PluginHarness, {kind, mode, label, text}: Capability) {
-  return <Text key={kind} type="supporting" className={toneClass(mode === 'handoff' ? 'warn' : 'muted')}>
+  return <Supporting key={kind} tone={mode === 'handoff' ? 'warn' : 'muted'}>
     {mode === 'native' ? label : mode === 'unavailable' ? `${label} unavailable: ${text}`
       : `${label} in ${HARNESS_LABELS[id]} (outside OMGUI): ${text}`}
-  </Text>;
+  </Supporting>;
 }
 
 function PluginDetailsView({harness, row, details, onAction, busy}: {
@@ -840,9 +837,9 @@ function PluginActionCard({actions, harnessLabel, hasProject}: {
   harnessLabel: (id: PluginHarness) => string;
   hasProject: boolean;
 }) {
-  const {state, onConfirm, onCancel, onPending, onPreview} = actions;
-  if (state.outcome) {
-    const outcome = state.outcome;
+  const {onConfirm, onCancel, onPending, onPreview} = actions;
+  const {outcome, running, planning, pending: action, preview, error, notice} = actions.state;
+  if (outcome) {
     return <Card title={outcome.ok ? 'Plugin action finished' : 'Plugin action failed'}>
       <Text className={toneClass(outcome.ok ? 'ok' : 'danger')}>{outcome.summary}</Text>
       {outcome.code !== null && <Supporting>Exit {outcome.code}</Supporting>}
@@ -851,10 +848,9 @@ function PluginActionCard({actions, harnessLabel, hasProject}: {
       <Actions><ToolButton variant="secondary" label="Done" onClick={onCancel} /></Actions>
     </Card>;
   }
-  if (state.running) return <Card title="Running plugin action"><Supporting>Applying the confirmed change…</Supporting></Card>;
-  if (state.planning) return <Card title="Planning plugin action"><Supporting>Reading the current plugin configuration…</Supporting></Card>;
-  if (state.pending) {
-    const action = state.pending;
+  if (running) return <Card title="Running plugin action"><Supporting>Applying the confirmed change…</Supporting></Card>;
+  if (planning) return <Card title="Planning plugin action"><Supporting>Reading the current plugin configuration…</Supporting></Card>;
+  if (action) {
     const openCode = action.harness === 'opencode';
     const update = action.kind === 'update';
     return <Card title={openCode ? `${ACTION_LABELS[action.kind]} OpenCode plugin` : `Install ${action.target}`}>
@@ -876,8 +872,7 @@ function PluginActionCard({actions, harnessLabel, hasProject}: {
         onAction={() => onPreview(action)} onCancel={onCancel} />
     </Card>;
   }
-  if (state.preview) {
-    const preview = state.preview;
+  if (preview) {
     return <Card title={`Preview · ${harnessLabel(preview.harness)}`}>
       <Supporting>{ACTION_LABELS[preview.kind]}</Supporting>
       <dl className="tools-preview">
@@ -890,11 +885,10 @@ function PluginActionCard({actions, harnessLabel, hasProject}: {
       <ActionPair label="Confirm" size="sm" onAction={() => onConfirm(preview)} onCancel={onCancel} />
     </Card>;
   }
-  if (state.error) return <Card title="Plugin action">
-    <Alert>{state.error}</Alert>
-    <Actions><ToolButton label="Dismiss" onClick={onCancel} /></Actions>
+  if (error || notice) return <Card title="Plugin action">
+    <Feedback error={error} notice={notice} />
+    {error && <Actions><ToolButton label="Dismiss" onClick={onCancel} /></Actions>}
   </Card>;
-  if (state.notice) return <Card title="Plugin action"><p role="status">{state.notice}</p></Card>;
   return null;
 }
 
@@ -925,11 +919,7 @@ function PluginsSection({project, query}: {project: string; query: string}) {
     }
   }
 
-  useEffect(() => {
-    requested.current.clear();
-    catalogs.clear();
-    refreshPlugins(PLUGIN_HARNESSES);
-  }, [project]);
+  useEffect(() => refreshPlugins(PLUGIN_HARNESSES), [project]);
 
   function label(id: PluginHarness) {
     return installed.entries[id]?.value?.label ?? catalogs.entries[id]?.value?.label ?? HARNESS_LABELS[id] ?? id;
@@ -1157,7 +1147,7 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
   const hostPrompts = prompts.length > 0 && <HostPrompts prompts={prompts} busy={busy} />;
   if (!snapshot.value || snapshot.value.project !== project) return <>
     <Heading level={2}>Tools &amp; MCP</Heading>
-    <Text type="supporting">Built in tools, MCP servers and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Text>
+    <Supporting>Built in tools, MCP servers and remote hosts the harness may call. Credentials and command arguments aren&apos;t shown here.</Supporting>
     {snapshot.error ? <Alert>{snapshot.error}</Alert> : <p role="status">Loading…</p>}
     {snapshot.error && <ToolButton variant="secondary" label="Retry" onClick={() => void load(false)} />}
     {hostPrompts}
@@ -1172,12 +1162,12 @@ export function ToolsPanel({detached = false, pluginsRequest, embedded = false, 
     </HStack>
     <TileTabs label="Tools sections" value={section} onChange={setSection}
       options={SECTIONS.map(([value, label]) => ({value, label}))} />
-    <Text type="supporting">{section === 'builtin'
+    <Supporting>{section === 'builtin'
       ? 'The harness sets the tool list. Switches are saved per project.'
       : section === 'plugins' ? 'Plugins have their own harness filter. Review the harness and install location before confirming.'
       : section === 'servers' ? 'MCP servers are shared across the app. Tool switches apply to the selected project.'
       : section === 'hosts' ? 'Remote hosts are shared across the app.'
-      : 'Peer grants apply across the app.'}</Text>
+      : 'Peer grants apply across the app.'}</Supporting>
     <Toolbar>
       <input aria-label="Filter tools, plugins, servers and hosts" className="tools-search" value={query} maxLength={256}
         placeholder={section === 'builtin' ? 'Filter tools' : section === 'servers' ? 'Filter MCP servers' : 'Filter ' + section} onChange={event => setQuery(event.currentTarget.value)} />

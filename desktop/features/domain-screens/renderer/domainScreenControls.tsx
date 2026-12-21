@@ -48,14 +48,25 @@ export function useEditor<T extends {draft: object}>(initial: T, disabled?: bool
   return {...editor, dirty: !!selected?.dirty, select, update, field, reset: () => select(undefined)};
 }
 
+export function action(label: string, onClick: () => void, isDisabled?: boolean, children?: string) {
+  return <Button size="sm" label={label} onClick={onClick} isDisabled={isDisabled}>{children}</Button>;
+}
+
+export function ghostAction(label: string, onClick: () => void, isDisabled?: boolean, children?: string) {
+  return <Button variant="ghost" size="sm" label={label} onClick={onClick} isDisabled={isDisabled}>{children}</Button>;
+}
+
 export function Feedback({error, notice}: {error?: string; notice?: string}) {
   return <>{error && <Text as="p" role="alert" className="preferences-error">{error}</Text>}
     {notice && <Text as="p" role="status">{notice}</Text>}</>;
 }
 
-export function ResourceStatus({error, reload, loading}: {error?: string; reload: () => void; loading: boolean}) {
-  if (error) return <><Feedback error={error} /><Button label="Retry" size="sm" onClick={reload} /></>;
-  return loading ? <Text as="p" role="status">Loading…</Text> : null;
+export function resourceStatus(...resources: {value: unknown; error?: string; reload: () => void}[]) {
+  const error = resources.find(item => item.error != null)?.error;
+  if (error) return <><Feedback error={error} /><Button label="Retry" size="sm" onClick={() => {
+    for (const item of resources) if (item.error) item.reload();
+  }} /></>;
+  return resources.some(item => !item.value) ? <Text as="p" role="status">Loading…</Text> : null;
 }
 
 export function useModelSuggestions(models?: {selector: string}[], roles?: ModelCatalog['roles']) {

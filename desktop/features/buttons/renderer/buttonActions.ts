@@ -65,25 +65,24 @@ const commandDestinations: Readonly<Record<string, string>> = {
   decisions: 'Session → Decisions',
 };
 
+const unsupportedCommands = new Set([
+  'palette.toggle', 'panel.catalog', 'layout.arrange.toggle', 'tile.add', 'focus.next', 'focus.previous',
+  'activity.pins.open', 'project.tabs.toggle', 'appearance.export',
+]);
+const unsupportedPrefixes = ['tile.arrange.', 'appearance.text.', 'help.', 'chat.pin.', 'chat.load.'];
+
 function unmappableCommandReason(id: string): string {
-  if (id === 'palette.toggle' || id === 'panel.catalog' || id === 'layout.arrange.toggle' ||
-      id === 'tile.add' || id.startsWith('tile.arrange.') || id === 'focus.next' || id === 'focus.previous' ||
-      id === 'activity.pins.open' || id === 'project.tabs.toggle' || id.startsWith('appearance.text.') ||
-      id === 'appearance.export' || id.startsWith('help.') || id.startsWith('chat.pin.') ||
-      id.startsWith('chat.load.')) {
-    return `Command \`${id}\` uses an unsupported palette, dock or arrange action.`;
+  const command = `Command \`${id}\``;
+  if (unsupportedCommands.has(id) || unsupportedPrefixes.some(prefix => id.startsWith(prefix))) {
+    return `${command} uses an unsupported palette, dock or arrange action.`;
   }
   if (id.startsWith('session.goto.') || id.startsWith('panel.tab.')) {
-    return `Command \`${id}\` jumps by position in the layout; buttons cannot target positions.`;
+    return `${command} jumps by position in the layout; buttons cannot target positions.`;
   }
   const group = id.substring(0, id.indexOf('.'));
-  if (Object.hasOwn(commandDestinations, group)) {
-    return `Command \`${id}\` is unavailable; use ${commandDestinations[group]} instead.`;
-  }
-  if (id === 'models.model' || id === 'models.sign-in') {
-    return `Command \`${id}\` is unavailable; use Settings → Accounts instead.`;
-  }
-  return `Command \`${id}\` has no Electron equivalent.`;
+  const destination = id === 'models.model' || id === 'models.sign-in' ? 'Settings → Accounts'
+    : Object.hasOwn(commandDestinations, group) ? commandDestinations[group] : undefined;
+  return destination ? `${command} is unavailable; use ${destination} instead.` : `${command} has no Electron equivalent.`;
 }
 
 const PROFILE_BAR_TAB = /^bar\.[a-z0-9-]+$/;

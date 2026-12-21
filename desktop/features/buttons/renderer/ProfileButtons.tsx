@@ -6,7 +6,7 @@ import {Icon, type IconName} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
-import type {ActiveProfile, ButtonAction, PreparedButton, ProfileButton, ProfileButtonContext} from '../../profiles/shared/api';
+import type {ActiveProfile, PreparedButton, ProfileButton, ProfileButtonContext} from '../../profiles/shared/api';
 import {buttonCommand, buttonExtension} from './extension';
 import {analyzePreparedButton, executeMappedActions, type RendererActionHost} from './buttonActions';
 import {errorMessage} from '../../../app/shared/errorMessage';
@@ -18,29 +18,21 @@ const BUTTON_ICONS: Readonly<Record<string, IconName>> = {
   panels: 'viewColumns', search: 'search', square: 'stop', 'triangle-alert': 'warning', wrench: 'wrench',
 };
 
-function buttonIcon(button: Pick<ProfileButton, 'icon'>): IconName | undefined {
-  return button.icon && Object.hasOwn(BUTTON_ICONS, button.icon) ? BUTTON_ICONS[button.icon] : undefined;
-}
-
 type ButtonRun = {id: string; cancel?: () => void};
 type Pending = {button: ProfileButton; prepared: PreparedButton; answer(approved: boolean): void};
 
-function describeAction(action: ButtonAction): string {
-  if (action.kind === 'set') return `Set ${action.key} = ${action.value}`;
-  switch (action.kind) {
-    case 'command': return `Run command ${action.value}`;
-    case 'prompt': return action.value.trim() ? `Send prompt: ${action.value}` : 'Send an empty prompt (no-op)';
-    case 'insert': return `Insert into the draft: ${action.value}`;
-    case 'shell': return `Shell: ${action.value}`;
-    case 'open': return `Open tile ${action.value}`;
-    case 'close': return `Close tile ${action.value}`;
-    case 'focus': return `Focus tile ${action.value}`;
-    case 'theme': return `Switch to theme ${action.value}`;
-    case 'profile': return `Switch to profile ${action.value}`;
-    case 'notify': return `Show notice: ${action.value}`;
-    case 'copy': return `Copy to the clipboard: ${action.value}`;
-  }
-}
+const actionLabels = {
+  command: 'Run command',
+  prompt: 'Send prompt:',
+  insert: 'Insert into the draft:',
+  open: 'Open tile',
+  close: 'Close tile',
+  focus: 'Focus tile',
+  theme: 'Switch to theme',
+  profile: 'Switch to profile',
+  notify: 'Show notice:',
+  copy: 'Copy to the clipboard:',
+};
 
 export function useButtonRunner(
   host: () => Omit<RendererActionHost, 'notify' | 'runShell'>,
@@ -114,8 +106,13 @@ export function useButtonRunner(
   const commands: string[] = [];
   const effects: string[] = [];
   for (const action of prepared.actions) {
-    if (action.kind === 'shell') commands.push(action.value);
-    else if (imported) effects.push(describeAction(action));
+    const {kind, value} = action;
+    if (kind === 'shell') commands.push(value);
+    else if (imported) {
+      if (kind === 'set') effects.push(`Set ${action.key} = ${value}`);
+      else if (kind === 'prompt' && !value.trim()) effects.push('Send an empty prompt (no-op)');
+      else effects.push(`${actionLabels[kind]} ${value}`);
+    }
   }
   const codeLine = (line: string, index: number) => <Text key={index} type="code">{line}</Text>;
   const dialog: ReactNode = (
@@ -151,7 +148,7 @@ export function ProfileButtonBar({buttons, label, run}: {buttons: readonly Profi
   return (
     <HStack gap={1} vAlign="center" wrap="wrap" role="toolbar" aria-label={label} className="profile-button-bar">
       {buttons.map(button => {
-        const icon = buttonIcon(button);
+        const icon = button.icon && Object.hasOwn(BUTTON_ICONS, button.icon) ? BUTTON_ICONS[button.icon] : undefined;
         return (
           <Button key={button.id} label={button.label} size="sm" variant="ghost" isDisabled={button.legacy !== null}
             tooltip={button.legacy !== null ? 'Recreate this legacy button in Buttons.' : button.tooltip || button.label}

@@ -230,18 +230,18 @@ function Canvas({run, savedLayout, position, place, selectedIndex, choose, camer
     else if (control) control.run();
     else if ((x || y) && (at === undefined || event.shiftKey)) {
       changeCamera(base => panFrom(base, x * 48, y * 48));
-    } else if (key === 'Home' || key === 'End' || (at !== undefined && (x || y))) {
+    } else {
       let next: number;
       if (key === 'Home') next = 0;
       else if (key === 'End') next = run.nodes.length - 1;
-      else {
+      else if (at !== undefined && (x || y)) {
         const backwards = x > 0 || y > 0;
-        const link = (backwards ? layout.incoming[at!] : layout.outgoing[at!])
-          .find(route => route.from !== route.to);
-        next = link ? (backwards ? link.from : link.to) : at! + (backwards ? -1 : 1);
-      }
+        const links = backwards ? layout.incoming[at] : layout.outgoing[at];
+        const link = links.find(route => route.from !== route.to);
+        next = link ? (backwards ? link.from : link.to) : at + (backwards ? -1 : 1);
+      } else return;
       surface.current?.querySelector<HTMLButtonElement>(`[data-jam-index="${next}"]`)?.focus({preventScroll: true});
-    } else return;
+    }
     event.preventDefault();
     event.stopPropagation();
   }

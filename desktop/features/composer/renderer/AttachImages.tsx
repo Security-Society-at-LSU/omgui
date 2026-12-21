@@ -1,23 +1,23 @@
-import {useRef, type ReactNode} from 'react';
+import {useRef} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {DropdownMenu, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {AtSign, BookOpen, Folder, Paperclip, Shield, SquareSlash} from 'lucide-react';
+import {useComposer} from './composerContext';
 import {InputIcon} from '../../../ui/InputIcons';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';
 
-export function AttachFiles({isNonlocal, insert, mention, folder, slash, plugins, rules, controls}: {
+export function AttachFiles({isNonlocal, insert, mention, folder, slash, controls}: {
   isNonlocal: boolean;
   insert: (files: File[]) => Promise<void>;
   mention?: () => void;
   folder?: () => void;
   slash?: () => void;
-  plugins: ReactNode;
-  rules: () => void;
   controls?: ComposerControlAccess;
 }) {
+  const {pluginMenu, openRules} = useComposer();
   const input = useRef<HTMLInputElement>(null);
   const permission = controls?.permissions;
   return <>
@@ -35,8 +35,8 @@ export function AttachFiles({isNonlocal, insert, mention, folder, slash, plugins
       {!isNonlocal && folder && <DropdownMenuItem label="Add folder" icon={Folder} onClick={folder} />}
       {mention && <DropdownMenuItem label="Mention file" icon={AtSign} onClick={mention} />}
       {slash && <DropdownMenuItem label="Slash commands" icon={SquareSlash} onClick={() => requestAnimationFrame(slash)} />}
-      {!isNonlocal && plugins}
-      <DropdownMenuItem label="Rules" icon={BookOpen} onClick={rules} />
+      {!isNonlocal && pluginMenu}
+      <DropdownMenuItem label="Rules" icon={BookOpen} onClick={openRules} />
       {permission && <DropdownMenuSubMenu icon={Shield} menuWidth="min(20rem, 92vw)"
         isDisabled={controls.disabled || Boolean(permission.locked)} description={permission.locked}
         label={<HStack gap={2} width="100%" hAlign="between" vAlign="center">

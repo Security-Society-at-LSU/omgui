@@ -16,16 +16,6 @@ type View = {node: TileNode} | {error: string};
 type LiveView = {node: TileNode; acknowledged: number} | {error: string};
 type Emit = (event: TileEvent) => number | undefined;
 type Interaction = {emit: Emit; acknowledged: number};
-interface TileViewProps {
-  node: TileNode;
-  interaction?: Interaction;
-}
-
-interface Runner {
-  emit: Emit;
-  retry(): boolean;
-  dispose(): void;
-}
 
 const refreshMs = 1_000;
 const maxQueuedEvents = 64;
@@ -34,7 +24,7 @@ const inFlight = new Map<UserTileInstance, Promise<boolean>>();
 
 function startRunner(instance: UserTileInstance, session: string | null, activeSession: string | null,
   definition: UserTileDef, publish: (view: LiveView) => void,
-  reportBackpressure: (full: boolean) => void): Runner {
+  reportBackpressure: (full: boolean) => void) {
   const {source, sessionRead, revision} = definition;
   const initialize = {protocol: 1 as const, manifest: definition.manifest,
     grants: definition.extension?.granted ?? [], settings: {}};
@@ -88,7 +78,7 @@ function startRunner(instance: UserTileInstance, session: string | null, activeS
 
   run(null);
   return {
-    emit(event) {
+    emit(event: TileEvent) {
       if (disposed) return;
       if (busy && queue.length === maxQueuedEvents) {
         reportBackpressure(true);
@@ -127,12 +117,6 @@ function length(value: unknown) {
 const spacing = new Map<unknown, SpacingStep>([
   ['xs', 1], ['s', 2], ['m', 3], ['l', 4], ['xl', 6],
 ]);
-
-function TileChildren({node, interaction}: TileViewProps) {
-  return node.children?.map((child, index) => (
-    <TileView key={child.id == null ? index : `id:${child.id}`} node={child} interaction={interaction} />
-  ));
-}
 
 function TileInput({id, props, interaction}: {id: string; props: Record<string, unknown>; interaction?: Interaction}) {
   const [draft, setDraft] = useState<{value: string; sequence: number; wasControlled: boolean}>();
@@ -183,11 +167,14 @@ interface TileListItem {
   tone?: string;
 }
 
-function TileView({node, interaction}: TileViewProps): ReactNode {
+function TileView({node, interaction}: {node: TileNode; interaction?: Interaction}): ReactNode {
   const {MessageContent} = useSlots();
   const emit = interaction?.emit;
   const props = node.props ?? noProps;
   const id = node.id;
+  const children = () => node.children?.map((child, index) => (
+    <TileView key={child.id == null ? index : `id:${child.id}`} node={child} interaction={interaction} />
+  ));
   switch (node.type) {
     case 'column':
     case 'row':
@@ -207,15 +194,15 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
             <Button size="sm" variant="ghost" label={text(props.label) ?? 'Open card'} isDisabled={!emit}
               onClick={() => emit?.({kind: 'press', id, value: null})} />
           )}
-          <TileChildren node={node} interaction={interaction} />
+          {children()}
         </Stack>
       );
     }
     case 'stack':
-      return <section className="user-tile-stack"><TileChildren node={node} interaction={interaction} /></section>;
+      return <section className="user-tile-stack">{children()}</section>;
     case 'scroll':
       return <section className="user-tile-scroll" aria-label="Scrollable tile content" data-direction={text(props.direction)}
-        tabIndex={0} style={{height: length(props.height)}}><TileChildren node={node} interaction={interaction} /></section>;
+        tabIndex={0} style={{height: length(props.height)}}>{children()}</section>;
     case 'spacer':
       return <VStack aria-hidden="true" width={length(props.width)} height={length(props.height)} />;
     case 'divider':
@@ -227,7 +214,7 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
         <VStack as="section" gap={2} align="start">
           <Button size="sm" variant="ghost" label={text(props.title) ?? ''} aria-expanded={open} isDisabled={!emit}
             onClick={() => emit?.({kind: 'toggle', id, value: !open})} />
-          {open && <TileChildren node={node} interaction={interaction} />}
+          {open && children()}
         </VStack>
       );
     }
@@ -293,15 +280,16 @@ function TileView({node, interaction}: TileViewProps): ReactNode {
   return <p className="user-tile-unsupported">Unsupported tile element: <code>{node.type}</code></p>;
 }
 
-export function UserTileBody({definition, instance, session, revision}: {
+export function UserTileBody(props: {
   definition: UserTileDef;
   instance: UserTileInstance;
   session: string | null;
   revision?: number;
 }) {
+  const {definition} = props;
   if (definition.outdated) return <p role="status">Outdated tile: open in editor</p>;
   if (definition.extension && !definition.extension.enabled) return <p role="status">This tile is disabled. Review its permissions in Extensions.</p>;
-  return <ActiveTile {...{definition, instance, session, revision}} />;
+  return <ActiveTile {...props} />;
 }
 
 function ActiveTile({definition, instance, session, revision}: Parameters<typeof UserTileBody>[0]) {
@@ -310,7 +298,7 @@ function ActiveTile({definition, instance, session, revision}: Parameters<typeof
   const target = definition.manifest.permissions.some(cap => cap === 'exec.gated' || cap === 'sessions.send') ? session : null;
   const scope = useMemo(() => ({instance, selected, target, revision: definition.revision}),
     [instance, selected, target, definition.revision, definition.granted, definition.extension?.granted.join(','), refreshRevision]);
-  const runner = useRef<Runner | null>(null);
+  const runner = useRef<ReturnType<typeof startRunner> | null>(null);
   const [result, setResult] = useState<{scope: typeof scope; view: LiveView} | null>(null);
   const [backpressure, setBackpressure] = useState<typeof scope | null>(null);
 

@@ -7,11 +7,6 @@
   zoom: calc(var(--omgui-tile-zoom, 100) / 100);
 }
 
-.surfaces-strip {
-  min-inline-size: 0;
-  flex: none;
-}
-
 .surfaces-strip > .tile-view-tabs {
   flex: 1 1 auto;
 }
@@ -28,6 +23,7 @@
   overflow-wrap: anywhere;
 }
 
+.surfaces-strip,
 .surfaces-launcher > * {
   flex: none;
   min-inline-size: 0;
@@ -57,14 +53,18 @@
   color: var(--color-text-warning);
 }
 
-.surfaces-pixels {
+.surfaces-pixels,
+.surfaces-page {
   display: block;
+  background: var(--color-background-card);
+}
+
+.surfaces-pixels {
   flex: 1 1 auto;
   inline-size: 100%;
   min-block-size: 0;
   object-fit: contain;
   border-radius: var(--radius-element);
-  background: var(--color-background-card);
   touch-action: none;
   outline-offset: calc(-1 * var(--focus-outline-width));
 }
@@ -78,10 +78,8 @@
 }
 
 .surfaces-page {
-  display: block;
   flex: none;
   max-inline-size: none;
-  background: var(--color-background-card);
 }
 
 .surfaces-page[data-link="true"] {

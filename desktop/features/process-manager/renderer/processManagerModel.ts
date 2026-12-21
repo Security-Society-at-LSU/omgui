@@ -14,14 +14,12 @@ const BYTE_UNITS = ['B', 'KB', 'MB', 'GB'] as const;
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  let value = bytes;
-  for (const unit of BYTE_UNITS) {
-    if (value < 1024 || unit === 'GB') {
-      return unit === 'B' ? `${Math.round(bytes)} B` : `${value.toFixed(1)} ${unit}`;
-    }
-    value /= 1024;
+  let unit = 0;
+  while (bytes >= 1024 && unit < BYTE_UNITS.length - 1) {
+    bytes /= 1024;
+    unit++;
   }
-  return `${Math.round(bytes)} B`;
+  return `${bytes.toFixed(unit === 0 ? 0 : 1)} ${BYTE_UNITS[unit]}`;
 }
 
 export function computeCpuPercent(
@@ -67,17 +65,12 @@ export function formatPressureSummary(pressure: WorkloadPressure, admission: Wor
   label: string;
   tone: 'normal' | 'warn' | 'danger';
 } {
-  if (!pressure.available) {
-    return {
-      label: admission?.recovering
-        ? 'Memory pressure unavailable · resuming queued background launches gradually'
-        : 'Memory pressure unavailable',
-      tone: 'warn',
-    };
+  const unavailable = 'Memory pressure unavailable';
+  if (admission?.recovering && (!pressure.available || pressure.state !== 'hold')) {
+    const state = pressure.available ? 'Recovering' : unavailable;
+    return {label: `${state} · resuming queued background launches gradually`, tone: 'warn'};
   }
-  if (admission?.recovering && pressure.state !== 'hold') {
-    return {label: 'Recovering · resuming queued background launches gradually', tone: 'warn'};
-  }
+  if (!pressure.available) return {label: unavailable, tone: 'warn'};
   switch (pressure.state) {
     case 'normal':
       return {label: 'Normal · no memory-pressure delay', tone: 'normal'};
@@ -143,10 +136,11 @@ export function formatPressureDetails(pressure: WorkloadPressure, windows = fals
   if (pressure.cgroupHeadroomPct !== null) {
     parts.push(`Cgroup headroom ${pressure.cgroupHeadroomPct.toFixed(1)}%`);
   }
-  const some = pressure.memorySomeAvg10Pct === null ? '—' : `${pressure.memorySomeAvg10Pct.toFixed(2)}%`;
-  const full = pressure.memoryFullAvg10Pct === null ? '—' : `${pressure.memoryFullAvg10Pct.toFixed(2)}%`;
-  const scope = pressure.psiScope === null ? 'Memory' : psiLabels[pressure.psiScope];
-  if (!windows) parts.push(`${scope} PSI avg10 · some ${some} · full ${full}`);
+  if (!windows) {
+    const psi = (value: number | null) => value === null ? '—' : `${value.toFixed(2)}%`;
+    const scope = pressure.psiScope === null ? 'Memory' : psiLabels[pressure.psiScope];
+    parts.push(`${scope} PSI avg10 · some ${psi(pressure.memorySomeAvg10Pct)} · full ${psi(pressure.memoryFullAvg10Pct)}`);
+  }
   if (pressure.lastReason !== null) parts.push(`Last transition: ${pressureReasons[pressure.lastReason]}`);
   return parts.join(' · ');
 }

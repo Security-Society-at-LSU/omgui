@@ -37,6 +37,7 @@ const percent = new Intl.NumberFormat(undefined, {style: 'percent', maximumFract
 const kinds: Record<ActivityRow['kind'], string> = {
   turn: 'Turn', model: 'Model', call: 'Tool call', job: 'Job', decision: 'Decision', error: 'Error', compaction: 'Compaction',
 };
+const statusCircle = 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Z';
 const paths = {
   turn: 'M3 5h18M3 12h12M3 19h8',
   call: 'm4 6 6 6-6 6m9-1h7',
@@ -44,13 +45,13 @@ const paths = {
   job: 'M8 4h8v5H8zM3 16h7v5H3zM14 16h7v5h-7zM12 9v4M6.5 16v-3h11v3',
   decision: 'M12 2 3 6v5q0 7 9 11 9-4 9-11V6ZM8 12l3 3 5-6',
   compaction: 'M3 4h18M3 20h18M3 12h18M9 7l3 3 3-3m-6 10 3-3 3 3',
-  error: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM9 9l6 6m0-6-6 6',
-  done: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM7.5 12l3 3 6-6',
+  error: statusCircle + 'M9 9l6 6m0-6-6 6',
+  done: statusCircle + 'M7.5 12l3 3 6-6',
   running: 'M21 12a9 9 0 1 1-9-9m0 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6',
-  waiting: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM10 9v6m4-6v6',
-  cancelled: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM5 19 19 5',
+  waiting: statusCircle + 'M10 9v6m4-6v6',
+  cancelled: statusCircle + 'M5 19 19 5',
   unknown: 'M4 12h16',
-  clock: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 6v6l4 2',
+  clock: statusCircle + 'M12 6v6l4 2',
   tokens: 'm2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
   context: 'M3 18a10 10 0 1 1 18 0M12 14l5-6M5 18h14',
   compare: 'M3 7h17l-4-4m5 14H4l4 4',

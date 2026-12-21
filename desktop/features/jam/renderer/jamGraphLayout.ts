@@ -50,18 +50,15 @@ function ranks(count: number, links: Link[], edges: readonly Edge[]) {
     stamp++;
     pending.push(to);
     seen[to] = stamp;
-    let loop = false;
-    while (pending.length) {
-      const at = pending.pop()!;
-      if (at === from) { loop = true; break; }
-      for (const next of forward[at]) {
+    while (pending.length && seen[from] !== stamp) {
+      for (const next of forward[pending.pop()!]) {
         if (seen[next] === stamp) continue;
         seen[next] = stamp;
         pending.push(next);
       }
     }
     pending.length = 0;
-    if (!loop) add(from, to);
+    if (seen[from] !== stamp) add(from, to);
   }
 
   const marks = new Uint8Array(count);

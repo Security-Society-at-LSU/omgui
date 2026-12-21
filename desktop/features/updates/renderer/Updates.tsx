@@ -25,6 +25,10 @@ export function UpdatesButton({onOpen}: UpdatesButtonProps) {
     onClick={onOpen} />;
 }
 
+function note(message: string) {
+  return <Text as="p" type="supporting">{message}</Text>;
+}
+
 function ProductCard({product, busy, overview}: {product: UpdateProduct; busy: boolean; overview: UpdatesOverview}) {
   const {previousAppVersion, restoredAppVersion} = overview;
   const {id, current, offered, newest, label, action, held, gateReport, blocked, error} = product;
@@ -50,22 +54,20 @@ function ProductCard({product, busy, overview}: {product: UpdateProduct; busy: b
           action === 'install' ? `${offered} downloaded; ${id === 'app' ? 'ready to install and restart' : 'ready for compatibility checks'}` : `Update available: ${offered}`}
       </Text>}
       {error && <Text as="p" type="supporting" className="updates-error">{error}</Text>}
-      {!error && !available && current && <Text as="p" type="supporting">
-        {product.lastCheckUnix === null ? 'Not checked yet' : 'Up to date'}
-      </Text>}
-      {blocked && <Text as="p" type="supporting">{blocked}</Text>}
+      {!error && !available && current && note(product.lastCheckUnix === null ? 'Not checked yet' : 'Up to date')}
+      {blocked && note(blocked)}
       {id === 'app' && !blocked && <section className="updates-restore" aria-label="Restore previous version">
-        {restoredAppVersion ? <Text as="p" type="supporting">
-          Oh My GUI {restoredAppVersion} is selected. Quit and reopen the desktop to finish restoring it.
-        </Text> : previousAppVersion ? <>
+        {restoredAppVersion ? note(
+          `Oh My GUI ${restoredAppVersion} is selected. Quit and reopen the desktop to finish restoring it.`
+        ) : previousAppVersion ? <>
           <Text as="p" weight="semibold">Restore previous managed version: {previousAppVersion}</Text>
-          <Text as="p" type="supporting">Restore this verified build and restart if the current version is not working.</Text>
+          {note('Restore this verified build and restart if the current version is not working.')}
           <Button size="sm" isDisabled={busy} label={`Restore ${previousAppVersion} and restart`}
             onClick={() => void store.run(`Restoring ${label} ${previousAppVersion} and restarting…`,
               api => api.updatesRestoreApp(previousAppVersion))} />
-        </> : <Text as="p" type="supporting">
-          No previous managed version to restore. Only a verified Oh My GUI build installed by the updater has a managed predecessor; a first install or a standalone executable has none.
-        </Text>}
+        </> : note(
+          'No previous managed version to restore. Only a verified Oh My GUI build installed by the updater has a managed predecessor; a first install or a standalone executable has none.'
+        )}
       </section>}
       <details>
         <summary>Details</summary>
@@ -119,9 +121,7 @@ export function UpdatesPanel({inDialog = false}: {inDialog?: boolean}) {
       <section className="updates-products" aria-label="Products">
         {overview.products.map(product => <ProductCard key={product.id} product={product} busy={busy} overview={overview} />)}
       </section>
-      {overview.githubRequestsLeft !== null && <Text as="p" type="supporting">
-        GitHub API: {overview.githubRequestsLeft} requests remaining
-      </Text>}
+      {overview.githubRequestsLeft !== null && note(`GitHub API: ${overview.githubRequestsLeft} requests remaining`)}
     </>}
   </section>;
 }

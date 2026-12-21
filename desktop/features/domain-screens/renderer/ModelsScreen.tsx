@@ -13,7 +13,7 @@ import {AgentDefinitionsScreen} from './AgentDefinitionsScreen';
 import {useDomainResource, type PollTarget} from '../../../ui/useDomainResource';
 import {modelErrorText} from '../../session-controls/shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {defaultSelect, Feedback, ResourceStatus, submit, textFields, useEditor, useModelSuggestions} from './domainScreenControls';
+import {defaultSelect, action, ghostAction, Feedback, resourceStatus, submit, textFields, useEditor, useModelSuggestions} from './domainScreenControls';
 import {InputIcon} from '../../../ui/InputIcons';
 import {PlusIcon} from 'lucide-react';
 import type {CustomProvider, HarnessDefault, ModelOverride, ModelSettings, ModelSettingsChange} from '../shared/api';
@@ -39,7 +39,7 @@ function Overrides({settings, busy, change}: SettingsProps) {
         isDisabled={busy} onClick={() => edit(item)}>
         {item.selector}
       </Button>)}
-      <Button label="Add override" size="sm" isDisabled={busy} onClick={() => edit()} />
+      {action('Add override', () => edit(), busy)}
     </HStack>}
     {draft && <form className="preferences-fields" onSubmit={submit(() =>
       change({kind: 'override', value: {selector: draft.selector, fields: draft.fields}}, draft.revision, cancel))}>
@@ -128,7 +128,7 @@ function ProviderList({settings, busy, change, edit}: SettingsProps & {edit: (pr
             <Text weight="medium">{item.id}</Text>
             <Text type="supporting">{item.models.length === 1 ? '1 model' : `${item.models.length} models`} · {apiName(item.api)}</Text>
           </VStack>
-          <Button label={`Edit ${item.id}`} variant="ghost" size="sm" isDisabled={busy} onClick={() => edit(item)}>Edit</Button>
+          {ghostAction(`Edit ${item.id}`, () => edit(item), busy, 'Edit')}
         </li>)}
       </ul>}
     </VStack>
@@ -245,13 +245,11 @@ function ProviderEditor({settings, busy, change, editor, error, close}: Settings
       </VStack>
       {stale && (canResume ? <>
         <Text as="p" role="status">Settings changed on disk. Review the endpoint before continuing. Private credentials may have changed.</Text>
-        <Button label="Continue draft with latest settings" size="sm" isDisabled={busy}
-          onClick={() => setDraft({...draft, revision: settings.revision})} />
+        {action('Continue draft with latest settings', () => setDraft({...draft, revision: settings.revision}), busy)}
       </> : <Feedback error="This provider changed on disk. Your draft is still here. Copy any changes to keep, then cancel and reopen the form." />)}
       <Feedback error={error} />
       <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="between" paddingBlockStart={3}>
-        {original && <Button label="Remove provider…" variant="ghost" size="sm" isDisabled={busy || stale}
-          onClick={() => void change({kind: 'removeCustomProvider', id: original.id}, draft.revision, close)} />}
+        {original && ghostAction('Remove provider…', () => void change({kind: 'removeCustomProvider', id: original.id}, draft.revision, close), busy || stale)}
         <HStack gap={2} vAlign="center" wrap="wrap">
           <Button label="Cancel" variant="ghost" isDisabled={busy} onClick={() => close(true)} />
           <Button label="Save provider" variant="primary" type="submit" isLoading={busy}
@@ -277,7 +275,7 @@ function HarnessForm({item, busy, change, revision}: {item: HarnessDefault; busy
     </VStack>
     <HStack gap={2} wrap="wrap">
       <Button label={`Save ${item.name} defaults`} type="submit" size="sm" isDisabled={busy || !dirty}>Save defaults</Button>
-      {dirty && <Button label="Discard changes" variant="ghost" size="sm" isDisabled={busy} onClick={reset} />}
+      {dirty && ghostAction('Discard changes', reset, busy)}
     </HStack>
   </form>;
 }
@@ -317,7 +315,7 @@ function Settings({screen, providers = false}: {screen: PollTarget; providers?: 
       <Text type="supporting">Global</Text>
     </HStack>}
     {!providers && <ModelRoles inEditor settingsStamp={settings?.stamp} />}
-    <ResourceStatus error={resource.error && modelErrorText(resource.error)} reload={resource.reload} loading={!settings} />
+    {resourceStatus({...resource, error: resource.error && modelErrorText(resource.error)})}
     {!settings && editor && <Button label="Cancel" variant="ghost" onClick={() => edit()} />}
     {settings && <VStack gap={2}>
       {!editor && <Feedback error={message.error} />}

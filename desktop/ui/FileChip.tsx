@@ -1,15 +1,9 @@
-import type {SVGProps} from 'react';
+import {FileIcon} from 'lucide-react';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import type {SentFile} from '../app/shared/api';
-
-function FileChipIcon(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" {...props}>
-    <path d="M6 3h8l4 4v14H6z M14 3v5h4" />
-  </svg>;
-}
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -18,7 +12,7 @@ function formatFileSize(bytes: number): string {
 }
 
 export function FileChip({name, kind, bytes, onRemove}: SentFile & {onRemove?: () => void}) {
-  return <Token size="sm" label={name} icon={<Icon icon={FileChipIcon} size="sm" />}
+  return <Token size="sm" label={name} icon={<Icon icon={FileIcon} size="sm" />}
     endContent={<Text type="supporting">{kind} · {formatFileSize(bytes)}</Text>}
     onRemove={onRemove} />;
 }

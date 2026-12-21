@@ -17,9 +17,9 @@ import {InputIcon} from '../../../ui/InputIcons';
 import {isOmpModelId, ompDraftReadiness} from './draftModel';
 import {modelErrorText} from '../shared/api';
 import {controlChanges} from './controlChanges';
-import {buildModelControlPlan, resolveModelIdentity} from './modelIdentity';
+import {buildModelControlPlan, rolePreset} from './modelIdentity';
 import {DesktopModelMenu} from './DesktopModelMenu';
-import {createCatalogWatches, mergeSessionCatalog, type CatalogWatches} from './sessionCatalog';
+import {createCatalogWatches, mergeSessionCatalog} from './sessionCatalog';
 import {useSessionChanges} from '../../../ui/sessionFeed';
 import {MobileModelSheet} from './MobileModelSheet';
 import {useMobileBrowser} from '../../../ui/responsive';
@@ -27,7 +27,7 @@ import './sessionControls.css';
 
 const emptyChoice = '\0';
 const resetChoice = '\0reset-model';
-let catalogWatches: CatalogWatches | undefined;
+const catalogWatches = createCatalogWatches(async folder => client().modelsSettingsStamp(folder));
 const draftChoices = new Map<string, SessionLaunchChoices>();
 const {subscribe, notify} = createSubscriptions();
 
@@ -149,6 +149,10 @@ function permissionOption(id: string, harness: string, isDraft: boolean) {
 
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error); }
 const noEfforts: readonly string[] = [];
+const liveFields: readonly (keyof SessionControlState)[] = [
+  'bound', 'model', 'role', 'effort', 'mode', 'goalStatus', 'planUnavailable',
+  'permission', 'delegatedAccess', 'modelPending', 'permissionOnResume',
+];
 
 export const SessionControls = memo(function SessionControls(props: SessionControlsProps) {
   const {session, harness, project} = props;
@@ -218,11 +222,7 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
         if (catalog) catalogBound = next.bound;
         else if (catalogBound !== next.bound || (previous && next.bound && previous.model !== next.model &&
             !previous.models.some(model => model.id === next.model))) pending = true;
-        if (!catalog && previous && previous.bound === next.bound && previous.model === next.model && previous.role === next.role &&
-            previous.effort === next.effort && previous.mode === next.mode && previous.goalStatus === next.goalStatus &&
-            previous.planUnavailable === next.planUnavailable &&
-            previous.permission === next.permission && previous.delegatedAccess === next.delegatedAccess &&
-            previous.modelPending === next.modelPending && previous.permissionOnResume === next.permissionOnResume) return;
+        if (!catalog && previous && liveFields.every(field => previous[field] === next[field])) return;
         if (catalog && next.harness === 'omp' && (next.modelUnavailable || next.rolesUnavailable)) {
           next = {...next,
             modelUnavailable: next.modelUnavailable && modelErrorText(next.modelUnavailable),
@@ -246,29 +246,21 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
           active = false;
           if (catalog) settled = true;
           if (catalog && pending !== true) setLoading(false);
-          if (pending !== undefined && !mutating.current) {
-            const next = pending;
-            pending = undefined;
-            void read(next);
-          }
+          if (pending !== undefined && !mutating.current) void read(pending);
         }
       }
     }
-    const refresh = () => void read(!session);
     const focusRefresh = () => {
       if (!settled || active || mutating.current) return;
       void read(true);
     };
     refreshControls.current = read;
-    const catalogWatch = isOmp
-      ? (catalogWatches ??= createCatalogWatches(async folder => client().modelsSettingsStamp(folder)))(session, project)
-      : undefined;
-    const unwatchCatalog = catalogWatch?.(settingsHost.ownerDocument, error => {
+    const unwatchCatalog = isOmp ? catalogWatches(session, project)(settingsHost.ownerDocument, error => {
       setWatchError(error);
       void read(true);
-    });
+    }) : undefined;
     if (!isOmp) void read(true);
-    const unwatch = session ? subscribeSession(refresh, session) : undefined;
+    const unwatch = session ? subscribeSession(() => void read(false), session) : undefined;
     if (!session) window.addEventListener('focus', focusRefresh);
     return () => {
       disposed = true;
@@ -284,7 +276,7 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
   const choices = isDraft ? draft : state;
   const model = choices?.model;
   const role = choices?.role ?? null;
-  const roleModel = isDraft && role && state && Object.hasOwn(state.roleModels, role) ? state.roleModels[role] : undefined;
+  const roleModel = isDraft && role && state ? rolePreset(state, role) : undefined;
   const effectiveModel = (isDraft && role ? roleModel?.model : model ?? state?.model) ?? null;
   const mode = choices?.mode ?? state?.mode ?? 'normal';
   const planUnavailable = state?.planUnavailable ?? (isDraft && state?.planRequiresAsk &&
@@ -452,16 +444,15 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     }
     if (!showModel && !effortOptions.length) return null;
     const Picker = mobile ? MobileModelSheet : DesktopModelMenu;
-    const provider = !mobile && effectiveModel ? resolveModelIdentity(effectiveModel, state.harness).providerLabel : undefined;
     const presets = mobile ? [] : state.roles.flatMap(name => {
-      const preset = Object.hasOwn(state.roleModels, name) && state.roleModels[name];
+      const preset = rolePreset(state, name);
       if (!preset) return [];
       const active = preset.model === effectiveModel && (role === name || (!role && name === 'default' && !model));
       return [{name, label: plan.displayLabels.get(preset.model) ?? preset.model, active}];
     });
     const modelValue = model ?? emptyChoice;
     const inheritedLabel = isDraft && role ? plan.manualLabel : plan.inheritedModel ?? (needsModel ? 'Choose model' : undefined);
-    return <Picker key="model-picker" isDefaultOpen={openingModel} provider={provider} presets={presets}
+    return <Picker key="model-picker" isDefaultOpen={openingModel} provider={plan.providerLabel} presets={presets}
       onRole={(name: string) => void change('role', name)} hasModel={Boolean(effectiveModel)}
       modelLabel={showModel ? modelValue === emptyChoice && inheritedLabel ? inheritedLabel : plan.displayLabels.get(modelValue) ?? modelValue : null}
       effortLabel={effortOptions.length > 0 ? effortOptions.find(option => option.value === effortValue)?.label ?? 'Default' : null}

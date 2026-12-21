@@ -9,7 +9,6 @@ import {harnessNames} from '../../../ui/harnessNames';
 import {FolderIcon} from 'lucide-react';
 import {harnessRecovery} from './harnessRecovery';
 import {harnessConfigLocation} from './platform';
-import type {useDraftLaunch} from './useDraftLaunch';
 import {useComposer} from './composerContext';
 
 function RecoveryItem({label, reason, action, executableKey, children}: {
@@ -24,8 +23,11 @@ function RecoveryItem({label, reason, action, executableKey, children}: {
   </VStack>;
 }
 
-export const HarnessPicker = memo(function HarnessPicker({harness, harnesses, harnessCheck, loadFailed, starting, chooseHarness, retryHarnesses,
-  current, mobile}: ReturnType<typeof useDraftLaunch> & {current?: string; mobile?: boolean}) {
+export const HarnessPicker = memo(function HarnessPicker({mobile}: {mobile?: boolean}) {
+  const {id, harness: activeHarness, newSession, newWithHarness} = useComposer();
+  const {harness, harnesses, harnessCheck, loadFailed, starting, retryHarnesses} = newSession;
+  const current = !mobile && id ? activeHarness : undefined;
+  const chooseHarness = !mobile && id ? newWithHarness : newSession.chooseHarness;
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const recovery = useMemo(() => harnesses && harnessRecovery(harnesses), [harnesses]);
   const options = useMemo(() => harnesses?.map(({id, unavailableReason, deferred}) => ({
@@ -112,7 +114,7 @@ export function NewSessionControls({mobile}: {mobile?: boolean}) {
   if (!mobile) return <Button label="Start session" tooltip="Start without sending your draft" variant="ghost" size="sm"
     isDisabled={!newSession.readiness.ready && !newSession.starting} isLoading={newSession.starting} onClick={() => newSession.start(false)} />;
   return <>
-    <HarnessPicker {...newSession} mobile />
+    <HarnessPicker mobile />
     <Button label={project || 'Choose project'} icon={<Icon icon={FolderIcon} size="sm" />}
       isDisabled={newSession.starting} onClick={openProjects} />
   </>;

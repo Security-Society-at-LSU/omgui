@@ -46,7 +46,7 @@ export type TranscriptStore = Omit<ReturnType<typeof createTranscriptStore>, 're
 
 type Turn = {key: string | undefined; at: number};
 type CachedTranscript = {read?: TranscriptRead; checkedAt: number; turn?: Turn; cost: number};
-type SnapshotLoad = {early?: MessageDelta[]};
+type SnapshotLoad = {early?: MessageDelta[]; discard?: boolean};
 type ActiveStream = {
   token: string;
   next: number;
@@ -65,7 +65,6 @@ type ActiveTranscript = {
   checkedAt: number;
   turn?: Turn;
   dirty: boolean;
-  generation: number;
   pending: boolean;
   running: boolean;
   loading?: SnapshotLoad;
@@ -136,33 +135,23 @@ function flushAppends(data: Transcript, stream: ActiveStream, messages?: Message
 }
 
 function appendDeltas(id: string, data: Transcript, stream: ActiveStream, deltas: readonly MessageDelta[], defer: boolean, at: number) {
-  let next = stream.next;
-  for (const delta of deltas) {
-    if (delta.session !== id || delta.stream !== stream.token) continue;
-    if (delta.from !== next || delta.to <= next) return undefined;
-    next = delta.to;
-  }
-  stream.next = next;
-
   let messages: Messages | undefined;
   let thinking = false;
   let bytes = 0;
-  for (const {session, stream: token, id: rowId, role, text} of deltas) {
-    if (session !== id || token !== stream.token || !text) continue;
+  for (const {session, stream: token, from, to, id: rowId, role, text} of deltas) {
+    if (session !== id || token !== stream.token) continue;
+    if (from !== stream.next || to <= from) return undefined;
+    stream.next = to;
+    if (!text) continue;
     stream.assistant = role === 'assistant' ? rowId : undefined;
     bytes += utf8Length(text);
     const rows = stream.rows[role];
     let index = rows.get(rowId);
     if (index === undefined) {
-      for (let i = data.messages.length - 1; i >= 0; i--) {
-        const row = data.messages[i];
-        if (row.id !== rowId || row.role !== role) continue;
-        rows.set(rowId, i);
-        index = i;
-        break;
-      }
+      index = lastMessageIndex(data.messages, role, rowId);
+      if (index >= 0) rows.set(rowId, index);
     }
-    if (index !== undefined) {
+    if (index >= 0) {
       const appends = stream.appends ??= new Map();
       appends.set(index, (appends.get(index) ?? '') + text);
     } else {
@@ -202,12 +191,12 @@ function transcriptCacheCost(data: Transcript) {
   return cost;
 }
 
-function turnKey(data: Transcript) {
-  if (data.activeTurn !== undefined) return data.activeTurn;
-  for (let index = data.messages.length - 1; index >= 0; index--) {
-    const message = data.messages[index];
-    if (message.role === 'user') return message.id;
+function lastMessageIndex(messages: Messages, role: string, id?: string) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const row = messages[index];
+    if (row.role === role && (id === undefined || row.id === id)) return index;
   }
+  return -1;
 }
 
 type AnimationFrames = Pick<typeof globalThis, 'requestAnimationFrame' | 'cancelAnimationFrame'>;
@@ -331,14 +320,13 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     entry.running = true;
     while (isActive(entry) && entry.pending) {
       entry.pending = false;
-      const {generation} = entry;
       const loading: SnapshotLoad = entry.loading = {};
       try {
         const data = await load(entry.id);
         if (entry.loading !== loading) return;
         entry.loading = undefined;
         if (!isActive(entry)) continue;
-        if (generation !== entry.generation) {
+        if (loading.discard) {
           retireStream(entry, data.stream);
           continue;
         }
@@ -366,7 +354,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
           }
         }
         if (data.working) {
-          const key = turnKey(data);
+          const key = data.activeTurn ?? data.messages[lastMessageIndex(data.messages, 'user')]?.id;
           if (!entry.turn || entry.turn.key !== key) entry.turn = {key, at: now()};
         } else {
           entry.turn = undefined;
@@ -379,7 +367,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
       } catch (error) {
         if (entry.loading !== loading) return;
         entry.loading = undefined;
-        if (!isActive(entry) || generation !== entry.generation) continue;
+        if (!isActive(entry) || loading.discard) continue;
         entry.dirty = true;
         const message = error instanceof Error && error.message ? error.message : 'The desktop service did not respond.';
         if (message !== entry.read.error) {
@@ -408,7 +396,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     const cached = dropCached(id);
     const entry: ActiveTranscript = {
       id, listeners: new Set(), read: read ? {...read, revalidating: true} : {id},
-      checkedAt: cached?.checkedAt ?? 0, turn: cached?.turn, dirty: !read, generation: 0, pending: false, running: false,
+      checkedAt: cached?.checkedAt ?? 0, turn: cached?.turn, dirty: !read, pending: false, running: false,
     };
     active.set(id, entry);
     queueRead(entry, 'activate');
@@ -447,7 +435,7 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     refetch(id: string, block = true) {
       const entry = active.get(id);
       if (!entry) return invalidateCached(id);
-      entry.generation++;
+      if (entry.loading) entry.loading.discard = true;
       if (block && entry.read.data && !entry.read.revalidating) {
         publish(entry, {...entry.read, revalidating: true});
       }
@@ -485,7 +473,6 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
       for (const id of removed) dropCached(id);
       for (const entry of active.values()) {
         if (removed.includes(entry.id)) {
-          entry.generation++;
           entry.turn = undefined;
           retireStream(entry, entry.read.data?.stream);
           stopStream(entry, false);

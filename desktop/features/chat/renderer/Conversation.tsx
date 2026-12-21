@@ -19,6 +19,7 @@ import {activityHistory, activityPageStart, isLatestNotice, latestToolIndex, typ
 import {builtinKind, type Tile, type BuiltinInstance} from '../../tiling/shared/api';
 import {TileDialogHost} from '../../../ui/TileDialog';
 import type {VoiceBlock} from '../../voice/renderer/api';
+import {useFormAction} from '../../../ui/useFormAction';
 import {usePaneSlot} from '../../../ui/usePaneSlot';
 import {AttachmentChips} from '../../../ui/FileChip';
 import {harnessNames} from '../../../ui/harnessNames';
@@ -275,26 +276,23 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
   jump?: ActivityChatJump, jumpIndex = -1) {
   const ref = useRef<HTMLDivElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
-  const followingRef = useRef(true);
   const restore = useRef<ScrollRestore>(null);
-  const lastTopRef = useRef(0);
-  const viewportHeight = useRef(0);
   const awaitingComposer = useRef<string | null>(null);
   const [start, setStart] = useState(() => id ? positions.get(id)?.first : undefined);
   const count = messages?.length ?? 0;
   const first = messages ? activityPageStart(messages, Math.min(start ?? Infinity, Math.max(0, count - messagePageSize))) : 0;
   if (count && start !== first) setStart(first);
-  const firstRef = useRef(first);
+  const viewport = useRef({first, following: true, top: 0, height: 0}).current;
   const earlier = useRef<HTMLButtonElement>(null);
   const anchorRef = useRef<PrependAnchor | undefined>(undefined);
 
   const rememberPosition = useCallback((top: number, follow: boolean) => {
-    lastTopRef.current = top;
-    followingRef.current = follow;
+    viewport.top = top;
+    viewport.following = follow;
     if (!id) return;
     if (follow) positions.delete(id);
-    else positions.set(id, {first: firstRef.current, top});
-  }, [id, positions]);
+    else positions.set(id, {first: viewport.first, top});
+  }, [id, positions, viewport]);
 
   const prepend = useCallback((input: HistoryInput | 'fill') => {
     const scroller = ref.current;
@@ -307,7 +305,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       }
       return true;
     }
-    if (!firstRef.current || (typeof input === 'number' && scroller.scrollTop >= 1)) return false;
+    if (!viewport.first || (typeof input === 'number' && scroller.scrollTop >= 1)) return false;
     const onePage = input !== 'all' && input !== 'home';
     if (onePage && anchorRef.current !== undefined) return true;
     if (input === 'home' || input === 'fill') {
@@ -316,16 +314,16 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       const row = visibleRow(scroller, earlier.current);
       anchorRef.current = {bottomOffset: scroller.scrollHeight - scroller.scrollTop, row, top: row?.getBoundingClientRect().top ?? 0};
     }
-    setStart(onePage ? Math.max(0, firstRef.current - messagePageSize) : 0);
+    setStart(onePage ? Math.max(0, viewport.first - messagePageSize) : 0);
     return true;
-  }, []);
+  }, [viewport]);
   const fillHistory = useCallback(() => {
-    if (!firstRef.current) return;
+    if (!viewport.first) return;
     const scroller = ref.current;
-    if (scroller?.clientHeight && followingRef.current && !restore.current &&
+    if (scroller?.clientHeight && viewport.following && !restore.current &&
         scroller.scrollHeight - scroller.clientHeight <= followThreshold &&
         scroller.ownerDocument.activeElement !== earlier.current) prepend('fill');
-  }, [prepend]);
+  }, [prepend, viewport]);
   const revealHistory = useCallback(() => prepend('all'), [prepend]);
   const showEarlier = useCallback(() => {
     transcript.current?.focus({preventScroll: true});
@@ -340,7 +338,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     }
   }, []);
   const onTranscriptKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
-    if ((!firstRef.current && !restore.current) || event.defaultPrevented || event.shiftKey || event.altKey || event.metaKey ||
+    if ((!viewport.first && !restore.current) || event.defaultPrevented || event.shiftKey || event.altKey || event.metaKey ||
         (event.target !== event.currentTarget && event.target !== earlier.current)) return;
     if (event.key === 'Home') {
       event.preventDefault();
@@ -351,10 +349,10 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       const pixels = event.key === 'PageUp' ? (ref.current?.clientHeight ?? 0) * 0.875 : 40;
       if (prepend(pixels)) event.preventDefault();
     }
-  }, [prepend]);
+  }, [prepend, viewport]);
 
   useLayoutEffect(() => {
-    firstRef.current = first;
+    viewport.first = first;
     const scroller = ref.current;
     const anchor = anchorRef.current;
     if (!scroller || anchor === undefined) return;
@@ -364,7 +362,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
         scroller.scrollTop = 0;
         rememberPosition(scroller.scrollTop, false);
       };
-      const waitForGrowth = followingRef.current && scroller.scrollTop === 0;
+      const waitForGrowth = viewport.following && scroller.scrollTop === 0;
       goHome();
       if (waitForGrowth) return afterScrollFrame(scroller, goHome, true);
       return;
@@ -372,13 +370,13 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     if (anchor === 'bottom') scroller.scrollTop = scroller.scrollHeight;
     else if (anchor.row?.isConnected) scroller.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top;
     else scroller.scrollTop = scroller.scrollHeight - anchor.bottomOffset;
-    rememberPosition(scroller.scrollTop, followingRef.current);
+    rememberPosition(scroller.scrollTop, viewport.following);
     if (anchor === 'bottom' && first) {
       const view = scroller.ownerDocument.defaultView!;
       const frame = view.requestAnimationFrame(fillHistory);
       return () => view.cancelAnimationFrame(frame);
     }
-  }, [first, rememberPosition, fillHistory]);
+  }, [first, rememberPosition, fillHistory, viewport]);
 
   const completedJump = useRef<ActivityChatJump>(undefined);
   useLayoutEffect(() => {
@@ -404,8 +402,8 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     const scroller = ref.current;
     if (!id || !ready || !scroller) return;
     const saved = positions.get(id);
-    lastTopRef.current = scroller.scrollTop;
-    followingRef.current = saved === undefined;
+    viewport.top = scroller.scrollTop;
+    viewport.following = saved === undefined;
     restore.current = {};
     const view = scroller.ownerDocument.defaultView!;
     let focusingEarlier = false;
@@ -414,12 +412,12 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     const remember = () => {
       const {clientHeight, scrollTop} = scroller;
       if (!clientHeight) return;
-      const movement = scrollTop - lastTopRef.current;
+      const movement = scrollTop - viewport.top;
       if (!movement) return;
       const bottom = scroller.scrollHeight - clientHeight;
-      const clamped = followingRef.current && viewportHeight.current > 0 && clientHeight > viewportHeight.current &&
-        lastTopRef.current > bottom;
-      lastTopRef.current = scrollTop;
+      const clamped = viewport.following && viewport.height > 0 && clientHeight > viewport.height &&
+        viewport.top > bottom;
+      viewport.top = scrollTop;
       if (clamped) return;
       const remaining = bottom - scrollTop;
       const movedTowardHistory = movement < 0 && !focusingEarlier && remaining >= 1;
@@ -428,10 +426,10 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
         if (movedTowardHistory && !restore.current.gesture) prepend(-movement);
         return;
       }
-      const towardHistory = firstRef.current > 0 && movedTowardHistory && isNearHistoryEdge(scroller);
+      const towardHistory = viewport.first > 0 && movedTowardHistory && isNearHistoryEdge(scroller);
       if (remaining <= followThreshold && !towardHistory) {
         rememberPosition(scrollTop, true);
-      } else if (movement < 0 || !followingRef.current) {
+      } else if (movement < 0 || !viewport.following) {
         rememberPosition(scrollTop, false);
         if (towardHistory) prepend('page');
       }
@@ -444,7 +442,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       prepend(pixels);
     };
     const onWheel = (event: WheelEvent) => {
-      if (!firstRef.current && !restore.current) return;
+      if (!viewport.first && !restore.current) return;
       const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? scroller.clientHeight : 1;
       if (!event.ctrlKey && event.deltaY < 0 &&
           -event.deltaY >= Math.abs(event.deltaX) && overHistory(event)) requestUp(-event.deltaY * unit);
@@ -458,7 +456,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     scroller.addEventListener('pointerdown', clearButtonFocusScroll, passive);
     scroller.addEventListener('wheel', onWheel, passive);
     scroller.addEventListener('touchstart', event => {
-      touch = (firstRef.current || restore.current) && event.touches.length === 1 && overHistory(event)
+      touch = (viewport.first || restore.current) && event.touches.length === 1 && overHistory(event)
         ? event.touches[0] : undefined;
     }, passive);
     scroller.addEventListener('touchmove', event => {
@@ -494,7 +492,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       stopRestore();
       restore.current = null;
     };
-  }, [id, ready, positions, rememberPosition, prepend, fillHistory]);
+  }, [id, ready, positions, rememberPosition, prepend, fillHistory, viewport]);
 
   const hasEarlier = first > 0;
   useEffect(() => {
@@ -514,22 +512,22 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     if (!id || !ready || !hasComposer || !scroller) return;
     const composer = scroller.querySelector('.composer-area');
     if (!composer) return;
-    if (reattached && !restore.current && followingRef.current && scroller.clientHeight) {
+    if (reattached && !restore.current && viewport.following && scroller.clientHeight) {
       scroller.scrollTo({top: scroller.scrollHeight, behavior: 'instant'});
       rememberPosition(scroller.scrollTop, true);
     }
     const view = scroller.ownerDocument.defaultView!;
-    viewportHeight.current = scroller.clientHeight;
+    viewport.height = scroller.clientHeight;
     let previousComposerHeight = composer.getBoundingClientRect().height;
     let frame = 0;
     const observer = new view.ResizeObserver(() => {
       const height = scroller.clientHeight;
       const composerHeight = composer.getBoundingClientRect().height;
-      const resized = height !== viewportHeight.current;
-      viewportHeight.current = height;
+      const resized = height !== viewport.height;
+      viewport.height = height;
       const growth = composerHeight - previousComposerHeight;
       previousComposerHeight = composerHeight;
-      if (!height || (!resized && growth <= 0) || restore.current || !followingRef.current) return;
+      if (!height || (!resized && growth <= 0) || restore.current || !viewport.following) return;
 
       const start = scroller.scrollTop;
       const bottom = scroller.scrollHeight - height;
@@ -539,7 +537,7 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
       view.cancelAnimationFrame(frame);
       frame = view.requestAnimationFrame(() => {
         frame = view.requestAnimationFrame(() => {
-          if (restore.current || !followingRef.current || scroller.scrollTop !== start) return;
+          if (restore.current || !viewport.following || scroller.scrollTop !== start) return;
           if (scroller.scrollHeight - scroller.clientHeight !== bottom) return;
           scroller.scrollTo({top: bottom, behavior: 'instant'});
           rememberPosition(scroller.scrollTop, true);
@@ -551,9 +549,9 @@ function useTranscriptScroll(id: string | null, ready: boolean, hasComposer: boo
     return () => {
       observer.disconnect();
       view.cancelAnimationFrame(frame);
-      viewportHeight.current = 0;
+      viewport.height = 0;
     };
-  }, [id, ready, hasComposer, rememberPosition]);
+  }, [id, ready, hasComposer, rememberPosition, viewport]);
 
   return {
     first, revealHistory,
@@ -571,23 +569,11 @@ function DelegatedTranscript({agent, positions, stopChild, openChildSession, tho
   const id = agent.childSessionId;
   const {useDelegatedTranscript} = useSlots();
   const {read: {data, error, streamingId}, retry} = useDelegatedTranscript(id);
-  const [stopState, setStopState] = useState<'pending' | {error: string}>();
-  const stopping = stopState === 'pending';
+  const {busy: stopping, feedback: {error: stopError}, run} = useFormAction(errorMessage);
   const messages = data?.messages;
   const {layout, list, first, earlier} = useTranscriptScroll(id, Boolean(messages?.length), false, positions, messages);
   const model = data?.model ?? agent.summary?.model;
   const harness = agent.harness && (harnessNames[agent.harness] ?? agent.harness);
-
-  async function stop() {
-    if (stopping) return;
-    setStopState('pending');
-    try {
-      await stopChild(agent.nodeId);
-      setStopState(undefined);
-    } catch (cause) {
-      setStopState({error: errorMessage(cause)});
-    }
-  }
 
   return <VStack as="section" role="tabpanel" aria-label={agent.title} gap={0} className="delegated-transcript">
     <HStack gap={2} wrap="wrap" vAlign="center" paddingInline={2} paddingBlock={1}>
@@ -599,9 +585,9 @@ function DelegatedTranscript({agent, positions, stopChild, openChildSession, tho
       </Text>
       {data && <Button label="Open child session" variant="ghost" size="sm" onClick={() => openChildSession(id)} />}
       {agent.canStop && <Button label={stopping ? 'Stopping…' : 'Stop child'} variant="destructive" size="sm"
-        isDisabled={stopping} onClick={() => void stop()} />}
+        isDisabled={stopping} onClick={() => void run(() => stopChild(agent.nodeId))} />}
     </HStack>
-    {!stopping && stopState?.error && <Text type="supporting" role="alert">{stopState.error}</Text>}
+    {stopError && <Text type="supporting" role="alert">{stopError}</Text>}
     <ChatLayout {...layout} composer={null}>
       <ChatMessageList {...list} aria-label="Delegated transcript" isStreaming={data?.working === true && !agent.waitingForInput}>
         {!data && agent.running ? <Spinner label="Waiting for child transcript…" /> : error && !agent.output ? <ReadError message={error} retry={retry} /> : null}

@@ -16,6 +16,7 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary, ProjectWorkspace} from '../shared/api';
 import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
 import {errorMessage} from '../../../app/shared/errorMessage';
+import {useFormSubmission} from '../../../ui/useFormAction';
 import {remoteFeed, type RemoteFeed} from '../../../ui/remoteFeed';
 import {ProjectActionDialog} from './ProjectActionDialog';
 import type {ProjectAction} from './api';
@@ -93,21 +94,13 @@ interface ProjectsScreenProps {
   onProjectChanged: (project: string, renamedTo?: string) => void;
 }
 
-function useProjectTask(setError: (message?: string) => void) {
-  const [pending, setPending] = useState<string>();
-  async function run(id: string, task: () => Promise<void>, prefix = '') {
-    if (pending !== undefined) return;
-    setPending(id);
-    setError(undefined);
-    try {
-      await task();
-    } catch (error) {
-      setError(prefix + errorMessage(error));
-    } finally {
-      setPending(undefined);
-    }
-  }
-  return {busy: pending !== undefined, pending, run};
+function useProjectTask(setError: (message?: string) => void, prefix = '') {
+  const [field, setField] = useState<string>();
+  const {busy, run} = useFormSubmission(({field, error}) => {
+    setField(field);
+    setError(error);
+  }, cause => prefix + errorMessage(cause));
+  return {busy, pending: busy ? field : undefined, run};
 }
 
 const projectList = remoteFeed(() => client().listProjects(), 'focus');
@@ -235,15 +228,15 @@ export function NewProjectDialog({initial, projects, onClose, onCreated}: {
   }, [folder]);
 
   function changeFolder() {
-    return run('choose', async () => {
+    return run(async () => {
       const next = await client().chooseProjectFolder();
       if (next) setFolder(next);
-    });
+    }, 'choose');
   }
 
   function submit() {
     if (!canSubmit || !folder) return;
-    return run('create', async () => {
+    return run(async () => {
       let created: string;
       try {
         created = await client().createProject({name: projectName, token: folder.token, instructions});
@@ -254,7 +247,7 @@ export function NewProjectDialog({initial, projects, onClose, onCreated}: {
         throw failure;
       }
       onCreated(created);
-    });
+    }, 'create');
   }
 
   return (
@@ -300,8 +293,10 @@ function ProjectDetail({
   const [newPin, setNewPin] = useState({path: '', note: ''});
   const [settingsError, setSettingsError] = useState<string>();
   const {busy: savingSettings, run: saveSettings} = useProjectTask(setSettingsError);
-  const {busy: changingFolder, run: changeFolder} = useProjectTask(setSettingsError);
-  const {pending: togglingSessionId, run: toggleSession} = useProjectTask(setSettingsError);
+  const {busy: changingFolder, run: changeFolder} = useProjectTask(setSettingsError,
+    `Can't change the folder of ${projectName}: `);
+  const {pending: togglingSessionId, run: toggleSession} = useProjectTask(setSettingsError,
+    "Can't change the session's context toggle: ");
 
   useEffect(() => {
     const feed = overviews.get(projectName) ?? remoteFeed(() => client().projectOverview(projectName), 'focus');
@@ -323,15 +318,15 @@ function ProjectDetail({
   }
 
   function handleChangeFolder() {
-    return changeFolder('folder', async () => {
+    return changeFolder(async () => {
       const folder = await client().setProjectFolder(projectName);
       if (folder !== null) onProjectChanged(projectName, projectName);
-    }, `Can't change the folder of ${projectName}: `);
+    });
   }
 
   function handleSaveSettings() {
     if (!draft || !dirty || conflict) return;
-    return saveSettings('save', async () => {
+    return saveSettings(async () => {
       const feed = overviews.get(projectName);
       const started = feed?.version;
       const updated = await client().saveProjectSettings(projectName, draft);
@@ -357,10 +352,10 @@ function ProjectDetail({
   }
 
   function handleToggleExcluded(sessionId: string, included: boolean) {
-    return toggleSession(sessionId, async () => {
+    return toggleSession(async () => {
       await client().setProjectSessionIncluded(sessionId, included);
       await refresh();
-    }, "Can't change the session's context toggle: ");
+    }, sessionId);
   }
 
   function pinInput(field: keyof typeof newPin, label: string, placeholder = label) {

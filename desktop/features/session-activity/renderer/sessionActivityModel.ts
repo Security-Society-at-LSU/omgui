@@ -72,8 +72,7 @@ export function createSnapshotSessions<T>(subscribe: Subscribe) {
         else if (timer === undefined) {
           let delay = Infinity;
           for (const {poll} of observers) {
-            const interval = poll?.(current.snapshot, current.error !== undefined);
-            if (interval !== undefined) delay = Math.min(delay, interval);
+            delay = Math.min(delay, poll?.(current.snapshot, current.error !== undefined) ?? Infinity);
           }
           if (delay < Infinity) timer = setTimeout(request, delay);
         }
@@ -99,7 +98,7 @@ export function createSnapshotSessions<T>(subscribe: Subscribe) {
       }, next === 'selected' ? id : undefined);
     }
 
-    return {
+    const reader = {
       join(observer: Observer<T>) {
         observers.add(observer);
         const wider = scope === 'selected' && observer.scope !== 'selected';
@@ -135,15 +134,13 @@ export function createSnapshotSessions<T>(subscribe: Subscribe) {
         request();
       },
     };
+    sessions.set(key, reader);
+    return reader;
   }
 
   return {
     watch(key: string, id: string, load: SnapshotLoad<T>, observer: Observer<T>) {
-      let reader = sessions.get(key);
-      if (!reader) {
-        reader = open(key, id, load);
-        sessions.set(key, reader);
-      }
+      const reader = sessions.get(key) ?? open(key, id, load);
       return reader.join(observer);
     },
     refresh(key: string, update?: (snapshot: T) => T) {

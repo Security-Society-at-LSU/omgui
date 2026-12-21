@@ -72,7 +72,7 @@ import {ProjectMenu, NewProjectDialog, ProjectActionDialog, ProjectsScreen, useN
 import {PeerMenu, PeersTile, providePeers} from '../../features/peers/renderer/wiring';
 import {provideRemoteShell, RemoteShellPanel} from '../../features/remote-shell/renderer/wiring';
 import {
-  TileWorkbench, type TileAuthorStart, type TileRenderers, type TileView, type TileWorkbenchCommands, LayoutTemplates, type PickerAction, electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, provideTiling, ompEditorDestination,
+  TileWorkbench, manageTilesIcon, type TileAuthorStart, type TileRenderers, type TileView, type TileWorkbenchCommands, LayoutTemplates, type PickerAction, electronLayoutToProfileLayout, profileLayoutForSave, profileLayoutToElectronLayout, provideTiling, ompEditorDestination,
 } from '../../features/tiling/renderer/wiring';
 import type {ProfileButtonContext, ProfileLayout} from '../../features/profiles/shared/api';
 import {
@@ -140,12 +140,6 @@ const providers = [
 type SessionKey = string | null;
 const noRows: SessionRow[] = [];
 const newSessionIcon = <Icon icon={PlusIcon} size="sm" />;
-const manageTilesIcon = (
-  <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M6 4 2 8l4 4m4-8 4 4-4 4" />
-  </svg>
-);
-
 const projectPanels = {files: FilesPanel, terminal: TerminalPanel, diff: DiffPanel};
 type FileView = 'files' | 'diff';
 function FilesTile({mode, onChange, ...panels}: Record<FileView, ReactNode> & {
@@ -390,8 +384,8 @@ function WorkspaceContent() {
     useDomainResource(useCallback(() => newProject ? client().projectWorkspace(newProject) : undefined, [newProject]));
   const composerEditor = useRef<HTMLTextAreaElement>(null);
   const [controlAccess, setControlAccess] = useState<ComposerControlAccess>();
-  const composerActions = useMemo((): PickerAction[] | undefined => {
-    if (!controlAccess || controlAccess.disabled) return;
+  const composerActions = useMemo((): PickerAction[] => {
+    if (!controlAccess || controlAccess.disabled) return [];
     return controlAccess.efforts.filter(level => level !== controlAccess.effort).map(level => ({
       id: `composer.effort.${level}`,
       label: `Effort: ${effortLabel(level)}`,
@@ -433,16 +427,6 @@ function WorkspaceContent() {
   const closePicker = useCallback(() => setPicker(false), []);
 
   useEffect(() => {
-    const workspaceChanged = () => {
-      sessionChanges.resync();
-      loadProjects();
-      void loadPins();
-    };
-    window.addEventListener('omgui-workspace-changed', workspaceChanged);
-    return () => window.removeEventListener('omgui-workspace-changed', workspaceChanged);
-  }, [loadProjects, loadPins, sessionChanges]);
-
-  useEffect(() => {
     if (history.status !== 'ready' || catalog.getSnapshot().selectedId !== undefined) return;
     const initial = history.rows.find(row => !row.delegated);
     if (initial) activateSession(initial.id);
@@ -456,8 +440,8 @@ function WorkspaceContent() {
 
   const [search, setSearch] = useState('');
   const [showDelegated, setShowDelegated] = useState(false);
-  const visibleRows = useMemo(() => showDelegated ? rows : rows.filter(row => showSession(row, pins, false)),
-    [rows, pins, showDelegated]);
+  const visibleRows = useMemo(() => showDelegated || !hasDelegated ? rows : rows.filter(row => showSession(row, pins, false)),
+    [rows, pins, showDelegated, hasDelegated]);
   const [expanded, setExpanded] = useState(new Map<string, boolean>());
   const setProjectExpanded = useCallback((project: string, open: boolean) => {
     setExpanded(current => new Map(current).set(project, open));
@@ -498,26 +482,32 @@ function WorkspaceContent() {
     if (selection.current !== sessionId) return;
     workbench.current?.openTile('chat');
     setActivityChatJump({sessionId, anchor});
-  }, []);
+  }, [selection]);
   const selectChat = useCallback((session: SessionKey, project?: string) => {
     if (!compact) workbench.current?.openTile('chat');
     select(session, project);
   }, [compact, select]);
   const selectFromSidebar = useCallback((session: SessionKey) =>
     session === null ? selectChat(null) : select(session), [select, selectChat]);
-  const newInProject = useCallback((project: string) => selectChat(null, project), [selectChat]);
+  const newInProject = useCallback((project?: string) => selectChat(null, project), [selectChat]);
   const activeProfile = useProfiles().snapshot?.active ?? null;
   useEffect(() => {
     void refreshProfiles();
-    function onFocus() {
-      void refreshProfiles();
-      loadProjects();
-      reloadFolder();
+    function refresh(event: Event) {
       sessionChanges.resync();
+      loadProjects();
+      if (event.type === 'focus') {
+        void refreshProfiles();
+        reloadFolder();
+      } else void loadPins();
     }
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [loadProjects, reloadFolder, sessionChanges]);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('omgui-workspace-changed', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('omgui-workspace-changed', refresh);
+    };
+  }, [loadPins, loadProjects, reloadFolder, sessionChanges]);
   const [fileViews, setFileView, resetFileViews] = useTileViews<FileView>();
   function openFiles(view: FileView) {
     setFileView('files', view);
@@ -555,12 +545,12 @@ function WorkspaceContent() {
         return void setShortcuts({host: host ?? activeHost()});
     }
     const project = current === id || !command.startsWith('project.') ? undefined
-      : rows.find(row => row.id === current)?.project?.trim() ?? null;
+      : catalog.getRow(current)?.project?.trim() ?? null;
     const destination = sessionDestination(sections, current, command, project);
     if (command === 'session.new') selectChat(null);
     else if (destination !== undefined) select(destination);
     return destination;
-  }, [activeHost, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, rows, sections, select, selectChat, showPicker, tabletSidebar]);
+  }, [activeHost, catalog, changePage, compact, createProject, focusEditor, focusSearch, id, revealSidebar, sections, select, selectChat, showPicker, tabletSidebar]);
 
   const actionHost = useRef(createActionHost);
   const [buttonHost, setButtonHost] = useState<HTMLElement | null>(null);
@@ -741,7 +731,7 @@ function WorkspaceContent() {
       destination({name: 'Usage'}), destination({name: 'Updates'}),
       ...settingsTabs.map(settings => destination({name: 'Settings', settings})),
       ...configTabs.map(config => destination({name: 'Configs', config})),
-      ...(composerActions ?? []),
+      ...composerActions,
     ];
   }, [changePage, composerActions, draftLaunch.readiness.ready, draftLaunch.start, id, openProjects]);
 
@@ -804,8 +794,8 @@ function WorkspaceContent() {
     },
     busyMessageMode,
     mobile: mobileWeb,
-    projectMenu: desktop && !mobileWeb ? <ProjectMenu projects={projectNames} current={selectedProject}
-      onSelect={project => selectChat(null, project)} onCreate={() => createProject(activeHost())} onManage={() => openProjects()}
+    projectMenu: desktop ? <ProjectMenu projects={projectNames} current={selectedProject}
+      onSelect={newInProject} onCreate={() => createProject(activeHost())} onManage={() => openProjects()}
       workspace={id ? undefined : workspace} disabled={draftLaunch.starting} remote={remote} /> : undefined,
     peerMenu: !mobileWeb && <PeerMenu remote={remote}
       onNew={() => selectChat(null)} onManage={() => openPeers(true)}

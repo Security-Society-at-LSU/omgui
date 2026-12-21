@@ -3,6 +3,7 @@ import {Button} from '@astryxdesign/core/Button';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Selector, type SelectorOptionData} from '@astryxdesign/core/Selector';
 import {Text} from '@astryxdesign/core/Text';
+import {harnessNames} from '../../../ui/harnessNames';
 import {useSessionTimeline, formatTimelineDuration} from './sessionActivityModel';
 import {
   activityMetrics,
@@ -23,22 +24,18 @@ const slots = [0, 1, 2] as const;
 const noSelection = '.none';
 const numberFormat = new Intl.NumberFormat();
 const percentFormat = new Intl.NumberFormat(undefined, {style: 'percent', maximumFractionDigits: 1, signDisplay: 'exceptZero'});
-const harnessNames: Partial<Record<string, string>> = {
-  'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', acp: 'ACP', antigravity: 'Antigravity',
-};
 
 function useComparisonTimeline(session: ActivityComparisonSession | undefined, enabled: boolean) {
   const id = session?.id;
-  const [blocked, setBlocked] = useState<{id: string; error: string}>();
-  const blockedError = blocked?.id === id ? blocked?.error : undefined;
-  const {projection, harness, error} = useSessionTimeline(id ?? null, enabled && id !== undefined && blockedError === undefined);
+  const [failedId, setFailedId] = useState<string>();
+  const blocked = id !== undefined && failedId === id;
+  const {projection, harness, error} = useSessionTimeline(id ?? null, enabled && !blocked);
   useEffect(() => {
-    if (id !== undefined && error) setBlocked({id, error});
-    else if (blocked && blocked.id !== id) setBlocked(undefined);
-  }, [id, error, blocked]);
-  const sourceHarness = harness ?? session?.harness ?? '';
-  const summary = projection?.summary(sourceHarness);
-  return {summary, error: error ?? blockedError, retry: () => setBlocked(undefined)};
+    if (error) setFailedId(id);
+    else if (failedId !== undefined && failedId !== id) setFailedId(undefined);
+  }, [id, error, failedId]);
+  const summary = projection?.summary(harness ?? session?.harness ?? '');
+  return {summary, unavailable: !session || blocked || Boolean(error), retry: () => setFailedId(undefined)};
 }
 
 function MetricValue({definition, summary, baseline}: {
@@ -75,9 +72,7 @@ export function SessionActivityComparison({sessionId, sessions, onOpenTimeline}:
   const columns = slots.flatMap(slot => {
     const id = selection[slot];
     if (id === null) return [];
-    const session = resolved[slot];
-    const {summary, error, retry} = timelines[slot];
-    return [{slot, id, session, summary, retry, isBaseline: id === baselineId, unavailable: !session || !!error}];
+    return [{slot, id, session: resolved[slot], isBaseline: id === baselineId, ...timelines[slot]}];
   });
   const baseline = columns.find(column => column.isBaseline);
   const baselineOptions: SelectorOptionData[] = columns.filter(column => !column.unavailable || column.isBaseline)

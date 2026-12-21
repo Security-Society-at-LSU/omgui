@@ -87,25 +87,26 @@ function ChoiceInputs({label, description, options, multi, required, disabled, v
 }
 
 function AnswerControls({decision, disabled, submit, cancel}: ControlsProps & {cancel?: () => void}) {
-  const question = decision.kind === 'question';
-  const plan = decision.kind === 'plan';
+  const {kind, multi, options} = decision;
+  const question = kind === 'question';
+  const plan = kind === 'plan';
   const [draft, setDraft] = useState(question ? '' : decision.body);
   const [selected, setSelected] = useState<string[]>([]);
-  const choices = question && decision.options.length > 0;
+  const choices = question && options.length > 0;
   const [label, send, dismiss] = choices ? ['Or write your own answer', 'Send written answer', 'Skip question']
     : question ? ['Your answer', 'Send answer', 'Skip question']
     : plan ? ['Revised plan', 'Approve revised plan', 'Cancel edits']
     : ['Text to send', 'Send text', 'Cancel editor'];
   return <VStack gap={3}>
     {choices && <VStack gap={2} hAlign="start">
-      <ChoiceInputs label={decision.multi ? 'Choose one or more answers' : 'Choose an answer'}
-        options={decision.options} multi={decision.multi} required disabled={disabled} value={selected} onChange={setSelected} />
+      <ChoiceInputs label={multi ? 'Choose one or more answers' : 'Choose an answer'}
+        options={options} multi={multi} required disabled={disabled} value={selected} onChange={setSelected} />
       <Button label="Send selection" variant="primary" isDisabled={disabled || !selected.length}
-        onClick={() => submit(decision.options.filter((_, index) => selected.includes(String(index))).map(option => option.value))} />
+        onClick={() => submit(options.filter((_, index) => selected.includes(String(index))).map(option => option.value))} />
     </VStack>}
     <TextArea label={label} value={draft} onChange={setDraft} rows={question ? undefined : 8} isDisabled={disabled} />
     <HStack gap={2} wrap="wrap">
-      <Button label={send} variant={choices ? 'secondary' : 'primary'} isDisabled={disabled || (decision.kind !== 'editor' && !draft.trim())}
+      <Button label={send} variant={choices ? 'secondary' : 'primary'} isDisabled={disabled || (kind !== 'editor' && !draft.trim())}
         onClick={() => plan ? submit(['edit'], draft) : submit([draft])} />
       <Button label={dismiss} variant="ghost"
         isDisabled={disabled} onClick={cancel ?? (() => submit([]))} />
@@ -122,13 +123,14 @@ function focusNumberedChoice(event: KeyboardEvent<HTMLElement>, scope: ParentNod
   button.focus();
 }
 
-function ReviewControls({decision, disabled, submit}: ControlsProps) {
+function ReviewControls(props: ControlsProps) {
+  const {decision, disabled, submit} = props;
   const [reason, setReason] = useState('');
   const [editing, setEditing] = useState(false);
   const plan = decision.kind === 'plan';
   if (decision.options.length === 0) return <DecisionError>No response choices are available for this request.</DecisionError>;
-  if (editing) return <AnswerControls decision={decision} disabled={disabled} submit={submit} cancel={() => setEditing(false)} />;
-  const numbered = decision.kind === 'approval';
+  if (editing) return <AnswerControls {...props} cancel={() => setEditing(false)} />;
+  const numbered = !plan;
   return <VStack gap={3}>
     {decision.options.some(option => declineValues.includes(option.value)) &&
       <TextArea label={plan ? 'Reason for rejecting' : 'Reason for denying'} isOptional rows={2}
@@ -149,12 +151,13 @@ function ReviewControls({decision, disabled, submit}: ControlsProps) {
   </VStack>;
 }
 
-type FieldValue = boolean | string | string[];
 type Field = {name: string; label: string; description?: string; required: boolean} & (
   | {kind: 'choice' | 'choices'; options: Option[]; initial: string[]}
   | {kind: 'string' | 'number' | 'integer'; initial: string}
   | {kind: 'boolean'; initial: boolean}
 );
+
+type FieldValue = Field['initial'];
 
 function choiceEntries(prop: unknown): Option[] | undefined {
   if (!isRecord(prop)) return;
@@ -195,7 +198,7 @@ function parseFields(source: string | null): Field[] {
     if (declaredType.length === 1) {
       if (type === 'boolean') return {...field, kind: type, initial: prop.default === true};
       if (type === 'string' || type === 'number' || type === 'integer') {
-        return {...field, kind: type, initial: prop.default == null ? '' : String(prop.default)};
+        return {...field, kind: type, initial: String(prop.default ?? '')};
       }
     }
     throw new Error(`The field “${field.label}” uses an unsupported type.`);
@@ -276,13 +279,11 @@ function FormControls({decision, disabled, submit}: ControlsProps) {
   </VStack>;
 }
 
-const controlByKind: Record<string, typeof ReviewControls> = {
-  approval: ReviewControls,
-  question: AnswerControls,
-  plan: ReviewControls,
-  editor: AnswerControls,
-  form: FormControls,
-};
+function controlsFor(kind: string) {
+  if (kind === 'approval' || kind === 'plan') return ReviewControls;
+  if (kind === 'question' || kind === 'editor') return AnswerControls;
+  return kind === 'form' ? FormControls : undefined;
+}
 
 function DecisionRequest({decision, onAnswer}: {decision: PendingDecision; onAnswer: DecisionCardsProps['onAnswer']}) {
   const {MessageContent} = useSlots();
@@ -301,7 +302,7 @@ function DecisionRequest({decision, onAnswer}: {decision: PendingDecision; onAns
   const {kind, body, target, title} = decision;
   const cancelled = decision.status === 'cancelled';
   const note = !cancelled && kind === 'approval' && rememberNote(decision.sessionScope);
-  const Controls = Object.hasOwn(controlByKind, kind) ? controlByKind[kind] : undefined;
+  const Controls = controlsFor(kind);
   return <section aria-labelledby={titleId} data-pending-decision={!cancelled || undefined} tabIndex={-1}>
     <Card data-omgui-recipe={!cancelled && !disabled ? 'container.attention' : undefined}>
       <VStack gap={3}>

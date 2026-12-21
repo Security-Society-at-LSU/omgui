@@ -44,25 +44,23 @@ function ImageReference({session, target, description}: {session: string; target
   const label = description && description !== name ? `${name} — ${description}` : name;
   const path = imagePreviewPath(target);
   const blocked = path === 'unsupported' || path === 'disallowed';
-  const [attempt, setAttempt] = useState(0);
-  const [result, setResult] = useState<{attempt: number; status: LocalImageStatus}>();
+  const [status, setStatus] = useState<LocalImageStatus | 'checking' | 'retrying'>(blocked ? path : 'checking');
+  const checking = status === 'checking' || status === 'retrying';
   const retry = useRef<HTMLButtonElement>(null);
   const control = useRef<HTMLSpanElement>(null);
   const moveFocus = useRef(false);
-  const status = blocked ? path : result?.status;
-  const checking = !blocked && result?.attempt !== attempt;
 
   useEffect(() => {
-    if (blocked) return;
+    if (!checking) return;
     let cancelled = false;
     function finish(status: LocalImageStatus) {
       if (cancelled) return;
       if (status === 'ready') moveFocus.current = retry.current === document.activeElement;
-      setResult({attempt, status});
+      setStatus(status);
     }
     void probeImage(session, target, path).then(finish, () => finish('disallowed'));
     return () => { cancelled = true; };
-  }, [attempt, blocked, path, session, target]);
+  }, [checking, path, session, target]);
 
   useLayoutEffect(() => {
     if (!moveFocus.current) return;
@@ -80,10 +78,10 @@ function ImageReference({session, target, description}: {session: string; target
   return <>
     <Text type="inherit" role="status">{checking
       ? `Checking image: ${label}…`
-      : `Image unavailable: ${label}. ${status ? unavailable[status] : ''}`}
+      : `Image unavailable: ${label}. ${unavailable[status]}`}
     </Text>
-    {!blocked && status && <> <Button ref={retry} size="sm" variant="ghost" label={`Retry ${name}`}
-      aria-disabled={checking || undefined} onClick={() => { if (!checking) setAttempt(attempt + 1); }} /></>}
+    {!blocked && status !== 'checking' && <> <Button ref={retry} size="sm" variant="ghost" label={`Retry ${name}`}
+      aria-disabled={checking || undefined} onClick={() => { if (!checking) setStatus('retrying'); }} /></>}
   </>;
 }
 
@@ -381,10 +379,9 @@ function ActivityRow({activity, text, sessionId, autoExpandPreview, fullActivity
   const live = active || (working && status === 'pending');
   const statusText = status === 'awaiting-approval' ? 'Awaiting approval'
     : status === 'denied' ? 'Denied — not run'
-    : status === 'running' || (status === 'streaming' && kind !== 'thought') ? status
     : status === 'error' ? 'failed'
-    : status === 'pending' || status === 'cancelled' || status === 'done' && (kind === 'command' || kind === 'agent')
-    ? status : null;
+    : status === 'streaming' && kind === 'thought' ? null
+    : status === 'done' && kind !== 'command' && kind !== 'agent' ? null : status;
   const commandFooter = expanded && preview?.kind === 'command';
   const duration = useActivityDuration(activity, active, commandFooter);
   const headerDuration = !commandFooter && duration;

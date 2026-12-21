@@ -43,28 +43,30 @@ function NotesError({children}: {children: string}) {
 
 type CloseRequest = RefObject<((id: number) => void) | null>;
 
+function useImmediateState<T>(initial: T) {
+  const [value, setValue] = useState(initial);
+  const ref = useRef(initial);
+  const write = useCallback((next: T) => {
+    ref.current = next;
+    setValue(next);
+  }, []);
+  return [value, ref, write] as const;
+}
+
 function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   const [visited, setVisited] = useState(false);
-  const picking = useRef(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [projects, setProjects] = useState<string[]>([]);
   const [listError, setListError] = useState<string>();
   const [listAttempt, setListAttempt] = useState(0);
-  const [choosing, setChoosing] = useState(false);
+  const [choosing, picking, setChoosing] = useImmediateState(false);
   const [chooseError, setChooseError] = useState<string>();
-  const [editor, setEditor] = useState<Editor | null>(null);
-  const currentEditor = useRef<Editor | null>(null);
-  const writeEditor = useCallback((next: Editor | null) => {
-    currentEditor.current = next;
-    setEditor(next);
-  }, []);
+  const [editor, currentEditor, writeEditor] = useImmediateState<Editor | null>(null);
   const promptDescription = useId();
   const operation = useRef<Promise<boolean> | null>(null);
-  const closeId = useRef<number | null>(null);
-  const resolving = useRef(false);
-  const [closing, setClosing] = useState(false);
+  const [request, closeId, setRequest] = useImmediateState<number | null>(null);
+  const [answering, resolving, setAnswering] = useImmediateState(false);
   const [prompt, setPrompt] = useState(false);
-  const [answering, setAnswering] = useState(false);
   const [closeError, setCloseError] = useState<string>();
   const [loadError, setLoadError] = useState<{project: string; text: string}>();
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -73,14 +75,18 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   const requested = visited ? selected ?? project : null;
   const target = editor && (dirty || editor.pending) ? editor.project : requested;
   const note = editor?.project === target ? editor : null;
+  const closing = request !== null;
   const locked = dirty || !!note?.pending || closing;
   const unavailable = loadError?.project === target ? loadError.text : undefined;
 
+  const blocked = useCallback((duringClose = false) =>
+    picking.current || operation.current || (!duringClose && closeId.current !== null), [picking, closeId]);
+
   const selectProject = useCallback((value: string) => {
-    if (picking.current || closeId.current !== null || operation.current || hasChanges(currentEditor.current)) return;
+    if (blocked() || hasChanges(currentEditor.current)) return;
     setChooseError(undefined);
     setSelected(value === followActive ? null : value);
-  }, []);
+  }, [blocked, currentEditor]);
 
   const visit = useCallback((requestedProject?: string | null) => {
     setVisited(true);
@@ -123,8 +129,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   }, [project, projects, selected]);
 
   async function choose() {
-    if (picking.current || closeId.current !== null || operation.current || hasChanges(currentEditor.current)) return;
-    picking.current = true;
+    if (blocked() || hasChanges(currentEditor.current)) return;
     setChoosing(true);
     setChooseError(undefined);
     try {
@@ -136,21 +141,20 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
     } catch (error) {
       setChooseError(`Could not open the project folder. ${message(error)}`);
     } finally {
-      picking.current = false;
       setChoosing(false);
     }
   }
 
   function edit(values: Partial<Pick<Editor, 'text' | 'shared'>>) {
     const current = currentEditor.current;
-    if (current && current.project === target && !operation.current && closeId.current === null && !picking.current) {
+    if (current && current.project === target && !blocked()) {
       writeEditor({...current, ...values});
     }
   }
 
   function finish(action: 'save' | 'reload', duringClose = false): Promise<boolean> | undefined {
     const current = currentEditor.current;
-    if (!current || current.project !== target || operation.current || picking.current || (!duringClose && closeId.current !== null) ||
+    if (!current || current.project !== target || blocked(duringClose) ||
         (!hasChanges(current) && (action === 'save' || !current.error))) return;
     const working = {...current, pending: action, error: undefined};
     writeEditor(working);
@@ -164,7 +168,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
       } catch (error) {
         const details = message(error);
         const text = action === 'save' && details.endsWith(PROJECT_NOTE_STALE) ? PROJECT_NOTE_STALE
-          : `Could not ${action === 'save' ? 'save' : 'reload'} notes. ${details}`;
+          : `Could not ${action} notes. ${details}`;
         if (currentEditor.current === working) writeEditor({...current, error: text});
         return false;
       } finally {
@@ -178,33 +182,25 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
   const answerClose = useCallback(async (answer: NotesCloseAnswer) => {
     const id = closeId.current;
     if (id === null || resolving.current) return;
-    resolving.current = true;
     setAnswering(true);
-    let accepted = false;
     try {
       await client().answerNotesClose(id, answer);
-      accepted = true;
+      if (answer === 'allow') return;
       if (answer === 'cancel') {
-        closeId.current = null;
+        setRequest(null);
         setPrompt(false);
-        setClosing(false);
         setCloseError(undefined);
       }
     } catch (error) {
       setCloseError(`Could not complete the window close request. ${message(error)}`);
-    } finally {
-      if (!accepted || answer !== 'allow') {
-        resolving.current = false;
-        setAnswering(false);
-      }
     }
-  }, []);
+    setAnswering(false);
+  }, [closeId, resolving, setAnswering, setRequest]);
 
   useLayoutEffect(() => {
     if (!visited || !closeRequest) return;
     closeRequest.current = async id => {
-      closeId.current = id;
-      setClosing(true);
+      setRequest(id);
       await operation.current;
       if (!hasChanges(currentEditor.current)) {
         void answerClose('allow');
@@ -214,7 +210,7 @@ function useProjectNotes(project: string | null, closeRequest?: CloseRequest) {
       await answerClose('prompt');
     };
     return () => { closeRequest.current = null; };
-  }, [visited, closeRequest, answerClose]);
+  }, [visited, closeRequest, answerClose, setRequest, currentEditor]);
 
   const status = note?.pending === 'save' ? 'Saving notes…'
     : note?.pending === 'reload' ? 'Reloading notes…'
@@ -279,6 +275,7 @@ export function NotesPanel({project, onClose, closeRequest}: {
     selected, selectProject, options, locked, choosing, choose, chooseError,
     listError, setListAttempt, target, unavailable, setLoadAttempt, note, dirty, closing, edit, finish, status,
   } = workspace;
+  const readOnly = !!note?.pending || choosing || closing;
   return (
     <VStack as="section" aria-label="Project notes" width="100%" minHeight={0} isScrollable padding={3} gap={3}
       style={{minWidth: 0, overflowWrap: 'anywhere'}}>
@@ -302,16 +299,16 @@ export function NotesPanel({project, onClose, closeRequest}: {
         </VStack> : <>
           {note && <>
             <TextArea key={note.project} label="Project notes" isLabelHidden width="100%" rows={8}
-              placeholder="Features to try, open questions, plans…" value={note.text} isReadOnly={!!note.pending || choosing || closing}
+              placeholder="Features to try, open questions, plans…" value={note.text} isReadOnly={readOnly}
               onChange={text => edit({text})} />
-            <CheckboxInput label="Use notes as agent context" size="sm" value={note.shared} isDisabled={!!note.pending || choosing || closing}
+            <CheckboxInput label="Use notes as agent context" size="sm" value={note.shared} isDisabled={readOnly}
               description="Only saved notes with this setting enabled are shared with the agent."
               onChange={shared => edit({shared})} />
             <HStack gap={2} wrap="wrap">
-              <Button label="Save" size="sm" variant="primary" isDisabled={!dirty || choosing || closing || !!note.pending}
+              <Button label="Save" size="sm" variant="primary" isDisabled={!dirty || readOnly}
                 isLoading={note.pending === 'save'} onClick={() => void finish('save')} />
               <Button label="Reload saved notes" size="sm" variant="ghost"
-                isDisabled={(!dirty && !note.error) || choosing || closing || !!note.pending} onClick={() => void finish('reload')} />
+                isDisabled={(!dirty && !note.error) || readOnly} onClick={() => void finish('reload')} />
             </HStack>
             {dirty && note.error !== PROJECT_NOTE_STALE && <Text type="supporting">{replacementWarning}</Text>}
           </>}

@@ -156,6 +156,10 @@ function modelDisplayName(id: string, models: NamedModels): string {
     .replace(/^gpt\s+(?=\d)/i, 'GPT-').replace(/^gpt\b/i, 'GPT').replace(/\b[a-z]/g, letter => letter.toUpperCase());
 }
 
+export function rolePreset(state: Pick<SessionControlState, 'roleModels'>, role: string) {
+  return Object.hasOwn(state.roleModels, role) ? state.roleModels[role] : undefined;
+}
+
 export function buildModelControlPlan({
   state,
   draft,
@@ -175,12 +179,12 @@ export function buildModelControlPlan({
 }) {
   const model = isDraft ? draft?.model : state.model;
   const role = isDraft ? draft?.role : state.role;
-  const roleModel = isDraft && role && Object.hasOwn(state.roleModels, role) ? state.roleModels[role].model : null;
+  const roleModel = isDraft && role ? rolePreset(state, role)?.model ?? null : null;
   const effectiveModel = model ?? (role ? roleModel : state.model);
-  const activeBrand = effectiveModel ? resolveModelBrand(effectiveModel, state.harness) : null;
+  const active = effectiveModel ? resolveModelIdentity(effectiveModel, state.harness) : undefined;
 
   function option(value: string, displayLabel = value, modelId: string | null = value): ModelPickerOptionPlan {
-    const identity = modelId ? resolveModelIdentity(modelId, state.harness) : undefined;
+    const identity = modelId === effectiveModel ? active : modelId ? resolveModelIdentity(modelId, state.harness) : undefined;
     const searchTerms = new Set([displayLabel, modelId, identity?.providerLabel].filter(Boolean));
     return {
       value,
@@ -219,7 +223,8 @@ export function buildModelControlPlan({
 
   return {
     effectiveModel,
-    activeBrand,
+    activeBrand: active?.brand ?? null,
+    providerLabel: active?.providerLabel,
     inheritedModel,
     modelDefault,
     manualLabel,

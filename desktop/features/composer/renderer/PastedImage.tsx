@@ -1,17 +1,10 @@
-import {useLayoutEffect, useRef, useState, type ReactNode, type SVGProps} from 'react';
+import {ImageIcon} from 'lucide-react';
+import {useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {imageColor} from './promptDraft';
-
-function ImageGlyph(props: SVGProps<SVGSVGElement>) {
-  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" {...props}>
-    <rect x="3" y="3" width="18" height="18" rx="2" />
-    <circle cx="8.5" cy="8.5" r="1.5" />
-    <path d="m21 16-5-5-7 7" />
-  </svg>;
-}
 
 const imageExtension = /\.(?:apng|avif|bmp|gif|heic|heif|ico|jfif|jpe?g|jxl|png|svg|tiff?|webp)$/i;
 
@@ -76,7 +69,7 @@ export function PastedImage({file, number, remove}: {file: File; number: number;
   return <VStack gap={1} padding={2} hAlign="center" className="composer-image" data-image-color={imageColor(number)} data-image-number={number}>
     <HStack gap={1} vAlign="center" className="composer-image-header">
       <HStack gap={1} vAlign="center">
-        <Icon icon={ImageGlyph} size="sm" />
+        <Icon icon={ImageIcon} size="sm" />
         <Text type="supporting" color="inherit" weight="semibold">#{number}</Text>
       </HStack>
       <Button label={`Remove image ${number}`} tooltip={`Remove image ${number}`} isIconOnly size="sm"

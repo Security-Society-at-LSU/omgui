@@ -36,12 +36,11 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
   clearSessionLaunchChoices(harness: string, choices: Choices, project?: string): void;
 }) {
   const {drafts, get, beginLaunch, finishLaunch, send} = operations;
-  const [{harnesses, harnessCheck}, setCatalog] = useState<HarnessProbeUpdate>({harnesses: null});
+  const [{harnesses, harnessCheck, loadFailed = false}, setCatalog] =
+    useState<HarnessProbeUpdate & {loadFailed?: boolean}>({harnesses: null});
   const [preferredHarness, setHarness] = useState('');
-  const [loadFailed, setLoadFailed] = useState(false);
   const [harnessRequest, requestHarnesses] = useState(0);
   const harnessLoadRequest = useRef(-1);
-  const harnessCheckRequest = useRef(0);
   const starting = useSessionStarting(operations);
   const harness = draftHarness(harnesses, preferredHarness);
   const draftScope = useMemo<DraftScope>(() => ({
@@ -63,8 +62,7 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
   readinessRef.current = readiness;
 
   const retryHarnesses = useCallback(() => {
-    harnessCheckRequest.current++;
-    setCatalog(({harnesses}) => ({harnesses}));
+    setCatalog(current => ({...current, harnessCheck: undefined}));
     requestHarnesses(request => request + 1);
   }, []);
   useEffect(() => client().onHarnessesChanged(() => {
@@ -75,10 +73,8 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
   useEffect(() => {
     if (historyLoading || harnessLoadRequest.current === harnessRequest) return;
     harnessLoadRequest.current = harnessRequest;
-    harnessCheckRequest.current++;
     const probe = (preferredHarness || harness) === 'omp2' ? 'omp2' : undefined;
     setCatalog({harnesses: null, harnessCheck: probe ? {id: probe, status: 'checking'} : undefined});
-    setLoadFailed(false);
     const probeRequest = probe && probeHarness(probe);
     Promise.all([client().harnesses(), probeRequest]).then(([available, probed]) => {
       if (harnessLoadRequest.current !== harnessRequest) return;
@@ -87,8 +83,7 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
         : {harnesses: available});
     }, () => {
       if (harnessLoadRequest.current !== harnessRequest) return;
-      setCatalog({harnesses: null});
-      setLoadFailed(true);
+      setCatalog({harnesses: null, loadFailed: true});
     });
   }, [historyLoading, harnessRequest, preferredHarness, harness]);
 
@@ -96,19 +91,15 @@ export function useDraftLaunch({newProject, projectsRevision, historyLoading, op
     claimDraft();
     setHarness(choice);
     const row = harnesses?.find(entry => entry.id === choice);
-    if (row?.deferred !== true) {
-      if (harnessCheck && harnessCheck.id !== choice) {
-        harnessCheckRequest.current++;
-        setCatalog(({harnesses}) => ({harnesses}));
-      }
+    if (!row?.deferred) {
+      if (harnessCheck && harnessCheck.id !== choice) setCatalog(({harnesses}) => ({harnesses}));
       return;
     }
     if (harnessCheck?.id === choice && harnessCheck.status === 'checking') return;
-    const request = ++harnessCheckRequest.current;
-    setCatalog(({harnesses}) => ({harnesses, harnessCheck: {id: choice, status: 'checking'}}));
+    const check = {id: choice, status: 'checking'} as const;
+    setCatalog(({harnesses}) => ({harnesses, harnessCheck: check}));
     probeHarness(choice).then(({rows, failure}) => {
-      if (request !== harnessCheckRequest.current) return;
-      setCatalog(({harnesses}) => applyHarnessProbe(harnesses, choice, rows, failure));
+      setCatalog(current => current.harnessCheck === check ? applyHarnessProbe(current.harnesses, choice, rows, failure) : current);
     });
   }, [harnesses, harnessCheck, claimDraft]);
 

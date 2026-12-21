@@ -71,8 +71,8 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
   const onTranscript = useContext(History)!.update;
   const glow = useGlowSettings()?.glow;
   const [available, setAvailable] = useState(false);
-  const [interaction, setInteraction] = useState<'idle' | 'connecting' | 'active' | 'stopping'>('idle');
-  const [status, setStatus] = useState<VoiceStatus | null>(null);
+  const [state, setState] = useState<VoiceStatus | 'ended' | 'connecting' | 'stopping'>('ended');
+  const status = typeof state === 'string' ? null : state;
   const [muteRequest, setMuteRequest] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const active = useRef<Capture | null>(null);
@@ -80,10 +80,9 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
 
   const refreshAvailable = useCallback(() => {
     const read = ++availabilityRead.current;
-    void client().voiceAvailable(session).then(
-      supported => { if (read === availabilityRead.current) setAvailable(supported); },
-      () => { if (read === availabilityRead.current) setAvailable(false); },
-    );
+    void client().voiceAvailable(session).catch(() => false).then(supported => {
+      if (read === availabilityRead.current) setAvailable(supported);
+    });
   }, [session]);
 
   useEffect(() => {
@@ -97,8 +96,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
 
   const publish = useCallback((capture: Capture, update: VoiceStatus | null | undefined, ended: boolean) => {
     const turns = update?.turns;
-    if (!capture.reported && !update?.started && !turns?.length) return;
-    if (capture.reported && !ended && !turns?.length) return;
+    if (!turns?.length && !(capture.reported ? ended : update?.started)) return;
     capture.reported = true;
     onTranscript(session, {token: capture.token, after: capture.after, turns: turns ?? [], ended});
   }, [session, onTranscript]);
@@ -124,24 +122,26 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
     if (capture && !capture.stopping) void close(capture).catch(() => {});
   }, [close]);
 
+  function isRunning(capture: Capture) {
+    return active.current === capture && !capture.stopping;
+  }
+
   function finish(capture: Capture, problem: string | null) {
     if (active.current !== capture) return;
     clearTimeout(capture.timer);
     capture.peer?.close();
     onSignal(null);
     active.current = null;
-    setInteraction('idle');
-    setStatus(null);
+    setState('ended');
     setMuteRequest(false);
     setError(problem);
     refreshAvailable();
   }
 
   async function end(capture: Capture, problem: string | null = null) {
-    if (active.current !== capture || capture.stopping) return;
+    if (!isRunning(capture)) return;
     const closing = close(capture);
-    setInteraction('stopping');
-    setStatus(null);
+    setState('stopping');
     setError(null);
     try {
       finish(capture, await closing ?? problem);
@@ -155,7 +155,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
     capture.reading = client().voiceStatus(session, capture.token).then(update => {
       const ended = !update || update.phase === 'ended';
       publish(capture, update, ended && !capture.stopping);
-      if (active.current !== capture || capture.stopping) return;
+      if (!isRunning(capture)) return;
       if (ended) {
         finish(capture, update?.error ?? null);
         return;
@@ -164,7 +164,7 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
         const peer = capture.peer;
         if (update.sdpAnswer) {
           void peer.connect(update.sdpAnswer).then(() => {
-            if (active.current === capture && !capture.stopping) onSignal(peer);
+            if (isRunning(capture)) onSignal(peer);
           }, error => void end(capture, message(error, 'Could not connect live audio.')));
         }
         if (muteRevision === capture.muteRevision && !capture.muting && !update.mutePending) {
@@ -175,14 +175,9 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
           peer.setMuted(update.muted);
         }
       }
-      setStatus(capture.peer ? {...update, ...capture.peer.levels()} : update);
-      setInteraction('active');
+      setState(capture.peer ? {...update, ...capture.peer.levels()} : update);
       capture.timer = window.setTimeout(() => read(capture), 250);
-    }).catch(error => {
-      if (active.current === capture && !capture.stopping) {
-        void end(capture, message(error, 'Could not read live voice updates.'));
-      }
-    });
+    }).catch(error => void end(capture, message(error, 'Could not read live voice updates.')));
   }
 
   async function start() {
@@ -193,18 +188,18 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
       muteRevision: 0,
     };
     active.current = capture;
-    setInteraction('connecting');
+    setState('connecting');
     setError(null);
     try {
       if (location.protocol === 'https:' || (glow?.enabled && glow.voice)) {
         capture.peer = new VoicePeer(problem => void end(capture, problem));
         const offer = await capture.peer.offer();
-        if (active.current !== capture || capture.stopping) return;
+        if (!isRunning(capture)) return;
         await client().voiceStart(session, capture.token, offer);
       } else {
         await client().voiceStart(session, capture.token);
       }
-      if (active.current === capture && !capture.stopping) read(capture);
+      if (isRunning(capture)) read(capture);
     } catch (error) {
       finish(capture, message(error, 'Could not start live voice.'));
     }
@@ -223,14 +218,14 @@ function SessionVoice({session, controlsHost, after, transcriptReady, onSignal, 
     } catch (error) {
       const problem = message(error, 'Could not change live voice mute.');
       if (capture.peer && !status.muted) void end(capture, problem);
-      else if (active.current === capture && !capture.stopping) setError(problem);
+      else if (isRunning(capture)) setError(problem);
     } finally {
       capture.muting = false;
       if (active.current === capture) setMuteRequest(false);
     }
   }
 
-  const phase = interaction === 'idle' ? 'ended' : status?.phase ?? (interaction === 'stopping' ? 'stopping' : 'connecting');
+  const phase = typeof state === 'string' ? state : state.phase;
   const problem = error ?? status?.error;
   const label = phase === 'ended' ? undefined : labels[phase];
   useLayoutEffect(() => {

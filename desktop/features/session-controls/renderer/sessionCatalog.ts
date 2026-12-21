@@ -2,13 +2,7 @@ import type {SessionControlState} from '../shared/api';
 import {missingOmpDefault} from './draftModel';
 import {modelErrorText} from '../shared/api';
 
-interface SessionCatalogWatchOptions {
-  projectScoped?: boolean;
-}
-
 type SessionCatalogWatch = (page: Pick<Document, 'hidden'>, listener: (watchError: string) => void) => () => void;
-
-export type CatalogWatches = (session: string | null, project: string | null) => SessionCatalogWatch;
 
 const invalidations = new Set<(stamp?: string) => void>();
 
@@ -16,15 +10,15 @@ export function invalidateModelCatalog(stamp?: string) {
   for (const refresh of invalidations) refresh(stamp);
 }
 
-export function createCatalogWatches(stamp: (project?: string) => Promise<string>): CatalogWatches {
+export function createCatalogWatches(stamp: (project?: string) => Promise<string>) {
   let shared: SessionCatalogWatch | undefined;
-  return (session, project) => !session && project
+  return (session: string | null, project: string | null) => !session && project
     ? createSessionCatalogWatch(() => stamp(project), {projectScoped: true})
     : shared ??= createSessionCatalogWatch(stamp);
 }
 
 export function createSessionCatalogWatch(stamp: () => Promise<string>,
-  {projectScoped = false}: SessionCatalogWatchOptions = {}): SessionCatalogWatch {
+  {projectScoped = false}: {projectScoped?: boolean} = {}): SessionCatalogWatch {
   const listeners = new Map<(watchError: string) => void, Pick<Document, 'hidden'>>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let pending: Promise<string> | undefined;

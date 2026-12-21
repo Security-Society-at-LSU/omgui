@@ -1,5 +1,5 @@
 import {client} from './client';
-import {memo, useCallback, useState, type CSSProperties, type ReactNode} from 'react';
+import {memo, useCallback, useReducer, useState, type CSSProperties, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
@@ -84,10 +84,9 @@ export function ProjectFilePreview({session, path, project}: {session: string; p
 }
 
 export function FilesPanel({session, project}: {session: string; project: string}) {
-  const [selection, setSelection] = useState<{path: string[]; version: number}>();
-  const onOpen = useCallback((path: string[]) => {
-    setSelection(previous => ({path, version: (previous?.version ?? 0) + 1}));
-  }, []);
+  const [selection, onOpen] = useReducer<{path: string[]; version: number} | null, [string[]]>((previous, path) => ({
+    path, version: (previous?.version ?? 0) + 1,
+  }), null);
   return <VStack as="section" aria-label="Project files" className="files-browser" data-preview={!!selection}
     width="100%" height="100%" minHeight={0} isScrollable padding={3} gap={2}>
     <Text as="p" type="supporting" maxLines={1}>Files for {project}</Text>

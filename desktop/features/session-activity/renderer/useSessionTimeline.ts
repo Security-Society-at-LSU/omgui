@@ -135,7 +135,7 @@ export function createTimelineSessions(
       } else schedule();
     }, id);
 
-    return (listener: TimelineListener) => {
+    function join(listener: TimelineListener) {
       listeners.add(listener);
       if (view.projection) listener(view);
       else if (listeners.size === 1 || view.error !== undefined) readNow();
@@ -151,15 +151,13 @@ export function createTimelineSessions(
           cancel();
         },
       };
-    };
+    }
+    sessions.set(id, join);
+    return join;
   }
 
   return (id: string, listener: TimelineListener) => {
-    let join = sessions.get(id);
-    if (!join) {
-      join = open(id);
-      sessions.set(id, join);
-    }
+    const join = sessions.get(id) ?? open(id);
     return join(listener);
   };
 }

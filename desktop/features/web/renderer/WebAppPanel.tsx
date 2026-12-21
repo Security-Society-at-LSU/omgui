@@ -1,6 +1,6 @@
 import {client} from './client';
 import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {memo, useEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Switch} from '@astryxdesign/core/Switch';
@@ -20,13 +20,13 @@ function errorMessage(error: unknown): string {
   return text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 }
 
-function Qr({url}: {url: string}) {
-  const code = useMemo(() => qrPath(url), [url]);
+const Qr = memo(function Qr({url}: {url: string}) {
+  const code = qrPath(url);
   return <svg className="web-app-qr" viewBox={`0 0 ${code.size} ${code.size}`} role="img" aria-label="QR code for the web app address"
     shapeRendering="crispEdges">
     <path d={code.path} fill="currentColor" />
   </svg>;
-}
+});
 
 export function WebAppPanel() {
   const api = client().webAccess;
@@ -61,12 +61,12 @@ export function WebAppPanel() {
     let live = true;
     const load = () => api.state().then(next => { if (live) setState(next); }, failure => { if (live) setError(errorMessage(failure)); });
     void load();
-    const stop = api.subscribe(() => { void load(); });
+    const stop = api.subscribe(load);
     return () => { live = false; stop(); };
   }, [api]);
 
   if (!api) return null;
-  const url = state?.url ?? null;
+  const url = state?.url;
   const status = state && statusText[state.status];
 
   return <VStack as="section" gap={3} className="preferences-group web-app-panel">

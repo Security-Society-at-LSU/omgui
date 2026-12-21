@@ -81,11 +81,15 @@
 }
 
 .jam-graph-scene { margin: 0; transform-origin: 0 0; }
-.jam-graph-links { inline-size: 100%; block-size: 100%; overflow: visible; }
+.jam-graph-links {
+  inline-size: 100%;
+  block-size: 100%;
+  overflow: visible;
 
-.jam-graph-links [data-tone='success'] { --jam-edge: var(--color-text-success); }
-.jam-graph-links [data-tone='failure'] { --jam-edge: var(--color-text-error); }
-.jam-graph-links [data-tone='loop'] { --jam-edge: var(--jam-accent); }
+  & [data-tone='success'] { --jam-edge: var(--color-text-success); }
+  & [data-tone='failure'] { --jam-edge: var(--color-text-error); }
+  & [data-tone='loop'] { --jam-edge: var(--jam-accent); }
+}
 
 .jam-graph-link {
   stroke: var(--jam-edge, var(--jam-muted));
@@ -98,24 +102,35 @@
 .jam-graph-link-label-bg { fill: var(--jam-canvas); pointer-events: all; }
 .jam-graph-link-label { fill: var(--jam-edge, var(--jam-muted)); font: 0.6875rem var(--jam-mono); }
 
-.jam-graph [data-state='running'] { --jam-state: var(--jam-accent); }
-.jam-graph [data-state='asked'] { --jam-state: var(--color-text-accent, var(--jam-accent)); }
-.jam-graph [data-state='held'] { --jam-state: var(--color-text-warning); }
-.jam-graph [data-state='done'] { --jam-state: var(--color-text-success); }
-.jam-graph :is([data-state='failed'], [data-state='faulted']) { --jam-state: var(--color-text-error); }
+.jam-graph {
+  & [data-state='running'] { --jam-state: var(--jam-accent); }
+  & [data-state='asked'] { --jam-state: var(--color-text-accent, var(--jam-accent)); }
+  & [data-state='held'] { --jam-state: var(--color-text-warning); }
+  & [data-state='done'] { --jam-state: var(--color-text-success); }
+  & :is([data-state='failed'], [data-state='faulted']) { --jam-state: var(--color-text-error); }
+}
 
-.jam-graph-node {
+.jam-graph-node,
+.jam-graph-camera {
   position: absolute;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-content: start;
-  align-items: baseline;
-  gap: var(--spacing-1);
-  padding: var(--spacing-2);
   border: thin solid var(--jam-line);
   border-radius: var(--radius-element);
   background: var(--jam-node-surface);
+}
+
+.jam-graph-node,
+.jam-graph-outline button,
+.jam-graph-attention button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
   text-align: start;
+}
+
+.jam-graph-node {
+  align-content: start;
+  gap: var(--spacing-1);
+  padding: var(--spacing-2);
   pointer-events: auto;
   overflow: hidden;
   cursor: grab;
@@ -184,7 +199,6 @@
 }
 
 .jam-graph-camera {
-  position: absolute;
   inset-inline-end: var(--spacing-2);
   inset-block-end: var(--spacing-2);
   max-inline-size: calc(100% - 2 * var(--spacing-2));
@@ -192,9 +206,6 @@
   margin: 0;
   padding: calc(var(--spacing-1) / 2);
   min-inline-size: 0;
-  background: var(--jam-node-surface);
-  border: thin solid var(--jam-line);
-  border-radius: var(--radius-element);
 }
 
 .jam-graph-camera output {
@@ -222,10 +233,6 @@
 
 .jam-graph-outline button,
 .jam-graph-attention button {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  text-align: start;
   gap: var(--spacing-1) var(--spacing-3);
   inline-size: 100%;
   padding: var(--spacing-2) var(--spacing-3);

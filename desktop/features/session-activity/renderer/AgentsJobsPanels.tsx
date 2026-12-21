@@ -317,99 +317,6 @@ function pollPreview(_reading: TranscriptReading | undefined, failed: boolean) {
   if (!failed) return 2_500;
 }
 
-interface AgentCardProps {
-  agent: AgentItem;
-  panel: ActivityPanel;
-  sessionId: string | null;
-  previews: ReturnType<typeof useExpandedNodes>;
-  details: ReturnType<typeof useExpandedNodes>;
-  onSelectSession: (id: string) => void;
-  openTranscript: (agent: AgentItem) => void;
-}
-
-function AgentCard({
-  agent, panel, sessionId, previews, details, onSelectSession, openTranscript,
-}: AgentCardProps) {
-  const {nodeId, childSessionId} = agent;
-  const previewOpen = previews.ids.has(nodeId);
-  const detailsOpen = details.ids.has(nodeId);
-  const action = panel.busy[nodeId];
-  const busy = Boolean(action);
-  const summary = formatAgentSummary(agent);
-
-  function actionButton(label: string, onClick: () => void) {
-    return <Button size="sm" label={label} isDisabled={busy} onClick={onClick} />;
-  }
-
-  return (
-    <VStack as="article" gap={2} padding={2} className="agent-row" data-wait-blocked={agent.waitingOn ? 'true' : undefined}>
-      <ItemHeader item={agent} panel={panel} />
-      {summary && <Text type="supporting" className="activity-summary-line">{summary}</Text>}
-      <HStack gap={1} wrap="wrap" vAlign="center" className="agent-actions">
-        {agent.canOpenSession && childSessionId && actionButton('Open', () => onSelectSession(childSessionId))}
-        <Button
-          size="sm"
-          variant="ghost"
-          icon={<Icon icon={previewOpen ? 'chevronDown' : 'chevronRight'} size="xsm" />}
-          label="Preview"
-          aria-label={`${previewOpen ? 'Collapse' : 'Expand'} transcript preview for ${agent.title}`}
-          aria-expanded={previewOpen}
-          onClick={() => previews.toggle(nodeId)}
-        />
-        {agent.hasTranscript && actionButton('Transcript', () => openTranscript(agent))}
-        {agent.details && agent.details.sections.length > 0 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            label={detailsOpen ? 'Hide details' : 'Details'}
-            aria-expanded={detailsOpen}
-            onClick={() => details.toggle(nodeId)}
-          />
-        )}
-        {agent.canDetach && actionButton(
-          action === 'detach' ? 'Detaching…' : 'Detach',
-          () => void panel.run(nodeId, 'detach', onSelectSession),
-        )}
-        <StopButton item={agent} panel={panel} />
-      </HStack>
-
-      {previewOpen && sessionId && (
-        <AgentTranscript sessionId={sessionId} agent={agent} />
-      )}
-
-      {detailsOpen && agent.details && (
-        <VStack gap={2} className="activity-list">
-          {agent.details.sections.map(section => (
-            <VStack key={section.title} gap={1} className="activity-list">
-              <Text type="label" weight="semibold">
-                {section.title}
-              </Text>
-              {section.fields.map(field => {
-                const timestamp = field.timestampMs ? formatTimestampMs(field.timestampMs) : '';
-                const displayValue = timestamp && timestamp !== field.value
-                  ? `${field.value} (${timestamp})`
-                  : field.value;
-                return (
-                  <section key={`${section.title}:${field.label}`} className="activity-detail-row">
-                    <Text type="supporting">
-                      {field.label}
-                    </Text>
-                    <Text type="supporting" className="activity-detail-value">
-                      {displayValue}
-                    </Text>
-                  </section>
-                );
-              })}
-            </VStack>
-          ))}
-        </VStack>
-      )}
-
-      <OutputSection item={agent} panel={panel} />
-    </VStack>
-  );
-}
-
 export function LiveAgentsPanel(props: LiveAgentsProps) {
   return <LiveAgentsContent key={props.sessionId ?? ''} {...props} />;
 }
@@ -436,6 +343,86 @@ function LiveAgentsContent(props: LiveAgentsProps) {
   const visibleAgents = filterAgentsByPresence(agents, presence);
   const allExpanded = agents.length > 0 && agents.every(agent => previews.ids.has(agent.nodeId));
 
+  function renderAgent(agent: AgentItem) {
+    const {nodeId, childSessionId} = agent;
+    const previewOpen = previews.ids.has(nodeId);
+    const detailsOpen = details.ids.has(nodeId);
+    const action = panel.busy[nodeId];
+    const summary = formatAgentSummary(agent);
+
+    function actionButton(label: string, onClick: () => void) {
+      return <Button size="sm" label={label} isDisabled={Boolean(action)} onClick={onClick} />;
+    }
+
+    return (
+      <VStack key={nodeId} as="article" gap={2} padding={2} className="agent-row" data-wait-blocked={agent.waitingOn ? 'true' : undefined}>
+        <ItemHeader item={agent} panel={panel} />
+        {summary && <Text type="supporting" className="activity-summary-line">{summary}</Text>}
+        <HStack gap={1} wrap="wrap" vAlign="center" className="agent-actions">
+          {agent.canOpenSession && childSessionId && actionButton('Open', () => onSelectSession(childSessionId))}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Icon icon={previewOpen ? 'chevronDown' : 'chevronRight'} size="xsm" />}
+            label="Preview"
+            aria-label={`${previewOpen ? 'Collapse' : 'Expand'} transcript preview for ${agent.title}`}
+            aria-expanded={previewOpen}
+            onClick={() => previews.toggle(nodeId)}
+          />
+          {agent.hasTranscript && actionButton('Transcript', () => setTranscriptAgent(agent))}
+          {agent.details && agent.details.sections.length > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              label={detailsOpen ? 'Hide details' : 'Details'}
+              aria-expanded={detailsOpen}
+              onClick={() => details.toggle(nodeId)}
+            />
+          )}
+          {agent.canDetach && actionButton(
+            action === 'detach' ? 'Detaching…' : 'Detach',
+            () => void panel.run(nodeId, 'detach', onSelectSession),
+          )}
+          <StopButton item={agent} panel={panel} />
+        </HStack>
+
+        {previewOpen && shown && sessionId && (
+          <AgentTranscript sessionId={sessionId} agent={agent} />
+        )}
+
+        {detailsOpen && agent.details && (
+          <VStack gap={2} className="activity-list">
+            {agent.details.sections.map(section => (
+              <VStack key={section.title} gap={1} className="activity-list">
+                <Text type="label" weight="semibold">
+                  {section.title}
+                </Text>
+                {section.fields.map(field => {
+                  const timestamp = formatTimestampMs(field.timestampMs);
+                  const displayValue = timestamp && timestamp !== field.value
+                    ? `${field.value} (${timestamp})`
+                    : field.value;
+                  return (
+                    <section key={`${section.title}:${field.label}`} className="activity-detail-row">
+                      <Text type="supporting">
+                        {field.label}
+                      </Text>
+                      <Text type="supporting" className="activity-detail-value">
+                        {displayValue}
+                      </Text>
+                    </section>
+                  );
+                })}
+              </VStack>
+            ))}
+          </VStack>
+        )}
+
+        <OutputSection item={agent} panel={panel} />
+      </VStack>
+    );
+  }
+
   return (
     <section className="activity-tile agents-tile" aria-label="Agents">
       <header className="agents-toolbar">
@@ -459,7 +446,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
             />
             <Button size="sm" variant="ghost" label="Refresh" onClick={() => {
               refresh();
-              if (sessionId) for (const node of previews.ids) transcripts.refresh(transcriptKey(sessionId, node, true));
+              for (const node of previews.ids) transcripts.refresh(transcriptKey(sessionId, node, true));
             }} />
           </HStack>
         </HStack>}
@@ -473,11 +460,7 @@ function LiveAgentsContent(props: LiveAgentsProps) {
         </VStack>
       ) : (
         <ActivityList panel={panel} empty={`No ${presence} agents in this session.`}>
-          {visibleAgents.map(agent => (
-            <AgentCard key={agent.nodeId} agent={agent} panel={panel} sessionId={shown ? sessionId : null}
-              previews={previews} details={details}
-              onSelectSession={onSelectSession} openTranscript={setTranscriptAgent} />
-          ))}
+          {visibleAgents.map(renderAgent)}
         </ActivityList>
       )}
 

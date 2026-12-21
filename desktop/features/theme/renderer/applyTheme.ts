@@ -18,18 +18,17 @@ const colorTokens: Record<string, string[]> = {
   'warn.fill': ['warning-muted'], 'on.warn.fill': ['on-warning-muted'], danger: ['text-error', 'error', 'syntax-removed-marker'],
   'danger.fill': ['error-muted'], 'on.danger.fill': ['on-error-muted'],
   'diff.added': ['syntax-added'], 'diff.removed': ['syntax-removed'], scrim: ['overlay'], shadow: ['shadow'],
-  'syntax.comment': ['syntax-comment'], 'syntax.variable': ['syntax-variable'], 'syntax.string': ['syntax-string'],
-  'syntax.type': ['syntax-type'], 'syntax.function': ['syntax-function'], 'syntax.keyword': ['syntax-keyword'],
-  'syntax.support': ['syntax-attribute', 'syntax-property'], 'syntax.constant': ['syntax-constant'],
-  'syntax.number': ['syntax-number'],
+  'syntax.support': ['syntax-attribute', 'syntax-property'],
 };
+for (const name of ['comment', 'variable', 'string', 'type', 'function', 'keyword', 'constant', 'number']) {
+  colorTokens[`syntax.${name}`] = [`syntax-${name}`];
+}
 const colorRoles = ['cursor.ring', 'mention', 'chip.1', 'chip.2', 'chip.3', 'chip.4', 'chip.5',
   'effort.handle', 'shimmer.base', 'shimmer.mid', 'shimmer.peak', 'loader', 'done'];
 const radiusTokens = {
   chip: ['inner'], row: ['element'], card: ['container'], dot: ['full'], composer: ['page', 'chat'],
 };
 const spacingStops = [[0, ''], [1, 'xs'], [2, 's'], [3, 'm'], [4, 'l'], [6, 'xl']] as const;
-const spacingDefaults: Record<string, number> = {xs: 4, s: 8, m: 12, l: 16, xl: 24};
 const spacingSteps = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const textTargets = {
   title: ['heading-1', 'heading-2'], heading: ['heading-3', 'heading-4', 'heading-5', 'heading-6', 'large'],
@@ -119,11 +118,11 @@ function tokens(values: Values) {
   for (const name of layouts) put(`--omgui-layout-${cssKey(name)}`, length(values[`layout.${name}`], ...(layoutBounds[name] ?? [0, 16384] as const)));
   for (const name of ['height', 'prose', 'code', 'terminal']) putNumber(`line.${name}`, 0.8, 3);
   const scale = number(values['scale.space'], 0.5, 3) ?? 1;
-  const spacing = spacingStops.map(([, role]) => role ? number(values[`space.${role}`], 0, 4096) ?? spacingDefaults[role] * scale : 0);
-  if (spacing.some((n, i) => i && n !== spacingDefaults[spacingStops[i][1]])) {
+  const spacing = spacingStops.map(([step, role]) => role ? number(values[`space.${role}`], 0, 4096) ?? step * 4 * scale : 0);
+  if (spacing.some((n, i) => n !== spacingStops[i][0] * 4)) {
+    let right = 1;
     for (const step of spacingSteps) {
-      let right = spacingStops.findIndex(([stop]) => stop >= step);
-      if (right < 0) right = spacingStops.length - 1;
+      while (right < spacingStops.length - 1 && step > spacingStops[right][0]) right++;
       const left = right - 1;
       const ratio = (step - spacingStops[left][0]) / (spacingStops[right][0] - spacingStops[left][0]);
       const value = spacing[left] + (spacing[right] - spacing[left]) * ratio;

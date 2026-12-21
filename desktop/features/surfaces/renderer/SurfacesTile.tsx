@@ -13,7 +13,7 @@ import {TileTabs} from '../../../ui/TileTabs';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
-import type {SurfaceDocument, SurfaceEntry, SurfaceOffer, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
+import type {SurfaceDocument, SurfaceEntry, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
 import {
   activeSurface, browserNote, captureNote, followSurfaces, InputQueue, kindLabel, LAUNCHER, linkAt, modifiers,
   mouseButton, nextZoom, placement, tabLabel, toSurface, wheelDelta, ZOOM,
@@ -58,7 +58,7 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, onActive}
   useEffect(() => {
     if (!isVisible) return;
     let disposed = false;
-    let pendingRequest = request && request !== handled ? request : undefined;
+    let pendingRequest = selecting ? request : undefined;
     void followSurfaces(
       revision => backend.surfacesSnapshot(sessionId, revision, revision === null ? 0 : SURFACES_WAIT_MS),
       next => {
@@ -163,9 +163,17 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
     setPassword('');
     void run(`Connecting to ${target}`, () => api.surfacesConnect(sessionId, target, password));
   };
-  const openOffer = (offer: SurfaceOffer) => {
-    if (!busy) void run(`Opening ${offer.name}`, () => api.surfacesOpenAvailable(sessionId, offer.uri));
-  };
+  const offerList = () => offers.length > 0 && (
+    <List edge="flush" hasDividers>
+      {offers.map(offer => (
+        <ListItem key={offer.uri} label={offer.name} isDisabled={busy}
+          description={`${offer.server} · ${offer.width > 0 ? `${offer.width}×${offer.height}` : offer.mode}`}
+          onClick={() => {
+            if (!busy) void run(`Opening ${offer.name}`, () => api.surfacesOpenAvailable(sessionId, offer.uri));
+          }} />
+      ))}
+    </List>
+  );
 
   return (
     <VStack className="surfaces-body surfaces-launcher" gap={2} padding={2} minHeight={0} isScrollable>
@@ -218,28 +226,15 @@ function Launcher({api, sessionId, snapshot, pending, error, run}: {
             value={password} onChange={setPassword} onEnter={connect} autoComplete="off" containerClassName="surfaces-field" />
           <Button label="Connect" size="sm" variant="primary" isDisabled={!address.trim() || busy} onClick={connect} />
         </HStack>
-        <OfferList offers={offers} busy={busy} onOpen={openOffer} />
+        {offerList()}
       </VStack>}
 
       {source === 'mcp' && <VStack as="section" aria-label="From MCP servers" gap={2}>
         <Heading level={3}>From MCP servers</Heading>
-        <OfferList offers={offers} busy={busy} onOpen={openOffer} />
+        {offerList()}
         {!offers.length && <Text type="supporting">No MCP server declares a surface.</Text>}
       </VStack>}
     </VStack>
-  );
-}
-
-function OfferList({offers, busy, onOpen}: {offers: SurfaceOffer[]; busy: boolean; onOpen: (offer: SurfaceOffer) => void}) {
-  if (!offers.length) return null;
-  return (
-    <List edge="flush" hasDividers>
-      {offers.map(offer => (
-        <ListItem key={offer.uri} label={offer.name} isDisabled={busy}
-          description={`${offer.server} · ${offer.width > 0 ? `${offer.width}×${offer.height}` : offer.mode}`}
-          onClick={() => onOpen(offer)} />
-      ))}
-    </List>
   );
 }
 
@@ -338,28 +333,27 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
       if (!at) return;
       event.preventDefault();
       const {dx, dy} = wheelDelta(event, at.place.scale, element.clientHeight);
-      queue.push({kind: 'scroll', x: at.point.x, y: at.point.y, dx, dy, modifiers: modifiers(event)});
+      queue.push({kind: 'scroll', ...at.point, dx, dy, modifiers: modifiers(event)});
     };
     element.addEventListener('wheel', wheel, {passive: false});
     return () => element.removeEventListener('wheel', wheel);
   }, [queue, surfacePoint]);
 
   const onPointer = (event: React.PointerEvent<HTMLCanvasElement>, pressed: boolean | null) => {
-    const button = mouseButton(event.button);
+    const at = surfacePoint(event, pressed === null ? queue.dragging : !pressed);
+    if (!at) return;
     if (pressed === null) {
-      const at = surfacePoint(event, queue.dragging);
-      if (at) queue.push({kind: 'mouseMove', x: at.point.x, y: at.point.y});
+      queue.push({kind: 'mouseMove', ...at.point});
       return;
     }
+    const button = mouseButton(event.button);
     if (!button) return;
-    const at = surfacePoint(event, !pressed);
-    if (!at) return;
     event.preventDefault();
     if (pressed) {
       event.currentTarget.focus();
       event.currentTarget.setPointerCapture(event.pointerId);
     }
-    queue.push({kind: 'mouseButton', x: at.point.x, y: at.point.y, button, pressed, modifiers: modifiers(event)});
+    queue.push({kind: 'mouseButton', ...at.point, button, pressed, modifiers: modifiers(event)});
   };
 
   const onKey = (event: React.KeyboardEvent<HTMLCanvasElement>, pressed: boolean) => {

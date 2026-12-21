@@ -132,10 +132,9 @@ export class InputQueue {
     }
     if ('x' in input) this.point = input;
     if ('modifiers' in input) this.modifiers = input.modifiers;
-    const last = this.pending.at(-1);
-    if (input.kind === 'mouseMove' && last?.kind === 'mouseMove') this.pending[this.pending.length - 1] = input;
-    else if (input.kind === 'resize' && last?.kind === 'resize') this.pending[this.pending.length - 1] = input;
-    else this.pending.push(input);
+    if ((input.kind === 'mouseMove' || input.kind === 'resize') && this.pending.at(-1)?.kind === input.kind) {
+      this.pending[this.pending.length - 1] = input;
+    } else this.pending.push(input);
     if (!this.sending) void this.drain();
     return true;
   }
@@ -152,8 +151,8 @@ export class InputQueue {
       if (this.closed && !this.started.has(id)) continue;
       const modifiers = this.modifiers;
       this.pending.push(press.kind === 'key'
-        ? {kind: 'key', key: press.key, code: press.code, pressed: false, modifiers}
-        : {kind: 'mouseButton', x: this.point.x, y: this.point.y, button: press.button, pressed: false, modifiers});
+        ? {...press, pressed: false, modifiers}
+        : {...press, x: this.point.x, y: this.point.y, pressed: false, modifiers});
     }
     if (!this.sending && this.pending.length) void this.drain();
   }

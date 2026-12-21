@@ -14,11 +14,10 @@ export function useDomainResource<T>(load: DomainLoader<T> | null,
   const revision = useRef<string | null>(null);
   const setValue = useCallback((next: T) => {
     generation.current++;
-    if (stamp) {
-      revision.current = next && typeof next === 'object' && 'stamp' in next && typeof next.stamp === 'string' ? next.stamp : null;
-    } else {
-      revision.current = next && typeof next === 'object' && 'revision' in next && typeof next.revision === 'string' ? next.revision : null;
-    }
+    const token = next !== null && typeof next === 'object' && (
+      stamp ? 'stamp' in next && next.stamp : 'revision' in next && next.revision
+    );
+    revision.current = typeof token === 'string' ? token : null;
     setState({load, value: next});
   }, [load, stamp]);
   useEffect(() => {

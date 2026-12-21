@@ -19,7 +19,7 @@ const store = createThemeStore({
   themeEdit: edit => client().themeEdit(edit),
 }, () => systemScheme().matches);
 const roots = new Set<HTMLElement>();
-let stopUpdates: () => void;
+let updates: AbortController;
 let painted: ThemeSnapshot | null = null;
 store.subscribe(() => {
   const {snapshot} = store.getSnapshot();
@@ -27,13 +27,9 @@ store.subscribe(() => {
   painted = snapshot;
   for (const root of roots) applyTheme(snapshot, root);
 });
-function wake() { void store.refresh(true); }
 function workspaceChanged() {
   fullRead = true;
-  wake();
-}
-function onVisibilityChange() {
-  if (!document.hidden) wake();
+  refreshTheme();
 }
 
 export function watchThemeUpdates(events: EventTarget, desktop: boolean, onWorkspace: () => void, poll: () => void) {
@@ -71,10 +67,6 @@ function trackScrolling(root: HTMLElement) {
     setHovered(onBar ? element : undefined);
   }
 
-  function pointerOut(event: PointerEvent) {
-    if (event.target === hovered) setHovered();
-  }
-
   function reveal(event: Event) {
     const element = event.target as Element;
     if (!element?.classList) return;
@@ -85,13 +77,15 @@ function trackScrolling(root: HTMLElement) {
       if (element !== hovered) element.removeAttribute('data-omgui-scrolling');
     }, 450));
   }
-  root.addEventListener('pointermove', pointerMove, {capture: true, passive: true});
-  root.addEventListener('pointerout', pointerOut, true);
-  root.addEventListener('scroll', reveal, {capture: true, passive: true});
+  const listeners = new AbortController();
+  const options = {capture: true, passive: true, signal: listeners.signal};
+  root.addEventListener('pointermove', pointerMove, options);
+  root.addEventListener('pointerout', event => {
+    if (event.target === hovered) setHovered();
+  }, options);
+  root.addEventListener('scroll', reveal, options);
   return () => {
-    root.removeEventListener('pointermove', pointerMove, true);
-    root.removeEventListener('pointerout', pointerOut, true);
-    root.removeEventListener('scroll', reveal, true);
+    listeners.abort();
     setHovered();
     for (const [element, timer] of timers) {
       clearTimeout(timer);
@@ -105,26 +99,26 @@ export function attachTheme(root: HTMLElement) {
   roots.add(root);
   if (painted) applyTheme(painted, root);
   if (roots.size === 1) {
-    wake();
-    stopUpdates = watchThemeUpdates(window, client().host === 'desktop', workspaceChanged, () => {
+    refreshTheme();
+    const stop = watchThemeUpdates(window, client().host === 'desktop', workspaceChanged, () => {
       for (const root of roots) {
         if (!root.ownerDocument.hidden) { void store.refresh(); break; }
       }
     });
-    systemScheme().addEventListener('change', wake);
-    window.addEventListener('focus', wake);
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    updates = new AbortController();
+    const {signal} = updates;
+    systemScheme().addEventListener('change', refreshTheme, {signal});
+    window.addEventListener('focus', refreshTheme, {signal});
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refreshTheme();
+    }, {signal});
+    signal.addEventListener('abort', stop, {once: true});
   }
   return () => {
     stopScrolling();
     roots.delete(root);
     applyTheme(null, root);
-    if (!roots.size) {
-      stopUpdates();
-      systemScheme().removeEventListener('change', wake);
-      window.removeEventListener('focus', wake);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    }
+    if (!roots.size) updates.abort();
   };
 }
 

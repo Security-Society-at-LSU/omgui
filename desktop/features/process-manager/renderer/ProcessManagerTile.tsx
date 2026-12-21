@@ -40,7 +40,12 @@ function toneClass(tone: WorkloadTone) {
   return `process-manager-tone-${tone === 'normal' ? 'ok' : tone}`;
 }
 
-type GroupAction = 'interrupt' | 'pause' | 'resume' | 'requestStop';
+const commands = {
+  interrupt: 'processManagerInterrupt',
+  pause: 'processManagerPause',
+  resume: 'processManagerResume',
+} as const;
+type GroupAction = keyof typeof commands | 'requestStop';
 type Control = {groupId: string; action: GroupAction} | WorkloadStopTicket;
 
 const sortOptions: {value: ProcessSortKey; label: string}[] = [
@@ -262,13 +267,9 @@ export function ProcessManagerTile({isVisible, isDetached, api: backend = client
         const ticket = await backend.processManagerRequestStop(groupId);
         if (mounted.current) setStopConfirm(ticket);
         return;
-      } else if (control.action === 'interrupt') {
-        await backend.processManagerInterrupt(groupId);
-      } else if (control.action === 'resume') {
-        await backend.processManagerResume(groupId);
-      } else if (control.action === 'pause') {
-        await backend.processManagerPause(groupId);
-      } else throw new Error(`Unknown process action: ${control.action satisfies never}`);
+      } else {
+        await backend[commands[control.action]](groupId);
+      }
       await refresh(true);
     } catch (error) {
       if (!mounted.current) return;

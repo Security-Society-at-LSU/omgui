@@ -73,12 +73,12 @@ function OpenedDialog({host, ...props}: PlacementProps) {
   const [local] = useState(preference.local ?? false);
   const mount = host === undefined ? tileDialogHost(inherited) : host;
   if (!mount) return <WorkspaceDialog {...props} />;
-  if (!local) return createPortal(<TileDialogHost.Provider value={null}>
-    <WorkspaceDialog {...props} />
-  </TileDialogHost.Provider>, mount.ownerDocument.body);
-  return createPortal(<TileDialogHost.Provider value={mount}>
-    <LocalDialog {...props} />
-  </TileDialogHost.Provider>, mount);
+  return createPortal(
+    <TileDialogHost.Provider value={local ? mount : null}>
+      {local ? <LocalDialog {...props} /> : <WorkspaceDialog {...props} />}
+    </TileDialogHost.Provider>,
+    local ? mount : mount.ownerDocument.body,
+  );
 }
 
 function LocalDialog({children, ref, width = '25rem', maxHeight, padding = 4, purpose = 'info',

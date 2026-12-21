@@ -7,7 +7,7 @@ import {VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ManagedRules, Workflow, WorkflowChange} from '../shared/api';
 import {splitSelectors} from '../../preferences/shared/api';
-import {Feedback, ModelSelectors, ResourceStatus, submit, textFields, useEditor} from './domainScreenControls';
+import {action, ghostAction, Feedback, ModelSelectors, resourceStatus, submit, textFields, useEditor} from './domainScreenControls';
 import {useSlots} from './slots';
 
 const loadWorkflows = (_isCurrent: () => boolean, revision: string | null) => client().workflowDefinitions(revision);
@@ -46,16 +46,16 @@ function ManagedFields({rules, loadAgents, update}: {
 }) {
   const field = textFields(rules, update);
   const routing = useRef<HTMLFieldSetElement>(null);
-  const {value: agents, error, reload} = useDomainResource(loadAgents, routing);
+  const agents = useDomainResource(loadAgents, routing);
   const rows = useMemo(() => {
     const access = new Map<string, Access>();
-    if (agents) for (const name of agents.keys()) access.set(name, '');
+    if (agents.value) for (const name of agents.value.keys()) access.set(name, '');
     for (const name of rules.allowed) access.set(name, 'allow');
     for (const name of rules.disallowed) if (access.get(name) !== 'allow') access.set(name, 'disallow');
     const notes = new Map<string, string>();
     for (const {agent, note} of rules.routing) if (!notes.has(agent)) notes.set(agent, note);
     return Array.from(access, ([agent, value]) => ({agent, access: value, note: notes.get(agent) ?? ''}));
-  }, [agents, rules.allowed, rules.disallowed, rules.routing]);
+  }, [agents.value, rules.allowed, rules.disallowed, rules.routing]);
   function setAccess(agent: string, access: string) {
     if (access !== 'allow' && access !== 'disallow' && access !== '') return;
     const allowed = rules.allowed.filter(name => name !== agent);
@@ -70,7 +70,7 @@ function ManagedFields({rules, loadAgents, update}: {
     update({...rules, steps});
   }
   return <>
-    <ResourceStatus error={error} reload={reload} loading={!agents} />
+    {resourceStatus(agents)}
     <label>Name<input required {...field('name')} /></label>
     <label>Description<input {...field('description')} /></label>
     <fieldset ref={routing}>
@@ -78,7 +78,7 @@ function ManagedFields({rules, loadAgents, update}: {
       {!rows.length && <Text type="supporting">No agent definitions to route to.</Text>}
       <VStack gap={2}>{rows.map(({agent, access, note}) =>
         <VStack gap={1} key={agent}>
-          <label>{agent}{!agents?.get(agent) && ' (disabled or unavailable)'}
+          <label>{agent}{!agents.value?.get(agent) && ' (disabled or unavailable)'}
             <select value={access} onChange={event => setAccess(agent, event.currentTarget.value)}>
               <option value="">Not set</option><option value="allow">Allow</option><option value="disallow">Disallow</option>
             </select></label>
@@ -96,12 +96,12 @@ function ManagedFields({rules, loadAgents, update}: {
       <VStack gap={2}>{rules.steps.map((step, index) => <VStack key={index} gap={1}>
         <label>Step {index + 1}<input value={step} onChange={event => update({...rules, steps: rules.steps.map((value, at) => at === index ? event.currentTarget.value : value)})} /></label>
         <VStack className="preferences-actions" gap={2}>
-          <Button label={`Move step ${index + 1} up`} size="sm" variant="ghost" isDisabled={index === 0} onClick={() => moveStep(index, index - 1)} />
-          <Button label={`Move step ${index + 1} down`} size="sm" variant="ghost" isDisabled={index + 1 === rules.steps.length} onClick={() => moveStep(index, index + 1)} />
-          <Button label={`Remove step ${index + 1}`} size="sm" variant="ghost" onClick={() => update({...rules, steps: rules.steps.filter((_, at) => at !== index)})} />
+          {ghostAction(`Move step ${index + 1} up`, () => moveStep(index, index - 1), index === 0)}
+          {ghostAction(`Move step ${index + 1} down`, () => moveStep(index, index + 1), index + 1 === rules.steps.length)}
+          {ghostAction(`Remove step ${index + 1}`, () => update({...rules, steps: rules.steps.filter((_, at) => at !== index)}))}
         </VStack>
       </VStack>)}</VStack>
-      <Button label="Add step" size="sm" onClick={() => update({...rules, steps: [...rules.steps, '']})} />
+      {action('Add step', () => update({...rules, steps: [...rules.steps, '']}))}
     </fieldset>
     <fieldset>
       <legend>Rule blocks</legend>
@@ -111,10 +111,10 @@ function ManagedFields({rules, loadAgents, update}: {
         return <VStack key={index} gap={1}>
           <label>Block {index + 1} heading<input {...blockField('heading')} /></label>
           <label>Block {index + 1} Markdown<textarea {...blockField('text')} /></label>
-          <Button label={`Remove block ${index + 1}`} size="sm" variant="ghost" onClick={() => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)})} />
+          {ghostAction(`Remove block ${index + 1}`, () => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)}))}
         </VStack>;
       })}</VStack>
-      <Button label="Add block" size="sm" onClick={() => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]})} />
+      {action('Add block', () => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]}))}
     </fieldset>
     <label>Notes<textarea {...field('notes')} /></label>
   </>;
@@ -172,25 +172,25 @@ export function WorkflowsScreen({session, harness, project = null}: {
     <Text type="supporting">Global OMP roles and RULES.md. {harness === 'omp'
       ? session ? 'Use role changes the current OMP chat.' : 'Use role sets the role for your next OMP chat.'
       : 'Select an OMP chat to use a role.'}</Text>
-    <ResourceStatus loading={!data} error={definitions.error} reload={definitions.reload} />
+    {resourceStatus(definitions)}
     {data && <>
       <VStack className="preferences-actions" gap={2}>
-        <Button label="New workflow" size="sm" isDisabled={busy} onClick={() => choose()} />
-        <Button label="Refresh workflows" variant="ghost" size="sm" isDisabled={busy} onClick={definitions.reload} />
+        {action('New workflow', () => choose(), busy)}
+        {ghostAction('Refresh workflows', definitions.reload, busy)}
       </VStack>
       <ul className="preferences-list" aria-label="Workflows">{data.workflows.map(workflow => <li key={workflow.role}>
         <VStack gap={0}><Text as="p">{workflow.role}{workflow.rules.kind === 'managed' && ` · ${workflow.rules.name}`}</Text>
           <Text type="supporting">{workflow.models.join(', ') || 'No model selectors'}</Text></VStack>
         <VStack className="preferences-actions" gap={2}>
           <Button label={`Edit ${workflow.role}`} size="sm" aria-pressed={previousRole === workflow.role} isDisabled={busy} onClick={() => choose(workflow)} />
-          {workflow.rules.kind !== 'none' && <Button label={`Copy ${workflow.role}`} size="sm" variant="ghost" isDisabled={busy} onClick={() => choose(workflow, true)} />}
-          {harness === 'omp' && <Button label={`Use role ${workflow.role}`} size="sm" variant="ghost" isDisabled={apply.busy} onClick={() => void applyRole(workflow.role)} />}
+          {workflow.rules.kind !== 'none' && ghostAction(`Copy ${workflow.role}`, () => choose(workflow, true), busy)}
+          {harness === 'omp' && ghostAction(`Use role ${workflow.role}`, () => void applyRole(workflow.role), apply.busy)}
         </VStack>
       </li>)}</ul>
       <Feedback {...apply.feedback} />
       <Heading level={3}>{previousRole ? `Edit ${previousRole}` : 'New workflow'}</Heading>
       <Feedback error={feedback.error ?? (conflict ? 'Workflow files changed on disk. Reload the saved workflow before saving.' : undefined)} notice={feedback.notice} />
-      {conflict && <Button label="Reload saved workflow" size="sm" onClick={() => choose(data.workflows.find(row => row.role === previousRole))} />}
+      {conflict && action('Reload saved workflow', () => choose(data.workflows.find(row => row.role === previousRole)))}
       <form className="preferences-fields" onSubmit={submit(() =>
         save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(draft.models)}}))}>
         <fieldset disabled={busy} className="preferences-fields">
@@ -206,8 +206,7 @@ export function WorkflowsScreen({session, harness, project = null}: {
         </fieldset>
         <VStack className="preferences-actions" gap={2}>
           <Button label="Save workflow" type="submit" isDisabled={busy || conflict || previousRole === 'default'} />
-          {previousRole && previousRole !== 'default' && <Button label="Delete workflow…" size="sm" isDisabled={busy || conflict}
-            onClick={() => void save({kind: 'delete', role: previousRole})} />}
+          {previousRole && previousRole !== 'default' && action('Delete workflow…', () => void save({kind: 'delete', role: previousRole}), busy || conflict)}
         </VStack>
       </form>
     </>}

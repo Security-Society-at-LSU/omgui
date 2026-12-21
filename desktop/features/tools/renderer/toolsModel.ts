@@ -32,10 +32,10 @@ export function hit(query: string, ...texts: (string | null | undefined)[]): boo
 }
 
 export function shownGroups(groups: ToolGroup[], query: string): ToolGroup[] {
-  const filtering = Boolean(query.trim());
+  if (!query.trim()) return groups;
   return groups
     .map(group => ({...group, tools: group.tools.filter(tool => hit(query, tool.name, tool.description))}))
-    .filter(group => !filtering || group.tools.length > 0);
+    .filter(group => group.tools.length > 0);
 }
 
 export function shownServers(servers: ServerRow[], query: string): {server: ServerRow; tools: ToolRow[]}[] {
@@ -180,12 +180,8 @@ export function pluginFacts(row: PluginRow): string {
   return metadata.join(' · ');
 }
 
-function scoped(harness: PluginHarness): boolean {
-  return harness !== 'codex' && harness !== 'antigravity';
-}
-
 export function actionFor(harness: PluginHarness, row: PluginRow, kind: PluginActionKind): PluginAction {
-  const scope = !scoped(harness) ? 'user' : kind === 'install' ? null : row.scope;
+  const scope = harness === 'codex' || harness === 'antigravity' ? 'user' : kind === 'install' ? null : row.scope;
   return {harness, kind, target: row.id, scope};
 }
 

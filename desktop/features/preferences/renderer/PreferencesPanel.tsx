@@ -4,7 +4,7 @@ import {client} from './client';
 import {fitsUtf8} from '../../../app/shared/validation';
 import {useSlots} from './slots';
 import {useDomainResource} from '../../../ui/useDomainResource';
-import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject} from 'react';
+import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {ActionDialog, PopupSettings} from '../../../ui/TileDialog';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -149,23 +149,35 @@ function ChatRulesSummary({harness, project, remote}: ChatRulesContext) {
   </VStack>;
 }
 
-function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
-  document: PreferencesDocument; documentKey: DocumentKey; path: string; project: string | null;
-  onSaved: (document: PreferencesDocument) => void; onBack: () => void;
+function OpenDocument({selection, project, onChanged, onBack}: {
+  selection: DocumentRow; project: string | null; onChanged: () => void; onBack: () => void;
 }) {
-  const original = document.text.replace(/\r\n?/g, '\n');
+  const {key, path} = selection;
+  const fetch = useCallback(() => client().preferencesReadDocument(project, key), [project, key]);
+  const {value: document, setValue, error, reload} = useDomainResource(fetch);
   const [draft, setDraft] = useState<PreferencesDocument>();
-  const {text, revision} = draft ?? {text: original, revision: document.revision};
   const {busy, feedback, run} = useFormAction();
   const dirty = draft !== undefined;
   useDraftGuard(dirty);
+  const editable = key.kind === 'rules' || key.kind === 'instructions';
+  const original = useMemo(() => editable && document ? document.text.replace(/\r\n?/g, '\n') : '', [editable, document]);
+  if (!document || !editable) return <>
+    {!document ? <LoadState error={error} reload={reload} /> : <>
+      <Text type="supporting" className="preferences-path">{path}</Text>
+      {document.revision === null ? <p>This document no longer exists.</p> : <pre className="preferences-code">{document.text}</pre>}
+    </>}
+    <Button size="sm" label="Back to documents" onClick={onBack} />
+  </>;
+
+  const {text, revision} = draft ?? {text: original, revision: document.revision};
   const tooLarge = !fitsUtf8(text, MAX_RULE_BYTES);
   const canSave = !busy && !tooLarge && dirty && (revision !== null || !!text.trim());
 
   const edit = (next: string | null) => run(async () => {
-    const saved = await client().preferencesEditRule(project, {key: documentKey, revision, text: next});
+    const saved = await client().preferencesEditRule(project, {key, revision, text: next});
     if (!saved) return;
-    onSaved(saved);
+    setValue(saved);
+    onChanged();
     setDraft(undefined);
     return next === null ? 'Rule deleted.' : 'Rule saved.';
   });
@@ -175,7 +187,7 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
     {dirty && <Button variant="ghost" label="Discard changes" isDisabled={busy} onClick={() => setDraft(undefined)} />}
     <Button variant="ghost" label="Back to rules" isDisabled={busy || dirty} onClick={onBack} />
   </>}>
-    <Text type="supporting" className="preferences-path">{scopeName[documentKey.scope]} · {path}</Text>
+    <Text type="supporting" className="preferences-path">{scopeName[key.scope]} · {path}</Text>
     <label>Rule Markdown
       <textarea autoFocus spellCheck={false} className="preferences-code" value={text} disabled={busy}
         onChange={event => {
@@ -185,26 +197,6 @@ function RuleEditor({document, documentKey, path, project, onSaved, onBack}: {
     </label>
     <Notice error={tooLarge ? 'Rule text must be at most 256 KiB.' : feedback.error} notice={feedback.notice} />
   </PreferenceForm>;
-}
-
-function OpenDocument({selection, project, onChanged, onBack}: {
-  selection: DocumentRow; project: string | null; onChanged: () => void; onBack: () => void;
-}) {
-  const {key, path} = selection;
-  const fetch = useCallback(() => client().preferencesReadDocument(project, key), [project, key]);
-  const {value, setValue, error, reload} = useDomainResource(fetch);
-  const editable = key.kind === 'rules' || key.kind === 'instructions';
-  return <>
-    <Heading level={3}>{key.name}</Heading>
-    {!value ? <><LoadState error={error} reload={reload} /><Button size="sm" label="Back to documents" onClick={onBack} /></>
-      : editable ? <RuleEditor document={value} documentKey={key} path={path} project={project} onBack={onBack}
-          onSaved={saved => {setValue(saved); onChanged();}} />
-      : <>
-        <Text type="supporting" className="preferences-path">{path}</Text>
-        {value.revision === null ? <p>This document no longer exists.</p> : <pre className="preferences-code">{value.text}</pre>}
-        <Button size="sm" label="Back to documents" onClick={onBack} />
-      </>}
-  </>;
 }
 
 function NewRule({project, onSelect, onBack}: {
@@ -248,8 +240,10 @@ function DocumentConfigs({tab, chatRules}: {tab: DocumentTab; chatRules?: ChatRu
       ? 'Choose a folder to edit shared instructions. Each harness decides which files to read.'
       : 'Use the desktop app to choose a local project folder.'}</Text>}
     {selection === 'new' ? <NewRule project={project} onSelect={setSelection} onBack={back} />
-      : selection ? <OpenDocument selection={selection} project={project?.token ?? null} onChanged={reload} onBack={back} />
-      : null}
+      : selection && <>
+        <Heading level={3}>{selection.key.name}</Heading>
+        <OpenDocument selection={selection} project={project?.token ?? null} onChanged={reload} onBack={back} />
+      </>}
     {!selection && <>
       <Actions>
         {project && !sharedOnly && <Button variant="ghost" size="sm" label="Show global files only" isDisabled={picking}

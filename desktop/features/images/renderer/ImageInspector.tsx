@@ -89,27 +89,24 @@ function Pixels({alt, request, retry, setUnavailable}: {
   alt: string; request: ImageRequest; retry: () => void; setUnavailable: (failed: boolean) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [status, setStatus] = useState('Loading image…');
+  const [description, setDescription] = useState<string | null>();
   useEffect(() => {
     let active = true;
-    void drawImage(canvas.current!, () => request, () => active).then(description => {
-      if (!active || !description) return;
-      setUnavailable(false);
-      setStatus(description);
-    }, () => {
-      if (active) {
-        setStatus(`Image unavailable: ${alt}`);
-        setUnavailable(true);
-      }
+    void drawImage(canvas.current!, () => request, () => active).catch(() => null).then(result => {
+      if (!active) return;
+      setDescription(result);
+      setUnavailable(result === null);
     });
     return () => { active = false; };
   }, [alt, request, setUnavailable]);
   return <VStack gap={2} hAlign="center">
     <canvas ref={canvas} width={0} height={0} role="img" aria-label={alt}
       style={{maxWidth: '100%', maxHeight: '60dvh', objectFit: 'contain'}} />
-    <Text type="supporting" role="status">{status}</Text>
-    {status.startsWith('Image unavailable:') && <Button label={`Retry ${alt}`} size="sm"
-      onClick={() => { setStatus('Loading image…'); retry(); }} />}
+    <Text type="supporting" role="status">
+      {description === null ? `Image unavailable: ${alt}` : description ?? 'Loading image…'}
+    </Text>
+    {description === null && <Button label={`Retry ${alt}`} size="sm"
+      onClick={() => { setDescription(undefined); retry(); }} />}
   </VStack>;
 }
 

@@ -4,28 +4,17 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type SVGProps,
 } from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {Icon} from '@astryxdesign/core/Icon';
 import {Text} from '@astryxdesign/core/Text';
-import {Globe, Image, LayoutPanelLeft, Monitor} from 'lucide-react';
+import {FileText, Globe, Image, LayoutPanelLeft, Monitor} from 'lucide-react';
 import type {SurfacePreview} from '../shared/api';
 import {drawPicture} from './drawPicture';
 
-function DocumentKindIcon(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
-      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
-      <path d="M10 9H8 M16 13H8 M16 17H8" />
-    </svg>
-  );
-}
-
 const KIND_ICONS = {
   image: Image,
-  document: DocumentKindIcon,
+  document: FileText,
   browser: Globe,
   desktop: Monitor,
   surface: LayoutPanelLeft,

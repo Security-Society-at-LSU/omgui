@@ -9,7 +9,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import type {AgentChange, AgentDraft, AgentRef} from '../shared/api';
 import {splitSelectors, type PreferencesProject} from '../../preferences/shared/api';
 import {FolderIcon} from 'lucide-react';
-import {defaultSelect, Feedback, ModelSelectors, ResourceStatus, submit, useEditor} from './domainScreenControls';
+import {defaultSelect, action, ghostAction, Feedback, ModelSelectors, resourceStatus, submit, useEditor} from './domainScreenControls';
 
 const blank: AgentDraft = {name: '', description: '', model: [], thinking: '', tools: [], spawns: [], body: ''};
 const reference = ({id, revision}: AgentRef): AgentRef => ({id, revision});
@@ -55,15 +55,13 @@ export function AgentDefinitionsScreen({session, sessionProject}: {session: stri
         variant="ghost" size="sm" isDisabled={disabled} onClick={() => void chooseProject()}>
         {folder || 'Choose project…'}
       </Button> : folder && <Text type="supporting">{folder}</Text>}
-      {(project || session && scope === 'session') && <Button label="Show user agents only" size="sm" variant="ghost" isDisabled={disabled}
-        onClick={() => setScope('user')}>User only</Button>}
-      {session && scope !== 'session' && <Button label="Use current session project" size="sm" variant="ghost" isDisabled={disabled}
-        onClick={() => setScope('session')}>Follow chat</Button>}
+      {(project || session && scope === 'session') && ghostAction('Show user agents only', () => setScope('user'), disabled, 'User only')}
+      {session && scope !== 'session' && ghostAction('Use current session project', () => setScope('session'), disabled, 'Follow chat')}
     </HStack>
     {draftTarget && <Text as="p" type="supporting" role="status">{changedChat
       ? 'This draft belongs to the previous selection.'
       : 'Save or discard edits to switch agents or folders.'}</Text>}
-    {changedChat && <Button label="Discard draft and follow chat" size="sm" isDisabled={picker.busy} onClick={() => dirtyChanged(false)} />}
+    {changedChat && action('Discard draft and follow chat', () => dirtyChanged(false), picker.busy)}
     <Feedback {...picker.feedback} />
     <Definitions key={project ? `folder:${project.token}` : listingSession ? `session:${listingSession}` : 'user'}
       actions={actions} session={listingSession} projectToken={project?.token ?? null} onDirtyChange={dirtyChanged} />
@@ -112,10 +110,7 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
       ? change.enabled ? 'Agent enabled.' : 'Agent disabled.' : 'Agent definition saved.';
   });
   return <>
-    <ResourceStatus error={listing.error ?? choices.error} loading={!listing.value || !choices.value} reload={() => {
-      if (listing.error) listing.reload();
-      if (choices.error) choices.reload();
-    }} />
+    {resourceStatus(listing, choices)}
     {listing.value && <VStack gap={2}>
       <HStack className="preferences-fields models-agent-picker" gap={2} wrap="wrap" vAlign="end">
         <label>Agent definition<select aria-label="Agent definition" disabled={busy || dirty} value={base?.id ?? ''}
@@ -126,11 +121,9 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
             {agent.name} · {agent.scope === 'user' ? 'User' : 'Project'}{agent.enabled ? '' : ' · Disabled'}
           </option>)}
         </select></label>
-        {current && !dirty && <Button label="New agent" size="sm" isDisabled={busy}
-          onClick={() => void choose()} />}
-        {current && !conflict && !dirty && <Button label="Duplicate agent" size="sm" isDisabled={busy}
-          onClick={() => void choose(current, true)}>Duplicate</Button>}
-        {!listing.error && <Button label="Refresh agent list" size="sm" variant="ghost" isDisabled={busy} onClick={listing.reload}>Reload</Button>}
+        {current && !dirty && action('New agent', () => void choose(), busy)}
+        {current && !conflict && !dirty && action('Duplicate agent', () => void choose(current, true), busy, 'Duplicate')}
+        {!listing.error && ghostAction('Refresh agent list', listing.reload, busy, 'Reload')}
       </HStack>
       {listing.value.problems.length > 0 && <details><summary>Unreadable agent definitions ({listing.value.problems.length})</summary>
         <ul>{listing.value.problems.map(problem => <li key={problem}>{problem}</li>)}</ul>
@@ -140,7 +133,7 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
         Replacing this agent also removes the original {current.scope === 'project' ? 'project' : 'global'} definition.
       </Text>}
       <Feedback error={feedback.error ?? (conflict ? 'This definition changed on disk. Reload it before saving.' : undefined)} notice={feedback.notice} />
-      {conflict && <Button label="Reload definition" size="sm" isDisabled={busy} onClick={() => void choose(selected, !!template)} />}
+      {conflict && action('Reload definition', () => void choose(selected, !!template), busy)}
       <form className="preferences-fields" onSubmit={submit(() => {
         if (conflict || !choices.value) return;
         void save({kind: 'save', base, template, replace: clash ? reference(clash) : null,
@@ -160,13 +153,11 @@ function Definitions({actions, session, projectToken, onDirtyChange}: {
         </fieldset>
         <HStack className="models-actions" gap={2} width="100%" wrap="wrap" vAlign="center" hAlign="end">
           {current && !conflict && !dirty && <>
-            <Button label="Delete agent…" size="sm" variant="ghost" isDisabled={busy} onClick={() => void save({kind: 'delete', base: reference(current)})} />
-            <Button label={current.enabled ? 'Disable agent' : 'Enable agent'} size="sm" isDisabled={busy}
-              onClick={() => void save({kind: 'enabled', base: reference(current), enabled: !current.enabled})} />
+            {ghostAction('Delete agent…', () => void save({kind: 'delete', base: reference(current)}), busy)}
+            {action(current.enabled ? 'Disable agent' : 'Enable agent', () => void save({kind: 'enabled', base: reference(current), enabled: !current.enabled}), busy)}
           </>}
           <HStack gap={2} vAlign="center" wrap="wrap">
-            {dirty && <Button label="Discard agent edits" size="sm" variant="ghost" isDisabled={busy}
-              onClick={() => void choose(current ?? undefined)}>Discard</Button>}
+            {dirty && ghostAction('Discard agent edits', () => void choose(current ?? undefined), busy, 'Discard')}
             <Button label={clash ? 'Replace agent…' : 'Save agent'} variant="primary" type="submit" isDisabled={busy || conflict || !choices.value} />
           </HStack>
         </HStack>
