@@ -67,7 +67,7 @@ fn saved_review(prompt: &str) -> (tempfile::TempDir, RunStore, Run) {
 }
 
 fn round_trip(run: &Run) -> Run {
-    Run::from_parts(&run.to_state(), run.loaded.clone()).unwrap()
+    Run { loaded: run.loaded.clone(), ..serde_json::from_str(&run.to_state()).unwrap() }
 }
 
 fn omit(value: &mut serde_json::Value, fields: &[&str]) {
@@ -82,7 +82,7 @@ fn run_state_excludes_the_graph_and_round_trips() {
     let state = run.to_state();
     assert!(!state.contains("\"loaded\""));
     assert!(!state.contains("unlaunched prompt"));
-    assert_eq!(Run::from_parts(&state, run.loaded.clone()).unwrap(), run);
+    assert_eq!(round_trip(&run), run);
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
     assert!(!other.save("lead", &run).unwrap());
     assert!(!changes.has_changed().unwrap());
     assert_eq!(store.revision("lead"), 1);
-    let old_graph = other.read_graph("lead", "run", 0).unwrap();
+    let old_graph = std::fs::read_to_string(&old_graph_path).unwrap();
     assert!(old_graph.contains("old prompt"));
 
     run.start();
@@ -119,17 +119,15 @@ fn run_store_keeps_graph_revisions_separate_from_state_and_layout() {
     run.edit(|top| top.nodes[0] = agent("review", "new prompt", &["ok"]));
     assert!(store.save("lead", &run).unwrap());
     assert_eq!(std::fs::read_to_string(old_graph_path).unwrap(), old_graph);
-    let state = other.read_state("lead", "run").unwrap().unwrap();
-    let graph = other.read_graph("lead", "run", run.graph_revision).unwrap();
-    assert!(graph.contains("new prompt"));
-    assert!(run_dir.join("graph-1.json").is_file());
+    let state = std::fs::read_to_string(run_dir.join("state.json")).unwrap();
+    assert!(std::fs::read_to_string(run_dir.join("graph-1.json")).unwrap().contains("new prompt"));
     assert_eq!(other.load("lead", "run").unwrap(), run);
     assert_eq!(other.revision("lead"), 3);
 
     let layout = r#"{"review":[42,1]}"#;
     store.save_layout("lead", "run", layout).unwrap();
     assert_eq!(other.layout("lead", "run").unwrap().as_deref(), Some(layout));
-    assert_eq!(other.read_state("lead", "run").unwrap().unwrap(), state);
+    assert_eq!(std::fs::read_to_string(run_dir.join("state.json")).unwrap(), state);
     drop((store, other, changes));
     let reopened = RunStore::open(dir.path()).unwrap();
     assert_eq!(reopened.revision("lead"), 4);
@@ -215,12 +213,12 @@ fn run_store_rejects_invalid_path_components() {
     let (_dir, store) = run_store();
     let too_long = "a".repeat(129);
     for invalid in ["", ".", "..", "../outside", r"root\run", "é", too_long.as_str()] {
-        assert_eq!(store.read_state(invalid, "run").unwrap_err().code, Errc::InvalidArgument);
-        assert_eq!(store.read_graph("lead", invalid, 0).unwrap_err().code, Errc::InvalidArgument);
+        assert_eq!(store.load(invalid, "run").unwrap_err().code, Errc::InvalidArgument);
+        assert_eq!(store.load("lead", invalid).unwrap_err().code, Errc::InvalidArgument);
         assert_eq!(store.save_layout("lead", invalid, "{}").unwrap_err().code, Errc::InvalidArgument);
         assert!(!store.exists("lead", invalid));
     }
-    assert_eq!(store.read_state("lead", "missing").unwrap(), None);
+    assert!(!store.exists("lead", "missing"));
 }
 
 fn starts(actions: &[Action]) -> impl Iterator<Item = &Start> {

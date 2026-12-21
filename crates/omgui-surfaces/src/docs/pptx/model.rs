@@ -548,4 +548,3 @@ pub enum MotionSegment {
     Cubic((f32, f32), (f32, f32), (f32, f32)),
     Close,
 }
-

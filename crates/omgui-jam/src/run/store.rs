@@ -127,15 +127,6 @@ impl RunStore {
         Ok(Some(summary))
     }
 
-    pub fn read_state(&self, root: &str, run_id: &str) -> Result<Option<String>> {
-        optional_text(&self.run_dir(root, run_id)?.join("state.json"))
-    }
-
-    pub fn read_graph(&self, root: &str, run_id: &str, revision: u32) -> Result<String> {
-        let path = graph_path(&self.run_dir(root, run_id)?, revision);
-        fs::read_to_string(&path).with_context(|| path.display())
-    }
-
     pub fn layout(&self, root: &str, run_id: &str) -> Result<Option<String>> {
         optional_text(&self.run_dir(root, run_id)?.join("layout.json"))
     }

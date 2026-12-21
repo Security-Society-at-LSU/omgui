@@ -595,12 +595,6 @@ impl Run {
         serde_json::to_string(self).expect("run consists of JSON-serializable values")
     }
 
-    pub fn from_parts(state: &str, loaded: Loaded) -> Result<Self, String> {
-        let mut run: Self = serde_json::from_str(state).map_err(|err| err.to_string())?;
-        run.loaded = loaded;
-        Ok(run)
-    }
-
     pub fn from_legacy_record(record: &str) -> Result<Self, String> {
         let mut state: serde_json::Value = serde_json::from_str(record).map_err(|err| err.to_string())?;
         let loaded = state.as_object_mut().and_then(|fields| fields.remove("loaded"))
