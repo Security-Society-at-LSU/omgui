@@ -27,8 +27,8 @@ pub fn peer_host() -> omgui_node_peers::PeerHost {
             node.tailscale = config.network.effective_tailscale();
         },
         sharing: |data| {
-            let config = ConfigStore::in_dir(data).load_shared().unwrap_or_default();
-            (config.remote_hosts.keys().cloned().collect(), matches!(config.network.relay, Relay::Url(_)))
+            let config = ConfigStore::in_dir(data).into_config().unwrap_or_default();
+            (config.remote_hosts.into_keys().collect(), matches!(config.network.relay, Relay::Url(_)))
         },
         save_tailscale: |data, change| {
             ConfigStore::in_dir(data).edit(|config| {

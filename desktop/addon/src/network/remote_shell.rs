@@ -24,8 +24,6 @@ const DEFAULT_ROWS: u16 = 32;
 
 type HostSnapshot = (BTreeMap<String, RemoteHost>, Vec<String>);
 
-use crate::tool_actions::Tools;
-
 #[async_trait::async_trait]
 impl omgui_napi::Resource for Slot {
     fn order() -> omgui_napi::Shutdown { omgui_napi::Shutdown::Shells }
@@ -146,7 +144,7 @@ fn parse_id(id: &str) -> Result<u64> {
 }
 
 fn configured_hosts(data: &std::path::Path) -> Result<BTreeMap<String, RemoteHost>> {
-    ConfigStore::in_dir(data).load().map(|config| config.remote_hosts).operation("Read remote hosts")
+    ConfigStore::in_dir(data).into_config().map(|config| config.remote_hosts).operation("Read remote hosts")
 }
 
 async fn refresh_hosts(lease: &Lease, force: bool) -> Result<()> {

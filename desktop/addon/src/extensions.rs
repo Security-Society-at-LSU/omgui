@@ -82,14 +82,12 @@ fn encode(value: impl Serialize) -> Result<String> {
 
 #[napi]
 pub(crate) async fn extension_list(data_dir: String, ids: Vec<String>) -> Result<String> {
-    let lease = Lease::acquire(data_dir).await?;
-    let app = lease.load().await?.clone();
-    blocking(move || {
+    crate::with_application(data_dir, move |app| {
         let manifests = ids.iter().map(|id| app.extension_manifest(id).map_err(Error::from_reason)).collect::<Result<Vec<_>>>()?;
         let config = app.config().load_shared().map_err(reason)?;
         let states = manifests.iter().map(|m| {
             if !matches!(m.trust, Trust::Bundled | Trust::Trusted) { return Err(Error::from_reason("Expected installed extension")); }
-            Ok(state(lease.data_dir(), m, &m.version, config.extensions.get(&m.id).and_then(|item| item.enabled))?)
+            Ok(state(app.data_dir(), m, &m.version, config.extensions.get(&m.id).and_then(|item| item.enabled))?)
         }).collect::<Result<Vec<_>>>()?;
         encode(states)
     }).await

@@ -12,7 +12,6 @@ use omgui_util_api::error::{Errc, Result};
 
 use crate::runtime::Lease;
 use omgui_napi::{Operation, blocking};
-use crate::tool_actions::Tools;
 use crate::tool_actions::tools::SessionToolsLaunch;
 
 async fn await_ready(manager: &omgui_mcp::Manager) {
@@ -42,7 +41,8 @@ impl ToolScope {
         Errc::PermissionDenied.reject_if(ctx.session_id != self.session,
             "These tools belong to a different session.")?;
         tokio::task::spawn_blocking(move || {
-            let current = self.app.config().load_shared()?.project_tools(self.project.as_deref().unwrap_or_default());
+            let config = self.app.config().load_shared()?;
+            let current = config.projects.get(self.project.as_deref().unwrap_or_default());
             let binding = self.app.binding(&self.session);
             let session_matches = self.app.library().live(&self.session).is_some_and(|live| live.writer.with_dom(|dom| {
                 dom.root().is_some_and(|root| {
@@ -51,7 +51,7 @@ impl ToolScope {
                         && root.attr(attr::DELEGATED_ACCESS).is_none()
                 })
             }));
-            let stale = !session_matches || current != self.policy || binding.is_none_or(|binding| {
+            let stale = !session_matches || current.unwrap_or(&ProjectTools::default()) != &self.policy || binding.is_none_or(|binding| {
                 binding.harness() != self.harness || binding.state() == SessionState::Closed
             });
             Errc::PermissionDenied.reject_if(stale,
@@ -80,12 +80,9 @@ pub async fn contribute(lease: &Lease, app: &AppHandle, harness: &str, capabilit
     if !capabilities.mcp_servers && !capabilities.host_tools { return None; }
 
     let runtime = lease.tools();
-    let saved = blocking({
-        let data_dir = lease.data_dir().to_owned();
-        move || ConfigStore::in_dir(&data_dir).load_shared().operation("Read project tool settings")
-    }).await;
-    let mut saved = match saved {
-        Ok(saved) => Arc::unwrap_or_clone(saved),
+    let store = ConfigStore::in_dir(lease.data_dir());
+    let mut saved = match blocking(move || store.into_config().operation("Read project tool settings")).await {
+        Ok(saved) => saved,
         Err(error) => {
             runtime.clear_hosts();
             eprintln!("Not contributing tools: the project tool settings could not be read ({})", error.reason);

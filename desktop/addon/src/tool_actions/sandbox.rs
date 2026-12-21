@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use crate::runtime::Lease;
 use crate::configuration::preferences;
 use omgui_napi::{blocking, invalid, invalid_if, Operation};
-use crate::tool_actions::Tools;
 use crate::tool_actions::tools::word;
 
 const MAX_SSH_HOSTS: usize = 64;
@@ -98,7 +97,7 @@ async fn probe(config: SandboxSettings) -> Arc<[ProviderRow]> {
 }
 
 fn load(lease: &Lease) -> Result<SandboxSettings> {
-    ConfigStore::in_dir(lease.data_dir()).load_shared().map(|config| config.sandbox.clone()).operation("Read sandbox settings")
+    ConfigStore::in_dir(lease.data_dir()).into_config().map(|config| config.sandbox).operation("Read sandbox settings")
 }
 
 fn desktop_status(ProviderStatus { kind, availability, detail }: ProviderStatus) -> ProviderRow {

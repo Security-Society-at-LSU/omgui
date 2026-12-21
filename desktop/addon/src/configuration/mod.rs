@@ -11,8 +11,7 @@ use omgui_projects::FileSettingsStore;
 use omgui_settings::app::{Config, ConfigStore};
 
 pub(crate) fn load_config(data_dir: &std::path::Path) -> Result<Config> {
-    let config = ConfigStore::in_dir(data_dir).load_shared().operation("Read app config")?;
-    Ok(std::sync::Arc::unwrap_or_clone(config))
+    ConfigStore::in_dir(data_dir).into_config().operation("Read app config")
 }
 
 async fn with_projects<T: Send + 'static>(

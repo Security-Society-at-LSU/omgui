@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use napi::{Error, Result};
 use napi_derive::napi;
@@ -363,8 +363,7 @@ pub fn store(dir: &Path) -> Result<ConfigStore> {
 }
 
 fn load(dir: &Path) -> Result<Config> {
-    let config = store(dir)?.load_shared().operation("Read app config")?;
-    Ok(Arc::unwrap_or_clone(config))
+    store(dir)?.into_config().operation("Read app config")
 }
 
 fn settings(lease: &Lease, config: &Config) -> Result<String> {
@@ -754,9 +753,7 @@ struct RoleInventory<'a> { target: String, revision: String, roles: Vec<Role<'a>
 struct RoleEdit { target: String, role: String, before: Selectors, after: Selectors }
 
 pub(crate) fn omp_executable(lease: &Lease) -> Result<PathBuf> {
-    let config = load(lease.data_dir())?;
-    let executable = config.harness.executable("omp").unwrap_or_else(|| Path::new("omp"));
-    Ok(executable.to_path_buf())
+    Ok(load(lease.data_dir())?.harness.executables.remove("omp").unwrap_or_else(|| PathBuf::from("omp")))
 }
 
 async fn omp_config<T: Send + 'static>(

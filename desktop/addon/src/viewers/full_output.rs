@@ -10,7 +10,6 @@ use omgui_core_api::{Dom, ElementKind, attr, schema::native_attr::OMP_SESSION_FI
 use omgui_core_api::NodeId;
 use serde_json::Value;
 
-use crate::runtime::Lease;
 use omgui_napi::validate_session_id;
 use crate::platform::viewers::open_scoped_file;
 
@@ -23,7 +22,7 @@ struct Origin<'a> {
 }
 
 fn origin<'a>(dom: &'a Dom, session: &str, owner: &str, result_id: NodeId) -> Option<Origin<'a>> {
-    let root = super::owned_root(dom, session, owner)?;
+    let root = crate::owned_root(dom, session, owner)?;
     let result = dom.get(result_id)?;
     let call = dom.get(result.parent)?;
     if dom.children_of_kind(call.id, ElementKind::Result).next_back()?.id != result_id {
@@ -49,10 +48,7 @@ fn result_id(session: &str, capability: &str) -> Option<NodeId> {
 async fn read_full_output(data_dir: String, session: String, capability: String) -> Result<Option<String>> {
     validate_session_id(&session)?;
     let Some(result_id) = result_id(&session, &capability) else { return Ok(None) };
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    lease.history(move |app| {
-        let Some(app) = app else { return Ok(None) };
+    crate::with_application(data_dir, move |app| {
         let output = (|| {
             let dom = app.snapshot(&session).ok()?;
             let source = origin(&dom, &session, app.node(), result_id)?;

@@ -55,7 +55,7 @@ impl Slot {
         let mut cached = self.cached.lock().await;
         let store = ConfigStore::in_dir(data);
         let (settings, executables) = blocking(move || {
-            let saved = store.load().operation("Load update settings")?;
+            let saved = store.into_config().operation("Load update settings")?;
             Ok((saved.updater, saved.harness.executables))
         }).await?;
         if let Some(current) = cached.as_ref().filter(|c| c.settings == settings && c.executables == executables) {

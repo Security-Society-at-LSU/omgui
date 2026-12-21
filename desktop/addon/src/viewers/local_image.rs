@@ -9,14 +9,13 @@ use napi_derive::napi;
 use omgui_core_api::{Dom, attr};
 use omgui_surfaces::docs::Format;
 
-use crate::runtime::Lease;
 use omgui_napi::{Operation, validate_session_id};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Unavailable { Missing, Disallowed, Unsupported }
 
 fn local_root<'a>(dom: &'a Dom, id: &str, owner: &str) -> Option<&'a Path> {
-    let root = super::owned_root(dom, id, owner)?;
+    let root = crate::owned_root(dom, id, owner)?;
     root.str_attr(attr::CWD).map(Path::new).filter(|path| path.is_absolute())
 }
 
@@ -24,10 +23,7 @@ async fn with_local_image<T: Send + 'static>(data_dir: String, id: String, targe
     run: impl FnOnce(Option<&Path>, &Path) -> T + Send + 'static) -> Result<T>
 {
     validate_session_id(&id)?;
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    lease.history(move |app| {
-        let app = app.expect("workspace loaded before reading local images");
+    crate::with_application(data_dir, move |app| {
         let dom = app.snapshot(&id).operation("Find local image session")?;
         Ok(run(local_root(&dom, &id, app.node()), Path::new(&target)))
     }).await

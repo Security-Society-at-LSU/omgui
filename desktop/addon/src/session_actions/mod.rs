@@ -29,18 +29,10 @@ use omgui_harness_runtime::registry::{Harness, HarnessEnv};
 use omgui_projects::FileSettingsStore;
 use omgui_settings::app::ConfigStore;
 use crate::runtime::{AppHandle, Lease};
+use crate::with_application;
 use crate::configuration::{notes, sidebar_projects::{configured_folder, is_local_absolute, registered_folder_available}};
 use omgui_node_sessions::{with_session_dom, QUEUED_ROW_PREFIX, decisions, not_running, queued_row_id, sent_files, sent_images};
 use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_session_id};
-
-async fn with_application<T: Send + 'static>(
-    data_dir: String,
-    run: impl FnOnce(&omgui_app::Application) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let lease = Lease::acquire(data_dir).await?;
-    lease.load().await?;
-    blocking(move || run(lease.application().expect("the workspace application is loaded"))).await
-}
 
 fn archived_jam(app: &omgui_app::Application, session: &str) -> Result<Option<(String, omgui_jam::board::Boards, omgui_jam::run::RunStore)>> {
     static JAM: std::sync::LazyLock<omgui_ext_api::Manifest> = std::sync::LazyLock::new(omgui_jam::extension::manifest);
@@ -153,7 +145,7 @@ async fn session_project_root(
     with_application(data_dir, move |app| {
         let unavailable = || Error::from_reason("The local project folder is unavailable");
         let dom = app.snapshot(&id).map_err(|_| unavailable())?;
-        let root = local_root(&dom, app, &id).ok_or_else(unavailable)?;
+        let root = crate::owned_root(&dom, &id, app.node()).ok_or_else(unavailable)?;
         let registered = root.str_attr(attr::PROJECT).filter(|p| !p.is_empty()).ok_or_else(unavailable)?;
         if project.as_deref().is_some_and(|selected| selected != registered) {
             return Err(Error::from_reason("This chat no longer belongs to the selected project"));
@@ -193,8 +185,7 @@ async fn probe_targets(data_dir: String, probe: Probe) -> Result<(Lease, String,
     blocking(move || {
         let app = lease.application();
         let (mut default, mut paths) = if app.is_none() || matches!(probe, Probe::Overview) {
-            let config = ConfigStore::in_dir(lease.data_dir()).load_shared().operation("Load harness settings")?;
-            let settings = Arc::unwrap_or_clone(config).harness;
+            let settings = ConfigStore::in_dir(lease.data_dir()).into_config().operation("Load harness settings")?.harness;
             (settings.default, settings.executables)
         } else {
             Default::default()
@@ -368,15 +359,11 @@ fn mode_command(text: &str) -> Option<(SessionMode, Option<&str>)> {
     text.strip_prefix("/plan ").map(|rest| (SessionMode::Plan, Some(rest.trim())))
 }
 
-fn local_root<'a>(dom: &'a omgui_core_api::Dom, app: &omgui_app::Application, id: &str) -> Option<&'a omgui_core_api::Node> {
-    dom.root().filter(|root| root.str_attr(attr::ID) == Some(id) && root.str_attr(attr::NODE) == Some(app.node()))
-}
-
 async fn local_session(app: &AppHandle, id: &str, harness: Option<&'static str>) -> Result<bool> {
     let (app, id) = (app.clone(), id.to_owned());
     blocking(move || {
         with_session_dom(app.library(), &id, |dom| {
-            local_root(dom, &app, &id).is_some_and(|root| harness.is_none_or(|name| root.str_attr(attr::HARNESS) == Some(name)))
+            crate::owned_root(dom, &id, app.node()).is_some_and(|root| harness.is_none_or(|name| root.str_attr(attr::HARNESS) == Some(name)))
         }).operation("Inspect session")
     }).await
 }

@@ -27,7 +27,6 @@ use tokio::sync::OnceCell;
 use crate::runtime::Lease;
 use crate::configuration::load_config;
 use omgui_napi::{Operation, blocking, invalid, invalid_if, operation_error};
-use crate::tool_actions::Tools;
 
 const ROW_CHARS: usize = 160;
 const AUDIT_ROWS: usize = 200;

@@ -7,9 +7,8 @@ use omgui_projects::FileSettingsStore;
 use omgui_util_api::error::{Errc, fail};
 
 use omgui_node_surfaces::surfaces;
-use crate::tool_actions::Tools;
 use crate::runtime::{AppHandle, Lease};
-use super::with_application;
+use crate::with_application;
 use crate::configuration::sidebar_projects::{configured_folder, registered_folder_available};
 use omgui_napi::{blocking, Operation, invalid_if, operation_error, validate_session_id};
 
