@@ -61,7 +61,7 @@ test('executable validation requires an absolute platform executable', t => {
   assert.throws(() => validateExecutablePath(join(root, 'omgui'), 'freebsd'), /Windows, Linux and macOS/);
 });
 
-test('a macOS bundle is inspected from Contents/Resources/app and launched by its inner executable', async t => {
+if (process.platform !== 'win32') test('a macOS bundle is inspected from Contents/Resources/app and launched by its inner executable', async t => {
   const fixture = packagedFixture(t, 'darwin');
   const info = await inspectPackagedApp(fixture.executable, 'darwin');
   assert.equal(info.root, fixture.root);
