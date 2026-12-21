@@ -6,14 +6,10 @@ import {client} from './client';
 import {usePluginPreview} from './usePluginPreview';
 import type {ToolsPanelProps} from './api';
 import {Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {Button, type ButtonProps} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Grid} from '@astryxdesign/core/Grid';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text, type TextProps} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {
+  Button, CheckboxInput, Grid, HStack, Heading, SegmentedControl, SegmentedControlItem, Switch, Text, TextInput,
+  VStack, type ButtonProps, type TextProps,
+} from '@astryxdesign/core';
 import {
   PLUGIN_HARNESSES, type Capability, type FormResult, type HostForm, type HostLimits,
   type HostPrompt, type ImportResult, type ImportRow, type PluginActionKind,

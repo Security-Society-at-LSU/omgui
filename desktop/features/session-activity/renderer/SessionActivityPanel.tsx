@@ -1,11 +1,6 @@
 import {memo, useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode} from 'react';
-import {ContextMenu} from '@astryxdesign/core/ContextMenu';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Slider} from '@astryxdesign/core/Slider';
+import {Button, ContextMenu, HStack, Heading, Slider, Spinner, Text, VStack} from '@astryxdesign/core';
 import {bindTileZoom} from '../../../ui/tileZoom';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
 import type {ActivityRow} from '../shared/api';
 import {SessionTreePanel, useTurnActions, type SessionTreeProps} from './SessionTreePanel';
 import {SessionActivityComparison} from './SessionActivityComparison';

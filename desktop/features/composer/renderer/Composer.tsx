@@ -1,13 +1,7 @@
 import type {ComposerProps} from './api';
 import {useSlots} from './slots';
 import {memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {ChatComposer} from '@astryxdesign/core/Chat';
-import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {Button, ChatComposer, HStack, Icon, Text, VStack, VisuallyHidden, useMediaQuery} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
 import {describePromptFileType} from '../shared/promptFiles';
 import type {ComposerControlAccess} from '../../session-controls/shared/api';

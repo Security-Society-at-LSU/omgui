@@ -1,11 +1,7 @@
 import {client} from './client';
 import {useState, type CSSProperties} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Heading, Icon, Spinner, StackItem, Text, VStack} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
 import type {RewindResult, SessionTreeRow} from '../shared/api';
 import {
   toggleSessionCollapsed, usePanelActions, usePanelNavigationGuard, useActivitySessions, useSessionSnapshot, visibleTreeRows,

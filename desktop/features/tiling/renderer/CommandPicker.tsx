@@ -1,10 +1,6 @@
 import {useContext, useEffect, useRef, useState, type KeyboardEvent, type MouseEventHandler, type ReactNode, type SVGProps} from 'react';
 import {PopupSettings} from '../../../ui/TileDialog';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Button, HStack, Icon, Text, TextInput, VStack} from '@astryxdesign/core';
 import {tileCategories, type TileCategory} from './catalog';
 
 export function TileGroups<T>({items, category, render, filtering}: {

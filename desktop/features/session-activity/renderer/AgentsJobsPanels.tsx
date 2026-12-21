@@ -1,15 +1,9 @@
 import {client} from './client';
 import {useSlots} from './slots';
 import {type ReactNode, useCallback, useEffect, useMemo, useState} from 'react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
+import {Badge, Button, Card, HStack, Heading, Icon, Spinner, StackItem, Text, VStack} from '@astryxdesign/core';
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
 import type {AgentItem, AgentPresence, BackgroundJobItem} from '../shared/api';
 import {isLatestNotice, isNotice, latestToolIndex} from '../../transcript/shared/api';
 import {

@@ -1,11 +1,7 @@
 import {Gauge} from 'lucide-react';
 import {client} from './client';
 import {useCallback, useEffect, useId, useRef, useState, useSyncExternalStore} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack, StackItem} from '@astryxdesign/core/Layout';
-import {ProgressBar} from '@astryxdesign/core/ProgressBar';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Icon, ProgressBar, StackItem, Text, VStack} from '@astryxdesign/core';
 import {USAGE_REFRESH_MS} from '../shared/usage';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import type {UsageAccount, UsageLimit, UsageMode, UsageProvider, UsageReport} from '../shared/api';

@@ -1,6 +1,5 @@
 import {useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject} from 'react';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Text, VStack} from '@astryxdesign/core';
 import {imageColor, imageNumber, imageTokenSource} from './promptDraft';
 
 const keywordColors = {

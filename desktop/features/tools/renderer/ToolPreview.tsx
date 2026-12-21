@@ -2,9 +2,7 @@ import type {ToolPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {Fragment, memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {tokenize} from '@astryxdesign/core/CodeBlock';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Text, VStack, tokenize} from '@astryxdesign/core';
 import type {ActivityPreview} from '../../../app/shared/api';
 import {useReducedMotion} from '../../../ui/motion';
 import {paintAnsiRange} from '../../../ui/ansiText';

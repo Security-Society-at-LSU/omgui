@@ -1,8 +1,6 @@
 import {useCallback, useEffect, useMemo, useState, type RefObject} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Text, VStack} from '@astryxdesign/core';
 import {Dialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
 import {SurfacesTile} from './SurfacesTile';
 
 export function useSurfaceWorkspace(id: string | null, selection: RefObject<string | null>,

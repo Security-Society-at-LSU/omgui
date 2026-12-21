@@ -5,9 +5,7 @@ import {
   useState,
   type CSSProperties,
 } from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, Icon, Text} from '@astryxdesign/core';
 import {FileText, Globe, Image, LayoutPanelLeft, Monitor} from 'lucide-react';
 import type {SurfacePreview} from '../shared/api';
 import {drawPicture} from './drawPicture';

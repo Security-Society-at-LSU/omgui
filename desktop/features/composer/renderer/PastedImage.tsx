@@ -1,9 +1,6 @@
 import {ImageIcon} from 'lucide-react';
 import {useLayoutEffect, useRef, useState, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Icon, Text, VStack} from '@astryxdesign/core';
 import {imageColor} from './promptDraft';
 
 const imageExtension = /\.(?:apng|avif|bmp|gif|heic|heif|ico|jfif|jpe?g|jxl|png|svg|tiff?|webp)$/i;

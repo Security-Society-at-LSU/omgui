@@ -2,13 +2,8 @@ import {createSubscriptions} from '../../../ui/subscriptions';
 import {client} from './client';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Popover, Selector, Text, TextInput, VStack} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Popover} from '@astryxdesign/core/Popover';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
 import type {ComposerControlAccess, ControlKind, SessionControlsProps, SessionControlSelection, SessionControlState} from '../shared/api';

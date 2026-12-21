@@ -1,10 +1,7 @@
 import {client} from './client';
 import type {TerminalViewProps} from './api';
 import {useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
+import {Button, HStack, Text, TextArea, VStack} from '@astryxdesign/core';
 import {assertTerminalCommand, terminalOutputLimit, type TerminalSnapshot} from '../shared/api';
 import {ansiRuns} from '../../../ui/ansi';
 

@@ -1,15 +1,10 @@
 import {useMemo, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
+import {
+  Button, CheckboxInput, Collapsible, HStack, Heading, List, ListItem, Selector, Text, TextArea, TextInput,
+  VStack,
+} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ThemeEdit, ThemeSnapshot} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useFormAction} from '../../../ui/useFormAction';

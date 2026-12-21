@@ -1,8 +1,5 @@
 import {FileIcon} from 'lucide-react';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
+import {HStack, Icon, Text, Token} from '@astryxdesign/core';
 import type {SentFile} from '../app/shared/api';
 
 function formatFileSize(bytes: number): string {

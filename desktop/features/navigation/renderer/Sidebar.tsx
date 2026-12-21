@@ -4,15 +4,10 @@ import type {SidebarPage} from './api';
 import {useSlots} from './slots';
 import {formatRelativeTime} from '../../../ui/history';
 import {createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode} from 'react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Divider} from '@astryxdesign/core/Divider';
+import {
+  Badge, Button, CheckboxInput, Divider, HStack, Icon, Spinner, StackItem, Text, VStack,
+} from '@astryxdesign/core';
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Text} from '@astryxdesign/core/Text';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../../sessions/shared/api';
 import {type SessionHistoryProps, type SessionAction, type SessionSections} from '../../sessions/renderer/api';

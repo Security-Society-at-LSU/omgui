@@ -1,7 +1,6 @@
 import {Activity, useId, useState, type ReactNode} from 'react';
-import {VStack} from '@astryxdesign/core/Layout';
+import {Text, VStack} from '@astryxdesign/core';
 import {TileTabs} from '../../ui/TileTabs';
-import {Text} from '@astryxdesign/core/Text';
 
 export function TerminalTile({shown, detached, local, remote}: {shown: boolean; detached: boolean; local: ReactNode; remote: ReactNode}) {
   const [mode, setMode] = useState('local');

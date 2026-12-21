@@ -1,9 +1,5 @@
 import {useEffect, useState} from 'react';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Text} from '@astryxdesign/core/Text';
-import {Tooltip} from '@astryxdesign/core/Tooltip';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {HStack, Spinner, Text, Tooltip, VisuallyHidden} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
 import {useReducedMotion} from '../../../ui/motion';
 

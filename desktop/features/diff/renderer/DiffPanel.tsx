@@ -1,10 +1,7 @@
 import {client} from './client';
 import type {DiffPanelProps} from './api';
 import {memo, useCallback} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CodeBlock} from '@astryxdesign/core/CodeBlock';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, CodeBlock, HStack, Text, VStack} from '@astryxdesign/core';
 import type {ProjectDiffFile} from '../shared/api';
 import {useDomainResource} from '../../../ui/useDomainResource';
 

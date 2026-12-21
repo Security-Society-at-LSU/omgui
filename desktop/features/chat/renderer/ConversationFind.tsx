@@ -1,9 +1,5 @@
 import {useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Button, HStack, Icon, StackItem, Text, TextInput} from '@astryxdesign/core';
 import {matchShortcut} from '../../../ui/keymap';
 import {findTranscriptMatches} from './transcriptFind';
 

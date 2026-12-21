@@ -1,8 +1,5 @@
 import {useEffect, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector, type SelectorOptionData} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Selector, Text, VStack, type SelectorOptionData} from '@astryxdesign/core';
 import {harnessNames} from '../../../ui/harnessNames';
 import {useSessionTimeline, formatTimelineDuration} from './sessionActivityModel';
 import {

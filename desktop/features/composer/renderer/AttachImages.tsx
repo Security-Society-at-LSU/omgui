@@ -1,9 +1,8 @@
 import {useRef} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {DropdownMenu, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {
+  Button, DropdownMenu, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu,
+  HStack, Icon, Text,
+} from '@astryxdesign/core';
 import {AtSign, BookOpen, Folder, Paperclip, Shield, SquareSlash} from 'lucide-react';
 import {useComposer} from './composerContext';
 import {InputIcon} from '../../../ui/InputIcons';

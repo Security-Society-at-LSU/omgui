@@ -3,10 +3,7 @@ import type {MermaidPreviewProps} from './api';
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {useId, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CodeBlock} from '@astryxdesign/core/CodeBlock';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, CodeBlock, Text, VStack} from '@astryxdesign/core';
 import {isMermaidPreviewSource} from '../shared/wiring';
 import type {MermaidPreview as MermaidPreviewResult} from '../shared/api';
 

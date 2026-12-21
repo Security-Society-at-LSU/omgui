@@ -1,14 +1,10 @@
 import {client} from './client';
 import {useState} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
-import {DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
-import {Icon} from '@astryxdesign/core/Icon';
+import {
+  Banner, Button, DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup,
+  DropdownMenuRadioItem, DropdownMenuSubMenu, HStack, Icon, Spinner, Text, TextInput, VStack,
+} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ProfileLayout} from '../shared/api';
 import {copyProfileName} from './profilesModel';
 import {useProfileEditor} from './profilesStore';

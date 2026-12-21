@@ -4,14 +4,11 @@ import {client} from './client';
 import {useSlots} from './slots';
 
 import {createContext, isValidElement, memo, type ReactNode, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
-import {createIncrementalState, Markdown, parseMarkdownIncremental, type MarkdownComponents} from '@astryxdesign/core/Markdown';
+import {
+  Button, Collapsible, HStack, Icon, Link, Markdown, Text, VStack, createIncrementalState,
+  parseMarkdownIncremental, type MarkdownComponents,
+} from '@astryxdesign/core';
 import {createMarkdownPlugin, type MarkdownExtensionNode} from '@astryxdesign/core/Markdown/plugins';
-import {Text} from '@astryxdesign/core/Text';
 import {FileText, SquareTerminal} from 'lucide-react';
 import {noticeLabel, type TranscriptActivity} from '../shared/api';
 import {isRasterLink, imagePreviewPath, type LocalImageStatus, referenceName} from '../../images/shared/api';

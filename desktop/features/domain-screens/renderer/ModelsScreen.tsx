@@ -1,10 +1,7 @@
 import {useFormAction} from '../../../ui/useFormAction';
 import {TileTabs} from '../../../ui/TileTabs';
 import {Activity, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Icon} from '@astryxdesign/core/Icon';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Heading, Icon, Text, VStack} from '@astryxdesign/core';
 import {useSlots} from './slots';
 import {client} from './client';
 import {filterGroups, groupModels} from './groupModels';

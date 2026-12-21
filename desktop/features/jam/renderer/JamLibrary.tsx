@@ -1,12 +1,7 @@
 import {client} from './client';
 import {useLayoutEffect, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Selector, Text, TextArea, TextInput, VStack} from '@astryxdesign/core';
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import type {JamLibraryRequest} from '../shared/api';
 
 type GraphSource = {name: string; source: string};

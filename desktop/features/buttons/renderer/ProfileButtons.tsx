@@ -1,10 +1,7 @@
 import {client} from './client';
 import {useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Icon, Text, VStack, type IconName} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
-import {Icon, type IconName} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import type {ActiveProfile, PreparedButton, ProfileButton, ProfileButtonContext} from '../../profiles/shared/api';
 import {buttonCommand, buttonExtension} from './extension';

@@ -4,13 +4,8 @@ import {Activity, createContext, useContext, memo, useCallback, useEffect, useIm
 import {extensionRegistry} from '../../extensions/shared/api';
 import type {CSSProperties, DragEvent as ReactDragEvent, KeyboardEvent, PointerEvent, ReactNode, RefObject} from 'react';
 import {createPortal} from 'react-dom';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Icon, Switch, Text, TextInput, VStack, type IconName} from '@astryxdesign/core';
 import {ActionDialog, Dialog, DialogHeader, TileDialogHost} from '../../../ui/TileDialog';
-import {Icon, type IconName} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {useSlots} from './slots';
 import {DetachedTile, TileMount, useDetachedTiles} from './detach';
 import {observeResize} from '../../../ui/sharedResizeObserver';

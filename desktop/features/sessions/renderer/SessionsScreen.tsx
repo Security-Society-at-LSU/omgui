@@ -1,12 +1,7 @@
 import {client} from './client';
 import {useFormAction} from '../../../ui/useFormAction';
 import {useMemo, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Card} from '@astryxdesign/core/Card';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {ListItem} from '@astryxdesign/core/List';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Button, Card, CheckboxInput, HStack, Heading, ListItem, StackItem, Text, VStack} from '@astryxdesign/core';
 import type {SessionRow} from '../../../app/shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {sessionTitle, type SessionExportFormat} from '../shared/api';

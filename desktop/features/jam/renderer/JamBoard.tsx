@@ -1,13 +1,8 @@
 import {useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxList, CheckboxListItem} from '@astryxdesign/core/CheckboxList';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Markdown, type MarkdownComponents} from '@astryxdesign/core/Markdown';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
-import {Text} from '@astryxdesign/core/Text';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {
+  Button, CheckboxList, CheckboxListItem, HStack, Icon, Markdown, StackItem, Text, TextArea, TextInput, VStack,
+  VisuallyHidden, type MarkdownComponents,
+} from '@astryxdesign/core';
 import {Lock, Plus} from 'lucide-react';
 import type {JamAction, JamSnapshot} from '../shared/api';
 import {utf8Length} from '../../../app/shared/validation';

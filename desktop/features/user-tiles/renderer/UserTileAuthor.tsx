@@ -4,10 +4,8 @@ import {useFormAction} from '../../../ui/useFormAction';
 import {client} from './client';
 import {preview} from './workerHost';
 import {useSlots} from './slots';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Text, VStack} from '@astryxdesign/core';
 import {Dialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
 import {useState, type FormEvent} from 'react';
 import {
   MAX_USER_TILE_SOURCE_BYTES, MAX_USER_TILE_TITLE_BYTES, tilePermissions,

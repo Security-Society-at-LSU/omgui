@@ -2,10 +2,7 @@ import {observeResize} from '../../../ui/sharedResizeObserver';
 import {TileTabs} from '../../../ui/TileTabs';
 import {memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type Dispatch, type KeyboardEvent, type PointerEvent, type SetStateAction, type SyntheticEvent} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
-import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
+import {Button, HStack, Text, VisuallyHidden} from '@astryxdesign/core';
 import type {DetailedJamRun, JamAction, JamNode} from '../shared/api';
 import {NodeDefinition, NodeIncidents, NodePreview, stateLabel} from './JamNodeInfo';
 import {COLUMN_PITCH, layoutJamGraph, NODE_HEIGHT, NODE_WIDTH, positionJamGraph, ROW_PITCH, type GraphLayout} from './jamGraphLayout';

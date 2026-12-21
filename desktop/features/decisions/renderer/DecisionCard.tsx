@@ -3,15 +3,10 @@
 import {useSlots} from './slots';
 
 import {useId, useMemo, useRef, useState, type KeyboardEvent} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {CheckboxList, CheckboxListItem} from '@astryxdesign/core/CheckboxList';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {
+  Button, Card, CheckboxInput, CheckboxList, CheckboxListItem, HStack, Heading, RadioList, RadioListItem, Text,
+  TextArea, TextInput, VStack,
+} from '@astryxdesign/core';
 import type {DecisionCardsProps} from './api';
 import type {PendingDecision} from '../../../app/shared/api';
 import {useFormAction} from '../../../ui/useFormAction';

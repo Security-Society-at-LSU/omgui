@@ -1,6 +1,4 @@
-import {Button} from '@astryxdesign/core/Button';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Text} from '@astryxdesign/core';
 
 type Choice<T extends string> = {value: T; label: string; short?: string; panelId?: string};
 

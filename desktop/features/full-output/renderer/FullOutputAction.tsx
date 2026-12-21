@@ -1,8 +1,6 @@
 import {client} from './client';
 import {useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Text} from '@astryxdesign/core';
 import type {FullOutputActionProps} from './api';
 
 const messages = {

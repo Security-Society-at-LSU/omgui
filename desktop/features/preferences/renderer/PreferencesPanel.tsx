@@ -1,17 +1,13 @@
 import {useFormAction, type SaveFeedback} from '../../../ui/useFormAction';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
+import {
+  Button, Collapsible, HStack, Heading, SegmentedControl, SegmentedControlItem, Selector, Switch, Text, VStack,
+} from '@astryxdesign/core';
 import {client} from './client';
 import {fitsUtf8} from '../../../app/shared/validation';
 import {useSlots} from './slots';
 import {useDomainResource} from '../../../ui/useDomainResource';
 import {createContext, useContext, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject} from 'react';
-import {Button} from '@astryxdesign/core/Button';
 import {ActionDialog, PopupSettings} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
 import {
   splitSelectors, type ModelRolesProps, type BusySendMode, type ComposerGlowSettings, type DocumentKey, type DocumentRow,
   type DocumentTab, type InteropLimits, type RoleInventory, type PreferencesDocument, type PreferencesProject,

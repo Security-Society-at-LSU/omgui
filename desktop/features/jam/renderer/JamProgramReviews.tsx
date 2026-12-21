@@ -1,7 +1,5 @@
 import {useState, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Text, VStack} from '@astryxdesign/core';
 import type {JamProgram, JamReviews} from '../shared/api';
 import {useJamActions, useJamReviews, type JamReviewFeed as Feed} from './jamSession';
 

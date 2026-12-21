@@ -1,13 +1,7 @@
 import {useLayoutEffect, useState, useSyncExternalStore, type Context, type ReactNode} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {Heading} from '@astryxdesign/core/Heading';
-import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Text} from '@astryxdesign/core/Text';
+import {
+  Banner, Button, Dialog, DialogHeader, HStack, Heading, Selector, Spinner, Text, VStack, useMediaQuery,
+} from '@astryxdesign/core';
 import {projectChoice, type ProjectChoice} from './api';
 import type {WebClient, WebConnection} from './connection';
 import {useMobileBrowser} from '../../ui/responsive';

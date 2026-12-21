@@ -1,16 +1,9 @@
 import {client} from './client';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
+import {Badge, Banner, Button, HStack, List, ListItem, ProgressBar, Selector, Text, VStack} from '@astryxdesign/core';
 import {ActionDialog} from '../../../ui/TileDialog';
 import {useFormAction} from '../../../ui/useFormAction';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {ProgressBar} from '@astryxdesign/core/ProgressBar';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
 import {PROCESS_MANAGER_REFRESH_MS} from '../shared/processManager';
 import type {
   ProcessManagerApi, RustSharingStatus, WorkloadMemorySample, WorkloadGroup, WorkloadSnapshot, WorkloadStopTicket,

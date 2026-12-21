@@ -1,10 +1,7 @@
 import {client} from './client';
 import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';
 import {memo, useEffect, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Button, HStack, Heading, StackItem, Switch, Text, VStack} from '@astryxdesign/core';
 import type {WebState, WebStatus} from '../shared/api';
 import {qrPath} from './webQr';
 

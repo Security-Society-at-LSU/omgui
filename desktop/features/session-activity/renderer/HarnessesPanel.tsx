@@ -1,10 +1,6 @@
 import {client} from './client';
 import {useCallback, useEffect, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Button, Card, HStack, Heading, Spinner, Text, VStack} from '@astryxdesign/core';
 import type {HarnessesOverview} from '../shared/api';
 import {harnessStatusPresentation, toneClassName, usePanelActions} from './sessionActivityModel';
 import './sessionActivity.css';

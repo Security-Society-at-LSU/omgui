@@ -2,18 +2,11 @@ import {TileTabs} from '../../../ui/TileTabs';
 import {client} from './client';
 import {useSlots} from './slots';
 import {Activity, Children, useEffect, useMemo, useRef, useState, type ReactNode, type SVGProps} from 'react';
-import {DropdownMenu, DropdownMenuItem, DropdownMenuSubMenu} from '@astryxdesign/core/DropdownMenu';
-import {Icon} from '@astryxdesign/core/Icon';
+import {
+  Badge, Button, Card, CheckboxInput, DropdownMenu, DropdownMenuItem, DropdownMenuSubMenu, HStack, Heading, Icon,
+  Selector, Text, TextArea, TextInput, VStack, type ButtonVariant,
+} from '@astryxdesign/core';
 import {FolderIcon, PlusIcon} from 'lucide-react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button, type ButtonVariant} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {PEERS_REFRESH_MS, PERMISSIONS, REMOTE_SESSION_REFRESH_MS} from '../shared/peers';
 import type {PeerRow, PeersScreen, PeersSnapshot, Permission, ResourceRow, StatusLine} from '../shared/api';
 import {isLatestNotice, type Transcript} from '../../transcript/shared/api';

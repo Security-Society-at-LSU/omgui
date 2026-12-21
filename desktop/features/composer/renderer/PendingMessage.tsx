@@ -1,7 +1,4 @@
-import {Button} from '@astryxdesign/core/Button';
-import {ChatMessage, ChatMessageBubble} from '@astryxdesign/core/Chat';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, ChatMessage, ChatMessageBubble, HStack, Text, VStack} from '@astryxdesign/core';
 import type {Transcript} from '../../transcript/shared/api';
 import {useSlots} from './slots';
 import {AttachmentChips} from '../../../ui/FileChip';

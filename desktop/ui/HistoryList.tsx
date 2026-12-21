@@ -2,12 +2,7 @@ import {useFormAction} from './useFormAction';
 import {useEffect, useMemo, useState, type ReactNode} from 'react';
 import {errorMessage} from '../app/shared/errorMessage';
 import {ActionDialog} from './TileDialog';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List} from '@astryxdesign/core/List';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Badge, Button, HStack, Heading, List, Text, TextInput, VStack} from '@astryxdesign/core';
 
 type Pins = ReadonlySet<string> | null;
 

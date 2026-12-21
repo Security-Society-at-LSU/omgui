@@ -1,14 +1,9 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 import {useId, useState, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {BottomSheet} from '@astryxdesign/core/BottomSheet';
-import {Icon} from '@astryxdesign/core/Icon';
-import {VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
-import {Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {
+  BottomSheet, Button, Icon, List, ListItem, SegmentedControl, SegmentedControlItem, Text, TextInput, VStack,
+} from '@astryxdesign/core';
 import {InputIcon} from '../../../ui/InputIcons';
 import {modelMark} from './ModelMarks';
 import {filterModels, type ModelPickerOptionPlan} from './modelIdentity';

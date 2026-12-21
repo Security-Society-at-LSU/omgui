@@ -1,12 +1,8 @@
 import {client} from './client';
 import {useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Markdown} from '@astryxdesign/core/Markdown';
-import {Spinner} from '@astryxdesign/core/Spinner';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {
+  Button, HStack, Heading, Icon, Markdown, Spinner, StackItem, Text, TextInput, VStack,
+} from '@astryxdesign/core';
 import type {BtwRecord, BtwSnapshot, BtwTurn} from '../shared/api';
 import {
   btwUnavailableMessage,

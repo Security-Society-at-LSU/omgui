@@ -1,13 +1,9 @@
 import {client} from './client';
 import {createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
-import {Button} from '@astryxdesign/core/Button';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {Dialog, DialogHeader} from '@astryxdesign/core/Dialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
+import {
+  Button, CheckboxInput, Dialog, DialogHeader, HStack, Selector, Text, TextArea, VStack,
+} from '@astryxdesign/core';
 import {PROJECT_NOTE_STALE, type NotesCloseAnswer, type ProjectNote} from '../shared/api';
 
 const followActive = '\0';

@@ -1,11 +1,6 @@
 import {client} from './client';
 import {useEffect, useState, useSyncExternalStore, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {Collapsible} from '@astryxdesign/core/Collapsible';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
+import {Button, Card, Collapsible, HStack, Heading, StackItem, Text, TextInput, VStack} from '@astryxdesign/core';
 import type {AccountLoginPrompt, AccountLoginState, AccountProviderEntry} from '../shared/api';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {useFormAction} from '../../../ui/useFormAction';

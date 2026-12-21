@@ -1,8 +1,6 @@
 import {client} from './client';
 import {memo, useCallback, useReducer, useState, type CSSProperties, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, Text, VStack} from '@astryxdesign/core';
 import {useDomainResource} from '../../../ui/useDomainResource';
 
 const rootPath: string[] = [];

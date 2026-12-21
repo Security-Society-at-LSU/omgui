@@ -1,7 +1,5 @@
 import {useEffect, useState} from 'react';
-import {VStack} from '@astryxdesign/core/Layout';
-import {Switch} from '@astryxdesign/core/Switch';
-import {Heading, Text} from '@astryxdesign/core/Text';
+import {Heading, Switch, Text, VStack} from '@astryxdesign/core';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {hostClient, rendererClient} from '../../../ui/client';
 import {useFormSubmission, type SaveFeedback} from '../../../ui/useFormAction';

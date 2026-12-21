@@ -1,11 +1,7 @@
 import {client} from './client';
 import {useSlots} from './slots';
 import {useEffect, useRef, useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
+import {Button, HStack, Selector, Text, TextArea, VStack} from '@astryxdesign/core';
 import {assertTerminalCommand} from '../../terminal/shared/api';
 import {parseNativeId, REMOTE_SHELL_POLL_MS, REMOTE_SHELL_STATE_MS} from '../shared/remoteShell';
 import type {RemoteHostKey, RemoteShellOverview, RemoteShellRead} from '../shared/api';

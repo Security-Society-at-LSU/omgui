@@ -3,15 +3,11 @@ import {drawPicture} from './drawPicture';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {observeResizeAfterLayout} from '../../../ui/sharedResizeObserver';
 import {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
+import {
+  Banner, Button, HStack, Heading, Icon, List, ListItem, SegmentedControl, SegmentedControlItem, Text, TextInput,
+  VStack,
+} from '@astryxdesign/core';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
 import type {SurfaceDocument, SurfaceEntry, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
 import {

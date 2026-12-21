@@ -2,11 +2,8 @@ import {useDomainResource} from '../../../ui/useDomainResource';
 import {client} from './client';
 import type {SessionActionDialogProps} from './api';
 import {useState} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Selector, Text} from '@astryxdesign/core';
 import {HistoryActionDialog} from '../../../ui/HistoryList';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
 import {sessionTitle} from '../shared/api';
 
 const noProject = '\0';

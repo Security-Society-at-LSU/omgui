@@ -1,12 +1,6 @@
 import {client} from './client';
 import {useEffect, useSyncExternalStore} from 'react';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button} from '@astryxdesign/core/Button';
-import {Card} from '@astryxdesign/core/Card';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack} from '@astryxdesign/core/Layout';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {RadioList, RadioListItem} from '@astryxdesign/core/RadioList';
+import {Badge, Button, Card, HStack, Heading, Icon, RadioList, RadioListItem, Text} from '@astryxdesign/core';
 import {isManagedUpdateProduct, updateCount} from '../shared/updates';
 import type {UpdateProduct, UpdatesOverview} from '../shared/api';
 import {createUpdatesStore} from './updatesState';

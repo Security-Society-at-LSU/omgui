@@ -1,12 +1,7 @@
 import {Activity, useState} from 'react';
-import {Banner} from '@astryxdesign/core/Banner';
-import {Button} from '@astryxdesign/core/Button';
+import {Banner, Button, HStack, Heading, ProgressBar, Selector, Text, VStack} from '@astryxdesign/core';
 import {Dialog} from '../../../ui/TileDialog';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {ProgressBar} from '@astryxdesign/core/ProgressBar';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Heading, Text} from '@astryxdesign/core/Text';
 import type {JamAction, JamIncident, JamRun} from '../shared/api';
 import {JamBoard} from './JamBoard';
 import {JamGraph} from './JamGraph';

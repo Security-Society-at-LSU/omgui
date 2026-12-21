@@ -1,18 +1,11 @@
 import {client} from './client';
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {DropdownMenu, DropdownMenuDivider, DropdownMenuItem} from '@astryxdesign/core/DropdownMenu';
-import {Badge} from '@astryxdesign/core/Badge';
-import {Button} from '@astryxdesign/core/Button';
+import {
+  Badge, Button, Card, CheckboxInput, DropdownMenu, DropdownMenuDivider, DropdownMenuItem, HStack, Heading, Icon,
+  List, ListItem, StackItem, Text, TextArea, TextInput, VStack,
+} from '@astryxdesign/core';
 import {Dialog} from '../../../ui/TileDialog';
-import {Icon} from '@astryxdesign/core/Icon';
 import {FolderIcon, PlusIcon} from 'lucide-react';
-import {Card} from '@astryxdesign/core/Card';
-import {CheckboxInput} from '@astryxdesign/core/CheckboxInput';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {List, ListItem} from '@astryxdesign/core/List';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {TextArea} from '@astryxdesign/core/TextArea';
-import {TextInput} from '@astryxdesign/core/TextInput';
 import type {ChosenProjectFolder, ProjectOverview, ProjectSettingsEdit, ProjectSummary, ProjectWorkspace} from '../shared/api';
 import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '../../../ui/HistoryList';
 import {errorMessage} from '../../../app/shared/errorMessage';

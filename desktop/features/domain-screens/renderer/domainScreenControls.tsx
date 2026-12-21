@@ -1,7 +1,6 @@
 import {client} from './client';
 import {useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent} from 'react';
-import {Button} from '@astryxdesign/core/Button';
-import {Text} from '@astryxdesign/core/Text';
+import {Button, Text} from '@astryxdesign/core';
 import type {ModelCatalog} from '../shared/api';
 
 let queuedCatalog: Promise<ModelCatalog> | undefined;

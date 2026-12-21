@@ -3,15 +3,11 @@ import {useSlots} from './slots';
 import {errorMessage} from '../../../app/shared/errorMessage';
 import {createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject} from 'react';
 import {createPortal} from 'react-dom';
-import {Button} from '@astryxdesign/core/Button';
-import {ChatLayout, ChatMessage, ChatMessageBubble, ChatMessageList, ChatSystemMessage} from '@astryxdesign/core/Chat';
-import {useClipboard} from '@astryxdesign/core/hooks';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, Layout, LayoutContent, LayoutHeader, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Spinner} from '@astryxdesign/core/Spinner';
+import {
+  Button, ChatLayout, ChatMessage, ChatMessageBubble, ChatMessageList, ChatSystemMessage, HStack, Heading, Icon,
+  Layout, LayoutContent, LayoutHeader, Spinner, StackItem, Text, Token, VStack, useClipboard,
+} from '@astryxdesign/core';
 import {TileTabs} from '../../../ui/TileTabs';
-import {Heading, Text} from '@astryxdesign/core/Text';
-import {Token} from '@astryxdesign/core/Token';
 import type {ProjectWorkspace} from '../../projects/shared/api';
 import type {VoiceSignal} from '../../composer/shared/api';
 import type {VoiceTurn} from '../../voice/shared/api';

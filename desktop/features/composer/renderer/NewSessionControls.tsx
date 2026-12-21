@@ -1,10 +1,6 @@
 import {memo, useMemo, useState, type ReactNode} from 'react';
-import {Button} from '@astryxdesign/core/Button';
+import {Button, HStack, Icon, Selector, Text, VStack} from '@astryxdesign/core';
 import {Dialog, DialogHeader} from '../../../ui/TileDialog';
-import {Icon} from '@astryxdesign/core/Icon';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Selector} from '@astryxdesign/core/Selector';
-import {Text} from '@astryxdesign/core/Text';
 import {harnessNames} from '../../../ui/harnessNames';
 import {FolderIcon} from 'lucide-react';
 import {harnessRecovery} from './harnessRecovery';
