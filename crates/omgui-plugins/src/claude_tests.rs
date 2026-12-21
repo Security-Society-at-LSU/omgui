@@ -3,10 +3,22 @@ use crate::Installed;
 use serde_json::json;
 use std::fs;
 
-#[test]
-fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
+fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config");
+    let plugins = config.join("plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    (temp, config, plugins)
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+}
+
+#[test]
+fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
+    let (temp, config, plugins) = fixture();
     let project = temp.path().join("project");
     let nested = project.join("packages").join("app");
     let other = temp.path().join("other");
@@ -15,8 +27,6 @@ fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
     }
     fs::write(project.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
     assert_ne!(git_root(&other), Some(temp.path()));
-    let plugins = config.join("plugins");
-    fs::create_dir_all(&plugins).unwrap();
     let registry = json!({"version": 2, "plugins": {
         "alpha@market": [{"scope": "user", "version": "1.0"}],
         "beta@market": [
@@ -27,7 +37,7 @@ fn project_scopes_filter_to_the_workspace_and_keep_overlapping_scopes() {
         "delta@market": [{"scope": "local", "projectPath": nested.to_string_lossy(), "version": "3.0"}],
         "epsilon@market": [{"scope": "local", "version": "9.0"}]
     }});
-    fs::write(plugins.join("installed_plugins.json"), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_json(&plugins.join("installed_plugins.json"), &registry);
     let inventory = list_at(&config, &plugins, &nested);
     let rows: Vec<_> = inventory.installed.rows.iter().map(|plugin| (plugin.id.as_str(), plugin.scope.as_deref())).collect();
     assert_eq!(
@@ -48,27 +58,25 @@ fn missing_catalogs_keep_other_marketplaces_and_installed_rows() {
     let plugins = temp.path().join("custom-plugin-cache");
     let cached = temp.path().join("cached");
     let empty = temp.path().join("empty-cache");
-    fs::create_dir_all(&plugins).unwrap();
-    fs::create_dir_all(&cached).unwrap();
     fs::create_dir_all(&empty).unwrap();
     let registry = json!({"version": 2, "plugins": {
         "alpha@cached": [{"scope": "user", "version": "1.0"}]
     }});
-    fs::write(plugins.join("installed_plugins.json"), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_json(&plugins.join("installed_plugins.json"), &registry);
     let catalog_path = cached.join("custom.json");
     let manifest = json!({"name": "cached", "plugins": [
         {"name": "alpha", "version": "1.0"},
         {"name": "delta", "version": "2.0"},
         {"name": "invalid", "version": 42}
     ]});
-    fs::write(&catalog_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    write_json(&catalog_path, &manifest);
     let marketplaces = json!({
         "cached": {"installLocation": cached.to_string_lossy(), "source": {"source": "git", "path": "custom.json"}},
         "file": {"installLocation": catalog_path.to_string_lossy(), "source": {"source": "file"}},
         "empty": {"installLocation": empty.to_string_lossy()},
         "hosted": {"source": {"source": "claude.ai"}}
     });
-    fs::write(plugins.join("known_marketplaces.json"), serde_json::to_vec(&marketplaces).unwrap()).unwrap();
+    write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
     let inventory = list_at(&config, &plugins, temp.path());
     let installed: Vec<_> = inventory.installed.rows.iter().map(|plugin| plugin.id.as_str()).collect();
     assert_eq!(installed, ["alpha@cached"]);
@@ -81,14 +89,11 @@ fn missing_catalogs_keep_other_marketplaces_and_installed_rows() {
 
 #[test]
 fn legacy_registry_is_read_as_user_scope() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
-    fs::create_dir_all(&plugins).unwrap();
+    let (temp, config, plugins) = fixture();
     let registry = json!({"version": 1, "plugins": {
         "legacy@market": {"version": "0.9", "installedAt": "2025-01-01T00:00:00Z", "installPath": temp.path().join("legacy")}
     }});
-    fs::write(plugins.join("installed_plugins.json"), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_json(&plugins.join("installed_plugins.json"), &registry);
     let inventory = list_at(&config, &plugins, temp.path());
     assert_eq!(inventory.installed.rows.len(), 1);
     let plugin = &inventory.installed.rows[0];
@@ -97,9 +102,7 @@ fn legacy_registry_is_read_as_user_scope() {
 
 #[test]
 fn unsupported_registry_version_and_synced_plugins_are_reported() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     fs::create_dir_all(plugins.join("synced").join("example")).unwrap();
     fs::write(plugins.join("installed_plugins.json"), br#"{"version":3,"plugins":{}}"#).unwrap();
     let inventory = list_at(&config, &plugins, temp.path());
@@ -111,24 +114,20 @@ fn unsupported_registry_version_and_synced_plugins_are_reported() {
 #[test]
 fn catalog_entries_carry_metadata_and_resolve_sources_inside_the_checkout() {
     use crate::Source;
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     let checkout = temp.path().join("checkout");
-    fs::create_dir_all(&plugins).unwrap();
     fs::create_dir_all(checkout.join("plugins").join("good")).unwrap();
-    fs::create_dir_all(checkout.join(".claude-plugin")).unwrap();
     let manifest = json!({"name": "market", "plugins": [
         {"name": "good", "version": "1.0", "description": "Nice", "author": {"name": "Ada"},
          "category": "review", "homepage": "https://example.com/good", "source": "./plugins/good"},
         {"name": "escape", "source": "../escape"}
     ]});
-    fs::write(checkout.join(".claude-plugin/marketplace.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    write_json(&checkout.join(".claude-plugin/marketplace.json"), &manifest);
     let marketplaces = json!({"market": {
         "installLocation": checkout.to_string_lossy(),
         "source": {"source": "git", "path": ".claude-plugin/marketplace.json"}
     }});
-    fs::write(plugins.join("known_marketplaces.json"), serde_json::to_vec(&marketplaces).unwrap()).unwrap();
+    write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
 
     let inventory = list_at(&config, &plugins, temp.path());
     let row = |name: &str| inventory.available.rows.iter().find(|plugin| plugin.name == name).unwrap();
@@ -144,18 +143,14 @@ fn catalog_entries_carry_metadata_and_resolve_sources_inside_the_checkout() {
 
 #[test]
 fn absolute_catalog_sources_are_shown_but_never_local() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     let checkout = temp.path().join("checkout");
     let outside = temp.path().join("outside");
-    fs::create_dir_all(checkout.join(".claude-plugin")).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    fs::create_dir_all(&plugins).unwrap();
     let manifest = json!({"plugins": [{"name": "outside", "source": outside.to_string_lossy()}]});
-    fs::write(checkout.join(".claude-plugin/marketplace.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    write_json(&checkout.join(".claude-plugin/marketplace.json"), &manifest);
     let marketplaces = json!({"market": {"installLocation": checkout.to_string_lossy(), "source": {"source": "git"}}});
-    fs::write(plugins.join("known_marketplaces.json"), serde_json::to_vec(&marketplaces).unwrap()).unwrap();
+    write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
 
     let inventory = list_at(&config, &plugins, temp.path());
     let row = &inventory.available.rows[0];
@@ -165,12 +160,8 @@ fn absolute_catalog_sources_are_shown_but_never_local() {
 
 #[test]
 fn catalog_metadata_enriches_every_scope_of_an_installed_plugin() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     let checkout = temp.path().join("checkout");
-    fs::create_dir_all(checkout.join(".claude-plugin")).unwrap();
-    fs::create_dir_all(&plugins).unwrap();
     let project = temp.path().join("project");
     fs::create_dir_all(&project).unwrap();
     let registry = json!({"version": 2, "plugins": {
@@ -179,11 +170,11 @@ fn catalog_metadata_enriches_every_scope_of_an_installed_plugin() {
             {"scope": "project", "projectPath": project.to_string_lossy(), "version": "1.0"}
         ]
     }});
-    fs::write(plugins.join("installed_plugins.json"), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_json(&plugins.join("installed_plugins.json"), &registry);
     let manifest = json!({"plugins": [{"name": "alpha", "description": "Nice"}]});
-    fs::write(checkout.join(".claude-plugin/marketplace.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    write_json(&checkout.join(".claude-plugin/marketplace.json"), &manifest);
     let marketplaces = json!({"market": {"installLocation": checkout.to_string_lossy(), "source": {"source": "git"}}});
-    fs::write(plugins.join("known_marketplaces.json"), serde_json::to_vec(&marketplaces).unwrap()).unwrap();
+    write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
 
     let inventory = list_at(&config, &plugins, &project);
     assert_eq!(inventory.installed.rows.len(), 2);
@@ -193,18 +184,14 @@ fn catalog_metadata_enriches_every_scope_of_an_installed_plugin() {
 
 #[test]
 fn the_same_name_in_two_catalogs_stays_two_plugins() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
-    fs::create_dir_all(&plugins).unwrap();
+    let (temp, config, plugins) = fixture();
     let mut marketplaces = serde_json::Map::new();
     for name in ["one", "two"] {
         let checkout = temp.path().join(name);
-        fs::create_dir_all(checkout.join(".claude-plugin")).unwrap();
-        fs::write(checkout.join(".claude-plugin/marketplace.json"), br#"{"plugins":[{"name":"dup","source":"./dup"}]}"#).unwrap();
+        write_json(&checkout.join(".claude-plugin/marketplace.json"), &json!({"plugins":[{"name":"dup","source":"./dup"}]}));
         marketplaces.insert(name.into(), json!({"installLocation": checkout.to_string_lossy(), "source": {"source": "git"}}));
     }
-    fs::write(plugins.join("known_marketplaces.json"), serde_json::to_vec(&marketplaces).unwrap()).unwrap();
+    write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
 
     let inventory = list_at(&config, &plugins, temp.path());
     let ids: Vec<_> = inventory.available.rows.iter().map(|plugin| plugin.id.as_str()).collect();
@@ -213,12 +200,9 @@ fn the_same_name_in_two_catalogs_stays_two_plugins() {
 
 #[test]
 fn enabled_state_comes_from_the_scope_settings() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     let project = temp.path().join("project");
     fs::create_dir_all(project.join(".claude")).unwrap();
-    fs::create_dir_all(&plugins).unwrap();
     let registry = json!({"version": 2, "plugins": {
         "alpha@market": [{"scope": "user", "version": "1.0"}],
         "beta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "2.0"}],
@@ -227,7 +211,7 @@ fn enabled_state_comes_from_the_scope_settings() {
         "gamma@market": [{"scope": "local", "projectPath": project.to_string_lossy(), "version": "3.0"}],
         "tool@builtin": [{"scope": "user", "version": "unknown"}]
     }});
-    fs::write(plugins.join("installed_plugins.json"), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_json(&plugins.join("installed_plugins.json"), &registry);
     fs::write(config.join("settings.json"), br#"{"enabledPlugins":{"alpha@market":false}}"#).unwrap();
     fs::write(project.join(".claude/settings.json"), br#"{"enabledPlugins":{"beta@market":true,"delta@market":false}}"#).unwrap();
     fs::write(project.join(".claude/settings.local.json"), br#"{"enabledPlugins":{"gamma@market":false}}"#).unwrap();
@@ -247,18 +231,15 @@ fn enabled_state_comes_from_the_scope_settings() {
 
 #[test]
 fn unreadable_or_ill_typed_settings_leave_the_enable_state_unknown() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     let project = temp.path().join("project");
     fs::create_dir_all(project.join(".claude")).unwrap();
-    fs::create_dir_all(&plugins).unwrap();
     let registry = json!({"version": 2, "plugins": {
         "alpha@market": [{"scope": "user", "version": "1.0"}],
         "beta@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "2.0"}],
         "gamma@market": [{"scope": "project", "projectPath": project.to_string_lossy(), "version": "3.0"}]
     }});
-    fs::write(plugins.join("installed_plugins.json"), serde_json::to_vec(&registry).unwrap()).unwrap();
+    write_json(&plugins.join("installed_plugins.json"), &registry);
     fs::write(config.join("settings.json"), b"{not json").unwrap();
     fs::write(project.join(".claude/settings.json"), br#"{"enabledPlugins":{"beta@market":"yes","gamma@market":true}}"#).unwrap();
     let inventory = list_at(&config, &plugins, &project);
@@ -275,15 +256,11 @@ fn unreadable_or_ill_typed_settings_leave_the_enable_state_unknown() {
 
 #[test]
 fn builtin_catalog_rows_are_excluded() {
-    let temp = tempfile::tempdir().unwrap();
-    let config = temp.path().join("config");
-    let plugins = config.join("plugins");
+    let (temp, config, plugins) = fixture();
     let checkout = temp.path().join("checkout");
-    fs::create_dir_all(checkout.join(".claude-plugin")).unwrap();
-    fs::create_dir_all(&plugins).unwrap();
-    fs::write(checkout.join(".claude-plugin/marketplace.json"), br#"{"plugins":[{"name":"tool","source":"./tool"}]}"#).unwrap();
+    write_json(&checkout.join(".claude-plugin/marketplace.json"), &json!({"plugins":[{"name":"tool","source":"./tool"}]}));
     let marketplaces = json!({"builtin": {"installLocation": checkout.to_string_lossy(), "source": {"source": "git"}}});
-    fs::write(plugins.join("known_marketplaces.json"), serde_json::to_vec(&marketplaces).unwrap()).unwrap();
+    write_json(&plugins.join("known_marketplaces.json"), &marketplaces);
     let inventory = list_at(&config, &plugins, temp.path());
     assert!(inventory.available.rows.is_empty());
 }
