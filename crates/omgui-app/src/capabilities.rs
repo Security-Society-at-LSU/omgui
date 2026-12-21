@@ -7,7 +7,6 @@ use omgui_session::{library::Library, services::Sessions};
 use omgui_settings_api::{ProjectTools, SandboxSettings};
 use omgui_util_api::error::Result;
 use tokio::sync::broadcast;
-use omgui_p2p::{NodeConfig, NodeSlot, RemoteSession, binding::{Peers, RemoteBinding}};
 use crate::Application;
 
 impl Application {
@@ -65,36 +64,5 @@ impl Sessions for Application {
 
     fn launch_admission_status(&self) -> LaunchAdmissionStatus {
         Application::launch_admission_status(self)
-    }
-}
-
-#[async_trait::async_trait]
-impl Peers for Application {
-    fn peer_slot(&self) -> &NodeSlot {
-        Application::peer_slot(self)
-    }
-
-    async fn start_peer_node(&self, config: NodeConfig) -> Result<()> {
-        Application::start_peer_node(self, config).await
-    }
-
-    async fn stop_peer_node(&self) {
-        Application::stop_peer_node(self).await
-    }
-
-    fn cached_remote_sessions(&self) -> Vec<RemoteSession> {
-        Application::cached_remote_sessions(self)
-    }
-
-    async fn open_remote_session(&self, peer: &str, session: &str) -> Result<RemoteBinding> {
-        Application::open_remote_session(self, peer, session).await
-    }
-
-    fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
-        Application::close_remote_session(self, binding)
-    }
-
-    async fn fork_remote_session(&self, peer: &str, session: &str) -> Result<String> {
-        Application::fork_remote_session(self, peer, session).await
     }
 }

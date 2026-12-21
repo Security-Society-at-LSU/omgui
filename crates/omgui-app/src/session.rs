@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use omgui_bus::{Changes, SessionWriter};
+use omgui_p2p::binding::Peers;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_api::{BtwRecord, DeliveryError, Feature, Prompt, SessionEvent, SessionState};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};

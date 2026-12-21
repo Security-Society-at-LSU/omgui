@@ -16,7 +16,7 @@ use crate::{AppEvent, Application, Inner};
 
 use omgui_p2p::RemoteSession;
 
-use omgui_p2p::binding::{RemoteBinding, closed, key};
+use omgui_p2p::binding::{Peers, RemoteBinding, closed, key};
 
 #[derive(Default)]
 pub(crate) struct RemoteSessions {
@@ -81,39 +81,11 @@ impl Drop for OpenRemote {
 
 fn no_peer() -> Error { omgui_util_api::error::err(Errc::Closed, "the peer node isn't running") }
 
-impl Application {
-    pub fn peer_slot(&self) -> &NodeSlot { &self.0.remote.peer }
+#[async_trait::async_trait]
+impl Peers for Application {
+    fn peer_slot(&self) -> &NodeSlot { &self.0.remote.peer }
 
-    pub fn peer_drivers(&self, session: &str) -> Vec<PeerId> {
-        let live = self.library().live(session);
-        let mut drivers = self.0.remote.drivers.locked();
-        if let Some(entry) = drivers.get(session)
-            && live.as_ref().is_some_and(|live| Arc::as_ptr(&live.writer) == entry.writer.as_ptr())
-        {
-            return entry.peers.clone();
-        }
-        drivers.remove(session);
-        Vec::new()
-    }
-
-    pub fn peer_remote_guard(&self) -> impl Fn(&str, &str, Action) -> bool + Send + Sync + 'static {
-        let weak = Arc::downgrade(&self.0);
-        move |session, host, action| {
-            let Some(inner) = weak.upgrade() else { return false };
-            let app = Application(inner);
-            let lineage = app.delegation_launchers(session).unwrap_or_else(|_| vec![session.to_owned()]);
-            let mut drivers = Vec::new();
-            for launcher in &lineage {
-                for peer in app.peer_drivers(launcher) {
-                    if !drivers.contains(&peer) { drivers.push(peer); }
-                }
-            }
-            if drivers.is_empty() { return true; }
-            app.peer_slot().get().is_some_and(|node| drivers.iter().all(|peer| node.allows_ssh(peer, host, action)))
-        }
-    }
-
-    pub async fn start_peer_node(&self, config: NodeConfig) -> Result<()> {
+    async fn start_peer_node(&self, config: NodeConfig) -> Result<()> {
         let app = self.clone();
         let node = tokio::task::spawn_blocking(move || {
             let data = app.data_dir();
@@ -149,32 +121,15 @@ impl Application {
         started
     }
 
-    pub fn detach_peer_node(&self) -> Option<Node> {
-        let (node, events, retired) = {
-            let mut bindings = self.0.remote.bindings.locked();
-            bindings.generation += 1;
-            let node = self.peer_slot().get();
-            self.peer_slot().set(None);
-            (node, bindings.events.take(), std::mem::take(&mut bindings.open))
-        };
-        drop(events);
-        drop(retired);
-        node
-    }
-
-    pub async fn stop_peer_node(&self) {
+    async fn stop_peer_node(&self) {
         if let Some(node) = self.detach_peer_node() { node.stop().await; }
     }
 
-    pub async fn list_remote_sessions(&self, peer: &str) -> Result<Vec<RemoteSession>> {
-        self.peer_slot().get().ok_or_else(no_peer)?.list_remote(peer).await
-    }
-
-    pub fn cached_remote_sessions(&self) -> Vec<RemoteSession> {
+    fn cached_remote_sessions(&self) -> Vec<RemoteSession> {
         self.peer_slot().get().map_or_else(Vec::new, |node| node.remote_sessions())
     }
 
-    pub async fn open_remote_session(&self, peer: &str, session: &str) -> Result<RemoteBinding> {
+    async fn open_remote_session(&self, peer: &str, session: &str) -> Result<RemoteBinding> {
         let peer = Node::parse_key(peer)?.to_string();
         let id = key(&peer, session);
         let (node, generation) = {
@@ -194,7 +149,7 @@ impl Application {
         Ok(binding)
     }
 
-    pub fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
+    fn close_remote_session(&self, binding: &RemoteBinding) -> bool {
         let retired = {
             let mut bindings = self.0.remote.bindings.locked();
             if !bindings.open.get(binding.id()).is_some_and(|open| open.binding.same_binding(binding)) {
@@ -206,8 +161,52 @@ impl Application {
         true
     }
 
-    pub async fn fork_remote_session(&self, peer: &str, session: &str) -> Result<String> {
+    async fn fork_remote_session(&self, peer: &str, session: &str) -> Result<String> {
         self.peer_slot().get().ok_or_else(no_peer)?.fork_remote(peer, session).await
+    }
+}
+
+impl Application {
+    pub fn peer_drivers(&self, session: &str) -> Vec<PeerId> {
+        let live = self.library().live(session);
+        let mut drivers = self.0.remote.drivers.locked();
+        if let Some(entry) = drivers.get(session)
+            && live.as_ref().is_some_and(|live| Arc::as_ptr(&live.writer) == entry.writer.as_ptr())
+        {
+            return entry.peers.clone();
+        }
+        drivers.remove(session);
+        Vec::new()
+    }
+
+    pub fn peer_remote_guard(&self) -> impl Fn(&str, &str, Action) -> bool + Send + Sync + 'static {
+        let weak = Arc::downgrade(&self.0);
+        move |session, host, action| {
+            let Some(inner) = weak.upgrade() else { return false };
+            let app = Application(inner);
+            let lineage = app.delegation_launchers(session).unwrap_or_else(|_| vec![session.to_owned()]);
+            let mut drivers = Vec::new();
+            for launcher in &lineage {
+                for peer in app.peer_drivers(launcher) {
+                    if !drivers.contains(&peer) { drivers.push(peer); }
+                }
+            }
+            if drivers.is_empty() { return true; }
+            app.peer_slot().get().is_some_and(|node| drivers.iter().all(|peer| node.allows_ssh(peer, host, action)))
+        }
+    }
+
+    pub fn detach_peer_node(&self) -> Option<Node> {
+        let (node, events, retired) = {
+            let mut bindings = self.0.remote.bindings.locked();
+            bindings.generation += 1;
+            let node = self.peer_slot().get();
+            self.peer_slot().set(None);
+            (node, bindings.events.take(), std::mem::take(&mut bindings.open))
+        };
+        drop(events);
+        drop(retired);
+        node
     }
 
     async fn apply_peer_request(&self, event: NodeEvent) {
