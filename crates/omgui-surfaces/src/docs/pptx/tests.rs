@@ -1,32 +1,11 @@
 use super::model::*;
 use super::*;
+use crate::docs::ooxml::tests::{rels, zip_parts};
 use omgui_util_api::error::Errc;
 use proptest::prelude::*;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 
 const NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
-
-fn zip_parts(parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, data) in parts {
-        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(data).unwrap();
-    }
-    zip.finish().unwrap().into_inner()
-}
-
-fn rels(entries: &[(&str, &str, &str)]) -> Vec<u8> {
-    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let body: String = entries
-        .iter()
-        .map(|(id, kind, target)| {
-            let mode = if target.starts_with("http") { r#" TargetMode="External""# } else { "" };
-            let kind = if kind.starts_with("http") { (*kind).to_owned() } else { format!("{rel}/{kind}") };
-            format!(r#"<Relationship Id="{id}" Type="{kind}" Target="{target}"{mode}/>"#)
-        })
-        .collect();
-    format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#).into_bytes()
-}
 
 fn tree_with(root: &str, attrs: &str, before: &str, shapes: &str, after: &str) -> Vec<u8> {
     format!(r#"<?xml version="1.0" encoding="UTF-8"?><p:{root} {NS} {attrs}><p:cSld>{before}<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/></p:nvGrpSpPr><p:grpSpPr/>{shapes}</p:spTree></p:cSld>{after}</p:{root}>"#).into_bytes()
@@ -522,4 +501,33 @@ fn deeply_nested_groups_are_capped_with_a_notice() {
     let (notices, pixel) = nest(10);
     assert!(notices.is_empty(), "{notices:?}");
     assert_eq!(pixel, Some([255, 0, 0, 255]));
+}
+
+#[test]
+fn inline_table_styles_resolve_bands_headers_and_cell_overrides() {
+    let slide = tree("sld", r#"<p:graphicFrame><a:graphic><a:graphicData><a:tbl>
+        <a:tblPr firstRow="1" bandCol="1" bandRow="1">
+            <a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId>
+            <a:tableStyle>
+                <a:wholeTbl><a:tcStyle><a:tcBdr><a:insideV><a:ln w="25400"><a:solidFill><a:prstClr val="red"/></a:solidFill></a:ln></a:insideV></a:tcBdr></a:tcStyle></a:wholeTbl>
+                <a:band1H><a:tcStyle><a:fill><a:solidFill><a:prstClr val="red"/></a:solidFill></a:fill></a:tcStyle></a:band1H>
+                <a:band1V><a:tcStyle><a:fill><a:solidFill><a:prstClr val="lime"/></a:solidFill></a:fill></a:tcStyle></a:band1V>
+                <a:firstRow><a:tcStyle><a:fill><a:solidFill><a:prstClr val="blue"/></a:solidFill></a:fill></a:tcStyle></a:firstRow>
+            </a:tableStyle>
+        </a:tblPr>
+        <a:tr><a:tc/><a:tc><a:tcPr><a:noFill/></a:tcPr></a:tc></a:tr>
+        <a:tr><a:tc/><a:tc/></a:tr>
+    </a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#);
+    let doc = PptxDoc::parse(&zip_parts(&[
+        ("ppt/presentation.xml", presentation(1, "")),
+        ("ppt/_rels/presentation.xml.rels", presentation_rels(1)),
+        ("ppt/slides/slide1.xml", slide),
+    ])).unwrap();
+    let ElementKind::Table(t) = &doc.model.slides[0].elements[0].kind else { panic!("table") };
+    assert_eq!(t.rows[0].cells[0].fill, Fill::Solid(Color([0, 0, 255, 255])));
+    assert_eq!(t.rows[0].cells[1].fill, Fill::None);
+    assert_eq!(t.rows[1].cells[0].fill, Fill::Solid(Color([0, 255, 0, 255])));
+    assert_eq!(t.rows[1].cells[1].fill, Fill::Solid(Color([255, 0, 0, 255])));
+    assert_eq!(t.rows[1].cells[0].borders[1].as_ref().unwrap().width, 2.0);
+    assert!(t.rows[1].cells[1].borders[1].is_none());
 }

@@ -1,23 +1,6 @@
 use super::*;
+use crate::docs::ooxml::tests::{rels, zip_parts};
 use std::io::Write as _;
-
-fn zip_parts(parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, data) in parts {
-        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(data).unwrap();
-    }
-    zip.finish().unwrap().into_inner()
-}
-
-fn rels(entries: &[(&str, &str, &str)]) -> Vec<u8> {
-    let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-    let body: String = entries
-        .iter()
-        .map(|(id, kind, target)| format!(r#"<Relationship Id="{id}" Type="{rel}/{kind}" Target="{target}"/>"#))
-        .collect();
-    format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{body}</Relationships>"#).into_bytes()
-}
 
 const R: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 

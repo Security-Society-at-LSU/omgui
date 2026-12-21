@@ -1,5 +1,5 @@
 use super::model::*;
-use super::text::TextLayer;
+use super::text::TextDefaults;
 use super::theme::{ClrMap, Colors, Theme};
 use super::timing::{parse_timing, parse_transition};
 use super::xml::{self, Node, UNSUPPORTED};
@@ -75,7 +75,7 @@ pub(crate) struct Layout {
 }
 
 struct ShapeContext<'a> {
-    sources: &'a [&'a Node],
+    sources: [Option<&'a Node>; 2],
     placeholder: Option<&'a Placeholder>,
     map: &'a Map,
     raw: &'a RawXfrm,
@@ -185,36 +185,38 @@ fn non_visual(node: &Node) -> Option<&Node> {
     node.children.iter().find(|c| c.name.starts_with("nv") && c.name.ends_with("Pr"))
 }
 
-pub(crate) fn placeholder_of(node: &Node) -> Option<Placeholder> {
-    let ph = non_visual(node)?.child("nvPr")?.child("ph")?;
-    Some(Placeholder {
-        kind: ph.attr("type").unwrap_or("obj").to_owned(),
-        idx: ph.int("idx").map(|i| i.max(0) as u32),
-    })
+fn placeholder_of(node: &Node) -> Option<(&str, Option<u32>)> {
+    let ph = non_visual(node)?.path(&["nvPr", "ph"])?;
+    Some((ph.attr("type").unwrap_or("obj"), ph.int("idx").map(|i| i.max(0) as u32)))
 }
 
 fn find_placeholder<'n>(root: &'n Node, kind: &str, idx: Option<u32>) -> Option<&'n Node> {
     let tree = root.path(&["cSld", "spTree"])?;
-    let with_ph = || tree.children.iter().filter_map(|c| Some((c, placeholder_of(c)?)));
-    if let Some(idx) = idx
-        && let Some((node, _)) = with_ph().find(|(_, p)| p.idx == Some(idx))
-    {
-        return Some(node);
+    let (mut exact, mut family) = (None, None);
+    for node in &tree.children {
+        let Some((candidate, index)) = placeholder_of(node) else { continue };
+        if idx.is_some() && idx == index {
+            return Some(node);
+        }
+        if candidate == kind {
+            if idx.is_none() {
+                return Some(node);
+            }
+            exact.get_or_insert(node);
+        } else if placeholder_family(candidate) == placeholder_family(kind) {
+            family.get_or_insert(node);
+        }
     }
-    let family = placeholder_family(kind);
-    with_ph().find(|(_, p)| p.kind == kind).or_else(|| with_ph().find(|(_, p)| placeholder_family(&p.kind) == family)).map(|(n, _)| n)
+    exact.or(family)
 }
 
-pub(crate) fn placeholder_sources<'a>(s: &Scope<'a>, ph: &Placeholder) -> Vec<&'a Node> {
-    match s.origin {
-        Origin::Slide => {
-            let layout = s.layout.and_then(|l| find_placeholder(&l.root, &ph.kind, ph.idx));
-            let kind = layout.and_then(placeholder_of).map_or_else(|| ph.kind.clone(), |p| p.kind);
-            find_placeholder(&s.master.root, &kind, None).into_iter().chain(layout).collect()
-        }
-        Origin::Layout => find_placeholder(&s.master.root, &ph.kind, None).into_iter().collect(),
-        Origin::Master => Vec::new(),
+fn placeholder_sources<'a>(s: &Scope<'a>, ph: &Placeholder) -> [Option<&'a Node>; 2] {
+    if s.origin == Origin::Master {
+        return [None; 2];
     }
+    let layout = s.layout.filter(|_| s.origin == Origin::Slide).and_then(|l| find_placeholder(&l.root, &ph.kind, ph.idx));
+    let kind = layout.and_then(placeholder_of).map_or(ph.kind.as_str(), |(kind, _)| kind);
+    [find_placeholder(&s.master.root, kind, None), layout]
 }
 
 pub(crate) struct Loader<'b> {
@@ -312,6 +314,21 @@ fn read_rels(pkg: &mut Package<'_>, part: &str) -> Result<Rels> {
         rels.push(Rel { id: id.to_owned(), kind: kind.to_owned(), target, external });
     }
     Ok(Rels(rels))
+}
+
+impl Line {
+    pub(super) fn new(width: f32, fill: Fill) -> Self {
+        Self {
+            width,
+            fill,
+            dash: Dash::Solid,
+            cap: LineCap::Flat,
+            join: LineJoin::Round,
+            head: None,
+            tail: None,
+            compound: "sng".into(),
+        }
+    }
 }
 
 impl<'b> Loader<'b> {
@@ -439,7 +456,10 @@ impl<'b> Loader<'b> {
         if let Some(pr) = bg.child("bgPr") {
             return self.fill_in(s, s.colors, pr, &Fill::None);
         }
-        let r = bg.child("bgRef")?;
+        self.fill_ref(s, bg.child("bgRef")?)
+    }
+
+    fn fill_ref(&self, s: &Scope<'_>, r: &Node) -> Option<Fill> {
         let idx = r.int("idx")?;
         let theme = s.theme();
         let entry = match idx {
@@ -495,7 +515,7 @@ impl<'b> Loader<'b> {
         }
         let nv = non_visual(node);
         let c_nv = nv.and_then(|n| n.child("cNvPr"));
-        let placeholder = placeholder_of(node);
+        let placeholder = placeholder_of(node).map(|(kind, idx)| Placeholder { kind: kind.to_owned(), idx });
         let sources = placeholder.as_ref().map(|ph| placeholder_sources(s, ph)).unwrap_or_default();
         let own_xfrm = match node.name.as_str() {
             "graphicFrame" => node.child("xfrm"),
@@ -503,7 +523,7 @@ impl<'b> Loader<'b> {
             _ => node.path(&["spPr", "xfrm"]),
         };
         let raw = own_xfrm
-            .or_else(|| sources.iter().rev().find_map(|n| n.path(&["spPr", "xfrm"])))
+            .or_else(|| sources.iter().rev().flatten().find_map(|n| n.path(&["spPr", "xfrm"])))
             .map(raw_xfrm)
             .unwrap_or_default();
         let name = c_nv.and_then(|c| c.attr("name")).unwrap_or_default().to_owned();
@@ -513,14 +533,13 @@ impl<'b> Loader<'b> {
                 let fill = pr.and_then(|p| self.fill_in(s, s.colors, p, group_fill)).unwrap_or_else(|| group_fill.clone());
                 ElementKind::Group(self.tree(s, node, &map.group(&raw), &fill)?)
             }
-            "pic" => ElementKind::Picture(self.picture(s, node, &sources, &raw)),
             "graphicFrame" => match self.graphic_frame(s, node, map, &raw, &name)? {
                 Some(kind) => kind,
                 None => return Ok(None),
             },
             _ => {
-                let context = ShapeContext { sources: &sources, placeholder: placeholder.as_ref(), map, raw: &raw, group_fill };
-                ElementKind::Shape(self.shape(s, node, context))
+                let context = ShapeContext { sources, placeholder: placeholder.as_ref(), map, raw: &raw, group_fill };
+                self.shape(s, node, context)
             }
         };
         Ok(Some(Element {
@@ -535,94 +554,70 @@ impl<'b> Loader<'b> {
         }))
     }
 
-    fn shape(&self, s: &Scope<'_>, node: &Node, context: ShapeContext<'_>) -> ShapeElement {
+    fn shape(&self, s: &Scope<'_>, node: &Node, context: ShapeContext<'_>) -> ElementKind {
         let ShapeContext { sources, placeholder, map, raw, group_fill } = context;
-        let sp_pr = node.child("spPr");
-        let props: Vec<&Node> = sources.iter().filter_map(|n| n.child("spPr")).chain(sp_pr).collect();
+        let props = [sources[0], sources[1], Some(node)].map(|n| n?.child("spPr"));
         let style = node.child("style");
-        let geometry = props.iter().rev().find_map(|p| geometry(p, raw)).unwrap_or_else(rect_geometry);
-        let fill = props
-            .iter()
-            .rev()
+        let appearance = || {
+            let geometry = props.iter().rev().flatten().find_map(|p| geometry(p, raw)).unwrap_or_else(rect_geometry);
+            let line = self.line(s, style, props.iter().flatten().filter_map(|p| p.child("ln")));
+            (geometry, line, self.shadow(s, style, &props))
+        };
+        if node.name == "pic" {
+            let fill = node.child("blipFill").map_or(
+                ImageFill { image: None, svg: None, crop: (0.0, 0.0, 0.0, 0.0), alpha: 1.0, tile: false },
+                |b| self.image_fill(s, b),
+            );
+            let media = non_visual(node).and_then(|n| n.child("nvPr")).and_then(|pr| {
+                let (kind, el) = [("videoFile", MediaKind::Video), ("quickTimeFile", MediaKind::Video), ("audioFile", MediaKind::Audio), ("wavAudioFile", MediaKind::Audio)]
+                    .into_iter()
+                    .find_map(|(name, kind)| pr.child(name).map(|el| (kind, el)))?;
+                let rid = pr.find("media").and_then(|m| m.rel_attr("embed")).or_else(|| el.rel_attr("link").or_else(|| el.rel_attr("embed")));
+                Some(Media { kind, target: rid.and_then(|id| s.rels.get(id)).map(|r| r.target.clone()) })
+            });
+            let (geometry, line, shadow) = appearance();
+            return ElementKind::Picture(Picture { fill, geometry, line, shadow, media });
+        }
+        let fill = props.iter().rev().flatten()
             .find_map(|p| self.fill_in(s, s.colors, p, group_fill))
-            .or_else(|| self.style_fill(s, style))
+            .or_else(|| self.fill_ref(s, style?.child("fillRef")?))
             .unwrap_or_default();
-        let line = self.line(s, style, &props);
-        let shadow = self.shadow(s, style, &props);
+        let (geometry, line, shadow) = appearance();
         let text = node.child("txBody").map(|tx| {
-            let mut layers = Vec::new();
-            let mut bodies: Vec<&Node> = Vec::new();
-            match placeholder {
-                Some(ph) => {
-                    layers.extend(s.master.text_style(&ph.kind).map(TextLayer::List));
-                    for src in sources {
-                        layers.extend(src.path(&["txBody", "lstStyle"]).map(TextLayer::List));
-                        bodies.extend(src.path(&["txBody", "bodyPr"]));
-                    }
-                }
-                None => layers.extend(self.default_text.as_ref().map(TextLayer::List)),
-            }
-            layers.extend(self.font_ref(s, style));
-            let mut body = self.text_body(s, tx, &bodies, layers);
-            if let Some(t) = node.child("txXfrm") {
-                body.rect = Some(map.xfrm(&raw_xfrm(t)));
-            }
+            let list = match placeholder {
+                Some(ph) => s.master.text_style(&ph.kind),
+                None => self.default_text.as_ref(),
+            };
+            let font = style.and_then(|st| st.child("fontRef"));
+            let mut body = self.text_body(s, tx, TextDefaults {
+                list,
+                parents: sources.map(|n| n?.child("txBody")),
+                font: font.and_then(|r| s.theme().font_ref(r)),
+                color: font.and_then(|r| s.colors.color_in(r)),
+                ..Default::default()
+            });
+            body.rect = node.child("txXfrm").map(|t| map.xfrm(&raw_xfrm(t)));
             body
         });
-        ShapeElement { geometry, fill, line, shadow, text, connector: node.name == "cxnSp" }
+        ElementKind::Shape(ShapeElement { geometry, fill, line, shadow, text, connector: node.name == "cxnSp" })
     }
 
-    pub fn font_ref<'n>(&self, s: &Scope<'_>, style: Option<&'n Node>) -> Option<TextLayer<'n>> {
-        let r = style?.child("fontRef")?;
-        let font = match r.attr("idx") {
-            Some("major") => Some(s.theme().major.clone()),
-            Some("minor") => Some(s.theme().minor.clone()),
-            _ => None,
-        };
-        Some(TextLayer::Font { font, color: s.colors.color_in(r), bold: None, italic: None })
-    }
-
-    fn style_fill(&self, s: &Scope<'_>, style: Option<&Node>) -> Option<Fill> {
-        let r = style?.child("fillRef")?;
-        let idx = r.int("idx")?;
-        let entry = match idx {
-            1001.. => s.theme().bg_fills.get((idx - 1001) as usize),
-            1..=999 => s.theme().fills.get((idx - 1) as usize),
-            _ => return Some(Fill::None),
-        }?;
-        self.fill_node(s, s.colors.with_placeholder(s.colors.color_in(r)), entry, &Fill::None)
-    }
-
-    pub fn line(&self, s: &Scope<'_>, style: Option<&Node>, props: &[&Node]) -> Option<Line> {
-        let mut line = Line {
-            width: 0.75,
-            fill: Fill::None,
-            dash: Dash::Solid,
-            cap: LineCap::Flat,
-            join: LineJoin::Round,
-            head: None,
-            tail: None,
-            compound: "sng".into(),
-        };
-        let mut any = false;
+    pub fn line<'n>(&self, s: &Scope<'_>, style: Option<&Node>, lines: impl IntoIterator<Item = &'n Node>) -> Option<Line> {
+        let mut line = Line::new(0.75, Fill::None);
         if let Some(r) = style.and_then(|st| st.child("lnRef"))
             && let Some(idx) = r.int("idx").filter(|i| *i > 0)
             && let Some(entry) = s.theme().lines.get((idx - 1) as usize)
         {
             self.apply_line(s, s.colors.with_placeholder(s.colors.color_in(r)), &mut line, entry);
-            any = true;
         }
-        for ln in props.iter().filter_map(|p| p.child("ln")) {
+        for ln in lines {
             self.apply_line(s, s.colors, &mut line, ln);
-            any = true;
         }
-        (any && line.fill != Fill::None).then_some(line)
+        (line.fill != Fill::None).then_some(line)
     }
 
     pub fn apply_line(&self, s: &Scope<'_>, colors: Colors<'_>, line: &mut Line, ln: &Node) {
-        if let Some(w) = emu_attr(ln, "w") {
-            line.width = w;
-        }
+        line.width = emu_attr(ln, "w").unwrap_or(line.width);
         match ln.attr("cap") {
             Some("rnd") => line.cap = LineCap::Round,
             Some("sq") => line.cap = LineCap::Square,
@@ -664,12 +659,13 @@ impl<'b> Loader<'b> {
         }
     }
 
-    pub fn shadow(&self, s: &Scope<'_>, style: Option<&Node>, props: &[&Node]) -> Option<Shadow> {
-        if let Some(effects) = props.iter().rev().find_map(|p| p.child("effectLst")) {
+    fn shadow(&self, s: &Scope<'_>, style: Option<&Node>, props: &[Option<&Node>]) -> Option<Shadow> {
+        if let Some(effects) = props.iter().rev().flatten().find_map(|p| p.child("effectLst")) {
             return effects.child("outerShdw").map(|o| outer_shadow(s.colors, o));
         }
         let r = style?.child("effectRef")?;
-        let entry = s.theme().effects.get((r.int("idx")? - 1).max(0) as usize).filter(|_| r.int("idx") > Some(0))?;
+        let idx = r.int("idx").filter(|i| *i > 0)?;
+        let entry = s.theme().effects.get((idx - 1) as usize)?;
         let o = entry.path(&["effectLst", "outerShdw"])?;
         Some(outer_shadow(s.colors.with_placeholder(s.colors.color_in(r)), o))
     }
@@ -742,30 +738,6 @@ impl<'b> Loader<'b> {
             crop,
             alpha: blip.and_then(|b| b.child("alphaModFix")).map_or(1.0, |a| a.num("amt").unwrap_or(100_000.0) as f32 / 100_000.0),
             tile: blip_fill.child("tile").is_some(),
-        }
-    }
-
-    fn picture(&self, s: &Scope<'_>, node: &Node, sources: &[&Node], raw: &RawXfrm) -> Picture {
-        let props: Vec<&Node> = sources.iter().filter_map(|n| n.child("spPr")).chain(node.child("spPr")).collect();
-        let style = node.child("style");
-        let fill = node.child("blipFill").map_or(
-            ImageFill { image: None, svg: None, crop: (0.0, 0.0, 0.0, 0.0), alpha: 1.0, tile: false },
-            |b| self.image_fill(s, b),
-        );
-        let nv_pr = non_visual(node).and_then(|n| n.child("nvPr"));
-        let media = nv_pr.and_then(|pr| {
-            let (kind, el) = [("videoFile", MediaKind::Video), ("quickTimeFile", MediaKind::Video), ("audioFile", MediaKind::Audio), ("wavAudioFile", MediaKind::Audio)]
-                .into_iter()
-                .find_map(|(name, kind)| pr.child(name).map(|el| (kind, el)))?;
-            let rid = pr.find("media").and_then(|m| m.rel_attr("embed")).or_else(|| el.rel_attr("link").or_else(|| el.rel_attr("embed")));
-            Some(Media { kind, target: rid.and_then(|id| s.rels.get(id)).map(|r| r.target.clone()) })
-        });
-        Picture {
-            fill,
-            geometry: props.iter().rev().find_map(|p| geometry(p, raw)).unwrap_or_else(rect_geometry),
-            line: self.line(s, style, &props),
-            shadow: self.shadow(s, style, &props),
-            media,
         }
     }
 
@@ -883,7 +855,7 @@ fn notes_text(root: &Node) -> Option<String> {
     let tree = root.path(&["cSld", "spTree"])?;
     let mut lines = Vec::new();
     for sp in &tree.children {
-        if placeholder_of(sp).is_none_or(|p| p.kind != "body") {
+        if placeholder_of(sp).is_none_or(|(kind, _)| kind != "body") {
             continue;
         }
         for p in sp.child("txBody").into_iter().flat_map(|t| t.all("p")) {

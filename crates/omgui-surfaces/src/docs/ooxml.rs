@@ -115,3 +115,31 @@ pub(crate) fn find_attr<'e>(e: &'e BytesStart<'_>, matches: impl Fn(QName<'_>) -
 pub(crate) fn attr<'e>(e: &'e BytesStart<'_>, local: &str) -> XmlResult<Option<Cow<'e, str>>> {
     find_attr(e, |key| key.local_name().as_ref() == local)
 }
+
+// Office list numbering repeats a letter after Z, unlike spreadsheet columns.
+pub(super) fn letters(n: u32, upper: bool) -> String {
+    let i = n.max(1) - 1;
+    let first = if upper { b'A' } else { b'a' };
+    std::iter::repeat_n(char::from(first + (i % 26) as u8), (i / 26 + 1) as usize).collect()
+}
+
+pub(super) fn roman(mut n: u32, upper: bool) -> String {
+    const NUMERALS: [(u32, &str); 13] = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
+        (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ];
+    let mut out = String::new();
+    for (value, numeral) in NUMERALS {
+        while n >= value {
+            out.push_str(numeral);
+            n -= value;
+        }
+    }
+    if !upper {
+        out.make_ascii_lowercase();
+    }
+    out
+}
+
+#[cfg(test)]
+pub(super) mod tests;

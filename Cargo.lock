@@ -4196,6 +4196,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "svgtypes",
  "tempfile",
  "tiny-skia",
  "tokio",

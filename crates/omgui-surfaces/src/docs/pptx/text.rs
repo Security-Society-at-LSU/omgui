@@ -1,13 +1,19 @@
 use super::model::*;
 use super::parse::{Loader, Scope, emu_attr};
 use super::xml::Node;
+use crate::docs::ooxml::{letters, roman};
 
-pub(crate) enum TextLayer<'n> {
-    List(&'n Node),
-    Font { font: Option<String>, color: Option<Color>, bold: Option<bool>, italic: Option<bool> },
+#[derive(Default)]
+pub(super) struct TextDefaults<'a> {
+    pub list: Option<&'a Node>,
+    pub parents: [Option<&'a Node>; 2],
+    pub font: Option<&'a str>,
+    pub color: Option<Color>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
 }
 
-fn default_body() -> BodyProps {
+pub(super) fn default_body() -> BodyProps {
     BodyProps {
         insets: (7.2, 3.6, 7.2, 3.6),
         anchor: Anchor::Top,
@@ -20,34 +26,27 @@ fn default_body() -> BodyProps {
     }
 }
 
+pub(super) fn anchor(value: &str) -> Anchor {
+    match value {
+        "ctr" => Anchor::Middle,
+        "b" => Anchor::Bottom,
+        _ => Anchor::Top,
+    }
+}
+
 fn apply_body(body: &mut BodyProps, b: &Node) {
     let insets = &mut body.insets;
     for (name, slot) in [("lIns", &mut insets.0), ("tIns", &mut insets.1), ("rIns", &mut insets.2), ("bIns", &mut insets.3)] {
-        if let Some(v) = emu_attr(b, name) {
-            *slot = v;
-        }
+        *slot = emu_attr(b, name).unwrap_or(*slot);
     }
-    match b.attr("anchor") {
-        Some("ctr") => body.anchor = Anchor::Middle,
-        Some("b") => body.anchor = Anchor::Bottom,
-        Some(_) => body.anchor = Anchor::Top,
-        None => {}
-    }
-    if let Some(c) = b.flag("anchorCtr") {
-        body.anchor_center = c;
-    }
+    body.anchor = b.attr("anchor").map_or(body.anchor, anchor);
+    body.anchor_center = b.flag("anchorCtr").unwrap_or(body.anchor_center);
     if let Some(v) = b.attr("vert") {
         body.vertical = v.to_owned();
     }
-    if let Some(w) = b.attr("wrap") {
-        body.wrap = w != "none";
-    }
-    if let Some(r) = b.num("rot") {
-        body.rotation = r as f32 / 60_000.0;
-    }
-    if let Some(n) = b.int("numCol") {
-        body.columns = n.max(1) as u32;
-    }
+    body.wrap = b.attr("wrap").map_or(body.wrap, |w| w != "none");
+    body.rotation = b.num("rot").map_or(body.rotation, |r| r as f32 / 60_000.0);
+    body.columns = b.int("numCol").map_or(body.columns, |n| n.max(1) as u32);
     for c in &b.children {
         match c.name.as_str() {
             "noAutofit" => body.autofit = Autofit::None,
@@ -71,29 +70,14 @@ fn spacing(n: &Node) -> Option<Spacing> {
 }
 
 pub(crate) fn auto_number(scheme: &str, n: u32) -> String {
-    let alpha = |n: u32| {
-        let n = n.max(1) - 1;
-        let letter = char::from(b'A' + (n % 26) as u8);
-        letter.to_string().repeat((n / 26 + 1) as usize)
-    };
-    let roman = |mut n: u32| {
-        let mut out = String::new();
-        for (v, s) in [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
-            while n >= v {
-                out.push_str(s);
-                n -= v;
-            }
-        }
-        out
-    };
     let (body, rest) = if let Some(r) = scheme.strip_prefix("alphaLc") {
-        (alpha(n).to_lowercase(), r)
+        (letters(n, false), r)
     } else if let Some(r) = scheme.strip_prefix("alphaUc") {
-        (alpha(n), r)
+        (letters(n, true), r)
     } else if let Some(r) = scheme.strip_prefix("romanLc") {
-        (roman(n).to_lowercase(), r)
+        (roman(n, false), r)
     } else if let Some(r) = scheme.strip_prefix("romanUc") {
-        (roman(n), r)
+        (roman(n, true), r)
     } else {
         (n.to_string(), scheme.strip_prefix("arabic").unwrap_or("Period"))
     };
@@ -106,26 +90,71 @@ pub(crate) fn auto_number(scheme: &str, n: u32) -> String {
     }
 }
 
+pub(super) fn paragraph_props(level: u32) -> ParaProps {
+    ParaProps {
+        level,
+        align: Align::Left,
+        indent: 0.0,
+        margin_left: 0.0,
+        space_before: Spacing::Points(0.0),
+        space_after: Spacing::Points(0.0),
+        line_spacing: Spacing::Percent(1.0),
+        rtl: false,
+        bullet: Bullet { kind: BulletKind::None, font: None, color: None, size: 1.0, size_points: None },
+    }
+}
+
+pub(super) fn run_props(size: f32, font: String, color: Color) -> RunProps {
+    RunProps {
+        size,
+        bold: false,
+        italic: false,
+        underline: None,
+        strike: None,
+        baseline: 0.0,
+        caps: None,
+        font,
+        color,
+        highlight: None,
+        spacing: 0.0,
+        link: None,
+    }
+}
+
+fn list_properties<'a>(list: &'a Node, level: &str) -> [Option<&'a Node>; 2] {
+    [list.child("defPPr"), list.child(level)]
+}
+
 impl Loader<'_> {
-    pub(crate) fn text_body<'n>(&self, s: &Scope<'_>, tx: &'n Node, bodies: &[&Node], mut layers: Vec<TextLayer<'n>>) -> TextBody {
+    pub(super) fn text_body(&self, s: &Scope<'_>, tx: &Node, defaults: TextDefaults<'_>) -> TextBody {
         let mut body = default_body();
-        for b in bodies.iter().copied().chain(tx.child("bodyPr")) {
-            apply_body(&mut body, b);
+        for node in defaults.parents.into_iter().flatten().chain([tx]) {
+            if let Some(b) = node.child("bodyPr") {
+                apply_body(&mut body, b);
+            }
         }
-        layers.extend(tx.child("lstStyle").map(TextLayer::List));
-        let mut counters: Vec<Option<(String, u32)>> = vec![None; 9];
+        let [master, layout] = defaults.parents.map(|n| n?.child("lstStyle"));
+        let local = tx.child("lstStyle");
+        let mut counters = [const { None }; 9];
         let mut paragraphs = Vec::new();
         for p in tx.all("p") {
             let ppr = p.child("pPr");
             let level = ppr.and_then(|n| n.int("lvl")).unwrap_or(0).clamp(0, 8) as usize;
-            let (mut props, mut base) = self.resolve_level(s, &layers, level);
-            if let Some(ppr) = ppr {
-                self.apply_ppr(s, &mut props, ppr);
-                if let Some(d) = ppr.child("defRPr") {
-                    self.apply_rpr(s, &mut base, d);
-                }
+            let mut props = paragraph_props(level as u32);
+            let mut base = run_props(18.0, s.theme().minor.clone(), s.colors.scheme("tx1"));
+            let lvl = format!("lvl{}pPr", level + 1);
+            for pr in [defaults.list, master, layout].into_iter().flatten().flat_map(|list| list_properties(list, &lvl)).flatten() {
+                self.apply_ppr(s, &mut props, &mut base, pr);
             }
-            props.level = level as u32;
+            if let Some(font) = defaults.font {
+                base.font = font.to_owned();
+            }
+            base.color = defaults.color.unwrap_or(base.color);
+            base.bold = defaults.bold.unwrap_or(base.bold);
+            base.italic = defaults.italic.unwrap_or(base.italic);
+            for pr in local.into_iter().flat_map(|list| list_properties(list, &lvl)).flatten().chain(ppr) {
+                self.apply_ppr(s, &mut props, &mut base, pr);
+            }
             let mut runs = Vec::new();
             let mut end = base.clone();
             for c in &p.children {
@@ -150,41 +179,30 @@ impl Loader<'_> {
                 };
                 runs.push(Run { text, kind, props: rp });
             }
-            for deeper in counters.iter_mut().skip(level + 1) {
-                *deeper = None;
-            }
-            let has_text = runs.iter().any(|r| !r.text.trim().is_empty());
-            let bullet = has_text.then(|| self.bullet_text(&props, &runs, &mut counters[level])).flatten();
-            if !has_text && !matches!(props.bullet.kind, BulletKind::AutoNumber { .. }) {
-                counters[level] = None;
-            }
+            counters[level + 1..].fill(None);
+            let bullet = self.bullet_text(&props.bullet, &runs, &mut counters[level]);
             paragraphs.push(Paragraph { props, runs, end, bullet });
         }
         TextBody { body, paragraphs, rect: None }
     }
 
-    fn bullet_text(&self, props: &ParaProps, runs: &[Run], counter: &mut Option<(String, u32)>) -> Option<BulletText> {
+    fn bullet_text(&self, b: &Bullet, runs: &[Run], counter: &mut Option<(String, u32)>) -> Option<BulletText> {
+        if !matches!(b.kind, BulletKind::AutoNumber { .. }) {
+            *counter = None;
+        }
         let first = &runs.iter().find(|r| !r.text.trim().is_empty())?.props;
-        let b = &props.bullet;
         let (text, image) = match &b.kind {
-            BulletKind::None => {
-                *counter = None;
-                return None;
-            }
-            BulletKind::Char(c) => {
-                *counter = None;
-                (c.clone(), None)
-            }
-            BulletKind::Picture(img) => {
-                *counter = None;
-                (String::new(), img.clone())
-            }
+            BulletKind::None => return None,
+            BulletKind::Char(c) => (c.clone(), None),
+            BulletKind::Picture(img) => (String::new(), img.clone()),
             BulletKind::AutoNumber { scheme, start_at } => {
                 let n = match counter {
-                    Some((s, n)) if s == scheme => *n + 1,
-                    _ => *start_at,
+                    Some((s, n)) if s == scheme => {
+                        *n += 1;
+                        *n
+                    }
+                    _ => counter.insert((scheme.clone(), *start_at)).1,
                 };
-                *counter = Some((scheme.clone(), n));
                 (auto_number(scheme, n), None)
             }
         };
@@ -197,63 +215,7 @@ impl Loader<'_> {
         })
     }
 
-    fn resolve_level(&self, s: &Scope<'_>, layers: &[TextLayer<'_>], level: usize) -> (ParaProps, RunProps) {
-        let mut props = ParaProps {
-            level: level as u32,
-            align: Align::Left,
-            indent: 0.0,
-            margin_left: 0.0,
-            space_before: Spacing::Points(0.0),
-            space_after: Spacing::Points(0.0),
-            line_spacing: Spacing::Percent(1.0),
-            rtl: false,
-            bullet: Bullet { kind: BulletKind::None, font: None, color: None, size: 1.0, size_points: None },
-        };
-        let mut run = RunProps {
-            size: 18.0,
-            bold: false,
-            italic: false,
-            underline: None,
-            strike: None,
-            baseline: 0.0,
-            caps: None,
-            font: s.theme().minor.clone(),
-            color: s.colors.scheme("tx1"),
-            highlight: None,
-            spacing: 0.0,
-            link: None,
-        };
-        let lvl = format!("lvl{}pPr", level + 1);
-        for layer in layers {
-            match layer {
-                TextLayer::List(list) => {
-                    for p in [list.child("defPPr"), list.child(&lvl)].into_iter().flatten() {
-                        self.apply_ppr(s, &mut props, p);
-                        if let Some(d) = p.child("defRPr") {
-                            self.apply_rpr(s, &mut run, d);
-                        }
-                    }
-                }
-                TextLayer::Font { font, color, bold, italic } => {
-                    if let Some(f) = font {
-                        run.font = f.clone();
-                    }
-                    if let Some(c) = color {
-                        run.color = *c;
-                    }
-                    if let Some(b) = bold {
-                        run.bold = *b;
-                    }
-                    if let Some(i) = italic {
-                        run.italic = *i;
-                    }
-                }
-            }
-        }
-        (props, run)
-    }
-
-    fn apply_ppr(&self, s: &Scope<'_>, p: &mut ParaProps, n: &Node) {
+    fn apply_ppr(&self, s: &Scope<'_>, p: &mut ParaProps, run: &mut RunProps, n: &Node) {
         if let Some(a) = n.attr("algn") {
             p.align = match a {
                 "ctr" => Align::Center,
@@ -263,15 +225,9 @@ impl Loader<'_> {
                 _ => Align::Left,
             };
         }
-        if let Some(v) = emu_attr(n, "indent") {
-            p.indent = v;
-        }
-        if let Some(v) = emu_attr(n, "marL") {
-            p.margin_left = v;
-        }
-        if let Some(r) = n.flag("rtl") {
-            p.rtl = r;
-        }
+        p.indent = emu_attr(n, "indent").unwrap_or(p.indent);
+        p.margin_left = emu_attr(n, "marL").unwrap_or(p.margin_left);
+        p.rtl = n.flag("rtl").unwrap_or(p.rtl);
         for c in &n.children {
             let b = &mut p.bullet;
             match c.name.as_str() {
@@ -306,32 +262,21 @@ impl Loader<'_> {
                 _ => {}
             }
         }
+        if let Some(rpr) = n.child("defRPr") {
+            self.apply_rpr(s, run, rpr);
+        }
     }
 
     pub(crate) fn apply_rpr(&self, s: &Scope<'_>, r: &mut RunProps, n: &Node) {
-        if let Some(sz) = n.num("sz").filter(|v| *v > 0.0) {
-            r.size = sz as f32 / 100.0;
-        }
-        if let Some(b) = n.flag("b") {
-            r.bold = b;
-        }
-        if let Some(i) = n.flag("i") {
-            r.italic = i;
-        }
-        if let Some(u) = n.attr("u") {
-            r.underline = (u != "none").then(|| u.to_owned());
-        }
-        if let Some(st) = n.attr("strike") {
-            r.strike = (st != "noStrike").then(|| st.to_owned());
-        }
-        if let Some(b) = n.num("baseline") {
-            r.baseline = b as f32 / 100_000.0;
-        }
-        if let Some(c) = n.attr("cap") {
-            r.caps = (c != "none").then(|| c.to_owned());
-        }
-        if let Some(sp) = n.num("spc") {
-            r.spacing = sp as f32 / 100.0;
+        r.size = n.num("sz").filter(|v| *v > 0.0).map_or(r.size, |v| v as f32 / 100.0);
+        r.bold = n.flag("b").unwrap_or(r.bold);
+        r.italic = n.flag("i").unwrap_or(r.italic);
+        r.baseline = n.num("baseline").map_or(r.baseline, |v| v as f32 / 100_000.0);
+        r.spacing = n.num("spc").map_or(r.spacing, |v| v as f32 / 100.0);
+        for (name, off, slot) in [("u", "none", &mut r.underline), ("strike", "noStrike", &mut r.strike), ("cap", "none", &mut r.caps)] {
+            if let Some(value) = n.attr(name) {
+                *slot = (value != off).then(|| value.to_owned());
+            }
         }
         for c in &n.children {
             match c.name.as_str() {
@@ -340,15 +285,10 @@ impl Loader<'_> {
                         r.font = s.theme().font(t);
                     }
                 }
-                "solidFill" => {
-                    if let Some(color) = s.colors.color_in(c) {
-                        r.color = color;
-                    }
-                }
+                "solidFill" => r.color = s.colors.color_in(c).unwrap_or(r.color),
                 "gradFill" => {
-                    if let Some(color) = c.child("gsLst").and_then(|l| l.children.first()).and_then(|g| s.colors.color_in(g)) {
-                        r.color = color;
-                    }
+                    let stop = c.child("gsLst").and_then(|l| l.children.first());
+                    r.color = stop.and_then(|g| s.colors.color_in(g)).unwrap_or(r.color);
                 }
                 "noFill" => r.color.0[3] = 0,
                 "highlight" => r.highlight = s.colors.color_in(c),

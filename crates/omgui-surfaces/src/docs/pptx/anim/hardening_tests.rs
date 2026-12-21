@@ -3,12 +3,12 @@ use crate::docs::pptx::PptxDoc;
 use crate::docs::pptx::theme::{ClrMap, Colors, Theme};
 use crate::docs::pptx::{timing, xml};
 
-fn fixture() -> PptxDoc {
+pub(super) fn fixture() -> PptxDoc {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pptx/animations.pptx");
     PptxDoc::parse(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn with_seqs(doc: &PptxDoc, seqs: &str) -> SlideModel {
+pub(super) fn with_seqs(doc: &PptxDoc, seqs: &str) -> SlideModel {
     let src = format!(r#"<p:timing xmlns:p="p"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst>{seqs}</p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#);
     let n = xml::parse(&src).unwrap();
     let n = if n.name.is_empty() { n.children.into_iter().next().unwrap() } else { n };
@@ -24,7 +24,7 @@ fn appear(spid: u32) -> String {
     )
 }
 
-fn main_seq(pars: &str) -> String {
+pub(super) fn main_seq(pars: &str) -> String {
     format!(r#"<p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{pars}</p:childTnLst></p:cTn></p:seq>"#)
 }
 

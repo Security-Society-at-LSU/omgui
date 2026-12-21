@@ -48,33 +48,25 @@ impl Face {
                 let outline = self.font.outline(id)?;
                 let s = 1.0 / self.upem;
                 let mut pb = PathBuilder::new();
-                let mut last: Option<ab_glyph::Point> = None;
-                let start = |pb: &mut PathBuilder, p: ab_glyph::Point, last: &mut Option<ab_glyph::Point>| {
-                    if *last != Some(p) {
+                let mut last = None;
+                for curve in outline.curves {
+                    use OutlineCurve::*;
+                    let (a, b) = match curve {
+                        Line(a, b) | Quad(a, _, b) | Cubic(a, _, _, b) => (a, b),
+                    };
+                    if last != Some(a) {
                         if last.is_some() {
                             pb.close();
                         }
-                        pb.move_to(p.x * s, -p.y * s);
+                        pb.move_to(a.x * s, -a.y * s);
                     }
-                };
-                for curve in &outline.curves {
-                    match *curve {
-                        OutlineCurve::Line(a, b) => {
-                            start(&mut pb, a, &mut last);
-                            pb.line_to(b.x * s, -b.y * s);
-                            last = Some(b);
-                        }
-                        OutlineCurve::Quad(a, c, b) => {
-                            start(&mut pb, a, &mut last);
-                            pb.quad_to(c.x * s, -c.y * s, b.x * s, -b.y * s);
-                            last = Some(b);
-                        }
-                        OutlineCurve::Cubic(a, c1, c2, b) => {
-                            start(&mut pb, a, &mut last);
-                            pb.cubic_to(c1.x * s, -c1.y * s, c2.x * s, -c2.y * s, b.x * s, -b.y * s);
-                            last = Some(b);
-                        }
+                    let (x, y) = (b.x * s, -b.y * s);
+                    match curve {
+                        Line(..) => pb.line_to(x, y),
+                        Quad(_, c, _) => pb.quad_to(c.x * s, -c.y * s, x, y),
+                        Cubic(_, c, d, _) => pb.cubic_to(c.x * s, -c.y * s, d.x * s, -d.y * s, x, y),
                     }
+                    last = Some(b);
                 }
                 if last.is_some() {
                     pb.close();

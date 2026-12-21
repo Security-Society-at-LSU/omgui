@@ -228,26 +228,9 @@ fn heading_level_of(label: &str) -> Option<u8> {
 }
 
 fn format_number(n: u32, format: &str) -> String {
-    const NUMERALS: [(u32, &str); 13] = [
-        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"),
-        (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
-    ];
     match format {
-        "lowerLetter" | "upperLetter" if n > 0 => {
-            let letter = char::from(b'a' + ((n - 1) % 26) as u8);
-            let letters: String = std::iter::repeat_n(letter, ((n - 1) / 26 + 1) as usize).collect();
-            if format == "upperLetter" { letters.to_ascii_uppercase() } else { letters }
-        }
-        "lowerRoman" | "upperRoman" if n > 0 => {
-            let (mut rest, mut roman) = (n, String::new());
-            for (value, numeral) in NUMERALS {
-                while rest >= value {
-                    roman.push_str(numeral);
-                    rest -= value;
-                }
-            }
-            if format == "upperRoman" { roman } else { roman.to_ascii_lowercase() }
-        }
+        "lowerLetter" | "upperLetter" if n > 0 => super::ooxml::letters(n, format == "upperLetter"),
+        "lowerRoman" | "upperRoman" if n > 0 => super::ooxml::roman(n, format == "upperRoman"),
         "decimalZero" => format!("{n:02}"),
         _ => n.to_string(),
     }

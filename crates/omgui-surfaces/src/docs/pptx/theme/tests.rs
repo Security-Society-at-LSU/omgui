@@ -28,3 +28,12 @@ fn colours_resolve_through_the_map_and_transforms() {
     let placeholder = colors.with_placeholder(ph);
     assert_eq!(placeholder.color(&parse(r#"<a:schemeClr val="phClr"><a:alpha val="0"/></a:schemeClr>"#).unwrap()).unwrap().0, [10, 20, 30, 0]);
 }
+
+#[test]
+fn preset_names_exclude_other_css_color_formats() {
+    assert_eq!(preset_color("medBlue"), Some([0, 0, 205]));
+    assert_eq!(preset_color("ltGrey"), Some([211, 211, 211]));
+    for name in ["transparent", " white ", "#fff", "rgb(0,0,0)"] {
+        assert_eq!(preset_color(name), None);
+    }
+}

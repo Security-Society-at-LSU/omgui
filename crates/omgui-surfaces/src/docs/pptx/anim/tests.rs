@@ -1,28 +1,6 @@
 use super::*;
+use super::hardening_tests::{fixture, main_seq, with_seqs};
 use crate::docs::Paged;
-use crate::docs::pptx::PptxDoc;
-use crate::docs::pptx::theme::{ClrMap, Colors, Theme};
-use crate::docs::pptx::{timing, xml};
-
-fn fixture() -> PptxDoc {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pptx/animations.pptx");
-    PptxDoc::parse(&std::fs::read(path).unwrap()).unwrap()
-}
-
-fn node(src: &str) -> xml::Node {
-    let n = xml::parse(src).unwrap();
-    if n.name.is_empty() { n.children.into_iter().next().unwrap() } else { n }
-}
-
-fn with_timing(doc: &PptxDoc, click_pars: &str) -> SlideModel {
-    let src = format!(
-        r#"<p:timing xmlns:p="p"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>{click_pars}</p:childTnLst></p:cTn></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"#
-    );
-    let (theme, map) = (Theme::default(), ClrMap::default());
-    let mut slide = doc.model().slides[0].clone();
-    slide.timing = Some(timing::parse_timing(&node(&src), Colors { theme: &theme, map: &map, placeholder: None }));
-    slide
-}
 
 fn click(delay: &str, inner: &str) -> String {
     format!(r#"<p:par><p:cTn fill="hold"><p:stCondLst><p:cond delay="{delay}"/></p:stCondLst><p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>"#)
@@ -112,7 +90,7 @@ fn steps_states_and_transitions_follow_the_timing_tree() {
         click("1000", &effect("emph", 1, "afterEffect", 0, &clr)),
     ]
     .concat();
-    let slide = with_timing(&doc, &timing);
+    let slide = with_seqs(&doc, &main_seq(&timing));
     let anim = SlideAnimation::new(pres, &slide);
     let steps = anim.steps();
     assert_eq!(steps.iter().map(|s| (s.auto, s.duration_ms)).collect::<Vec<_>>(), [(true, 800), (false, 1000), (true, 1500)]);
