@@ -111,12 +111,16 @@ impl Catalog {
     }
 
     fn refresh(&mut self, library: &Library, query: Query<'_>, mut visit: impl FnMut(&str, &Metadata, Option<&Dom>)) -> Result<()> {
-        let writers: Vec<_> = {
-            let live = library.live.locked();
-            self.live.retain(|id, _| live.contains_key(id));
-            live.values().map(|e| (Arc::clone(&e.live.writer), Arc::clone(&e.live.journal))).collect()
-        };
         let mut disk = Store::fingerprints_where(library.store.root(), |id| !self.live.contains_key(id))?;
+        let (writers, closed) = {
+            let live = library.live.locked();
+            let closed = self.live.extract_if(|id, _| !live.contains_key(id)).map(|(id, _)| id).collect::<Vec<_>>();
+            let writers = live.values().map(|e| (Arc::clone(&e.live.writer), Arc::clone(&e.live.journal))).collect::<Vec<_>>();
+            (writers, closed)
+        };
+        for id in closed {
+            if let Ok(at) = library.store.fingerprint(id.as_str()) { disk.insert(id.as_str().to_owned(), at); }
+        }
         for (writer, journal) in writers {
             let id = writer.session().as_str();
             disk.remove(id);
