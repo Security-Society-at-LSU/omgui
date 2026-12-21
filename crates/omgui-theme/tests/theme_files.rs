@@ -231,14 +231,10 @@ fn save_as_theme_slug_clash_appends_number() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = ThemeCatalog::default();
     let a = appearance("dark", r##"color.accent = "#ff0000""##);
-    let (first, _) = catalog.save_as_theme(dir.path(), "Cool Theme", &a, Variant::Dark, false, false).unwrap();
-    assert_eq!(first, "cool-theme");
-    let (second, _) = catalog.save_as_theme(dir.path(), "Cool Theme", &a, Variant::Dark, false, false).unwrap();
-    assert_eq!(second, "cool-theme-2");
-    let (third, _) = catalog.save_as_theme(dir.path(), "Cool Theme", &a, Variant::Dark, false, false).unwrap();
-    assert_eq!(third, "cool-theme-3");
-    let (builtin_clash, _) = catalog.save_as_theme(dir.path(), "Dark", &a, Variant::Dark, false, false).unwrap();
-    assert_eq!(builtin_clash, "dark-2");
+    for (name, expected) in [("Cool Theme", "cool-theme"), ("Cool Theme", "cool-theme-2"), ("Cool Theme", "cool-theme-3"), ("Dark", "dark-2")] {
+        let (slug, _) = catalog.save_as_theme(dir.path(), name, &a, Variant::Dark, false, false).unwrap();
+        assert_eq!(slug, expected);
+    }
 }
 
 fn key(component: &'static str, part: &'static str) -> StyleKey { StyleKey { component, part } }
@@ -434,10 +430,17 @@ fn bare_recipes_parse_and_inherit() {
 }
 #[test]
 fn field_alias_forms_apply() {
-    let t = dark(r##"
+    let profile = appearance("dark", r##"
         style.input.field.base."border.width" = 3
         style.button.primary.base.padding = 9
     "##);
+    let (t, wire, errors) = wire::resolve(&ThemeCatalog::default(), &profile, Variant::Dark);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (key, value) in [("input.field.base.border_width", "3"), ("button.primary.base.padding_x", "9"), ("button.primary.base.padding_y", "9")] {
+        let path = format!("style.{key}");
+        assert_eq!(wire.sources[&path], "Profile override");
+        assert_eq!(wire.values[&path], value);
+    }
     assert_eq!(t.look(key("input", "field"), StyleState::Base).border.width, 3.0, "`border.width` aliases `border_width`");
     let primary = t.look(key("button", "primary"), StyleState::Base);
     assert_eq!((primary.padding_x, primary.padding_y), (Some(9.0), Some(9.0)), "single `padding` sets both axes");
@@ -916,16 +919,11 @@ fn extends_validation_rejects_missing_parent_depth_reserved_and_both() {
     write_theme(dir.path(), "reserved", "extends = \"dark\"\n");
     write_theme(dir.path(), "both", "base = \"dark\"\nextends = \"deep1\"\n");
     let (catalog, notices) = ThemeCatalog::scan(dir.path());
-    assert!(notices.iter().any(|n| n.contains("orphan") && n.contains("ghost")), "{notices:?}");
-    assert!(notices.iter().any(|n| n.contains("deep9") && n.contains("8")), "{notices:?}");
-    assert!(notices.iter().any(|n| n.contains("deep10") && n.contains("deeper than 8")), "{notices:?}");
-    assert!(notices.iter().any(|n| n.contains("reserved") && n.contains("dark")), "{notices:?}");
-    assert!(notices.iter().any(|n| n.contains("both")), "{notices:?}");
+    for (id, reason) in [("orphan", "ghost"), ("deep9", "8"), ("deep10", "deeper than 8"), ("reserved", "dark"), ("both", "set `base` or `extends`")] {
+        assert!(notices.iter().any(|n| n.contains(id) && n.contains(reason)), "{id}: {notices:?}");
+        assert!(!catalog.user_themes().iter().any(|t| t.id == id), "unexpected theme {id}");
+    }
     assert!(catalog.user_themes().iter().any(|t| t.id == "deep8"), "depth 8 chain is allowed");
-    assert!(!catalog.user_themes().iter().any(|t| t.id == "deep9" || t.id == "deep10"), "chains beyond depth 8 refused");
-    assert!(!catalog.user_themes().iter().any(|t| t.id == "orphan"));
-    assert!(!catalog.user_themes().iter().any(|t| t.id == "reserved"));
-    assert!(!catalog.user_themes().iter().any(|t| t.id == "both"));
 }
 
 #[test]

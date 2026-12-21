@@ -1,4 +1,5 @@
 use super::*;
+use crate::StyleState;
 
 fn theme(id: &str, table: &str, extends: Option<&str>) -> UserTheme {
     UserTheme {

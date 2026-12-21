@@ -6,8 +6,9 @@ pub use recipes::Recipes;
 use crate::Appearance;
 use omgui_util_api::error::Error;
 
-use crate::model::font::{Stretch, Style, Weight};
-use crate::tokens::flatten;
+use crate::model::font::Weight;
+use crate::recipe::{RecipeField, FIELDS, Value};
+use crate::tokens::{flatten, style_name};
 use crate::{AlphaRole, ColorRole, LayoutRole, LineRole, Paint, RadiusRole, SpaceRole, StyleKey, StyleSpec, StyleState, TextRole, ThemeCatalog, TokenSet, Variant, font_name, hex_string};
 
 pub type Values = BTreeMap<String, String>;
@@ -64,8 +65,8 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
             add(format!("font.{name}"), family.to_owned(), declared.get(&family_key).map(String::as_str));
             add(family_key, family.to_owned(), None);
             add(format!("font.{name}.weight"), weight(f.weight).to_string(), None);
-            add(format!("font.{name}.style"), style(f.style).to_owned(), None);
-            add(format!("font.{name}.stretch"), stretch(f.stretch).to_owned(), None);
+            add(format!("font.{name}.style"), style_name(f.style).to_owned(), None);
+            add(format!("font.{name}.stretch"), CSS_STRETCHES[f.stretch as usize].to_owned(), None);
         }
         let mut add_value = |key: &str, value: String| add(key.to_owned(), value, None);
         for (key, value) in [
@@ -113,20 +114,20 @@ pub fn resolve(catalog: &ThemeCatalog, appearance: &Appearance, preferred: Varia
     for &key in set.styles.keys() {
         for &state in StyleState::ALL {
             let spec = set.spec_of(key, state);
-            let look = set.look(key, state);
-            let mut add = |field, value| {
-                let source = recipes::origin(&set, &declared, key, state.into(), field).unwrap_or(&builtin);
+            let look = set.look_for(key, spec);
+            let mut add = |field, value, source: &str| {
                 let key = recipe_key(key, state, field);
                 sources.insert(key.clone(), source.to_owned());
                 values.insert(key, value);
             };
             fields(&set, spec, |field, value| {
-                add(field, if field == "bg" && look.bg.is_none() { "#00000000".to_owned() } else { value });
+                let source = recipes::origin(&set, &declared, key, state.into(), field).unwrap_or(&builtin);
+                add(field.0, if field.0 == "bg" && look.bg.is_none() { "#00000000".to_owned() } else { value }, source);
             });
-            if spec.border.is_some() && spec.border_width.is_none() { add("border_width", look.border.width.to_string()); }
+            if spec.border.is_some() && spec.border_width.is_none() { add("border_width", look.border.width.to_string(), &builtin); }
             if let Some(rail) = look.rail {
-                if spec.rail_width.is_none() { add("rail.width", rail.width.to_string()); }
-                if spec.rail_gap.is_none() { add("rail.gap", rail.gap.to_string()); }
+                if spec.rail_width.is_none() { add("rail.width", rail.width.to_string(), &builtin); }
+                if spec.rail_gap.is_none() { add("rail.gap", rail.gap.to_string(), &builtin); }
             }
         }
     }
@@ -141,24 +142,16 @@ fn recipe_key(key: StyleKey, state: StyleState, field: &str) -> String {
     format!("style.{}.{}.{}.{field}", key.component, key.part, state.as_str())
 }
 
-fn fields(set: &TokenSet, spec: StyleSpec, mut add: impl FnMut(&'static str, String)) {
-    for (key, paint) in [("bg", spec.bg), ("fg", spec.fg), ("border", spec.border), ("shadow", spec.shadow), ("rail.color", spec.rail_color)] {
-        if let Some(paint) = paint { add(key, hex_string(set.paint(paint))); }
+fn fields(set: &TokenSet, spec: StyleSpec, mut add: impl FnMut(RecipeField, String)) {
+    for field @ (_, get) in FIELDS {
+        let Some(value) = get(&spec) else { continue };
+        add(field, match value {
+            Value::Paint(p) => hex_string(set.paint(p)),
+            Value::Radius(r) => set.radius(r).to_string(),
+            Value::Padding(n) => (n * set.space_scale).to_string(),
+            Value::Pixels(n) => n.to_string(),
+        });
     }
-    if let Some(r) = spec.radius { add("radius", set.radius(r).to_string()); }
-    for (key, n) in numbers(spec) {
-        if let Some(n) = n { add(key, (if key.starts_with("padding_") { n * set.space_scale } else { n }).to_string()); }
-    }
-}
-
-fn numbers(spec: StyleSpec) -> [(&'static str, Option<f32>); 12] {
-    [
-        ("border_width", spec.border_width), ("shadow_x", spec.shadow_x), ("shadow_y", spec.shadow_y),
-        ("shadow_blur", spec.shadow_blur), ("padding_x", spec.padding_x), ("padding_y", spec.padding_y),
-        ("cut.top_left", spec.cut.top_left), ("cut.top_right", spec.cut.top_right),
-        ("cut.bottom_left", spec.cut.bottom_left), ("cut.bottom_right", spec.cut.bottom_right),
-        ("rail.width", spec.rail_width), ("rail.gap", spec.rail_gap),
-    ]
 }
 
 fn weight(w: Weight) -> u16 {
@@ -168,18 +161,11 @@ fn weight(w: Weight) -> u16 {
     }
 }
 
-fn style(s: Style) -> &'static str {
-    match s { Style::Normal => "normal", Style::Italic => "italic", Style::Oblique => "oblique" }
-}
-
-fn stretch(s: Stretch) -> &'static str {
-    match s {
-        Stretch::UltraCondensed => "ultra-condensed", Stretch::ExtraCondensed => "extra-condensed",
-        Stretch::Condensed => "condensed", Stretch::SemiCondensed => "semi-condensed", Stretch::Normal => "normal",
-        Stretch::SemiExpanded => "semi-expanded", Stretch::Expanded => "expanded", Stretch::ExtraExpanded => "extra-expanded",
-        Stretch::UltraExpanded => "ultra-expanded",
-    }
-}
+// Stretch follows the OpenType width class order (1 through 9).
+pub(super) const CSS_STRETCHES: [&str; 9] = [
+    "ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal",
+    "semi-expanded", "expanded", "extra-expanded", "ultra-expanded",
+];
 
 #[cfg(test)]
 mod tests {

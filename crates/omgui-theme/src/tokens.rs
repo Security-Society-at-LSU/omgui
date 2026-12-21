@@ -1,5 +1,6 @@
 use super::{AlphaRole, ColorRole, LayoutRole, LineRole, RadiusRole, SpaceRole, StyleState, TextRole, Variant};
 use super::{Corners, Interaction, Rail};
+use crate::recipe::{FIELDS, Value};
 use omgui_util_api::error::{Errc, Error, err};
 use crate::model::font::{Family, Stretch, Style as FontStyle, Weight};
 use crate::model::{Border, Color, Font, Shadow};
@@ -149,21 +150,6 @@ impl StyleSpec {
             rail_gap: self.rail_gap.or(base.rail_gap),
         }
     }
-
-    fn without(self, inherited: Self) -> Self {
-        let mut patch = self;
-        macro_rules! subtract {
-            ($($part:ident $(.$corner:ident)?),+ $(,)?) => {$(
-                if patch.$part$(.$corner)? == inherited.$part$(.$corner)? { patch.$part$(.$corner)? = None; }
-            )+};
-        }
-        subtract!(bg, fg, border, border_width, radius, shadow, shadow_x, shadow_y, shadow_blur,
-            padding_x, padding_y, rail_color, rail_width, rail_gap,
-            cut.top_left, cut.top_right, cut.bottom_left, cut.bottom_right);
-        patch
-    }
-
-    fn is_empty(&self) -> bool { *self == Self::default() }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -270,11 +256,11 @@ impl TokenSet {
         self.styles.get(&key)?.0[state as usize]
     }
 
-    pub(super) fn recipe_slots(&self, key: StyleKey, state: StyleState) -> impl Iterator<Item = (StyleKey, StyleState)> {
-        self.interaction_slots(key, state.into())
+    pub(super) fn field_slot(&self, key: StyleKey, state: Interaction, get: fn(&StyleSpec) -> Option<Value>) -> Option<(StyleKey, StyleState)> {
+        self.interaction_slots(key, state).find(|&(key, state)| self.state_entry(key, state).is_some_and(|spec| get(&spec).is_some()))
     }
 
-    pub(super) fn interaction_slots(&self, key: StyleKey, interaction: Interaction) -> impl Iterator<Item = (StyleKey, StyleState)> {
+    fn interaction_slots(&self, key: StyleKey, interaction: Interaction) -> impl Iterator<Item = (StyleKey, StyleState)> {
         use StyleState::*;
         std::iter::successors(Some((key, interaction)), |&(key, mut state)| {
             if (key.component, key.part) == ("editor", "field") && self.state_entry(key, Hover).is_none() {
@@ -302,17 +288,14 @@ impl TokenSet {
         })
     }
 
-    fn merge_slots(&self, slots: impl Iterator<Item = (StyleKey, StyleState)>) -> StyleSpec {
-        slots.filter_map(|(key, state)| self.state_entry(key, state))
-            .fold(StyleSpec::default(), |stronger, weaker| stronger.over(weaker))
-    }
-
     pub fn spec_of(&self, key: StyleKey, state: StyleState) -> StyleSpec {
-        self.merge_slots(self.recipe_slots(key, state))
+        self.spec_with(key, state.into())
     }
 
     pub fn spec_with(&self, key: StyleKey, interaction: Interaction) -> StyleSpec {
-        self.merge_slots(self.interaction_slots(key, interaction))
+        self.interaction_slots(key, interaction)
+            .filter_map(|(key, state)| self.state_entry(key, state))
+            .fold(StyleSpec::default(), |stronger, weaker| stronger.over(weaker))
     }
 
     fn look_from(&self, s: StyleSpec) -> Look {
@@ -348,7 +331,7 @@ impl TokenSet {
         self.look_for(key, self.spec_with(key, interaction))
     }
 
-    fn look_for(&self, key: StyleKey, mut spec: StyleSpec) -> Look {
+    pub(super) fn look_for(&self, key: StyleKey, mut spec: StyleSpec) -> Look {
         if self.active_ground().is_some() && key.component == "container" && key.part == "ground" && spec.bg == Some(Paint::Role(ColorRole::Ground)) {
             spec.bg = None;
         }
@@ -479,16 +462,17 @@ impl TokenSet {
         self.apply_table_traced(t, folder, |_, _| {})
     }
 
-    pub(super) fn apply_table_traced(
+    pub(super) fn apply_table_traced<'a>(
         &mut self,
-        t: &toml::Table,
+        t: impl IntoIterator<Item = (&'a String, &'a toml::Value)>,
         folder: Option<&Path>,
         mut declared: impl FnMut(&Self, &str),
     ) -> Vec<Error> {
         let mut flat = Vec::new();
         flatten("", t, &mut flat);
         let mut errors = Vec::new();
-        let mut fonts: Vec<(&str, FontPatch<'_>)> = Vec::new();
+        let mut ui = FontPatch::default();
+        let mut fonts = [FontPatch::default(); TextRole::COUNT];
         let mut font_keys = Vec::new();
         let mut scales = Vec::new();
         let mut rest = Vec::new();
@@ -496,7 +480,7 @@ impl TokenSet {
         let mut settings = Vec::new();
         for (k, v) in &flat {
             if let Some(path) = k.strip_prefix("font.") {
-                match font_entry(&mut fonts, k, path, v) {
+                match font_entry(&mut ui, &mut fonts, k, path, v) {
                     Ok(()) => font_keys.push(k),
                     Err(e) => errors.push(e),
                 }
@@ -524,16 +508,11 @@ impl TokenSet {
                 Err(e) => errors.push(e),
             }
         }
-        for (_, patch) in fonts.iter().filter(|(r, _)| *r == "ui") {
-            for (i, role) in TextRole::ALL.iter().enumerate() {
-                if *role != TextRole::Mono {
-                    patch.apply(&mut self.text[i].1, false);
-                }
-            }
-        }
-        for (role, patch) in fonts.iter().filter(|(r, _)| *r != "ui") {
-            if let Some(r) = TextRole::parse(role) {
-                patch.apply(&mut self.text[r as usize].1, r == TextRole::Mono);
+        if !font_keys.is_empty() {
+            for &role in TextRole::ALL {
+                let font = &mut self.text[role as usize].1;
+                if role != TextRole::Mono { ui.apply(font, false); }
+                fonts[role as usize].apply(font, role == TextRole::Mono);
             }
         }
         font_keys.sort_by_key(|key| !(key.as_str() == "font.ui" || key.starts_with("font.ui.")));
@@ -790,18 +769,16 @@ impl TokenSet {
     pub(super) fn export_styles(&self, baseline: Option<&Self>) -> toml::Table {
         let mut style = toml::Table::new();
         for (key, states) in &self.styles {
+            let base = baseline.and_then(|t| t.styles.get(key));
             for (i, spec) in states.0.iter().enumerate() {
                 let Some(spec) = spec else { continue };
-                let spec = baseline.and_then(|t| t.styles.get(key)).and_then(|s| s.0[i]).map_or(*spec, |base| spec.without(base));
-                if spec.is_empty() { continue; }
-                let path = [key.component, key.part, StyleState::ALL[i].as_str()];
-                let mut table = &mut style;
-                for segment in path {
-                    let entry = table.entry(segment.to_owned()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
-                    let toml::Value::Table(inner) = entry else { unreachable!() };
-                    table = inner;
+                let inherited = base.and_then(|s| s.0[i].as_ref());
+                if inherited == Some(spec) { continue; }
+                let patch = export_spec(spec, inherited);
+                if !patch.is_empty() {
+                    let part = subtable(subtable(&mut style, key.component), key.part);
+                    part.insert(StyleState::ALL[i].as_str().into(), toml::Value::Table(patch));
                 }
-                export_spec(&spec, table);
             }
         }
         style
@@ -885,26 +862,28 @@ fn color_array(values: &[toml::Value]) -> Option<Color> {
     Some(Color::from_rgba(component(r)?, component(g)?, component(b)?, component(a)?))
 }
 
-fn export_spec(s: &StyleSpec, out: &mut toml::Table) {
-    let paints = [("bg", s.bg), ("fg", s.fg), ("border", s.border), ("shadow", s.shadow)];
-    for (field, p) in paints {
-        if let Some(p) = p { out.insert(field.into(), paint_value(p)); }
+fn subtable<'a>(table: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+    let entry = table.entry(key.to_owned()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    entry.as_table_mut().expect("theme section is a table")
+}
+
+fn export_spec(spec: &StyleSpec, inherited: Option<&StyleSpec>) -> toml::Table {
+    let mut out = toml::Table::new();
+    for (name, get) in FIELDS {
+        let Some(value) = get(spec) else { continue };
+        if inherited.and_then(get) == Some(value) { continue; }
+        let value = match value {
+            Value::Paint(p) => paint_value(p),
+            Value::Radius(r) => toml::Value::String(r.as_str().to_owned()),
+            Value::Pixels(n) | Value::Padding(n) => number(n),
+        };
+        if let Some((group, field)) = name.split_once('.') {
+            subtable(&mut out, group).insert(field.into(), value);
+        } else {
+            out.insert(name.into(), value);
+        }
     }
-    if let Some(r) = s.radius { out.insert("radius".into(), toml::Value::String(r.as_str().to_owned())); }
-    let numbers = [("border_width", s.border_width), ("shadow_x", s.shadow_x), ("shadow_y", s.shadow_y), ("shadow_blur", s.shadow_blur), ("padding_x", s.padding_x), ("padding_y", s.padding_y)];
-    for (field, n) in numbers {
-        if let Some(n) = n { out.insert(field.into(), number(n)); }
-    }
-    let cut = [
-        ("top_left", s.cut.top_left), ("top_right", s.cut.top_right),
-        ("bottom_left", s.cut.bottom_left), ("bottom_right", s.cut.bottom_right),
-    ].into_iter().filter_map(|(k, v)| Some((k.to_owned(), number(v?)))).collect::<toml::Table>();
-    if !cut.is_empty() { out.insert("cut".into(), toml::Value::Table(cut)); }
-    let mut rail = toml::Table::new();
-    if let Some(color) = s.rail_color { rail.insert("color".into(), paint_value(color)); }
-    if let Some(width) = s.rail_width { rail.insert("width".into(), number(width)); }
-    if let Some(gap) = s.rail_gap { rail.insert("gap".into(), number(gap)); }
-    if !rail.is_empty() { out.insert("rail".into(), toml::Value::Table(rail)); }
+    out
 }
 
 pub fn font_name(f: &Font) -> Option<&str> {
@@ -925,7 +904,7 @@ pub fn export_font(f: &Font) -> toml::Value {
     toml::Value::Table(t)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct FontPatch<'a> {
     family: Option<&'a str>,
     weight: Option<Weight>,
@@ -948,20 +927,12 @@ impl FontPatch<'_> {
     }
 }
 
-fn font_entry<'a>(fonts: &mut Vec<(&'a str, FontPatch<'a>)>, key: &str, path: &'a str, v: &'a toml::Value) -> Result<(), Error> {
+fn font_entry<'a>(ui: &mut FontPatch<'a>, fonts: &mut [FontPatch<'a>; TextRole::COUNT], key: &str, path: &str, v: &'a toml::Value) -> Result<(), Error> {
     let bad = |why: &str| bad_value(key, why);
     let unknown = || unknown_key(key);
     let (role, field) = path.split_once('.').map_or((path, None), |(r, f)| (r, Some(f)));
-    if role != "ui" && TextRole::parse(role).is_none() { return Err(unknown()) }
     let text = || v.as_str().ok_or_else(|| bad("expected a string"));
-    let i = match fonts.iter().position(|(r, _)| *r == role) {
-        Some(i) => i,
-        None => {
-            fonts.push((role, FontPatch::default()));
-            fonts.len() - 1
-        }
-    };
-    let patch = &mut fonts[i].1;
+    let patch = if role == "ui" { ui } else { &mut fonts[TextRole::parse(role).ok_or_else(unknown)? as usize] };
     match field {
         None | Some("family") => {
             let name = text()?;
@@ -1020,7 +991,7 @@ fn parse_style(s: &str) -> Option<FontStyle> {
     }
 }
 
-fn style_name(s: FontStyle) -> &'static str {
+pub(super) fn style_name(s: FontStyle) -> &'static str {
     match s {
         FontStyle::Normal => "normal",
         FontStyle::Italic => "italic",
@@ -1035,7 +1006,7 @@ fn parse_stretch(s: &str) -> Option<Stretch> {
 
 fn stretch_name(s: Stretch) -> &'static str { STRETCHES.iter().find(|(v, _)| *v == s).map_or("normal", |(_, n)| n) }
 
-pub(super) fn flatten<'a>(prefix: &str, t: &'a toml::Table, out: &mut Vec<(String, &'a toml::Value)>) {
+pub(super) fn flatten<'a>(prefix: &str, t: impl IntoIterator<Item = (&'a String, &'a toml::Value)>, out: &mut Vec<(String, &'a toml::Value)>) {
     for (k, v) in t {
         let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
         match v {
