@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use omgui_core_api::{Role, Value};
+use omgui_core_api::Role;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
@@ -82,7 +82,7 @@ impl Application {
         let busy = wait_reason(running.as_ref(), writer).is_some();
         let mut state = slot.state.locked();
         let queue = &mut state.selected_mut(running).ok_or_else(|| DeliveryError::Rejected(missing_binding(id)))?.prompts;
-        if !busy && queue.prompts.is_empty() { return Ok(None); }
+        if !busy && !queue.pending() { return Ok(None); }
         if queue.prompts.len() == MAX_QUEUED_PROMPTS {
             return Err(DeliveryError::Rejected(omgui_util_api::error::err(Errc::Busy, "This session's message queue is full")));
         }
@@ -100,7 +100,7 @@ impl Application {
 enum Drain { Done, Sent, WaitHarness, WaitJournal }
 
 async fn drain(inner: Weak<crate::Inner>, id: String, running: Arc<dyn HarnessSession>, changed: Arc<Notify>) {
-    let result = loop {
+    let error = loop {
         let Some(app) = inner.upgrade().map(Application) else { return; };
         let next = dispatch_next(&app, &id, &running).await;
         drop(app);
@@ -126,7 +126,7 @@ async fn drain(inner: Weak<crate::Inner>, id: String, running: Arc<dyn HarnessSe
         bound.prompts.reject_undelivered(&bound.writer);
         return;
     }
-    let count = bound.prompts.reject(result);
+    let count = bound.prompts.reject(error);
     let writer = bound.writer.clone();
     drop(state);
     report_undelivered(&writer, count);
@@ -142,12 +142,10 @@ fn report_undelivered(writer: &SessionWriter, count: usize) {
 }
 
 fn record_problem(writer: &SessionWriter, message: String) {
-    let root = writer.with_dom(|dom| dom.root().map(|root| root.id));
-    if let Some(root) = root {
-        let attrs = [(attr::ROLE, Value::from(Role::System))];
-        if let Err(error) = writer.commit(Draft::insert(root, ElementKind::Message, attrs, message)) {
-            tracing::warn!(error = %error.message, "could not record a queued message delivery failure");
-        }
+    let Some(root) = writer.with_dom(|dom| dom.root().map(|root| root.id)) else { return; };
+    let draft = Draft::insert(root, ElementKind::Message, [(attr::ROLE, Role::System)], message);
+    if let Err(error) = writer.commit(draft) {
+        tracing::warn!(error = %error.message, "could not record a queued message delivery failure");
     }
 }
 
@@ -173,8 +171,8 @@ async fn dispatch_next(app: &Application, id: &str, expected: &Arc<dyn HarnessSe
     let delivery = app.dispatch_prompt(id, &running, &live, prompt, PromptTarget::Send(None)).await;
     if let Err(error) = &delivery {
         let message = match error {
-            DeliveryError::Rejected(error) => format!("Could not send a queued message: {error}", error = error.message),
-            DeliveryError::Uncertain(error) => format!("Could not confirm delivery of a queued message: {error}", error = error.message),
+            DeliveryError::Rejected(error) => format!("Could not send a queued message: {error}"),
+            DeliveryError::Uncertain(error) => format!("Could not confirm delivery of a queued message: {error}"),
         };
         app.publish(AppEvent::Problem { session: id.to_owned(), message: message.clone() });
         record_problem(&live.writer, message);

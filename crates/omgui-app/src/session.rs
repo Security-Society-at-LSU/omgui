@@ -12,7 +12,7 @@ use omgui_harness_api::{BtwRecord, DeliveryError, Feature, Prompt, SessionEvent,
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_core_api::writer::DomWriter;
 use omgui_core_api::{Dom, Draft, ElementKind, Op, Patch, PatchSink, SessionMode, TextUpdate, TurnStatus, attr};
-use omgui_core_api::NodeId;
+use omgui_core_api::{Node, NodeId};
 use omgui_core_api::answer;
 use omgui_session::{library::{Closing, Creating, Live}, plan, rewind};
 use omgui_util_api::LockExt;
@@ -46,17 +46,7 @@ struct BindingSink {
     retired: Mutex<bool>,
 }
 
-impl BindingSink {
-    fn new(writer: &Arc<SessionWriter>) -> Arc<Self> {
-        Arc::new(Self { writer: writer.clone(), retired: Mutex::new(false) })
-    }
-}
-
 impl PatchSink for BindingSink {
-    fn commit(&self, draft: Draft) -> Result<Patch> {
-        self.commit_at(draft, omgui_util_api::time::now_ms())
-    }
-
     fn commit_at(&self, draft: Draft, ts: i64) -> Result<Patch> {
         let _admission = if matches!(draft, Draft::Insert { kind: ElementKind::Turn | ElementKind::Decision, .. }) {
             let retired = self.retired.locked();
@@ -72,6 +62,12 @@ impl PatchSink for BindingSink {
 }
 
 type Launch = (Arc<dyn HarnessSession>, Option<Creating>, Option<ManagedLaunch>);
+
+enum LaunchMode<'a> {
+    ExpectPlanOnly(bool),
+    Resume(Option<&'a Arc<SessionWriter>>),
+    External,
+}
 
 pub(super) async fn check_admission(running: &dyn HarnessSession, admission: Result<()>) -> Result<()> {
     if admission.is_err() { let _ = running.shutdown().await; }
@@ -160,8 +156,7 @@ enum PromptTarget<'a> {
 
 impl SlotState {
     fn ensure_open(&self) -> Result<()> {
-        if self.closing { return fail(Errc::Closed, "the session is closing"); }
-        Ok(())
+        Errc::Closed.reject_if(self.closing, "the session is closing")
     }
 
     fn unused(&self) -> bool {
@@ -183,10 +178,7 @@ impl SlotState {
 
     fn disconnect_reason(&self) -> Option<String> {
         if self.closing { return None; }
-        match &self.bound {
-            Some(bound) => bound.closed_reason(),
-            None => self.disconnect.clone(),
-        }
+        self.bound.as_ref().map_or_else(|| self.disconnect.clone(), Bound::closed_reason)
     }
 }
 
@@ -252,10 +244,8 @@ impl CloseSession {
             None if delete => self.app.library().delete(&self.id).map(|()| true),
             None => Ok(false),
         };
-        if result.as_ref().is_ok_and(|closed| *closed) {
-            self.app.publish(AppEvent::Closed { session: self.id.clone() });
-        }
-        result.and(retired).and(shutdown)
+        if result? { self.app.publish(AppEvent::Closed { session: self.id.clone() }); }
+        retired.and(shutdown)
     }
 }
 
@@ -357,23 +347,24 @@ impl Application {
         Ok(())
     }
 
-    async fn stage_binding(&self, harness: &str, config: &mut SessionConfig, app_plan: bool) -> Result<SessionConfig> {
+    async fn stage_binding(&self, harness: &str, config: &mut SessionConfig, app_plan: bool, writer: &Arc<SessionWriter>) -> Result<ManagedLaunch> {
         let mut ordinary = config.clone();
         if app_plan {
             ordinary.app_plan = false;
             self.prepare_native_interop(harness, &mut ordinary).await?;
         }
-        self.stage_services(harness, config, app_plan);
-        Ok(ordinary)
+        Ok(self.stage_services(harness, config, app_plan, writer, ordinary))
     }
 
-    fn stage_services(&self, harness: &str, config: &mut SessionConfig, plan: bool) {
+    fn stage_services(&self, harness: &str, config: &mut SessionConfig, plan: bool, writer: &Arc<SessionWriter>, ordinary: SessionConfig) -> ManagedLaunch {
         if plan {
             config.host_tools.clear();
             config.mcp_servers.clear();
         }
         self.stage_turn_hooks(harness, config);
         self.stage_btw_events(harness, config);
+        let sink = Arc::new(BindingSink { writer: writer.clone(), retired: Mutex::new(false) });
+        ManagedLaunch { ordinary, sink }
     }
 
     pub async fn start(&self, harness: &str, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
@@ -393,19 +384,18 @@ impl Application {
             config.delegated_caveat = caveat;
         }
         let app_plan = configure_plan(&reg, &mut config, None)?;
-        self.launch_inner(&id, None, false, Some(app_plan), async {
+        self.launch_inner(&id, LaunchMode::ExpectPlanOnly(app_plan), async {
             self.prepare_native_interop(harness, &mut config).await?;
             let creation = self.library().stage(&id)?;
             let writer = &creation.writer;
             self.add_project_context(&mut config).await;
-            let ordinary = self.stage_binding(harness, &mut config, app_plan).await?;
-            let sink = BindingSink::new(writer);
-            let running = reg.adapter.start(config, sink.clone()).await?;
-            let admission = persist_ceiling(self, &id, writer, &ordinary, Some(&creation))
+            let launch = self.stage_binding(harness, &mut config, app_plan, writer).await?;
+            let running = reg.adapter.start(config, launch.sink.clone()).await?;
+            let admission = persist_ceiling(self, &id, writer, &launch.ordinary, Some(&creation))
                 .and_then(|()| session_controls::record_launch_approval(writer, saved_approval.as_ref()))
                 .and_then(|()| if app_plan { plan::begin(&writer.with_dom(Dom::clone), writer.as_ref()).map(drop) } else { Ok(()) });
             check_admission(running.as_ref(), admission).await?;
-            Ok((Arc::from(running), Some(creation), Some(ManagedLaunch { ordinary, sink })))
+            Ok((Arc::from(running), Some(creation), Some(launch)))
         }).await
     }
 
@@ -418,7 +408,7 @@ impl Application {
     }
 
     async fn resume_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, mut config: SessionConfig) -> Result<Arc<dyn HarnessSession>> {
-        self.launch_inner(id, expected, true, None, async {
+        self.launch_inner(id, LaunchMode::Resume(expected), async {
             let (live, mut dom) = if let Some(live) = self.library().live(id) {
                 let dom = live.writer.with_dom(Dom::clone);
                 if let Some(reason) = rewind::recovery_block(&dom)? { return fail(Errc::Busy, reason); }
@@ -456,44 +446,44 @@ impl Application {
             if let Some(reason) = missing_resume_folder(&config.cwd) { return fail(Errc::NotFound, reason); }
             let app_plan = configure_plan(&reg, &mut config, Some(&dom))?;
             self.prepare_native_interop(&harness, &mut config).await?;
-            let ordinary = self.stage_binding(&harness, &mut config, app_plan).await?;
-            let sink = BindingSink::new(&live.writer);
-            let running = reg.adapter.resume(config, &dom, sink.clone()).await?;
+            let launch = self.stage_binding(&harness, &mut config, app_plan, &live.writer).await?;
+            let running = reg.adapter.resume(config, &dom, launch.sink.clone()).await?;
             let admission = if app_plan && !running.plan_only() {
                 fail(Errc::Unsupported, "the harness didn't apply the requested Plan restriction")
             } else {
-                let model = if pending_model { session_controls::finish_pending_model(&live.writer, ordinary.model_role.as_deref()) } else { Ok(()) };
+                let model = if pending_model { session_controls::finish_pending_model(&live.writer, launch.ordinary.model_role.as_deref()) } else { Ok(()) };
                 model.and_then(|()| if app_plan { plan::rearm(&live.writer) } else { Ok(()) })
             };
             check_admission(running.as_ref(), admission).await?;
-            Ok((Arc::from(running), None, Some(ManagedLaunch { ordinary, sink })))
+            Ok((Arc::from(running), None, Some(launch)))
         }).await
     }
 
     pub async fn launch_with(&self, id: &str, start: impl Future<Output = Result<Arc<dyn HarnessSession>>>) -> Result<Arc<dyn HarnessSession>> {
-        self.launch_inner(id, None, false, None, async move { Ok((start.await?, None, None)) }).await
+        self.launch_inner(id, LaunchMode::External, async move { Ok((start.await?, None, None)) }).await
     }
 
-    async fn launch_inner(&self, id: &str, expected: Option<&Arc<SessionWriter>>, reuse: bool, expect_plan: Option<bool>,
+    async fn launch_inner(&self, id: &str, mode: LaunchMode<'_>,
         start: impl Future<Output = Result<Launch>>
     ) -> Result<Arc<dyn HarnessSession>> {
         let slot = self.slot(id)?;
         let _lane = slot.lane.write().await;
-        self.launch_locked(&slot, id, expected, reuse, expect_plan, start).await
+        self.launch_locked(&slot, id, mode, start).await
     }
 
-    async fn launch_locked(&self, slot: &Arc<Slot>, id: &str, expected: Option<&Arc<SessionWriter>>, reuse: bool, expect_plan: Option<bool>,
+    async fn launch_locked(&self, slot: &Arc<Slot>, id: &str, mode: LaunchMode<'_>,
         start: impl Future<Output = Result<Launch>>
     ) -> Result<Arc<dyn HarnessSession>> {
-        verify_writer(self, id, expected)?;
+        if let LaunchMode::Resume(Some(writer)) = mode { verify_writer(self, id, writer)?; }
         let (retiring, closed) = {
             let mut state = slot.state.locked();
             state.ensure_open()?;
-            if let Some(bound) = state.live() {
-                return if reuse { Ok(bound.running.clone()) } else { fail(Errc::AlreadyExists, "the session is already running") };
-            }
             if let Some(bound) = &state.bound {
-                state.disconnect = bound.closed_reason();
+                state.disconnect = match bound.closed_reason() {
+                    None if matches!(mode, LaunchMode::Resume(_)) => return Ok(bound.running.clone()),
+                    None => return fail(Errc::AlreadyExists, "the session is already running"),
+                    reason => reason,
+                };
             }
             (state.retiring.as_ref().map(|old| old.shutdown.clone()), state.bound.take())
         };
@@ -515,7 +505,7 @@ impl Application {
         let result = async {
             let clear_staged = ClearStagedLaunch(slot);
             let (running, creation, managed) = start.await?;
-            let admission = if expect_plan.is_some_and(|plan| plan != running.plan_only()) {
+            let admission = if let LaunchMode::ExpectPlanOnly(plan) = mode && plan != running.plan_only() {
                 fail(Errc::Unsupported, "the harness didn't apply the requested Plan restriction")
             } else {
                 self.bind_slot(id, slot, running.clone(), creation, managed)
@@ -530,11 +520,10 @@ impl Application {
 
     fn prune_slot(&self, id: &str, slot: &Arc<Slot>) {
         let mut sessions = self.0.sessions.locked();
-        if Arc::strong_count(slot) == 2 && sessions.slots.get(id).is_some_and(|current| Arc::ptr_eq(current, slot)) {
-            let state = slot.state.locked();
-            if state.unused() {
-                sessions.slots.remove(id);
-            }
+        if Arc::strong_count(slot) == 2 && sessions.slots.get(id).is_some_and(|current| Arc::ptr_eq(current, slot))
+            && slot.state.locked().unused()
+        {
+            sessions.slots.remove(id);
         }
     }
 
@@ -550,10 +539,7 @@ impl Application {
         let mut state = slot.state.locked();
         state.ensure_open()?;
         if let Some(bound) = &state.bound {
-            if Arc::ptr_eq(&bound.running, &running) {
-                return Ok(());
-            }
-            return fail(Errc::AlreadyExists, "the session already has a binding");
+            return Errc::AlreadyExists.reject_if(!Arc::ptr_eq(&bound.running, &running), "the session already has a binding");
         }
         let (writer, order) = match creation {
             Some(creation) => {
@@ -568,9 +554,8 @@ impl Application {
         let first_request = state.retiring.as_ref().filter(|old| old.writer.as_ptr() == Arc::as_ptr(&writer))
             .map_or(omgui_core_api::DOCUMENT, |old| old.next_request);
         let ((seq, delegated, orchestration_revision), revisions) = writer.watch(|dom| {
-            let delegated = crate::delegated(dom);
             let revision = Arc::new(AtomicU64::new(dom.seq()));
-            ((dom.seq(), delegated, revision.clone()), (order.clone(), revision))
+            ((dom.seq(), crate::delegated(dom), revision.clone()), (order.clone(), revision))
         }, Change::project, |batch: &mut Revision, (order, revision), dom, patches, changes| {
             if patches.iter().any(|p| !matches!(p.op, Op::Append { .. })) {
                 revision.store(dom.seq(), Ordering::Relaxed);
@@ -614,12 +599,11 @@ impl Application {
 
     pub fn retire(&self, id: &str, running: &Arc<dyn HarnessSession>) -> Option<Retirement> {
         let slot = self.existing_slot(id)?;
-        let mut state = slot.state.locked();
-        let bound = state.bound.take_if(|bound| Arc::ptr_eq(&bound.running, running))?;
-        Some(self.retire_locked(id, state, bound).0)
+        self.retire_locked(id, slot.state.locked(), running).map(|(shutdown, _)| shutdown)
     }
 
-    fn retire_locked(&self, id: &str, mut state: std::sync::MutexGuard<'_, SlotState>, mut bound: Bound) -> (Retirement, Option<SessionConfig>) {
+    fn retire_locked(&self, id: &str, mut state: std::sync::MutexGuard<'_, SlotState>, running: &Arc<dyn HarnessSession>) -> Option<(Retirement, Option<SessionConfig>)> {
+        let mut bound = state.bound.take_if(|bound| Arc::ptr_eq(&bound.running, running))?;
         state.disconnect = bound.closed_reason();
         let decisions = Arc::clone(&bound.decisions);
         let ordinary = bound.stop_requests();
@@ -636,10 +620,8 @@ impl Application {
         }.boxed().shared();
         state.retiring = Some(Retiring { shutdown: retire.clone(), writer, next_request });
         drop(state);
-        self.forget_decisions(id, &decisions);
-        self.forget_host_prompts(id);
-        self.publish(AppEvent::Unbound { session: id.to_owned() });
-        (retire, ordinary)
+        self.publish_unbound(id, &decisions);
+        Some((retire, ordinary))
     }
 
     pub(super) async fn unbind_closed(&self, id: &str) {
@@ -647,10 +629,14 @@ impl Application {
         let closed = self.existing_slot(id).and_then(|slot| slot.state.locked().bound.take());
         if let Some(mut bound) = closed {
             bound.settle(false).await;
-            self.forget_decisions(id, &bound.decisions);
-            self.forget_host_prompts(id);
-            self.publish(AppEvent::Unbound { session: id.to_owned() });
+            self.publish_unbound(id, &bound.decisions);
         }
+    }
+
+    fn publish_unbound(&self, id: &str, decisions: &Arc<DecisionWatch>) {
+        self.forget_decisions(id, decisions);
+        self.forget_host_prompts(id);
+        self.publish(AppEvent::Unbound { session: id.to_owned() });
     }
 
     pub(super) fn stage_turn_hooks(&self, harness: &str, config: &mut SessionConfig) {
@@ -805,16 +791,12 @@ impl Application {
             None => running.send_with_delivery(prompt).await,
         };
         if result.is_err() {
-            self.failed_send(id, turn_policy);
+            self.clear_orchestration_send(id);
+            if let Some(policy) = turn_policy { policy.locked().hooks.clear_rules(); }
         } else if let Some(root) = role_note && let Err(error) = session_controls::finish_role_note(&live.writer, root) {
             tracing::warn!(%error, "could not clear delivered role note");
         }
         result.map(|()| PromptDelivery::Sent)
-    }
-
-    fn failed_send(&self, id: &str, policy: Option<Arc<Mutex<TurnPolicy>>>) {
-        self.clear_orchestration_send(id);
-        if let Some(policy) = policy { policy.locked().hooks.clear_rules(); }
     }
 
     pub async fn interrupt(&self, id: &str) -> Result<()> {
@@ -832,10 +814,8 @@ impl Application {
     pub(crate) async fn dispatch_answer(&self, id: &str, claim: &mut crate::decision::DispatchClaim) -> Result<()> {
         let slot = &self.require_slot(id)?;
         let decision = claim.decision();
-        let exclusive = slot.binding().is_some_and(|running| {
-            self.registered(running.harness()).is_some_and(|reg| {
-                self.library().live(id).is_some_and(|live| live.writer.with_dom(|dom| app_plan_active(&reg, dom) && plan::is_app_plan(dom, decision)))
-            })
+        let exclusive = slot.binding().and_then(|running| self.registered(running.harness())).is_some_and(|reg| {
+            self.library().live(id).is_some_and(|live| live.writer.with_dom(|dom| app_plan_active(&reg, dom) && plan::is_app_plan(dom, decision)))
         });
         let _lane = if exclusive {
             futures::future::Either::Left(slot.lane.write().await)
@@ -849,7 +829,7 @@ impl Application {
         {
             let mut state = slot.state.locked();
             Errc::Closed.reject_if(!state.current(&running), "the selected binding was retired")?;
-            verify_writer(self, id, Some(&live.writer))?;
+            verify_writer(self, id, &live.writer)?;
         }
         let executes = exclusive && claim.manual_answer().is_some_and(|answer|
             answer.values.first().is_some_and(|value| value == answer::APPROVE || value == answer::EDIT));
@@ -892,7 +872,7 @@ impl Application {
         decision: NodeId, by: &str, verdict: plan::Verdict) -> Result<()> {
         let dom = live.writer.with_dom(Dom::clone);
         let reg = self.require_adapter(running.harness())?;
-        if !app_plan_active(&reg, &dom) || !dom.get(decision).is_some_and(waiting) {
+        if !app_plan_active(&reg, &dom) || !dom.get(decision).is_some_and(Node::is_waiting_decision) {
             return fail(Errc::Conflict, "the plan review is no longer waiting");
         }
         let executes = matches!(&verdict, plan::Verdict::Approve | plan::Verdict::Edit(_));
@@ -914,8 +894,7 @@ impl Application {
         let _lane = slot.lane.write().await;
         let live = self.library().live(id).ok_or_else(|| missing_binding(id))?;
         let dom = live.writer.with_dom(Dom::clone);
-        let root = dom.root().ok_or_else(|| missing_binding(id))?;
-        let harness = root.str_attr(attr::HARNESS).ok_or_else(|| missing_binding(id))?;
+        let harness = dom.root().and_then(|root| root.str_attr(attr::HARNESS)).ok_or_else(|| missing_binding(id))?;
         let reg = self.require_adapter(harness)?;
         let running = slot.binding();
         if reg.adapter.capabilities().has(Feature::PlanMode) {
@@ -948,11 +927,9 @@ impl Application {
 
     async fn swap_restriction(&self, slot: &Arc<Slot>, id: &str, running: &Arc<dyn HarnessSession>, reg: &RegisteredAdapter, plan: bool) -> Result<()> {
         let base = {
-            let mut state = slot.state.locked();
+            let state = slot.state.locked();
             state.ensure_open()?;
-            let bound = state.bound.take_if(|bound| Arc::ptr_eq(&bound.running, running))
-                .ok_or_else(|| missing_binding(id))?;
-            self.retire_locked(id, state, bound).1
+            self.retire_locked(id, state, running).ok_or_else(|| missing_binding(id))?.1
         };
         let harness = reg.adapter.harness();
         let start = async {
@@ -985,12 +962,11 @@ impl Application {
             if plan {
                 check_plan(reg, None, Some(&dom), session_controls::approval_preference(&config).as_ref())?;
             }
-            self.stage_services(harness, &mut config, plan);
-            let sink = BindingSink::new(&live.writer);
-            let running = reg.adapter.resume(config, &dom, sink.clone()).await?;
-            Ok((Arc::from(running), None, Some(ManagedLaunch { ordinary, sink })))
+            let launch = self.stage_services(harness, &mut config, plan, &live.writer, ordinary);
+            let running = reg.adapter.resume(config, &dom, launch.sink.clone()).await?;
+            Ok((Arc::from(running), None, Some(launch)))
         };
-        self.launch_locked(slot, id, None, false, Some(plan), start).await.map(drop)
+        self.launch_locked(slot, id, LaunchMode::ExpectPlanOnly(plan), start).await.map(drop)
     }
 
     fn begin_close(&self, id: &str, slot: Arc<Slot>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<CloseSession> {
@@ -1036,7 +1012,7 @@ impl Application {
                 }
             }
         })).await;
-        results.into_iter().find(|result| result.is_err()).unwrap_or(Ok(()))
+        results.into_iter().collect()
     }
 
     pub(super) fn running_journal(&self, id: &str, slot: &Slot) -> Result<(Arc<dyn HarnessSession>, Live)> {
@@ -1055,8 +1031,7 @@ impl Application {
 }
 
 fn check_binding(running: &Arc<dyn HarnessSession>, expected: Option<&Arc<dyn HarnessSession>>) -> Result<()> {
-    if expected.is_some_and(|expected| !Arc::ptr_eq(running, expected)) { return fail(Errc::Conflict, "the selected binding was replaced"); }
-    Ok(())
+    Errc::Conflict.reject_if(expected.is_some_and(|expected| !Arc::ptr_eq(running, expected)), "the selected binding was replaced")
 }
 
 pub(super) fn missing_binding(id: &str) -> Error { omgui_util_api::error::err(Errc::Closed, format!("Session {id} isn't running")) }
@@ -1078,13 +1053,10 @@ fn steering_turn(running: &dyn HarnessSession, writer: &SessionWriter, expected:
     })
 }
 
-fn waiting(node: &omgui_core_api::Node) -> bool { node.is_waiting_decision() }
-
 fn plan_transition_ready(dom: &Dom, exclude: Option<NodeId>, busy: bool) -> Result<()> {
     let other_waiting = dom.waiting_decisions().any(|node| Some(node.id) != exclude && !plan::is_app_plan(dom, node.id));
     Errc::Busy.reject_if(other_waiting || busy || crate::delegation::sessions::dom_busy(dom),
-        "Wait until the current turn ends and answer the pending decision before changing Plan mode")?;
-    Ok(())
+        "Wait until the current turn ends and answer the pending decision before changing Plan mode")
 }
 
 fn binding_busy(slot: &Slot, running: &Arc<dyn HarnessSession>) -> bool {
@@ -1106,13 +1078,17 @@ impl OpenSession {
     }
 }
 
+fn plan_requested(dom: &Dom) -> bool {
+    dom.root().is_some_and(|node| node.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
+}
+
 fn app_plan_active(adapter: &RegisteredAdapter, dom: &Dom) -> bool {
-    !adapter.adapter.capabilities().has(Feature::PlanMode) && dom.root().is_some_and(|node| node.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str()))
+    !adapter.adapter.capabilities().has(Feature::PlanMode) && plan_requested(dom)
 }
 
 fn configure_plan(reg: &RegisteredAdapter, config: &mut SessionConfig, dom: Option<&Dom>) -> Result<bool> {
-    let plan = !reg.adapter.capabilities().has(Feature::PlanMode) && (config.app_plan || config.mode == Some(SessionMode::Plan)
-        || dom.and_then(Dom::root).is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())));
+    let plan = !reg.adapter.capabilities().has(Feature::PlanMode)
+        && (config.app_plan || config.mode == Some(SessionMode::Plan) || dom.is_some_and(plan_requested));
     if plan {
         check_plan(reg, None, dom, session_controls::approval_preference(config).as_ref())?;
         config.app_plan = true;
@@ -1127,13 +1103,8 @@ fn check_plan(adapter: &RegisteredAdapter, running: Option<&dyn HarnessSession>,
     Ok(())
 }
 
-fn verify_writer(app: &Application, id: &str, expected: Option<&Arc<SessionWriter>>) -> Result<()> {
-    if let Some(expected) = expected
-        && !app.library().live(id).is_some_and(|live| Arc::ptr_eq(&live.writer, expected))
-    {
-        return fail(Errc::Conflict, "the selected journal was replaced");
-    }
-    Ok(())
+fn verify_writer(app: &Application, id: &str, expected: &Arc<SessionWriter>) -> Result<()> {
+    Errc::Conflict.reject_if(app.library().live(id).is_none_or(|live| !Arc::ptr_eq(&live.writer, expected)), "the selected journal was replaced")
 }
 
 fn persist_ceiling(app: &Application, id: &str, writer: &Arc<SessionWriter>, config: &SessionConfig, creation: Option<&Creating>) -> Result<()> {
@@ -1187,7 +1158,7 @@ impl Change {
                     ElementKind::Decision => Some(Self::Rescan),
                     ElementKind::Session if name == attr::DELEGATED_ACCESS => Some(Self::Rescan),
                     ElementKind::Turn if name == attr::STATUS =>
-                        (node.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str())).then(|| Self::Done {
+                        node.is_done_turn().then(|| Self::Done {
                             turn: node.id, ready: plan::ready_patch(dom, patch).is_some(),
                         }),
                     _ => plan::ready_patch(dom, patch).map(Self::Plan),
@@ -1217,7 +1188,7 @@ impl Revision {
                 Change::Rescan => { self.decisions = true; continue; }
                 Change::Decision(node) => {
                     self.decisions = true;
-                    if !dom.get(node).is_some_and(|node| node.is_waiting_approval()) { continue; }
+                    if !dom.get(node).is_some_and(Node::is_waiting_approval) { continue; }
                     self.last_advisor = None;
                     Review::Decision(node)
                 }
@@ -1229,7 +1200,7 @@ impl Revision {
             };
             self.reviews.push(effect);
         }
-        if dom.root().is_some_and(|root| root.str_attr(attr::MODE) == Some(SessionMode::Plan.as_str())) && order.reconsider() {
+        if plan_requested(dom) && order.reconsider() {
             self.plan(self.seq);
         }
     }
@@ -1318,9 +1289,7 @@ impl BindingObserver {
             match review {
                 Review::Decision(node) => self.deny(app, node).await,
                 Review::Plan(through) => self.submit(app, through).await,
-                Review::Advisor(turn) if self.writer.with_dom(|dom| dom.get(turn).is_some_and(|node|
-                    node.kind == ElementKind::Turn && node.str_attr(attr::STATUS) == Some(TurnStatus::Done.as_str()))) =>
-                {
+                Review::Advisor(turn) if self.writer.with_dom(|dom| dom.get(turn).is_some_and(Node::is_done_turn)) => {
                     app.observe_advisor(&self.decisions.id, &self.running, &self.writer, turn);
                 }
                 _ => {}
@@ -1332,7 +1301,7 @@ impl BindingObserver {
         let Self { running, writer, decisions, .. } = self;
         let id = decisions.id.as_ref();
         let Some(reg) = app.registered(running.harness()) else { return; };
-        if writer.with_dom(|dom| app_plan_active(&reg, dom) && dom.get(event).is_some_and(|node| node.is_waiting_approval()))
+        if writer.with_dom(|dom| app_plan_active(&reg, dom) && dom.get(event).is_some_and(Node::is_waiting_approval))
             && let Err(error) = app.deny_for_plan(id, decisions, event).await
             && !matches!(error.code, Errc::Busy | Errc::Conflict | Errc::Closed)
         {

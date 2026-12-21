@@ -6,7 +6,7 @@ mod handoff;
 impl History {
     async fn card(&self, feed: &mut Feed) -> (NodeId, String) {
         fixture::observe(feed, || self.writer.with_dom(|dom| {
-            dom.iter().find(|n| waiting(n)).map(|n| (n.id, n.text.clone()))
+            dom.iter().find(|n| n.is_waiting_decision()).map(|n| (n.id, n.text.clone()))
         })).await
     }
 
@@ -16,7 +16,7 @@ impl History {
     }
 
     fn has_waiting(&self) -> bool {
-        self.writer.with_dom(|dom| dom.iter().any(waiting))
+        self.writer.with_dom(|dom| dom.iter().any(Node::is_waiting_decision))
     }
 }
 
@@ -271,7 +271,7 @@ async fn check_committed_plan(schedule: &str, history: &str) {
     if schedule == "rebound" { plan.app.resume(plan.id, SessionConfig { app_plan: true, ..plan.config(Some(SessionMode::Plan)) }).await.unwrap(); }
     let (card, _) = log.card(&mut feed).await;
     let snapshot = plan.app.snapshot(plan.id).unwrap();
-    assert_eq!(snapshot.iter().filter(|n| waiting(n)).map(|n| n.text.as_str()).collect::<Vec<_>>(), ["B"], "{schedule} {history}");
+    assert_eq!(snapshot.iter().filter(|n| n.is_waiting_decision()).map(|n| n.text.as_str()).collect::<Vec<_>>(), ["B"], "{schedule} {history}");
     plan.approve_and_shutdown(card, "B").await;
 }
 
