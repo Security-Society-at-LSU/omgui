@@ -45,6 +45,37 @@ test('only project drafts reload for local model settings changes', async t => {
   global();
 });
 
+test('draft pickers share project polls until the last subscriber leaves', async t => {
+  t.mock.timers.enable({apis: ['setInterval']});
+  const reads: (string | undefined)[] = [];
+  const watch = createCatalogWatches(async project => { reads.push(project); return 'revision'; });
+  const page = {hidden: false};
+  const hidden = {hidden: true};
+  const draft = watch(null, 'one');
+  const first = draft(page, () => {});
+  const second = watch(null, 'one')(hidden, () => {});
+  const other = watch(null, 'two')(page, () => {});
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['one', 'two']);
+  t.mock.timers.tick(1_500);
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['one', 'two']);
+  first();
+  t.mock.timers.tick(1_500);
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['two']);
+  second();
+  other();
+  const reopened = draft(page, () => {});
+  const copy = watch(null, 'one')(page, () => {});
+  await setImmediate();
+  assert.deepEqual(reads.splice(0), ['one']);
+  reopened();
+  copy();
+  t.mock.timers.tick(3_000);
+  assert.deepEqual(reads, []);
+});
+
 test('chat pickers share visible stamp checks and reload only on change or explicit refresh', async t => {
   t.mock.timers.enable({apis: ['setInterval']});
   let stamp = 'original';

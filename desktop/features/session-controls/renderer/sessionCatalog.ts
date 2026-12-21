@@ -11,14 +11,20 @@ export function invalidateModelCatalog(stamp?: string) {
 }
 
 export function createCatalogWatches(stamp: (project?: string) => Promise<string>) {
-  let shared: SessionCatalogWatch | undefined;
-  return (session: string | null, project: string | null) => !session && project
-    ? createSessionCatalogWatch(() => stamp(project), {projectScoped: true})
-    : shared ??= createSessionCatalogWatch(stamp);
+  const global = createSessionCatalogWatch(stamp);
+  const projects = new Map<string, SessionCatalogWatch>();
+  return (session: string | null, project: string | null): SessionCatalogWatch => session || !project ? global : (page, listener) => {
+    let watch = projects.get(project);
+    if (!watch) {
+      watch = createSessionCatalogWatch(() => stamp(project), {projectScoped: true, onIdle: () => projects.delete(project)});
+      projects.set(project, watch);
+    }
+    return watch(page, listener);
+  };
 }
 
 export function createSessionCatalogWatch(stamp: () => Promise<string>,
-  {projectScoped = false}: {projectScoped?: boolean} = {}): SessionCatalogWatch {
+  {projectScoped = false, onIdle}: {projectScoped?: boolean; onIdle?: () => void} = {}): SessionCatalogWatch {
   const listeners = new Map<(watchError: string) => void, Pick<Document, 'hidden'>>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let pending: Promise<string> | undefined;
@@ -69,8 +75,8 @@ export function createSessionCatalogWatch(stamp: () => Promise<string>,
     if (revision === undefined && !error) void check();
     else listener(error);
     return () => {
-      listeners.delete(listener);
-      if (listeners.size) return;
+      if (!listeners.delete(listener) || listeners.size) return;
+      onIdle?.();
       clearInterval(timer);
       invalidations.delete(refresh);
       pending = revision = undefined;
