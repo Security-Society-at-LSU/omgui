@@ -3,6 +3,12 @@ use super::*;
 use omgui_core::MemorySink;
 use proptest::prelude::*;
 
+fn setup(sink: &MemorySink) -> (DomWriter<'_>, Mapper) {
+    let w = DomWriter::new(sink);
+    let config = SessionConfig { session_id: "session".into(), ..SessionConfig::default() };
+    (w, Mapper::start(&config, "thread", None, &w).unwrap())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
@@ -16,9 +22,7 @@ proptest! {
         params in omgui_harness::testing::arbitrary_json(),
     ) {
         let sink = MemorySink::new();
-        let w = DomWriter::new(&sink);
-        let config = SessionConfig { session_id: "session".into(), ..Default::default() };
-        let mut mapper = Mapper::start(&config, "thread", None, &w).unwrap();
+        let (w, mut mapper) = setup(&sink);
         let _ = mapper.handle(request.then(|| json!(1)), &method, &params, &w);
     }
 }
@@ -26,10 +30,8 @@ proptest! {
 #[test]
 fn current_todos_replace_only_codex_owned_rows_after_attach() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let config = SessionConfig { session_id: "session".into(), ..SessionConfig::default() };
-    let mut mapper = Mapper::start(&config, "thread", None, &w).unwrap();
-    let root = mapper.root();
+    let (w, mut mapper) = setup(&sink);
+    let root = mapper.ledger.session;
     let plan = w.insert(root, E::Todo, [(attr::ORIGIN, "plan")], "Plan note").unwrap();
     let ambiguous = w.insert(root, E::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
     let update = |mapper: &mut Mapper, plan: Json| {
@@ -58,9 +60,7 @@ fn current_todos_replace_only_codex_owned_rows_after_attach() {
 #[test]
 fn retry_notice_updates_until_codex_resumes_output_or_finishes() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let config = SessionConfig { session_id: "session".into(), ..SessionConfig::default() };
-    let mut mapper = Mapper::start(&config, "thread", None, &w).unwrap();
+    let (w, mut mapper) = setup(&sink);
     let handle = |mapper: &mut Mapper, method, params: Json| {
         mapper.handle(None, method, &params, &w).unwrap();
     };
@@ -71,10 +71,10 @@ fn retry_notice_updates_until_codex_resumes_output_or_finishes() {
         .map(|n| n.text.clone()).collect::<Vec<_>>();
 
     handle(&mut mapper, "turn/started", json!({"turn":{"id":"turn"}}));
-    assert_eq!(mapper.turn_id(), Some("turn"));
+    assert_eq!(mapper.turn_id.as_deref(), Some("turn"));
     handle(&mut mapper, "turn/completed", json!({"turn":{"id":"old","status":"completed"}}));
     handle(&mut mapper, "thread/tokenUsage/updated", json!({"turnId":"old","tokenUsage":{"last":{"inputTokens":10}}}));
-    assert_eq!(mapper.state(), SessionState::Running);
+    assert_eq!(mapper.ledger.state(), SessionState::Running);
     handle(&mut mapper, "item/started", json!({"turnId":"turn","item":{"id":"reply","type":"agentMessage"}}));
     report_retry(&mut mapper, "turn", "Reconnecting… 1/3");
     report_retry(&mut mapper, "turn", "Reconnecting… 2/3");
@@ -104,9 +104,7 @@ fn completed_messages_and_commands_reconcile_content_not_byte_counts() {
         ("keep", Some("keep"), "keep"), ("keep", None, "keep"), ("clear", Some(""), ""),
     ] {
         let sink = MemorySink::new();
-        let w = DomWriter::new(&sink);
-        let config = SessionConfig { session_id: "s".into(), ..SessionConfig::default() };
-        let mut mapper = Mapper::start(&config, "thread", None, &w).unwrap();
+        let (w, mut mapper) = setup(&sink);
         for (kind, method, field) in [
             ("agentMessage", "item/agentMessage/delta", "text"),
             ("commandExecution", "item/commandExecution/outputDelta", "aggregatedOutput"),

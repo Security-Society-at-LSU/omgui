@@ -12,6 +12,7 @@ use omgui_util_api::error::{Errc, Error, Result, fail};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub const HARNESS: &str = "opencode";
 pub(super) use omgui_core_api::schema::native_attr::{OPENCODE_MESSAGE as X_MESSAGE, OPENCODE_PART as X_PART, OPENCODE_RESIDUAL as X_OC};
@@ -232,22 +233,15 @@ struct TurnState {
     model: Option<String>,
 }
 
-enum RequestKind {
-    Permission,
-    Question { index: usize, count: usize },
+struct Request {
+    slots: Vec<Slot>,
+    count: usize,
 }
 
-struct DecisionSpec<'a> {
-    attrs: Attrs<'a>,
-    text: &'a str,
-    kind: RequestKind,
-}
-
-struct Pending {
-    request_id: String,
-    kind: RequestKind,
+struct Slot {
+    node: NodeId,
+    index: Option<usize>,
     turn: Option<NodeId>,
-    waiting: bool,
     answer: Option<Vec<String>>,
 }
 
@@ -275,7 +269,8 @@ pub struct Mapper {
     messages: HashMap<String, Msg>,
     parts: HashMap<String, Part>,
     calls: HashMap<String, (NodeId, NodeId)>,
-    decisions: BTreeMap<NodeId, Pending>,
+    requests: HashMap<Arc<str>, Request>,
+    waiting: HashMap<NodeId, Arc<str>>,
     todos: Vec<TrackedTodo>,
     children: HashMap<String, Option<ActiveChild>>,
     model: Option<String>,
@@ -357,8 +352,8 @@ impl<'a> ToolState<'a> {
 impl Mapper {
     fn new(root: NodeId, model: Option<String>, native_id: String, session_oc: String, title: Option<String>, revert: Option<String>) -> Self {
         let (turns, messages, parts, calls, children) = (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let (current, turn_seq, decisions, todos, ledger) = (TurnState::default(), Vec::new(), BTreeMap::new(), Vec::new(), TurnLedger::new(root));
-        Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, decisions, todos, children, model, delegated: None }
+        let (current, turn_seq, requests, waiting, todos, ledger) = (TurnState::default(), Vec::new(), HashMap::new(), HashMap::new(), Vec::new(), TurnLedger::new(root));
+        Mapper { native_id, session_oc, title, revert, ledger, current, turns, turn_seq, covered: 0, bind: None, messages, parts, calls, requests, waiting, todos, children, model, delegated: None }
     }
 
     pub fn start(w: &DomWriter, config: &SessionConfig, native: Json) -> Result<Self> {
@@ -469,6 +464,7 @@ impl Mapper {
             Event::Other { kind, properties } => return w.ext(self.ledger.session, HARNESS, &kind, properties).map(drop),
         };
         match known {
+            Known::PermissionAsked(PermissionRequest { ref id, .. }) | Known::QuestionAsked(QuestionRequest { ref id, .. }) if self.requests.contains_key(id.as_str()) => Ok(()),
             Known::PermissionAsked(request) => self.permission_asked(w, &request, child.as_deref()),
             Known::QuestionAsked(request) => self.question_asked(w, &request, child.as_deref()),
             Known::PermissionReplied { at, reply } => {
@@ -477,10 +473,10 @@ impl Mapper {
                     "always" => answer::ALLOW_SESSION,
                     _ => answer::DENY,
                 };
-                self.replied(w, &at.request, |_| vec![value.to_owned()])
+                self.resolve(w, &at.request, |_| Some(vec![value.to_owned()]))
             }
-            Known::QuestionReplied { at, answers } => self.replied(w, &at.request, |index| answers.get(index).cloned().unwrap_or_default()),
-            Known::QuestionRejected(at) => self.request_closed(w, &at.request),
+            Known::QuestionReplied { at, answers } => self.resolve(w, &at.request, |index| Some(answers.get(index).cloned().unwrap_or_default())),
+            Known::QuestionRejected(at) => self.resolve(w, &at.request, |_| None),
             _ if child.is_some() => Ok(()),
             Known::SessionCreated { .. } => Ok(()),
             Known::SessionUpdated { info } => self.session_updated(w, &info),
@@ -641,7 +637,12 @@ impl Mapper {
             self.messages.retain(|_, m| m.turn != msg.turn);
             self.parts.retain(|_, p| p.turn != msg.turn);
             self.calls.retain(|_, (_, turn)| *turn != msg.turn);
-            self.decisions.retain(|_, d| d.turn != Some(msg.turn));
+            self.requests.retain(|_, request| {
+                for slot in request.slots.extract_if(.., |s| s.turn == Some(msg.turn)) {
+                    self.waiting.remove(&slot.node);
+                }
+                !request.slots.is_empty()
+            });
             if self.active() == Some(msg.turn) {
                 self.ledger = TurnLedger::new(self.ledger.session);
             }
@@ -820,11 +821,8 @@ impl Mapper {
                 _ => {}
             }
         }
-        let decisions = &mut self.decisions;
         self.ledger.end_turn(w, status, |node| {
-            if let Some(pending) = decisions.get_mut(&node) {
-                pending.waiting = false;
-            }
+            self.waiting.remove(&node);
         })?;
         if let Some((tokens, cost)) = st.steps.values().copied().reduce(|(a, ac), (b, bc)| (std::array::from_fn(|i| a[i] + b[i]), ac + bc)) {
             let names = [attr::INPUT_TOKENS, attr::OUTPUT_TOKENS, X_REASONING_TOKENS, attr::CACHE_READ_TOKENS, attr::CACHE_WRITE_TOKENS];
@@ -877,29 +875,38 @@ impl Mapper {
         Ok(())
     }
 
-    fn decide(&mut self, w: &DomWriter, request_id: &str, tool: Option<&ToolRef>, child: Option<&str>, spec: DecisionSpec<'_>) -> Result<()> {
-        let DecisionSpec { mut attrs, text, kind } = spec;
+    fn track(&mut self, id: Arc<str>, slot: Slot, waiting: bool, count: usize) {
+        if waiting {
+            self.waiting.insert(slot.node, id.clone());
+        }
+        let request = self.requests.entry(id).or_insert_with(|| Request { slots: Vec::with_capacity(count.max(1)), count });
+        request.slots.push(slot);
+        request.count = count.max(request.slots.len());
+    }
+
+    fn decide<'a>(&mut self, w: &DomWriter, request_id: &str, tool: Option<&ToolRef>, child: Option<&str>, kind: DecisionKind, rows: impl ExactSizeIterator<Item = (Attrs<'a>, &'a str)>) -> Result<()> {
         let running_child = child.and_then(|id| self.children.get(id)?.as_ref()).map(|c| (c.call, c.turn));
         let (parent, call, turn) = match running_child.or_else(|| tool.and_then(|t| self.calls.get(&t.call_id)).copied()) {
             Some((call, turn)) => (call, Some(call), Some(turn)),
             None => self.active().map_or((self.ledger.session, None, None), |turn| (turn, None, Some(turn))),
         };
-        let decision = if matches!(kind, RequestKind::Permission) { DecisionKind::Approval } else { DecisionKind::Question };
-        attrs.extend([(attr::KIND, decision.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, request_id.into()), (attr::CREATED, w.now().into())]);
-        attrs.extend(call.map(|call| (attr::CALL, call.into())));
-        let node = w.insert(parent, K::Decision, attrs, text)?;
-        self.decisions.insert(node, Pending { request_id: request_id.to_owned(), kind, turn, waiting: true, answer: None });
-        if let Some(open) = turn.filter(|t| Some(*t) == self.active()) {
-            self.ledger.wait(node);
-            w.set(open, attr::STATUS, TurnStatus::Waiting)?;
+        let id = Arc::<str>::from(request_id);
+        let count = rows.len();
+        for (i, (mut attrs, text)) in rows.enumerate() {
+            attrs.extend([(attr::KIND, kind.into()), (attr::STATUS, DecisionStatus::Waiting.into()), (attr::REQUEST_ID, request_id.into()), (attr::CREATED, w.now().into())]);
+            attrs.extend(call.map(|call| (attr::CALL, call.into())));
+            let node = w.insert(parent, K::Decision, attrs, text)?;
+            let index = (kind == DecisionKind::Question).then_some(i);
+            self.track(id.clone(), Slot { node, index, turn, answer: None }, true, count);
+            if let Some(open) = turn.filter(|t| Some(*t) == self.active()) {
+                self.ledger.wait(node);
+                w.set(open, attr::STATUS, TurnStatus::Waiting)?;
+            }
         }
         Ok(())
     }
 
     fn permission_asked(&mut self, w: &DomWriter, request: &PermissionRequest, child: Option<&str>) -> Result<()> {
-        if self.decisions.values().any(|d| d.request_id == request.id) {
-            return Ok(());
-        }
         let title = if request.patterns.is_empty() { request.permission.clone() } else { format!("{}: {}", request.permission, request.patterns.join(", ")) };
         let body = ["/command", "/diff", "/filepath"].iter().find_map(|p| str_at(&request.metadata, p)).map_or_else(|| request.patterns.join("\n"), str::to_owned);
         let oc = json!({ "permission": request.permission, "patterns": request.patterns, "always": request.always, "metadata": request.metadata });
@@ -907,30 +914,25 @@ impl Mapper {
         let session = allow_session.then_some(answer::ALLOW_SESSION);
         let options = Value::List([Some(answer::ALLOW_ONCE), session, Some(answer::DENY)].into_iter().flatten().map(Into::into).collect());
         let attrs = vec![(attr::TITLE, title.into()), (attr::OPTIONS, options), (X_OC, oc.to_string().into())];
-        let spec = DecisionSpec { attrs, text: &body, kind: RequestKind::Permission };
-        self.decide(w, &request.id, request.tool.as_ref(), child, spec)
+        self.decide(w, &request.id, request.tool.as_ref(), child, DecisionKind::Approval, std::iter::once((attrs, body.as_str())))
     }
 
     fn question_asked(&mut self, w: &DomWriter, request: &QuestionRequest, child: Option<&str>) -> Result<()> {
-        if self.decisions.values().any(|d| d.request_id == request.id) {
-            return Ok(());
-        }
-        let count = request.questions.len();
-        for (index, q) in request.questions.iter().enumerate() {
+        let rows = request.questions.iter().enumerate().map(|(index, q)| {
             let options = Value::List(q.options.iter().map(|o| Value::Str(o.label.clone())).collect());
             let mut attrs: Attrs = vec![(attr::OPTIONS, options), (attr::MULTI, q.multiple.unwrap_or(false).into()), (X_INDEX, i64::try_from(index).unwrap_or(i64::MAX).into())];
             attrs.extend((!q.header.is_empty()).then(|| (attr::TITLE, q.header.as_str().into())));
             attrs.extend(q.custom.map(|custom| (X_CUSTOM, custom.into())));
-            let spec = DecisionSpec { attrs, text: &q.question, kind: RequestKind::Question { index, count } };
-            self.decide(w, &request.id, request.tool.as_ref(), child, spec)?;
-        }
-        Ok(())
+            (attrs, q.question.as_str())
+        });
+        self.decide(w, &request.id, request.tool.as_ref(), child, DecisionKind::Question, rows)
     }
 
     pub fn plan_reply(&self, decision: NodeId, answer: &Answer) -> Result<Option<Reply>> {
-        let pending = self.decisions.get(&decision).filter(|d| d.waiting).ok_or_else(|| unknown_decision(decision))?;
-        let id = &pending.request_id;
-        let RequestKind::Question { index, count } = pending.kind else {
+        let id = self.waiting.get(&decision).ok_or_else(|| unknown_decision(decision))?;
+        let request = self.requests.get(id).ok_or_else(|| unknown_decision(decision))?;
+        let current = request.slots.binary_search_by_key(&decision, |s| s.node).map_err(|_| unknown_decision(decision))?;
+        let Some(index) = request.slots[current].index else {
             let reply = match answer.values.first().map(String::as_str) {
                 Some(answer::ALLOW_ONCE) => "once",
                 Some(answer::ALLOW_SESSION) if self.delegated.is_none_or(|grant| grant == AccessLevel::Full) => "always",
@@ -947,34 +949,34 @@ impl Mapper {
         if answer.values.is_empty() {
             return Ok(Some(Reply { path: format!("/question/{id}/reject"), body: None }));
         }
-        let mut answers = vec![Vec::new(); count];
-        for d in self.decisions.values().filter(|d| &d.request_id == id) {
-            if let RequestKind::Question { index: i, .. } = d.kind
-                && let Some(slot) = answers.get_mut(i)
-            {
-                match (&d.answer, i == index) {
-                    (_, true) => slot.clone_from(&answer.values),
-                    (Some(a), false) => slot.clone_from(a),
+        let mut answers: Vec<&[String]> = vec![&[]; request.count];
+        for slot in &request.slots {
+            if let Some(i) = slot.index && let Some(target) = answers.get_mut(i) {
+                *target = match (&slot.answer, i == index) {
+                    (_, true) => &answer.values,
+                    (Some(a), false) => a,
                     (None, false) => return Ok(None),
-                }
+                };
             }
         }
         Ok(Some(Reply { path: format!("/question/{id}/reply"), body: Some(json!({ "answers": answers })) }))
     }
 
     pub fn record_answer(&mut self, w: &DomWriter, decision: NodeId, answer: &Answer) -> Result<()> {
-        let pending = self.decisions.get_mut(&decision).filter(|d| d.waiting).ok_or_else(|| unknown_decision(decision))?;
-        let rejected = answer.values.is_empty() && matches!(pending.kind, RequestKind::Question { .. });
-        pending.waiting = false;
-        pending.answer = Some(answer.values.clone());
-        let (turn, request_id) = (pending.turn, pending.request_id.clone());
+        let request_id = self.waiting.remove(&decision).ok_or_else(|| unknown_decision(decision))?;
+        let request = self.requests.get_mut(&request_id).ok_or_else(|| unknown_decision(decision))?;
+        let current = request.slots.binary_search_by_key(&decision, |s| s.node).map_err(|_| unknown_decision(decision))?;
+        let slot = &mut request.slots[current];
+        let rejected = answer.values.is_empty() && slot.index.is_some();
+        slot.answer = Some(answer.values.clone());
+        let turn = slot.turn;
         self.ledger.answered(decision);
         if rejected {
             if !answer.by.is_empty() {
                 w.set(decision, attr::BY, answer.by.as_str())?;
             }
             w.close(decision, DecisionStatus::Cancelled)?;
-            return self.request_closed(w, &request_id);
+            return self.resolve(w, &request_id, |_| None);
         }
         w.answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.resume_turn(w, turn)
@@ -982,32 +984,28 @@ impl Mapper {
 
     fn resume_turn(&self, w: &DomWriter, turn: Option<NodeId>) -> Result<()> {
         match turn {
-            Some(node) if turn == self.active() && !self.decisions.values().any(|d| d.waiting && d.turn == turn) => w.set(node, attr::STATUS, TurnStatus::Running),
+            Some(node) if self.ledger.turn().is_some_and(|t| t.node == node && !t.waiting.iter().any(|id| self.waiting.contains_key(id))) => w.set(node, attr::STATUS, TurnStatus::Running),
             _ => Ok(()),
         }
     }
 
-    fn replied(&mut self, w: &DomWriter, request_id: &str, values: impl Fn(usize) -> Vec<String>) -> Result<()> {
-        let waiting: Vec<_> = self.decisions.iter().filter(|(_, d)| d.waiting && d.request_id == request_id)
-            .map(|(&node, d)| (node, if let RequestKind::Question { index, .. } = d.kind { index } else { 0 })).collect();
-        for (node, index) in waiting {
-            let answer = values(index);
-            if !answer.is_empty() {
-                self.record_answer(w, node, &Answer { values: answer, reason: None, by: String::new() })?;
+    fn resolve(&mut self, w: &DomWriter, request_id: &str, reply: impl Fn(usize) -> Option<Vec<String>>) -> Result<()> {
+        let Some(request) = self.requests.get(request_id) else { return Ok(()) };
+        let waiting: Vec<_> = request.slots.iter().filter(|s| self.waiting.contains_key(&s.node)).map(|s| (s.node, s.index.unwrap_or(0), s.turn)).collect();
+        let mut cancelled = Vec::new();
+        for (node, index, turn) in waiting {
+            match reply(index) {
+                Some(values) if values.is_empty() => continue,
+                Some(values) => self.record_answer(w, node, &Answer { values, ..Answer::default() })?,
+                None => {
+                    w.close(node, DecisionStatus::Cancelled)?;
+                    self.waiting.remove(&node);
+                    self.ledger.answered(node);
+                    cancelled.push(turn);
+                }
             }
         }
-        Ok(())
-    }
-
-    fn request_closed(&mut self, w: &DomWriter, request_id: &str) -> Result<()> {
-        let mut turns = Vec::new();
-        for (&node, pending) in self.decisions.iter_mut().filter(|(_, d)| d.waiting && d.request_id == request_id) {
-            w.close(node, DecisionStatus::Cancelled)?;
-            pending.waiting = false;
-            turns.push(pending.turn);
-            self.ledger.answered(node);
-        }
-        turns.into_iter().try_for_each(|turn| self.resume_turn(w, turn))
+        cancelled.into_iter().try_for_each(|turn| self.resume_turn(w, turn))
     }
 
     pub fn from_dom(dom: &Dom) -> Result<Self> {
@@ -1037,6 +1035,9 @@ impl Mapper {
                 }
                 _ => {}
             }
+        }
+        for request in m.requests.values_mut() {
+            request.slots.sort_unstable_by_key(|slot| slot.node);
         }
         if let Some(turn) = m.active().and_then(|turn| dom.get(turn)) {
             m.current.last_ts = turn.int_attr(attr::STARTED).unwrap_or(0);
@@ -1098,19 +1099,9 @@ impl Mapper {
 
     fn index_decision(&mut self, node: &Node, turn: NodeId) {
         let Some(request_id) = node.str_attr(attr::REQUEST_ID) else { return };
-        let kind = match node.str_attr(attr::KIND) {
-            Some("question") => RequestKind::Question { index: node.int_attr(X_INDEX).and_then(|i| usize::try_from(i).ok()).unwrap_or(0), count: 0 },
-            _ => RequestKind::Permission,
-        };
+        let index = (node.str_attr(attr::KIND) == Some("question")).then(|| node.int_attr(X_INDEX).and_then(|i| usize::try_from(i).ok()).unwrap_or(0));
         let answer = node.attr(attr::ANSWER).map(|a| a.str_items().map(str::to_owned).collect());
-        let waiting = node.str_attr(attr::STATUS) == Some("waiting");
-        self.decisions.insert(node.id, Pending { request_id: request_id.to_owned(), kind, turn: Some(turn), waiting, answer });
-        let count = self.decisions.values().filter(|d| d.request_id == request_id).count();
-        for d in self.decisions.values_mut().filter(|d| d.request_id == request_id) {
-            if let RequestKind::Question { count: c, .. } = &mut d.kind {
-                *c = count;
-            }
-        }
+        self.track(request_id.into(), Slot { node: node.id, index, turn: Some(turn), answer }, node.is_waiting_decision(), 0);
     }
 }
 

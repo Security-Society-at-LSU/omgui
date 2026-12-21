@@ -52,7 +52,7 @@ struct Item {
 
 enum Pending {
     Approval { session_option: bool },
-    Question { group: String, question: String },
+    Question { group: Arc<str>, question: String },
     Form,
     Url,
     Permissions(Json),
@@ -110,11 +110,11 @@ const REQUESTS: &[(&str, Request)] = &[
 ];
 
 pub struct Mapper {
-    ledger: TurnLedger<Arc<str>>,
-    model: Option<String>,
+    pub(super) ledger: TurnLedger<Arc<str>>,
+    pub(super) model: Option<String>,
     turns: Vec<NodeId>,
     covered: usize,
-    turn_id: Option<String>,
+    pub(super) turn_id: Option<String>,
     prompted: bool,
     once_approvals_only: bool,
     retry: Option<NodeId>,
@@ -123,7 +123,7 @@ pub struct Mapper {
     todos: Vec<NodeId>,
     jobs: HashMap<String, NodeId>,
     decisions: HashMap<NodeId, (Json, Pending)>,
-    groups: HashMap<String, InputGroup>,
+    groups: HashMap<Arc<str>, InputGroup>,
 }
 
 fn reasoning_text(item: &Json) -> String {
@@ -189,30 +189,14 @@ impl Mapper {
         Ok(mapper)
     }
 
-    pub fn state(&self) -> SessionState {
-        self.ledger.state()
-    }
-
-    pub fn root(&self) -> NodeId {
-        self.ledger.session
-    }
-
-    pub fn turn_id(&self) -> Option<&str> {
-        self.turn_id.as_deref()
-    }
-
     pub fn steer_turn(&self, turn: NodeId) -> Result<&str> {
-        if self.state() == SessionState::Waiting {
+        if self.ledger.state() == SessionState::Waiting {
             return fail(Errc::Busy, "Answer the pending decision before steering the current turn.");
         }
         if !self.ledger.turn().is_some_and(|current| current.node == turn) {
             return fail(Errc::Conflict, "The selected Codex turn has already ended.");
         }
-        self.turn_id().ok_or_else(|| omgui_util_api::error::err(Errc::Busy, "Codex has not acknowledged the previous prompt."))
-    }
-
-    pub fn model(&self) -> Option<&str> {
-        self.model.as_deref()
+        self.turn_id.as_deref().ok_or_else(|| omgui_util_api::error::err(Errc::Busy, "Codex has not acknowledged the previous prompt."))
     }
 
     pub fn begin_turn(&mut self, prompt: &Prompt, w: &DomWriter) -> Result<()> {
@@ -261,7 +245,7 @@ impl Mapper {
                 Some((_, handler)) => handler(self, id, params, w),
                 None => Ok(Some(Reply::Error { id, code: omgui_rpc::jsonrpc::METHOD_NOT_FOUND, message: format!("{method} isn't supported") })),
             },
-            None if self.state() == SessionState::Closed => Ok(None),
+            None if self.ledger.state() == SessionState::Closed => Ok(None),
             None => match NOTIFICATIONS.iter().find(|(name, _)| *name == method) {
                 Some((_, handler)) => handler(self, params, w).map(|()| None),
                 None => {
@@ -278,7 +262,7 @@ impl Mapper {
 
     fn matching_turn(&self, id: Option<&str>) -> Option<NodeId> {
         let turn = self.ledger.turn()?;
-        self.turn_id().zip(id).is_none_or(|(current, incoming)| current == incoming).then_some(turn.node)
+        self.turn_id.as_deref().zip(id).is_none_or(|(current, incoming)| current == incoming).then_some(turn.node)
     }
 
     fn ensure_turn(&mut self, turn_id: Option<&str>, w: &DomWriter) -> Result<NodeId> {
@@ -640,12 +624,9 @@ impl Mapper {
     }
 
     fn unwait(&mut self, decision: NodeId, w: &DomWriter) -> Result<()> {
-        let Some(before) = self.ledger.turn().map(|t| t.waiting.len()) else { return Ok(()) };
+        let resume = self.ledger.turn().filter(|t| t.waiting == [decision]).map(|t| t.node);
         self.ledger.answered(decision);
-        match self.ledger.turn() {
-            Some(turn) if before > 0 && turn.waiting.is_empty() => w.set(turn.node, attr::STATUS, TurnStatus::Running),
-            _ => Ok(()),
-        }
+        resume.map_or(Ok(()), |turn| w.set(turn, attr::STATUS, TurnStatus::Running))
     }
 
     fn decide(&mut self, (parent, call): (NodeId, Option<NodeId>), rpc_id: &Json, pending: Pending, mut attrs: Attrs, text: String, w: &DomWriter) -> Result<()> {
@@ -668,15 +649,13 @@ impl Mapper {
     }
 
     fn decision_target(&mut self, params: &Json, w: &DomWriter) -> Result<(NodeId, Option<NodeId>)> {
-        if let Some(call) = str_at(params, "itemId").and_then(|id| self.items.get(id)) {
-            return Ok((call.node, Some(call.node)));
-        }
-        let parent = match (self.ledger.turn(), str_at(params, "turnId")) {
-            (Some(turn), _) => turn.node,
+        let call = str_at(params, "itemId").and_then(|id| self.items.get(id)).map(|item| item.node);
+        let parent = match (call.or_else(|| self.ledger.turn().map(|t| t.node)), str_at(params, "turnId")) {
+            (Some(node), _) => node,
             (None, Some(id)) => self.ensure_turn(Some(id), w)?,
             (None, None) => self.ledger.session,
         };
-        Ok((parent, None))
+        Ok((parent, call))
     }
 
     fn options(session: bool) -> Value {
@@ -715,7 +694,7 @@ impl Mapper {
         if questions.is_empty() {
             return Ok(Some(Reply::Result { id, result: json!({ "answers": {} }) }));
         }
-        let group = id_key(&id);
+        let group = Arc::<str>::from(id_key(&id));
         self.groups.insert(group.clone(), InputGroup { rpc_id: id.clone(), waiting: questions.len(), answers: Map::new() });
         for question in questions {
             let options = question.get("options").and_then(Json::as_array).into_iter().flatten();
@@ -743,7 +722,8 @@ impl Mapper {
 
     pub fn answer(&mut self, decision: NodeId, answer: &Answer, w: &DomWriter) -> Result<Option<Reply>> {
         let unknown_decision = || omgui_util_api::error::err(Errc::NotFound, format!("unknown decision {decision}"));
-        let (_, pending) = self.decisions.get(&decision).ok_or_else(unknown_decision)?;
+        let (id, pending) = self.decisions.get_mut(&decision).ok_or_else(unknown_decision)?;
+        let mut respond = |result| Some(Reply::Result { id: id.take(), result });
         let first = answer.values.first().map(String::as_str);
         let unknown = || omgui_util_api::error::err(Errc::InvalidArgument, format!("`{}` isn't an answer to this decision", first.unwrap_or_default()));
         let approval = |session: bool| match first {
@@ -752,36 +732,34 @@ impl Mapper {
             Some(answer::DENY) => Ok("decline"),
             _ => Err(unknown()),
         };
-        let result = match pending {
-            Pending::Approval { session_option } => json!({ "decision": approval(*session_option)? }),
-            Pending::Permissions(requested) => match approval(true)? {
+        let reply = match pending {
+            Pending::Approval { session_option } => respond(json!({ "decision": approval(*session_option)? })),
+            Pending::Permissions(requested) => respond(match approval(true)? {
                 "accept" => json!({ "permissions": requested, "scope": "turn" }),
                 "acceptForSession" => json!({ "permissions": requested, "scope": "session" }),
                 _ => json!({ "permissions": {} }),
-            },
-            Pending::Form => match first {
+            }),
+            Pending::Form => respond(match first {
                 Some(answer::DENY | answer::REJECT) => json!({ "action": "decline", "content": null }),
                 Some(text) => match serde_json::from_str::<Json>(text) {
                     Ok(content @ Json::Object(_)) => json!({ "action": "accept", "content": content }),
                     _ => return fail(Errc::InvalidArgument, "a form answer must be one JSON object"),
                 },
                 None => return Err(unknown()),
-            },
-            Pending::Url => json!({ "action": if approval(false)? == "accept" { "accept" } else { "decline" }, "content": null }),
+            }),
+            Pending::Url => respond(json!({ "action": if approval(false)? == "accept" { "accept" } else { "decline" }, "content": null })),
             Pending::Question { group, question } => {
                 let entry = self.groups.get_mut(group).ok_or_else(unknown_decision)?;
-                entry.answers.insert(question.clone(), json!({ "answers": answer.values }));
+                entry.answers.insert(std::mem::take(question), json!({ "answers": answer.values }));
                 entry.waiting = entry.waiting.saturating_sub(1);
-                Json::Null
+                if entry.waiting == 0 {
+                    self.groups.remove(group).map(|e| Reply::Result { id: e.rpc_id, result: json!({ "answers": e.answers }) })
+                } else {
+                    None
+                }
             }
         };
-        let reply = match self.decisions.remove(&decision) {
-            Some((_, Pending::Question { group, .. })) if self.groups.get(&group).is_some_and(|e| e.waiting == 0) => {
-                self.groups.remove(&group).map(|e| Reply::Result { id: e.rpc_id, result: json!({ "answers": e.answers }) })
-            }
-            Some((_, Pending::Question { .. })) | None => None,
-            Some((id, _)) => Some(Reply::Result { id, result }),
-        };
+        self.decisions.remove(&decision);
         w.answer(decision, answer.values.clone(), &answer.by, answer.reason.as_deref())?;
         self.unwait(decision, w)?;
         Ok(reply)

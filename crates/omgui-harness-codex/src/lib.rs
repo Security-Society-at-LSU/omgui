@@ -147,7 +147,7 @@ impl Shared {
         let mut mapper = self.mapper.locked();
         let Some(mapper) = mapper.as_mut() else { return fail(Errc::Closed, "the Codex thread isn't open") };
         let out = f(mapper, &DomWriter::new(&*self.sink));
-        omgui_harness_runtime::publish_state(&self.state, mapper.state());
+        omgui_harness_runtime::publish_state(&self.state, mapper.ledger.state());
         out
     }
 
@@ -233,7 +233,7 @@ impl Inbound for Shared {
                 (old != approval.effective).then_some(approval.effective)
             };
             if let Some(effective) = effective
-                && let Err(error) = self.mapped(|m, w| w.set(m.root(), "x-omgui-codex-active-preset", effective.unwrap_or_default()))
+                && let Err(error) = self.mapped(|m, w| w.set(m.ledger.session, "x-omgui-codex-active-preset", effective.unwrap_or_default()))
                 && error.code != Errc::Closed
             {
                 tracing::warn!(%error, "codex: couldn't refresh the displayed preset");
@@ -426,8 +426,8 @@ impl CodexSession {
                 }
             };
             if shared.delegated.is_some() { mapper.require_once_approvals(); }
-            let settings = Mutex::new(TurnSettings { model: mapper.model().map(str::to_owned), effort: config.effort, mode: config.mode });
-            omgui_harness_runtime::publish_state(&shared.state, mapper.state());
+            let settings = Mutex::new(TurnSettings { model: mapper.model.clone(), effort: config.effort, mode: config.mode });
+            omgui_harness_runtime::publish_state(&shared.state, mapper.ledger.state());
             *shared.mapper.locked() = Some(mapper);
             drop(approval);
             Ok(Self { shared, rpc, thread_id, settings })
@@ -533,7 +533,7 @@ impl HarnessSession for CodexSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
-        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.turn_id().map(str::to_owned)))? else { return Ok(()) };
+        let Some(turn_id) = self.shared.mapped(|m, _| Ok(m.turn_id.clone()))? else { return Ok(()) };
         self.request("turn/interrupt", json!({ "threadId": self.thread_id.as_ref(), "turnId": turn_id })).await.map(drop)
     }
 
@@ -541,10 +541,8 @@ impl HarnessSession for CodexSession {
         if self.shared.approval.locked().lock_broken {
             return fail(Errc::Closed, "the delegated Codex policy is no longer confirmed");
         }
-        match self.shared.mapped(|m, w| m.answer(decision, &answer, w))? {
-            Some(reply) => self.shared.reply(reply),
-            None => Ok(()),
-        }
+        let reply = self.shared.mapped(|m, w| m.answer(decision, &answer, w))?;
+        reply.map_or(Ok(()), |reply| self.shared.reply(reply))
     }
 
     async fn set_model(&self, selection: ModelSelection) -> Result<()> {
@@ -557,7 +555,7 @@ impl HarnessSession for CodexSession {
 
     async fn set_mode(&self, mode: SessionMode) -> Result<()> {
         self.settings.locked().mode = Some(mode);
-        self.shared.mapped(|m, w| w.set(m.root(), attr::MODE, mode))
+        self.shared.mapped(|m, w| w.set(m.ledger.session, attr::MODE, mode))
     }
 
     async fn models(&self) -> Result<Vec<HarnessModel>> {
@@ -576,7 +574,7 @@ impl HarnessSession for CodexSession {
 
     async fn set_effort(&self, effort: String) -> Result<()> {
         self.settings.locked().effort = Some(effort.clone());
-        self.shared.mapped(|m, w| w.set(m.root(), attr::EFFORT, effort.as_str()))
+        self.shared.mapped(|m, w| w.set(m.ledger.session, attr::EFFORT, effort.as_str()))
     }
 
     async fn compact(&self, instructions: Option<String>) -> Result<()> {

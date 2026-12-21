@@ -1,12 +1,38 @@
 use super::*;
 use omgui_core::MemorySink;
 
+fn setup(sink: &MemorySink) -> (DomWriter<'_>, Mapper) {
+    let w = DomWriter::new(sink);
+    let config = SessionConfig { session_id: "session".into(), ..SessionConfig::default() };
+    (w, Mapper::start(&w, &config, json!({"id": "native"})).unwrap())
+}
+
+#[test]
+fn resumed_questions_send_one_reply_in_original_order() {
+    let sink = MemorySink::new();
+    let (w, mut mapper) = setup(&sink);
+    mapper.begin_turn(&w, "u", &Prompt::default()).unwrap();
+    let ask = json!({"type":"question.asked","properties":{"id":"q","sessionID":"native","questions":[{"question":"A"},{"question":"B"}]}});
+    mapper.apply_event(&w, serde_json::from_value(ask.clone()).unwrap()).unwrap();
+    let nodes = sink.dom().waiting_decisions().map(|n| n.id).collect::<Vec<_>>();
+    let [a, b] = nodes[..] else { panic!("expected two questions") };
+    let answer = |value: &str| Answer { values: vec![value.into()], ..Answer::default() };
+    assert!(mapper.plan_reply(b, &answer("second")).unwrap().is_none());
+    mapper.record_answer(&w, b, &answer("second")).unwrap();
+    let mut resumed = Mapper::from_dom(&sink.dom()).unwrap();
+    resumed.apply_event(&w, serde_json::from_value(ask).unwrap()).unwrap();
+    let reply = resumed.plan_reply(a, &answer("first")).unwrap().unwrap();
+    assert_eq!(reply.path, "/question/q/reply");
+    assert_eq!(reply.body, Some(json!({"answers":[["first"],["second"]]})));
+    resumed.record_answer(&w, a, &answer("first")).unwrap();
+    assert_eq!(sink.dom().waiting_decisions().len(), 0);
+}
+
 #[test]
 fn current_todos_promote_retained_legacy_opencode_rows_without_touching_plan_rows() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let config = SessionConfig { session_id: "session".into(), ..SessionConfig::default() };
-    let root = Mapper::start(&w, &config, json!({"id": "native"})).unwrap().root();
+    let (w, initial) = setup(&sink);
+    let root = initial.root();
     let plan = w.insert(root, K::Todo, [(attr::ORIGIN, "plan"), (X_PRIORITY, "high")], "Plan note").unwrap();
     let ambiguous = w.insert(root, K::Todo, [(attr::STATE, "pending")], "Anonymous note").unwrap();
     let legacy = w.insert(root, K::Todo, [(X_STATUS, "blocked"), (attr::STATE, "pending")], "Compile").unwrap();
@@ -32,9 +58,7 @@ fn current_todos_promote_retained_legacy_opencode_rows_without_touching_plan_row
 #[test]
 fn resumed_tool_updates_reconcile_existing_input_and_result_in_place() {
     let sink = MemorySink::new();
-    let w = DomWriter::new(&sink);
-    let config = SessionConfig { session_id: "s".into(), ..SessionConfig::default() };
-    let mut mapper = Mapper::start(&w, &config, json!({"id":"native"})).unwrap();
+    let (w, mut mapper) = setup(&sink);
     mapper.message_updated(&w, &json!({"id":"u","role":"user"})).unwrap();
     mapper.message_updated(&w, &json!({"id":"m","role":"assistant","parentID":"u"})).unwrap();
     let part = |input, output| json!({"type":"tool","id":"p","messageID":"m","tool":"lookup","callID":"c",
