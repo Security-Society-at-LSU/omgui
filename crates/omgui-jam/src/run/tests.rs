@@ -226,7 +226,7 @@ fn run_store_rejects_invalid_path_components() {
 
 fn starts(actions: &[Action]) -> impl Iterator<Item = &Start> {
     actions.iter().map(|action| match action {
-        Action::Start(start) => start,
+        Action::Start(start) => start.as_ref(),
         other => panic!("unexpected action: {other:?}"),
     })
 }

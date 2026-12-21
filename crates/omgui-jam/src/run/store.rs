@@ -5,7 +5,7 @@ use omgui_fs::write_atomic;
 use serde::{Deserialize, de::{DeserializeOwned, IgnoredAny}};
 use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -60,9 +60,7 @@ impl RunStore {
     pub fn save(&self, root: &str, run: &Run) -> Result<bool> {
         let dir = self.run_dir(root, &run.id)?;
         let state = run.to_state();
-        let mut hasher = DefaultHasher::new();
-        state.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&state);
         let cache = self.root_state(root);
         let mut cache = cache.locked();
         if cache.runs.get(&run.id).and_then(|cached| cached.hash) == Some(hash) { return Ok(false); }

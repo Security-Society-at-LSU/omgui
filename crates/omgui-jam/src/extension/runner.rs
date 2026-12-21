@@ -660,7 +660,7 @@ fn remove_ask(app: &mut Runtime, session: &str) {
 fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
     for action in actions {
         match action {
-            Action::Start(start) => app.queue(key, start.path, false),
+            Action::Start(start) => app.queue(key, start.path.clone(), false),
             Action::Ask { path, session } => {
                 let run = &app.state.runs.active[key].run;
                 if let Some(outcomes) = run.outcomes(&path) {
@@ -678,7 +678,7 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
             Action::StopNative { owner_session, attempt_id, .. } => {
                 native::stop(app, owner_session, attempt_id);
             }
-            Action::Exec(exec) => super::exec::start(app, key, exec),
+            Action::Exec(exec) => super::exec::start(app, key, &exec),
             Action::Kill { path } => {
                 app.withdraw(key, Some(&path));
                 super::exec::kill(app, key, path);

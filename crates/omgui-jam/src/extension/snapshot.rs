@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
 use std::sync::{Arc, LazyLock};
 
 use crate::USER;
 use crate::board::{AutoState, Board, BoardSnapshot, Boards, Post};
 use crate::graph::{Edge, prerequisites};
-use crate::run::{qualify, FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore};
+use crate::run::{qualify, FaultKind, Incident, NodeState, Resolution, Run, RunStatus, RunStore, Sequence};
 use serde::{Deserialize, Serialize};
 
 use super::Runtime;
@@ -109,8 +109,8 @@ struct IncidentSnapshot {
 
 #[derive(Serialize)]
 struct NodeSnapshot {
-    id: String,
-    label: String,
+    id: Arc<str>,
+    label: Arc<str>,
     state: &'static str,
     detail: String,
     definition: Option<Arc<DeclaredNode>>,
@@ -320,17 +320,17 @@ struct ProgramReview<'a> {
 }
 
 #[derive(Serialize)]
-struct ReviewSnapshot<'a> {
+struct ReviewSnapshot<'a, P> {
     revision: &'a str,
     run: &'a str,
     title: &'a str,
     paused: bool,
-    programs: Vec<ProgramReview<'a>>,
+    programs: P,
 }
 
 fn program_reviews(root: &str, revision: &str, run: &Run) -> String {
     let live = run.active();
-    let programs: Vec<_> = run.nodes.iter().filter_map(|node| {
+    let programs = Sequence(run.nodes.iter().filter_map(|node| {
         let invocation = node.pending.as_ref().or(node.invocation.as_ref());
         if invocation.is_none() && node.outcome.as_deref() != Some("denied") { return None; }
         let held = live && node.state == NodeState::Held;
@@ -339,11 +339,11 @@ fn program_reviews(root: &str, revision: &str, run: &Run) -> String {
             path: &node.path, visit: node.visit,
             command: invocation.map(|item| item.command.as_str()), cwd: invocation.map(|item| item.cwd.as_str()),
             token: if held { review_token(root, run, node) } else { None },
-            state: node_state(node.state).name, outcome: node.outcome.as_deref(),
+            state: node_state(node.state).0, outcome: node.outcome.as_deref(),
             exit: visit.and_then(|visit| visit.exit),
             output: visit.and_then(|visit| visit.output.as_deref()).or(node.summary.as_deref()),
         })
-    }).collect();
+    }));
     serde_json::to_string(&ReviewSnapshot {
         revision, run: &run.id, title: &run.loaded.top().name, paused: matches!(run.status, RunStatus::Paused), programs,
     }).expect("program reviews contain only JSON values")
@@ -421,12 +421,9 @@ impl History<'_> {
         let Self { boards, run_store } = *self;
         let run_revision = run_store.revision(&root);
         let presence = boards.presence(&root);
+        let hash = BuildHasherDefault::<DefaultHasher>::default();
         let presence_offset = presence.iter().filter(|(_, state)| **state != AutoState::Idle)
-            .fold(0u64, |revision, (member, state)| {
-                let mut hash = DefaultHasher::new();
-                (member, state.as_str()).hash(&mut hash);
-                revision.wrapping_add(hash.finish())
-            });
+            .map(|(member, state)| hash.hash_one((member, state.as_str()))).fold(0u64, u64::wrapping_add);
         let known_seq = known.and_then(|known| {
             let mut parts = known.splitn(3, ':');
             if parts.next()? != root { return None; }
@@ -605,7 +602,7 @@ impl GraphProjection<'_> {
         for node in &graph.nodes {
             let id = qualify(scope, &node.id);
             let rows = recorded.remove(node.id.as_str()).unwrap_or_default();
-            let latest = rows.iter().copied().max_by_key(|row| (row.visit, node_state(row.state).priority));
+            let latest = rows.iter().copied().max_by_key(|row| (row.visit, node_state(row.state).1));
             let workers = latest.filter(|row| row.item.is_some()).map(|latest| {
                 rows.iter().filter(|row| row.visit == latest.visit).fold((0, 0), |(done, total), row| {
                     let complete = matches!(row.state, NodeState::Done | NodeState::Failed | NodeState::Cancelled);
@@ -641,59 +638,53 @@ impl GraphProjection<'_> {
     }
 
     fn push_node(&mut self, id: &str, definition: Option<&Arc<DeclaredNode>>, row: Option<&NodeRecord>, workers: Option<(usize, usize)>) {
-        let (label, detail, runtime) = match workers {
-            Some((done, total)) => (format!("{id}[×{total}]"), format!("{done}/{total} done"), None),
-            None => (id.to_owned(), self.detail(definition.map(|node| &node.kind), row), row.and_then(|row| row.runtime.clone())),
+        let id = Arc::<str>::from(id);
+        let (label, detail, runtime) = match (workers, row) {
+            (Some((done, total)), _) => (format!("{id}[×{total}]").into(), format!("{done}/{total} done"), None),
+            (None, Some(row)) => (id.clone(), self.detail(definition.map(|node| &node.kind), row), row.runtime.clone()),
+            (None, None) => (id.clone(), String::new(), None),
         };
         self.nodes.push(NodeSnapshot {
-            id: id.to_owned(), label, state: node_state(row.map_or(self.pending, |row| row.state)).name,
+            id, label, state: node_state(row.map_or(self.pending, |row| row.state)).0,
             detail, definition: definition.cloned(), runtime,
         });
     }
 
-    fn detail(&self, definition: Option<&KindRecord>, row: Option<&NodeRecord>) -> String {
-        if let Some(row) = row {
-            if row.waiting.as_deref() == Some("host capacity") {
-                return "Waiting for host capacity".into();
-            }
-            match row.state {
-                NodeState::Held => return "approval needed".into(),
-                NodeState::Asked => return "asked for outcome".into(),
-                NodeState::Running => {
-                    if let Some(text) = row.session.as_deref().and_then(|id| self.board.member(id)?.status.as_deref()) {
-                        return text.to_owned();
-                    }
-                    if matches!(definition, Some(KindRecord::Graph(_)))
-                        && let Some(children) = self.rows.get(row.path.as_str())
-                    {
-                        let (done, total) = children.values().flatten().fold((0, 0), |(done, total), row|
-                            (done + usize::from(row.state == NodeState::Done), total + 1));
-                        return format!("graph  {done}/{total} done");
-                    }
-                }
-                _ => {}
-            }
-            if let Some(outcome) = &row.outcome {
-                let mut detail = outcome.clone();
-                if let Some(exit) = row.visits.last().and_then(|visit| visit.exit) { let _ = write!(detail, " (exit {exit})"); }
-                if let Some(summary) = row.summary.as_deref().filter(|text| !text.is_empty()) {
-                    let _ = write!(detail, " — {summary}");
-                }
-                return detail;
-            }
-            if let Some(text) = row.summary.as_ref().or(row.item.as_ref()).filter(|text| !text.is_empty()) { return text.clone(); }
+    fn detail(&self, definition: Option<&KindRecord>, row: &NodeRecord) -> String {
+        if row.waiting.as_deref() == Some("host capacity") {
+            return "Waiting for host capacity".into();
         }
-        String::new()
+        match row.state {
+            NodeState::Held => return "approval needed".into(),
+            NodeState::Asked => return "asked for outcome".into(),
+            NodeState::Running => {
+                if let Some(text) = row.session.as_deref().and_then(|id| self.board.member(id)?.status.as_deref()) {
+                    return text.to_owned();
+                }
+                if matches!(definition, Some(KindRecord::Graph(_)))
+                    && let Some(children) = self.rows.get(row.path.as_str())
+                {
+                    let (done, total) = children.values().flatten().fold((0, 0), |(done, total), row|
+                        (done + usize::from(row.state == NodeState::Done), total + 1));
+                    return format!("graph  {done}/{total} done");
+                }
+            }
+            _ => {}
+        }
+        if let Some(outcome) = &row.outcome {
+            let mut detail = outcome.clone();
+            if let Some(exit) = row.visits.last().and_then(|visit| visit.exit) { let _ = write!(detail, " (exit {exit})"); }
+            if let Some(summary) = row.summary.as_deref().filter(|text| !text.is_empty()) {
+                let _ = write!(detail, " — {summary}");
+            }
+            return detail;
+        }
+        row.summary.as_ref().or(row.item.as_ref()).cloned().unwrap_or_default()
     }
 }
 
-struct StateDisplay {
-    name: &'static str,
-    priority: u8,
-}
-
-fn node_state(state: NodeState) -> StateDisplay {
-    let (name, priority) = match state {
+fn node_state(state: NodeState) -> (&'static str, u8) {
+    match state {
         NodeState::Waiting => ("waiting", 0),
         NodeState::Done => ("done", 1),
         NodeState::Cancelled => ("cancelled", 2),
@@ -702,6 +693,5 @@ fn node_state(state: NodeState) -> StateDisplay {
         NodeState::Running => ("running", 4),
         NodeState::Asked => ("asked", 5),
         NodeState::Held => ("held", 6),
-    };
-    StateDisplay { name, priority }
+    }
 }

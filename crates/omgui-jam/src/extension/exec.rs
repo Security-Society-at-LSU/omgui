@@ -22,17 +22,16 @@ struct Running {
 pub(super) fn event(app: &mut Runtime, mut data: Value) {
     let Some(request) = data["request"].as_str() else { return; };
     let programs = &mut app.state.exec.running;
-    let Some((address, running)) = programs.iter_mut().find(|(_, r)| r.request == request) else { return; };
     if data["result"].is_null() {
-        if let Some(status) = data["line"].as_str().and_then(Status::parse) {
+        if let Some(running) = programs.values_mut().find(|r| r.request == request)
+            && let Some(status) = data["line"].as_str().and_then(Status::parse)
+        {
             running.status = Some(status);
             let _ = app.call(HostCall::Changed { path: "runs".into() });
         }
         return;
     }
-    let address = address.clone();
-    let entry = programs.remove(&address).unwrap();
-    let (key, path) = address;
+    let Some(((key, path), entry)) = programs.extract_if(|_, r| r.request == request).next() else { return };
     let result = serde_json::from_value(data["result"].take()).unwrap_or_else(|e| ProcessResult::fault(e.to_string()));
     complete(app, &key, &path, entry.main, result)
 }
@@ -89,15 +88,15 @@ pub(super) fn review(app: &mut Runtime, key: &Key, path: &str, yes: bool, token:
     Ok(())
 }
 
-pub(super) fn start(app: &mut Runtime, key: &Key, exec: Exec) {
+pub(super) fn start(app: &mut Runtime, key: &Key, exec: &Exec) {
     let id = program_id(&key.1, &exec.path);
     let enrolled = app.services.boards.join(&key.0, &id, &exec.label).map_err(|e| e.message)
         .and_then(|_| runner::link_member(app, key, &exec.path, &exec.main, exec.channel.as_deref(), id));
     app.report("Can't enroll jam program", enrolled);
-    match authorized(app, key, &exec) {
-        Ok(Authorization::Approved(..)) => app.queue(key, exec.path, true),
+    match authorized(app, key, exec) {
+        Ok(Authorization::Approved(..)) => app.queue(key, exec.path.clone(), true),
         Ok(Authorization::Pending(invocation)) => hold(app, key, &exec.path, &invocation),
-        Err(error) => complete(app, key, &exec.path, exec.main, ProcessResult::fault(error)),
+        Err(error) => complete(app, key, &exec.path, exec.main.clone(), ProcessResult::fault(error)),
     }
 }
 
@@ -178,7 +177,7 @@ fn spawn(app: &Runtime, root: &str, invocation: Invocation) -> Result<String, St
 }
 
 pub(super) fn kill(app: &mut Runtime, key: &Key, path: String) {
-    let Some(entry) = app.state.exec.running.remove(&(key.clone(), path.clone())) else { return };
+    let Some(((_, path), entry)) = app.state.exec.running.remove_entry(&(key.clone(), path)) else { return };
     app.report("Cancel Jam program", app.call(HostCall::Cancel { request: entry.request }));
     post(app, key, &path, &entry.main, "cancelled", "Program stopped.");
 }

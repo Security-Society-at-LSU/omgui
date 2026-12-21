@@ -3,10 +3,12 @@ use crate::settings::JamSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod incident;
 mod program;
 pub use program::{Exec, JAM_DIR, PendingExec, ResolvedInvocation, Status};
+pub(crate) use program::Sequence;
 mod reconfigure;
 mod store;
 pub use store::RunStore;
@@ -150,8 +152,8 @@ pub struct Start {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Start(Start),
-    Exec(Exec),
+    Start(Arc<Start>),
+    Exec(Arc<Exec>),
     Ask { path: String, session: String },
     Stop { path: String, session: String },
     StopNative { path: String, owner_session: String, attempt_id: String, worker_id: Option<String> },
@@ -283,7 +285,7 @@ struct Job {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Agent {
     group: usize,
-    start: Start,
+    start: Arc<Start>,
     restart: bool,
     #[serde(default)]
     faulted: bool,
@@ -330,34 +332,30 @@ impl Run {
     }
 
     pub fn effective_model<'a>(&'a self, graph: &Graph, agent: &'a AgentNode, launched: Option<&'a NodeRun>) -> Option<(&'a str, Source)> {
-        let definition = || self.agent_setting(graph.folder(), agent.agent.as_deref(), &self.agent_models, |s| s.model.as_deref());
+        let (definition, _) = self.agent_settings(graph.folder(), agent.agent.as_deref());
         effective_setting(agent.model.as_deref(), definition, self.defaults.model.as_deref(),
             launched.map(|row| (row, row.model.as_deref())))
     }
 
     pub fn effective_effort<'a>(&'a self, graph: &Graph, agent: &'a AgentNode, launched: Option<&'a NodeRun>) -> Option<(&'a str, Source)> {
-        let definition = || self.agent_setting(graph.folder(), agent.agent.as_deref(), &self.agent_efforts, |s| s.effort.as_deref());
+        let (_, definition) = self.agent_settings(graph.folder(), agent.agent.as_deref());
         effective_setting(agent.effort.as_deref(), definition, self.defaults.effort.as_deref(),
             launched.map(|row| (row, row.effort.as_deref())))
     }
 
     pub fn start_settings(&self, folder: Option<&Path>, start: &Start) -> (Option<String>, Option<String>) {
-        let name = start.agent.as_deref();
-        let model = effective_setting(start.model.as_deref(),
-            || self.agent_setting(folder, name, &self.agent_models, |s| s.model.as_deref()), self.defaults.model.as_deref(), None);
-        let effort = effective_setting(start.effort.as_deref(),
-            || self.agent_setting(folder, name, &self.agent_efforts, |s| s.effort.as_deref()), self.defaults.effort.as_deref(), None);
+        let (model, effort) = self.agent_settings(folder, start.agent.as_deref());
+        let model = effective_setting(start.model.as_deref(), model, self.defaults.model.as_deref(), None);
+        let effort = effective_setting(start.effort.as_deref(), effort, self.defaults.effort.as_deref(), None);
         (model.map(|(value, _)| value.to_owned()), effort.map(|(value, _)| value.to_owned()))
     }
 
-    fn agent_setting<'a>(&'a self, folder: Option<&Path>, name: Option<&str>, defaults: &'a BTreeMap<String, String>,
-        setting: impl FnOnce(&'a AgentSettings) -> Option<&'a str>) -> Option<&'a str>
-    {
-        let name = name?;
-        match folder.and_then(|folder| self.folder_agent_settings.get(folder)?.get(name)) {
-            Some(definition) => setting(definition),
-            None => defaults.get(name).map(String::as_str),
+    fn agent_settings(&self, folder: Option<&Path>, name: Option<&str>) -> (Option<&str>, Option<&str>) {
+        let Some(name) = name else { return (None, None) };
+        if let Some(settings) = folder.and_then(|folder| self.folder_agent_settings.get(folder)?.get(name)) {
+            return (settings.model.as_deref(), settings.effort.as_deref());
         }
+        (self.agent_models.get(name).map(String::as_str), self.agent_efforts.get(name).map(String::as_str))
     }
 
     pub fn program_timeout_ms(&self, program: &ProgramNode) -> u64 {
@@ -793,7 +791,7 @@ impl Run {
         let expand = |template: &str| self.render(scope, template, node.item.as_deref());
         match &model.kind {
             NodeKind::Agent(agent) => {
-                let start = Start {
+                let start = Arc::new(Start {
                     label: path.clone(), path, agent: agent.agent.clone(), prompt: expand(&agent.prompt),
                     harness: agent.harness.clone().unwrap_or_else(|| "omp".into()), model: agent.model.clone(),
                     execution: agent.execution, independent: agent.independent,
@@ -801,7 +799,7 @@ impl Run {
                     access: agent.access.clone().unwrap_or_else(|| "read-only".into()),
                     isolation: agent.isolation.clone().unwrap_or_else(|| "shared".into()), cwd: agent.cwd.as_deref().map(expand),
                     main: context.main.clone(), channel,
-                };
+                });
                 let role_origin = Some(match graph.folder() {
                     Some(folder) => RoleOrigin::Bundle(folder.to_owned()),
                     None => RoleOrigin::Standalone,
@@ -810,11 +808,11 @@ impl Run {
                 actions.push(Action::Start(start));
             }
             NodeKind::Program(program) => {
-                let exec = Exec {
+                let exec = Arc::new(Exec {
                     label: path.clone(), argv: program.argv.as_ref().map(|argv| argv.iter().map(|arg| expand(arg)).collect()),
                     shell: program.shell.clone(), env: self.program_env(scope, &path, node.item.as_deref()), path,
                     timeout_ms: self.program_timeout_ms(program), main: context.main.clone(), channel,
-                };
+                });
                 let live = program::LiveProgram { group: job.group, exec: exec.clone(), exit: program.exit.clone(), restart: false, faulted: false };
                 self.programs.insert(row, live);
                 actions.push(Action::Exec(exec));
@@ -939,16 +937,16 @@ impl Run {
         for row in rows { self.stop(row, actions); }
     }
 
-    fn remove_worker(&mut self, row: usize) -> (usize, bool, Option<String>) {
-        let (group, faulted, program_path) = match self.agents.remove(&row) {
+    fn remove_worker(&mut self, row: usize) -> (usize, bool, Option<Arc<Exec>>) {
+        let (group, faulted, exec) = match self.agents.remove(&row) {
             Some(agent) => (agent.group, agent.faulted, None),
             None => {
                 let program = self.programs.remove(&row).unwrap();
-                (program.group, program.faulted, Some(program.exec.path))
+                (program.group, program.faulted, Some(program.exec))
             }
         };
         if !faulted { self.count_live(self.groups[group].scope, false); }
-        (group, faulted, program_path)
+        (group, faulted, exec)
     }
 
     fn finish_worker(&mut self, row: usize, state: NodeState) -> Vec<Action> {
@@ -958,13 +956,13 @@ impl Run {
     }
 
     fn stop(&mut self, row: usize, actions: &mut Vec<Action>) {
-        let (_, faulted, program_path) = self.remove_worker(row);
+        let (_, faulted, exec) = self.remove_worker(row);
         self.finish_node(row, NodeState::Cancelled);
         if faulted {
             self.cancel_incident(row);
             return;
         }
-        if let Some(path) = program_path { actions.push(Action::Kill { path }); }
+        if let Some(exec) = exec { actions.push(Action::Kill { path: exec.path.clone() }); }
         let node = &self.nodes[row];
         if let Some(ExecutionBinding::Native { owner_session, attempt_id, worker_id }) = &node.execution {
             actions.push(Action::StopNative {
@@ -995,7 +993,8 @@ impl Run {
             for (&row, agent) in self.agents.iter_mut().filter(|(_, agent)| agent.restart) {
                 agent.restart = false;
                 let mut start = agent.start.clone();
-                start.execution = self.nodes[row].transport(start.execution);
+                let execution = self.nodes[row].transport(start.execution);
+                if start.execution != execution { Arc::make_mut(&mut start).execution = execution; }
                 actions.push(Action::Start(start));
             }
             for (&row, program) in self.programs.iter_mut().filter(|(_, program)| program.restart) {
@@ -1045,12 +1044,12 @@ impl Run {
 }
 
 fn effective_setting<'a>(
-    node: Option<&'a str>, definition: impl FnOnce() -> Option<&'a str>,
+    node: Option<&'a str>, definition: Option<&'a str>,
     fallback: Option<&'a str>,
     launched: Option<(&NodeRun, Option<&'a str>)>,
 ) -> Option<(&'a str, Source)> {
     let configured = node.map(|value| (value, Source::Node))
-        .or_else(|| definition().map(|value| (value, Source::Agent)))
+        .or(definition.map(|value| (value, Source::Agent)))
         .or(fallback.map(|value| (value, Source::Jam)));
     match launched {
         Some((row, value)) if row.launch_settings_recorded &&

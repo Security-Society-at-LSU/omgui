@@ -101,7 +101,7 @@ fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_owned() } else { std::path::absolute(path).unwrap_or_else(|_| path.to_owned()) }
 }
 
-struct Sequence<I>(I);
+pub(crate) struct Sequence<I>(pub I);
 
 impl<I: Iterator + Clone> Serialize for Sequence<I> where I::Item: Serialize {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -146,7 +146,7 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct LiveProgram {
     pub group: usize,
-    pub exec: Exec,
+    pub exec: Arc<Exec>,
     pub exit: BTreeMap<String, String>,
     pub restart: bool,
     #[serde(default)]
@@ -249,7 +249,7 @@ impl Run {
         self.release_program(path).cloned().map(Action::Exec).into_iter().collect()
     }
 
-    pub(crate) fn release_program(&mut self, path: &str) -> Option<&Exec> {
+    pub(crate) fn release_program(&mut self, path: &str) -> Option<&Arc<Exec>> {
         self.release_row(self.program_row(path)?)
     }
 
@@ -263,7 +263,7 @@ impl Run {
         rows.into_iter().filter_map(|row| self.release_row(row).cloned().map(Action::Exec)).collect()
     }
 
-    fn release_row(&mut self, row: usize) -> Option<&Exec> {
+    fn release_row(&mut self, row: usize) -> Option<&Arc<Exec>> {
         let node = &mut self.nodes[row];
         if node.state != NodeState::Held { return None; }
         node.state = NodeState::Running;
