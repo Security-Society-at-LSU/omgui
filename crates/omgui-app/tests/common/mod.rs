@@ -1,24 +1,21 @@
-mod fixture;
+mod test_node;
 mod turn;
 
 pub use turn::RunningTurn;
 use omgui_app::Application;
 use omgui_harness::testing::ScriptedAdapter;
 use omgui_harness_api::Capabilities;
-use omgui_harness_runtime::SessionConfig;
 use omgui_settings::app::SessionHook;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::time::Duration;
 
 pub fn application() -> (tempfile::TempDir, Application) {
-    let directory = tempfile::tempdir().unwrap();
-    let app = fixture::local(directory.path().join("sessions"), directory.path().to_owned(), "test-node");
+    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
+    let (directory, app) = test_node::application(parent, &["always-ask"]);
     app.config().edit(|config| {
         for harness in ["omp", "claude"] {
             config.set_session_hook(harness, SessionHook::Advisor, false);
         }
     }).unwrap();
-    let parent = ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools());
-    app.register_adapter(Arc::new(parent), &["always-ask"]);
     (directory, app)
 }
 
@@ -31,6 +28,10 @@ pub async fn until<T>(mut condition: impl FnMut() -> Option<T>) -> T {
     }).await.expect("the orchestrated action settles")
 }
 
-pub async fn start(app: &Application, cwd: &Path, id: &str) {
-    app.start("omp", SessionConfig { session_id: id.into(), cwd: cwd.into(), approval_mode: Some("always-ask".into()), ..Default::default() }).await.unwrap();
+pub async fn start(app: &Application, id: &str) {
+    start_as(app, "omp", id, "always-ask").await;
+}
+
+pub async fn start_as(app: &Application, harness: &str, id: &str, mode: &str) {
+    app.start(harness, test_node::config(app, id, Some(mode))).await.unwrap();
 }

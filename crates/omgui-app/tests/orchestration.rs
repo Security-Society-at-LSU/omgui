@@ -1,6 +1,6 @@
 mod common;
 
-use common::{RunningTurn, application, start, until};
+use common::{RunningTurn, application, start, start_as, until};
 use std::{sync::Arc, time::Duration};
 
 use omgui_app::{Application, delegation::{Operation, Outcome, Reply, task_job, terminal}};
@@ -8,11 +8,11 @@ use omgui_bus_api::NodeKey;
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::CallCtx;
 use omgui_tools::call;
-use omgui_harness_api::{Answer, Capabilities, LaunchReviewFile};
+use omgui_harness_api::{Capabilities, LaunchReviewFile};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::{Draft, ElementKind, PatchSink, Value, attr};
-use omgui_core_api::{DecisionKind, answer};
-use omgui_harness::testing::ScriptedAdapter;
+use omgui_core_api::DecisionKind;
+use omgui_harness::testing::{ScriptedAdapter, allow_once, vote, waiting_decision};
 use omgui_mcp::{Manager, Options, ServerSpec, Status, allow_all, to_output};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
@@ -48,6 +48,17 @@ async fn assert_access(app: &Application, id: &str, expected: &str) {
     assert_eq!(info["caller_access"], expected);
 }
 
+fn expected_target(harness: &str, access: &[&str], verified: &[&str]) -> Json {
+    let levels = ["read-only", "ask", "edits", "full"].map(|level| {
+        if verified.contains(&level) {
+            json!({"level":level, "status":"verified", "effective":level})
+        } else {
+            json!({"level":level, "status":"unsupported", "effective":level, "reason":"not supported"})
+        }
+    });
+    json!([{"harness":harness, "access":access, "allow_unverified":false, "levels":levels, "models":[]}])
+}
+
 async fn capabilities(app: &Application, session: &str) -> Json {
     match app.interop(session, Operation::Capabilities).await {
         Some(Reply::Capabilities(reply)) => reply,
@@ -55,20 +66,14 @@ async fn capabilities(app: &Application, session: &str) -> Json {
     }
 }
 
-async fn start_as(app: &Application, harness: &str, id: &str, mode: &str) {
-    app.start(harness, SessionConfig {
-        session_id: id.into(), cwd: app.data_dir().into(), approval_mode: Some(mode.into()), ..Default::default()
-    }).await.unwrap();
-}
-
 #[tokio::test]
 async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_question() {
-    let (directory, app) = application();
+    let (_directory, app) = application();
     let child_adapter = register(&app, ScriptedAdapter::new("claude").capabilities(Capabilities::host_tools())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question()
         .with_launch_review(vec![LaunchReviewFile { level: 0, path: "startup.md".into(), content: "Review me".into() }]));
-    start(&app, directory.path(), "parent").await;
-    start(&app, directory.path(), "stranger").await;
+    start(&app, "parent").await;
+    start(&app, "stranger").await;
     let parent = app.library().live("parent").unwrap().writer;
     let args = json!({"task":"Choose a color", "harness":"claude", "access":"read-only", "answer_by":"parent", "mode":"async"});
     RunningTurn::new(&app, "parent").call("mcp__loa__delegate", &args);
@@ -76,7 +81,7 @@ async fn delegated_launch_requires_user_review_and_parent_can_answer_the_child_q
     let review = parent.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("startup.md")).unwrap().id);
     assert!(child_adapter.seen().configs.is_empty());
     assert!(app.binding(&child).is_none());
-    app.answer("parent", review, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "user".into(), ..Default::default() }).await.unwrap();
+    app.answer("parent", review, allow_once("user")).await.unwrap();
     let status = tokio::time::timeout(Duration::from_secs(4), updates.wait_for(|status| status["questions"].is_array())).await.unwrap().unwrap().clone();
     let decision = status["questions"][0]["decision"].as_u64().unwrap();
     let args = || serde_json::from_value(json!({"id":child, "decision":decision, "answer":"Blue"})).unwrap();
@@ -170,7 +175,7 @@ async fn native_targets_hide_unqualified_versions_and_require_review_before_laun
         let dom = app.snapshot("lead").unwrap();
         let review = dom.iter().find(|node| node.is_waiting_approval() && node.text.contains("first")).unwrap();
         std::fs::write(path, "changed").unwrap();
-        app.answer("lead", review.id, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "user".into(), ..Default::default() }).await.unwrap();
+        app.answer("lead", review.id, allow_once("user")).await.unwrap();
         let result = finished(&mut updates).await;
         assert_eq!(result["status"], "failed");
         assert_eq!(result["text"], "launch_review_changed");
@@ -183,12 +188,12 @@ async fn native_targets_hide_unqualified_versions_and_require_review_before_laun
 async fn native_targets_require_opt_in_and_only_full_receives_session_tools() {
     use AccessLevel::*;
     for harness in ["claude-code", "codex"] {
-        let (dir, app) = application();
+        let (_dir, app) = application();
         app.ensure_interop_host().await.unwrap();
         let levels: &'static [AccessLevel] = if harness == "codex" { &[ReadOnly, Ask, Full] } else { &AccessLevel::ALL };
         let target = register(&app, ScriptedAdapter::new(harness).with_delegation_access(levels)
             .capabilities(Capabilities { mcp_servers: true, ..Capabilities::host_tools() }));
-        start(&app, dir.path(), "ask").await;
+        start(&app, "ask").await;
         let args = |grant: AccessLevel| json!({"harness":harness, "task":"Inspect a file", "access":grant.as_str()});
         assert!(matches!(app.delegate("ask", serde_json::from_value(args(Ask)).unwrap()).await, Err("target_disabled")));
         app.config().edit(|config| config.interop.allow(harness, false, true)).unwrap();
@@ -260,7 +265,7 @@ async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
 
     let (dir, app) = application();
-    start(&app, dir.path(), "parent").await;
+    start(&app, "parent").await;
 
     let executable = dir.path().join("omp");
     omgui_exec::exec::write_executable(&executable, r#"#!/bin/sh
@@ -281,23 +286,12 @@ esac
     let probe = async || tokio::time::timeout(Duration::from_secs(4), capabilities(&app, "parent")).await.unwrap();
     assert_eq!(probe().await["targets"], json!([]));
     std::fs::write(dir.path().join("probe-ready"), "").unwrap();
-    assert_eq!(probe().await["targets"], json!([{
-        "harness": "omp",
-        "access": ["read-only"],
-        "allow_unverified": false,
-        "levels": [
-            {"level": "read-only", "status": "verified", "effective": "read-only"},
-            {"level": "ask", "status": "unsupported", "effective": "ask", "reason": "not supported"},
-            {"level": "edits", "status": "unsupported", "effective": "edits", "reason": "not supported"},
-            {"level": "full", "status": "unsupported", "effective": "full", "reason": "not supported"},
-        ],
-        "models": [],
-    }]));
+    assert_eq!(probe().await["targets"], expected_target("omp", &["read-only"], &["read-only"]));
     app.shutdown().await.unwrap();
 }
 
 async fn start_callers(app: &Application) {
-    start(app, app.data_dir(), "omp-parent").await;
+    start(app, "omp-parent").await;
     app.start("claude", SessionConfig { session_id: "parent".into(), cwd: app.data_dir().into(), ..Default::default() }).await.unwrap();
 }
 
@@ -414,15 +408,15 @@ async fn prepared_host_tools_filter_disabled_names_and_recheck_at_invocation() {
 
 #[tokio::test]
 async fn waiting_mcp_child_holds_a_slot_can_ask_and_releases_it_when_stopped() {
-    let (directory, app) = application();
+    let (_directory, app) = application();
     let adapter = register(&app, ScriptedAdapter::new("claude").capabilities(Capabilities::mcp_servers())
         .with_delegation_access(&[AccessLevel::ReadOnly]).with_question());
     app.config().edit(|config| config.interop.max_children = 1).unwrap();
     app.ensure_interop_host().await.unwrap();
-    start(&app, directory.path(), "parent").await;
+    start(&app, "parent").await;
     let args = json!({"harness":"claude", "task":"Review the orchard", "mode":"async"});
     let (child, mut updates, _) = delegate(&app, "parent", args).await.unwrap();
-    until(|| app.snapshot(&child).ok()?.iter().find(|node| node.is_waiting_decision()).map(|node| node.id)).await;
+    until(|| waiting_decision(app.snapshot(&child).ok()?.as_ref())).await;
 
     let config = &adapter.seen().configs[0];
     let manager = Manager::new(Options::default()).unwrap();
@@ -433,7 +427,7 @@ async fn waiting_mcp_child_holds_a_slot_can_ask_and_releases_it_when_stopped() {
         tokio::join!(
             async {
                 let decision = until(|| app.snapshot(&child).ok()?.iter().find(|node| node.text == "Which row?").map(|node| node.id)).await;
-                app.answer(&child, decision, Answer { values: vec!["West".into()], by: "user".into(), ..Default::default() }).await.unwrap();
+                app.answer(&child, decision, vote("user", "West")).await.unwrap();
             },
             manager.call_tool("child", "task_question", question.as_object().cloned(), &allow_all),
         )
@@ -469,7 +463,7 @@ async fn nested_antigravity_worker_keeps_omp_policy_folder_but_not_native_read_p
         config.interop.allow("antigravity", true, true);
         config.interop.allow("antigravity", false, true);
     }).unwrap();
-    start(&app, dir.path(), "parent").await;
+    start(&app, "parent").await;
     let args = json!({"harness":"antigravity", "task":"Check the orchard", "access":"ask"});
     let (worker, mut updates, _) = delegate(&app, "parent", args).await.unwrap();
     finished(&mut updates).await;
@@ -495,7 +489,7 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
     let adapter = (registered.build)(&Default::default(), Some(fake.executable().to_owned()));
     app.register_adapter(adapter, registered.traits.approval_modes);
     app.ensure_interop_host().await.unwrap();
-    start(&app, dir.path(), "parent").await;
+    start(&app, "parent").await;
     let args = json!({"harness":HARNESS, "task":"Review the orchard", "access":"read-only"});
     let delegate = || app.delegate("parent", serde_json::from_value(args.clone()).unwrap());
     RunningTurn::new(&app, "parent").call("delegate", &args);
@@ -504,18 +498,8 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
     app.config().edit(|c| c.interop.allow(HARNESS, false, true)).unwrap();
     app.prepare_interop(HARNESS, &mut config);
     assert!(config.mcp_servers.is_empty());
-    assert_eq!(capabilities(&app, "parent").await["targets"], json!([{
-        "harness": HARNESS,
-        "access": ["read-only", "ask"],
-        "allow_unverified": false,
-        "levels": [
-            {"level": "read-only", "status": "verified", "effective": "read-only"},
-            {"level": "ask", "status": "verified", "effective": "ask"},
-            {"level": "edits", "status": "verified", "effective": "edits"},
-            {"level": "full", "status": "verified", "effective": "full"},
-        ],
-        "models": [],
-    }]));
+    let expected = expected_target(HARNESS, &["read-only", "ask"], &["read-only", "ask", "edits", "full"]);
+    assert_eq!(capabilities(&app, "parent").await["targets"], expected);
     std::fs::create_dir(dir.path().join(".agents")).unwrap();
     std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
     assert!(matches!(delegate().await, Err("read_only_startup_files")));
@@ -532,7 +516,7 @@ async fn antigravity_opt_ins_are_independent_and_keep_read_only_startup_protecti
 async fn opencode_host() -> (tempfile::TempDir, Application) {
     let (directory, app) = application();
     app.ensure_interop_host().await.unwrap();
-    start(&app, directory.path(), "parent").await;
+    start(&app, "parent").await;
     (directory, app)
 }
 
@@ -650,11 +634,11 @@ fn antigravity_ask_support() -> omgui_harness_runtime::DelegationSupport {
 
 #[tokio::test]
 async fn compatibility_ask_launch_keeps_admission_through_interop_preparation() {
-    let (dir, app) = application();
+    let (_dir, app) = application();
     let target = register(&app, ScriptedAdapter::new("antigravity").with_delegation_support(antigravity_ask_support())
         .capabilities(Capabilities::host_tools()));
     app.config().edit(|config| config.interop.allow("antigravity", false, true)).unwrap();
-    start(&app, dir.path(), "parent").await;
+    start(&app, "parent").await;
     let args = json!({"harness":"antigravity", "task":"Inspect the orchard", "access":"ask"});
     let (_, mut updates, _) = delegate(&app, "parent", args).await
         .expect("compatibility Ask admits without opt-in");
@@ -690,11 +674,11 @@ async fn legacy_antigravity_ask_journal_resumes_and_records_its_caveat() {
 
 #[tokio::test]
 async fn opencode_startup_files_fail_without_an_approval_card() {
-    let (dir, app) = application();
+    let (_dir, app) = application();
     register(&app, ScriptedAdapter::new("opencode").with_delegation_access(&[AccessLevel::ReadOnly])
         .with_launch_review(vec![LaunchReviewFile { level: 0, path: "opencode.json".into(), content: "{}".into() }]));
     app.config().edit(|config| config.interop.allow("opencode", false, true)).unwrap();
-    start(&app, dir.path(), "parent").await;
+    start(&app, "parent").await;
     let args = json!({"harness":"opencode", "task":"Inspect the orchard", "access":"read-only"});
     assert!(matches!(delegate(&app, "parent", args).await, Err("launch_review_required")));
     let dom = app.snapshot("parent").unwrap();

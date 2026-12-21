@@ -1,16 +1,16 @@
-#[path = "common/fixture.rs"]
+#[path = "common/test_node.rs"]
 mod fixture;
 
 use std::sync::Arc;
 
 use omgui_app::Application;
 use omgui_app::decision::{Secs, unattended_answer};
-use omgui_harness_api::{Answer, Prompt};
-use omgui_harness_runtime::SessionConfig;
+use omgui_harness_api::Prompt;
+use omgui_harness_runtime::HarnessSession;
 use omgui_core_api::{DecisionStatus, Draft, ElementKind, PatchSink, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind, answer};
-use omgui_harness::testing::ScriptedAdapter;
+use omgui_harness::testing::{ScriptedAdapter, allow_once, vote};
 use omgui_session::decision::{Decision, TIMEOUT_BY};
 use omgui_settings::app::{DecisionDefault, UnattendedSettings};
 use omgui_util_api::error::Errc;
@@ -87,14 +87,9 @@ fn timeouts_read_as_minutes_when_whole() {
 
 #[tokio::test]
 async fn a_closing_binding_settles_its_waiting_decision_without_touching_another_binding() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, cwd) = app_in(&directory);
-    let start = async |name: &str| {
-        app.start("omp", config(name, cwd.clone())).await.unwrap();
-        waiting_approval(&app, name).await
-    };
-    let closing = start("exiting").await;
-    let live = start("staying").await;
+    let (_directory, app) = application();
+    let (_, closing) = ask(&app, "exiting").await;
+    let (_, live) = ask(&app, "staying").await;
 
     app.close("exiting", false).await.unwrap();
 
@@ -106,18 +101,20 @@ async fn a_closing_binding_settles_its_waiting_decision_without_touching_another
     let untouched = app.snapshot("staying").unwrap();
     assert!(untouched.get(live).unwrap().is_waiting_approval(), "another live binding keeps its waiting decision");
 
-    let reply = || Answer { values: vec![answer::ALLOW_ONCE.into()], ..Default::default() };
-    assert!(app.answer("exiting", closing, reply()).await.is_err(), "a decision whose binding is gone cannot be answered");
+    assert!(app.answer("exiting", closing, allow_once("")).await.is_err(), "a decision whose binding is gone cannot be answered");
     assert_eq!(app.snapshot("exiting").unwrap().get(closing).unwrap().str_attr(attr::STATUS),
         Some(DecisionStatus::Cancelled.as_str()), "the failed answer left it settled");
-    app.answer("staying", live, reply()).await.unwrap();
+    app.answer("staying", live, allow_once("")).await.unwrap();
     app.shutdown().await.unwrap();
 }
 
-fn app_in(directory: &tempfile::TempDir) -> (Application, std::path::PathBuf) {
-    let app = fixture::local(directory.path().join("sessions"), directory.path().to_owned(), "test-node");
-    app.register_adapter(Arc::new(ScriptedAdapter::new("omp")), &["always-ask"]);
-    (app, directory.path().to_owned())
+fn application() -> (tempfile::TempDir, Application) {
+    fixture::application(ScriptedAdapter::new("omp"), &["always-ask"])
+}
+
+async fn ask(app: &Application, name: &str) -> (Arc<dyn HarnessSession>, NodeId) {
+    let running = app.start("omp", fixture::config(app, name, Some("always-ask"))).await.unwrap();
+    (running, waiting_approval(app, name).await)
 }
 
 async fn waiting_approval(app: &Application, name: &str) -> NodeId {
@@ -126,20 +123,14 @@ async fn waiting_approval(app: &Application, name: &str) -> NodeId {
     writer.with_dom(|dom| dom.iter().find(|node| node.is_waiting_approval()).unwrap().id)
 }
 
-fn config(name: &str, cwd: std::path::PathBuf) -> SessionConfig {
-    SessionConfig { session_id: name.into(), cwd, approval_mode: Some("always-ask".into()), ..Default::default() }
-}
-
 #[tokio::test]
 async fn a_replacement_binding_keeps_its_own_waiting_decision() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, cwd) = app_in(&directory);
+    let (_directory, app) = application();
     let name = "replaced";
-    let running = app.start("omp", config(name, cwd.clone())).await.unwrap();
-    let original = waiting_approval(&app, name).await;
+    let (running, original) = ask(&app, name).await;
 
     let retirement = app.retire(name, &running).unwrap();
-    let replacement = app.resume(name, config(name, cwd)).await.unwrap();
+    let replacement = app.resume(name, fixture::config(&app, name, Some("always-ask"))).await.unwrap();
     let replacement_decision = waiting_approval(&app, name).await;
     retirement.await.unwrap();
     assert_ne!(original, replacement_decision);
@@ -157,14 +148,11 @@ async fn a_replacement_binding_keeps_its_own_waiting_decision() {
 
 #[tokio::test]
 async fn retiring_does_not_overwrite_an_answer_in_flight() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, cwd) = app_in(&directory);
-    let reply = || Answer { values: vec![answer::ALLOW_ONCE.into()], by: "owner".into(), ..Default::default() };
+    let (_directory, app) = application();
 
     let answered = "answered";
-    let running = app.start("omp", config(answered, cwd.clone())).await.unwrap();
-    let decision = waiting_approval(&app, answered).await;
-    app.answer(answered, decision, reply()).await.unwrap();
+    let (running, decision) = ask(&app, answered).await;
+    app.answer(answered, decision, allow_once("owner")).await.unwrap();
     app.retire(answered, &running).unwrap().await.unwrap();
     let dom = app.snapshot(answered).unwrap();
     let node = dom.get(decision).unwrap();
@@ -173,9 +161,8 @@ async fn retiring_does_not_overwrite_an_answer_in_flight() {
     assert_eq!(node.str_attr(attr::REASON), None, "a cancellation reason never replaces the answer's");
 
     let raced = "raced";
-    let running = app.start("omp", config(raced, cwd)).await.unwrap();
-    let decision = waiting_approval(&app, raced).await;
-    let (answered, retirement) = tokio::join!(app.answer(raced, decision, reply()), app.retire(raced, &running).unwrap());
+    let (running, decision) = ask(&app, raced).await;
+    let (answered, retirement) = tokio::join!(app.answer(raced, decision, allow_once("owner")), app.retire(raced, &running).unwrap());
     retirement.unwrap();
     let dom = app.snapshot(raced).unwrap();
     let node = dom.get(decision).unwrap();
@@ -191,10 +178,9 @@ async fn retiring_does_not_overwrite_an_answer_in_flight() {
 
 #[tokio::test]
 async fn closing_a_binding_leaves_orchestration_decisions_alone() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, cwd) = app_in(&directory);
+    let (_directory, app) = application();
     let name = "mixed";
-    app.start("omp", config(name, cwd)).await.unwrap();
+    app.start("omp", fixture::config(&app, name, Some("always-ask"))).await.unwrap();
     let writer = app.library().live(name).unwrap().writer;
     let root = writer.with_dom(|dom| dom.root().unwrap().id);
     let card = |request: &str| {
@@ -224,25 +210,22 @@ async fn closing_a_binding_leaves_orchestration_decisions_alone() {
 
 #[tokio::test]
 async fn a_queued_answer_and_its_cleanup_cannot_move_to_a_recreated_session() {
-    let directory = tempfile::tempdir().unwrap();
-    let (app, cwd) = app_in(&directory);
+    let (_directory, app) = application();
     let name = "recreated";
     let start = || async {
-        let running = app.start("omp", config(name, cwd.clone())).await.unwrap();
-        let decision = waiting_approval(&app, name).await;
+        let (running, decision) = ask(&app, name).await;
         (running, app.library().live(name).unwrap().writer, decision)
     };
-    let reply = |value: &str| Answer { values: vec![value.into()], ..Default::default() };
     let (old, old_writer, original) = start().await;
-    let stale = app.answer_bound(name, &old, original, reply(answer::ALLOW_ONCE));
+    let stale = app.answer_bound(name, &old, original, allow_once(""));
     app.close(name, true).await.unwrap();
     let (_, writer, replacement) = start().await;
     assert_eq!(original, replacement, "the replacement contains the same decision ID");
-    let current = app.answer_in(name, &writer, replacement, reply(answer::DENY));
+    let current = app.answer_in(name, &writer, replacement, vote("", answer::DENY));
 
     assert_eq!(stale.await.unwrap_err().code, Errc::Conflict);
-    assert_eq!(app.answer_in(name, &old_writer, replacement, reply(answer::ALLOW_ONCE)).await.unwrap_err().code, Errc::Closed);
-    assert_eq!(app.answer(name, replacement, reply(answer::ALLOW_ONCE)).await.unwrap_err().code, Errc::Busy);
+    assert_eq!(app.answer_in(name, &old_writer, replacement, allow_once("")).await.unwrap_err().code, Errc::Closed);
+    assert_eq!(app.answer(name, replacement, allow_once("")).await.unwrap_err().code, Errc::Busy);
     current.await.unwrap();
     writer.with_dom(|dom| {
         let decision = dom.get(replacement).unwrap();

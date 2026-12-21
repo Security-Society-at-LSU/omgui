@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use omgui_bus::SessionWriter;
 use omgui_bus_api::NodeKey;
 use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, Role, SessionMode, TurnStatus, attr};
-use omgui_harness::testing::ScriptedAdapter;
+use omgui_harness::testing::{ScriptedAdapter, vote};
 use omgui_harness_api::{Answer, workspace::AppEvent};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 use omgui_session::plan;
@@ -19,15 +19,14 @@ pub fn local(data: &TempDir, key: u8, adapter: impl Adapter + 'static) -> Applic
     app
 }
 
-pub fn scripted(key: u8) -> (TempDir, Application, ScriptedAdapter) {
+pub fn scripted(key: u8, adapter: ScriptedAdapter) -> (TempDir, Application, ScriptedAdapter) {
     let data = tempfile::tempdir().unwrap();
-    let adapter = ScriptedAdapter::new("scripted");
     let app = local(&data, key, adapter.clone());
     (data, app, adapter)
 }
 
 pub fn decide(value: &str) -> Answer {
-    Answer { values: vec![value.into()], by: "operator".into(), ..Answer::default() }
+    vote("operator", value)
 }
 
 #[track_caller]
@@ -55,7 +54,7 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(key: u8, id: &'static str) -> Self {
-        let (data, app, adapter) = scripted(key);
+        let (data, app, adapter) = scripted(key, ScriptedAdapter::new("scripted"));
         Self { id, app, adapter, data }
     }
 
@@ -88,12 +87,18 @@ impl Plan {
         (self.history(), feed, running)
     }
 
-    pub async fn seed(&self, mode: Option<SessionMode>) -> (History, Arc<dyn HarnessSession>, NodeId) {
+    pub async fn prepare(&self, mode: Option<SessionMode>) -> (History, Arc<dyn HarnessSession>, Dom) {
         let config = SessionConfig { app_plan: true, ..self.config(mode) };
-        let live = self.app.library().create(self.id).unwrap();
-        let running = self.adapter.start(config, live.writer.clone()).await.unwrap();
-        let step = plan::begin(&live.writer.with_dom(Dom::clone), live.writer.as_ref()).unwrap();
-        (History::new(live.writer), Arc::from(running), step)
+        let writer = self.app.library().create(self.id).unwrap().writer;
+        let running = self.adapter.start(config, writer.clone()).await.unwrap();
+        let dom = writer.with_dom(Dom::clone);
+        (History::new(writer), Arc::from(running), dom)
+    }
+
+    pub async fn seed(&self, mode: Option<SessionMode>) -> (History, Arc<dyn HarnessSession>, NodeId) {
+        let (log, running, dom) = self.prepare(mode).await;
+        let step = plan::begin(&dom, log.writer.as_ref()).unwrap();
+        (log, running, step)
     }
 
     pub fn history(&self) -> History {
@@ -111,18 +116,23 @@ impl Plan {
 }
 
 pub async fn observe<T>(feed: &mut Feed, inspect: impl Fn() -> Option<T>) -> T {
+    event(feed, "the journal did not publish the expected node", |_| inspect()).await
+}
+
+pub async fn event<T>(feed: &mut Feed, failure: &str, inspect: impl Fn(Option<AppEvent>) -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(2), async {
+        let mut event = None;
         loop {
-            if let Some(found) = inspect() { return found; }
-            feed.recv().await.unwrap();
+            if let Some(found) = inspect(event) { return found; }
+            event = Some(feed.recv().await.unwrap());
         }
-    }).await.expect("the journal did not publish the expected node")
+    }).await.expect(failure)
 }
 
 pub async fn journal(feed: &mut Feed, reached: impl Fn(u64) -> bool) {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !matches!(feed.recv().await.unwrap(), AppEvent::Journal { seq, .. } if reached(seq)) {}
-    }).await.expect("journal publication stalled");
+    event(feed, "journal publication stalled", |event| {
+        matches!(event?, AppEvent::Journal { seq, .. } if reached(seq)).then_some(())
+    }).await;
 }
 
 pub async fn through(feed: &mut Feed, expected: u64) {

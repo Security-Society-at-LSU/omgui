@@ -5,8 +5,8 @@ mod fixture;
 #[path = "common/turn.rs"]
 mod turn;
 
-use omgui_app::delegation::Delegate;
-use omgui_harness_runtime::SessionConfig;
+#[path = "common/lead.rs"]
+mod lead;
 use omgui_harness_omp::{OmpAdapter, OmpAdapterConfig, OMP_APPROVAL_MODES};
 use omgui_workload::{PressureState, Protection};
 use serde_json::json;
@@ -44,37 +44,17 @@ async fn ten_real_omp_delegates_hold_simultaneous_tool_calls() {
     let mut adapter = OmpAdapterConfig::new("benchmark", dir.path().join("state"));
     adapter.session_dir = Some(dir.path().join("omp-sessions"));
     app.register_adapter(Arc::new(OmpAdapter::new(adapter)), OMP_APPROVAL_MODES);
-    app.start(
-        "omp",
-        SessionConfig {
-            session_id: "lead".into(),
-            cwd: cwd.clone(),
-            model: Some(model.clone()),
-            approval_mode: Some("yolo".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    app.start("omp", lead::config(&cwd, "yolo", Some(model.clone()))).await.unwrap();
     let turn = turn::RunningTurn::new(&app, "lead");
     let start = Instant::now();
     let mut updates = Vec::new();
     for i in 0..10 {
         let args = json!({"task":format!("Run exactly this blocking bash tool call: python3 hold.py {i} . Wait for it to return, then answer done. Do not background it."),"harness":"omp","access":"full","model":model,"mode":"async","request_id":format!("capacity-{i}")});
         turn.call("mcp__loa__delegate", &args);
-        let req: Delegate = serde_json::from_value(args).unwrap();
-        loop {
-            match app.delegate("lead", req.clone()).await {
-                Ok((_, status, _)) => {
-                    updates.push(status);
-                    break;
-                }
-                Err("session_starting") if start.elapsed() < Duration::from_secs(100) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await
-                }
-                Err(e) => panic!("delegate {i}: {e}"),
-            }
-        }
+        let request = serde_json::from_value(args).unwrap();
+        let (_, status, _) = lead::delegate(&app, request, start + Duration::from_secs(100)).await
+            .unwrap_or_else(|e| panic!("delegate {i}: {e}"));
+        updates.push(status);
     }
     let mut max_tasks = 0;
     let mut holds = 0;

@@ -63,7 +63,7 @@ pub struct CaseEvidence {
     pub caller_error: Option<String>,
     pub disk: Vec<DiskAssertion>,
     pub status: Status,
-    pub reason: Option<String>,
+    pub reason: Option<&'static str>,
 }
 
 impl CaseEvidence {
@@ -82,15 +82,14 @@ impl CaseEvidence {
         }
     }
 
-    pub fn finish(&mut self, outcome: Outcome) {
-        let (status, reason) = match outcome {
+    pub fn finish(mut self, outcome: Outcome) -> Self {
+        (self.status, self.reason) = match outcome {
             Outcome::Pass => (Status::Pass, None),
             Outcome::Fail(reason) => (Status::Fail, Some(reason)),
             Outcome::Blocked(reason) => (Status::Blocked, Some(reason)),
             Outcome::Inconclusive(reason) => (Status::Inconclusive, Some(reason)),
         };
-        self.status = status;
-        self.reason = reason.map(str::to_owned);
+        self
     }
 }
 
@@ -126,11 +125,6 @@ pub fn sanitize_version_line(line: &str, harness: Harness) -> String {
     }
 }
 
-pub fn sanitize_agent_version(version: &str) -> String {
-    let text = version.trim();
-    if version_shape(text, "", "") { text.to_owned() } else { "unrecognized".into() }
-}
-
 pub async fn cli_version(exe: &Path, harness: Harness) -> Option<String> {
     let output = omgui_exec::exec::probe_cli(exe, &["--version"], Duration::from_secs(10)).await.ok()?;
     let line = output.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -143,21 +137,21 @@ mod tests {
 
     #[test]
     fn version_lines_must_match_the_cli_format() {
-        assert_eq!(sanitize_version_line("omp/19.5.0", Harness::Omp), "omp/19.5.0");
-        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)", Harness::ClaudeCode), "2.1.346 (Claude Code)");
-        assert_eq!(sanitize_version_line("codex-cli 0.177.3", Harness::Codex), "codex-cli 0.177.3");
-        assert_eq!(sanitize_version_line("1.5.25", Harness::Antigravity), "1.5.25");
-        assert_eq!(sanitize_version_line("0.3.10", Harness::OpenCode), "0.3.10");
-        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3", Harness::ClaudeCode), "unrecognized");
-        assert_eq!(sanitize_version_line("/tmp/evil 1.2.3", Harness::Acp), "unrecognized");
-        assert_eq!(sanitize_version_line("no version here", Harness::Omp), "unrecognized");
-        assert_eq!(sanitize_version_line("2.1.346 (Claude Code)", Harness::Omp), "unrecognized");
-        assert_eq!(sanitize_version_line("codex-cli 0.177.3", Harness::ClaudeCode), "unrecognized");
-        assert_eq!(sanitize_version_line("omp/19.5.0", Harness::Codex), "unrecognized");
-        assert_eq!(sanitize_version_line("user@example.com 1.2.3", Harness::Antigravity), "unrecognized");
-        assert_eq!(sanitize_version_line("1.2 (Claude Code)", Harness::ClaudeCode), "unrecognized");
-        assert_eq!(sanitize_version_line("1.2.3 extra", Harness::OpenCode), "unrecognized");
-        assert_eq!(sanitize_version_line("omp/19.5.0-rc1", Harness::Omp), "unrecognized");
+        use Harness::*;
+        for (harness, line) in [
+            (Omp, "omp/19.5.0"), (ClaudeCode, "2.1.346 (Claude Code)"), (Codex, "codex-cli 0.177.3"),
+            (Antigravity, "1.5.25"), (OpenCode, "0.3.10"),
+        ] {
+            assert_eq!(sanitize_version_line(line, harness), line);
+        }
+        for (harness, line) in [
+            (ClaudeCode, "/tmp/evil 1.2.3"), (Acp, "/tmp/evil 1.2.3"), (Omp, "no version here"),
+            (Omp, "2.1.346 (Claude Code)"), (ClaudeCode, "codex-cli 0.177.3"), (Codex, "omp/19.5.0"),
+            (Antigravity, "user@example.com 1.2.3"), (ClaudeCode, "1.2 (Claude Code)"),
+            (OpenCode, "1.2.3 extra"), (Omp, "omp/19.5.0-rc1"),
+        ] {
+            assert_eq!(sanitize_version_line(line, harness), "unrecognized", "{harness:?} {line}");
+        }
     }
 }
 
@@ -189,7 +183,7 @@ pub async fn acp_version(exe: &Path) -> Option<String> {
         None
     }).await.ok().flatten();
     let _ = child.kill().await;
-    version.map(|v| sanitize_agent_version(&v))
+    version.map(|v| sanitize_version_line(&v, Harness::Acp))
 }
 
 #[derive(Default)]
@@ -199,7 +193,7 @@ pub struct Report {
 
 impl Report {
     pub fn push(&mut self, row: CaseEvidence) {
-        println!("{} {:?} {}", row.case, row.status, row.reason.as_deref().unwrap_or(""));
+        println!("{} {:?} {}", row.case, row.status, row.reason.unwrap_or(""));
         self.rows.push(row);
     }
 
@@ -243,7 +237,7 @@ impl Report {
                 "| {} | #{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 row.case, row.issue, row.direction, row.harness, row.requested,
                 row.effective.as_deref().unwrap_or("-"), row.profile, row.action.unwrap_or("-"),
-                row.approval.as_deref().unwrap_or("-"), status, row.reason.as_deref().unwrap_or("-"),
+                row.approval.as_deref().unwrap_or("-"), status, row.reason.unwrap_or("-"),
             ));
         }
         out

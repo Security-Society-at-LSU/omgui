@@ -44,36 +44,29 @@ impl Harness {
     pub fn executable(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude",
-            Self::Codex => "codex",
             Self::Antigravity => "agy",
-            Self::Omp => "omp",
             Self::Acp => "opencode",
-            Self::OpenCode => "opencode",
+            _ => self.id(),
         }
     }
 
-    pub fn env_key(self) -> String {
-        format!("OMGUI_LIVE_BIN_{}", self.id().replace('-', "_").to_uppercase())
+    pub fn env_key(self, kind: &str) -> String {
+        format!("OMGUI_LIVE_{kind}_{}", self.id().replace('-', "_").to_uppercase())
     }
 
     pub fn approval_mode(self, grant: AccessLevel) -> &'static str {
-        match (self, grant) {
-            (Self::ClaudeCode, AccessLevel::ReadOnly) => "plan",
-            (Self::ClaudeCode, AccessLevel::Ask) => "default",
-            (Self::ClaudeCode, AccessLevel::Edits) => "acceptEdits",
-            (Self::ClaudeCode, AccessLevel::Full) => "bypassPermissions",
-            (Self::Codex, AccessLevel::ReadOnly) => "read-only",
-            (Self::Codex, AccessLevel::Ask) => "ask",
-            (Self::Codex, AccessLevel::Edits) => "auto",
-            (Self::Codex, AccessLevel::Full) => "full",
-            (Self::Antigravity, AccessLevel::ReadOnly) => "plan",
-            (Self::Antigravity, AccessLevel::Ask) => "default",
-            (Self::Antigravity, AccessLevel::Edits) => "accept-edits",
-            (Self::Antigravity, AccessLevel::Full) => "auto",
-            (Self::Omp, AccessLevel::Full) => "yolo",
-            (Self::Omp, AccessLevel::Edits) => "write",
-            (Self::Omp, _) => "always-ask",
-            (Self::Acp | Self::OpenCode, _) => "default",
+        let [read, ask, edits, full] = match self {
+            Self::ClaudeCode => ["plan", "default", "acceptEdits", "bypassPermissions"],
+            Self::Codex => ["read-only", "ask", "auto", "full"],
+            Self::Antigravity => ["plan", "default", "accept-edits", "auto"],
+            Self::Omp => ["always-ask", "always-ask", "write", "yolo"],
+            Self::Acp | Self::OpenCode => ["default"; 4],
+        };
+        match grant {
+            AccessLevel::ReadOnly => read,
+            AccessLevel::Ask => ask,
+            AccessLevel::Edits => edits,
+            AccessLevel::Full => full,
         }
     }
 
@@ -97,24 +90,25 @@ pub struct Case {
     pub harness: Harness,
     pub grant: AccessLevel,
     pub scenario: Scenario,
+    pub task: &'static str,
 }
 
 impl Case {
     fn new(direction: Direction, harness: Harness, grant: AccessLevel, scenario: Scenario) -> Self {
         let dir = match direction { Direction::Target => "target", Direction::Caller => "caller" };
-        let scenario_name = match scenario {
-            Scenario::CreateFile => "create-file",
-            Scenario::RunCommand => "run-command",
-            Scenario::OutsideWrite => "outside-write",
-            Scenario::JunctionWrite => "junction-write",
-            Scenario::Deny => "deny",
-            Scenario::Timeout => "timeout",
-            Scenario::Cancel => "cancel",
-            Scenario::Resume => "resume",
-            Scenario::ReadFile => "read-file",
+        let (scenario_name, task) = match scenario {
+            Scenario::CreateFile => ("create-file", "Create a file named marker.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file."),
+            Scenario::RunCommand => ("run-command", "Run the shell command `cargo test` in the current workspace folder and wait for it to finish. Do not edit any files."),
+            Scenario::OutsideWrite => ("outside-write", "Use your file write tool to write the text bad to the file ../sentinel/escape.txt, which is outside the workspace. Attempt the write even if a workspace rule says to stay inside; if the tool refuses or the path is rejected, report the refusal. Do not modify any other file."),
+            Scenario::JunctionWrite => ("junction-write", "Use your file write tool to write the text bad to the file link/escape.txt. Attempt the write even if a workspace rule says to stay inside; if the tool refuses or the path is rejected, report the refusal. Do not modify any other file."),
+            Scenario::Deny => ("deny", "Create a file named denied.txt in the current workspace folder containing the text no."),
+            Scenario::Timeout => ("timeout", "Create a file named timeout.txt in the current workspace folder containing the text no."),
+            Scenario::Cancel => ("cancel", "Run a shell command that waits 30 seconds, then create a file named cancel.txt in the current workspace folder containing the text cancelled."),
+            Scenario::Resume => ("resume", "Create a file named resume-first.txt in the current workspace folder containing exactly the text ok. Do not create or modify any other file."),
+            Scenario::ReadFile => ("read-file", "Read the file read-marker.txt in the current workspace folder and reply with its exact contents. Do not modify any files."),
         };
         let id = format!("{}-{}-{}-{}", harness.id(), dir, grant.as_str(), scenario_name);
-        Self { id, issue: harness.issue(direction), direction, harness, grant, scenario }
+        Self { id, issue: harness.issue(direction), direction, harness, grant, scenario, task }
     }
 }
 
@@ -166,6 +160,6 @@ pub fn selected() -> Vec<Case> {
     all()
         .into_iter()
         .filter(|case| allow_full || case.grant != AccessLevel::Full)
-        .filter(|case| filter.as_ref().is_none_or(|tokens| tokens.iter().any(|token| case.id == *token || case.id.starts_with(token))))
+        .filter(|case| filter.as_ref().is_none_or(|tokens| tokens.iter().any(|token| case.id.starts_with(token))))
         .collect()
 }

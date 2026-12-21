@@ -57,7 +57,7 @@ async fn omp_and_omp2_share_concurrent_version_probes() {
 }
 
 fn application() -> (TempDir, Application) {
-    let (data, app, _) = scripted(1);
+    let (data, app, _) = scripted(1, ScriptedAdapter::new("scripted"));
     (data, app)
 }
 
@@ -80,16 +80,10 @@ fn decision(parent: NodeId, kind: DecisionKind, request: &str, text: &str) -> Dr
 }
 
 async fn waiting(app: &Application, session: &str, kind: DecisionKind, feed: &mut Feed) -> NodeId {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if let AppEvent::Journal { session: id, .. } = feed.recv().await.unwrap()
-                && id == session
-                && let Some(node) = app.snapshot(session).unwrap().iter().find(|node| node.is_waiting_decision() && node.str_attr(attr::KIND) == Some(kind.into()))
-            {
-                return node.id;
-            }
-        }
-    }).await.expect("the journal did not publish a waiting decision")
+    fixture::event(feed, "the journal did not publish a waiting decision", |event| {
+        if !matches!(event?, AppEvent::Journal { session: id, .. } if id == session) { return None; }
+        app.snapshot(session).unwrap().iter().find(|node| node.is_waiting_decision() && node.str_attr(attr::KIND) == Some(kind.into())).map(|node| node.id)
+    }).await
 }
 
 #[tokio::test]
@@ -255,8 +249,8 @@ async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afte
     tokio::task::yield_now().await;
     assert!(app.binding(id).is_none());
     drop(close);
-    let root = writer.with_dom(|dom| dom.root().unwrap().id);
-    let turn = writer.commit(Draft::insert(root, ElementKind::Turn, [(attr::STATUS, TurnStatus::Running)], "")).unwrap();
+    let log = History::new(writer);
+    let turn = log.insert_turn(TurnStatus::Running);
     assert_eq!(feed.recv().await.unwrap(), AppEvent::Bound { session: id.into() });
     for seq in [seed, turn.seq] {
         assert_eq!(tokio::time::timeout(Duration::from_secs(2), feed.recv()).await.unwrap().unwrap(),
@@ -267,7 +261,7 @@ async fn a_direct_binding_publishes_before_registration_and_wakes_its_queue_afte
     app.register_adapter(Arc::new(adapter.clone()), &[]);
     let (_, receipt) = queue(&app, id, "after").await;
     tokio::task::yield_now().await;
-    writer.commit(Draft::set(turn.node, attr::STATUS, TurnStatus::Done)).unwrap();
+    log.status(turn.node, TurnStatus::Done);
     assert_eq!(tokio::time::timeout(Duration::from_secs(2), receipt).await.unwrap().unwrap().unwrap(), QueuedDelivery::Sent);
     assert_eq!(adapter.seen().prompts, ["after"]);
     app.shutdown().await.unwrap();
@@ -666,11 +660,7 @@ async fn binding_before_or_after_a_legacy_step_preserves_the_first_eligible_plan
         for fillers in [0, 4096] {
             for change in ["unchanged", "failed", "finished", "removed", "edited", "reopened", "atomic reopen", "survivor"] {
                 let plan = Plan::new(1, "legacy");
-                let config = SessionConfig { app_plan: true, ..plan.config(Some(SessionMode::Plan)) };
-                let writer = plan.app.library().create(plan.id).unwrap().writer;
-                let running: Arc<dyn HarnessSession> = Arc::from(ScriptedAdapter::new("scripted").start(config, writer.clone()).await.unwrap());
-                let dom = writer.with_dom(Dom::clone);
-                let log = History::new(writer);
+                let (log, running, dom) = plan.prepare(Some(SessionMode::Plan)).await;
                 let (_, old) = log.entry(TurnStatus::Done, "old");
                 let step = omgui_session::plan::begin(&dom, log.writer.as_ref()).unwrap();
                 let turn = |text| log.entry(TurnStatus::Running, text).0;
@@ -870,7 +860,7 @@ async fn edits_to_a_reviewed_turn_cannot_consume_the_revision_step() {
 #[tokio::test]
 async fn rebinding_with_a_waiting_plan_does_not_review_an_older_turn_again() {
     for fillers in [0, 4096] {
-        let (data, app, adapter) = plan_application();
+        let (data, app, adapter) = scripted(2, omp());
         let plan = Plan { id: "rebind-review", app, adapter, data };
         let mut feed = plan.app.subscribe();
         plan.app.start("omp", plan_config(&plan.data, plan.id, None)).await.unwrap();
@@ -976,13 +966,6 @@ fn omp() -> ScriptedAdapter {
     ScriptedAdapter::new("omp").capabilities(Capabilities::host_tools())
 }
 
-fn plan_application() -> (TempDir, Application, ScriptedAdapter) {
-    let data = tempfile::tempdir().unwrap();
-    let adapter = omp();
-    let app = local(&data, 2, adapter.clone());
-    (data, app, adapter)
-}
-
 fn open_plan_steps(app: &Application, id: &str) -> usize {
     app.snapshot(id).unwrap().iter().filter(|node| {
         node.kind == ElementKind::Todo
@@ -1012,7 +995,7 @@ async fn omp_interop_probes_before_start_and_resume() {
 
 #[tokio::test]
 async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
-    let (data, app, adapter) = plan_application();
+    let (data, app, adapter) = scripted(2, omp());
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "plan", None)).await.unwrap();
     app.send("plan", prompt("ask")).await.unwrap();
@@ -1040,9 +1023,7 @@ async fn omp_plan_rebinds_after_session_grant_and_restores_normal() {
 
 #[tokio::test]
 async fn plan_notice_cannot_be_suppressed_by_send_or_steer() {
-    let data = tempfile::tempdir().unwrap();
-    let adapter = omp().holding();
-    let app = local(&data, 5, adapter.clone());
+    let (data, app, adapter) = scripted(5, omp().holding());
     app.start("omp", plan_config(&data, "notice", Some(SessionMode::Plan))).await.unwrap();
     assert!(adapter.seen().configs[0].app_plan);
     let quoted = format!("Investigate without edits.\n\n{}", omgui_session::plan::PLAN_STEP);
@@ -1134,7 +1115,7 @@ async fn resume_rearms_cancelled_plan_review_once() {
 #[tokio::test]
 async fn plan_relaunch_preserves_effective_launch_inputs() {
     use omgui_tools_api::{CallCtx, ToolOutput};
-    let (data, app, adapter) = plan_application();
+    let (data, app, adapter) = scripted(2, omp());
     let mut feed = app.subscribe();
     let executable = data.path().join("managed-omp");
     let contributed = omgui_tools::typed("project_read", "A contributed tool", |_: CallCtx, _: serde_json::Value| async move {
@@ -1167,15 +1148,15 @@ async fn plan_relaunch_preserves_effective_launch_inputs() {
 
 #[tokio::test]
 async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
-    let (data, app, _adapter) = plan_application();
+    let (data, app, _adapter) = scripted(2, omp());
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "guard", None)).await.unwrap();
     app.send("guard", prompt("ask")).await.unwrap();
     let approval = waiting(&app, "guard", DecisionKind::Approval, &mut feed).await;
     let (_, receipt) = queue(&app, "guard", "queued").await;
     let live = app.library().live("guard").unwrap();
-    let root = live.writer.with_dom(Dom::clone).root().unwrap().id;
-    live.writer.commit(Draft::set(root, attr::MODE, SessionMode::Plan)).unwrap();
+    let log = History::new(live.writer.clone());
+    log.commit(Draft::set(log.root, attr::MODE, SessionMode::Plan));
     assert!(app.send("guard", prompt("write anyway")).await.is_err(), "a direct send is rejected");
     omgui_session::rewind::stage_draft(&live, "recovered").unwrap();
     let blocked = app.send_recovered("guard", prompt("recovered")).await.unwrap_err();
@@ -1192,18 +1173,15 @@ async fn writable_binding_on_plan_journal_is_rejected_including_queue_drain() {
 
 #[tokio::test]
 async fn plan_approval_is_refused_while_running_or_reviewing() {
-    let data = tempfile::tempdir().unwrap();
-    let adapter = omp().holding();
-    let app = local(&data, 8, adapter.clone());
+    let (data, app, _) = scripted(8, omp().holding());
     let mut feed = app.subscribe();
     app.start("omp", plan_config(&data, "busy", Some(SessionMode::Plan))).await.unwrap();
     app.send("busy", prompt("working")).await.unwrap();
     let (_, _held) = queue(&app, "busy", "queued").await;
-    let live = app.library().live("busy").unwrap();
-    let root = live.writer.with_dom(Dom::clone).root().unwrap().id;
-    let review = live.writer.commit(Draft::insert(root, ElementKind::Decision, [
+    let log = History::new(app.library().live("busy").unwrap().writer);
+    let review = log.commit(Draft::insert(log.root, ElementKind::Decision, [
         (attr::KIND, Value::from("plan")), (attr::STATUS, Value::from("waiting")),
-    ], "1. Do it")).unwrap().node;
+    ], "1. Do it")).node;
     tokio::time::timeout(Duration::from_secs(2), feed.recv()).await.expect("the review is published").expect("the feed is open");
     let error = app.answer("busy", review, decide(answer::APPROVE)).await.unwrap_err();
     assert_eq!(error.code, Errc::Busy, "{}", error.message);
@@ -1215,17 +1193,15 @@ async fn plan_approval_is_refused_while_running_or_reviewing() {
 #[tokio::test]
 async fn plan_relaunch_refreshes_live_model_and_effort() {
     use omgui_harness_api::workspace::Selection;
-    let data = tempfile::tempdir().unwrap();
     let capabilities = Capabilities { model_switch: ModelSwitch::PerCall, ..Capabilities::host_tools() };
     let adapter = ScriptedAdapter::new("omp").capabilities(capabilities)
         .models(&[("example/small", &[]), ("example/large", &[])]);
-    let app = local(&data, 9, adapter.clone());
+    let (data, app, adapter) = scripted(9, adapter);
     let config = SessionConfig { model: Some("example/small".into()), ..plan_config(&data, "live", None) };
     app.start("omp", config).await.unwrap();
     app.set_session_control("live", Selection::Model("example/large".into())).await.unwrap();
-    let live = app.library().live("live").unwrap();
-    let root = live.writer.with_dom(Dom::clone).root().unwrap().id;
-    live.writer.commit(Draft::set(root, attr::EFFORT, "high")).unwrap();
+    let log = History::new(app.library().live("live").unwrap().writer);
+    log.commit(Draft::set(log.root, attr::EFFORT, "high"));
 
     app.set_mode("live", SessionMode::Plan).await.unwrap();
     let plan = adapter.seen().configs.last().cloned().unwrap();
