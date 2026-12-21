@@ -36,12 +36,13 @@ pub fn adapters() -> Adapters {
 struct Resumed {
     rpc: RpcClient,
     file: PathBuf,
+    expected: Vec<Value>,
     _dir: TempDir,
 }
 
-async fn spawn(executable: &Path, args: &[String], cwd: &Path) -> std::result::Result<RpcClient, RpcError> {
+async fn spawn(executable: &Path, args: impl IntoIterator<Item = String>, cwd: &Path) -> std::result::Result<RpcClient, RpcError> {
     let mut opts = SpawnOptions::new(executable);
-    opts.args = args.iter().map(Into::into).collect();
+    opts.args = args.into_iter().map(Into::into).collect();
     opts.cwd = Some(cwd.to_owned());
     opts.ready_timeout = PROBE_TIMEOUT;
     opts.negotiate = false;
@@ -53,15 +54,24 @@ async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 async fn resume(executable: &Path, name: &str, jsonl: &str) -> Result<Resumed> {
+    let mut expected = parse_lines(jsonl)?;
     let dir = workdir()?;
     let sessions = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions).with_context(|| format!("creating {}", sessions.display()))?;
     let file = sessions.join(format!("{name}.jsonl"));
-    std::fs::write(&file, with_cwd(jsonl, dir.path())?).with_context(|| format!("writing {}", file.display()))?;
-    let mut args: Vec<String> = QUIET.map(String::from).into();
-    args.extend(["--session-dir".into(), path_arg(&sessions)?, "--resume".into(), path_arg(&file)?]);
-    let rpc = spawn(executable, &args, dir.path()).await?;
-    Ok(Resumed { rpc, file, _dir: dir })
+    let mut bytes = Vec::with_capacity(jsonl.len());
+    for line in &mut expected {
+        if line["type"] == "session" {
+            line["cwd"] = Value::String(path_arg(dir.path())?);
+        }
+        serde_json::to_writer(&mut bytes, line)?;
+        bytes.push(b'\n');
+    }
+    std::fs::write(&file, bytes).with_context(|| format!("writing {}", file.display()))?;
+    expected.retain(is_entry);
+    let args = QUIET.map(String::from).into_iter().chain(["--session-dir".into(), path_arg(&sessions)?, "--resume".into(), path_arg(&file)?]);
+    let rpc = spawn(executable, args, dir.path()).await?;
+    Ok(Resumed { rpc, file, expected, _dir: dir })
 }
 
 async fn fork(resumed: &Resumed) -> Result<Vec<Value>> {
@@ -75,7 +85,6 @@ async fn fork(resumed: &Resumed) -> Result<Vec<Value>> {
 }
 
 async fn round_trip(executable: &Path, name: &str, jsonl: &str) -> Result<Vec<ContractFailure>> {
-    let expected = entries(jsonl)?;
     let resumed = resume(executable, name, jsonl).await?;
     let data = resumed.rpc.request::<Value>(Command::GetEntries).await.context("get_entries");
     let forked = fork(&resumed).await;
@@ -83,8 +92,9 @@ async fn round_trip(executable: &Path, name: &str, jsonl: &str) -> Result<Vec<Co
     let data = data?;
     let all = data.get("entries").and_then(Value::as_array).ok_or_else(|| protocol("get_entries has no entries"))?;
     let leaf = content_leaf(all, data.get("leafId").and_then(Value::as_str));
-    let read: Vec<Value> = all.iter().filter(|e| !is_bookkeeping(e)).cloned().collect();
-    let forked: Vec<Value> = forked?.into_iter().filter(|e| is_entry(e) && !is_bookkeeping(e)).collect();
+    let expected = &resumed.expected;
+    let mut forked = forked?;
+    forked.retain(is_entry);
 
     let mut failures = Vec::new();
     let mut fail = |test: &str, diff: Vec<String>| {
@@ -92,16 +102,15 @@ async fn round_trip(executable: &Path, name: &str, jsonl: &str) -> Result<Vec<Co
             failures.push(ContractFailure { test: format!("{name}: {test}"), diff: diff.join("\n") });
         }
     };
-    fail("read back", diff_entries(&expected, &read));
+    fail("read back", diff_entries(expected, all));
     let expected_leaf = expected.last().and_then(entry_id);
     if leaf != expected_leaf {
         fail("leaf", vec![format!("- leaf {}", expected_leaf.unwrap_or("none")), format!("+ leaf {}", leaf.unwrap_or("none"))]);
     }
-    let required: BTreeSet<&str> = branch(&expected, expected_leaf).into_iter().filter_map(entry_id).collect();
-    let carried: BTreeSet<&str> = forked.iter().filter_map(entry_id).collect();
-    let expected_fork: Vec<Value> =
-        expected.iter().filter(|e| entry_id(e).is_some_and(|id| required.contains(id) || carried.contains(id))).cloned().collect();
-    fail("fork round trip", diff_entries(&expected_fork, &forked));
+    let mut required: BTreeSet<_> = branch(expected, expected_leaf).filter_map(entry_id).collect();
+    required.extend(forked.iter().filter(|e| !is_bookkeeping(e)).filter_map(entry_id));
+    let expected_fork = expected.iter().filter(|e| entry_id(e).is_some_and(|id| required.contains(id)));
+    fail("fork round trip", diff_entries(expected_fork, &forked));
     Ok(failures)
 }
 
@@ -110,11 +119,11 @@ async fn tools(executable: PathBuf) -> Result<Vec<ToolSchema>> {
     let mut wanted: Vec<_> = USED_TOOLS.iter().map(|(name, _)| *name).collect();
     while !wanted.is_empty() {
         let args = ["--no-session".to_owned(), "--tools".to_owned(), wanted.join(",")];
-        match spawn(&executable, &args, dir.path()).await {
+        match spawn(&executable, args, dir.path()).await {
             Ok(rpc) => {
                 let state = timed(async { rpc.request::<Value>(Command::GetState).await.map_err(Error::from) }).await;
                 rpc.kill();
-                return parse_dump_tools(&state?);
+                return parse_dump_tools(state?);
             }
             Err(RpcError::Exited { stderr, .. }) => match refused_tool(&stderr) {
                 Some(tool) if wanted.contains(&tool) => wanted.retain(|t| *t != tool),
@@ -146,12 +155,14 @@ async fn config_keys(executable: PathBuf) -> Result<ConfigSchema> {
     cmd.args(["config", "list", "--json"]).current_dir(dir.path());
     let cmd = track_tokio(cmd, Owner::Job("OMP configuration check".into())).context("config list")?;
     let stdout = timed(omgui_exec::exec::run_checked(cmd)).await.context("config list")?;
-    parse_config_list(stdout.as_bytes())
+    let map: Map<String, Value> = serde_json::from_str(&stdout).context("config list is not a JSON object")?;
+    let open = map.iter().filter(|(_, info)| info["type"] == "record").map(|(key, _)| key.clone()).collect();
+    Ok(ConfigSchema { keys: map.into_iter().map(|(key, _)| key).collect(), open, renamed: BTreeMap::new() })
 }
 
 async fn protocol_versions(executable: PathBuf) -> Result<Vec<u32>> {
     let dir = workdir()?;
-    match spawn(&executable, &["--no-session".to_owned()], dir.path()).await {
+    match spawn(&executable, ["--no-session".to_owned()], dir.path()).await {
         Ok(rpc) => {
             rpc.kill();
             Ok(rpc.ready().offered_versions())
@@ -172,14 +183,13 @@ async fn contract(executable: PathBuf) -> Result<Vec<ContractFailure>> {
 
 fn protocol(msg: impl Into<String>) -> Error { omgui_util_api::error::err(Errc::Protocol, msg) }
 
-fn parse_dump_tools(state: &Value) -> Result<Vec<ToolSchema>> {
-    let tools = state.get("dumpTools").and_then(Value::as_array).ok_or_else(|| protocol("get_state has no dumpTools"))?;
-    let schema = |tool: &Value| {
-        let name = tool.get("name").and_then(Value::as_str).ok_or_else(|| protocol("dumpTools entry without a name"))?;
-        let input_schema = tool.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object"}));
-        Ok(ToolSchema { name: name.to_owned(), input_schema })
-    };
-    tools.iter().map(schema).collect()
+fn parse_dump_tools(mut state: Value) -> Result<Vec<ToolSchema>> {
+    let tools = state.get_mut("dumpTools").and_then(Value::as_array_mut).ok_or_else(|| protocol("get_state has no dumpTools"))?;
+    tools.iter_mut().map(|tool| {
+        let Some(Value::String(name)) = tool.get_mut("name").map(Value::take) else { return fail(Errc::Protocol, "dumpTools entry without a name") };
+        let input_schema = tool.get_mut("parameters").map(Value::take).unwrap_or_else(|| json!({"type": "object"}));
+        Ok(ToolSchema { name, input_schema })
+    }).collect()
 }
 
 fn refused_tool(stderr: &str) -> Option<&str> {
@@ -189,12 +199,6 @@ fn refused_tool(stderr: &str) -> Option<&str> {
         let name = rest.trim().trim_end_matches('.').trim();
         (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
     })
-}
-
-fn parse_config_list(stdout: &[u8]) -> Result<ConfigSchema> {
-    let map: Map<String, Value> = serde_json::from_slice(stdout).context("config list is not a JSON object")?;
-    let open = map.iter().filter(|(_, info)| info["type"] == "record").map(|(key, _)| key.clone()).collect();
-    Ok(ConfigSchema { keys: map.into_iter().map(|(key, _)| key).collect(), open, renamed: BTreeMap::new() })
 }
 
 fn parse_lines(text: &str) -> Result<Vec<Value>> {
@@ -214,52 +218,36 @@ fn is_bookkeeping(entry: &Value) -> bool {
 }
 
 fn content_leaf<'v>(entries: &'v [Value], leaf: Option<&'v str>) -> Option<&'v str> {
-    let path = branch(entries, leaf);
-    path.iter().rev().find(|e| !is_bookkeeping(e)).and_then(|e| entry_id(e)).or(if path.is_empty() { leaf } else { None })
+    let mut path = branch(entries, leaf).peekable();
+    if path.peek().is_none() { return leaf; }
+    path.find(|e| !is_bookkeeping(e)).and_then(entry_id)
 }
 
-fn entries(jsonl: &str) -> Result<Vec<Value>> {
-    Ok(parse_lines(jsonl)?.into_iter().filter(is_entry).collect())
+fn branch<'v>(entries: &'v [Value], mut leaf: Option<&'v str>) -> impl Iterator<Item = &'v Value> {
+    let mut by_id: BTreeMap<_, _> = entries.iter().filter_map(|e| Some((entry_id(e)?, e))).collect();
+    std::iter::from_fn(move || {
+        let entry = by_id.remove(leaf?)?;
+        leaf = entry["parentId"].as_str();
+        Some(entry)
+    })
 }
 
-fn with_cwd(jsonl: &str, dir: &Path) -> Result<String> {
-    let mut out = String::with_capacity(jsonl.len());
-    for mut line in parse_lines(jsonl)? {
-        if line["type"] == "session"
-            && let Some(header) = line.as_object_mut()
-        {
-            header.insert("cwd".to_owned(), Value::String(path_arg(dir)?));
-        }
-        out.push_str(&line.to_string());
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-fn branch<'v>(entries: &'v [Value], leaf: Option<&str>) -> Vec<&'v Value> {
-    let by_id: BTreeMap<&str, &Value> = entries.iter().filter_map(|e| Some((entry_id(e)?, e))).collect();
-    let (mut path, mut seen, mut at) = (Vec::new(), BTreeSet::new(), leaf);
-    while let Some(entry) = at.and_then(|id| by_id.get(id)).filter(|_| seen.insert(at)) {
-        path.push(*entry);
-        at = entry["parentId"].as_str();
-    }
-    path.reverse();
-    path
-}
-
-fn diff_entries(expected: &[Value], actual: &[Value]) -> Vec<String> {
-    let actual_by_id: BTreeMap<&str, &Value> = actual.iter().filter_map(|e| Some((entry_id(e)?, e))).collect();
-    let kind = |e: &Value| e["type"].as_str().unwrap_or("?").to_owned();
+fn diff_entries<'a>(expected: impl IntoIterator<Item = &'a Value>, actual: &[Value]) -> Vec<String> {
+    let actual = actual.iter().filter(|e| !is_bookkeeping(e)).filter_map(|e| Some((entry_id(e)?, e)));
+    let actual_by_id: BTreeMap<_, _> = actual.clone().collect();
+    fn kind(e: &Value) -> &str { e["type"].as_str().unwrap_or("?") }
     let mut lines = Vec::new();
+    let mut expected_ids = BTreeSet::new();
     for entry in expected {
-        let id = entry_id(entry).unwrap_or("?");
+        let id = entry_id(entry);
+        expected_ids.extend(id);
+        let id = id.unwrap_or("?");
         match actual_by_id.get(id) {
             None => lines.push(format!("- entry {id} ({}) missing", kind(entry))),
             Some(found) => subset_diff(entry, found, id, &mut lines),
         }
     }
-    let expected_ids: BTreeSet<&str> = expected.iter().filter_map(entry_id).collect();
-    let extra = actual.iter().filter_map(|e| Some((entry_id(e)?, e))).filter(|(id, _)| !expected_ids.contains(id));
+    let extra = actual.filter(|(id, _)| !expected_ids.contains(id));
     lines.extend(extra.map(|(id, e)| format!("+ entry {id} ({}) unexpected", kind(e))));
     lines
 }
