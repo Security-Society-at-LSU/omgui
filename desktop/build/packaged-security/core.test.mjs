@@ -109,12 +109,13 @@ test('packaged inspection requires the manifest, main, preload, renderer and nat
   await assert.rejects(() => inspectPackagedApp(join(fixture.root, 'missing')), /does not exist/);
 });
 
+const appRoot = process.platform === 'darwin' ? 'Contents/Resources/app' : 'resources/app';
 for (const asset of ['workspace.js', 'workspace.css', 'temml.js']) {
   test(`packaged inspection rejects a missing shared ${asset}`, async t => {
     const { app, executable } = packagedFixture(t);
     rmSync(join(app, 'dist', 'renderer', asset));
     await assert.rejects(() => inspectPackagedApp(executable), {
-      message: `Missing packaged file: resources/app/dist/renderer/${asset}`,
+      message: `Missing packaged file: ${appRoot}/dist/renderer/${asset}`,
     });
   });
 }
