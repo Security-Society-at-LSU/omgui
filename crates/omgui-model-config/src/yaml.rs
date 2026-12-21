@@ -1,4 +1,5 @@
 use std::fmt::Display;
+use std::ops::Range;
 use std::path::Path;
 
 use omgui_util_api::error::{Context, Errc, Error, Result, fail};
@@ -42,17 +43,16 @@ impl YamlDocument {
         if expected == self.root {
             return Ok(());
         }
-        let text = Editor::new(&self.text, &self.what).set(path, &expected)?;
+        let text = self.edit(path, Some(&expected))?;
         self.commit(text, expected)
     }
 
     pub fn remove(&mut self, path: &[&str]) -> Result<bool> {
-        if get_path(&self.root, path).is_none() {
-            return Ok(false);
-        }
+        if path.is_empty() { return Err(unsupported(&self.what, "empty key path")); }
+        if get_path(&self.root, path).is_none() { return Ok(false); }
         let mut expected = self.root.clone();
         let depth = model_remove(&mut expected, path);
-        let text = Editor::new(&self.text, &self.what).remove(&path[..=depth])?;
+        let text = self.edit(&path[..depth], None)?;
         self.commit(text, expected)?;
         Ok(true)
     }
@@ -115,23 +115,19 @@ fn model_set(root: &mut Yaml, path: &[&str], value: Yaml, what: &str) -> Result<
     Ok(())
 }
 
-fn model_remove(root: &mut Yaml, path: &[&str]) -> usize {
-    fn go(node: &mut Yaml, path: &[&str], depth: usize) -> Option<usize> {
-        let map = node.as_mut_hash()?;
-        let k = ystr(path[depth]);
-        if depth + 1 == path.len() {
-            map.remove(&k);
-            return Some(depth);
+// The path is present. Prune only the mappings emptied by removing it.
+fn model_remove(node: &mut Yaml, path: &[&str]) -> usize {
+    let map = node.as_mut_hash().expect("existing key path");
+    let key = ystr(path[0]);
+    if path.len() > 1 {
+        let child = map.get_mut(&key).expect("existing parent");
+        let depth = model_remove(child, &path[1..]);
+        if !child.as_hash().is_some_and(Hash::is_empty) {
+            return 1 + depth;
         }
-        let child = map.get_mut(&k)?;
-        let removed = go(child, path, depth + 1)?;
-        if child.as_hash().is_some_and(Hash::is_empty) {
-            map.remove(&k);
-            return Some(depth);
-        }
-        Some(removed)
     }
-    go(root, path, 0).unwrap_or(path.len() - 1)
+    map.remove(&key);
+    1
 }
 
 fn is_content(line: &str) -> bool { !line.trim().is_empty() && !line.trim_start_matches(' ').starts_with('#') }
@@ -139,207 +135,121 @@ fn indent_of(line: &str) -> usize { line.len() - line.trim_start_matches(' ').le
 fn is_doc_marker(line: &str) -> bool { matches!(line.trim_end(), "---" | "...") || line.starts_with("--- #") || line.starts_with("... #") }
 fn is_seq_item(line: &str) -> bool { matches!(line.trim_start_matches(' ').trim_end(), "-") || line.trim_start_matches(' ').starts_with("- ") }
 
-#[derive(Clone, Copy)]
-struct Line {
+struct Line<'a> {
     start: usize,
-    end: usize,
-    next: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Region {
-    start: usize,
-    end: usize,
-}
-
-struct Entry {
-    line: usize,
-    indent: usize,
-    head_len: usize,
-    inline: String,
-    comment: Option<String>,
-    body_end: usize,
-}
-
-struct Editor<'a> {
     text: &'a str,
-    what: &'a str,
-    lines: Vec<Line>,
-    newline: &'static str,
-    unit: usize,
 }
 
-impl<'a> Editor<'a> {
-    fn new(text: &'a str, what: &'a str) -> Self {
-        let (mut lines, mut start) = (Vec::new(), 0);
-        while start < text.len() {
-            let (end, next) = match text[start..].find('\n').map(|i| start + i) {
-                Some(i) => (if i > start && text.as_bytes()[i - 1] == b'\r' { i - 1 } else { i }, i + 1),
-                None => (text.len(), text.len()),
-            };
-            lines.push(Line { start, end, next });
-            start = next;
+// A missing key is an empty range at its insertion point. Keep slices into the
+// original text so unrelated values, comments and key spelling stay untouched.
+struct Entry<'a> {
+    lines: Range<usize>,
+    indent: usize,
+    head: &'a str,
+    inline: &'a str,
+    comment: Option<&'a str>,
+}
+
+fn mapping_line(line: &str) -> bool { is_content(line) && !is_doc_marker(line) }
+
+fn locate<'a>(lines: &[Line<'a>], region: Range<usize>, key: &str, what: &str) -> Result<Entry<'a>> {
+    let indent = lines[region.clone()].iter().find(|l| mapping_line(l.text)).map_or(0, |l| indent_of(l.text));
+    let mut found = None;
+    let mut insert = region.end;
+    let mut i = region.start;
+    while i < region.end {
+        let line = lines[i].text;
+        if !mapping_line(line) {
+            i += 1;
+            continue;
         }
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut editor = Self { text, what, lines, newline, unit: 2 };
-        editor.unit = editor.detect_unit();
-        editor
-    }
-
-    fn line(&self, i: usize) -> &'a str { &self.text[self.lines[i].start..self.lines[i].end] }
-
-    fn detect_unit(&self) -> usize {
-        let mut prev = None;
-        for i in 0..self.lines.len() {
-            let l = self.line(i);
-            if !is_content(l) || is_doc_marker(l) {
-                continue;
-            }
-            let ind = indent_of(l);
-            if let Some(p) = prev
-                && ind > p
-            {
-                return ind - p;
-            }
-            prev = Some(ind);
+        if indent_of(line) != indent || is_seq_item(line) {
+            return Err(unsupported(what, format!("line {} is not a mapping key", i + 1)));
         }
-        2
-    }
-
-    fn unsupported(&self, reason: impl Display) -> Error { unsupported(self.what, reason) }
-
-    fn key_indent(&self, r: Region) -> Option<usize> {
-        (r.start..r.end).map(|i| self.line(i)).find(|l| is_content(l) && !is_doc_marker(l)).map(indent_of)
-    }
-
-    fn entries(&self, r: Region) -> Result<Vec<(String, Entry)>> {
-        let Some(key_indent) = self.key_indent(r) else { return Ok(Vec::new()) };
-        let mut out = Vec::new();
-        let mut i = r.start;
-        while i < r.end {
-            let l = self.line(i);
-            if !is_content(l) || is_doc_marker(l) {
-                i += 1;
-                continue;
+        let (name, head_len) = parse_key(line, indent)
+            .ok_or_else(|| unsupported(what, format!("line {} has a key form the editor does not handle", i + 1)))?;
+        let (inline, comment) = split_comment(&line[head_len..]);
+        let scalar = inline.starts_with(['|', '>']);
+        insert = i + 1;
+        for (j, next) in lines.iter().enumerate().take(region.end).skip(insert) {
+            let text = next.text;
+            if text.trim().is_empty() { continue; }
+            let ind = indent_of(text);
+            if (ind > indent && (scalar || is_content(text))) || (!scalar && ind == indent && is_seq_item(text)) {
+                insert = j + 1;
+            } else if is_content(text) {
+                break;
             }
-            if indent_of(l) != key_indent || is_seq_item(l) {
-                return Err(self.unsupported(format!("line {} is not a mapping key", i + 1)));
-            }
-            let (key, head_len) = parse_key(l, key_indent)
-                .ok_or_else(|| self.unsupported(format!("line {} has a key form the editor does not handle", i + 1)))?;
-            let (inline, comment) = split_comment(&l[head_len..]);
-            let block_scalar = inline.starts_with(['|', '>']);
-            let mut body_end = i + 1;
-            for j in i + 1..r.end {
-                let lj = self.line(j);
-                if lj.trim().is_empty() {
+        }
+        if name == key && found.is_none() {
+            found = Some(Entry { lines: i..insert, indent, head: &line[..head_len], inline, comment });
+        }
+        i = insert;
+    }
+    Ok(found.unwrap_or(Entry { lines: insert..insert, indent, head: "", inline: "", comment: None }))
+}
+
+impl YamlDocument {
+    fn edit(&self, path: &[&str], expected: Option<&Yaml>) -> Result<String> {
+        let text = &self.text;
+        let mut offset = 0;
+        let lines: Vec<_> = text.split_inclusive('\n').map(|raw| {
+            let start = offset;
+            offset += raw.len();
+            let text = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
+            Line { start, text }
+        }).collect();
+        let at = |index: usize| lines.get(index).map_or(text.len(), |l| l.start);
+        let mut region = 0..lines.len();
+        for (depth, &key) in path.iter().enumerate() {
+            let entry = locate(&lines, region, key, &self.what)?;
+            let insert = entry.lines.is_empty();
+            if depth + 1 < path.len() && !insert && entry.inline.is_empty() {
+                let children = entry.lines.start + 1..entry.lines.end;
+                if let Some(first) = lines[children.clone()].iter().find(|l| is_content(l.text))
+                    && !is_seq_item(first.text) && indent_of(first.text) > entry.indent
+                {
+                    region = children;
                     continue;
                 }
-                let ind = indent_of(lj);
-                let belongs = if block_scalar {
-                    ind > key_indent
-                } else {
-                    is_content(lj) && (ind > key_indent || (ind == key_indent && is_seq_item(lj)))
-                };
-                if belongs {
-                    body_end = j + 1;
-                } else if is_content(lj) {
-                    break;
-                }
             }
-            let entry = Entry { line: i, indent: key_indent, head_len, inline: inline.to_owned(), comment: comment.map(str::to_owned), body_end };
-            out.push((key, entry));
-            i = body_end;
-        }
-        Ok(out)
-    }
-
-    fn child_mapping(&self, entry: &Entry) -> Option<Region> {
-        if !entry.inline.is_empty() || entry.body_end <= entry.line + 1 {
-            return None;
-        }
-        let region = Region { start: entry.line + 1, end: entry.body_end };
-        let first = (region.start..region.end).map(|i| self.line(i)).find(|l| is_content(l))?;
-        (!is_seq_item(first) && indent_of(first) > entry.indent).then_some(region)
-    }
-
-    fn walk(&self, path: &[&str]) -> Result<(usize, Region, Option<Entry>)> {
-        let mut region = Region { start: 0, end: self.lines.len() };
-        for (depth, key) in path.iter().enumerate() {
-            let entry = self.entries(region)?.into_iter().find(|(k, _)| k == key).map(|(_, e)| e);
-            if depth + 1 < path.len()
-                && let Some(child) = entry.as_ref().and_then(|e| self.child_mapping(e))
-            {
-                region = child;
-                continue;
+            let start = at(entry.lines.start);
+            let end = at(entry.lines.end);
+            let prefix = &path[..=depth];
+            let Some(root) = expected else {
+                if insert { return Err(unsupported(&self.what, format!("`{}` not found in the text", prefix.join(".")))); }
+                if depth + 1 != path.len() { return Err(unsupported(&self.what, format!("`{}` is not a block mapping", prefix.join(".")))); }
+                return Ok(format!("{}{}", &text[..start], &text[end..]));
+            };
+            if depth + 1 < path.len() && !entry.inline.is_empty() {
+                return Err(unsupported(&self.what, format!(
+                    "`{}` is written inline (flow style); editing it would reformat its line, so edit it by hand", prefix.join(".")
+                )));
             }
-            return Ok((depth, region, entry));
-        }
-        Err(self.unsupported("empty key path"))
-    }
-
-    fn set(&self, path: &[&str], expected_root: &Yaml) -> Result<String> {
-        let (depth, region, entry) = self.walk(path)?;
-        let value = get_path(expected_root, &path[..=depth]).ok_or_else(|| self.unsupported("edited key missing from the result"))?;
-        match entry {
-            Some(entry) if depth + 1 < path.len() && !entry.inline.is_empty() => Err(self.unsupported(format!(
-                "`{}` is written inline (flow style); editing it would reformat its line, so edit it by hand",
-                path[..=depth].join(".")
-            ))),
-            Some(entry) => Ok(self.replace_value(&entry, value)),
-            None => self.insert_entry(region, depth == 0, path[depth], value),
-        }
-    }
-
-    fn remove(&self, path: &[&str]) -> Result<String> {
-        let (depth, _, entry) = self.walk(path)?;
-        let entry = entry.ok_or_else(|| self.unsupported(format!("`{}` not found in the text", path[..=depth].join("."))))?;
-        if depth + 1 != path.len() {
-            return Err(self.unsupported(format!("`{}` is not a block mapping", path[..=depth].join("."))));
-        }
-        Ok(format!("{}{}", &self.text[..self.lines[entry.line].start], &self.text[self.span_end(entry.body_end)..]))
-    }
-
-    fn span_end(&self, i: usize) -> usize { if i == 0 { 0 } else { self.lines[i - 1].next } }
-
-    fn replace_value(&self, entry: &Entry, value: &Yaml) -> String {
-        let head = &self.line(entry.line)[..entry.head_len];
-        let comment = entry.comment.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
-        let mut new_lines = Vec::new();
-        render_value(head, &comment, value, entry.indent, self.unit, &mut new_lines);
-        let last = self.lines[entry.body_end - 1];
-        let mut out = String::with_capacity(self.text.len() + 64);
-        out.push_str(&self.text[..self.lines[entry.line].start]);
-        for (n, l) in new_lines.iter().enumerate() {
-            out.push_str(l);
-            if n + 1 < new_lines.len() || last.next > last.end {
-                out.push_str(self.newline);
+            let value = get_path(root, prefix).ok_or_else(|| unsupported(&self.what, "edited key missing from the result"))?;
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut indents = lines.iter().filter(|l| mapping_line(l.text)).map(|l| indent_of(l.text));
+            let mut prev = indents.next().unwrap_or(0);
+            let unit = indents.find_map(|indent| {
+                let old = std::mem::replace(&mut prev, indent);
+                (indent > old).then(|| indent - old)
+            }).unwrap_or(2);
+            let mut out = String::with_capacity(text.len() + 64);
+            out.push_str(&text[..start]);
+            if insert {
+                if start > 0 && !out.ends_with('\n') { out.push_str(newline); }
+                out.push_str(&" ".repeat(entry.indent));
+                out.push_str(&render_string(key));
+                out.push(':');
+            } else {
+                out.push_str(entry.head);
             }
+            render_value(&mut out, value, entry.comment, entry.indent, unit, newline);
+            if insert || text[..end].ends_with('\n') { out.push_str(newline); }
+            out.push_str(&text[end..]);
+            return Ok(out);
         }
-        out.push_str(&self.text[self.span_end(entry.body_end)..]);
-        out
-    }
-
-    fn insert_entry(&self, region: Region, is_root: bool, key: &str, value: &Yaml) -> Result<String> {
-        let indent = self.key_indent(region).unwrap_or(0);
-        let mut new_lines = Vec::new();
-        render_value(&format!("{}{}:", " ".repeat(indent), render_string(key)), "", value, indent, self.unit, &mut new_lines);
-        let at = match self.entries(region)?.last() {
-            Some((_, last)) => self.span_end(last.body_end),
-            None if is_root => self.text.len(),
-            None => self.span_end(region.end),
-        };
-        let mut out = String::with_capacity(self.text.len() + 64);
-        out.push_str(&self.text[..at]);
-        if at > 0 && !self.text[..at].ends_with('\n') {
-            out.push_str(self.newline);
-        }
-        for l in &new_lines {
-            out.push_str(l);
-            out.push_str(self.newline);
-        }
-        out.push_str(&self.text[at..]);
-        Ok(out)
+        Err(unsupported(&self.what, "empty key path"))
     }
 }
 
@@ -347,28 +257,17 @@ fn parse_key(line: &str, indent: usize) -> Option<(String, usize)> {
     let rest = &line[indent..];
     let (key, consumed) = match rest.as_bytes().first()? {
         b'"' => {
-            let mut escaped = false;
-            let close = rest.char_indices().skip(1).find(|&(_, c)| {
-                let end = !escaped && c == '"';
-                escaped = !escaped && c == '\\';
-                end
-            })?.0;
-            (serde_json::from_str::<String>(&rest[..=close]).ok()?, close + 1)
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            (strings.next()?.ok()?, strings.byte_offset())
         }
         b'\'' => {
-            let (mut i, mut key) = (1, String::new());
+            let mut end = 1;
             loop {
-                let c = rest[i..].chars().next()?;
-                if c == '\'' {
-                    if rest.as_bytes().get(i + 1) != Some(&b'\'') {
-                        break;
-                    }
-                    i += 1;
-                }
-                key.push(c);
-                i += c.len_utf8();
+                end += rest[end..].find('\'')?;
+                if !rest[end + 1..].starts_with('\'') { break; }
+                end += 2;
             }
-            (key, i + 1)
+            (rest[1..end].replace("''", "'"), end + 1)
         }
         b'?' | b'[' | b'{' | b'&' | b'*' | b'!' | b'|' | b'>' | b'%' | b'@' | b'`' => return None,
         b'-' if rest == "-" || rest.starts_with("- ") => return None,
@@ -381,17 +280,9 @@ fn parse_key(line: &str, indent: usize) -> Option<(String, usize)> {
 }
 
 fn plain_key(rest: &str) -> Option<(String, usize)> {
-    let bytes = rest.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b':' && matches!(bytes.get(i + 1), None | Some(b' ' | b'\t')) {
-            let key = rest[..i].trim_end();
-            return (!key.is_empty() && !key.contains(" #")).then(|| (key.to_owned(), key.len()));
-        }
-        if b == b'#' && i > 0 && bytes[i - 1] == b' ' {
-            return None;
-        }
-    }
-    None
+    let (end, _) = rest.match_indices(':').find(|&(i, _)| matches!(rest.as_bytes().get(i + 1), None | Some(b' ' | b'\t')))?;
+    let key = rest[..end].trim_end();
+    (!key.is_empty() && !key.contains(" #")).then(|| (key.to_owned(), key.len()))
 }
 
 fn split_comment(rest: &str) -> (&str, Option<&str>) {
@@ -434,46 +325,45 @@ fn render_inline(value: &Yaml) -> Option<String> {
 
 fn render_key(key: &Yaml) -> String { render_inline(key).unwrap_or_else(|| "null".into()) }
 
-fn render_value(head: &str, comment: &str, value: &Yaml, indent: usize, unit: usize, out: &mut Vec<String>) {
-    match render_inline(value) {
-        Some(value) => out.push(format!("{head} {value}{comment}")),
-        None => {
-            out.push(format!("{head}{comment}"));
-            render_block(value, indent + unit, unit, out);
-        }
+fn render_value(out: &mut String, value: &Yaml, comment: Option<&str>, indent: usize, unit: usize, newline: &str) {
+    let inline = render_inline(value);
+    for part in inline.as_deref().into_iter().chain(comment) {
+        out.push(' ');
+        out.push_str(part);
+    }
+    if inline.is_none() {
+        render_block(out, value, indent + unit, unit, newline, false);
     }
 }
 
-fn render_block(value: &Yaml, indent: usize, unit: usize, out: &mut Vec<String>) {
-    let pad = " ".repeat(indent);
+fn render_block(out: &mut String, value: &Yaml, indent: usize, unit: usize, newline: &str, after_dash: bool) {
+    let pad = format!("{newline}{}", " ".repeat(indent));
     match value {
         Yaml::Hash(map) => {
-            for (k, v) in map {
-                render_value(&format!("{pad}{}:", render_key(k)), "", v, indent, unit, out);
+            for (i, (key, value)) in map.iter().enumerate() {
+                if i > 0 || !after_dash { out.push_str(&pad); }
+                out.push_str(&render_key(key));
+                out.push(':');
+                render_value(out, value, None, indent, unit, newline);
             }
         }
         Yaml::Array(items) => {
-            for item in items {
-                match render_inline(item) {
-                    Some(s) => out.push(format!("{pad}- {s}")),
-                    None => {
-                        let mut inner = Vec::new();
-                        render_block(item, indent + 2, unit, &mut inner);
-                        let mut iter = inner.into_iter();
-                        if let Some(first) = iter.next() {
-                            out.push(format!("{pad}- {}", &first[indent + 2..]));
-                        }
-                        out.extend(iter);
-                    }
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 || !after_dash { out.push_str(&pad); }
+                out.push_str("- ");
+                if let Some(s) = render_inline(item) {
+                    out.push_str(&s);
+                } else {
+                    render_block(out, item, indent + 2, unit, newline, true);
                 }
             }
         }
-        other => out.extend(render_inline(other).map(|s| format!("{pad}{s}"))),
+        _ => unreachable!("only nonempty collections use block style"),
     }
 }
 
 fn render_string(s: &str) -> String {
-    if plain_safe(s) { s.to_owned() } else { serde_json::Value::String(s.to_owned()).to_string() }
+    if plain_safe(s) { s.to_owned() } else { serde_json::to_string(s).expect("JSON string") }
 }
 
 fn plain_safe(s: &str) -> bool {

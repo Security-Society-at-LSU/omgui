@@ -134,6 +134,6 @@ fn custom_model_auth_transitions_preserve_model_metadata_and_refuse_missing_keys
 #[test]
 fn globs_match_selectors_and_bare_ids() {
     for (pattern, matches) in [("anthropic/*", true), ("claude-?", true), ("claude-x", true), ("openai/*", false), ("anthropic/claude", false)] {
-        assert_eq!(pattern_matches(pattern, "anthropic", "claude-x"), matches, "{pattern}");
+        assert_eq!(pattern_matches(pattern, "anthropic/claude-x", "claude-x"), matches, "{pattern}");
     }
 }

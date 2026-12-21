@@ -19,6 +19,9 @@ fn edits_preserve_layout() {
         ("a:\n  b: 1", &["a", "b"], Some(Yaml::Integer(2)), "a:\n  b: 2".into()),
         ("mo:\n  \"q:8b\":\n    name: Q\n  'it''s': 1\n", &["mo", "it's"], Some(Yaml::Integer(2)), "mo:\n  \"q:8b\":\n    name: Q\n  'it''s': 2\n".into()),
         ("", &["e"], Some(Yaml::Array(vec![ystr("x"), ymap([("path", ystr("~/w")), ("models", ystrs(["a/b"]))])])), "e:\n  - x\n  - path: ~/w\n    models:\n      - a/b\n".into()),
+        ("\"a\\\"b\": 'ignore # here' # keep\r\nx: 1", &["a\"b"], Some(ystr("done")), "\"a\\\"b\": done # keep\r\nx: 1".into()),
+        ("x: 1\ny:\n   nested: 1\n", &["x"], Some(Yaml::Array(vec![ystrs(["a", "b"])])), "x:\n   - - a\n     - b\ny:\n   nested: 1\n".into()),
+        ("p:\n   m: 1\n   n: 2\n", &["p", "m"], None, "p:\n   n: 2\n".into()),
     ];
     for (input, path, value, expected) in cases {
         let mut d = YamlDocument::parse(input, "x").unwrap();
@@ -39,4 +42,15 @@ fn misreadable_values_are_quoted_and_odd_files_refused() {
     for (text, code) in [("{a: 1}", Errc::Unsupported), ("a: 1\n---\nb: 2\n", Errc::Unsupported), ("a: [1", Errc::Parse)] {
         assert_eq!(YamlDocument::parse(text, "x").unwrap_err().code, code, "{text}");
     }
+}
+
+#[test]
+fn unsupported_edits_do_not_change_the_document() {
+    let input = "keep: 1\nbranch: {key: value, peer: 2}\n";
+    let mut doc = YamlDocument::parse(input, "x").unwrap();
+    assert_eq!(doc.remove(&[]).unwrap_err().code, Errc::Unsupported);
+    assert_eq!(doc.remove(&["branch", "key"]).unwrap_err().code, Errc::Unsupported);
+    assert_eq!(doc.set(&["branch", "key"], ystr("new")).unwrap_err().code, Errc::Unsupported);
+    assert_eq!(doc.text(), input);
+    assert_eq!(doc.get(&["branch", "key"]), Some(&ystr("value")));
 }

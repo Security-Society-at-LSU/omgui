@@ -19,7 +19,8 @@ pub struct ModelSettings {
     pub harnesses: Vec<HarnessModel>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HarnessModel {
     pub harness: String,
     pub name: String,
@@ -32,10 +33,10 @@ pub struct HarnessModel {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section { All, Models, Providers, Overrides, CustomProviders, Harnesses }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModelToggle { pub selector: String, pub enabled: bool }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ProviderToggle { pub id: String, pub name: String, pub enabled: bool }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,10 +45,12 @@ pub struct ModelOverride { pub selector: String, pub fields: Vec<OverrideField> 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverrideField { pub key: String, pub value: FieldValue }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
 pub enum FieldValue { Text(String), Int(i64), Float(f64), Bool(bool) }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FieldKind { Text, Count, Flag }
 
 pub const OVERRIDE_FIELDS: [(&str, FieldKind); 8] = [
@@ -88,27 +91,20 @@ fn tried(errors: &mut Vec<ValidationError>, location: &str, edit: Result<bool>) 
     })
 }
 
-fn pattern_matches(pattern: &str, provider: &str, id: &str) -> bool {
-    let selector = format!("{provider}/{id}");
+fn pattern_matches(pattern: &str, selector: &str, id: &str) -> bool {
     let glob = |text: &str| omgui_util_api::text::wildcard_match(pattern, text);
-    pattern == selector || pattern == id || glob(&selector) || (!pattern.contains('/') && glob(id))
+    pattern == selector || pattern == id || glob(selector) || (!pattern.contains('/') && glob(id))
 }
 
 pub fn settings(config: &OmpConfig, models: &ModelsYml, available: &[RpcModel], provider_names: &HashMap<String, String>, section: Section) -> ModelSettings {
-    let mut settings = ModelSettings::default();
-    if matches!(section, Section::All | Section::Models) {
-        settings.models = model_toggles(config, available);
+    let include = |part| section == Section::All || section == part;
+    ModelSettings {
+        models: if include(Section::Models) { model_toggles(config, available) } else { Vec::new() },
+        providers: if include(Section::Providers) { provider_toggles(config, available, provider_names) } else { Vec::new() },
+        overrides: if include(Section::Overrides) { overrides(models) } else { Vec::new() },
+        custom_providers: if include(Section::CustomProviders) { custom_providers(models) } else { Vec::new() },
+        ..Default::default()
     }
-    if matches!(section, Section::All | Section::Providers) {
-        settings.providers = provider_toggles(config, available, provider_names);
-    }
-    if matches!(section, Section::All | Section::Overrides) {
-        settings.overrides = overrides(models);
-    }
-    if matches!(section, Section::All | Section::CustomProviders) {
-        settings.custom_providers = custom_providers(models);
-    }
-    settings
 }
 
 fn everywhere(entries: &[ScopedEntry]) -> Vec<&str> {
@@ -118,8 +114,11 @@ fn everywhere(entries: &[ScopedEntry]) -> Vec<&str> {
 fn model_toggles(config: &OmpConfig, available: &[RpcModel]) -> Vec<ModelToggle> {
     let entries = config.scoped_list(ScopedList::EnabledModels);
     let patterns = everywhere(&entries);
-    let enabled = |m: &RpcModel| patterns.is_empty() || patterns.iter().any(|p| pattern_matches(p, &m.provider, &m.id));
-    let mut toggles: Vec<ModelToggle> = available.iter().map(|m| ModelToggle { selector: m.selector(), enabled: enabled(m) }).collect();
+    let mut toggles: Vec<_> = available.iter().map(|m| {
+        let selector = m.selector();
+        let enabled = patterns.is_empty() || patterns.iter().any(|p| pattern_matches(p, &selector, &m.id));
+        ModelToggle { selector, enabled }
+    }).collect();
     for pattern in &patterns {
         if pattern.contains('/') && !pattern.contains(['*', '?']) && !toggles.iter().any(|t| t.selector == *pattern) {
             toggles.push(ModelToggle { selector: (*pattern).to_owned(), enabled: true });
@@ -192,42 +191,39 @@ fn apply_enabled_models(config: &mut OmpConfig, toggles: &[ModelToggle]) -> Resu
         return fail(Errc::InvalidArgument, "at least one model must stay enabled");
     }
     let entries = config.scoped_list(ScopedList::EnabledModels);
-    let mut list: Vec<ScopedEntry> = entries.iter().filter(|e| matches!(e, ScopedEntry::Paths { .. })).cloned().collect();
+    let mut list = Vec::new();
     if toggles.iter().any(|t| !t.enabled) {
-        let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(provider, id)| pattern_matches(pattern, provider, id));
+        let matched = |pattern: &str, t: &ModelToggle| split_model(&t.selector).is_some_and(|(_, id)| pattern_matches(pattern, &t.selector, id));
         let kept: Vec<&str> = everywhere(&entries)
             .into_iter()
             .filter(|p| !toggles.iter().any(|t| t.selector == *p) && toggles.iter().filter(|t| matched(p, t)).all(|t| t.enabled))
             .collect();
         let listed = toggles.iter().filter(|t| t.enabled && !kept.iter().any(|p| matched(p, t))).map(|t| t.selector.as_str());
-        let mut front: Vec<ScopedEntry> = kept.iter().copied().chain(listed).map(|s| ScopedEntry::Everywhere(s.to_owned())).collect();
-        front.append(&mut list);
-        list = front;
+        list.extend(kept.iter().copied().chain(listed).map(|s| ScopedEntry::Everywhere(s.to_owned())));
     }
+    list.extend(entries.into_iter().filter(|e| matches!(e, ScopedEntry::Paths { .. })));
     config.set_scoped_list(ScopedList::EnabledModels, &list)?;
     Ok(true)
 }
 
 fn apply_providers(config: &mut OmpConfig, before: &[ProviderToggle], after: &[ProviderToggle]) -> Result<bool> {
-    let ids = |list: &[ProviderToggle]| list.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
-    let disabled = |list: &[ProviderToggle]| {
-        let mut ids: Vec<String> = list.iter().filter(|p| !p.enabled).map(|p| p.id.clone()).collect();
-        ids.sort();
+    fn disabled(list: &[ProviderToggle]) -> Vec<&str> {
+        let mut ids: Vec<_> = list.iter().filter(|p| !p.enabled).map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
         ids
-    };
-    let mut changed = false;
-    if ids(before) != ids(after) {
-        config.set_provider_order(&ids(after))?;
-        changed = true;
     }
-    if disabled(before) != disabled(after) {
+    let reordered = before.iter().map(|p| &p.id).ne(after.iter().map(|p| &p.id));
+    if reordered {
+        config.set_provider_order(&after.iter().map(|p| p.id.clone()).collect::<Vec<_>>())?;
+    }
+    let toggled = disabled(before) != disabled(after);
+    if toggled {
         let entries = config.scoped_list(ScopedList::DisabledProviders);
         let kept = entries.into_iter().filter(|e| !matches!(e, ScopedEntry::Everywhere(id) if after.iter().any(|p| &p.id == id)));
         let list: Vec<ScopedEntry> = kept.chain(after.iter().filter(|p| !p.enabled).map(|p| ScopedEntry::Everywhere(p.id.clone()))).collect();
         config.set_scoped_list(ScopedList::DisabledProviders, &list)?;
-        changed = true;
     }
-    Ok(changed)
+    Ok(reordered || toggled)
 }
 
 fn field_yaml(key: &str, value: &FieldValue) -> Result<Yaml> {
@@ -246,11 +242,13 @@ fn field_yaml(key: &str, value: &FieldValue) -> Result<Yaml> {
 }
 
 fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[ModelOverride], errors: &mut Vec<ValidationError>) -> bool {
-    let fields = |list: &[ModelOverride]| -> BTreeMap<String, Vec<OverrideField>> { list.iter().map(|o| (o.selector.clone(), o.fields.clone())).collect() };
+    fn fields(list: &[ModelOverride]) -> BTreeMap<&str, &[OverrideField]> {
+        list.iter().map(|o| (o.selector.as_str(), o.fields.as_slice())).collect()
+    }
     let (old, new) = (fields(before), fields(after));
     let mut changed = false;
-    for selector in old.keys().chain(new.keys().filter(|s| !old.contains_key(*s))) {
-        let (old_fields, new_fields) = (old.get(selector), new.get(selector));
+    for &selector in old.keys().chain(new.keys().filter(|s| !old.contains_key(*s))) {
+        let (old_fields, new_fields) = (old.get(selector).copied(), new.get(selector).copied());
         if old_fields == new_fields {
             continue;
         }
@@ -259,14 +257,14 @@ fn apply_overrides(models: &mut ModelsYml, before: &[ModelOverride], after: &[Mo
             errors.push(error(&at, "write the model as provider/model"));
             continue;
         };
-        let path = |key: &'static str| ["providers", provider, "modelOverrides", model, key];
+        let old = old_fields.unwrap_or_default();
+        let new = new_fields.unwrap_or_default();
         for &(key, _) in &OVERRIDE_FIELDS {
-            let (was, now) = (old_fields.and_then(|f| f.iter().find(|f| f.key == key)), new_fields.and_then(|f| f.iter().find(|f| f.key == key)));
-            if was.is_some() && now.is_none() {
-                changed |= tried(errors, &at, models.doc.remove(&path(key)));
+            if old.iter().any(|f| f.key == key) && !new.iter().any(|f| f.key == key) {
+                changed |= tried(errors, &at, models.doc.remove(&["providers", provider, "modelOverrides", model, key]));
             }
         }
-        for field in new_fields.into_iter().flatten().filter(|f| old_fields.is_none_or(|old| !old.contains(f))) {
+        for field in new.iter().filter(|f| !old.contains(f)) {
             let path = ["providers", provider, "modelOverrides", model, field.key.as_str()];
             changed |= tried(errors, &at, field_yaml(&field.key, &field.value).and_then(|v| models.doc.set(&path, v)).map(|()| true));
         }
@@ -326,7 +324,7 @@ fn write_custom_provider(models: &mut ModelsYml, old: Option<&CustomProvider>, n
         if new.models.iter().any(|m| m.trim().is_empty() || m.contains(char::is_control)) {
             return refuse("model ids must not be empty");
         }
-        let kept = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec).cloned().unwrap_or_default();
+        let kept = models.doc.get(&["providers", new.id.as_str(), "models"]).and_then(Yaml::as_vec).map(Vec::as_slice).unwrap_or_default();
         let entry = |id: &String| kept.iter().find(|m| m["id"].as_str() == Some(id.as_str())).cloned().unwrap_or_else(|| ymap([("id", ystr(id.as_str()))]));
         let list: Vec<Yaml> = new.models.iter().map(entry).collect();
         edits.push(("models", (!list.is_empty()).then_some(Yaml::Array(list))));
