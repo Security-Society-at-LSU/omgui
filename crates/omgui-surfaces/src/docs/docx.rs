@@ -86,8 +86,11 @@ impl DocxDoc {
         let docx = std::panic::catch_unwind(|| docx_rs::read_docx(bytes))
             .map_err(|_| invalid(Format::Docx, "malformed document part"))?
             .map_err(|e| invalid(Format::Docx, e))?;
-        let (styles, numberings, no_underline) = (&docx.styles, &docx.numberings, docx_rs::Underline::new("none"));
-        let mut reader = Reader { styles, numberings, counters: HashMap::new(), no_underline };
+        let styles = docx.styles.styles.iter().rev().map(|style| {
+            let parent = style.based_on.as_ref().and_then(serialized_str);
+            (style.style_id.as_str(), (style, parent))
+        }).collect();
+        let mut reader = Reader { styles, numberings: &docx.numberings, counters: HashMap::new(), no_underline: docx_rs::Underline::new("none") };
         let outline = Outline { blocks: reader.blocks(&docx.document.children) };
         let (page, margins) = section_geometry(&docx.document.section_property);
         let pages = layout(&outline, page, margins, &Fonts::none(), DocTypography::default().body);
@@ -119,6 +122,7 @@ impl DocxDoc {
                     (Some(Block::Paragraph(p)), None) => {
                         let (mut caret, mut run_start) = (s(x), 0);
                         for run in &p.runs {
+                            if run_start > end { break; }
                             let (a, b) = (start.max(run_start), end.min(run_start + run.text.len()));
                             run_start += run.text.len();
                             if let Some(segment) = p.text.get(a..b) {
@@ -261,7 +265,7 @@ fn each_run<'d>(children: &'d [docx_rs::ParagraphChild], f: &mut dyn FnMut(&'d d
 }
 
 struct Reader<'a> {
-    styles: &'a docx_rs::Styles,
+    styles: HashMap<&'a str, (&'a docx_rs::Style, Option<String>)>,
     numberings: &'a docx_rs::Numberings,
     counters: HashMap<usize, [Option<u32>; LIST_LEVELS]>,
     no_underline: docx_rs::Underline,
@@ -301,7 +305,7 @@ impl<'a> Reader<'a> {
         Paragraph {
             style: style.map(str::to_owned),
             heading_level: style.and_then(|id| {
-                let name = self.styles.find_style_by_id(id).and_then(|style| serialized_str(&style.name));
+                let name = self.styles.get(id).and_then(|(style, _)| serialized_str(&style.name));
                 name.and_then(|name| heading_level_of(&name)).or_else(|| heading_level_of(id))
             }),
             list: numbering.and_then(|np| self.list_item(np)),
@@ -335,25 +339,27 @@ impl<'a> Reader<'a> {
             return None;
         }
         let rp = &r.run_property;
-        let inherited =
-            self.style_chain(rp.style.as_ref().map(|s| s.val.as_str())).chain(self.style_chain(paragraph_style));
-        let flag = |get: &dyn Fn(&docx_rs::RunProperty) -> Option<bool>| {
-            get(rp).or_else(|| inherited.clone().find_map(|s| get(&s.run_property))).unwrap_or(false)
-        };
+        let inherited = self.style_chain(rp.style.as_ref().map(|s| s.val.as_str())).chain(self.style_chain(paragraph_style));
+        let (mut bold, mut italic, mut underline) = (rp.bold.as_ref(), rp.italic.as_ref(), rp.underline.as_ref());
+        for style in inherited {
+            if bold.is_some() && italic.is_some() && underline.is_some() { break; }
+            let property = &style.run_property;
+            bold = bold.or(property.bold.as_ref());
+            italic = italic.or(property.italic.as_ref());
+            underline = underline.or(property.underline.as_ref());
+        }
         Some(Run {
             text,
-            bold: flag(&|p| p.bold.as_ref().map(|b| *b == docx_rs::Bold::new())),
-            italic: flag(&|p| p.italic.as_ref().map(|i| *i == docx_rs::Italic::new())),
-            underline: flag(&|p| p.underline.as_ref().map(|u| *u != self.no_underline)),
+            bold: bold == Some(&docx_rs::Bold::new()),
+            italic: italic == Some(&docx_rs::Italic::new()),
+            underline: underline.is_some_and(|u| *u != self.no_underline),
         })
     }
 
-    fn style_chain(&self, id: Option<&str>) -> impl Iterator<Item = &'a docx_rs::Style> + Clone + use<'a> {
-        let styles = self.styles;
-        let first = id.and_then(|id| styles.find_style_by_id(id));
-        std::iter::successors(first, move |style| {
-            styles.find_style_by_id(&serialized_str(style.based_on.as_ref()?)?)
-        }).take(MAX_STYLE_DEPTH)
+    fn style_chain(&self, id: Option<&str>) -> impl Iterator<Item = &'a docx_rs::Style> + '_ {
+        let first = id.and_then(|id| self.styles.get(id));
+        std::iter::successors(first, move |(_, parent)| self.styles.get(parent.as_deref()?))
+            .take(MAX_STYLE_DEPTH).map(|(style, _)| *style)
     }
 
     fn list_item(&mut self, np: &docx_rs::NumberingProperty) -> Option<ListItem> {

@@ -75,9 +75,9 @@ impl Surfaces {
         let uri = Some(opened.info.uri.to_string());
         let fonts = self.hub.config().fonts.clone();
         let page = if opened.info.mode == SurfaceMode::Document {
-            let paper = self.paper(opened, None).await?;
+            let (_, pages) = self.paper(opened, None).await?;
             render(move || {
-                preview_page(paper.pages.as_ref(), &fonts, EDGE).operation("Preview the page")
+                preview_page(pages.as_ref(), &fonts, EDGE).operation("Preview the page")
             }).await?
         } else {
             let viewer = self.viewers.locked().get(&opened.info.uri).cloned();

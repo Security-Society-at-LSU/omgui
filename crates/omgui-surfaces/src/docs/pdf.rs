@@ -22,7 +22,11 @@ pub struct PdfDoc {
 
 impl PdfDoc {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Pdf::new(bytes.to_vec()).map(|pdf| Self { pdf }).map_err(|e| match e {
+        Self::from_data(bytes.to_vec())
+    }
+
+    pub(super) fn from_data(data: impl Into<hayro::hayro_syntax::PdfData>) -> Result<Self> {
+        Pdf::new(data).map(|pdf| Self { pdf }).map_err(|e| match e {
             LoadPdfError::Decryption(e) => invalid(Format::Pdf, format!("cannot decrypt the document ({e:?})")),
             LoadPdfError::Invalid => invalid(Format::Pdf, "not a readable PDF document"),
         })
@@ -50,6 +54,7 @@ impl Paged for PdfDoc {
                 page_at(self.pdf.pages(), *i).and_then(|page| json(&extract_text(page, &InterpreterCache::new())))
             }
             DataQuery::Text { page: None } => json(&self.text()),
+            DataQuery::Source { part, page } => super::source::Source::Pdf(&self.pdf).answer(part.as_deref(), *page),
             _ => return None,
         })
     }

@@ -269,6 +269,9 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert!(error.reason.contains("no live picture"));
         let doc = response(surfaces_document(dir.into(), owner.clone(), uri.into()).await);
         assert_eq!(doc, json!({"version":0, "format":"png", "pages":[{"width":3.0, "height":2.0, "links":[]}]}));
+        let local = surfaces.hub.document(&opened.info.uri).unwrap();
+        let (_, initial) = surfaces.paper(&opened, Some(0)).await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &local.pages().1));
         assert_eq!(surfaces_link_url(dir.into(), owner.clone(), uri.into(), 0, 0, 0).await.unwrap(), None);
         let missing = surfaces_page(dir.into(), owner.clone(), uri.into(), 0, 1, 1.0).await;
         assert!(matches!(missing, Err(error) if error.status == napi::Status::InvalidArg));
@@ -282,6 +285,7 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         assert_eq!(failed["open"][0]["version"], 0);
         assert!(failed["open"][0]["problem"].as_str().unwrap().contains("Reloading"));
         assert_eq!(response(surfaces_document(dir.into(), owner.clone(), uri.into()).await), doc);
+        assert!(Arc::ptr_eq(&initial, &local.pages().1));
 
         std::fs::write(&image, RgbaImage::filled(5, 2, [200, 0, 0, 255]).to_png().unwrap()).unwrap();
         surfaces.check_files().await;
@@ -293,6 +297,8 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
         let doc = response(surfaces_document(dir.into(), owner.clone(), uri.into()).await);
         assert_eq!(doc["version"], 1);
         assert_eq!(doc["pages"][0]["width"], 5.0);
+        assert_eq!(initial.page_size(0).unwrap().width, 3.0);
+        assert!(!Arc::ptr_eq(&initial, &local.pages().1));
         let page = surfaces_page(dir.into(), owner.clone(), uri.into(), 1, 0, 2.0).await.unwrap();
         let pixels = image::load_from_memory(&page).unwrap().into_rgba8();
         assert_eq!(pixels.dimensions(), (10, 4));
@@ -300,6 +306,6 @@ async fn documents_are_scoped_to_their_session_and_reload_from_disk() {
 
         surfaces_close(dir.into(), owner.clone(), uri.into()).await.unwrap();
         assert_eq!(tile_snapshot(dir, owner).await["open"], json!([]));
-        assert!(surfaces.files.locked().is_empty() && surfaces.papers.locked().is_empty());
+        assert!(surfaces.files.locked().is_empty() && surfaces.remote_pages.locked().is_empty());
     }).await;
 }

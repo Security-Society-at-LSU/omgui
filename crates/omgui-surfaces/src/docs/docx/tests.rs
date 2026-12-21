@@ -44,7 +44,8 @@ static DOCUMENT: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
         .page_size(8000, 10000)
         .page_margin(PageMargin::new().top(1440).left(1440).right(1440).bottom(1440))
         .add_style(Style::new("Heading1", StyleType::Paragraph).name("heading 1"))
-        .add_style(Style::new("Custom", StyleType::Paragraph).name("heading 2"))
+        .add_style(Style::new("Base", StyleType::Paragraph).bold().underline("single"))
+        .add_style(Style::new("Custom", StyleType::Paragraph).name("heading 2").based_on("Base").italic())
         .add_abstract_numbering(
             AbstractNumbering::new(5).add_level(level(0, "decimal", "%1.")).add_level(level(1, "lowerLetter", "%1.%2)")),
         )
@@ -93,6 +94,8 @@ fn a_document_round_trips_to_outline_text_pages_and_pixels() {
         doc.outline.blocks.iter().filter_map(|b| if let Block::Paragraph(p) = b { Some(p) } else { None }).collect();
     let headings: Vec<_> = paragraphs.iter().filter_map(|p| Some((p.heading_level?, p.text.as_str()))).collect();
     assert_eq!(headings, [(1, "Intro"), (2, "Details"), (3, "Deep")]);
+    let inherited = &paragraphs[5].runs[0];
+    assert!(inherited.bold && inherited.italic && inherited.underline);
     let runs: Vec<_> = paragraphs[1].runs.iter().map(|r| (r.text.as_str(), r.bold, r.italic, r.underline)).collect();
     assert_eq!(runs, [("plain ", false, false, false), ("strong", true, false, false), (" em\tx", false, true, true)]);
     let markers: Vec<_> = paragraphs[2..5].iter().map(|p| p.list.as_ref().map(|l| (l.level, l.marker.as_str()))).collect();

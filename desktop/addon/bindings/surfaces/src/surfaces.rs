@@ -59,11 +59,6 @@ struct File {
     problem: Option<String>,
 }
 
-struct Paper {
-    version: u32,
-    pages: Box<dyn Paged>,
-}
-
 struct Surfaces {
     hub: Arc<SurfaceHub>,
     data_dir: PathBuf,
@@ -71,7 +66,7 @@ struct Surfaces {
     revision: watch::Sender<u64>,
     viewers: Mutex<HashMap<SurfaceUri, Arc<Viewer>>>,
     files: Mutex<HashMap<SurfaceUri, File>>,
-    papers: Mutex<HashMap<SurfaceUri, Arc<Paper>>>,
+    remote_pages: Mutex<HashMap<SurfaceUri, Arc<dyn Paged>>>,
     #[cfg(not(test))]
     snapshots: Mutex<HashMap<SurfaceUri, preview::SnapshotFile>>,
     #[cfg(not(test))]
@@ -325,7 +320,7 @@ impl Surfaces {
             revision: watch::channel(0).0,
             viewers: Mutex::default(),
             files: Mutex::default(),
-            papers: Mutex::default(),
+            remote_pages: Mutex::default(),
             #[cfg(not(test))]
             snapshots: Mutex::default(),
             #[cfg(not(test))]
@@ -372,7 +367,7 @@ impl Surfaces {
         let is_open = |uri: &SurfaceUri| open.iter().any(|opened| &opened.info.uri == uri);
         self.viewers.locked().retain(|uri, _| is_open(uri));
         self.files.locked().retain(|uri, _| is_open(uri));
-        self.papers.locked().retain(|uri, _| is_open(uri));
+        self.remote_pages.locked().retain(|uri, _| is_open(uri));
         #[cfg(not(test))]
         self.snapshots.locked().retain(|uri, _| is_open(uri));
     }
@@ -455,7 +450,6 @@ impl Surfaces {
                     Err(error) => file.problem = Some(format!("Reloading the changed file failed: {error}")),
                 }
             }
-            self.papers.locked().remove(&uri);
             self.bump();
         }
     }
@@ -479,22 +473,27 @@ impl Surfaces {
         Ok(viewer)
     }
 
-    async fn paper(&self, opened: &Opened, expected: Option<u32>) -> Result<Arc<Paper>> {
+    async fn paper(&self, opened: &Opened, expected: Option<u32>) -> Result<(u32, Arc<dyn Paged>)> {
         let uri = &opened.info.uri;
-        let version = self.files.locked().get(uri).map_or(0, |file| file.version);
+        let (version, pages) = match opened.origin {
+            Origin::Document => {
+                let (version, pages) = self.hub.document(uri).operation("Read the document")?.pages();
+                (version, Some(pages))
+            }
+            _ => (0, self.remote_pages.locked().get(uri).cloned()),
+        };
         if expected.is_some_and(|v| v != version) {
             return Err(Error::from_reason("The document changed on disk; it is reloading"));
         }
-        if let Some(paper) = self.papers.locked().get(uri).filter(|paper| paper.version == version) {
-            return Ok(Arc::clone(paper));
+        if let Some(pages) = pages {
+            return Ok((version, pages));
         }
         let document = opened.surface.document().await.operation("Read the document")?;
         let format = Format::from_mime(&document.mime)
             .ok_or_else(|| Error::from_reason(format!("{uri} is a {} document, which has no pages", document.mime)))?;
-        let pages = blocking(move || open_pages(format, &document.data).operation("Open the document")).await?;
-        let paper = Arc::new(Paper { version, pages });
-        self.papers.locked().insert(uri.clone(), Arc::clone(&paper));
-        Ok(paper)
+        let pages: Arc<dyn Paged> = blocking(move || open_pages(format, &document.data).operation("Open the document")).await?.into();
+        self.remote_pages.locked().insert(uri.clone(), pages.clone());
+        Ok((version, pages))
     }
 }
 
@@ -956,12 +955,12 @@ pub(crate) async fn surfaces_input(data_dir: String, session: Option<String>, ur
 pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>, uri: String) -> Result<String> {
     let uri = session_uri(session.as_deref(), &uri)?;
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
-    let paper = surfaces.paper(&opened, None).await?;
+    let (version, document) = surfaces.paper(&opened, None).await?;
     let format = Format::from_mime(opened.surface.info().mime.as_deref().unwrap_or_default());
     blocking(move || {
-        let pages = (0..paper.pages.page_count()).map(|index| {
-            let size = paper.pages.page_size(index).operation("Read the page size")?;
-            let links = paper.pages.links(index).into_iter().take(MAX_LINKS).map(|link| {
+        let pages = (0..document.page_count()).map(|index| {
+            let size = document.page_size(index).operation("Read the page size")?;
+            let links = document.links(index).into_iter().take(MAX_LINKS).map(|link| {
                 let (page, url) = match link.target {
                     LinkTarget::Page(page) => (Some(page), None),
                     LinkTarget::Url(url) if plain_text(&url) && url.len() <= MAX_URL => (None, Some(url)),
@@ -972,7 +971,7 @@ pub(crate) async fn surfaces_document(data_dir: String, session: Option<String>,
             Ok(PageView { width: size.width, height: size.height, links })
         }).collect::<Result<_>>()?;
         let format = format.ok_or_else(|| Error::from_reason("The document has no known format"))?;
-        serde_json::to_string(&DocumentView { version: paper.version, format, pages })
+        serde_json::to_string(&DocumentView { version, format, pages })
             .operation("Serialize document")
     }).await
 }
@@ -989,15 +988,15 @@ pub(crate) async fn surfaces_page(
     let uri = session_uri(session.as_deref(), &uri)?;
     omgui_napi::invalid_if(page >= MAX_PAGES, "Invalid page")?;
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
-    let paper = surfaces.paper(&opened, Some(version)).await?;
+    let (_, document) = surfaces.paper(&opened, Some(version)).await?;
     let fonts = surfaces.hub.config().fonts.clone();
     drop(surfaces);
     let png = blocking(move || {
         let index = page as usize;
-        omgui_napi::invalid_if(index >= paper.pages.page_count(), "Invalid page")?;
-        let size = paper.pages.page_size(index).operation("Read the page size")?;
+        omgui_napi::invalid_if(index >= document.page_count(), "Invalid page")?;
+        let size = document.page_size(index).operation("Read the page size")?;
         let scale = page_scale(size.width, size.height, scale)?;
-        let picture = paper.pages.render_page(index, scale, &fonts).operation("Render the page")?;
+        let picture = document.render_page(index, scale, &fonts).operation("Render the page")?;
         picture.to_png().operation("Encode the page")
     }).await?;
     Ok(png.into())
@@ -1014,11 +1013,11 @@ pub(crate) async fn surfaces_link_url(
 ) -> Result<Option<String>> {
     let uri = session_uri(session.as_deref(), &uri)?;
     let (surfaces, opened) = resolve(data_dir, session, &uri, SurfaceMode::Document).await?;
-    let paper = surfaces.paper(&opened, Some(version)).await?;
+    let (_, document) = surfaces.paper(&opened, Some(version)).await?;
     blocking(move || {
         let index = page as usize;
-        omgui_napi::invalid_if(index >= paper.pages.page_count(), "Invalid page")?;
-        Ok(paper.pages.links(index).into_iter().nth(link as usize).and_then(|link| match link.target {
+        omgui_napi::invalid_if(index >= document.page_count(), "Invalid page")?;
+        Ok(document.links(index).into_iter().nth(link as usize).and_then(|link| match link.target {
             LinkTarget::Url(url) => Some(url),
             LinkTarget::Page(_) => None,
         }))

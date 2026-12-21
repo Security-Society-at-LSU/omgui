@@ -59,13 +59,15 @@ struct Inner {
     name: String,
     path: Option<PathBuf>,
     fonts: Fonts,
-    loaded: Mutex<Arc<Loaded>>,
+    loaded: Mutex<Loaded>,
 }
 
+#[derive(Clone)]
 struct Loaded {
+    version: u32,
     format: Format,
     bytes: Bytes,
-    parsed: Box<dyn Paged>,
+    parsed: Arc<dyn Paged>,
 }
 
 fn load(path: &Path) -> Result<Loaded> {
@@ -76,7 +78,13 @@ fn load(path: &Path) -> Result<Loaded> {
 fn parse(name: &Path, bytes: Vec<u8>) -> Result<Loaded> {
     let format = Format::detect(name, &bytes)
         .ok_or_else(|| omgui_util_api::error::err(Errc::Unsupported, format!("unsupported file type `{}`", name.display())))?;
-    Ok(Loaded { parsed: open_pages(format, &bytes)?, format, bytes: Bytes::from(bytes) })
+    let bytes = Bytes::from(bytes);
+    let parsed: Arc<dyn Paged> = if format == Format::Pdf {
+        Arc::new(super::pdf::PdfDoc::from_data(Arc::new(bytes.clone()))?)
+    } else {
+        open_pages(format, &bytes)?.into()
+    };
+    Ok(Loaded { version: 0, parsed, format, bytes })
 }
 
 #[derive(Clone)]
@@ -90,32 +98,41 @@ impl DocSurface {
 
     pub async fn reload(&self) -> Result<()> {
         let Some(path) = self.0.path.clone() else { return Ok(()) };
-        let loaded = tokio::task::spawn_blocking(move || load(&path)).await.map_err(omgui_task::join_error)??;
-        *self.0.loaded.locked() = Arc::new(loaded);
+        let mut loaded = tokio::task::spawn_blocking(move || load(&path)).await.map_err(omgui_task::join_error)??;
+        let mut current = self.0.loaded.locked();
+        loaded.version = current.version.wrapping_add(1);
+        *current = loaded;
         Ok(())
     }
 
-    fn loaded(&self) -> Arc<Loaded> {
+    pub fn pages(&self) -> (u32, Arc<dyn Paged>) {
+        let loaded = self.0.loaded.locked();
+        (loaded.version, loaded.parsed.clone())
+    }
+
+    fn loaded(&self) -> Loaded {
         self.0.loaded.locked().clone()
     }
 
     fn answer(&self, query: DataQuery) -> Result<Value> {
         let Inner { uri, name, path, .. } = &*self.0;
-        let loaded = self.loaded();
-        let Loaded { format, parsed, bytes } = &*loaded;
+        let Loaded { format, parsed, bytes, .. } = self.loaded();
+        if let Some(answer) = parsed.query(&query) {
+            return answer;
+        }
         let what = match query {
             DataQuery::Info => {
                 let pages = (0..parsed.page_count()).map(|i| parsed.page_size(i)).collect::<Result<_>>()?;
-                return json(&DocInfo { uri, name, path: path.as_deref(), format: *format, mime: format.mime(), pages });
+                return json(&DocInfo { uri, name, path: path.as_deref(), format, mime: format.mime(), pages });
             }
-            DataQuery::Source { part, page } => return source_answer(*format, bytes, part, page),
+            DataQuery::Source { part, page } => return source::read(format, &bytes, |s| s.answer(part.as_deref(), page)),
             DataQuery::Text { .. } => "page text",
             DataQuery::Sheets => "sheets",
             DataQuery::Cells { .. } => "cells",
             DataQuery::Outline => "outline",
             DataQuery::Slides => "slides",
         };
-        parsed.query(&query).unwrap_or_else(|| Err(request(format!("{format} files have no {what}"))))
+        Err(request(format!("{format} files have no {what}")))
     }
 
     fn mode_error(&self) -> Error {
@@ -123,28 +140,10 @@ impl DocSurface {
     }
 }
 
-fn source_answer(format: Format, bytes: &[u8], part: Option<String>, page: Option<usize>) -> Result<Value> {
-    if !source::has_source(format) {
-        return Err(request(format!("{format} files have no source")));
-    }
-    let (part, page) = match (part, page) {
-        (Some(part), _) => (part, None),
-        (None, Some(page)) => source::location(format, bytes, page)
-            .map(|(part, index)| (part, Some(index)))
-            .ok_or_else(|| request(format!("page {page} is out of range or has no source part")))?,
-        (None, None) => return json(&source::listed(format, bytes)?),
-    };
-    let text = source::part_text(format, bytes, &part)?;
-    let language = if format == Format::Pdf { "pdf" } else { "xml" };
-    let page = page.or_else(|| if format == Format::Pdf { source::pdf_index(&part) } else { source::page_for_part(format, bytes, &part) });
-    Ok(serde_json::json!({ "part": part, "language": language, "page": page, "text": text }))
-}
-
 #[async_trait]
 impl Surface for DocSurface {
     fn info(&self) -> SurfaceInfo {
-        let loaded = self.loaded();
-        let Loaded { format, parsed, .. } = &*loaded;
+        let Loaded { format, parsed, .. } = self.loaded();
         let (width, height) = parsed.page_size(0).map(|s| s.pixels(1.0)).unwrap_or((1, 1));
         let mime = Some(format.mime().to_owned());
         SurfaceInfo { uri: self.0.uri.clone(), name: self.0.name.clone(), width, height, mode: SurfaceMode::Document, mime }
@@ -164,13 +163,13 @@ impl Surface for DocSurface {
 
     async fn document(&self) -> Result<Document> {
         let loaded = self.loaded();
-        Ok(Document { name: self.0.name.clone(), mime: loaded.format.mime().to_owned(), data: loaded.bytes.clone() })
+        Ok(Document { name: self.0.name.clone(), mime: loaded.format.mime().to_owned(), data: loaded.bytes })
     }
 
     async fn screenshot(&self) -> Result<Bytes> {
         let (this, loaded) = (self.clone(), self.loaded());
         if loaded.format == Format::Png {
-            return Ok(loaded.bytes.clone());
+            return Ok(loaded.bytes);
         }
         let scale = if loaded.format.is_image() { 1.0 } else { SCREENSHOT_SCALE };
         let png = tokio::task::spawn_blocking(move || loaded.parsed.render_page(0, scale, &this.0.fonts)?.to_png()).await.map_err(omgui_task::join_error)??;
@@ -208,7 +207,7 @@ impl DocsServer {
     fn register(&self, name: String, path: Option<PathBuf>, loaded: Loaded) -> Result<DocSurface> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let uri = SurfaceUri::new(SERVER_NAME, &id.to_string())?;
-        let inner = Inner { uri: uri.clone(), name, path, fonts: self.fonts.clone(), loaded: Mutex::new(Arc::new(loaded)) };
+        let inner = Inner { uri: uri.clone(), name, path, fonts: self.fonts.clone(), loaded: Mutex::new(loaded) };
         let surface = DocSurface(Arc::new(inner));
         self.surfaces.locked().insert(uri, surface.clone());
         Ok(surface)
