@@ -1,5 +1,5 @@
 use super::*;
-use omgui_fs::testing::{fixture_dir, fixture_file, fixture_tree};
+use omgui_fs::testing::{fixture_dir, fixture_file};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -201,7 +201,7 @@ fn exact_selection_refuses_tags_ranges_and_ambiguous_package_sources() {
 #[test]
 fn expanded_file_url_does_not_create_an_unmanageable_reference() {
     let f = Fixture::new();
-    let path = fixture_tree((0..4).fold(f.root.clone(), |directory, _| directory.join("é".repeat(60))));
+    let path = omgui_fs::testing::fixture_tree((0..4).fold(f.root.clone(), |directory, _| directory.join("é".repeat(60))));
     let source = fixture_file(path.join("plugin.js"), "export default async () => ({})\n");
     let paths = f.paths(&f.project);
     let install = action(ActionKind::Install, "project", source.to_str().unwrap());

@@ -12,7 +12,7 @@ use omgui_harness_api::{Capabilities, LaunchReviewFile};
 use omgui_harness_runtime::{Adapter, SessionConfig};
 use omgui_core_api::{Draft, ElementKind, PatchSink, Value, attr};
 use omgui_core_api::DecisionKind;
-use omgui_fs::testing::{fixture_file, fixture_tree};
+use omgui_fs::testing::fixture_tree;
 use omgui_harness::testing::{FakeProcess, ScriptedAdapter, allow_once, vote, waiting_decision};
 use omgui_mcp::{Manager, Options, allow_all, to_output};
 use omgui_util_api::error::Errc;
@@ -274,7 +274,7 @@ async fn unknown_delegation_target_is_probed_again_on_the_next_request() {
     let fake = FakeProcess::named(dir.path(), "omp", "exit 88\n").unwrap();
     std::fs::write(dir.path().join("version"), "19.4.1\n").unwrap();
     std::fs::write(dir.path().join("help"), "  --no-tools    load no MCP, extensions or custom tools\n").unwrap();
-    let failure = fixture_file(dir.path().join("help-stderr"), "help temporarily unavailable\n");
+    let failure = omgui_fs::testing::fixture_file(dir.path().join("help-stderr"), "help temporarily unavailable\n");
     let executable = fake.executable().to_owned();
     let config = OmpAdapterConfig { executable, ..OmpAdapterConfig::new("test-node", dir.path().join("state")) };
     app.register_adapter(Arc::new(OmpAdapter::new(config)), OMP_APPROVAL_MODES);
