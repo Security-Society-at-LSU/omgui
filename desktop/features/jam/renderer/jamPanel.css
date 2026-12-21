@@ -1,9 +1,25 @@
 .jam-workspace {
-  flex: 1; min-inline-size: 0; min-block-size: 0; container: jam-workspace / size; overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; overflow-wrap: anywhere; align-items: stretch;
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 0;
+  container: jam-workspace / size;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  align-items: stretch;
   background: var(--color-background-surface);
 }
-.jam-incidents { flex: none; max-block-size: max(9rem, 40%); overflow: auto; overflow-wrap: anywhere; }
-.jam-toolbar, .jam-run-banner, .jam-notice { flex: none; padding: var(--spacing-2) var(--spacing-3); }
+.jam-incidents {
+  flex: none;
+  max-block-size: max(9rem, 40%);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.jam-toolbar, .jam-run-banner, .jam-notice {
+  flex: none;
+  padding: var(--spacing-2) var(--spacing-3);
+}
 .jam-toolbar { background: var(--color-background-card); }
 .jam-actions { margin-inline-start: auto; max-inline-size: 100%; }
 .jam-actions > * { max-inline-size: 100%; }

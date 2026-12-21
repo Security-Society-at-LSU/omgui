@@ -10,39 +10,64 @@ export function activeSurface(open: readonly SurfaceEntry[], choice: string | nu
   return open.find(entry => entry.uri === choice) ?? open[0] ?? null;
 }
 
-export function tabLabel(name: string): string { const chars = [...name]; return chars.length > TAB_LABEL_CHARS ? `${chars.slice(0, TAB_LABEL_CHARS - 1).join('').trimEnd()}…` : name; }
+export function tabLabel(name: string): string {
+  const chars = [...name];
+  return chars.length > TAB_LABEL_CHARS ? `${chars.slice(0, TAB_LABEL_CHARS - 1).join('').trimEnd()}…` : name;
+}
 
 export function kindLabel(server: string, mode: SurfaceMode): string {
-  if (server === 'browser') return 'Browser'; if (server === 'docs' || mode === 'document') return 'Document'; if (server === 'vm') return 'VM or desktop (VNC)';
+  if (server === 'browser') return 'Browser';
+  if (server === 'docs' || mode === 'document') return 'Document';
+  if (server === 'vm') return 'VM or desktop (VNC)';
   return server;
 }
 
 export function browserNote(snapshot: SurfacesSnapshot): {text: string; warning: boolean} {
   const {browser} = snapshot;
-  if (!browser) { return {text: 'No Chrome or Chromium installed. Install one, or run `npx playwright install chromium`.', warning: true}; }
-  const kind = snapshot.capture === 'virtualDisplay' ? 'Headed' : 'Headless'; const sandbox = browser.sandbox ? '' : ', without Chrome’s sandbox (this kernel restricts user namespaces)';
+  if (!browser) {
+    return {text: 'No Chrome or Chromium installed. Install one, or run `npx playwright install chromium`.', warning: true};
+  }
+  const kind = snapshot.capture === 'virtualDisplay' ? 'Headed' : 'Headless';
+  const sandbox = browser.sandbox ? '' : ', without Chrome’s sandbox (this kernel restricts user namespaces)';
   return {text: `${kind} ${browser.label}${sandbox}`, warning: false};
 }
 
 export function captureNote(snapshot: SurfacesSnapshot): {text: string; warning: boolean} | null {
-  if (snapshot.virtualDisplayUnavailable !== null) { return {text: `Virtual display unavailable: ${snapshot.virtualDisplayUnavailable}`, warning: true}; }
-  if (snapshot.capturePending) { return {text: 'The open browser tabs keep the current capture; new tabs use this one once they close.', warning: false}; }
-  if (snapshot.capture === 'virtualDisplay') { return {text: 'Each tab runs headed Chrome on its own Xvfb display, captured raw.', warning: false}; }
+  if (snapshot.virtualDisplayUnavailable !== null) {
+    return {text: `Virtual display unavailable: ${snapshot.virtualDisplayUnavailable}`, warning: true};
+  }
+  if (snapshot.capturePending) {
+    return {text: 'The open browser tabs keep the current capture; new tabs use this one once they close.', warning: false};
+  }
+  if (snapshot.capture === 'virtualDisplay') {
+    return {text: 'Each tab runs headed Chrome on its own Xvfb display, captured raw.', warning: false};
+  }
   return null;
 }
 
-interface Size { width: number; height: number; }
+interface Size {
+  width: number;
+  height: number;
+}
 
-interface Placement { scale: number; x: number; y: number; }
+interface Placement {
+  scale: number;
+  x: number;
+  y: number;
+}
 
 export function placement(box: Size, size: Size): Placement | null {
   if (box.width <= 0 || box.height <= 0 || size.width <= 0 || size.height <= 0) return null;
-  const scale = Math.min(box.width / size.width, box.height / size.height); return {scale, x: (box.width - size.width * scale) / 2, y: (box.height - size.height * scale) / 2};
+  const scale = Math.min(box.width / size.width, box.height / size.height);
+  return {scale, x: (box.width - size.width * scale) / 2, y: (box.height - size.height * scale) / 2};
 }
 
-export function toSurface(point: {x: number; y: number}, place: Placement, size: Size, clamp: boolean): {x: number; y: number} | null {
-  const x = (point.x - place.x) / place.scale; const y = (point.y - place.y) / place.scale;
-  if (x >= 0 && y >= 0 && x < size.width && y < size.height) return {x, y}; if (!clamp) return null;
+export function toSurface(point: {x: number; y: number}, place: Placement, size: Size, clamp: boolean):
+  {x: number; y: number} | null {
+  const x = (point.x - place.x) / place.scale;
+  const y = (point.y - place.y) / place.scale;
+  if (x >= 0 && y >= 0 && x < size.width && y < size.height) return {x, y};
+  if (!clamp) return null;
   return {x: Math.min(Math.max(x, 0), size.width - 1), y: Math.min(Math.max(y, 0), size.height - 1)};
 }
 
@@ -50,9 +75,12 @@ export function modifiers(event: {shiftKey: boolean; ctrlKey: boolean; altKey: b
   return {shift: event.shiftKey, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey};
 }
 
-export function mouseButton(button: number): SurfaceButton | null { return (['left', 'middle', 'right', 'back', 'forward'] as const)[button] ?? null; }
+export function mouseButton(button: number): SurfaceButton | null {
+  return (['left', 'middle', 'right', 'back', 'forward'] as const)[button] ?? null;
+}
 
-export function wheelDelta(event: {deltaX: number; deltaY: number; deltaMode: number}, scale: number, pageHeight: number): {dx: number; dy: number} {
+export function wheelDelta(event: {deltaX: number; deltaY: number; deltaMode: number}, scale: number, pageHeight: number):
+  {dx: number; dy: number} {
   const unit = event.deltaMode === 1 ? LINE_PX : event.deltaMode === 2 ? pageHeight : 1;
   const limit = (value: number) => Math.max(-100_000, Math.min(100_000, value * unit / scale));
   return {dx: limit(event.deltaX), dy: limit(event.deltaY)};
@@ -62,7 +90,9 @@ type KeyEvent = Pick<KeyboardEvent, 'key' | 'code' | 'shiftKey' | 'ctrlKey' | 'a
 
 type Press = Extract<SurfaceInput, {pressed: boolean}>;
 
-function heldId(input: Press): string { return input.kind === 'key' ? `key:${input.code}` : `button:${input.button}`; }
+function heldId(input: Press): string {
+  return input.kind === 'key' ? `key:${input.code}` : `button:${input.button}`;
+}
 
 export class InputQueue {
   private pending: SurfaceInput[] = [];
@@ -73,31 +103,46 @@ export class InputQueue {
   private sending = false;
   private closed = false;
 
-  constructor(private readonly send: (input: SurfaceInput) => Promise<void>, private readonly failed: (error: unknown) => void,) {}
+  constructor(
+    private readonly send: (input: SurfaceInput) => Promise<void>,
+    private readonly failed: (error: unknown) => void,
+  ) {}
 
-  get dragging(): boolean { for (const press of this.pressed.values()) if (press.kind === 'mouseButton') return true; return false; }
+  get dragging(): boolean {
+    for (const press of this.pressed.values()) if (press.kind === 'mouseButton') return true;
+    return false;
+  }
 
   key(event: KeyEvent, pressed: boolean): boolean {
     const {key, code} = event;
     if (!key || key === 'Unidentified' || key === 'Dead' || key === 'Process') return false;
     const mods = modifiers(event);
-    if (pressed && !mods.ctrl && !mods.alt && !mods.meta && [...key].length === 1 && !/\p{Cc}/u.test(key)) { return this.push({kind: 'text', text: key}); }
+    if (pressed && !mods.ctrl && !mods.alt && !mods.meta && [...key].length === 1 && !/\p{Cc}/u.test(key)) {
+      return this.push({kind: 'text', text: key});
+    }
     return this.push({kind: 'key', key, code, pressed, modifiers: mods});
   }
 
   push(input: SurfaceInput): boolean {
     if (this.closed) return false;
-    if ('pressed' in input) { const id = heldId(input); if (input.pressed) this.pressed.set(id, input); else if (!this.pressed.delete(id)) return false; }
+    if ('pressed' in input) {
+      const id = heldId(input);
+      if (input.pressed) this.pressed.set(id, input);
+      else if (!this.pressed.delete(id)) return false;
+    }
     if ('x' in input) this.point = input;
     if ('modifiers' in input) this.modifiers = input.modifiers;
     const last = this.pending.at(-1);
     if (input.kind === 'mouseMove' && last?.kind === 'mouseMove') this.pending[this.pending.length - 1] = input;
-    else if (input.kind === 'resize' && last?.kind === 'resize') this.pending[this.pending.length - 1] = input; else this.pending.push(input);
+    else if (input.kind === 'resize' && last?.kind === 'resize') this.pending[this.pending.length - 1] = input;
+    else this.pending.push(input);
     if (!this.sending) void this.drain();
     return true;
   }
 
-  get size(): number { return this.pending.length; }
+  get size(): number {
+    return this.pending.length;
+  }
 
   releaseHeld(kind?: Press['kind']): void {
     if (!this.pressed.size) return;
@@ -116,7 +161,8 @@ export class InputQueue {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.pending = this.pending.filter(input => 'pressed' in input && !input.pressed && this.started.delete(heldId(input)));
+    this.pending = this.pending.filter(input =>
+      'pressed' in input && !input.pressed && this.started.delete(heldId(input)));
     this.releaseHeld();
   }
 
@@ -124,8 +170,16 @@ export class InputQueue {
     this.sending = true;
     try {
       for (let input = this.pending.shift(); input; input = this.pending.shift()) {
-        if ('pressed' in input) { const id = heldId(input); if (input.pressed) this.started.add(id); else this.started.delete(id); }
-        try { await this.send(input); } catch (error) { this.failed(error); }
+        if ('pressed' in input) {
+          const id = heldId(input);
+          if (input.pressed) this.started.add(id);
+          else this.started.delete(id);
+        }
+        try {
+          await this.send(input);
+        } catch (error) {
+          this.failed(error);
+        }
       }
     } finally {
       this.sending = false;
@@ -133,21 +187,38 @@ export class InputQueue {
   }
 }
 
-export async function followSurfaces(read: (revision: string | null) => Promise<SurfacesSnapshot | null>, show: (snapshot: SurfacesSnapshot) => void, clear: () => void, fail: (error: unknown) => void,
-  retry: () => Promise<void>, running: () => boolean,): Promise<void> {
+export async function followSurfaces(
+  read: (revision: string | null) => Promise<SurfacesSnapshot | null>,
+  show: (snapshot: SurfacesSnapshot) => void,
+  clear: () => void,
+  fail: (error: unknown) => void,
+  retry: () => Promise<void>,
+  running: () => boolean,
+): Promise<void> {
   let revision: string | null = null;
   while (running()) {
     try {
       const next = await read(revision);
       if (!running()) return;
-      if (next) { revision = next.revision; show(next); }
+      if (next) {
+        revision = next.revision;
+        show(next);
+      }
       clear();
-    } catch (error) { if (!running()) return; fail(error); revision = null; await retry(); }
+    } catch (error) {
+      if (!running()) return;
+      fail(error);
+      revision = null;
+      await retry();
+    }
   }
 }
 
-export function nextZoom(zoom: number, larger: boolean): number { return larger ? Math.min(zoom * ZOOM.step, ZOOM.max) : Math.max(zoom / ZOOM.step, ZOOM.min); }
+export function nextZoom(zoom: number, larger: boolean): number {
+  return larger ? Math.min(zoom * ZOOM.step, ZOOM.max) : Math.max(zoom / ZOOM.step, ZOOM.min);
+}
 
 export function linkAt(links: readonly SurfaceLink[], x: number, y: number): {link: SurfaceLink; index: number} | null {
-  const index = links.findIndex(link => x >= link.x && y >= link.y && x <= link.x + link.width && y <= link.y + link.height); return index < 0 ? null : {link: links[index]!, index};
+  const index = links.findIndex(link => x >= link.x && y >= link.y && x <= link.x + link.width && y <= link.y + link.height);
+  return index < 0 ? null : {link: links[index]!, index};
 }

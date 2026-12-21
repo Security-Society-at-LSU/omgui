@@ -2,13 +2,20 @@ import type {HistoryState, SessionSections, SessionGroups} from './api';
 import type {SessionRow} from '../../../app/shared/api';
 import {sessionTitle} from '../shared/api';
 
-export function showSession(row: SessionRow, pins: ReadonlySet<string> | null, showDelegated: boolean) { return showDelegated || !row.delegated || pins?.has(row.id) === true; }
+export function showSession(row: SessionRow, pins: ReadonlySet<string> | null, showDelegated: boolean) {
+  return showDelegated || !row.delegated || pins?.has(row.id) === true;
+}
 
 export function groupSessions(rows: SessionRow[], terms: string[], pins: ReadonlySet<string> | null, showDelegated = false): SessionGroups {
-  const projects = new Map<string, SessionRow[]>(); const pinned: SessionRow[] = []; const recent: SessionRow[] = [];
+  const projects = new Map<string, SessionRow[]>();
+  const pinned: SessionRow[] = [];
+  const recent: SessionRow[] = [];
   for (const row of rows) {
     const project = row.project?.trim();
-    if (terms.length) { const haystack = `${sessionTitle(row)} ${project ?? ''} ${row.harness ?? ''}`.toLocaleLowerCase(); if (!terms.every(term => haystack.includes(term))) continue; }
+    if (terms.length) {
+      const haystack = `${sessionTitle(row)} ${project ?? ''} ${row.harness ?? ''}`.toLocaleLowerCase();
+      if (!terms.every(term => haystack.includes(term))) continue;
+    }
     if (pins?.has(row.id)) pinned.push(row);
     else if (project) {
       let group = projects.get(project);
@@ -19,9 +26,20 @@ export function groupSessions(rows: SessionRow[], terms: string[], pins: Readonl
   return {pinned, projects, recent};
 }
 
-export function sessionSections({pinned, projects, recent}: SessionGroups, searching: boolean, expanded: ReadonlyMap<string, boolean>, selection: string | null,): SessionSections {
-  return { pinned, projects: Array.from(projects, ([project, rows]) => { const active = rows.some(row => row.id === selection);
-      return {project, rows, active, open: searching || (expanded.get(project) ?? active)}; }), recent, };
+export function sessionSections(
+  {pinned, projects, recent}: SessionGroups,
+  searching: boolean,
+  expanded: ReadonlyMap<string, boolean>,
+  selection: string | null,
+): SessionSections {
+  return {
+    pinned,
+    projects: Array.from(projects, ([project, rows]) => {
+      const active = rows.some(row => row.id === selection);
+      return {project, rows, active, open: searching || (expanded.get(project) ?? active)};
+    }),
+    recent,
+  };
 }
 
 const historyCoalesceMs = 250;
@@ -33,11 +51,22 @@ function sameRow(before: SessionRow, after: SessionRow, done: boolean | undefine
     && before.delegated === after.delegated && before.updated === after.updated;
 }
 
-export function createSessionHistoryLoader(listSessions: () => Promise<SessionRow[]>, publish: (state: HistoryState) => void,) {
-  let generation = 0; let rows: SessionRow[] | undefined; let selection: string | null = null; let failure: string | undefined; let task: Promise<void> | undefined; let pending = false;
+export function createSessionHistoryLoader(
+  listSessions: () => Promise<SessionRow[]>,
+  publish: (state: HistoryState) => void,
+) {
+  let generation = 0;
+  let rows: SessionRow[] | undefined;
+  let selection: string | null = null;
+  let failure: string | undefined;
+  let task: Promise<void> | undefined;
+  let pending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  function publishRows(current: SessionRow[]) { rows = current; publish(failure === undefined ? {status: 'ready', rows} : {status: 'error', detail: failure, rows}); }
+  function publishRows(current: SessionRow[]) {
+    rows = current;
+    publish(failure === undefined ? {status: 'ready', rows} : {status: 'error', detail: failure, rows});
+  }
 
   function markSeen(id: string | null) {
     selection = id;
@@ -45,17 +74,26 @@ export function createSessionHistoryLoader(listSessions: () => Promise<SessionRo
     publishRows(rows.map(row => row.id === id ? {...row, done: false} : row));
   }
 
-  function remove(id: string) { generation++; if (!rows?.some(row => row.id === id)) return; publishRows(rows.filter(row => row.id !== id)); }
+  function remove(id: string) {
+    generation++;
+    if (!rows?.some(row => row.id === id)) return;
+    publishRows(rows.filter(row => row.id !== id));
+  }
 
   function refresh({background = false} = {}) {
-    clearTimeout(timer); timer = undefined;
-    if (!background && !rows) { failure = undefined; publish({status: 'loading'}); }
+    clearTimeout(timer);
+    timer = undefined;
+    if (!background && !rows) {
+      failure = undefined;
+      publish({status: 'loading'});
+    }
     pending = true;
     return task ??= Promise.resolve().then(drain);
   }
 
   function invalidate() {
-    if (!task && !rows && failure === undefined) return void refresh({background: true}); if (timer !== undefined) return;
+    if (!task && !rows && failure === undefined) return void refresh({background: true});
+    if (timer !== undefined) return;
     timer = setTimeout(() => { void refresh({background: true}); }, historyCoalesceMs);
   }
 
@@ -71,29 +109,39 @@ export function createSessionHistoryLoader(listSessions: () => Promise<SessionRo
           for (const row of rows) previous.set(row.id, row);
           let merged: SessionRow[] | undefined;
           for (let index = 0; index < next.length; index++) {
-            const row = next[index]; const before = previous.get(row.id);
-            const completed = row.id !== selection && row.bound && !row.working && before && (before.done || before.working || row.updated > before.updated);
+            const row = next[index];
+            const before = previous.get(row.id);
+            const completed = row.id !== selection && row.bound && !row.working && before
+              && (before.done || before.working || row.updated > before.updated);
             const done = completed ? true : row.done;
-            const retained = before && sameRow(before, row, done) ? before : done === row.done ? row : {...row, done};
+            const retained = before && sameRow(before, row, done) ? before
+              : done === row.done ? row : {...row, done};
             if (!merged && rows[index] !== retained) merged = rows.slice(0, index);
             merged?.push(retained);
           }
           if (!merged && rows.length === next.length && failure === undefined) continue;
           next = merged ?? (rows.length === next.length ? rows : rows.slice(0, next.length));
         }
-        failure = undefined; publishRows(next);
+        failure = undefined;
+        publishRows(next);
       } catch (error) {
         if (request !== generation) continue;
         const detail = error instanceof Error ? error.message : '';
         if (detail === failure) continue;
         failure = detail;
-        if (rows) publishRows(rows); else publish({status: 'error', detail});
+        if (rows) publishRows(rows);
+        else publish({status: 'error', detail});
       }
     }
     task = undefined;
   }
 
-  function cancel() { clearTimeout(timer); timer = undefined; pending = false; generation++; }
+  function cancel() {
+    clearTimeout(timer);
+    timer = undefined;
+    pending = false;
+    generation++;
+  }
 
   return {refresh, invalidate, cancel, markSeen, remove};
 }

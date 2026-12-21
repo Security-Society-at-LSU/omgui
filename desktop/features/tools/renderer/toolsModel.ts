@@ -1,5 +1,7 @@
 import {hostPathError} from '../shared/tools';
-import type { Availability, Capability, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow, ProviderStatus, RemoteHostRow, SandboxRun, ServerRow, ToolGroup, ToolRow,
+import type {
+  Availability, Capability, PeerRow, PluginAction, PluginActionKind, PluginDetails, PluginHarness, PluginRow,
+  ProviderStatus, RemoteHostRow, SandboxRun, ServerRow, ToolGroup, ToolRow,
 } from '../shared/api';
 
 export type ToolsSection = 'builtin' | 'plugins' | 'servers' | 'hosts' | 'peers';
@@ -7,7 +9,10 @@ export type Tone = 'ok' | 'muted' | 'warn' | 'danger';
 
 export interface ToolHarness {id: string; label?: string; unavailableReason?: string | null}
 
-export function toolHarness(harnesses: readonly ToolHarness[], active: string | null, override = '') { const target = override || active; return harnesses.find(row => row.id === target); }
+export function toolHarness(harnesses: readonly ToolHarness[], active: string | null, override = '') {
+  const target = override || active;
+  return harnesses.find(row => row.id === target);
+}
 
 export function toolGroups(snapshot: ToolGroup[], current: boolean, target?: ToolHarness) {
   if (current && target && !target.unavailableReason) return snapshot;
@@ -22,22 +27,28 @@ const OTHER_CATALOG = 'Other';
 export const NO_OMP_MARKETPLACES = 'No omp plugin marketplaces are configured.';
 
 export function hit(query: string, ...texts: (string | null | undefined)[]): boolean {
-  const needle = query.trim().toLowerCase(); return !needle || texts.some(text => text?.toLowerCase().includes(needle));
+  const needle = query.trim().toLowerCase();
+  return !needle || texts.some(text => text?.toLowerCase().includes(needle));
 }
 
 export function shownGroups(groups: ToolGroup[], query: string): ToolGroup[] {
   const filtering = Boolean(query.trim());
-  return groups.map(group => ({...group, tools: group.tools.filter(tool => hit(query, tool.name, tool.description))})).filter(group => !filtering || group.tools.length > 0);
+  return groups
+    .map(group => ({...group, tools: group.tools.filter(tool => hit(query, tool.name, tool.description))}))
+    .filter(group => !filtering || group.tools.length > 0);
 }
 
 export function shownServers(servers: ServerRow[], query: string): {server: ServerRow; tools: ToolRow[]}[] {
   return servers.flatMap(server => {
-    const all = hit(query, server.name); const tools = all ? server.tools : server.tools.filter(tool => hit(query, tool.name, tool.description)); return all || tools.length ? [{server, tools}] : [];
+    const all = hit(query, server.name);
+    const tools = all ? server.tools : server.tools.filter(tool => hit(query, tool.name, tool.description));
+    return all || tools.length ? [{server, tools}] : [];
   });
 }
 
 export function serverToolState(server: ServerRow): 'on' | 'off' | 'mixed' {
-  const enabled = server.tools.filter(tool => tool.enabled).length; return enabled === server.tools.length ? 'on' : enabled === 0 ? 'off' : 'mixed';
+  const enabled = server.tools.filter(tool => tool.enabled).length;
+  return enabled === server.tools.length ? 'on' : enabled === 0 ? 'off' : 'mixed';
 }
 
 export function serverStatus(server: ServerRow): {label: string; tone: Tone} {
@@ -49,10 +60,13 @@ export function serverStatus(server: ServerRow): {label: string; tone: Tone} {
   }
 }
 
-export function availabilityTone(availability: Availability): Tone { return availability === 'ready' ? 'ok' : availability === 'notConfigured' ? 'muted' : 'danger'; }
+export function availabilityTone(availability: Availability): Tone {
+  return availability === 'ready' ? 'ok' : availability === 'notConfigured' ? 'muted' : 'danger';
+}
 
 export function availabilityLabel(availability: Availability | undefined): string {
-  return availability === 'ready' ? 'Ready' : availability === 'notConfigured' ? 'Not configured' : availability === 'unavailable' ? 'Unavailable' : 'Checking…';
+  return availability === 'ready' ? 'Ready' : availability === 'notConfigured' ? 'Not configured'
+    : availability === 'unavailable' ? 'Unavailable' : 'Checking…';
 }
 
 export function hostTarget(host: RemoteHostRow): string {
@@ -60,7 +74,11 @@ export function hostTarget(host: RemoteHostRow): string {
 }
 
 export function hostSummary(host: RemoteHostRow): string {
-  const flags = [host.readOnly ? 'read only' : 'read write', host.commands ? 'commands allowed' : 'no commands', host.autoApprove ? 'runs without asking' : 'asks first',];
+  const flags = [
+    host.readOnly ? 'read only' : 'read write',
+    host.commands ? 'commands allowed' : 'no commands',
+    host.autoApprove ? 'runs without asking' : 'asks first',
+  ];
   return `${flags.join(' · ')} · ${host.allowedPaths.length ? host.allowedPaths.join(', ') : 'no paths'}`;
 }
 
@@ -76,7 +94,10 @@ interface PeerMatrixRow {label: string; allowed: boolean[]}
 
 export function peerMatrix(peers: PeerRow[], builtin: string[], servers: {server: ServerRow; tools: ToolRow[]}[], filter: string | null): {peers: PeerRow[]; rows: PeerMatrixRow[]} {
   const shown = peers.filter(peer => filter === null || peer.key === filter);
-  const tools: [string, string][] = [...builtin.map((name): [string, string] => ['', name]),...servers.flatMap(({server, tools}) => tools.map((tool): [string, string] => [server.name, tool.name])),];
+  const tools: [string, string][] = [
+    ...builtin.map((name): [string, string] => ['', name]),
+    ...servers.flatMap(({server, tools}) => tools.map((tool): [string, string] => [server.name, tool.name])),
+  ];
   const rows = tools.flatMap(([server, tool]) => {
     const allowed = shown.map(peer => server ? peer.tools.some(([s, t]) => s === server && t === tool) : peer.builtin);
     if (filter !== null && !allowed.includes(true)) return [];
@@ -85,45 +106,69 @@ export function peerMatrix(peers: PeerRow[], builtin: string[], servers: {server
   return {peers: shown, rows};
 }
 
-export function utc(atMs: number): string { return `${new Date(atMs).toISOString().slice(0, 19).replace('T', ' ')} UTC`; }
+export function utc(atMs: number): string {
+  return `${new Date(atMs).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
 
 export type StateFilter = 'any' | 'installed' | 'configured' | 'missing';
 export interface PluginFilters {harness: PluginHarness | null; state: StateFilter; catalog: string | null; component: string | null}
 export const NO_FILTERS: PluginFilters = {harness: null, state: 'any', catalog: null, component: null};
-export const COMPONENT_KINDS: [string, string][] = [['skill', 'Skills'], ['command', 'Commands'], ['agent', 'Agents'], ['rule', 'Rules'], ['mcpServer', 'MCP servers'],
-  ['hook', 'Hooks'], ['lsp', 'LSP servers'], ['extension', 'Extensions'],];
+export const COMPONENT_KINDS: [string, string][] = [
+  ['skill', 'Skills'], ['command', 'Commands'], ['agent', 'Agents'], ['rule', 'Rules'], ['mcpServer', 'MCP servers'],
+  ['hook', 'Hooks'], ['lsp', 'LSP servers'], ['extension', 'Extensions'],
+];
 
 interface CatalogGroup {name: string; rows: PluginRow[]}
 
 export function groupCatalogs(rows: PluginRow[]): CatalogGroup[] {
   const groups = new Map<string, PluginRow[]>();
-  for (const row of rows) { const name = row.catalog ?? OTHER_CATALOG; const group = groups.get(name); if (group) group.push(row); else groups.set(name, [row]); }
-  return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([name, rows]) => ({name, rows: rows.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))}));
+  for (const row of rows) {
+    const name = row.catalog ?? OTHER_CATALOG;
+    const group = groups.get(name);
+    if (group) group.push(row);
+    else groups.set(name, [row]);
+  }
+  return [...groups].sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, rows]) => ({name, rows: rows.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))}));
 }
 
-export function hasComponent(details: PluginDetails | null | undefined, kind: string): boolean | undefined { return details?.components?.some(component => component.kind === kind); }
+export function hasComponent(details: PluginDetails | null | undefined, kind: string): boolean | undefined {
+  return details?.components?.some(component => component.kind === kind);
+}
 
 function pluginMatch(row: PluginRow, filters: PluginFilters, query: string, details?: PluginDetails): boolean | undefined {
-  if (filters.state === 'installed' && (row.installed === 'no' || row.installed === 'configured')) return false; if (filters.state === 'configured' && row.installed !== 'configured') return false;
-  if (filters.state === 'missing' && row.installed !== 'no') return false; if (filters.catalog !== null && row.catalog !== filters.catalog) return false;
+  if (filters.state === 'installed' && (row.installed === 'no' || row.installed === 'configured')) return false;
+  if (filters.state === 'configured' && row.installed !== 'configured') return false;
+  if (filters.state === 'missing' && row.installed !== 'no') return false;
+  if (filters.catalog !== null && row.catalog !== filters.catalog) return false;
   if (!hit(query, row.name, row.id, row.publisher, row.description, row.catalog)) return false;
   return filters.component === null || hasComponent(row.details ?? details, filters.component);
 }
 
-export function shownPlugins(harness: PluginHarness, installed: PluginRow[], available: PluginRow[], filters: PluginFilters, query: string, details: Record<string, {value?: PluginDetails}>,) {
+export function shownPlugins(
+  harness: PluginHarness, installed: PluginRow[], available: PluginRow[], filters: PluginFilters, query: string,
+  details: Record<string, {value?: PluginDetails}>,
+) {
   let uninspected = 0;
   function matches(row: PluginRow) {
-    const inspected = filters.component && !row.details ? details[detailKey(harness, row)]?.value : undefined; const match = pluginMatch(row, filters, query, inspected);
+    const inspected = filters.component && !row.details ? details[detailKey(harness, row)]?.value : undefined;
+    const match = pluginMatch(row, filters, query, inspected);
     if (match === undefined) uninspected++;
     return match;
   }
-  const filtering = filtersRows(filters, query); const rows = filtering ? installed.filter(matches) : installed; const groups = groupCatalogs(filtering ? available.filter(matches) : available);
+  const filtering = filtersRows(filters, query);
+  const rows = filtering ? installed.filter(matches) : installed;
+  const groups = groupCatalogs(filtering ? available.filter(matches) : available);
   return {rows, groups, uninspected};
 }
 
-function filtersRows(filters: PluginFilters, query: string): boolean { return Boolean(query.trim()) || filters.state !== 'any' || filters.catalog !== null || filters.component !== null; }
+function filtersRows(filters: PluginFilters, query: string): boolean {
+  return Boolean(query.trim()) || filters.state !== 'any' || filters.catalog !== null || filters.component !== null;
+}
 
-export function narrowing(filters: PluginFilters, query: string): boolean { return filters.harness !== null || filtersRows(filters, query); }
+export function narrowing(filters: PluginFilters, query: string): boolean {
+  return filters.harness !== null || filtersRows(filters, query);
+}
 
 export function installedLabel(row: PluginRow): string {
   switch (row.installed) {
@@ -136,20 +181,28 @@ export function installedLabel(row: PluginRow): string {
 }
 
 export function pluginFacts(row: PluginRow): string {
-  const metadata = ([['catalog', row.catalog], ['version', row.version], ['scope', row.scope]] as const).filter(([, value]) => value).map(([key, value]) => `${key} ${value}`);
+  const metadata = ([['catalog', row.catalog], ['version', row.version], ['scope', row.scope]] as const)
+    .filter(([, value]) => value).map(([key, value]) => `${key} ${value}`);
   if (row.installed !== 'no') metadata.unshift(installedLabel(row));
   return metadata.join(' · ');
 }
 
-function scoped(harness: PluginHarness): boolean { return harness !== 'codex' && harness !== 'antigravity'; }
-
-export function actionFor(harness: PluginHarness, row: PluginRow, kind: PluginActionKind): PluginAction {
-  const scope = !scoped(harness) ? 'user' : kind === 'install' ? null : row.scope; return {harness, kind, target: row.id, scope};
+function scoped(harness: PluginHarness): boolean {
+  return harness !== 'codex' && harness !== 'antigravity';
 }
 
-export function choosesScope(capability: Capability, action: PluginAction): boolean { return capability.kind === 'install' && action.scope === null; }
+export function actionFor(harness: PluginHarness, row: PluginRow, kind: PluginActionKind): PluginAction {
+  const scope = !scoped(harness) ? 'user' : kind === 'install' ? null : row.scope;
+  return {harness, kind, target: row.id, scope};
+}
 
-export function detailKey(harness: PluginHarness, row: Pick<PluginRow, 'id' | 'scope'>): string { return JSON.stringify([harness, row.id, row.scope]); }
+export function choosesScope(capability: Capability, action: PluginAction): boolean {
+  return capability.kind === 'install' && action.scope === null;
+}
+
+export function detailKey(harness: PluginHarness, row: Pick<PluginRow, 'id' | 'scope'>): string {
+  return JSON.stringify([harness, row.id, row.scope]);
+}
 
 export function sandboxEmptyText(statuses: ProviderStatus[] | null): string {
   if (!statuses) return 'Checking which sandboxes this machine can run…';
@@ -160,9 +213,14 @@ export function sandboxEmptyText(statuses: ProviderStatus[] | null): string {
 }
 
 export function sandboxRunSummary(run: SandboxRun): string {
-  if (run.state === 'running') return 'Running…'; if (run.state === 'failed') return run.error ? `Failed: ${run.error}` : 'Failed'; if (!run.isolated) return 'Done in the workspace';
+  if (run.state === 'running') return 'Running…';
+  if (run.state === 'failed') return run.error ? `Failed: ${run.error}` : 'Failed';
+  if (!run.isolated) return 'Done in the workspace';
   if (run.files === 0) return 'Done, no changes';
-  const counts = `${run.files} ${run.files === 1 ? 'file' : 'files'} +${run.added} −${run.removed}`; return run.applied ? `${counts} · applied` : run.pending ? `${counts} · patch` : counts;
+  const counts = `${run.files} ${run.files === 1 ? 'file' : 'files'} +${run.added} −${run.removed}`;
+  return run.applied ? `${counts} · applied` : run.pending ? `${counts} · patch` : counts;
 }
 
-export function parseSshHosts(text: string): string[] { return text.split(/[,\s]+/u).filter(Boolean); }
+export function parseSshHosts(text: string): string[] {
+  return text.split(/[,\s]+/u).filter(Boolean);
+}

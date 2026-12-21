@@ -14,69 +14,134 @@ import {HistoryList, ListHeader, ListNotice, PinButton, useHistoryList} from '..
 import {SessionActionDialog} from './SessionActionDialog';
 import {canExportNativeSession, filterSessions, formatSessionMeta, resolveExportTarget} from './sessionsScreenModel';
 
-interface SessionsScreenProps { history: HistoryState; rows: readonly SessionRow[]; hasDelegated: boolean; showDelegated: boolean; onShowDelegated: (show: boolean) => void;
-  pins: ReadonlySet<string> | null; activeSessionId: string | null; onSelectSession: (id: string) => void; onNewSession: () => void; onPinSession: (id: string, pinned: boolean) => Promise<void>;
-  onSessionChanged: (kind: SessionAction['kind'], id: string) => void; onRefresh: () => void; }
+interface SessionsScreenProps {
+  history: HistoryState;
+  rows: readonly SessionRow[];
+  hasDelegated: boolean;
+  showDelegated: boolean;
+  onShowDelegated: (show: boolean) => void;
+  pins: ReadonlySet<string> | null;
+  activeSessionId: string | null;
+  onSelectSession: (id: string) => void;
+  onNewSession: () => void;
+  onPinSession: (id: string, pinned: boolean) => Promise<void>;
+  onSessionChanged: (kind: SessionAction['kind'], id: string) => void;
+  onRefresh: () => void;
+}
 
 type TransferNotice = {message: string; error?: boolean};
 
-export function transferFailure(operation: 'import' | 'export', error: unknown): TransferNotice { return {message: `Can't ${operation}: ${errorMessage(error)}`, error: true}; }
+export function transferFailure(operation: 'import' | 'export', error: unknown): TransferNotice {
+  return {message: `Can't ${operation}: ${errorMessage(error)}`, error: true};
+}
 
-export function SessionsScreen({ history, rows, hasDelegated, showDelegated, onShowDelegated, pins, activeSessionId, onSelectSession, onNewSession, onPinSession, onSessionChanged, onRefresh,
+export function SessionsScreen({
+  history, rows, hasDelegated, showDelegated, onShowDelegated, pins, activeSessionId,
+  onSelectSession, onNewSession, onPinSession, onSessionChanged, onRefresh,
 }: SessionsScreenProps) {
-  const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions); const [action, setAction] = useState<SessionAction>();
-  const [exportTargetId, setExportTargetId] = useState<string | null>(null); const [transfer, setTransfer] = useState<'import' | SessionExportFormat | null>(null);
+  const {query, setQuery, now, filtered} = useHistoryList(rows, pins, filterSessions);
+  const [action, setAction] = useState<SessionAction>();
+  const [exportTargetId, setExportTargetId] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<'import' | SessionExportFormat | null>(null);
   const [notice, setNotice] = useState<TransferNotice>();
-  const exportTarget = useMemo(() => resolveExportTarget(rows, activeSessionId, exportTargetId), [activeSessionId, exportTargetId, rows]);
+  const exportTarget = useMemo(() => resolveExportTarget(rows, activeSessionId, exportTargetId),
+    [activeSessionId, exportTargetId, rows]);
   const transferBusy = transfer !== null;
 
   async function handleTransfer(target?: {id: string; format: SessionExportFormat}) {
     if (transferBusy) return;
     if (target) setExportTargetId(target.id);
-    setTransfer(target?.format ?? 'import'); setNotice(undefined);
+    setTransfer(target?.format ?? 'import');
+    setNotice(undefined);
     try {
-      if (target) { const result = await client().exportSession(target.id, target.format); if (result) setNotice({message: `Exported to ${result.path}`}); return; }
+      if (target) {
+        const result = await client().exportSession(target.id, target.format);
+        if (result) setNotice({message: `Exported to ${result.path}`});
+        return;
+      }
       const result = await client().importSession();
       if (!result) return;
-      setNotice({message: `Imported session ${result.id}.`}); onRefresh(); onSelectSession(result.id);
-    } catch (error) { setNotice(transferFailure(target ? 'export' : 'import', error)); } finally {
+      setNotice({message: `Imported session ${result.id}.`});
+      onRefresh();
+      onSelectSession(result.id);
+    } catch (error) {
+      setNotice(transferFailure(target ? 'export' : 'import', error));
+    } finally {
       setTransfer(null);
     }
   }
 
   function exportButton(row: SessionRow, format: SessionExportFormat, placement: 'row' | 'card') {
-    const inCard = placement === 'card'; const label = format === 'native' ? 'Export native file…' : 'Export XML (debug)…';
+    const inCard = placement === 'card';
+    const label = format === 'native' ? 'Export native file…' : 'Export XML (debug)…';
     return <Button label={inCard ? label : 'Export…'} size="sm" variant={inCard ? 'secondary' : 'ghost'}
-      isLoading={inCard && transfer === format} isDisabled={transferBusy || (format === 'native' && !canExportNativeSession(row))} onClick={() => void handleTransfer({id: row.id, format})} />;
+      isLoading={inCard && transfer === format} isDisabled={transferBusy || (format === 'native' && !canExportNativeSession(row))}
+      onClick={() => void handleTransfer({id: row.id, format})} />;
   }
 
-  return (<VStack as="section" aria-label="Sessions" className="standalone-sessions" gap={3}><ListHeader title="Sessions" count={rows.length} onRefresh={onRefresh}>
-        <Button label="New session" size="sm" variant="secondary" onClick={onNewSession} /><Button label="Import native session…" size="sm" variant="primary"
-          isLoading={transfer === 'import'} isDisabled={transferBusy} onClick={() => void handleTransfer()} /></ListHeader>
+  return (
+    <VStack as="section" aria-label="Sessions" className="standalone-sessions" gap={3}>
+      <ListHeader title="Sessions" count={rows.length} onRefresh={onRefresh}>
+        <Button label="New session" size="sm" variant="secondary" onClick={onNewSession} />
+        <Button label="Import native session…" size="sm" variant="primary"
+          isLoading={transfer === 'import'} isDisabled={transferBusy} onClick={() => void handleTransfer()} />
+      </ListHeader>
 
-      <Card><VStack gap={2}><Heading level={3}>Import and export</Heading><Text as="p" type="supporting" color="secondary">
+      <Card>
+        <VStack gap={2}>
+          <Heading level={3}>Import and export</Heading>
+          <Text as="p" type="supporting" color="secondary">
             Import an omp, Claude Code, Codex, or OpenCode session file, or export a session using a native file dialog.
-          </Text>{exportTarget ? (<HStack gap={2} align="center" justify="between" wrap="wrap"><StackItem size="fill"><Text type="supporting" color="secondary">
-                  Selected for export: {sessionTitle(exportTarget)}{exportTarget.harness ? ` (${exportTarget.harness})` : ''}</Text></StackItem><HStack gap={2} wrap="wrap">
-                {exportButton(exportTarget, 'native', 'card')}{exportButton(exportTarget, 'xml', 'card')}</HStack></HStack>
-          ) : (<Text type="supporting" color="secondary">
+          </Text>
+          {exportTarget ? (
+            <HStack gap={2} align="center" justify="between" wrap="wrap">
+              <StackItem size="fill">
+                <Text type="supporting" color="secondary">
+                  Selected for export: {sessionTitle(exportTarget)}
+                  {exportTarget.harness ? ` (${exportTarget.harness})` : ''}
+                </Text>
+              </StackItem>
+              <HStack gap={2} wrap="wrap">
+                {exportButton(exportTarget, 'native', 'card')}
+                {exportButton(exportTarget, 'xml', 'card')}
+              </HStack>
+            </HStack>
+          ) : (
+            <Text type="supporting" color="secondary">
               Open a session or choose Export on a row below to export it.
-            </Text>)}{notice && <ListNotice error={notice.error}>{notice.message}</ListNotice>}</VStack></Card>
+            </Text>
+          )}
+          {notice && <ListNotice error={notice.error}>{notice.message}</ListNotice>}
+        </VStack>
+      </Card>
 
-      <VStack gap={2}><HistoryList keepRowsWhileLoading title="Sessions" query={query} setQuery={setQuery} placeholder="Search sessions by title, project, or harness…" onRetry={onRefresh}
+      <VStack gap={2}>
+        <HistoryList keepRowsWhileLoading title="Sessions" query={query} setQuery={setQuery}
+          placeholder="Search sessions by title, project, or harness…" onRetry={onRefresh}
           onEnter={() => { if (filtered[0]) onSelectSession(filtered[0].id); }}
-          controls={hasDelegated && <CheckboxInput size="sm" label="Show delegated sessions" value={showDelegated} onChange={onShowDelegated} />}
+          controls={hasDelegated && <CheckboxInput size="sm" label="Show delegated sessions"
+            value={showDelegated} onChange={onShowDelegated} />}
           loading={history.status === 'loading' && (rows.length ? 'refreshing' : true)}
-          error={history.status === 'error' ? `Could not load sessions. ${history.detail}` : undefined}>{filtered.map(row => {
-            const isPinned = pins?.has(row.id); const isActive = row.id === activeSessionId;
-            return <ListItem key={row.id} isSelected={isActive} label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
+          error={history.status === 'error' ? `Could not load sessions. ${history.detail}` : undefined}>
+          {filtered.map(row => {
+            const isPinned = pins?.has(row.id);
+            const isActive = row.id === activeSessionId;
+            return <ListItem key={row.id} isSelected={isActive}
+              label={<Text weight={isActive ? 'semibold' : undefined}>{sessionTitle(row)}</Text>}
               description={formatSessionMeta(row, now, !!isPinned)}
-              endContent={<HStack gap={1} align="center" wrap="wrap"><Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
-                <PinButton id={row.id} pinned={isPinned} onPin={onPinSession} /><Button label="Move…" size="sm" variant="ghost" onClick={() => setAction({kind: 'move', row})} />
-                <Button label="Rename…" size="sm" variant="ghost" onClick={() => setAction({kind: 'rename', row})} />{exportButton(row, 'native', 'row')}
-                <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', row})} /></HStack>} />;
-          })}</HistoryList></VStack>
+              endContent={<HStack gap={1} align="center" wrap="wrap">
+                <Button label="Open" size="sm" variant="ghost" onClick={() => onSelectSession(row.id)} />
+                <PinButton id={row.id} pinned={isPinned} onPin={onPinSession} />
+                <Button label="Move…" size="sm" variant="ghost" onClick={() => setAction({kind: 'move', row})} />
+                <Button label="Rename…" size="sm" variant="ghost" onClick={() => setAction({kind: 'rename', row})} />
+                {exportButton(row, 'native', 'row')}
+                <Button label="Delete…" size="sm" variant="ghost" onClick={() => setAction({kind: 'delete', row})} />
+              </HStack>} />;
+          })}
+        </HistoryList>
+      </VStack>
 
-      {action && <SessionActionDialog action={action} onChanged={onSessionChanged} onClose={() => setAction(undefined)} />}</VStack>
+      {action && <SessionActionDialog action={action} onChanged={onSessionChanged} onClose={() => setAction(undefined)} />}
+    </VStack>
   );
 }

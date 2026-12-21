@@ -15,22 +15,36 @@ const emptyWorkflow: Workflow = {role: '', models: [], rules: emptyRules};
 
 type RoutingReader = (isCurrent: () => boolean) => Promise<Map<string, boolean> | undefined> | undefined;
 function routingReader(session: string | null, pending: Set<string | null>): RoutingReader {
-  let recent: {stamp: string; enabled: Map<string, boolean>; until: number} | undefined; let expiry: number | undefined;
+  let recent: {stamp: string; enabled: Map<string, boolean>; until: number} | undefined;
+  let expiry: number | undefined;
   async function read(isCurrent: () => boolean) {
-    const now = performance.now(); const previous = recent && now < recent.until ? recent : undefined; const listing = await client().workflowAgents(session, previous?.stamp ?? null);
-    if (!isCurrent()) return; if (!listing) return previous?.enabled;
+    const now = performance.now();
+    const previous = recent && now < recent.until ? recent : undefined;
+    const listing = await client().workflowAgents(session, previous?.stamp ?? null);
+    if (!isCurrent()) return;
+    if (!listing) return previous?.enabled;
     const enabled = new Map<string, boolean>();
     for (const agent of listing.agents) enabled.set(agent.name, !!enabled.get(agent.name) || agent.enabled);
-    recent = listing.stamp ? {stamp: listing.stamp, enabled, until: now + POLL_MS} : undefined; window.clearTimeout(expiry);
+    recent = listing.stamp ? {stamp: listing.stamp, enabled, until: now + POLL_MS} : undefined;
+    window.clearTimeout(expiry);
     if (recent) expiry = window.setTimeout(() => { recent = undefined; }, POLL_MS);
     return enabled;
   }
-  return (isCurrent: () => boolean) => { if (pending.has(session)) return; pending.add(session); return read(isCurrent).finally(() => pending.delete(session)); };
+  return (isCurrent: () => boolean) => {
+    if (pending.has(session)) return;
+    pending.add(session);
+    return read(isCurrent).finally(() => pending.delete(session));
+  };
 }
 
 type Access = 'allow' | 'disallow' | '';
-function ManagedFields({rules, loadAgents, update}: { rules: ManagedRules; loadAgents: RoutingReader; update: (value: ManagedRules) => void; }) {
-  const routing = useRef<HTMLFieldSetElement>(null); const {value: agents, error, reload} = useDomainResource(loadAgents, routing);
+function ManagedFields({rules, loadAgents, update}: {
+  rules: ManagedRules;
+  loadAgents: RoutingReader;
+  update: (value: ManagedRules) => void;
+}) {
+  const routing = useRef<HTMLFieldSetElement>(null);
+  const {value: agents, error, reload} = useDomainResource(loadAgents, routing);
   const rows = useMemo(() => {
     const access = new Map<string, Access>();
     if (agents) for (const name of agents.keys()) access.set(name, '');
@@ -41,60 +55,104 @@ function ManagedFields({rules, loadAgents, update}: { rules: ManagedRules; loadA
     return Array.from(access, ([agent, value]) => ({agent, access: value, note: notes.get(agent) ?? ''}));
   }, [agents, rules.allowed, rules.disallowed, rules.routing]);
   function setAccess(agent: string, access: Access) {
-    const allowed = rules.allowed.filter(name => name !== agent); const disallowed = rules.disallowed.filter(name => name !== agent);
+    const allowed = rules.allowed.filter(name => name !== agent);
+    const disallowed = rules.disallowed.filter(name => name !== agent);
     if (access === 'allow') allowed.push(agent);
     if (access === 'disallow') disallowed.push(agent);
     update({...rules, allowed, disallowed, routing: access === 'allow' ? rules.routing : rules.routing.filter(note => note.agent !== agent)});
   }
-  function moveStep(index: number, to: number) { const steps = [...rules.steps]; [steps[index], steps[to]] = [steps[to], steps[index]]; update({...rules, steps}); }
-  return <><ResourceStatus error={error} reload={reload} loading={!agents} />
+  function moveStep(index: number, to: number) {
+    const steps = [...rules.steps];
+    [steps[index], steps[to]] = [steps[to], steps[index]];
+    update({...rules, steps});
+  }
+  return <>
+    <ResourceStatus error={error} reload={reload} loading={!agents} />
     <label>Name<input value={rules.name} required onChange={event => update({...rules, name: event.currentTarget.value})} /></label>
-    <label>Description<input value={rules.description} onChange={event => update({...rules, description: event.currentTarget.value})} /></label><fieldset ref={routing}><legend>Agent routing</legend>
-      {!rows.length && <Text type="supporting">No agent definitions to route to.</Text>}<VStack gap={2}>{rows.map(({agent, access, note}) =>
-        <VStack gap={1} key={agent}><label>{agent}{!agents?.get(agent) && ' (disabled or unavailable)'}<select value={access} onChange={event => { const next = event.currentTarget.value;
-              if (next === 'allow' || next === 'disallow' || next === '') setAccess(agent, next); }}>
-              <option value="">Not set</option><option value="allow">Allow</option><option value="disallow">Disallow</option></select></label>
-          {access === 'allow' && <label>Routing note for {agent}<input value={note} placeholder="When to use this agent" onChange={event => { const value = event.currentTarget.value;
+    <label>Description<input value={rules.description} onChange={event => update({...rules, description: event.currentTarget.value})} /></label>
+    <fieldset ref={routing}>
+      <legend>Agent routing</legend>
+      {!rows.length && <Text type="supporting">No agent definitions to route to.</Text>}
+      <VStack gap={2}>{rows.map(({agent, access, note}) =>
+        <VStack gap={1} key={agent}>
+          <label>{agent}{!agents?.get(agent) && ' (disabled or unavailable)'}
+            <select value={access} onChange={event => {
+              const next = event.currentTarget.value;
+              if (next === 'allow' || next === 'disallow' || next === '') setAccess(agent, next);
+            }}>
+              <option value="">Not set</option><option value="allow">Allow</option><option value="disallow">Disallow</option>
+            </select></label>
+          {access === 'allow' && <label>Routing note for {agent}<input value={note} placeholder="When to use this agent" onChange={event => {
+            const value = event.currentTarget.value;
             const routing = rules.routing.filter(row => row.agent !== agent);
             if (value.trim()) routing.push({agent, note: value});
-            update({...rules, routing}); }} /></label>}</VStack>)}</VStack></fieldset><fieldset><legend>Steps</legend><VStack gap={2}>{rules.steps.map((step, index) => <VStack key={index} gap={1}>
+            update({...rules, routing});
+          }} /></label>}
+        </VStack>
+      )}</VStack>
+    </fieldset>
+    <fieldset>
+      <legend>Steps</legend>
+      <VStack gap={2}>{rules.steps.map((step, index) => <VStack key={index} gap={1}>
         <label>Step {index + 1}<input value={step} onChange={event => update({...rules, steps: rules.steps.map((value, at) => at === index ? event.currentTarget.value : value)})} /></label>
         <VStack className="preferences-actions" gap={2}>
           <Button label={`Move step ${index + 1} up`} size="sm" type="button" variant="ghost" isDisabled={index === 0} onClick={() => moveStep(index, index - 1)} />
           <Button label={`Move step ${index + 1} down`} size="sm" type="button" variant="ghost" isDisabled={index + 1 === rules.steps.length} onClick={() => moveStep(index, index + 1)} />
-          <Button label={`Remove step ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, steps: rules.steps.filter((_, at) => at !== index)})} /></VStack>
-      </VStack>)}</VStack><Button label="Add step" type="button" size="sm" variant="secondary" onClick={() => update({...rules, steps: [...rules.steps, '']})} /></fieldset><fieldset>
-      <legend>Rule blocks</legend><VStack gap={2}>{rules.blocks.map((block, index) => <VStack key={index} gap={1}>
+          <Button label={`Remove step ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, steps: rules.steps.filter((_, at) => at !== index)})} />
+        </VStack>
+      </VStack>)}</VStack>
+      <Button label="Add step" type="button" size="sm" variant="secondary" onClick={() => update({...rules, steps: [...rules.steps, '']})} />
+    </fieldset>
+    <fieldset>
+      <legend>Rule blocks</legend>
+      <VStack gap={2}>{rules.blocks.map((block, index) => <VStack key={index} gap={1}>
         <label>Block {index + 1} heading<input value={block.heading} onChange={event => update({...rules,
           blocks: rules.blocks.map((value, at) => at === index ? {...value, heading: event.currentTarget.value} : value)})} /></label>
         <label>Block {index + 1} Markdown<textarea value={block.text} onChange={event => update({...rules,
           blocks: rules.blocks.map((value, at) => at === index ? {...value, text: event.currentTarget.value} : value)})} /></label>
         <Button label={`Remove block ${index + 1}`} size="sm" type="button" variant="ghost" onClick={() => update({...rules, blocks: rules.blocks.filter((_, at) => index !== at)})} />
-      </VStack>)}</VStack><Button label="Add block" type="button" size="sm" variant="secondary" onClick={() => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]})} /></fieldset>
-    <label>Notes<textarea value={rules.notes} onChange={event => update({...rules, notes: event.currentTarget.value})} /></label></>;
+      </VStack>)}</VStack>
+      <Button label="Add block" type="button" size="sm" variant="secondary" onClick={() => update({...rules, blocks: [...rules.blocks, {heading: '', text: ''}]})} />
+    </fieldset>
+    <label>Notes<textarea value={rules.notes} onChange={event => update({...rules, notes: event.currentTarget.value})} /></label>
+  </>;
 }
 
 function copyWorkflow({rules, models, role}: Workflow): Workflow {
-  const source = rules.kind === 'managed' ? rules : {...emptyRules, name: role, notes: 'text' in rules ? rules.text : ''}; return {role: '', models, rules: {...source, name: `${source.name} copy`}};
+  const source = rules.kind === 'managed' ? rules : {...emptyRules, name: role, notes: 'text' in rules ? rules.text : ''};
+  return {role: '', models, rules: {...source, name: `${source.name} copy`}};
 }
 
-export function WorkflowsScreen({session, harness, project = null}: { session: string | null; harness: string | null; project?: string | null; }) {
-  const screen = useRef<HTMLElement>(null); const definitions = useDomainResource(loadWorkflows, screen); const [pendingAgents] = useState(() => new Set<string | null>());
-  const loadAgents = useMemo(() => routingReader(session, pendingAgents), [session, pendingAgents]); const {applyModelChoice} = useSlots(); const apply = useEditorAction();
+export function WorkflowsScreen({session, harness, project = null}: {
+  session: string | null; harness: string | null; project?: string | null;
+}) {
+  const screen = useRef<HTMLElement>(null);
+  const definitions = useDomainResource(loadWorkflows, screen);
+  const [pendingAgents] = useState(() => new Set<string | null>());
+  const loadAgents = useMemo(() => routingReader(session, pendingAgents), [session, pendingAgents]);
+  const {applyModelChoice} = useSlots();
+  const apply = useEditorAction();
   useEffect(apply.clear, [session, harness, project, apply.clear]);
   const applyRole = (value: string) => apply.run(async () => {
     if (harness !== 'omp') return;
     const warning = await applyModelChoice({session, harness, project}, {kind: 'role', value});
     return warning ?? (session ? `Selected ${value} for the current session.` : `Selected ${value} for the next omp session.`);
   });
-  const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: Workflow; models: string}>(); const {busy, feedback, clear, run} = useEditorAction();
-  const data = definitions.value; const {revision = data?.revision, previousRole = null, draft = emptyWorkflow, models: modelText = ''} = editor ?? {}; const conflict = data?.revision !== revision;
+  const [editor, setEditor] = useState<{revision: string; previousRole: string | null; draft: Workflow; models: string}>();
+  const {busy, feedback, clear, run} = useEditorAction();
+  const data = definitions.value;
+  const {revision = data?.revision, previousRole = null, draft = emptyWorkflow, models: modelText = ''} = editor ?? {};
+  const conflict = data?.revision !== revision;
   const {rules} = draft;
   function choose(workflow?: Workflow, copy = false, baseline = data?.revision) {
     const next = workflow && copy ? copyWorkflow(workflow) : workflow ?? emptyWorkflow;
-    clear(); setEditor(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft: next, models: next.models.join(', ')} : undefined);
+    clear();
+    setEditor(baseline ? {revision: baseline, previousRole: copy ? null : workflow?.role ?? null, draft: next, models: next.models.join(', ')} : undefined);
   }
-  function update(next: Workflow, models = modelText) { if (!revision) return; setEditor({revision, previousRole, draft: next, models}); }
+  function update(next: Workflow, models = modelText) {
+    if (!revision) return;
+    setEditor({revision, previousRole, draft: next, models});
+  }
   function save(change: WorkflowChange) {
     if (!data || !revision || conflict) return;
     return run(async () => {
@@ -110,29 +168,48 @@ export function WorkflowsScreen({session, harness, project = null}: { session: s
       return change.kind === 'delete' ? 'Workflow deleted.' : 'Workflow saved.';
     });
   }
-  return <VStack role="region" aria-label="Workflows" ref={screen} gap={3}><Text type="supporting">Global OMP roles and RULES.md. {harness === 'omp'
+  return <VStack role="region" aria-label="Workflows" ref={screen} gap={3}>
+    <Text type="supporting">Global OMP roles and RULES.md. {harness === 'omp'
       ? session ? 'Use role changes the current OMP chat.' : 'Use role sets the role for your next OMP chat.'
-      : 'Select an OMP chat to use a role.'}</Text><ResourceStatus loading={!data} error={definitions.error} reload={definitions.reload} />{data && <><VStack className="preferences-actions" gap={2}>
+      : 'Select an OMP chat to use a role.'}</Text>
+    <ResourceStatus loading={!data} error={definitions.error} reload={definitions.reload} />
+    {data && <>
+      <VStack className="preferences-actions" gap={2}>
         <Button label="New workflow" variant="secondary" size="sm" isDisabled={busy} onClick={() => choose()} />
-        <Button label="Refresh workflows" variant="ghost" size="sm" isDisabled={busy} onClick={definitions.reload} /></VStack>
+        <Button label="Refresh workflows" variant="ghost" size="sm" isDisabled={busy} onClick={definitions.reload} />
+      </VStack>
       <ul className="preferences-list" aria-label="Workflows">{data.workflows.map(workflow => <li key={workflow.role}>
         <VStack gap={0}><Text as="p">{workflow.role}{workflow.rules.kind === 'managed' && ` · ${workflow.rules.name}`}</Text>
-          <Text type="supporting">{workflow.models.join(', ') || 'No model selectors'}</Text></VStack><VStack className="preferences-actions" gap={2}>
+          <Text type="supporting">{workflow.models.join(', ') || 'No model selectors'}</Text></VStack>
+        <VStack className="preferences-actions" gap={2}>
           <Button label={`Edit ${workflow.role}`} variant="secondary" size="sm" aria-pressed={previousRole === workflow.role} isDisabled={busy} onClick={() => choose(workflow)} />
           {workflow.rules.kind !== 'none' && <Button label={`Copy ${workflow.role}`} size="sm" variant="ghost" isDisabled={busy} onClick={() => choose(workflow, true)} />}
-          {harness === 'omp' && <Button label={`Use role ${workflow.role}`} size="sm" variant="ghost" isDisabled={apply.busy} onClick={() => void applyRole(workflow.role)} />}</VStack></li>)}</ul>
-      <Feedback {...apply.feedback} /><Heading level={3}>{previousRole ? `Edit ${previousRole}` : 'New workflow'}</Heading>
+          {harness === 'omp' && <Button label={`Use role ${workflow.role}`} size="sm" variant="ghost" isDisabled={apply.busy} onClick={() => void applyRole(workflow.role)} />}
+        </VStack>
+      </li>)}</ul>
+      <Feedback {...apply.feedback} />
+      <Heading level={3}>{previousRole ? `Edit ${previousRole}` : 'New workflow'}</Heading>
       <Feedback error={feedback.error ?? (conflict ? 'Workflow files changed on disk. Reload the saved workflow before saving.' : undefined)} notice={feedback.notice} />
       {conflict && <Button label="Reload saved workflow" size="sm" onClick={() => choose(data.workflows.find(row => row.role === previousRole))} />}
-      <form className="preferences-fields" onSubmit={submit(() => save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(modelText)}}))}>
-        <fieldset disabled={busy} className="preferences-fields"><label>Role<input value={draft.role} maxLength={128} readOnly={rules.kind === 'external'}
+      <form className="preferences-fields" onSubmit={submit(() =>
+        save({kind: 'save', previousRole, workflow: {...draft, models: splitSelectors(modelText)}}))}>
+        <fieldset disabled={busy} className="preferences-fields">
+          <label>Role<input value={draft.role} maxLength={128} readOnly={rules.kind === 'external'}
             placeholder={previousRole ? '' : 'Generated from the workflow name if blank'} onChange={event => update({...draft, role: event.currentTarget.value})} /></label>
           {rules.kind === 'external' && <Text type="supporting">This workflow was edited outside Oh My GUI and cannot be renamed here.</Text>}
-          <ModelSelectors value={modelText} placeholder="provider/model, @default" onChange={value => update(draft, value)} />{rules.kind === 'managed' ?
+          <ModelSelectors value={modelText} placeholder="provider/model, @default" onChange={value => update(draft, value)} />
+          {rules.kind === 'managed' ?
             <ManagedFields rules={rules} loadAgents={loadAgents} update={rules => update({...draft, rules})} />
             : rules.kind === 'none' ? <Text type="supporting">No RULES.md section for this role.</Text>
-            : <label>Rules Markdown<textarea rows={8} value={rules.text} onChange={event => update({...draft, rules: {...rules, text: event.currentTarget.value}})} /></label>}</fieldset>
-        <VStack className="preferences-actions" gap={2}><Button label="Save workflow" type="submit" isDisabled={busy || conflict || previousRole === 'default'} />
+            : <label>Rules Markdown<textarea rows={8} value={rules.text}
+              onChange={event => update({...draft, rules: {...rules, text: event.currentTarget.value}})} /></label>}
+        </fieldset>
+        <VStack className="preferences-actions" gap={2}>
+          <Button label="Save workflow" type="submit" isDisabled={busy || conflict || previousRole === 'default'} />
           {previousRole && previousRole !== 'default' && <Button label="Delete workflow…" type="button" variant="secondary" size="sm" isDisabled={busy || conflict}
-            onClick={() => void save({kind: 'delete', role: previousRole})} />}</VStack></form></>}</VStack>;
+            onClick={() => void save({kind: 'delete', role: previousRole})} />}
+        </VStack>
+      </form>
+    </>}
+  </VStack>;
 }

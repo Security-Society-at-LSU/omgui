@@ -6,34 +6,81 @@ import type {BarEditInput, CreateProfileInput, ProfileBar, ProfileButton, Profil
 
 type ProfilesState = {snapshot?: ProfilesSnapshot; error?: string; loading: boolean; busy: boolean};
 
-interface ProfilesStore { subscribe(listener: () => void): () => void; getState(): ProfilesState; refresh(): Promise<void>; edit<T>(work: () => Promise<T>, expectedSlug?: string): Promise<T>;
-  set(snapshot: ProfilesSnapshot): void; }
+interface ProfilesStore {
+  subscribe(listener: () => void): () => void;
+  getState(): ProfilesState;
+  refresh(): Promise<void>;
+  edit<T>(work: () => Promise<T>, expectedSlug?: string): Promise<T>;
+  set(snapshot: ProfilesSnapshot): void;
+}
 
 export function createProfilesStore(read: () => Promise<ProfilesSnapshot>): ProfilesStore {
-  const listeners = new Set<() => void>(); let state: ProfilesState = {loading: false, busy: false}; let generation = 0;
+  const listeners = new Set<() => void>();
+  let state: ProfilesState = {loading: false, busy: false};
+  let generation = 0;
 
-  function publish(changes: Partial<ProfilesState>) { state = {...state, ...changes}; for (const listener of listeners) listener(); }
+  function publish(changes: Partial<ProfilesState>) {
+    state = {...state, ...changes};
+    for (const listener of listeners) listener();
+  }
 
-  function set(snapshot: ProfilesSnapshot) { generation++; publish({snapshot, loading: false, error: undefined}); }
+  function set(snapshot: ProfilesSnapshot) {
+    generation++;
+    publish({snapshot, loading: false, error: undefined});
+  }
 
-  return { subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; }, getState: () => state, async refresh() { const request = ++generation;
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getState: () => state,
+    async refresh() {
+      const request = ++generation;
       if (!state.loading) publish({loading: true});
-      try { const snapshot = await read(); if (request === generation) set(snapshot); } catch (error) { if (request === generation) { publish({error: errorMessage(error), loading: false}); } } }, set,
-    async edit(work, expectedSlug) { if (state.busy) throw new Error('Another profile action is in progress. Try again when it finishes.');
-      if (expectedSlug !== undefined && expectedSlug !== state.snapshot?.activeSlug) { throw new Error('The active profile changed. Review the current profile before trying again.'); }
+      try {
+        const snapshot = await read();
+        if (request === generation) set(snapshot);
+      } catch (error) {
+        if (request === generation) {
+          publish({error: errorMessage(error), loading: false});
+        }
+      }
+    },
+    set,
+    async edit(work, expectedSlug) {
+      if (state.busy) throw new Error('Another profile action is in progress. Try again when it finishes.');
+      if (expectedSlug !== undefined && expectedSlug !== state.snapshot?.activeSlug) {
+        throw new Error('The active profile changed. Review the current profile before trying again.');
+      }
       publish({busy: true});
-      try { return await work(); } finally { publish({busy: false}); } }, };
+      try {
+        return await work();
+      } finally {
+        publish({busy: false});
+      }
+    },
+  };
 }
 
 let shared: ProfilesStore | undefined;
 
-function profilesStore(): ProfilesStore { return shared ??= createProfilesStore(() => client().profilesSnapshot()); }
+function profilesStore(): ProfilesStore {
+  return shared ??= createProfilesStore(() => client().profilesSnapshot());
+}
 
-export function useProfiles(): ProfilesState { const store = profilesStore(); return useSyncExternalStore(store.subscribe, store.getState); }
+export function useProfiles(): ProfilesState {
+  const store = profilesStore();
+  return useSyncExternalStore(store.subscribe, store.getState);
+}
 
-export function refreshProfiles() { return profilesStore().refresh(); }
+export function refreshProfiles() {
+  return profilesStore().refresh();
+}
 
-export function editProfile<T>(work: () => Promise<T>) { return profilesStore().edit(work); }
+export function editProfile<T>(work: () => Promise<T>) {
+  return profilesStore().edit(work);
+}
 
 export async function activateProfile(slug: string, currentLayout: () => ProfileLayout | undefined) {
   const store = profilesStore();
@@ -46,19 +93,31 @@ export async function activateProfile(slug: string, currentLayout: () => Profile
 }
 
 export function useProfileManagement() {
-  const state = useProfiles(); const [error, setError] = useState<string>(); const [notice, setNotice] = useState<string>();
+  const state = useProfiles();
+  const [error, setError] = useState<string>();
+  const [notice, setNotice] = useState<string>();
 
-  useEffect(() => { const store = profilesStore(); if (!store.getState().loading) void store.refresh(); }, []);
+  useEffect(() => {
+    const store = profilesStore();
+    if (!store.getState().loading) void store.refresh();
+  }, []);
 
   async function mutate(work: (commit: ProfilesStore['set']) => Promise<string | undefined>) {
-    setError(undefined); setNotice(undefined);
-    try { const store = profilesStore(); setNotice(await store.edit(() => work(store.set), state.snapshot?.activeSlug)); } catch (cause) { setError(errorMessage(cause)); }
+    setError(undefined);
+    setNotice(undefined);
+    try {
+      const store = profilesStore();
+      setNotice(await store.edit(() => work(store.set), state.snapshot?.activeSlug));
+    } catch (cause) {
+      setError(errorMessage(cause));
+    }
   }
 
   function createProfile(input: CreateProfileInput, created: (slug: string) => void | Promise<void>) {
     return mutate(async commit => {
       const result = await client().profilesCreate(input);
-      commit(result.snapshot); await created(result.createdSlug);
+      commit(result.snapshot);
+      await created(result.createdSlug);
       return `Created profile ${result.createdSlug}${input.chatFirstPreview ? ' — select Switch to try it' : ''}.`;
     });
   }
@@ -79,11 +138,18 @@ export function useProfileEditor() {
     });
   }
 
-  function deleteButton(id: string, deleted: () => void) { return mutate(async commit => { commit(await client().profilesDeleteButton(id)); deleted(); return `Deleted button “${id}”.`; }); }
+  function deleteButton(id: string, deleted: () => void) {
+    return mutate(async commit => {
+      commit(await client().profilesDeleteButton(id));
+      deleted();
+      return `Deleted button “${id}”.`;
+    });
+  }
 
   function editBar(input: BarEditInput, edited?: () => void) {
     return mutate(async commit => {
-      commit(await client().profilesSaveBar(input)); edited?.();
+      commit(await client().profilesSaveBar(input));
+      edited?.();
       switch (input.kind) {
         case 'add': return `Added bar “${input.id}”.`;
         case 'move': return `Moved bar “${input.id}” to ${BAR_PLACE_LABELS[input.place]}.`;

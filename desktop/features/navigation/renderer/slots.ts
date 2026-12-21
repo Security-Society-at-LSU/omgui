@@ -7,7 +7,13 @@ import type {UpdatesButtonProps} from '../../updates/renderer/api';
 import type {UsageSummaryProps} from '../../usage/renderer/api';
 import {createSlots} from '../../../ui/slots';
 
-interface NavigationSlots { DiffPanel: ComponentType<DiffPanelProps>; NotesPanel: ComponentType<NotesPanelProps>; ProjectActionDialog: ComponentType<ProjectActionDialogProps>;
-  SessionActionDialog: ComponentType<SessionActionDialogProps>; UpdatesButton: ComponentType<UpdatesButtonProps>; UsageSummary: ComponentType<UsageSummaryProps>; }
+interface NavigationSlots {
+  DiffPanel: ComponentType<DiffPanelProps>;
+  NotesPanel: ComponentType<NotesPanelProps>;
+  ProjectActionDialog: ComponentType<ProjectActionDialogProps>;
+  SessionActionDialog: ComponentType<SessionActionDialogProps>;
+  UpdatesButton: ComponentType<UpdatesButtonProps>;
+  UsageSummary: ComponentType<UsageSummaryProps>;
+}
 
 export const {useSlots, provide: provideNavigation} = createSlots<NavigationSlots>();

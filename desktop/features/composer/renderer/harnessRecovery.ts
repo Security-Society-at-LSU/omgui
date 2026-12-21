@@ -1,9 +1,18 @@
 import type {HarnessChoice} from '../../../app/shared/api';
 
-interface Recovery { label: string; reason: string; action: string; executableKey?: string; }
+interface Recovery {
+  label: string;
+  reason: string;
+  action: string;
+  executableKey?: string;
+}
 
-const cli: Record<string, {label: string; program: string}> = { omp: {label: 'omp', program: 'omp'}, 'claude-code': {label: 'Claude Code', program: 'claude'},
-  codex: {label: 'Codex', program: 'codex'}, antigravity: {label: 'Antigravity', program: 'agy'}, };
+const cli: Record<string, {label: string; program: string}> = {
+  omp: {label: 'omp', program: 'omp'},
+  'claude-code': {label: 'Claude Code', program: 'claude'},
+  codex: {label: 'Codex', program: 'codex'},
+  antigravity: {label: 'Antigravity', program: 'agy'},
+};
 
 export function harnessRecovery(choices: readonly HarnessChoice[]): Map<string, Recovery> {
   const rows = new Map<string, Recovery>();

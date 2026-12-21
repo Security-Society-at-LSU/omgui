@@ -1,8 +1,14 @@
 import type {HarnessChoice} from '../../../app/shared/api';
 
-export interface DraftScope { harness: string; project: string | null; workspaceRevision: number | undefined; }
+export interface DraftScope {
+  harness: string;
+  project: string | null;
+  workspaceRevision: number | undefined;
+}
 
-export function harnessIsReady(row: HarnessChoice | undefined): boolean { return Boolean(row && row.deferred !== true && row.unavailableReason === null); }
+export function harnessIsReady(row: HarnessChoice | undefined): boolean {
+  return Boolean(row && row.deferred !== true && row.unavailableReason === null);
+}
 
 export function draftHarness(harnesses: readonly HarnessChoice[] | null | undefined, preferred: string): string {
   if (!harnesses) return '';
@@ -11,16 +17,34 @@ export function draftHarness(harnesses: readonly HarnessChoice[] | null | undefi
   return harnesses.find(row => harnessIsReady(row))?.id ?? '';
 }
 
-export interface DraftHarnessCheck { id: string; status: 'checking' | 'failed'; message?: string; }
+export interface DraftHarnessCheck {
+  id: string;
+  status: 'checking' | 'failed';
+  message?: string;
+}
 
-interface DraftReadinessInput { harness: string; harnesses: readonly HarnessChoice[] | null; loadFailed: boolean; starting: boolean; modelReady: boolean; harnessCheck?: DraftHarnessCheck; }
+interface DraftReadinessInput {
+  harness: string;
+  harnesses: readonly HarnessChoice[] | null;
+  loadFailed: boolean;
+  starting: boolean;
+  modelReady: boolean;
+  harnessCheck?: DraftHarnessCheck;
+}
 
-type DraftReadiness = { cliReady: boolean; ready: boolean; block?: string; };
+type DraftReadiness = {
+  cliReady: boolean;
+  ready: boolean;
+  block?: string;
+};
 
 export function draftLaunchReadiness({harness, harnesses, loadFailed, starting, modelReady, harnessCheck}: DraftReadinessInput): DraftReadiness {
-  const row = harness ? harnesses?.find(entry => entry.id === harness) : undefined; const check = harnessCheck?.id === harness ? harnessCheck : undefined;
-  const checking = check?.status === 'checking'; const failed = check?.status === 'failed';
-  const cliReady = Boolean(harness && !starting && !loadFailed && harnessIsReady(row) && !checking && !failed); const ready = cliReady && (harness !== 'omp' || modelReady);
+  const row = harness ? harnesses?.find(entry => entry.id === harness) : undefined;
+  const check = harnessCheck?.id === harness ? harnessCheck : undefined;
+  const checking = check?.status === 'checking';
+  const failed = check?.status === 'failed';
+  const cliReady = Boolean(harness && !starting && !loadFailed && harnessIsReady(row) && !checking && !failed);
+  const ready = cliReady && (harness !== 'omp' || modelReady);
   if (ready) return {cliReady, ready};
   let block: string;
   if (starting) block = 'A session is already starting.';
@@ -43,22 +67,46 @@ export function draftLaunchReadiness({harness, harnesses, loadFailed, starting, 
   return {cliReady, ready: false, block};
 }
 
-interface HarnessProbeUpdate { harnesses: HarnessChoice[] | null; harnessCheck?: DraftHarnessCheck; }
-
-export function applyHarnessProbe(harnesses: HarnessChoice[] | null, id: string, rows: readonly HarnessChoice[] | null, failure?: string,): HarnessProbeUpdate {
-  const probed = rows?.find(row => row.id === id);
-  if (!probed || probed.deferred === true) {
-    const message = failure ?? (probed ? 'The host did not check this harness.' : 'The host did not return an availability result.'); return {harnesses, harnessCheck: {id, status: 'failed', message}};
-  }
-  const same = harnesses?.some(row => row.id === id && row.unavailableReason === probed.unavailableReason && row.deferred === probed.deferred);
-  return { harnesses: same ? harnesses : harnesses ? harnesses.map(row => row.id === id ? probed : row) : [probed], harnessCheck: undefined, };
+interface HarnessProbeUpdate {
+  harnesses: HarnessChoice[] | null;
+  harnessCheck?: DraftHarnessCheck;
 }
 
-export interface DraftModelReady { scope: DraftScope; ready: boolean; }
+export function applyHarnessProbe(
+  harnesses: HarnessChoice[] | null,
+  id: string,
+  rows: readonly HarnessChoice[] | null,
+  failure?: string,
+): HarnessProbeUpdate {
+  const probed = rows?.find(row => row.id === id);
+  if (!probed || probed.deferred === true) {
+    const message = failure ?? (probed ? 'The host did not check this harness.' : 'The host did not return an availability result.');
+    return {harnesses, harnessCheck: {id, status: 'failed', message}};
+  }
+  const same = harnesses?.some(row => row.id === id
+    && row.unavailableReason === probed.unavailableReason && row.deferred === probed.deferred);
+  return {
+    harnesses: same ? harnesses : harnesses ? harnesses.map(row => row.id === id ? probed : row) : [probed],
+    harnessCheck: undefined,
+  };
+}
 
-export function draftModelReady(state: DraftModelReady | undefined, scope: DraftScope): boolean { return state?.scope === scope && state.ready; }
+export interface DraftModelReady {
+  scope: DraftScope;
+  ready: boolean;
+}
 
-export function recordDraftModelReady(state: DraftModelReady | undefined, currentScope: DraftScope, scope: DraftScope, ready: boolean,): DraftModelReady | undefined {
-  if (scope !== currentScope) return state; if (state?.scope === scope && state.ready === ready) return state;
+export function draftModelReady(state: DraftModelReady | undefined, scope: DraftScope): boolean {
+  return state?.scope === scope && state.ready;
+}
+
+export function recordDraftModelReady(
+  state: DraftModelReady | undefined,
+  currentScope: DraftScope,
+  scope: DraftScope,
+  ready: boolean,
+): DraftModelReady | undefined {
+  if (scope !== currentScope) return state;
+  if (state?.scope === scope && state.ready === ready) return state;
   return {scope, ready};
 }

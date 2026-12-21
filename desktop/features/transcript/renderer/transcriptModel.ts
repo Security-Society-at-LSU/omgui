@@ -6,40 +6,51 @@ import {utf8Length} from '../../../app/shared/validation';
 type SessionInvalidation = Pick<SessionChanges, 'resync' | 'changed' | 'removed' | 'deltas'>;
 
 function sameCommands(before: Transcript['commands'], after: Transcript['commands']) {
-  if (before === after) return true; if (!before || !after || before.length !== after.length) return false;
+  if (before === after) return true;
+  if (!before || !after || before.length !== after.length) return false;
   return before.every(({name, description, aliases}, i) => {
     const other = after[i];
     return name === other.name && description === other.description && (aliases === other.aliases
-      || (aliases !== undefined && other.aliases !== undefined && aliases.length === other.aliases.length && aliases.every((alias, j) => alias === other.aliases![j])));
+      || (aliases !== undefined && other.aliases !== undefined && aliases.length === other.aliases.length
+        && aliases.every((alias, j) => alias === other.aliases![j])));
   });
 }
 
 export function sameTranscript(previous: Transcript, next: Transcript) {
-  const before = previous.todos; const after = next.todos;
+  const before = previous.todos;
+  const after = next.todos;
   return previous.cwd === next.cwd && previous.branch === next.branch && previous.mode === next.mode && previous.working === next.working && previous.status === next.status
     && previous.activeTurn === next.activeTurn && previous.disconnect === next.disconnect
     && previous.model === next.model
     && sameCommands(previous.commands, next.commands)
     && (before?.length ?? 0) === (after?.length ?? 0)
     && (!before?.length || before.every(({id, text, state, phase}, index) => {
-      const other = after![index]; return id === other.id && text === other.text && state === other.state && phase === other.phase;
+      const other = after![index];
+      return id === other.id && text === other.text && state === other.state && phase === other.phase;
     }))
     && previous.composerActivity?.kind === next.composerActivity?.kind
     && previous.composerActivity?.detail === next.composerActivity?.detail
     && previous.messages.length === next.messages.length
     && previous.messages.every((message, index) => {
-      const other = next.messages[index]; const a = message.activity; const b = other.activity;
+      const other = next.messages[index];
+      const a = message.activity;
+      const b = other.activity;
       return message.id === other.id && message.role === other.role && message.text === other.text
         && a?.kind === b?.kind && a?.label === b?.label && a?.status === b?.status && a?.durationMs === b?.durationMs
-        && (a?.fullOutput !== undefined && 'callId' in a.fullOutput ? a.fullOutput.callId : undefined) === (b?.fullOutput !== undefined && 'callId' in b.fullOutput ? b.fullOutput.callId : undefined)
+        && (a?.fullOutput !== undefined && 'callId' in a.fullOutput ? a.fullOutput.callId : undefined)
+          === (b?.fullOutput !== undefined && 'callId' in b.fullOutput ? b.fullOutput.callId : undefined)
         && (a?.fullOutput === undefined) === (b?.fullOutput === undefined)
         && a?.preview?.kind === b?.preview?.kind && a?.preview?.input === b?.preview?.input
         && a?.preview?.path === b?.preview?.path
         && a?.preview?.output === b?.preview?.output && a?.preview?.startedAt === b?.preview?.startedAt
         && message.images?.length === other.images?.length
-        && (!message.images || message.images.every((image, i) => image.key === other.images![i].key && image.label === other.images![i].label))
+        && (!message.images || message.images.every((image, i) =>
+          image.key === other.images![i].key && image.label === other.images![i].label))
         && message.files?.length === other.files?.length
-        && (!message.files || message.files.every((file, i) => { const next = other.files![i]; return file.name === next.name && file.kind === next.kind && file.bytes === next.bytes; }));
+        && (!message.files || message.files.every((file, i) => {
+          const next = other.files![i];
+          return file.name === next.name && file.kind === next.kind && file.bytes === next.bytes;
+        }));
     })
     && previous.decisions.length === next.decisions.length
     && (!previous.decisions.length || JSON.stringify(previous.decisions) === JSON.stringify(next.decisions));
@@ -47,16 +58,45 @@ export function sameTranscript(previous: Transcript, next: Transcript) {
 
 type Messages = Transcript['messages'];
 
-export interface TranscriptStore { subscribe(listener: () => void): () => void; getSnapshot(): TranscriptRead; getLayoutSnapshot(): TranscriptRead; getOutputRate(): number | undefined;
-  getCached(id: string | null): TranscriptRead | undefined; refresh(): void; select(id: string | null): void; invalidate(changes: SessionInvalidation): void; }
+export interface TranscriptStore {
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): TranscriptRead;
+  getLayoutSnapshot(): TranscriptRead;
+  getOutputRate(): number | undefined;
+  getCached(id: string | null): TranscriptRead | undefined;
+  refresh(): void;
+  select(id: string | null): void;
+  invalidate(changes: SessionInvalidation): void;
+}
 
 type Turn = {key: string | undefined; at: number};
 type CachedTranscript = {read?: TranscriptRead; checkedAt: number; turn?: Turn; cost: number};
 type SnapshotLoad = {early?: MessageDelta[]};
-type ActiveStream = { token: string; next: number; insert: number; turnStart: number; rows: Record<MessageDelta['role'], Map<string, number>>; assistant?: string;
-  output?: {since: number; last: number; bytes: number; rate?: number}; appends?: Map<number, string>; frame?: number; };
-type ActiveTranscript = { id: string; read: TranscriptRead; checkedAt: number; turn?: Turn; dirty: boolean; generation: number; pending: boolean; running: boolean; loading?: SnapshotLoad;
-  stream?: ActiveStream; superseded?: string; timer?: ReturnType<typeof setTimeout>; };
+type ActiveStream = {
+  token: string;
+  next: number;
+  insert: number;
+  turnStart: number;
+  rows: Record<MessageDelta['role'], Map<string, number>>;
+  assistant?: string;
+  output?: {since: number; last: number; bytes: number; rate?: number};
+  appends?: Map<number, string>;
+  frame?: number;
+};
+type ActiveTranscript = {
+  id: string;
+  read: TranscriptRead;
+  checkedAt: number;
+  turn?: Turn;
+  dirty: boolean;
+  generation: number;
+  pending: boolean;
+  running: boolean;
+  loading?: SnapshotLoad;
+  stream?: ActiveStream;
+  superseded?: string;
+  timer?: ReturnType<typeof setTimeout>;
+};
 
 const emptyRead: TranscriptRead = {id: null};
 const cacheAgeMs = 2 * 60_000;
@@ -67,7 +107,8 @@ const streamingThought = {kind: 'thought', label: 'Thinking…', status: 'stream
 const thinkingActivity = {kind: 'thinking'} as const;
 
 function startStream(token: string, messages: Messages): ActiveStream {
-  const rows = {assistant: new Map<string, number>(), reasoning: new Map<string, number>()}; let insert = messages.length;
+  const rows = {assistant: new Map<string, number>(), reasoning: new Map<string, number>()};
+  let insert = messages.length;
   while (insert && messages[insert - 1].role === 'queued') insert--;
   let turnStart = insert;
   while (turnStart && messages[turnStart - 1].role !== 'user') turnStart--;
@@ -78,26 +119,40 @@ const outputIdleMs = 2000;
 
 function recordOutput(stream: ActiveStream, bytes: number, at: number) {
   const sample = stream.output;
-  if (!sample || at - sample.last >= outputIdleMs) { stream.output = {since: at, last: at, bytes: 0}; return; }
-  sample.last = at; sample.bytes += bytes;
+  if (!sample || at - sample.last >= outputIdleMs) {
+    stream.output = {since: at, last: at, bytes: 0};
+    return;
+  }
+  sample.last = at;
+  sample.bytes += bytes;
   const ms = at - sample.since;
   if (ms < 500) return;
 
   const rate = sample.bytes / 4 * 1000 / ms;
-  sample.rate = sample.rate === undefined ? rate : (sample.rate + rate) / 2; sample.bytes = 0; sample.since = at;
+  sample.rate = sample.rate === undefined ? rate : (sample.rate + rate) / 2;
+  sample.bytes = 0;
+  sample.since = at;
 }
 
 function withMessages(data: Transcript, messages: Messages | undefined, thinking: boolean) {
   if (!messages) return data;
-  return thinking && !data.composerActivity ? {...data, messages, composerActivity: thinkingActivity} : {...data, messages};
+  return thinking && !data.composerActivity
+    ? {...data, messages, composerActivity: thinkingActivity}
+    : {...data, messages};
 }
 
 function flushAppends(data: Transcript, stream: ActiveStream, messages?: Messages, thinking = false) {
   if (stream.appends) {
     messages ??= data.messages.slice();
     for (const [index, append] of stream.appends) {
-      const row = messages[index]; const text = row.text + append;
-      if (row.role === 'reasoning') { messages[index] = {...row, text, activity: streamingThought}; thinking = true; } else { messages[index] = {...row, text}; }
+      const row = messages[index];
+      const text = row.text + append;
+      if (row.role === 'reasoning') {
+        messages[index] = {...row, text, activity: streamingThought};
+        thinking = true;
+      } else {
+        messages[index] = {...row, text};
+      }
     }
     stream.appends = undefined;
   }
@@ -106,24 +161,42 @@ function flushAppends(data: Transcript, stream: ActiveStream, messages?: Message
 
 function appendDeltas(id: string, data: Transcript, stream: ActiveStream, deltas: readonly MessageDelta[], defer: boolean, at: number) {
   let next = stream.next;
-  for (const delta of deltas) { if (delta.session !== id || delta.stream !== stream.token) continue; if (delta.from !== next || delta.to <= next) return undefined; next = delta.to; }
+  for (const delta of deltas) {
+    if (delta.session !== id || delta.stream !== stream.token) continue;
+    if (delta.from !== next || delta.to <= next) return undefined;
+    next = delta.to;
+  }
   stream.next = next;
 
-  let messages: Messages | undefined; let thinking = false; let bytes = 0;
+  let messages: Messages | undefined;
+  let thinking = false;
+  let bytes = 0;
   for (const {session, stream: token, id: rowId, role, text} of deltas) {
     if (session !== id || token !== stream.token || !text) continue;
-    stream.assistant = role === 'assistant' ? rowId : undefined; bytes += utf8Length(text);
-    const rows = stream.rows[role]; let index = rows.get(rowId);
+    stream.assistant = role === 'assistant' ? rowId : undefined;
+    bytes += utf8Length(text);
+    const rows = stream.rows[role];
+    let index = rows.get(rowId);
     if (index === undefined) {
-      for (let i = data.messages.length - 1; i >= 0; i--) { const row = data.messages[i]; if (row.id !== rowId || row.role !== role) continue; rows.set(rowId, i); index = i; break; }
+      for (let i = data.messages.length - 1; i >= 0; i--) {
+        const row = data.messages[i];
+        if (row.id !== rowId || row.role !== role) continue;
+        rows.set(rowId, i);
+        index = i;
+        break;
+      }
     }
     if (index !== undefined) {
       const appends = stream.appends ??= new Map();
       appends.set(index, (appends.get(index) ?? '') + text);
     } else {
       const row: Messages[number] = {id: rowId, role, text};
-      if (role === 'reasoning') { row.activity = streamingThought; thinking = true; }
-      (messages ??= data.messages.slice()).splice(stream.insert, 0, row); rows.set(rowId, stream.insert++);
+      if (role === 'reasoning') {
+        row.activity = streamingThought;
+        thinking = true;
+      }
+      (messages ??= data.messages.slice()).splice(stream.insert, 0, row);
+      rows.set(rowId, stream.insert++);
     }
   }
   if (bytes) recordOutput(stream, bytes, at);
@@ -131,9 +204,11 @@ function appendDeltas(id: string, data: Transcript, stream: ActiveStream, deltas
 }
 
 function transcriptCacheCost(data: Transcript) {
-  let cost = (data.cwd?.length ?? 0) + (data.branch?.length ?? 0) + (data.mode?.length ?? 0) + data.status.length + (data.disconnect?.length ?? 0) + (data.composerActivity?.detail?.length ?? 0);
+  let cost = (data.cwd?.length ?? 0) + (data.branch?.length ?? 0) + (data.mode?.length ?? 0)
+    + data.status.length + (data.disconnect?.length ?? 0) + (data.composerActivity?.detail?.length ?? 0);
   for (const {id, role, text, activity, images, files} of data.messages) {
-    cost += 128 + id.length + role.length + text.length + (activity?.label.length ?? 0) + (activity?.preview?.input.length ?? 0) + (activity?.preview?.output.length ?? 0)
+    cost += 128 + id.length + role.length + text.length + (activity?.label.length ?? 0)
+      + (activity?.preview?.input.length ?? 0) + (activity?.preview?.output.length ?? 0)
       + (activity?.preview?.path?.length ?? 0);
     if (images) for (const image of images) cost += 32 + image.label.length + (image.key?.length ?? 0);
     if (files) for (const file of files) cost += 32 + file.name.length + file.kind.length;
@@ -144,27 +219,50 @@ function transcriptCacheCost(data: Transcript) {
     for (const option of decision.options) cost += 32 + option.value.length + option.label.length;
   }
   for (const todo of data.todos ?? []) cost += 64 + todo.id.length + todo.text.length + (todo.phase?.length ?? 0);
-  for (const command of data.commands ?? []) { cost += 64 + command.name.length + (command.description?.length ?? 0); for (const alias of command.aliases ?? []) cost += 16 + alias.length; }
+  for (const command of data.commands ?? []) {
+    cost += 64 + command.name.length + (command.description?.length ?? 0);
+    for (const alias of command.aliases ?? []) cost += 16 + alias.length;
+  }
   return cost;
 }
 
 function turnKey(data: Transcript) {
   if (data.activeTurn !== undefined) return data.activeTurn;
-  for (let index = data.messages.length - 1; index >= 0; index--) { const message = data.messages[index]; if (message.role === 'user') return message.id; }
+  for (let index = data.messages.length - 1; index >= 0; index--) {
+    const message = data.messages[index];
+    if (message.role === 'user') return message.id;
+  }
 }
 
 type AnimationFrames = Pick<typeof globalThis, 'requestAnimationFrame' | 'cancelAnimationFrame'>;
 
 export function createTranscriptStore(load: (id: string) => Promise<Transcript>, now = () => performance.now(), frames: AnimationFrames = globalThis) {
-  const listeners = new Set<() => void>(); const cache = new Map<string, CachedTranscript>(); let cacheCost = 0; let selected: ActiveTranscript | undefined; let snapshot = emptyRead;
+  const listeners = new Set<() => void>();
+  const cache = new Map<string, CachedTranscript>();
+  let cacheCost = 0;
+  let selected: ActiveTranscript | undefined;
+  let snapshot = emptyRead;
   let layout = emptyRead;
 
-  function publish(read: TranscriptRead, textOnly = false) { if (read === snapshot) return; snapshot = read; if (!textOnly) layout = read; for (const listener of listeners) listener(); }
+  function publish(read: TranscriptRead, textOnly = false) {
+    if (read === snapshot) return;
+    snapshot = read;
+    if (!textOnly) layout = read;
+    for (const listener of listeners) listener();
+  }
 
-  function dropCached(id: string) { const entry = cache.get(id); if (entry) { cacheCost -= entry.cost; cache.delete(id); } return entry; }
+  function dropCached(id: string) {
+    const entry = cache.get(id);
+    if (entry) {
+      cacheCost -= entry.cost;
+      cache.delete(id);
+    }
+    return entry;
+  }
 
   function remember(entry: ActiveTranscript) {
-    const read = !entry.dirty && entry.read.data && now() - entry.checkedAt < cacheAgeMs ? entry.read : undefined; const cost = read?.data ? transcriptCacheCost(read.data) : 0;
+    const read = !entry.dirty && entry.read.data && now() - entry.checkedAt < cacheAgeMs ? entry.read : undefined;
+    const cost = read?.data ? transcriptCacheCost(read.data) : 0;
     const stored = cost <= cacheBudget ? read : undefined;
     if (!stored && !entry.turn) return;
     cache.set(entry.id, {read: stored, checkedAt: entry.checkedAt, turn: entry.turn, cost: stored ? cost : 0});
@@ -172,7 +270,11 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     while (cache.size > cacheLimit || cacheCost > cacheBudget) dropCached(cache.keys().next().value!);
   }
 
-  function getCached(id: string | null) { if (id === null) return emptyRead; const entry = cache.get(id); return entry?.read && now() - entry.checkedAt < cacheAgeMs ? entry.read : undefined; }
+  function getCached(id: string | null) {
+    if (id === null) return emptyRead;
+    const entry = cache.get(id);
+    return entry?.read && now() - entry.checkedAt < cacheAgeMs ? entry.read : undefined;
+  }
 
   function stopStream(entry: ActiveTranscript, keepAppends: boolean) {
     const stream = entry.stream;
@@ -184,71 +286,122 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
 
   function receiveDeltas(entry: ActiveTranscript, deltas: readonly MessageDelta[] | undefined) {
     if (!deltas) return false;
-    const {loading, stream} = entry; let latest: MessageDelta | undefined;
+    const {loading, stream} = entry;
+    let latest: MessageDelta | undefined;
     for (const delta of deltas) {
       if (delta.session !== entry.id) continue;
       latest = delta;
       if (loading && !entry.pending && entry.timer === undefined && entry.superseded !== delta.stream) {
-        if (loading.early && loading.early.length >= 512) { queueRead(entry); return true; }
+        if (loading.early && loading.early.length >= 512) {
+          queueRead(entry);
+          return true;
+        }
         (loading.early ??= []).push(delta);
       }
     }
-    if (!latest) return false; if (entry.superseded === latest.stream) return true;
-    if (loading && entry.timer === undefined) { entry.dirty = true; return true; }
-    if (!stream || stream.token !== latest.stream) { queueRead(entry); return true; }
+    if (!latest) return false;
+    if (entry.superseded === latest.stream) return true;
+    if (loading && entry.timer === undefined) {
+      entry.dirty = true;
+      return true;
+    }
+    if (!stream || stream.token !== latest.stream) {
+      queueRead(entry);
+      return true;
+    }
 
-    const previous = entry.read.data!; const at = now(); const data = appendDeltas(entry.id, previous, stream, deltas, true, at);
-    if (!data) { queueRead(entry); return true; }
-    entry.superseded = undefined; entry.checkedAt = at;
+    const previous = entry.read.data!;
+    const at = now();
+    const data = appendDeltas(entry.id, previous, stream, deltas, true, at);
+    if (!data) {
+      queueRead(entry);
+      return true;
+    }
+    entry.superseded = undefined;
+    entry.checkedAt = at;
     if (stream.appends && stream.frame === undefined) {
       stream.frame = frames.requestAnimationFrame(() => {
         if (entry !== selected || stream !== entry.stream) return;
         stream.frame = undefined;
-        const before = entry.read.data!; let currentTurnOnly = true;
-        if (stream.appends) for (const index of stream.appends.keys()) { if (index < stream.turnStart) currentTurnOnly = false; }
+        const before = entry.read.data!;
+        let currentTurnOnly = true;
+        if (stream.appends) for (const index of stream.appends.keys()) {
+          if (index < stream.turnStart) currentTurnOnly = false;
+        }
         const data = flushAppends(before, stream);
-        entry.read = {...entry.read, data, streamingId: stream.assistant}; publish(entry.read, currentTurnOnly && data.composerActivity === before.composerActivity);
+        entry.read = {...entry.read, data, streamingId: stream.assistant};
+        publish(entry.read, currentTurnOnly && data.composerActivity === before.composerActivity);
       });
     }
-    if (data !== previous) { entry.read = {...entry.read, data, streamingId: stream.assistant}; publish(entry.read); }
+    if (data !== previous) {
+      entry.read = {...entry.read, data, streamingId: stream.assistant};
+      publish(entry.read);
+    }
     return true;
   }
 
-  function retireStream(entry: ActiveTranscript, token: string | undefined) { if (token !== undefined) entry.superseded = token; }
+  function retireStream(entry: ActiveTranscript, token: string | undefined) {
+    if (token !== undefined) entry.superseded = token;
+  }
 
   async function drain(entry: ActiveTranscript) {
     entry.running = true;
     while (entry === selected && entry.pending) {
       entry.pending = false;
-      const {generation} = entry; const loading: SnapshotLoad = entry.loading = {};
+      const {generation} = entry;
+      const loading: SnapshotLoad = entry.loading = {};
       try {
         const data = await load(entry.id);
         entry.loading = undefined;
         if (entry !== selected) continue;
-        if (generation !== entry.generation) { retireStream(entry, data.stream); continue; }
-        const previous = entry.read; const before = previous.data; let next = data;
-        if (before && sameTranscript(before, data)) { next = before.stream === data.stream ? before : {...before, stream: data.stream}; }
+        if (generation !== entry.generation) {
+          retireStream(entry, data.stream);
+          continue;
+        }
+        const previous = entry.read;
+        const before = previous.data;
+        let next = data;
+        if (before && sameTranscript(before, data)) {
+          next = before.stream === data.stream ? before : {...before, stream: data.stream};
+        }
         if (before?.stream !== data.stream) retireStream(entry, before?.stream);
         if (data.stream !== undefined) {
           if (entry.timer !== undefined) queueRead(entry);
           if (!entry.pending) {
-            const stream = startStream(data.stream, next.messages); const early = loading.early;
+            const stream = startStream(data.stream, next.messages);
+            const early = loading.early;
             const superseded = early && early.at(-1)!.stream !== stream.token && early.some(delta => delta.stream === stream.token);
             const reconciled = superseded ? undefined : early ? appendDeltas(entry.id, next, stream, early, false, now()) : next;
-            if (reconciled) { entry.stream = stream; if (stream.next) entry.superseded = undefined; next = reconciled; } else { queueRead(entry); }
+            if (reconciled) {
+              entry.stream = stream;
+              if (stream.next) entry.superseded = undefined;
+              next = reconciled;
+            } else {
+              queueRead(entry);
+            }
           }
         }
-        if (data.working) { const key = turnKey(data); if (!entry.turn || entry.turn.key !== key) entry.turn = {key, at: now()}; } else { entry.turn = undefined; }
-        entry.checkedAt = now(); entry.dirty = entry.pending || entry.timer !== undefined;
+        if (data.working) {
+          const key = turnKey(data);
+          if (!entry.turn || entry.turn.key !== key) entry.turn = {key, at: now()};
+        } else {
+          entry.turn = undefined;
+        }
+        entry.checkedAt = now();
+        entry.dirty = entry.pending || entry.timer !== undefined;
         if (next !== before || previous.error || previous.revalidating || previous.startedAt !== entry.turn?.at) {
-          entry.read = {id: entry.id, data: next, startedAt: entry.turn?.at, streamingId: entry.stream?.assistant}; publish(entry.read);
+          entry.read = {id: entry.id, data: next, startedAt: entry.turn?.at, streamingId: entry.stream?.assistant};
+          publish(entry.read);
         }
       } catch (error) {
         entry.loading = undefined;
         if (entry !== selected || generation !== entry.generation) continue;
         entry.dirty = true;
         const message = error instanceof Error && error.message ? error.message : 'The desktop service did not respond.';
-        if (message !== entry.read.error) { entry.read = {...entry.read, error: message}; publish(entry.read); }
+        if (message !== entry.read.error) {
+          entry.read = {...entry.read, error: message};
+          publish(entry.read);
+        }
       }
     }
     entry.running = false;
@@ -258,33 +411,101 @@ export function createTranscriptStore(load: (id: string) => Promise<Transcript>,
     if (entry !== selected) return;
     stopStream(entry, false);
     if (entry.loading) entry.loading.early = undefined;
-    entry.dirty ||= dirty; clearTimeout(entry.timer); entry.timer = undefined; entry.pending = true;
+    entry.dirty ||= dirty;
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
+    entry.pending = true;
     if (!entry.running) void drain(entry);
   }
 
-  function refresh() { if (selected) queueRead(selected); }
+  function refresh() {
+    if (selected) queueRead(selected);
+  }
 
-  function invalidateCached(entry: CachedTranscript) { cacheCost -= entry.cost; entry.read = undefined; entry.cost = 0; }
+  function invalidateCached(entry: CachedTranscript) {
+    cacheCost -= entry.cost;
+    entry.read = undefined;
+    entry.cost = 0;
+  }
 
-  return { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; }, getSnapshot: () => snapshot, getLayoutSnapshot: () => layout,
-    getOutputRate() { const sample = selected?.stream?.output; return sample && now() - sample.last < outputIdleMs ? sample.rate : undefined; }, getCached, refresh, refetch(id: string, block = true) {
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getSnapshot: () => snapshot,
+    getLayoutSnapshot: () => layout,
+    getOutputRate() {
+      const sample = selected?.stream?.output;
+      return sample && now() - sample.last < outputIdleMs ? sample.rate : undefined;
+    },
+    getCached,
+    refresh,
+    refetch(id: string, block = true) {
       const entry = selected;
-      if (entry?.id !== id) { const cached = cache.get(id); if (cached) invalidateCached(cached); return; }
+      if (entry?.id !== id) {
+        const cached = cache.get(id);
+        if (cached) invalidateCached(cached);
+        return;
+      }
       entry.generation++;
-      if (block && entry.read.data && !entry.read.revalidating) { entry.read = {...entry.read, revalidating: true}; publish(entry.read); }
-      queueRead(entry); }, select(id: string | null) { if (selected?.id === id) return;
-      if (selected) { clearTimeout(selected.timer); if (selected.loading) selected.loading.early = undefined; stopStream(selected, true); remember(selected); }
-      if (id === null) { selected = undefined; publish(emptyRead); return; }
-      const read = getCached(id); const cached = dropCached(id);
+      if (block && entry.read.data && !entry.read.revalidating) {
+        entry.read = {...entry.read, revalidating: true};
+        publish(entry.read);
+      }
+      queueRead(entry);
+    },
+    select(id: string | null) {
+      if (selected?.id === id) return;
+      if (selected) {
+        clearTimeout(selected.timer);
+        if (selected.loading) selected.loading.early = undefined;
+        stopStream(selected, true);
+        remember(selected);
+      }
+      if (id === null) {
+        selected = undefined;
+        publish(emptyRead);
+        return;
+      }
+      const read = getCached(id);
+      const cached = dropCached(id);
       const entry: ActiveTranscript = selected = {id, read: read ? {...read, revalidating: true} : {id},
         checkedAt: cached?.checkedAt ?? 0, turn: cached?.turn, dirty: !read, generation: 0, pending: false, running: false};
-      publish(entry.read); queueRead(entry, false); }, invalidate({resync, changed, removed, deltas}: SessionInvalidation) {
-      if (resync) { for (const entry of cache.values()) invalidateCached(entry); } else { for (const id of changed) { const entry = cache.get(id); if (entry) invalidateCached(entry); } }
+      publish(entry.read);
+      queueRead(entry, false);
+    },
+    invalidate({resync, changed, removed, deltas}: SessionInvalidation) {
+      if (resync) {
+        for (const entry of cache.values()) invalidateCached(entry);
+      } else {
+        for (const id of changed) {
+          const entry = cache.get(id);
+          if (entry) invalidateCached(entry);
+        }
+      }
       for (const id of removed) dropCached(id);
       if (!selected) return;
       const entry = selected;
-      if (removed.includes(entry.id)) { entry.generation++; entry.turn = undefined; retireStream(entry, entry.read.data?.stream); stopStream(entry, false); entry.read = {id: entry.id};
-        publish(entry.read); queueRead(entry); } else if (resync) { queueRead(entry); } else if (changed.includes(entry.id) && !receiveDeltas(entry, deltas)) { const data = entry.read.data;
-        if ((data?.stream !== undefined && data.composerActivity?.kind !== 'tool') || entry.loading?.early) { queueRead(entry); } else { entry.dirty = true;
-          entry.timer ??= setTimeout(() => queueRead(entry), transcriptCoalesceMs); } } }, };
+      if (removed.includes(entry.id)) {
+        entry.generation++;
+        entry.turn = undefined;
+        retireStream(entry, entry.read.data?.stream);
+        stopStream(entry, false);
+        entry.read = {id: entry.id};
+        publish(entry.read);
+        queueRead(entry);
+      } else if (resync) {
+        queueRead(entry);
+      } else if (changed.includes(entry.id) && !receiveDeltas(entry, deltas)) {
+        const data = entry.read.data;
+        if ((data?.stream !== undefined && data.composerActivity?.kind !== 'tool') || entry.loading?.early) {
+          queueRead(entry);
+        } else {
+          entry.dirty = true;
+          entry.timer ??= setTimeout(() => queueRead(entry), transcriptCoalesceMs);
+        }
+      }
+    },
+  };
 }

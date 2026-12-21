@@ -8,7 +8,13 @@ const Selection = createContext<TranscriptStore | null>(null);
 
 function useSelection(store: TranscriptStore, id: string | null) {
   const subscribe = useMessageChanges();
-  useLayoutEffect(() => { const unsubscribe = subscribe(store.invalidate); return () => { unsubscribe(); store.select(null); }; }, [subscribe, store]);
+  useLayoutEffect(() => {
+    const unsubscribe = subscribe(store.invalidate);
+    return () => {
+      unsubscribe();
+      store.select(null);
+    };
+  }, [subscribe, store]);
   useLayoutEffect(() => { store.select(id); }, [id, store]);
 }
 
@@ -17,20 +23,26 @@ export function SelectedTranscript({store, id, children}: {store: TranscriptStor
   return createElement(Selection, {value: store}, children);
 }
 
-export function useLiveTranscript() { const store = useContext(Selection)!; return useSyncExternalStore(store.subscribe, store.getSnapshot); }
+export function useLiveTranscript() {
+  const store = useContext(Selection)!;
+  return useSyncExternalStore(store.subscribe, store.getSnapshot);
+}
 
 export function useDelegatedTranscript(id: string) {
   const [store] = useState(() => createTranscriptStore(session => client().transcript(session)));
   useSelection(store, id);
-  const selected = useSyncExternalStore(store.subscribe, store.getSnapshot); return {read: currentRead(store, selected, id), retry: store.refresh};
+  const selected = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  return {read: currentRead(store, selected, id), retry: store.refresh};
 }
 
 export function useSelectedTranscript(id: string | null) {
-  const store = useContext(Selection)!; const selected = useSyncExternalStore(store.subscribe, store.getLayoutSnapshot);
+  const store = useContext(Selection)!;
+  const selected = useSyncExternalStore(store.subscribe, store.getLayoutSnapshot);
   return {read: currentRead(store, selected, id), retry: store.refresh, outputRate: store.getOutputRate};
 }
 
 function currentRead(store: TranscriptStore, selected: TranscriptRead, id: string | null): TranscriptRead {
   if (selected.id === id) return selected;
-  const cached = store.getCached(id); return cached ? {...cached, revalidating: true} : {id};
+  const cached = store.getCached(id);
+  return cached ? {...cached, revalidating: true} : {id};
 }

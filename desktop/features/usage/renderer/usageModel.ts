@@ -7,7 +7,8 @@ type Peak = {fraction: number; stale: boolean; fallbackAt?: number};
 export type UsagePeaks = Record<(typeof usageWindows)[number], Peak | null>;
 
 export function isStale(limit: UsageLimit, now: number) {
-  return limit.stale === true || (limit.reportedAt !== null && now - limit.reportedAt >= USAGE_REFRESH_MS) || (limit.resetsAt !== null && limit.resetsAt <= now);
+  return limit.stale === true || (limit.reportedAt !== null && now - limit.reportedAt >= USAGE_REFRESH_MS) ||
+    (limit.resetsAt !== null && limit.resetsAt <= now);
 }
 
 export function usagePeaks(accounts: Iterable<UsageAccount>, now: number) {
@@ -15,25 +16,39 @@ export function usagePeaks(accounts: Iterable<UsageAccount>, now: number) {
   for (const account of accounts) for (const limit of account.limits) {
     const {window, fraction} = limit;
     if ((window !== '5h' && window !== '7d') || fraction === null) continue;
-    const old = windows[window]; const stale = isStale(limit, now);
+    const old = windows[window];
+    const stale = isStale(limit, now);
     if (!old || fraction > old.fraction || (fraction === old.fraction && old.stale && !stale)) {
-      windows[window] = limit.stale && limit.reportedAt !== null ? {fraction, stale, fallbackAt: limit.reportedAt} : {fraction, stale};
+      windows[window] = limit.stale && limit.reportedAt !== null
+        ? {fraction, stale, fallbackAt: limit.reportedAt}
+        : {fraction, stale};
     }
   }
   return windows;
 }
 
-export function* usageAccounts(report: UsageReport | undefined): Iterable<UsageAccount> { if (!report) return; for (const provider of report.providers) yield* provider.accounts; }
+export function* usageAccounts(report: UsageReport | undefined): Iterable<UsageAccount> {
+  if (!report) return;
+  for (const provider of report.providers) yield* provider.accounts;
+}
 
-export function percent(fraction: number) { const rounded = Math.round(fraction * 100); return fraction > 0 && rounded === 0 ? '<1%' : `${rounded}%`; }
+export function percent(fraction: number) {
+  const rounded = Math.round(fraction * 100);
+  return fraction > 0 && rounded === 0 ? '<1%' : `${rounded}%`;
+}
 
 export function selectedAccount(selection: UsageSelection, report?: UsageReport): UsageAccount | undefined {
   const provider = report?.providers.find(row => row.id === selection.provider.id);
-  if (!provider) return; if (provider === selection.provider) return selection.account;
+  if (!provider) return;
+  if (provider === selection.provider) return selection.account;
   const {label} = selection.account;
   if (selection.provider.accounts.some(row => row !== selection.account && row.label === label)) return;
   let match: UsageAccount | undefined;
-  for (const row of provider.accounts) { if (row.label !== label) continue; if (match) return; match = row; }
+  for (const row of provider.accounts) {
+    if (row.label !== label) continue;
+    if (match) return;
+    match = row;
+  }
   return match;
 }
 
