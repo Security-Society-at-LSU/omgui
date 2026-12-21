@@ -8,12 +8,15 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn tool(mapper: &mut Mapper, id: &str, name: &str, input: Value, text: &str, output: Value) {
-    mapper.handle(json!({"type":"assistant","message":{"id":id,"content":[
-        {"type":"tool_use","id":id,"name":name,"input":input}
-    ]}})).unwrap();
-    mapper.handle(json!({"type":"user","message":{"content":[
-        {"type":"tool_result","tool_use_id":id,"content":text}
-    ]},"tool_use_result":output})).unwrap();
+    mapper.test_tool(id, name, input, text, None, Some(output));
+}
+
+fn check_call(dom: &Dom, id: &str, status: CallStatus, text: &str) {
+    let call = dom.iter().find(|node| node.str_attr(attr::CALL_ID) == Some(id)).unwrap();
+    assert_eq!(call.str_attr(attr::STATUS), Some(status.as_str()), "{id}");
+    let result = dom.children_of_kind(call.id, E::Result).next().unwrap();
+    assert_eq!(result.bool_attr(attr::IS_ERROR), Some(status == CallStatus::Error), "{id}");
+    assert_eq!(result.text, text, "{id}");
 }
 
 fn listed_fixture(session: &str) -> (Arc<MemorySink>, Mapper, NodeId, NodeId) {
@@ -61,11 +64,7 @@ fn claude_task_update_journals_text_only_and_batched_results_per_call() {
         ("outer-error", CallStatus::Error, "Task updated"),
         ("read", CallStatus::Done, "File contents"),
     ] {
-        let call = dom.iter().find(|node| node.str_attr(attr::CALL_ID) == Some(id)).unwrap();
-        assert_eq!(call.str_attr(attr::STATUS), Some(status.as_str()), "{id}");
-        let result = dom.children_of_kind(call.id, E::Result).next().unwrap();
-        assert_eq!(result.bool_attr(attr::IS_ERROR), Some(status == CallStatus::Error), "{id}");
-        assert_eq!(result.text, text, "{id}");
+        check_call(&dom, id, status, text);
     }
 }
 
@@ -80,12 +79,7 @@ fn claude_task_plan_waits_for_a_recognized_result_before_reconciling() {
         ("unknown-state", "Task updated", json!({"success":true,"taskId":"1","statusChange":{"to":"waiting"}})),
     ] {
         tool(&mut mapper, call, "TaskUpdate", json!({"taskId":"1","status":"completed"}), reply, structured);
-        let dom = sink.dom();
-        let node = dom.iter().find(|node| node.str_attr(attr::CALL_ID) == Some(call)).unwrap();
-        assert_eq!(node.str_attr(attr::STATUS), Some(CallStatus::Done.as_str()));
-        let result = dom.children_of_kind(node.id, E::Result).next().unwrap();
-        assert_eq!(result.bool_attr(attr::IS_ERROR), Some(false));
-        assert_eq!(result.text, reply);
+        check_call(&sink.dom(), call, CallStatus::Done, reply);
     }
     for (call, fields, expected) in [("nothing", json!([]), "First"), ("subject-only", json!(["subject"]), "Partial")] {
         tool(&mut mapper, call, "TaskUpdate", json!({"taskId":"1","status":"completed","subject":"Partial"}), "Updated",
@@ -131,12 +125,7 @@ fn claude_todo_write_requires_a_recognized_reply_before_replacing_rows() {
     tool(&mut mapper, "partial", "TodoWrite", json!({"todos":[]}), "Result",
         json!({"newTodos":[{"content":"Changed","status":"completed"},{}]}));
     tool(&mut mapper, "rejected", "TodoWrite", json!({"todos":[]}), "Todos have been modified successfully.", json!({"success":false,"newTodos":[]}));
-    mapper.handle(json!({"type":"assistant","message":{"id":"error","content":[
-        {"type":"tool_use","id":"error","name":"TodoWrite","input":{"todos":[]}}
-    ]}})).unwrap();
-    mapper.handle(json!({"type":"user","message":{"content":[
-        {"type":"tool_result","tool_use_id":"error","is_error":true,"content":"Todos have been modified successfully."}
-    ]},"tool_use_result":{"newTodos":[]}})).unwrap();
+    mapper.test_tool("error", "TodoWrite", json!({"todos":[]}), "Todos have been modified successfully.", Some(true), Some(json!({"newTodos":[]})));
     assert_eq!(current(&sink.dom()), initial);
 
     tool(&mut mapper, "confirmed", "TodoWrite", json!({"todos":[]}), "Result",

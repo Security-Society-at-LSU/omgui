@@ -35,8 +35,7 @@ fn transcript_and_metadata_links_are_ineligible() {
 
 fn setup(session: &str) -> (SessionConfig, Mapper, Arc<MemorySink>) {
     let config = SessionConfig { session_id: session.into(), ..Default::default() };
-    let sink = Arc::new(MemorySink::new());
-    let mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mapper) = Mapper::for_test(&config);
     (config, mapper, sink)
 }
 
@@ -52,8 +51,8 @@ fn initialized<const N: usize>(session: &str) -> (Mapper, Arc<MemorySink>, Promp
     (mapper, sink, Prompt { text: "fixture".into(), ..Default::default() }, ids)
 }
 
-fn reattach(dom: &Dom) -> Mapper {
-    Mapper::attach(Arc::new(MemorySink::from_dom(dom.clone())), dom).unwrap()
+fn user<'a>(dom: &'a Dom, uuid: &str) -> &'a Node {
+    dom.iter().find(|n| n.is_user_message() && n.str_attr(attr::ID) == Some(uuid)).unwrap()
 }
 
 #[cfg(unix)]
@@ -98,10 +97,10 @@ fn a_rewind_after_an_unconfirmed_opening_requires_a_retained_native_user() {
         mapper.handle(success(id)).unwrap();
     }
     let dom = sink.dom();
-    let attached = reattach(&dom);
+    let (_, attached) = Mapper::reattach_for_test(&dom);
     let adapter = ClaudeAdapter::with_executable("claude");
     for (index, id) in [&missing, &first_native, &later].into_iter().enumerate() {
-        let node = dom.iter().find(|n| n.is_user_message() && n.str_attr(attr::ID) == Some(id.as_str())).unwrap();
+        let node = user(&dom, id);
         let eligible = index == 2;
         assert_eq!(adapter.can_rewind_message(&dom, node.id), eligible);
         for state in [&mapper, &attached] {
@@ -128,11 +127,11 @@ fn rejected_opening_write_is_ineligible_for_rewind_and_fork() {
     assert_eq!(mapper.state(), SessionState::Closed);
 
     let dom = sink.dom();
-    let user = dom.iter().find(|n| n.is_user_message() && n.str_attr(attr::ID) == Some(rejected.as_str())).unwrap();
+    let user = user(&dom, &rejected);
     assert_eq!(user.str_attr(attr::STATUS), Some("error"));
     assert!(rewind_checkpoint(&dom).is_none());
     assert!(resume_args(&dom, true, None).unwrap().contains(&format!("--resume-session-at={previous}")));
-    let attached = reattach(&dom);
+    let (_, attached) = Mapper::reattach_for_test(&dom);
     for state in [&*mapper, &attached] {
         assert_eq!(state.rewind_target(&previous, previous_turn, 0), Some(previous_turn));
         assert_eq!(state.rewind_target(&rejected, user.id, 1), None);
@@ -168,8 +167,7 @@ async fn opening_enqueued_after_child_stdin_closed_never_becomes_a_checkpoint() 
         let uuid = user.str_attr(attr::ID).unwrap();
         assert_eq!(user.text, "lost prompt");
         assert_eq!(user.str_attr(attr::STATUS), Some(if closed { "error" } else { "streaming" }));
-        let attached_sink = Arc::new(MemorySink::from_dom(dom.clone()));
-        let attached = Mapper::attach(attached_sink.clone(), &dom).unwrap();
+        let (attached_sink, attached) = Mapper::reattach_for_test(&dom);
         for mapper in [&*shared.mapper.locked(), &attached] {
             assert_eq!(mapper.rewind_target(uuid, user.id, 0), None);
         }
@@ -228,7 +226,7 @@ async fn recovered_receipt_and_live_and_reattached_checkpoints_require_the_same_
         let (delivery, uuid) = tokio::join!(dispatch, produce);
         if scoped { delivery.unwrap(); } else { assert!(matches!(delivery, Err(DeliveryError::Uncertain(_)))); }
         let dom = sink.dom();
-        let attached = reattach(&dom);
+        let (_, attached) = Mapper::reattach_for_test(&dom);
         assert_eq!(shared.mapper.locked().prompt_confirmed(&uuid), scoped);
         assert_eq!(attached.prompt_confirmed(&uuid), scoped);
         assert_eq!(rewind_checkpoint(&dom).map(|(_, cursor)| cursor.to_string()), scoped.then_some(uuid));
@@ -261,7 +259,7 @@ async fn foreign_only_recovered_frames_wait_for_receipt_deadline_and_cannot_conf
     assert!(!shared.mapper.locked().prompt_confirmed(&uuid));
     let dom = sink.dom();
     assert!(rewind_checkpoint(&dom).is_none());
-    let attached = reattach(&dom);
+    let (_, attached) = Mapper::reattach_for_test(&dom);
     assert!(!attached.prompt_confirmed(&uuid));
     session.rpc.kill();
 }
@@ -281,20 +279,20 @@ fn durable_resume_cursor_only_advances_to_a_confirmed_opening() {
         let (completion, mut receipt) = oneshot::channel();
         let evidence = OpeningEvidence::Recovered { destination: Some(session.clone()), completion };
         mapper.submit_opening_prompt(&prompt, &id, evidence, || Ok(())).unwrap();
-        match case {
-            "uncorrelated" => { mapper.handle(json!({"type":"result","subtype":"success","session_id":session})).unwrap(); }
-            "expired" => {
-                mapper.abandon_receipt(Some(&id));
-                mapper.handle(terminal(&id)).unwrap();
-            }
-            _ => { mapper.handle(terminal(&id)).unwrap(); }
+        if case == "expired" {
+            mapper.abandon_receipt(Some(&id));
         }
+        let frame = if case == "uncorrelated" {
+            json!({"type":"result","subtype":"success","session_id":session})
+        } else {
+            terminal(&id)
+        };
+        mapper.handle(frame).unwrap();
         let dom = sink.dom();
         assert_eq!(receipt.try_recv().is_ok(), case == "acknowledged");
         let expected = if case == "acknowledged" { &id } else { &previous };
         assert_eq!(dom.root().unwrap().str_attr(RESUME_AT_ATTR), Some(expected.as_str()));
-        let reopened = Arc::new(MemorySink::from_dom(dom.clone()));
-        let attached = Mapper::attach(reopened.clone(), &dom).unwrap();
+        let (reopened, attached) = Mapper::reattach_for_test(&dom);
         assert_eq!(attached.prompt_confirmed(&id), case == "acknowledged");
         assert!(resume_args(&reopened.dom(), false, None).unwrap().contains(&format!("--resume-session-at={expected}")));
     }
@@ -377,7 +375,7 @@ fn interrupt_preserves_result_receipts_in_both_orders_even_when_rejected() {
             assert_eq!(status(&consumed), Some("done"));
             assert_eq!(status(&omitted), Some(if accepted { "cancelled" } else { "streaming" }));
             assert_eq!(rewind_checkpoint(&dom).unwrap().1.to_string(), consumed);
-            let restored = reattach(&dom);
+            let (_, restored) = Mapper::reattach_for_test(&dom);
             assert!(restored.prompt_confirmed(&consumed));
             assert!(!restored.prompt_confirmed(&omitted));
         }
@@ -478,10 +476,10 @@ fn only_consumed_steers_are_ordered_native_checkpoints_live_and_after_attach() {
     assert_eq!(mapper.state(), SessionState::Running);
     mapper.handle(success(&target)).unwrap();
     let dom = sink.dom();
-    let reattached = reattach(&dom);
+    let (_, reattached) = Mapper::reattach_for_test(&dom);
     let adapter = ClaudeAdapter::with_executable("claude");
     for (id, eligible) in [(&opening, true), (&first, false), (&second, false), (&target, true), (&failed, false)] {
-        let node = dom.iter().find(|node| node.is_user_message() && node.str_attr(attr::ID) == Some(id.as_str())).unwrap();
+        let node = user(&dom, id);
         assert_eq!(adapter.can_rewind_message(&dom, node.id), eligible);
     }
     for state in [&mapper, &reattached] {
@@ -511,7 +509,7 @@ async fn silent_queue_drain_expires_without_confirming_delivery_or_accepting_lat
     shared.on_notification("command_lifecycle", json!({"type":"command_lifecycle","command_uuid":"queued","state":"started"})).await;
     assert_eq!(*shared.state.borrow(), SessionState::Closed);
     let dom = sink.dom();
-    let queued = dom.iter().find(|node| node.is_user_message() && node.str_attr(attr::ID) == Some("queued")).unwrap();
+    let queued = user(&dom, "queued");
     assert_eq!(queued.str_attr(attr::STATUS), Some("error"));
     assert!(!confirmed_message(queued));
 }

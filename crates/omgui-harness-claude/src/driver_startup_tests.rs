@@ -3,7 +3,7 @@
 use super::*;
 use omgui_account_api::McpServerSpec;
 use omgui_core_api::writer::DomWriter;
-use omgui_core::MemorySink;
+use omgui_harness::testing::assert_startup_error;
 
 const CURSOR: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -33,8 +33,7 @@ fn startup(dir: &Path, kind: &str, session_id: &str, native: &str, attribute: &'
         }],
         ..SessionConfig::default()
     };
-    let sink = Arc::new(MemorySink::new());
-    Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, _) = Mapper::for_test(&config);
     let root = sink.dom().root().unwrap().id;
     let writer = DomWriter::new(&*sink);
     writer.set(root, attr::NATIVE_ID, native).unwrap();
@@ -57,8 +56,7 @@ async fn boot_and_mcp_timeouts_distinguish_stages_and_retry_only_registration() 
         let result = adapter.launch(config, mapper, &resume_args(&dom, false, None).unwrap()).await;
         if let Some(message) = message {
             let error = result.err().expect("startup should time out");
-            assert_eq!(error.code, Errc::Timeout);
-            assert!(error.message.contains(message), "{error}", error = error.message);
+            assert_startup_error(&error, Errc::Timeout, message);
         } else {
             result.expect("MCP retry should succeed").shutdown().await.unwrap();
         }
@@ -92,8 +90,7 @@ async fn reopening_a_confirmed_rewind_keeps_its_native_lineage_on_mcp_timeout() 
         let directory = tempfile::tempdir().unwrap();
         let (adapter, config, sink) = startup(directory.path(), "mcp-timeout", "rewind-reopen-fixture", NATIVE_ID, attribute, value);
         let error = adapter.resume(config, &sink.dom(), sink.clone()).await.err().expect("a rewind must not launch a fresh conversation");
-        assert_eq!(error.code, Errc::Timeout);
-        assert!(error.message.contains("MCP registration"), "{error}", error = error.message);
+        assert_startup_error(&error, Errc::Timeout, "MCP registration");
         let launches = std::fs::read_to_string(directory.path().join("attempts")).unwrap();
         assert_eq!(launches.lines().count(), 1);
         assert!(launches.contains(&format!("--resume={NATIVE_ID}")));

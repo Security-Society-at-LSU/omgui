@@ -2,6 +2,12 @@ use super::*;
 use omgui_core::MemorySink;
 use omgui_core_api::{Draft, PatchSink};
 
+impl Mapper {
+    fn test_frame(&mut self, w: &DomWriter, frame: Json) {
+        self.apply(Input::Frame(Incoming::from_json(frame)), w).unwrap();
+    }
+}
+
 fn setup() -> (MemorySink, Mapper) {
     let sink = MemorySink::new();
     let attrs: Vec<(&str, Value)> = vec![(attr::ID, "s1".into()), (attr::HARNESS, "omp".into()), (attr::NODE, "n1".into()), (attr::CREATED, 1_i64.into())];
@@ -33,7 +39,7 @@ fn late_text_and_usage_follow_the_message_not_the_content_index() {
         update("m", json!({"type":"done"})),
         end("m", 7),
     ] {
-        mapper.apply(Input::Frame(Incoming::from_json(frame)), &w).unwrap();
+        mapper.test_frame(&w, frame);
     }
     mapper.settle(&w).unwrap();
     let dom = sink.dom();
@@ -103,9 +109,7 @@ fn terminal_events_settle_only_still_streaming_blocks() {
 #[test]
 fn only_live_evidence_breaks_a_tie_between_reused_run_ids() {
     let (sink, mut mapper) = setup();
-    let mut send = |ts, frame| {
-        mapper.apply(Input::Frame(Incoming::from_json(frame)), &DomWriter::new(&sink).at(ts)).unwrap();
-    };
+    let mut send = |ts, frame| mapper.test_frame(&DomWriter::new(&sink).at(ts), frame);
     for owner in ["a", "b"] {
         send(1, json!({"type":"subagent_lifecycle","payload":{
             "id":"shared","agent":"worker","index":0,"status":"started","parentToolCallId":owner
@@ -133,13 +137,13 @@ fn progress_history_survives_sparse_task_results_until_explicitly_cleared() {
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
     mapper.tool_start(&w, "t", "task", None, None).unwrap();
-    let tick = |progress: Json| Input::Frame(Incoming::from_json(json!({"type":"subagent_progress","payload":{
+    let tick = |progress: Json| json!({"type":"subagent_progress","payload":{
         "agent":"worker","parentToolCallId":"t","progress":progress
-    }})));
-    mapper.apply(tick(json!({"id":"a","status":"pending","recentOutput":["line"],"recentTools":[{"tool":"read"}]})), &w).unwrap();
+    }});
+    mapper.test_frame(&w, tick(json!({"id":"a","status":"pending","recentOutput":["line"],"recentTools":[{"tool":"read"}]})));
     let details = || sink.with_dom(|dom| RunDetails::from_job(dom.iter().find(|n| n.kind == K::Job).unwrap()).unwrap());
     assert_eq!(details().pending, Some(true));
-    mapper.apply(tick(json!({"id":"a","status":"running","currentTool":"grep"})), &w).unwrap();
+    mapper.test_frame(&w, tick(json!({"id":"a","status":"running","currentTool":"grep"})));
     let result = json!({"details":{"results":[{"id":"a","output":"partial"}]}});
     mapper.tool_update(&w, "t", None, Some(&result)).unwrap();
     let d = details();
@@ -147,7 +151,7 @@ fn progress_history_survives_sparse_task_results_until_explicitly_cleared() {
     assert_eq!(d.result.unwrap().output.as_deref(), Some("partial"));
     assert_eq!(d.recent_output, ["line"]);
     assert_eq!(d.recent_tools[0].name, "read");
-    mapper.apply(tick(json!({"id":"a","recentOutput":[],"recentTools":[]})), &w).unwrap();
+    mapper.test_frame(&w, tick(json!({"id":"a","recentOutput":[],"recentTools":[]})));
     let d = details();
     assert!(d.recent_output.is_empty() && d.recent_tools.is_empty());
 }
@@ -157,9 +161,9 @@ fn shutdown_settles_the_worker_and_its_open_delegate_together() {
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
     mapper.ensure_turn(&w.at(9)).unwrap();
-    mapper.apply(Input::Frame(Incoming::from_json(json!({
+    mapper.test_frame(&w.at(10), json!({
         "type":"subagent_progress","payload":{"agent":"worker","progress":{"id":"a","currentTool":"delegate"}}
-    }))), &w.at(10)).unwrap();
+    }));
     mapper.worker_delegate(&w.at(11), &json!({"id":"a","event":{
         "type":"tool_execution_start","toolName":"mcp__loa__delegate","toolCallId":"c","args":{}
     }})).unwrap();
@@ -193,10 +197,9 @@ fn shell_job_references_its_tool_call() {
 }
 
 fn select(mapper: &mut Mapper, sink: &MemorySink, id: &str, title: &str, options: &[&str]) -> NodeId {
-    let event = Incoming::from_json(json!({
+    mapper.test_frame(&DomWriter::new(sink), json!({
         "type": "extension_ui_request", "id": id, "method": "select", "title": title, "options": options,
     }));
-    mapper.apply(Input::Frame(event), &DomWriter::new(sink)).unwrap();
     mapper.open.decisions[id]
 }
 
@@ -226,11 +229,10 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
 
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
-    let apply = |mapper: &mut Mapper, value: Json| mapper.apply(Input::Frame(Incoming::from_json(value)), &w).unwrap();
     let start = |mapper: &mut Mapper, id: &str, name: &str, args: Option<Json>| {
         let mut frame = json!({"type":"tool_execution_start","toolCallId":id,"toolName":name});
         if let Some(args) = args { frame["args"] = args; }
-        apply(mapper, frame)
+        mapper.test_frame(&w, frame);
     };
     let decision = |mapper: &mut Mapper, id: &str, title: &str, options: &[&str]| {
         let node_id = select(mapper, &sink, id, title, options);
@@ -243,12 +245,9 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     assert_eq!(d1.target.as_deref(), Some("/workspace/proj/src/main.rs"));
     assert_eq!(d1.summary(), "read: /workspace/proj/src/main.rs", "the notification names the file, not the folder");
 
-    apply(&mut mapper, json!({"type":"tool_execution_end","toolCallId":"r1","result":"ok","isError":false}));
+    mapper.test_frame(&w, json!({"type":"tool_execution_end","toolCallId":"r1","result":"ok","isError":false}));
     start(&mut mapper, "r2", "read", None);
-    apply(
-        &mut mapper,
-        json!({"type":"tool_execution_update","toolCallId":"r2","args":{"path":"/workspace/proj/Cargo.toml","offset":1,"limit":20}}),
-    );
+    mapper.test_frame(&w, json!({"type":"tool_execution_update","toolCallId":"r2","args":{"path":"/workspace/proj/Cargo.toml","offset":1,"limit":20}}));
     let d2 = decision(&mut mapper, "d-read-2", "Allow tool: read\nFolder: /workspace/proj", &["Approve","Deny"]);
     assert_eq!(d2.target.as_deref(), Some("/workspace/proj/Cargo.toml"));
 
@@ -261,7 +260,7 @@ fn file_approvals_name_the_target_only_when_uniquely_linked() {
     let d_amb = decision(&mut mapper, "d-ambiguous", "Allow tool: read\nPath: /workspace/proj", &["Approve","Deny"]);
     assert_eq!((d_amb.tool, d_amb.target), (None, None));
 
-    apply(&mut mapper, json!({"type":"tool_execution_end","toolCallId":"s1","result":"shown","isError":false}));
+    mapper.test_frame(&w, json!({"type":"tool_execution_end","toolCallId":"s1","result":"shown","isError":false}));
     let d_unlinked = decision(&mut mapper, "d-unlinked", "Allow tool: surface_open_file", &["Approve","Deny"]);
     assert_eq!((d_unlinked.tool, d_unlinked.target), (None, None));
 }
@@ -338,7 +337,7 @@ fn equivalent_command_advertisements_share_one_journal_entry() {
     let commands = json!([{"name":"review","description":"Inspect"}]);
     for key in ["commands", "availableCommands"] {
         let frame = json!({"type": COMMANDS, (key): commands});
-        mapper.apply(Input::Frame(Incoming::from_json(frame)), &DomWriter::new(&sink)).unwrap();
+        mapper.test_frame(&DomWriter::new(&sink), frame);
     }
     let dom = sink.dom();
     let mut entries = dom.iter().filter(|n| n.kind == K::Ext && n.str_attr(attr::TYPE) == Some(COMMANDS));
@@ -354,7 +353,7 @@ fn a_dropped_goal_clears_the_projection() {
     let w = DomWriter::new(&sink);
     for status in ["active", "dropped"] {
         let event = json!({"type": "goal_updated", "goal": {"id": "g1", "objective": "ship it", "status": status, "tokensUsed": 12, "tokenBudget": 100}});
-        mapper.apply(Input::Frame(Incoming::from_json(event)), &w).unwrap();
+        mapper.test_frame(&w, event);
     }
     let dom = sink.dom();
     let root = dom.root().unwrap();
@@ -368,7 +367,7 @@ fn form_and_status_requests() {
     let (sink, mut mapper) = setup();
     let w = DomWriter::new(&sink);
     let html = r#"<form><legend>Setup</legend><p>Pick a database.</p><label><input type="radio" name="db" value="pg" checked> PG</label><label><input type="radio" name="db" value="sqlite"> SQLite</label><label><input type="checkbox" name="agree" value="yes"> Agree</label></form>"#;
-    mapper.apply(Input::Frame(Incoming::from_json(json!({"type": "extension_ui_request", "id": "f1", "method": "form", "html": html}))), &w).unwrap();
+    mapper.test_frame(&w, json!({"type": "extension_ui_request", "id": "f1", "method": "form", "html": html}));
     let node = sink.dom().iter().find(|n| n.kind == K::Decision).unwrap().id;
     let ok = Answer { values: vec![json!({"db__other": "mysql", "agree": true}).to_string()], by: "user".into(), reason: None };
     match mapper.reply(node, &ok).unwrap().0.response {
@@ -381,11 +380,11 @@ fn form_and_status_requests() {
     for f in [
         json!({"type": "extension_ui_request", "id": "p1", "method": "setStatus", "statusKey": "k1", "statusText": "Indexing"}),
         json!({"type": "extension_ui_request", "id": "p2", "method": "setWidget", "widgetKey": "w1", "widgetLines": ["L1", "L2"]}),
-    ] { mapper.apply(Input::Frame(Incoming::from_json(f)), &w).unwrap(); }
+    ] { mapper.test_frame(&w, f); }
     assert_eq!(sink.dom().root().unwrap().str_attr(attr::STATUS), Some("Indexing · L1 · L2"));
     for f in [
         json!({"type": "extension_ui_request", "id": "p4", "method": "setStatus", "statusKey": "k1"}),
         json!({"type": "extension_ui_request", "id": "p5", "method": "setWidget", "widgetKey": "w1"}),
-    ] { mapper.apply(Input::Frame(Incoming::from_json(f)), &w).unwrap(); }
+    ] { mapper.test_frame(&w, f); }
     assert_eq!(sink.dom().root().unwrap().str_attr(attr::STATUS), None);
 }

@@ -1,3 +1,5 @@
+use super::*;
+use omgui_core::MemorySink;
 use proptest::prelude::*;
 
 proptest! {
@@ -37,11 +39,8 @@ fn removal_warnings_respect_native_reason_metadata() {
     }
 }
 
-pub(super) fn mapper_fixture(session: &str) -> (Arc<omgui_core::MemorySink>, Mapper) {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let config = SessionConfig { session_id: session.into(), ..Default::default() };
-    let mapper = Mapper::create(sink.clone(), &config).unwrap();
-    (sink, mapper)
+pub(super) fn mapper_fixture(session: &str) -> (Arc<MemorySink>, Mapper) {
+    Mapper::for_test(&SessionConfig { session_id: session.into(), ..Default::default() })
 }
 
 fn owner_prompt(text: &str) -> Prompt {
@@ -67,8 +66,7 @@ fn live_shell_journals_deltas_between_bounded_compactions() {
     let limit = task_output::LIMIT;
     file.write_all(&vec![b'x'; limit]).unwrap();
     let root = task_output::Root::discover(&config).unwrap();
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mut mapper) = Mapper::for_test(&config);
     mapper.open_turn(&owner_prompt("shell"), "turn").unwrap();
     mapper.on_task_started("job", &json!({"task_type":"local_bash"})).unwrap();
     let poll_once = |mapper: &mut Mapper| {
@@ -169,7 +167,6 @@ fn rewinding_a_resumed_agent_restores_the_surviving_execution() {
 
 #[test]
 fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
-    use super::*;
     let (sink, _) = mapper_fixture("fork-lineage");
     let root = sink.dom().root().unwrap().id;
     DomWriter::new(&*sink).set(root, attr::NATIVE_ID, "source").unwrap();
@@ -189,8 +186,8 @@ fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
     assert_eq!(fork.input_session_id(), "fork");
     assert_eq!(sink.dom().root().unwrap().str_attr(attr::NATIVE_ID), Some("fork"));
 
-    let resume_sink = Arc::new(omgui_core::MemorySink::from_dom(source.clone()));
-    let mut resumed = Mapper::attach(resume_sink.clone(), &source).unwrap().preserve_native_id();
+    let (resume_sink, resumed) = Mapper::reattach_for_test(&source);
+    let mut resumed = resumed.preserve_native_id();
     resumed.handle(init("different", Value::Null)).unwrap();
     assert_eq!(resumed.state(), SessionState::Closed);
     assert_eq!(resume_sink.dom().root().unwrap().str_attr(attr::NATIVE_ID), Some("source"));
@@ -198,7 +195,6 @@ fn fork_and_rewind_resumption_treat_the_source_identity_differently() {
 
 #[test]
 fn scoped_controls_require_the_confirmed_fork_destination_across_reopen() {
-    use super::*;
     let (sink, mapper) = mapper_fixture("branch");
     let mut fork = mapper.expect_fork_init("source");
     let request = |id: Option<&str>| {
@@ -214,22 +210,19 @@ fn scoped_controls_require_the_confirmed_fork_destination_across_reopen() {
             assert_eq!(mapper.accepts_frame("control_cancel_request", &frame), accepted);
         }
     };
-    let init = || json!({"type":"system","subtype":"init","session_id":"destination"});
-    check(&mut fork, false);
-    fork.handle(init()).unwrap();
-    check(&mut fork, true);
-    let mut reopened = Mapper::attach(sink.clone(), &sink.dom()).unwrap().preserve_native_id();
-    check(&mut reopened, false);
-    reopened.handle(init()).unwrap();
-    check(&mut reopened, true);
+    let initialize = |mapper: &mut Mapper| {
+        check(mapper, false);
+        mapper.handle(json!({"type":"system","subtype":"init","session_id":"destination"})).unwrap();
+        check(mapper, true);
+    };
+    initialize(&mut fork);
+    initialize(&mut Mapper::attach(sink.clone(), &sink.dom()).unwrap().preserve_native_id());
 }
 
 #[test]
 fn startup_retries_preserve_session_state_and_scope_native_history() {
-    use super::*;
-    let sink = Arc::new(omgui_core::MemorySink::new());
     let config = SessionConfig { session_id: "retry-state".into(), model: Some("chosen".into()), ..Default::default() };
-    let mut mapper = Mapper::create(sink, &config).unwrap();
+    let (_, mut mapper) = Mapper::for_test(&config);
     let root = mapper.ledger.session;
     mapper.native.native_id = Some("original".into());
     mapper.native.uncompacted.push(root);
@@ -258,7 +251,6 @@ fn startup_retries_preserve_session_state_and_scope_native_history() {
 
 #[test]
 fn claude_rate_failure_distinguishes_proxy_cooldown_and_overload() {
-    use super::rate_failure;
     assert_eq!(rate_failure("429: reset after 2h 15m."), Some(("rate_limited", Some(8_100))));
     assert_eq!(rate_failure("Reset after 1h2m3s"), Some(("rate_limited", Some(3_723))));
     assert_eq!(rate_failure("429: reset after 529s"), Some(("rate_limited", Some(529))));
@@ -271,8 +263,6 @@ fn claude_rate_failure_distinguishes_proxy_cooldown_and_overload() {
         assert_eq!(rate_failure(&format!("429: reset after {duration}")), Some(("rate_limited", None)), "{duration}");
     }
 }
-
-use super::*;
 
 #[test]
 fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
@@ -297,6 +287,33 @@ fn shell_summary_is_written_once_on_either_side_of_the_final_read() {
 }
 
 impl Mapper {
+    pub(crate) fn for_test(config: &SessionConfig) -> (Arc<MemorySink>, Self) {
+        let sink = Arc::new(MemorySink::new());
+        let mapper = Self::create(sink.clone(), config).unwrap();
+        (sink, mapper)
+    }
+
+    pub(crate) fn reattach_for_test(dom: &Dom) -> (Arc<MemorySink>, Self) {
+        let sink = Arc::new(MemorySink::from_dom(dom.clone()));
+        let mapper = Self::attach(sink.clone(), dom).unwrap();
+        (sink, mapper)
+    }
+
+    pub(super) fn test_tool(&mut self, id: &str, name: &str, input: Value, text: &str, failed: Option<bool>, output: Option<Value>) {
+        self.handle(json!({"type":"assistant","message":{"id":id,"content":[
+            {"type":"tool_use","id":id,"name":name,"input":input}
+        ]}})).unwrap();
+        let mut result = json!({"type":"tool_result","tool_use_id":id,"content":text});
+        if let Some(failed) = failed {
+            result["is_error"] = failed.into();
+        }
+        let mut reply = json!({"type":"user","message":{"content":[result]}});
+        if let Some(output) = output {
+            reply["tool_use_result"] = output;
+        }
+        self.handle(reply).unwrap();
+    }
+
     fn stream(&mut self, event: Value) {
         self.handle(json!({"type":"stream_event","event":event})).unwrap();
     }
@@ -327,22 +344,13 @@ fn context_rows(dom: &Dom) -> Vec<&str> {
 fn claude_task_plan_updates_only_when_its_tool_succeeds() {
     let (sink, mut mapper) = mapper_fixture("task-list-fixture");
     mapper.open_turn(&owner_prompt("plan"), "turn").unwrap();
-    let mut tool = |id: &str, name: &str, input: Value, text: &str, failed: bool| {
-        mapper.handle(json!({"type":"assistant","message":{"id":id,"content":[
-            {"type":"tool_use","id":id,"name":name,"input":input}
-        ]}})).unwrap();
-        mapper.handle(json!({"type":"user","message":{"content":[
-            {"type":"tool_result","tool_use_id":id,"content":text,"is_error":failed}
-        ]}})).unwrap();
-    };
-
-    tool("create", "TaskCreate", json!({"subject":"Test the plan"}), "Task #1 created successfully: Test the plan", false);
-    tool("update-rejected", "TaskUpdate", json!({"taskId":"1","status":"completed"}), "Denied", true);
-    let state = || sink.dom().iter().find(|node| node.kind == E::Todo)
-        .and_then(|node| node.str_attr(attr::STATE).map(str::to_owned)).unwrap();
+    mapper.test_tool("create", "TaskCreate", json!({"subject":"Test the plan"}), "Task #1 created successfully: Test the plan", Some(false), None);
+    let update = json!({"taskId":"1","status":"completed"});
+    mapper.test_tool("update-rejected", "TaskUpdate", update.clone(), "Denied", Some(true), None);
+    let state = || sink.with_dom(|dom| dom.iter().find(|n| n.kind == E::Todo).unwrap().str_attr(attr::STATE).unwrap().to_owned());
     assert_eq!(state(), TodoState::Pending.as_str());
 
-    tool("update-accepted", "TaskUpdate", json!({"taskId":"1","status":"completed"}), "Task updated", false);
+    mapper.test_tool("update-accepted", "TaskUpdate", update, "Task updated", Some(false), None);
     assert_eq!(state(), TodoState::Done.as_str());
     mapper.stream(json!({"type":"message_start",
         "message":{"id":"usage","usage":{"input_tokens":17}}}));
@@ -411,14 +419,13 @@ fn claude_advisor_usage_separates_latest_message_context_from_billing() {
 
 #[test]
 fn claude_context_usage_honors_the_configured_target_and_clears_between_turns() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
     let config = SessionConfig {
         session_id: "context-fixture".into(),
         env: [("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "120k".into()),
             ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), "50".into())].into_iter().collect(),
         ..Default::default()
     };
-    let mut mapper = Mapper::create(sink.clone(), &config).unwrap();
+    let (sink, mut mapper) = Mapper::for_test(&config);
     mapper.configure_context(&config);
     mapper.open_turn(&owner_prompt("first"), "turn-one").unwrap();
     mapper.stream(json!({"type":"message_start",
@@ -455,10 +462,9 @@ fn claude_stream_usage_keeps_known_counts_until_the_next_message() {
 
 #[test]
 fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &SessionConfig {
+    let (sink, mut mapper) = Mapper::for_test(&SessionConfig {
         session_id: "replaced-stream".into(), model: Some("configured".into()), ..Default::default()
-    }).unwrap();
+    });
     mapper.open_turn(&owner_prompt("first"), "turn-one").unwrap();
     mapper.stream(json!({"type":"message_start",
         "message":{"id":"first","model":"configured","usage":{"input_tokens":1_000}}}));
@@ -494,8 +500,7 @@ fn claude_reporting_uses_the_current_stream_and_ignores_an_old_terminal_result()
 
 #[test]
 fn an_independent_native_abort_keeps_the_next_steer_until_its_own_result() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &SessionConfig::default()).unwrap();
+    let (sink, mut mapper) = Mapper::for_test(&SessionConfig::default());
     let first = mapper.open_turn(&owner_prompt("opening prompt"), "opening").unwrap();
     mapper.steer(owner_prompt("next turn"), "next").unwrap();
     mapper.handle(json!({"type":"result","terminal_reason":"aborted_streaming","user_message_uuid":"opening"})).unwrap();
@@ -536,8 +541,7 @@ fn claude_steer_echoes_are_acknowledged_and_shutdown_cancels_unconsumed_steers()
 
 #[test]
 fn approval_without_linked_call_preserves_input_and_session_scope() {
-    let sink = Arc::new(omgui_core::MemorySink::new());
-    let mut mapper = Mapper::create(sink.clone(), &SessionConfig::default()).unwrap();
+    let (sink, mut mapper) = Mapper::for_test(&SessionConfig::default());
     let turn = mapper.open_turn(&owner_prompt("Check the current branch"), "turn").unwrap();
     let input = json!({"command": "git branch --show-current"});
     mapper.on_can_use_tool("permission-request", json!({
