@@ -4,7 +4,7 @@ use omgui_journal::agent_run::{Activity, RunDetails};
 use omgui_base_api::delegation::AccessLevel;
 use omgui_tools_api::{CallCtx, ToolOutput, ToolSpec};
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
-use omgui_harness_api::{Answer, AudioCommand, AudioEvent, AudioResponse, AvailabilityStatus, BtwRecord, DraftAttachments, Feature, LivePhase, LiveRole, Prompt, RewindBinding, RewindOutcome, RewindReceipt, SessionEvent, SessionState};
+use omgui_harness_api::{AudioCommand, AudioEvent, AudioResponse, AvailabilityStatus, BtwRecord, DraftAttachments, Feature, LivePhase, LiveRole, Prompt, RewindBinding, RewindOutcome, RewindReceipt, SessionEvent, SessionState};
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core::{DomEdit, MemorySink};
 use omgui_core_api::writer::DomWriter;
@@ -15,7 +15,7 @@ use omgui_harness_omp::history::{delete_project_session, project_history, projec
 use omgui_harness_omp::mapper::{Input, Mapper};
 use omgui_harness_omp::rpc::{Incoming, RpcClient, SpawnOptions};
 use omgui_harness_omp::{MEMORY_OFF, OmpAdapter, OmpAdapterConfig, OmpNative, OneShot};
-use omgui_harness::testing::{FakeProcess, WatchSink, handshake_v2, reply, round_trip};
+use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, startup_failures, vote, handshake_v2, reply, round_trip};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -1294,15 +1294,13 @@ async fn delegated_omp_ask_surfaces_and_replies_to_native_write_approval() {
     let config = SessionConfig { named: true, ..delegated_config(dir.path(), AccessLevel::Ask) };
     let session = adapter.start(config, sink.clone()).await.unwrap();
     session.send(Prompt { text: "Write a note".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
-    let approval = |dom: &Dom| dom.iter().find(|node| node.kind == ElementKind::Decision).map(|node| node.id);
-    sink.until("native write approval", |dom| approval(dom).is_some()).await;
-    let decision = sink.inner.with_dom(|dom| {
-        let decision = approval(dom).unwrap();
+    let decision = sink.wait_map("native write approval", |dom| {
+        let decision = dom.iter().find(|node| node.kind == ElementKind::Decision)?;
         let call = dom.iter().find(|node| node.kind == ElementKind::Call).unwrap();
-        assert_eq!(dom.get(decision).unwrap().attr(attr::CALL), Some(&call.id.into()));
-        decision
-    });
-    session.answer(decision, Answer { values: vec!["deny".into()], by: "owner".into(), reason: None }).await.unwrap();
+        assert_eq!(decision.attr(attr::CALL), Some(&call.id.into()));
+        Some(decision.id)
+    }).await;
+    session.answer(decision, vote("owner", "deny")).await.unwrap();
     session.shutdown().await.unwrap();
     let frames = fake.received();
     assert_eq!(frames.iter().find(|frame| frame["id"] == "write-approval").unwrap()["value"], "Deny");
@@ -1627,23 +1625,16 @@ async fn omp_reopen_todos_after_rewind_come_from_the_verified_branch_not_startup
 #[tokio::test]
 async fn startup_errors_name_the_stage_and_hide_omp_output() {
     let rejected = setup_script() + &failure("get_state", "private-startup-value");
-    let cases = [
-        ("spawn", String::new(), Errc::NotFound, true),
-        ("ready", "stderr private-startup-value\nexit 3\n".to_owned(), Errc::Closed, false),
-        ("get_state", rejected, Errc::Rejected, false),
-    ];
-    for (stage, script, code, missing) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let mut config = SessionConfig { session_id: "app-1".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        if missing {
-            config.executable = Some(dir.path().join("no-such-omp"));
+    startup_failures::<WatchSink, _>("app-1", &[
+        ("spawn", "", Errc::NotFound),
+        ("ready", "stderr private-startup-value\nexit 3\n", Errc::Closed),
+        ("get_state", &rejected, Errc::Rejected),
+    ], |config, fake, stage| {
+        if stage == "spawn" {
+            config.executable = Some(config.cwd.join("no-such-omp"));
         }
-        let error = adapter(dir.path(), &fake).start(config, Arc::new(WatchSink::default())).await.err().unwrap();
-        assert_eq!(error.code, code, "{stage}");
-        assert!(error.message.contains(stage), "{stage}: {error}");
-        assert!(!error.message.contains("private-startup-value"), "{stage}: {error}");
-    }
+        adapter(&config.cwd, fake)
+    }).await;
 }
 
 #[tokio::test]
@@ -1668,9 +1659,7 @@ async fn rejected_startup_shuts_down_with_a_full_event_queue() {
     let result = tokio::time::timeout(Duration::from_secs(3), adapter.start(config, Arc::new(WatchSink::default())))
         .await.expect("startup rejection should shut down the child even with a full notification queue");
     let error = result.err().expect("the fake rejected startup");
-    assert_eq!(error.code, Errc::Rejected);
-    assert!(error.message.contains("get_state"), "{error}");
-    assert!(!error.message.contains("private-startup-value"), "{error}");
+    assert_startup_error(&error, Errc::Rejected, "get_state");
 }
 
 #[tokio::test]
@@ -1735,16 +1724,14 @@ async fn a_session_streams_asks_and_settles_against_a_fake_omp() {
     assert!(matches!(session.audio_request(AudioCommand::StartLive), Err(error) if error.code == Errc::Unsupported));
     let editor_files = DraftAttachments { files: vec!["a.rs".into(), "my notes.txt".into()], ..Default::default() };
     session.send(Prompt { text: "Please read".into(), by: "owner".into(), editor_files: editor_files.clone(), ..Default::default() }).await.unwrap();
-    let waiting = |dom: &Dom| dom.iter().find(|n| n.kind == ElementKind::Decision).map(|n| n.id);
-    sink.until("the approval", |dom| waiting(dom).is_some()).await;
-    assert_eq!(session.state(), SessionState::Waiting);
-    let decision = sink.inner.with_dom(waiting).unwrap();
-    sink.inner.with_dom(|dom| {
-        let card = dom.get(decision).unwrap();
+    let decision = sink.wait_map("the approval", |dom| {
+        let card = dom.iter().find(|n| n.kind == ElementKind::Decision)?;
         assert_eq!(card.int_attr(attr::TIMEOUT_MS), Some(1000));
         assert!(card.attr(attr::DEFAULT).is_none(), "OMP confirm has no provider-selected timeout answer");
-    });
-    session.answer(decision, Answer { values: vec!["allow_once".into()], by: "owner".into(), reason: None }).await.unwrap();
+        Some(card.id)
+    }).await;
+    assert_eq!(session.state(), SessionState::Waiting);
+    session.answer(decision, allow_once("owner")).await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), session.wait_idle()).await.unwrap().unwrap();
     sink.until("the effort", |dom| dom.root().and_then(|r| r.str_attr(attr::EFFORT)) == Some("low")).await;
     let dom = sink.inner.dom();

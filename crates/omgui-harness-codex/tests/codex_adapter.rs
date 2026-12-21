@@ -2,13 +2,13 @@ use omgui_base_api::delegation::AccessLevel;
 use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
 #[cfg(any(target_os = "linux", windows))]
 use omgui_harness_runtime::LevelStatus;
-use omgui_harness_api::{Answer, Prompt};
+use omgui_harness_api::Prompt;
 use omgui_account_api::{McpServerSpec, McpTransport};
 use omgui_core::MemorySink;
 use omgui_core_api::{ElementKind, attr};
 use omgui_core_api::answer;
 use omgui_harness_codex::CodexAdapter;
-use omgui_harness::testing::{FakeProcess, WatchSink};
+use omgui_harness::testing::{FakeProcess, WatchSink, startup_failures, vote};
 use omgui_util_api::error::Errc;
 use serde_json::{Value as Json, json};
 use std::{path::Path, sync::Arc};
@@ -63,22 +63,14 @@ async fn startup_errors_name_the_stage_and_hide_codex_output() {
 < thread/start thread
 > {"id":{{thread}},"error":{"code":-32602,"message":"private-startup-value"}}
 "#;
-    let cases = [
-        ("spawn", String::new(), Errc::NotFound, true),
-        ("initialize", "stderr private-startup-value\nexit 3\n".to_owned(), Errc::Closed, false),
-        ("thread/start", rejected.to_owned(), Errc::Rejected, false),
-    ];
-    for (stage, script, code, missing) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), &script).unwrap();
-        let executable = if missing { dir.path().join("no-such-codex") } else { fake.executable().to_owned() };
-        let adapter = CodexAdapter::new("local-node").with_executable(executable);
-        let cfg = SessionConfig { session_id: "session-failed".into(), cwd: dir.path().into(), ..SessionConfig::default() };
-        let error = adapter.start(cfg, Arc::new(MemorySink::new())).await.err().unwrap();
-        assert_eq!(error.code, code, "{stage}");
-        assert!(error.message.contains(stage), "{stage}: {error}");
-        assert!(!error.message.contains("private-startup-value"), "{stage}: {error}");
-    }
+    startup_failures::<MemorySink, _>("session-failed", &[
+        ("spawn", "", Errc::NotFound),
+        ("initialize", "stderr private-startup-value\nexit 3\n", Errc::Closed),
+        ("thread/start", rejected, Errc::Rejected),
+    ], |cfg, fake, stage| {
+        let exe = if stage == "spawn" { cfg.cwd.join("no-such-codex") } else { fake.executable().to_owned() };
+        CodexAdapter::new("local-node").with_executable(exe)
+    }).await;
 }
 
 #[tokio::test]
@@ -222,14 +214,12 @@ async fn settings_can_only_lower_the_ceiling_and_command_approval_does_not_resto
     let cfg = SessionConfig {
         session_id: "settings".into(), cwd: dir.path().into(), approval_mode: Some("full".into()), ..Default::default()
     };
-    let sink = Arc::<WatchSink>::default();
-    let session = adapter.start(cfg, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, cfg).await;
     session.send(Prompt { text: "Say hello".into(), by: "person".into(), ..Default::default() }).await.unwrap();
-    sink.until("command approval", |dom| dom.iter().any(|n| n.kind == ElementKind::Decision)).await;
-    let decision = sink.inner.dom().iter().find(|n| n.kind == ElementKind::Decision).unwrap().id;
+    let decision = sink.wait_map("command approval", |dom| dom.iter().find(|n| n.kind == ElementKind::Decision).map(|n| n.id)).await;
     assert_eq!(session.effective_approval_mode().as_deref(), Some("ask"));
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("ask"));
-    session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], by: "person".into(), ..Default::default() }).await.unwrap();
+    session.answer(decision, vote("person", answer::ALLOW_ONCE)).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_idle()).await.unwrap().unwrap();
     assert_eq!(session.effective_approval_mode().as_deref(), Some("full"));
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("ask"));
@@ -492,14 +482,11 @@ async fn delegated_codex_ask_approves_only_one_action_and_stops_on_policy_drift(
 > {"method":"thread/settings/updated","params":{"threadId":"source","threadSettings":{"approvalPolicy":"never","sandboxPolicy":{"type":"dangerFullAccess"},"approvalsReviewer":"user"}}}
 "#));
     let cfg = delegated_config(&dir, &dir, "ringfenced-codex", AccessLevel::Ask);
-    let sink = Arc::<WatchSink>::default();
-    let session = adapter.start(cfg, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, cfg).await;
     session.send(Prompt { text: "Print a line".into(), ..Default::default() }).await.unwrap();
-    sink.until("shell approval", |dom| dom.iter().any(|node| node.kind == ElementKind::Decision)).await;
-    let decision = sink.inner.dom().iter().find(|node| node.kind == ElementKind::Decision).unwrap().id;
-    let reply = |value: &str| Answer { values: vec![value.into()], by: "person".into(), ..Default::default() };
-    assert_eq!(session.answer(decision, reply(answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::InvalidArgument);
-    session.answer(decision, reply(answer::ALLOW_ONCE)).await.unwrap();
+    let decision = sink.wait_map("shell approval", |dom| dom.iter().find(|n| n.kind == ElementKind::Decision).map(|n| n.id)).await;
+    assert_eq!(session.answer(decision, vote("person", answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::InvalidArgument);
+    session.answer(decision, vote("person", answer::ALLOW_ONCE)).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_closed()).await.unwrap();
     assert!(session.send(Prompt::default()).await.is_err());
     let frames = fake.received();

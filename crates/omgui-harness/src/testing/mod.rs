@@ -4,10 +4,12 @@ pub use scripted::{ScriptedAdapter, Seen};
 
 use omgui_codec::native::NativeCodec;
 use omgui_core::MemorySink;
-use omgui_core_api::{Dom, Draft, NodeId, Patch, PatchSink, TextUpdate};
-use omgui_util_api::error::Result;
+use omgui_core_api::{Dom, Draft, ElementKind, NodeId, Patch, PatchSink, TextUpdate, attr};
+use omgui_harness_api::Answer;
+use omgui_harness_runtime::{Adapter, HarnessSession, SessionConfig};
+use omgui_util_api::error::{Errc, Error, Result};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, time::Duration};
+use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 #[derive(Default)]
@@ -27,12 +29,62 @@ impl PatchSink for WatchSink {
 }
 
 impl WatchSink {
+    pub async fn start(adapter: &dyn Adapter, config: SessionConfig) -> (Arc<Self>, Box<dyn HarnessSession>) {
+        let sink = Arc::<Self>::default();
+        let session = adapter.start(config, sink.clone()).await.unwrap();
+        (sink, session)
+    }
+
     pub async fn until(&self, what: &str, done: impl Fn(&Dom) -> bool) {
+        self.wait_map(what, |dom| done(dom).then_some(())).await
+    }
+
+    pub async fn wait_map<T>(&self, what: &str, read: impl Fn(&Dom) -> Option<T>) -> T {
         let mut seq = self.seq.subscribe();
-        let wait = seq.wait_for(|_| self.inner.with_dom(&done));
+        let mut found = None;
+        let wait = seq.wait_for(|_| {
+            found = self.inner.with_dom(&read);
+            found.is_some()
+        });
         if tokio::time::timeout(Duration::from_secs(20), wait).await.is_err() {
             panic!("timed out waiting for {what}:\n{}", self.inner.with_dom(omgui_core::xml::to_string));
         }
+        found.unwrap()
+    }
+}
+
+pub fn waiting_decision(dom: &Dom) -> Option<NodeId> {
+    dom.iter().find(|node| node.is_waiting_decision()).map(|node| node.id)
+}
+
+pub fn turn_done(dom: &Dom) -> bool {
+    dom.iter().any(|node| node.kind == ElementKind::Turn && node.str_attr(attr::STATUS) == Some("done"))
+}
+
+pub fn vote(by: &str, value: &str) -> Answer {
+    Answer { values: vec![value.into()], by: by.into(), reason: None }
+}
+
+pub fn allow_once(by: &str) -> Answer {
+    vote(by, omgui_core_api::answer::ALLOW_ONCE)
+}
+
+pub fn assert_startup_error(error: &Error, code: Errc, stage: &str) {
+    assert_eq!(error.code, code, "{stage}: {error}");
+    assert!(error.message.contains(stage), "{stage}: {error}");
+    assert!(!error.message.contains("private-startup-value"), "{stage}: {error}");
+}
+
+pub async fn startup_failures<S: PatchSink + Default + 'static, A: Adapter>(
+    id: &str, cases: &[(&str, &str, Errc)], build: impl Fn(&mut SessionConfig, &FakeProcess, &str) -> A,
+) {
+    for &(stage, script, code) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeProcess::install(dir.path(), script).unwrap();
+        let mut config = SessionConfig { session_id: id.into(), cwd: dir.path().to_owned(), ..Default::default() };
+        let adapter = build(&mut config, &fake, stage);
+        let error = adapter.start(config, Arc::<S>::default()).await.err().unwrap();
+        assert_startup_error(&error, code, stage);
     }
 }
 
@@ -130,5 +182,5 @@ pub fn arbitrary_json() -> impl proptest::strategy::Strategy<Value = Value> {
 
 pub trait Transcript {
     fn frame(&mut self, frame: Value, writer: &omgui_core_api::writer::DomWriter);
-    fn answer(&mut self, id: NodeId, reply: &omgui_harness_api::Answer, writer: &omgui_core_api::writer::DomWriter);
+    fn answer(&mut self, id: NodeId, reply: &Answer, writer: &omgui_core_api::writer::DomWriter);
 }

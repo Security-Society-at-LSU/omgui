@@ -9,7 +9,7 @@ use omgui_harness_antigravity as antigravity;
 use omgui_harness_antigravity::{HARNESS, launch_review};
 use omgui_engine::EngineAdapter;
 use omgui_harness_runtime::registry;
-use omgui_harness::testing::{FakeProcess, WatchSink};
+use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, turn_done, waiting_decision};
 use omgui_util_api::error::{Errc, Error};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -735,8 +735,7 @@ type PolicySession = (FakeProcess, Arc<WatchSink>, Box<dyn HarnessSession>);
 
 async fn launch(dir: &Path, script: &str, config: SessionConfig) -> PolicySession {
     let (fake, adapter) = agent(dir, script);
-    let sink = Arc::new(WatchSink::default());
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(adapter.as_ref(), config).await;
     (fake, sink, session)
 }
 
@@ -747,27 +746,14 @@ async fn policy_session(dir: &Path, access: AccessLevel, name: &str, kind: &str,
     (fake, sink, session)
 }
 
-async fn pending(fake: &FakeProcess, sink: &WatchSink, reason: &str) {
-    sink.until("the permission", |dom| waiting_decision(dom).is_some()).await;
+async fn pending(fake: &FakeProcess, sink: &WatchSink, reason: &str) -> NodeId {
+    let decision = sink.wait_map("the permission", waiting_decision).await;
     assert!(reply(fake, "p1").is_none(), "{reason}");
-}
-
-fn waiting_decision(dom: &omgui_core_api::Dom) -> Option<NodeId> {
-    dom.iter().find(|node| node.kind == K::Decision && node.str_attr(attr::STATUS) == Some("waiting")).map(|node| node.id)
-}
-
-fn turn_done(dom: &omgui_core_api::Dom) -> bool {
-    dom.iter().any(|node| node.kind == K::Turn && node.str_attr(attr::STATUS) == Some("done"))
+    decision
 }
 
 fn reply(fake: &FakeProcess, id: &str) -> Option<serde_json::Value> {
     fake.received().into_iter().find(|frame| frame["id"] == id)
-}
-
-async fn answer_allow(session: &dyn omgui_harness_runtime::HarnessSession, sink: &WatchSink) {
-    let decision = sink.inner.with_dom(waiting_decision).expect("a waiting decision");
-    let answer = omgui_harness_api::Answer { values: vec![omgui_core_api::answer::ALLOW_ONCE.into()], by: "owner".into(), reason: None };
-    session.answer(decision, answer).await.unwrap();
 }
 
 const DEFAULT_MODE_ACK: &str = "< session/set_mode mode\n> {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"native-1\",\"update\":{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"default\"}}}\n> {\"jsonrpc\":\"2.0\",\"id\":{{mode}},\"result\":{}}\n";
@@ -882,8 +868,8 @@ async fn edits_asks_about_a_write_outside_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let (fake, sink, session) = policy_session(dir.path(), AccessLevel::Edits, "write_file", "edit", &json!({ "Path": outside.path().join("escape.txt"), "Content": "hi" })).await;
-    pending(&fake, &sink, "an outside write waits for the user").await;
-    answer_allow(session.as_ref(), &sink).await;
+    let decision = pending(&fake, &sink, "an outside write waits for the user").await;
+    session.answer(decision, allow_once("owner")).await.unwrap();
     sink.until("the turn's end", turn_done).await;
     assert_eq!(reply(&fake, "p1").unwrap()["result"]["outcome"]["optionId"], "allow");
     session.shutdown().await.unwrap();
@@ -894,8 +880,8 @@ async fn edits_asks_before_running_a_command_but_full_answers_the_allow_list() {
     let args = json!({ "CommandLine": "cargo test", "WaitMsBeforeAsync": 100 });
     let dir = tempfile::tempdir().unwrap();
     let (fake, sink, session) = policy_session(dir.path(), AccessLevel::Edits, "run_command", "execute", &args).await;
-    pending(&fake, &sink, "Edits never runs commands on its own").await;
-    answer_allow(session.as_ref(), &sink).await;
+    let decision = pending(&fake, &sink, "Edits never runs commands on its own").await;
+    session.answer(decision, allow_once("owner")).await.unwrap();
     sink.until("the turn's end", turn_done).await;
     session.shutdown().await.unwrap();
 
@@ -1008,9 +994,11 @@ async fn a_permission_before_the_session_is_established_waits_for_the_user() {
     let inside = dir.path().join("inside.txt");
     let script = EARLY_SCRIPT.replace("ARGS", &json!({ "Path": inside, "Content": "hi" }).to_string());
     let (fake, sink, session) = launch(dir.path(), &script, child(dir.path(), AccessLevel::Edits)).await;
-    sink.until("the early permission", |dom| waiting_decision(dom).is_some()).await;
+    let decision = sink.wait_map("the early permission", |dom| {
+        waiting_decision(dom)?;
+        dom.iter().find(|node| node.kind == K::Decision).map(|node| node.id)
+    }).await;
     assert!(reply(&fake, "early").is_none(), "auto-approval must not answer before the native session id exists");
-    let decision = sink.inner.with_dom(|dom| dom.iter().find(|node| node.kind == K::Decision).map(|node| node.id)).unwrap();
     assert_eq!(sink.inner.dom().get(decision).unwrap().str_attr(attr::STATUS), Some("waiting"));
     session.shutdown().await.unwrap();
 }

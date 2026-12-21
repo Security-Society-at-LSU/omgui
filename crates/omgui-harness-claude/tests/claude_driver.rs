@@ -10,7 +10,7 @@ use omgui_core::MemorySink;
 use omgui_core_api::{Dom, ElementKind, Node, SessionMode, attr};
 use omgui_core_api::answer;
 use omgui_harness_claude::{ClaudeAdapter, HOST_SERVER};
-use omgui_harness::testing::{FakeProcess, WatchSink};
+use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, vote};
 use omgui_util_api::error::Errc;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -87,9 +87,7 @@ fn claude() -> ClaudeAdapter {
 }
 
 async fn start(config: SessionConfig) -> (Arc<WatchSink>, Box<dyn HarnessSession>) {
-    let sink = Arc::<WatchSink>::default();
-    let session = claude().start(config, sink.clone()).await.unwrap();
-    (sink, session)
+    WatchSink::start(&claude(), config).await
 }
 
 async fn fixture() -> (Files, Arc<WatchSink>, Box<dyn HarnessSession>) {
@@ -136,6 +134,12 @@ fn find(dom: &Dom, kind: ElementKind) -> Vec<&Node> {
 
 fn status_of(dom: &Dom, kind: ElementKind) -> Option<String> {
     find(dom, kind).last().and_then(|n| n.str_attr(attr::STATUS)).map(str::to_owned)
+}
+
+fn approval(dom: &Dom) -> Option<&Node> {
+    let mut decisions = dom.iter().filter(|node| node.kind == ElementKind::Decision);
+    let first = decisions.next()?;
+    decisions.last().unwrap_or(first).is_waiting_decision().then_some(first)
 }
 
 fn root_attr(sink: &WatchSink, name: &str) -> Option<String> {
@@ -232,11 +236,10 @@ async fn a_turn_with_approval_and_a_host_tool_runs_end_to_end() {
     assert!(mcp["mcpServers"].get("browser").is_none());
 
     session.send(prompt("please use the tool")).await.unwrap();
-    sink.until("the approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
+    let decision = sink.wait_map("the approval", |dom| approval(dom).map(|node| node.id)).await;
     assert_eq!(session.state(), SessionState::Waiting);
     assert_eq!(root_attr(&sink, attr::NATIVE_ID).as_deref(), Some("cc-fake"));
-    let decision = sink.inner.with_dom(|dom| find(dom, ElementKind::Decision)[0].id);
-    session.answer(decision, Answer { values: vec![answer::ALLOW_ONCE.into()], reason: None, by: "alice".into() }).await.unwrap();
+    session.answer(decision, allow_once("alice")).await.unwrap();
     session.wait_idle().await.unwrap();
 
     let dom = sink.inner.dom();
@@ -553,8 +556,7 @@ async fn unsent_claude_recovery_fork_reopens_at_the_bound_checkpoint_and_keeps_i
         config
     };
     let adapter = claude();
-    let sink = Arc::<WatchSink>::default();
-    let session = adapter.start(configure(&files), sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, configure(&files)).await;
     assert!(adapter.verify_rewind_checkpoint(&sink.inner.dom()).is_none());
     send_and_wait(&*session, "rollback fixture first").await;
     let prefix = sink.inner.dom();
@@ -628,8 +630,7 @@ async fn first_claude_recovery_fork_launch_requires_its_own_native_identity() {
     let adapter = claude();
     let mut config = files.config(None);
     config.env.insert("RECOVERY_TRANSCRIPTS".into(), files.dir.path().display().to_string());
-    let sink = Arc::<WatchSink>::default();
-    let session = adapter.start(config.clone(), sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, config.clone()).await;
     send_and_wait(&*session, "rollback fixture first").await;
     session.shutdown().await.unwrap();
     let prefix = sink.inner.dom();
@@ -756,9 +757,7 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
         let mut config = files.config(None);
         config.env.insert("STARTUP_KIND".into(), kind.into());
         let error = claude().start(config, Arc::<WatchSink>::default()).await.err().unwrap();
-        assert_eq!(error.code, code, "{kind}");
-        assert!(error.message.contains(guidance), "{kind}: {error}");
-        assert!(!error.message.contains("private-startup-value"), "{kind}: {error}");
+        assert_startup_error(&error, code, guidance);
     }
 
     let (files, sink, session) = fixture().await;
@@ -768,9 +767,7 @@ async fn startup_errors_are_specific_and_exclude_claude_output() {
     let mut config = files.config(None);
     config.env.insert("STARTUP_KIND".into(), "missing".into());
     let error = claude().resume(config, &sink.inner.dom(), sink.clone()).await.err().unwrap();
-    assert_eq!(error.code, Errc::NotFound);
-    assert!(error.message.contains("Claude conversation was not found"), "{error}");
-    assert!(!error.message.contains("private-startup-value"));
+    assert_startup_error(&error, Errc::NotFound, "Claude conversation was not found");
 }
 
 #[tokio::test]
@@ -778,7 +775,7 @@ async fn resume_and_fork_pass_the_native_session_to_the_cli() {
     let files = Files::new();
     let (sink, session) = start(files.config(Some(Calls::default()))).await;
     session.send(prompt("use the tool")).await.unwrap();
-    sink.until("the approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
+    sink.until("the approval", |dom| approval(dom).is_some()).await;
     session.shutdown().await.unwrap();
     let dom = sink.inner.dom();
     let resumed_sink = sink_from(&dom);
@@ -946,7 +943,7 @@ async fn resume_audits_native_history_without_rewriting_it_or_replaying_a_failed
     const SESSION: &str = "11111111-2222-4333-8444-555555555555";
     let (files, sink, session) = fixture().await;
     session.send(prompt("use the tool")).await.unwrap();
-    sink.until("the approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
+    sink.until("the approval", |dom| approval(dom).is_some()).await;
     session.shutdown().await.unwrap();
     let root = sink.inner.with_dom(|dom| dom.root().unwrap().id);
     DomWriter::new(&sink.inner).set(root, attr::NATIVE_ID, SESSION).unwrap();
@@ -1495,13 +1492,12 @@ async fn removal_warning_waits_for_an_answer_in_effective_default_mode() {
         };
         assert_eq!(session.effective_approval_mode().as_deref(), Some("default"));
         session.send(prompt("request unsafe removal")).await.unwrap();
-        sink.until("native removal approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
-        let decision = sink.inner.with_dom(|dom| {
-            let decision = find(dom, ElementKind::Decision)[0];
+        let decision = sink.wait_map("native removal approval", |dom| {
+            let decision = approval(dom)?;
             assert_eq!(decision.str_attr("x-claude-decision-reason"), Some("Dangerous rm operation on system root"));
-            decision.id
-        });
-        session.answer(decision, Answer { values: vec![answer::DENY.into()], reason: None, by: "alice".into() }).await.unwrap();
+            Some(decision.id)
+        }).await;
+        session.answer(decision, vote("alice", answer::DENY)).await.unwrap();
         session.wait_idle().await.unwrap();
         session.shutdown().await.unwrap();
     }
@@ -1520,9 +1516,8 @@ async fn permission_denials_protect_bypass_and_restore_plan_mode() {
 
     session.set_mode(SessionMode::Plan).await.unwrap();
     session.send(prompt("review the plan")).await.unwrap();
-    sink.until("the plan approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
-    let decision = sink.inner.with_dom(|dom| find(dom, ElementKind::Decision)[0].id);
-    session.answer(decision, Answer { values: vec![answer::REJECT.into()], reason: None, by: "alice".into() }).await.unwrap();
+    let decision = sink.wait_map("the plan approval", |dom| approval(dom).map(|node| node.id)).await;
+    session.answer(decision, vote("alice", answer::REJECT)).await.unwrap();
     assert_eq!(root_attr(&sink, "x-claude-permission-mode").as_deref(), Some("plan"));
     assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
     let stdin = files.stdin();
@@ -1539,13 +1534,12 @@ async fn allowing_exit_plan_tracks_the_effective_and_saved_permission() {
         let (_files, sink, session) = configured(Some("plan"), status.as_slice()).await;
         assert_eq!(session.effective_approval_mode().as_deref(), Some("plan"));
         session.send(prompt("review the plan")).await.unwrap();
-        sink.until("the plan approval and native status", |dom| {
-            status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")
-                && (expected == "default" || dom.root().unwrap().str_attr("x-claude-permission-mode") == Some(expected))
+        let decision = sink.wait_map("the plan approval and native status", |dom| {
+            let decision = approval(dom)?;
+            (expected == "default" || dom.root().unwrap().str_attr("x-claude-permission-mode") == Some(expected)).then_some(decision.id)
         }).await;
         assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
         assert_eq!(claude().saved_approval_mode(&sink.inner.dom(), Some("plan"), None), Some("plan"));
-        let decision = sink.inner.with_dom(|dom| find(dom, ElementKind::Decision)[0].id);
         let reason = (value == answer::EDIT).then(|| "revised plan".into());
         session.answer(decision, Answer { values: vec![value.into()], reason, by: "alice".into() }).await.unwrap();
         session.wait_idle().await.unwrap();
@@ -1564,13 +1558,12 @@ async fn only_a_foreground_plan_approval_can_restore_the_previous_caller_ceiling
         let (_files, sink, session) = configured(Some("acceptEdits"), &[("FAKE_CLAUDE_PLAN_EXIT_STATUS", "yes")]).await;
         session.set_mode(SessionMode::Plan).await.unwrap();
         session.send(prompt(text)).await.unwrap();
-        sink.until("waiting on plan", |dom| {
-            status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")
-                && (text == "nested plan approval" || dom.root().unwrap().str_attr("x-claude-permission-mode") == Some("acceptEdits"))
+        let decision = sink.wait_map("waiting on plan", |dom| {
+            let decision = approval(dom)?;
+            (text == "nested plan approval" || dom.root().unwrap().str_attr("x-claude-permission-mode") == Some("acceptEdits")).then_some(decision.id)
         }).await;
         assert_eq!(session.delegation_approval_mode().as_deref(), Some("plan"));
-        let decision = sink.inner.with_dom(|dom| find(dom, ElementKind::Decision)[0].id);
-        session.answer(decision, Answer { values: vec![answer::APPROVE.into()], reason: None, by: "alice".into() }).await.unwrap();
+        session.answer(decision, vote("alice", answer::APPROVE)).await.unwrap();
         session.wait_idle().await.unwrap();
         assert_eq!(session.delegation_approval_mode().as_deref(), Some(expected));
         session.shutdown().await.unwrap();
@@ -1865,8 +1858,7 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
         assert!(adapter.delegation_access().is_empty());
         assert!(adapter.availability().await.is_ready());
         assert_eq!(adapter.delegation_access(), &AccessLevel::ALL);
-        let sink = Arc::<WatchSink>::default();
-        let session = adapter.start(config.clone(), sink.clone()).await.unwrap();
+        let (sink, session) = WatchSink::start(&adapter, config.clone()).await;
         let assert_policy = || {
             let args = files.args();
             assert!(args.windows(2).any(|args| args[0] == "--permission-mode" && args[1] == flag));
@@ -1906,15 +1898,12 @@ async fn delegated_claude_reapplies_the_grant_on_start_resume_and_fork() {
 async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused() {
     let files = Files::new();
     let (adapter, config) = delegated_fixture(&files, AccessLevel::Edits);
-    let sink = Arc::<WatchSink>::default();
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, config).await;
     session.send(prompt("approval probe")).await.unwrap();
-    sink.until("Claude command approval", |dom| status_of(dom, ElementKind::Decision).as_deref() == Some("waiting")).await;
-    let decision = sink.inner.with_dom(|dom| find(dom, ElementKind::Decision)[0].id);
-    let vote = |value: &str| Answer { values: vec![value.into()], reason: None, by: "alice".into() };
-    assert_eq!(session.answer(decision, vote(answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::Protocol);
+    let decision = sink.wait_map("Claude command approval", |dom| approval(dom).map(|node| node.id)).await;
+    assert_eq!(session.answer(decision, vote("alice", answer::ALLOW_SESSION)).await.unwrap_err().code, Errc::Protocol);
     assert!(files.stdin().iter().all(|frame| frame["response"]["request_id"] != "bash-permission"));
-    session.answer(decision, vote(answer::ALLOW_ONCE)).await.unwrap();
+    session.answer(decision, allow_once("alice")).await.unwrap();
     session.wait_idle().await.unwrap();
     assert!(files.stdin().iter().any(|frame| {
         let response = &frame["response"];
@@ -1925,8 +1914,7 @@ async fn delegated_claude_approvals_are_one_shot_and_self_escalation_is_refused(
 
     let files = Files::new();
     let (adapter, config) = delegated_fixture(&files, AccessLevel::ReadOnly);
-    let sink = Arc::<WatchSink>::default();
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(&adapter, config).await;
     assert_eq!(session.set_mode(SessionMode::Normal).await.unwrap_err().code, Errc::PermissionDenied);
     send_and_wait(&*session, "self-escalation probe").await;
     assert!(sink.inner.with_dom(|dom| find(dom, ElementKind::Decision).is_empty()));

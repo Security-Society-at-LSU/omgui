@@ -1,14 +1,14 @@
 use omgui_harness_runtime::{Adapter, HarnessSession, LevelStatus, SessionConfig};
 use omgui_harness_runtime::qualification::{self, CandidateGuard, Os, Profile, Versions};
 use omgui_base_api::delegation::AccessLevel;
-use omgui_harness_api::{Answer, ModelSelection, ModelSwitch, Prompt};
+use omgui_harness_api::{ModelSelection, ModelSwitch, Prompt};
 use omgui_core_api::writer::DomWriter;
 use omgui_core::MemorySink;
 use omgui_core_api::{Dom, NodeId, ElementKind as K, attr};
 use omgui_core_api::answer;
 use omgui_acp::{DIALECT, DelegatedAgent};
 use omgui_engine::{Dialect, EngineAdapter, Probe};
-use omgui_harness::testing::{FakeProcess, WatchSink};
+use omgui_harness::testing::{FakeProcess, WatchSink, allow_once, assert_startup_error, startup_failures, turn_done, waiting_decision};
 use omgui_util_api::error::Errc;
 use std::sync::Arc;
 use std::path::Path;
@@ -19,17 +19,10 @@ const START: &str = r#"< initialize init
 > {"jsonrpc":"2.0","id":{{new}},"result":{"sessionId":"native-1"}}
 "#;
 
-fn allow_once() -> Answer {
-    Answer { values: vec![answer::ALLOW_ONCE.into()], reason: None, by: "owner".into() }
-}
-
 async fn prompt_for_permission(adapter: &dyn Adapter, config: SessionConfig, text: &str) -> (Box<dyn HarnessSession>, Arc<WatchSink>, NodeId) {
-    let sink = Arc::new(WatchSink::default());
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(adapter, config).await;
     session.send(Prompt { text: text.into(), by: "owner".into(), ..Default::default() }).await.unwrap();
-    let waiting = |dom: &Dom| dom.iter().find(|node| node.kind == K::Decision && node.str_attr(attr::STATUS) == Some("waiting")).map(|node| node.id);
-    sink.until("the permission", |dom| waiting(dom).is_some()).await;
-    let decision = sink.inner.with_dom(waiting).unwrap();
+    let decision = sink.wait_map("the permission", waiting_decision).await;
     (session, sink, decision)
 }
 
@@ -38,8 +31,8 @@ async fn approve(dir: &Path, id: &str, text: &str, script: &str) -> (Dom, Vec<se
     let adapter = EngineAdapter::new(&DIALECT, fake.executable());
     let config = SessionConfig { session_id: id.into(), cwd: dir.to_owned(), ..Default::default() };
     let (session, sink, decision) = prompt_for_permission(&adapter, config, text).await;
-    session.answer(decision, allow_once()).await.unwrap();
-    sink.until("the turn's end", |dom| dom.iter().any(|n| n.kind == K::Turn && n.str_attr(attr::STATUS) == Some("done"))).await;
+    session.answer(decision, allow_once("owner")).await.unwrap();
+    sink.until("the turn's end", turn_done).await;
     session.shutdown().await.unwrap();
     (sink.inner.dom(), fake.received())
 }
@@ -259,19 +252,10 @@ async fn startup_errors_name_the_stage_and_hide_agent_output() {
 < session/new new
 > {"jsonrpc":"2.0","id":{{new}},"error":{"code":-32603,"message":"private-startup-value"}}
 "#;
-    for (stage, script, code) in [
+    startup_failures::<WatchSink, _>("app-6", &[
         ("initialize", "stderr private-startup-value\nexit 3\n", Errc::Closed),
         ("session/new", rejected, Errc::Rejected),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = FakeProcess::install(dir.path(), script).unwrap();
-        let adapter = EngineAdapter::new(&DIALECT, fake.executable());
-        let config = SessionConfig { session_id: "app-6".into(), cwd: dir.path().to_owned(), ..Default::default() };
-        let error = adapter.start(config, Arc::new(WatchSink::default())).await.err().unwrap();
-        assert_eq!(error.code, code, "{stage}");
-        assert!(error.message.contains(stage), "{stage}: {error}");
-        assert!(!error.message.contains("private-startup-value"), "{stage}: {error}");
-    }
+    ], |_, fake, _| EngineAdapter::new(&DIALECT, fake.executable())).await;
     let dir = tempfile::tempdir().unwrap();
     let adapter = EngineAdapter::new(&DIALECT, dir.path().join("no-such-agent"));
     let config = SessionConfig { session_id: "app-6".into(), cwd: dir.path().to_owned(), ..Default::default() };
@@ -450,8 +434,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
         transport: McpTransport::Http { url: "http://127.0.0.1:9/loa".into(), headers: Default::default() },
     }];
     let config = SessionConfig { mcp_servers: mcp, ..child(dir.path(), AccessLevel::ReadOnly) };
-    let sink = Arc::new(WatchSink::default());
-    let session = adapter.start(config, sink.clone()).await.unwrap();
+    let (sink, session) = WatchSink::start(adapter.as_ref(), config).await;
     assert_eq!(fake.args(), ["acp"]);
     let env = fake.env();
     let content: serde_json::Value = serde_json::from_str(env.get("OPENCODE_CONFIG_CONTENT").expect("the permission config")).unwrap();
@@ -469,7 +452,7 @@ async fn a_qualified_read_only_opencode_launch_isolates_state_and_refuses_client
     let new = sent.iter().find(|frame| frame["method"] == "session/new").unwrap();
     assert_eq!(new["params"]["mcpServers"], serde_json::json!([]));
     session.send(Prompt { text: "Go".into(), by: "owner".into(), ..Default::default() }).await.unwrap();
-    sink.until("the turn's end", |dom| dom.iter().any(|node| node.kind == K::Turn && node.str_attr(attr::STATUS) == Some("done"))).await;
+    sink.until("the turn's end", turn_done).await;
     let sent = fake.received();
     let reply = |id: &str| sent.iter().find(|frame| frame["id"] == id).unwrap_or_else(|| panic!("no reply to {id} in {sent:?}"));
     for id in ["w1", "t1", "r1"] { assert!(reply(id)["error"].is_object(), "{id}: {:?}", reply(id)); }
@@ -554,7 +537,7 @@ async fn a_pending_approval_waits_for_the_user_and_cancellation_leaves_no_grant(
     let cancelled = sent.iter().find(|frame| frame["id"] == "p1").expect("the agent gets a cancelled outcome");
     assert_eq!(cancelled["result"]["outcome"], serde_json::json!({"outcome": "cancelled"}));
     assert!(sent.iter().any(|frame| frame["method"] == "session/cancel"));
-    let error = session.answer(decision, allow_once()).await.expect_err("the cancelled decision cannot be granted");
+    let error = session.answer(decision, allow_once("owner")).await.expect_err("the cancelled decision cannot be granted");
     assert_eq!(error.code, Errc::NotFound);
     assert!(fake.received().iter().all(|frame| frame["id"] != "p1" || frame["result"]["outcome"].get("optionId").is_none()));
     session.shutdown().await.unwrap();
@@ -570,7 +553,7 @@ async fn an_agent_exit_while_waiting_cancels_the_approval_without_a_grant() {
     session.wait_closed().await;
     let dom = sink.inner.dom();
     assert!(dom.iter().all(|node| node.kind != K::Decision || node.str_attr(attr::STATUS) != Some("waiting")));
-    let error = session.answer(decision, allow_once()).await.expect_err("a closed turn grants nothing");
+    let error = session.answer(decision, allow_once("owner")).await.expect_err("a closed turn grants nothing");
     assert_eq!(error.code, Errc::NotFound);
     let _ = session.shutdown().await;
 }
@@ -603,10 +586,7 @@ async fn resume_loads_the_stored_session_without_a_new_one_or_a_prompt() {
         if resumed {
             session.unwrap().shutdown().await.unwrap();
         } else {
-            let error = session.err().unwrap();
-            assert_eq!(error.code, Errc::Rejected);
-            assert!(error.message.contains("session/load"), "{error}");
-            assert!(!error.message.contains("private-startup-value"), "{error}");
+            assert_startup_error(&session.err().unwrap(), Errc::Rejected, "session/load");
         }
     }
 }
