@@ -5,7 +5,7 @@ use omgui_ext_api::{HostCall, RpcResult};
 use omgui_harness_api::Prompt;
 use serde_json::{Value, json};
 use crate::{USER, run::{Control, FaultKind, Incident, Resolve, Run}};
-use super::{Effects, Runtime, runner::{self, Key}};
+use super::{Runtime, runner::{self, Key}};
 
 pub(crate) const REQUEST_PREFIX: &str = "jam-incident:";
 const RETRY: &str = "Retry";
@@ -80,8 +80,8 @@ fn raise_card(app: &mut Runtime, key: &Key, id: u32) {
     }
 }
 
-pub(super) fn raise(app: &mut Runtime, key: &Key, id: u32) -> Effects {
-    let Some(incident) = runner::run(app, key).and_then(|run| open(run, id)) else { return Effects::none() };
+pub(super) fn raise(app: &mut Runtime, key: &Key, id: u32) {
+    let Some(incident) = runner::run(app, key).and_then(|run| open(run, id)) else { return };
     app.notify(format!("Jam incident {}#{id}: {} — {}: {}", key.1, incident.path, kind(incident.kind), incident.detail.lines().next().unwrap_or_default()));
     raise_card(app, key, id);
     let root = SessionId::from(key.0.as_str());
@@ -122,18 +122,18 @@ pub(super) fn answer_card(app: &mut Runtime, root: &str, data: Value) -> RpcResu
     let by = data["by"].as_str().filter(|s| !s.is_empty()).unwrap_or(USER);
     let mut card = Ok(Value::Null);
     let after_save = |app: &Runtime| { card = app.call(HostCall::Card { session: root.into(), request: request.into(), card: data.clone() }); };
-        let effects = match option {
-            CANCEL => runner::user_control_by(app, &key.0, &key.1, Control::Cancel, by, after_save),
-            option => {
-                let action = match option {
-                    RETRY => Resolve::Retry,
-                    FAIL => Resolve::Fail,
-                    skip => Resolve::Skip { outcome: skip[SKIP_PREFIX.len()..].into() },
-                };
-                runner::resolve_incident_with(app, &key.0, &key.1, id, action, by, after_save)
-            }
-        }?;
-        app.launch(effects);
+    match option {
+        CANCEL => runner::user_control_by(app, &key.0, &key.1, Control::Cancel, by, after_save),
+        option => {
+            let action = match option {
+                RETRY => Resolve::Retry,
+                FAIL => Resolve::Fail,
+                skip => Resolve::Skip { outcome: skip[SKIP_PREFIX.len()..].into() },
+            };
+            runner::resolve_incident_with(app, &key.0, &key.1, id, action, by, after_save)
+        }
+    }?;
+    app.close_sessions();
     card.map_err(|error| format!("Jam incident resolved, but the card answer could not be saved: {error}"))
 }
 
@@ -141,7 +141,7 @@ fn enqueue_notice(app: &mut Runtime, root: &SessionId, key: &Key, id: u32) {
     app.state.incidents.0.entry(root.clone()).or_default().queue.push_back(Wake { key: key.clone(), id, urgent: true });
 }
 
-pub(super) fn wake_open(app: &mut Runtime, root: &str) -> Effects {
+pub(super) fn wake_open(app: &mut Runtime, root: &str) {
     let root_id = SessionId::from(root);
     for key in runner::keys(app, root) {
         let count = runner::run(app, &key).expect("active incident run").incidents.len();
@@ -156,13 +156,13 @@ pub(super) fn wake_open(app: &mut Runtime, root: &str) -> Effects {
     release(app, &root_id)
 }
 
-pub(crate) fn release(app: &mut Runtime, root: &SessionId) -> Effects {
+pub(crate) fn release(app: &mut Runtime, root: &SessionId) {
     loop {
-        let Some(inbox) = app.state.incidents.0.get(root) else { return Effects::none() };
-        if inbox.steering { return Effects::none(); }
+        let Some(inbox) = app.state.incidents.0.get(root) else { return };
+        if inbox.steering { return; }
         let Some(wake) = inbox.queue.front() else {
             app.state.incidents.0.remove(root);
-            return Effects::none();
+            return;
         };
         if wake.incident(app).is_none() {
             app.state.incidents.0.get_mut(root).expect("incident inbox").queue.pop_front();
@@ -172,11 +172,11 @@ pub(crate) fn release(app: &mut Runtime, root: &SessionId) -> Effects {
         if app.notice(root.as_str(), prompt, Some("incident"), wake.urgent) {
             app.state.incidents.0.get_mut(root).unwrap().steering = true;
         }
-        return Effects::none();
+        return;
     }
 }
 
-pub(super) fn delivered(app: &mut Runtime, root: &SessionId, rejected: bool) -> Effects {
+pub(super) fn delivered(app: &mut Runtime, root: &SessionId, rejected: bool) {
     if let Some(inbox) = app.state.incidents.0.get_mut(root) {
         inbox.steering = false;
         if rejected {

@@ -49,16 +49,16 @@ pub(super) fn handle(app: &mut Runtime, action: &str, mut payload: Value, gestur
                     Ok(Value::Array(errors.into_iter().map(|e| json!({"file":e.file,"line":e.line,"message":e.message,"node":e.node,"edge":e.edge})).collect()))
                 }
                 Some("apply") => {
-                    let (id, effects) = runner::apply_graph(app, &root, request["run"].as_str(), required("source")?, request["paused"] == true, Some(&[]))?;
-                    app.launch(effects);
+                    let id = runner::apply_graph(app, &root, request["run"].as_str(), required("source")?, request["paused"] == true, Some(&[]))?;
+                    app.close_sessions();
                     Ok(json!(id))
                 }
                 Some("permissions") => {
                     let mode = required("mode")?;
                     if !matches!(mode, "ask" | "tools" | "full") { return Err("invalid permissions".into()); }
-                    let effects = super::set_permissions(app, &root, mode);
+                    super::set_permissions(app, &root, mode);
                     runner::policy(app, &root)?;
-                    app.launch(effects);
+                    app.close_sessions();
                     Ok(Value::Null)
                 }
                 _ => super::library::handle(app, &session, request),
@@ -80,7 +80,7 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
     let boards = &runtime.services.boards;
     let run_store = &runtime.services.run_store;
     let error = |error: omgui_util_api::error::Error| error.to_string();
-    let effects = match action {
+    match action {
         JamAction::Post { channel, title, body } => {
             return boards.post(&root, USER, Some(&channel), &title, &body).map(drop).map_err(error);
         }
@@ -135,8 +135,8 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
                 .ok_or(stale)?;
             if review_token(&key.0, current, node).as_deref() != Some(&token) { return Err(stale.into()); }
             let reviewed = node.pending.as_ref().and_then(|pending| pending.reviewed_key()).map(str::to_owned);
-            let effects = exec::approve(runtime, &key.0, &key.1, &path, allow, reviewed.as_deref());
-            runtime.launch(effects);
+            exec::approve(runtime, &key.0, &key.1, &path, allow, reviewed.as_deref());
+            runtime.close_sessions();
             if runner::run(runtime, &key).is_some_and(|run| run.held_exec(&path).is_some()) {
                 return Err("Program is still held. Review the current command and working directory.".into());
             }
@@ -146,6 +146,6 @@ fn apply(runtime: &mut Runtime, session: &str, action: JamAction) -> Result<(), 
             runner::resolve_incident(runtime, &root, &run, incident, incident_action(&action, outcome)?, USER)?
         }
     };
-    runtime.launch(effects);
+    runtime.close_sessions();
     Ok(())
 }

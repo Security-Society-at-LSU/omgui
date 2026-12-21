@@ -153,7 +153,7 @@ impl Fixture {
         let mut jam = self.jam.borrow_mut();
         let (services, state) = jam.active.as_mut().unwrap();
         let mut host = self.host.borrow_mut();
-        let mut runtime = Runtime { host: RefCell::new(&mut *host), services, state };
+        let mut runtime = Runtime { host: RefCell::new(&mut *host), services, state, closing: Vec::new() };
         let result = f(&mut runtime);
         runtime.flush();
         result

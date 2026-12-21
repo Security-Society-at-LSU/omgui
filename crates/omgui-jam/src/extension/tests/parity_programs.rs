@@ -35,15 +35,15 @@ impl Programs {
 
     fn apply_graph(&self, id: Option<&str>, source: &str, keys: Option<&[String]>) {
         self.app.runtime(|app| {
-            let (_, effects) = runner::apply_graph(app, ROOT, id, source, false, keys).unwrap();
-            app.launch(effects);
+            runner::apply_graph(app, ROOT, id, source, false, keys).unwrap();
+            app.close_sessions();
         });
     }
     fn apply(&self, source: &str) { self.apply_graph(None, source, None); }
     fn start(&self, name: &str, replace: bool) -> Result<(), String> {
         self.app.runtime(|app| {
-            let effects = runner::start_config(app, ROOT, name, Default::default(), replace)?;
-            app.launch(effects);
+            runner::start_config(app, ROOT, name, Default::default(), replace)?;
+            app.close_sessions();
             Ok(())
         })
     }

@@ -9,7 +9,7 @@ mod runs;
 mod snapshot;
 mod runtime;
 
-use runtime::{Runtime, Effects};
+use runtime::Runtime;
 use serde_json::{Value, json};
 use omgui_ext_api::{ExtensionCall, ExtensionHandle, EventKind, Host, HostCall, RpcResult, PROTOCOL};
 use crate::settings::JamSettings;
@@ -72,14 +72,10 @@ pub fn manifest() -> Manifest {
     manifest
 }
 
-fn dispatch(app: &mut Runtime, call: ToolCall) -> (Result<String, String>, Effects) {
-    let Some(spec) = board_specs().iter().find(|spec| spec.tool.name == call.name) else {
-        return (Err("unknown board tool".into()), Effects::none());
-    };
-    match (spec.parse)(call.args) {
-        Ok(op) => handle(app, &call.ctx.session, op),
-        Err(error) => (Err(error.to_string()), Effects::none()),
-    }
+fn dispatch(app: &mut Runtime, call: ToolCall) -> Result<String, String> {
+    let spec = board_specs().iter().find(|spec| spec.tool.name == call.name).ok_or("unknown board tool")?;
+    let op = (spec.parse)(call.args).map_err(|error| error.to_string())?;
+    handle(app, &call.ctx.session, op)
 }
 
 struct Definition {
@@ -112,31 +108,24 @@ fn spec<A: DeserializeOwned + JsonSchema + 'static>(name: &str, description: &st
     }
 }
 
-fn handle(app: &mut Runtime, caller: &str, op: Op) -> (Result<String, String>, Effects) {
-    let mut task = Effects::none();
-    let result = (|| {
-        let root = root_of(app, caller).ok_or("This session is not in a jam. The user can start one by sending jammin.")?;
-        board::join(app, &root, caller)?;
-        let mut result = match op {
-            Op::Done(args) => runner::done(app, caller, args),
-            Op::GraphWrite(_) if caller != root => Err("Only the jam lead can change the graph. Use jam_graph to read it.".into()),
-            Op::GraphWrite(args) => runner::write_graph(app, &root, args.run.as_deref(), &args.toml, args.paused).map(|(text, effects)| {
-                task = effects;
-                text
-            }),
-            Op::Incident(_) if caller != root => Err("Only the jam lead can resolve incidents.".into()),
-            Op::Incident(args) => incident_action(&args.action, args.outcome).and_then(|action| {
-                task = runner::resolve_incident(app, &root, &args.run, args.incident, action, caller)?;
-                Ok(format!("Resolved jam incident {}#{}.", args.run, args.incident))
-            }),
-            op => board::handle(app, &root, caller, op),
-        };
-        let snapshot = app.services.boards.load(&root).map_err(|error| error.to_string())?;
-        let text = match &mut result { Ok(text) | Err(text) => text };
-        let _ = write!(text, "\n\n{} unread", unread_count(&snapshot, caller));
-        result
-    })();
-    (result, task)
+fn handle(app: &mut Runtime, caller: &str, op: Op) -> Result<String, String> {
+    let root = root_of(app, caller).ok_or("This session is not in a jam. The user can start one by sending jammin.")?;
+    board::join(app, &root, caller)?;
+    let mut result = match op {
+        Op::Done(args) => runner::done(app, caller, args),
+        Op::GraphWrite(_) if caller != root => Err("Only the jam lead can change the graph. Use jam_graph to read it.".into()),
+        Op::GraphWrite(args) => runner::write_graph(app, &root, args.run.as_deref(), &args.toml, args.paused),
+        Op::Incident(_) if caller != root => Err("Only the jam lead can resolve incidents.".into()),
+        Op::Incident(args) => incident_action(&args.action, args.outcome).and_then(|action| {
+            runner::resolve_incident(app, &root, &args.run, args.incident, action, caller)?;
+            Ok(format!("Resolved jam incident {}#{}.", args.run, args.incident))
+        }),
+        op => board::handle(app, &root, caller, op),
+    };
+    let snapshot = app.services.boards.load(&root).map_err(|error| error.to_string())?;
+    let text = match &mut result { Ok(text) | Err(text) => text };
+    let _ = write!(text, "\n\n{} unread", unread_count(&snapshot, caller));
+    result
 }
 
 fn unread_count(board: &Board, viewer: &str) -> usize {
@@ -248,7 +237,7 @@ fn prepare_send(app: &mut Runtime, session: &SessionId, prompt: &mut Prompt, mat
         };
         if let Some((graph, args)) = invocation(&prompt.text) {
             match runner::start_config(app, &root, &graph, args, false) {
-                Ok(tasks) => app.launch(tasks),
+                Ok(()) => app.close_sessions(),
                 Err(error) => app.notify(error),
             }
         } else {
@@ -293,32 +282,27 @@ fn prepare_send(app: &mut Runtime, session: &SessionId, prompt: &mut Prompt, mat
     }
 }
 
-fn set_permissions(app: &mut Runtime, root: &str, mode: &str) -> Effects {
+fn set_permissions(app: &mut Runtime, root: &str, mode: &str) {
     let saved = app.services.boards.set_permissions(root, mode);
-    if app.report("Can't save jam permissions", saved).is_none() { return Effects::none(); }
+    if app.report("Can't save jam permissions", saved).is_none() { return; }
     app.services.settings.permissions = mode.to_owned();
     let settings = json!(app.services.settings);
     app.report("Can't save Jam settings", app.call(HostCall::SaveSettings { settings }));
     permissions_changed(app, root, mode)
 }
 
-fn allow_once(app: &Runtime, session: &str, decision: u64) -> Effects {
+fn allow_once(app: &Runtime, session: &str, decision: u64) {
     app.report("Approve tool", app.call(HostCall::Answer { session: session.into(), decision, answer: json!("allow_once") }));
-    Effects::none()
 }
 
-fn permissions_changed(app: &mut Runtime, root: &str, mode: &str) -> Effects {
-    if !matches!(mode, "tools" | "full") { return Effects::none(); }
-    let Ok(board) = app.services.boards.load(root) else { return Effects::none(); };
-    let mut tasks = Vec::new();
-    for member in &board.members {
-        tasks.push(allow_once(app, &member.id, 0));
-    }
-    if mode == "full" { tasks.push(runner::release_held(app, root)); }
-    Effects::batch(tasks)
+fn permissions_changed(app: &mut Runtime, root: &str, mode: &str) {
+    if !matches!(mode, "tools" | "full") { return; }
+    let Ok(board) = app.services.boards.load(root) else { return; };
+    for member in &board.members { allow_once(app, &member.id, 0); }
+    if mode == "full" { runner::release_held(app, root); }
 }
 
-fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) -> Effects {
+fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) {
     let caller = id.as_str();
     let state = match change {
         EventKind::TurnStarted => AutoState::Working,
@@ -334,7 +318,7 @@ fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) -> Effects {
                 }
             }
             app.report("Recover graph sessions", app.call(HostCall::Recover { session: caller.into() }));
-            return Effects::none();
+            return;
         }
         EventKind::DecisionAnswered | EventKind::Ready => return ready(app, id),
         EventKind::LaunchSettled { started, .. } => return runner::launch_settled(app, id, started),
@@ -360,18 +344,19 @@ fn changed(app: &mut Runtime, id: &SessionId, change: EventKind) -> Effects {
         }
     }
     match change {
-        EventKind::Closed => Effects::batch([runner::ended(app, caller, true), pings::release_blocked(app, id)]),
+        EventKind::Closed => {
+            runner::ended(app, caller, true);
+            pings::release_blocked(app, id);
+        }
         EventKind::TurnEnded { .. } => runner::ended(app, caller, false),
-        _ => Effects::none(),
+        _ => {},
     }
 }
 
-fn release(app: &mut Runtime, id: &SessionId) -> Effects {
-    runner::release(app, id).unwrap_or_else(|| pings::release(app, id))
-}
-
-fn ready(app: &mut Runtime, id: &SessionId) -> Effects {
-    Effects::batch([incidents::release(app, id), release(app, id), pings::release_blocked(app, id)])
+fn ready(app: &mut Runtime, id: &SessionId) {
+    incidents::release(app, id);
+    if !runner::release(app, id) { pings::release(app, id); }
+    pings::release_blocked(app, id);
 }
 
 #[cfg(test)]
@@ -406,7 +391,7 @@ impl ExtensionHandle for Jam {
             _ => {}
         }
         let (services, state) = self.active.as_mut().ok_or("inactive extension")?;
-        let mut app = Runtime { host: std::cell::RefCell::new(host), services, state };
+        let mut app = Runtime { host: std::cell::RefCell::new(host), services, state, closing: Vec::new() };
         let result = process(&mut app, call);
         app.flush();
         result
@@ -414,12 +399,12 @@ impl ExtensionHandle for Jam {
 }
 
 fn process(app: &mut Runtime, call: ExtensionCall) -> RpcResult {
-    let tasks = match call {
+    match call {
         ExtensionCall::Activate {} => runner::boot(app),
-        ExtensionCall::Settings { settings: value } => { app.services.settings = settings(value)?; Effects::none() }
+        ExtensionCall::Settings { settings: value } => app.services.settings = settings(value)?,
         ExtensionCall::Tool(call) => {
-            let (result, effects) = dispatch(app, call);
-            app.launch(effects);
+            let result = dispatch(app, call);
+            app.close_sessions();
             return Ok(json!({"content":[{"type":"text","text":result?}]}));
         }
         ExtensionCall::Command { session, text, origin, .. } => {
@@ -450,9 +435,9 @@ fn process(app: &mut Runtime, call: ExtensionCall) -> RpcResult {
             "process" => exec::event(app, data),
             _ => return Err("unknown host event".into()),
         },
-        ExtensionCall::Storage { .. } => Effects::none(),
+        ExtensionCall::Storage { .. } => {},
         ExtensionCall::Initialize { .. } | ExtensionCall::Deactivate {} => unreachable!(),
-    };
-    app.launch(tasks);
+    }
+    app.close_sessions();
     Ok(Value::Null)
 }

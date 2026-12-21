@@ -19,7 +19,7 @@ use omgui_util_api::time::now_ms;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{Runtime, Effects, runtime::Attempt};
+use super::{Runtime, runtime::Attempt};
 
 use super::{incidents, join_as, opening_prompt, pings, runs};
 
@@ -87,7 +87,7 @@ pub fn done(app: &mut Runtime, caller: &str, args: DoneArgs) -> Result<String, S
     Ok("Outcome recorded. End this turn to complete the node.".into())
 }
 
-pub fn start_config(app: &mut Runtime, root: &str, name: &str, args: BTreeMap<String, String>, replace: bool) -> Result<Effects, String> {
+pub fn start_config(app: &mut Runtime, root: &str, name: &str, args: BTreeMap<String, String>, replace: bool) -> Result<(), String> {
     let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
     let previous = board.live_run();
     if let Some(entry) = previous.filter(|_| !replace) { return Err(live_error(entry)); }
@@ -102,7 +102,7 @@ pub fn start_config(app: &mut Runtime, root: &str, name: &str, args: BTreeMap<St
 pub(super) fn start_library_config(
     app: &mut Runtime, root: &str, name: &str, path: &Path, reviewed: &str,
     effective: Effective, verify_current: impl FnOnce(&Effective) -> Result<(), String>,
-) -> Result<Effects, String> {
+) -> Result<(), String> {
     let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
     if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
     let (roots, agents) = graph_roots(app, &effective)?;
@@ -114,14 +114,14 @@ pub(super) fn start_library_config(
 
 fn install_config(
     app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents, name: &str, file: Option<&Path>,
-) -> Result<Effects, String> {
+) -> Result<(), String> {
     run.config = Some(name.into());
     let id = run.id.clone();
-    let task = install_replacement(app, root, previous, run, agents, false)?;
+    install_replacement(app, root, previous, run, agents)?;
     if let Some(layout) = file.and_then(|file| std::fs::read_to_string(graph::layout_path(file)).ok()) {
         app.report("Can't copy the jam layout", app.services.run_store.save_layout(root, &id, &layout));
     }
-    Ok(task)
+    Ok(())
 }
 
 pub(super) fn settings_for_root(app: &Runtime, root: &str) -> Result<Effective, String> {
@@ -138,20 +138,6 @@ pub(super) fn preview(app: &Runtime, root: &str, name: &str) -> Result<(Loaded, 
     let source = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let args = graph::parse(&file, &source).map(|graph| graph.args.into_keys().map(|arg| (arg, String::new())).collect()).unwrap_or_default();
     Ok((graph::load(name, &roots, args).map_err(load_errors)?, file))
-}
-
-pub(super) fn start_source(app: &mut Runtime, root: &str, source: &str, source_path: Option<&Path>, args: BTreeMap<String, String>, paused: bool, replace: bool) -> Result<Effects, String> {
-    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
-    let previous = board.live_run();
-    if let Some(entry) = previous.filter(|_| !replace) { return Err(live_error(entry)); }
-    let effective = effective_settings(app, root, &board)?;
-    let (roots, agents) = graph_roots(app, &effective)?;
-    let loaded = match source_path {
-        Some(path) => graph::load_source_at(source, path, &roots, args),
-        None => graph::load_source(source, &roots, args),
-    }.map_err(load_errors)?;
-    let run = prepare_run(app, loaded, effective)?;
-    install_replacement(app, root, previous, run, agents, paused)
 }
 
 pub(super) fn save_config(app: &Runtime, root: &str, name: &str, graph: &Graph, global: bool) -> Result<(), String> {
@@ -198,8 +184,7 @@ fn live_error(entry: &RunEntry) -> String {
     format!("Jam run {} ({}) is already live. Finish or cancel it before starting another run.", entry.graph, entry.id)
 }
 
-fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents, paused: bool) -> Result<Effects, String> {
-    let mut stop = Effects::none();
+fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry>, mut run: Run, agents: Agents) -> Result<(), String> {
     if let Some(entry) = previous {
         let key = (root.to_owned(), entry.id.clone());
         let old = match self::run(app, &key) {
@@ -216,28 +201,29 @@ fn install_replacement(app: &mut Runtime, root: &str, previous: Option<&RunEntry
             app.state.runs.active.insert(key.clone(), Active { run: old, agents: Agents::default() });
         }
         incidents::close_cards(app, &key);
-        stop = apply(app, &key, actions);
+        apply(app, &key, actions);
     }
     let agents = agents.resolve(app, &mut run);
-    let actions = start_prepared(&mut run, paused, USER);
+    let actions = start_prepared(&mut run, false, USER);
     if let Err(error) = save(app, root, &run) {
         if previous.is_none() { return Err(error); }
         app.notify(format!("Can't save replacement jam run: {error}"));
-        return Ok(stop);
+        return Ok(());
     }
     let key = (root.to_owned(), run.id.clone());
-    Ok(Effects::batch([stop, install_run(app, key, run, agents, actions)]))
+    install_run(app, key, run, agents, actions);
+    Ok(())
 }
 
-pub fn apply_graph(app: &mut Runtime, root: &str, run: Option<&str>, source: &str, paused: bool, reviewed: Option<&[String]>) -> Result<(String, Effects), String> {
-    apply_graph_inner(app, root, run, source, paused, USER, reviewed).map(|(id, _, task)| (id, task))
+pub fn apply_graph(app: &mut Runtime, root: &str, run: Option<&str>, source: &str, paused: bool, reviewed: Option<&[String]>) -> Result<String, String> {
+    apply_graph_inner(app, root, run, source, paused, USER, reviewed).map(|(id, _)| id)
 }
 
-pub(super) fn write_graph(app: &mut Runtime, root: &str, run: Option<&str>, source: &str, paused: bool) -> Result<(String, Effects), String> {
-    apply_graph_inner(app, root, run, source, paused, root, None).map(|(_, text, task)| (text, task))
+pub(super) fn write_graph(app: &mut Runtime, root: &str, run: Option<&str>, source: &str, paused: bool) -> Result<String, String> {
+    apply_graph_inner(app, root, run, source, paused, root, None).map(|(_, text)| text)
 }
 
-fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &str, paused: bool, author: &str, reviewed: Option<&[String]>) -> Result<(String, String, Effects), String> {
+fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &str, paused: bool, author: &str, reviewed: Option<&[String]>) -> Result<(String, String), String> {
     let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
     let by = board.label(author);
     let live_entry = board.live_run();
@@ -288,8 +274,8 @@ fn apply_graph_inner(app: &mut Runtime, root: &str, id: Option<&str>, source: &s
     save(app, root, &run)?;
     let result = app.services.boards.post(root, author, Some(MAIN), "Jam graph changed", &text[..text.floor_char_boundary(CONTENT_MAX.min(text.len()))]);
     app.report("Can't post jam graph change", result);
-    let task = install_run(app, key, run, agents, actions);
-    Ok((id, text, task))
+    install_run(app, key, run, agents, actions);
+    Ok((id, text))
 }
 
 fn graph_approval_keys(app: &Runtime, root: &str, author: &str, old: Option<&Graph>, new: &Graph, reviewed: Option<&[String]>) -> Result<Vec<String>, String> {
@@ -402,12 +388,12 @@ fn start_prepared(run: &mut Run, paused: bool, by: &str) -> Vec<Action> {
     run.start()
 }
 
-fn install_run(app: &mut Runtime, key: Key, run: Run, agents: Agents, actions: Vec<Action>) -> Effects {
-    if actions.is_empty() && !run.active() { return Effects::none(); }
+fn install_run(app: &mut Runtime, key: Key, run: Run, agents: Agents, actions: Vec<Action>) {
+    if actions.is_empty() && !run.active() { return; }
     app.state.runs.active.insert(key.clone(), Active { run, agents });
     incidents::close_cards(app, &key);
-    let effects = apply(app, &key, actions);
-    Effects::batch([effects, drive(app)])
+    apply(app, &key, actions);
+    drive(app);
 }
 
 fn node_changes(old: Option<&Graph>, new: &Graph) -> String {
@@ -441,13 +427,13 @@ fn append_action_changes(summary: &mut String, actions: &[Action]) {
     if summary.is_empty() { summary.push_str("no nodes added, removed, started, or stopped"); }
 }
 
-pub(super) fn user_control(app: &mut Runtime, root: &str, id: &str, control: Control) -> Result<Effects, String> {
+pub(super) fn user_control(app: &mut Runtime, root: &str, id: &str, control: Control) -> Result<(), String> {
     user_control_by(app, root, id, control, USER, |_| {})
 }
 
 pub(super) fn user_control_by(
     app: &mut Runtime, root: &str, id: &str, control: Control, by: &str, after_save: impl FnOnce(&Runtime),
-) -> Result<Effects, String> {
+) -> Result<(), String> {
     let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
     run_entry(&board, id)?;
     let key = (root.into(), id.into());
@@ -471,17 +457,18 @@ pub(super) fn user_control_by(
     policy(app, root)?;
     after_save(app);
     if control == Control::Cancel { incidents::close_cards(app, &key); }
-    let effects = apply(app, &key, actions);
-    Ok(Effects::batch([effects, drive(app)]))
+    apply(app, &key, actions);
+    drive(app);
+    Ok(())
 }
 
-pub(super) fn resolve_incident(app: &mut Runtime, root: &str, run: &str, id: u32, action: Resolve, by: &str) -> Result<Effects, String> {
+pub(super) fn resolve_incident(app: &mut Runtime, root: &str, run: &str, id: u32, action: Resolve, by: &str) -> Result<(), String> {
     resolve_incident_with(app, root, run, id, action, by, |_| {})
 }
 
 pub(super) fn resolve_incident_with(
     app: &mut Runtime, root: &str, run_id: &str, id: u32, action: Resolve, by: &str, after_save: impl FnOnce(&Runtime),
-) -> Result<Effects, String> {
+) -> Result<(), String> {
     let key = (root.into(), run_id.into());
     let current = run(app, &key).ok_or_else(|| format!("Jam run {run_id:?} is no longer live."))?;
     let mut next = current.clone();
@@ -491,11 +478,12 @@ pub(super) fn resolve_incident_with(
     app.state.runs.active.get_mut(&key).unwrap().run = next;
     after_save(app);
     incidents::close_cards(app, &key);
-    let effects = apply(app, &key, actions);
-    Ok(Effects::batch([effects, drive(app)]))
+    apply(app, &key, actions);
+    drive(app);
+    Ok(())
 }
 
-pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<Effects, String> {
+pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<(), String> {
     let board = app.services.boards.load(root).map_err(|error| error.to_string())?;
     let entry = run_entry(&board, id)?;
     let run = app.services.run_store.load(root, &entry.id).map_err(|error| error.to_string())?;
@@ -503,17 +491,26 @@ pub(super) fn user_rerun(app: &mut Runtime, root: &str, id: &str) -> Result<Effe
         return Err(format!("Jam run {id:?} is still live."));
     }
     let graph = run.loaded.graphs.get(&run.loaded.root).ok_or("The saved run has no root graph.")?;
-    start_source(app, root, &graph::to_toml(graph), Some(&graph.path), run.loaded.args, false, false)
+    let source = graph::to_toml(graph);
+    let board = app.services.boards.load(root).map_err(|e| e.to_string())?;
+    if let Some(entry) = board.live_run() { return Err(live_error(entry)); }
+    let effective = effective_settings(app, root, &board)?;
+    let (roots, agents) = graph_roots(app, &effective)?;
+    let loaded = graph::load_source_at(&source, &graph.path, &roots, run.loaded.args).map_err(load_errors)?;
+    let next = prepare_run(app, loaded, effective)?;
+    install_replacement(app, root, None, next, agents)
 }
 
 fn run_entry<'a>(board: &'a Board, id: &str) -> Result<&'a RunEntry, String> {
     board.runs.iter().find(|entry| entry.id == id).ok_or_else(|| format!("No jam run with ID {id:?} on this board."))
 }
 
-pub(super) fn ended(app: &mut Runtime, id: &str, closed: bool) -> Effects {
+pub(super) fn ended(app: &mut Runtime, id: &str, closed: bool) {
     let awaiting_ask = has_queued_ask(app, id);
-    let native = if closed { native::owner_closed(app, id) } else { Effects::none() };
-    let effect = node_event(app, id, closed, |run, path| {
+    // Settle native workers first, but dispatch any resulting closes after the session's.
+    if closed { native::owner_closed(app, id); }
+    let native_closes = app.closing.len();
+    node_event(app, id, closed, |run, path| {
         let reported = run.nodes.iter().any(|node| node.path == path && node.session.as_deref() == Some(id) && node.outcome.is_some());
         if !reported {
             if closed { return run.fault(path, FaultKind::Exited, "Worker session closed before reporting an outcome"); }
@@ -521,29 +518,27 @@ pub(super) fn ended(app: &mut Runtime, id: &str, closed: bool) -> Effects {
         }
         run.ended(path)
     });
-    Effects::batch([effect, native, drive(app)])
+    app.closing.rotate_left(native_closes);
+    drive(app);
 }
 
-pub(super) fn launch_settled(app: &mut Runtime, id: &SessionId, started: bool) -> Effects {
+pub(super) fn launch_settled(app: &mut Runtime, id: &SessionId, started: bool) {
     if started { drive(app) } else { send_failed(app, id.as_str()) }
 }
 
-pub fn send_failed(app: &mut Runtime, id: &str) -> Effects {
-    let effect = if has_queued_ask(app, id) {
-        Effects::none()
-    } else {
-        node_event(app, id, false, |run, path| run.fault(path, FaultKind::LaunchFailed, "Could not launch the worker session or send its prompt"))
-    };
-    Effects::batch([effect, drive(app)])
+pub fn send_failed(app: &mut Runtime, id: &str) {
+    if !has_queued_ask(app, id) {
+        node_event(app, id, false, |run, path| run.fault(path, FaultKind::LaunchFailed, "Could not launch the worker session or send its prompt"));
+    }
+    drive(app);
 }
 
-pub(super) fn release_held(app: &mut Runtime, root: &str) -> Effects {
+pub(super) fn release_held(app: &mut Runtime, root: &str) {
     let keys: Vec<_> = app.state.runs.active.iter()
         .filter(|(key, active)| key.0 == root && active.run.nodes.iter().any(|node| node.state == NodeState::Held))
         .map(|(key, _)| key.clone()).collect();
-    let mut effects: Vec<_> = keys.iter().map(|key| advance(app, key, release_held_programs)).collect();
-    effects.push(drive(app));
-    Effects::batch(effects)
+    for key in keys { advance(app, &key, release_held_programs); }
+    drive(app);
 }
 
 fn release_held_programs(run: &mut Run) -> Vec<Action> {
@@ -551,11 +546,10 @@ fn release_held_programs(run: &mut Run) -> Vec<Action> {
     paths.iter().flat_map(|path| run.release(path)).collect()
 }
 
-pub fn boot(app: &mut Runtime) -> Effects {
+pub fn boot(app: &mut Runtime) {
     let boards = app.services.boards.clone();
     let roots = boards.roots();
-    let Some(roots) = app.report("Can't list saved jam runs", roots) else { return Effects::none() };
-    let mut tasks = Vec::new();
+    let Some(roots) = app.report("Can't list saved jam runs", roots) else { return };
     for root in roots {
         runs::migrate(app, &root);
         let Some(board) = app.report("Can't read saved jam runs", boards.load(&root)) else { continue };
@@ -570,17 +564,16 @@ pub fn boot(app: &mut Runtime) -> Effects {
             restored.push(key);
         }
         incidents::raise_cards(app, &root);
-        tasks.push(incidents::wake_open(app, &root));
+        incidents::wake_open(app, &root);
         for key in restored {
-            tasks.push(advance(app, &key, |run| {
+            advance(app, &key, |run| {
                 let mut actions = run.restarted();
                 if board.permissions.as_deref() == Some("full") { actions.extend(release_held_programs(run)); }
                 actions
-            }));
+            });
         }
     }
-    tasks.push(drive(app));
-    Effects::batch(tasks)
+    drive(app);
 }
 
 pub(super) fn run<'a>(app: &'a Runtime<'_>, key: &Key) -> Option<&'a Run> {
@@ -665,8 +658,8 @@ pub(super) fn wait_for_host_capacity(app: &mut Runtime, key: &Key, path: &str) {
     }
 }
 
-pub(super) fn advance(app: &mut Runtime, key: &Key, step: impl FnOnce(&mut Run) -> Vec<Action>) -> Effects {
-    let Some(active) = app.state.runs.active.get_mut(key) else { return Effects::none() };
+pub(super) fn advance(app: &mut Runtime, key: &Key, step: impl FnOnce(&mut Run) -> Vec<Action>) {
+    let Some(active) = app.state.runs.active.get_mut(key) else { return };
     let waiting_cards = |run: &Run| run.incidents.iter().filter(|incident| incident.card.is_some() && incident.resolution.is_none()).count();
     let before = waiting_cards(&active.run);
     active.run.set_clock(now_ms());
@@ -677,19 +670,19 @@ pub(super) fn advance(app: &mut Runtime, key: &Key, step: impl FnOnce(&mut Run) 
     apply(app, key, actions)
 }
 
-fn node_event(app: &mut Runtime, session: &str, closed: bool, step: impl FnOnce(&mut Run, &str) -> Vec<Action>) -> Effects {
+fn node_event(app: &mut Runtime, session: &str, closed: bool, step: impl FnOnce(&mut Run, &str) -> Vec<Action>) {
     let runs = &app.state.runs;
-    let Some(binding) = runs.sessions.get(session).filter(|binding| !binding.terminal) else { return Effects::none() };
-    if runs.active.get(&binding.key).and_then(|active| active.run.outcomes(&binding.path)).is_none() { return Effects::none(); }
+    let Some(binding) = runs.sessions.get(session).filter(|binding| !binding.terminal) else { return };
+    if runs.active.get(&binding.key).and_then(|active| active.run.outcomes(&binding.path)).is_none() { return; }
     let (key, path) = (binding.key.clone(), binding.path.clone());
-    let effect = advance(app, &key, |run| step(run, &path));
+    let first = app.closing.len();
+    advance(app, &key, |run| step(run, &path));
     if !app.state.runs.active.get(&key).is_some_and(|active| active.run.outcomes(&path).is_some()) {
         retire_binding(app, session);
     }
     if !closed && app.state.runs.sessions.get(session).is_some_and(|binding| binding.terminal) {
-        return Effects::batch([Effects::close(session), effect]);
+        app.closing.insert(first, session.into());
     }
-    effect
 }
 
 fn retire_binding(app: &mut Runtime, session: &str) {
@@ -707,8 +700,7 @@ fn remove_ask(app: &mut Runtime, session: &str) {
     }
 }
 
-fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) -> Effects {
-    let mut tasks = Vec::new();
+fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) {
     for action in actions {
         match action {
             Action::Start(start) => app.queue(key, start.path, false),
@@ -717,25 +709,25 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) -> Effects {
                 if let Some(outcomes) = run.outcomes(&path) {
                     let text = format!("This node ended its turn without reporting an outcome. Call jam_done with outcome one of [{}] and a summary, then end this turn.", outcomes.join(", "));
                     enqueue_notice(app, &session, Notice { ask: true, text });
-                    tasks.extend(release(app, &SessionId::from(session.as_str())));
+                    release(app, &SessionId::from(session.as_str()));
                 }
             }
             Action::Stop { session, .. } => {
                 retire_binding(app, &session);
-                tasks.push(Effects::close(&session));
+                app.closing.push(session);
             }
             Action::RecoverNative { path, owner_session, attempt_id, worker_id, main, .. } => {
-                tasks.push(native::recover(app, key, path, owner_session, attempt_id, worker_id, main));
+                native::recover(app, key, path, owner_session, attempt_id, worker_id, main);
             }
             Action::StopNative { owner_session, attempt_id, .. } => {
-                tasks.push(native::stop(app, key, owner_session, attempt_id));
+                native::stop(app, owner_session, attempt_id);
             }
-            Action::Exec(exec) => tasks.push(super::exec::start(app, key, exec)),
+            Action::Exec(exec) => super::exec::start(app, key, exec),
             Action::Kill { path } => {
                 app.withdraw(key, Some(&path));
                 super::exec::kill(app, key, path);
             }
-            Action::Incident { id } => tasks.push(incidents::raise(app, key, id)),
+            Action::Incident { id } => incidents::raise(app, key, id),
             Action::Finished(status) => {
                 let runs = &mut app.state.runs;
                 let run = runs.active.remove(key).unwrap().run;
@@ -744,11 +736,10 @@ fn apply(app: &mut Runtime, key: &Key, actions: Vec<Action>) -> Effects {
                 let result = app.services.boards.post(&key.0, &key.0, Some(MAIN), "Jam run result", &summary);
                 app.report("Can't post jam run result", result);
                 enqueue_notice(app, &key.0, Notice { ask: false, text });
-                tasks.extend(release(app, &SessionId::from(key.0.as_str())));
+                release(app, &SessionId::from(key.0.as_str()));
             }
         }
     }
-    Effects::batch(tasks)
 }
 
 fn enqueue_notice(app: &mut Runtime, session: &str, notice: Notice) {
@@ -760,33 +751,30 @@ pub(super) fn has_queued_ask(app: &Runtime, id: &str) -> bool {
     app.state.runs.notices.get(id).is_some_and(|queue| queue.iter().any(|notice| notice.ask))
 }
 
-pub fn release(app: &mut Runtime, id: &SessionId) -> Option<Effects> {
-    let queue = app.state.runs.notices.get(id.as_str())?;
-    let notice = queue.front()?;
+pub fn release(app: &mut Runtime, id: &SessionId) -> bool {
+    let Some(notice) = app.state.runs.notices.get(id.as_str()).and_then(VecDeque::front) else { return false };
     let mut prompt = Prompt { text: notice.text.clone(), by: "jam".into(), ..Default::default() };
     pings::attach_context(app, id.as_str(), &mut prompt);
-    if !app.notice(id.as_str(), prompt, None, false) { return None; }
+    if !app.notice(id.as_str(), prompt, None, false) { return false; }
     app.report("Release capacity", app.call(HostCall::Awaiting { session: id.to_string(), waiting: false }));
     let queues = &mut app.state.runs.notices;
     let queue = queues.get_mut(id.as_str()).unwrap();
     queue.pop_front();
     if queue.is_empty() { queues.remove(id.as_str()); }
-    Some(Effects::none())
+    true
 }
 
-pub(super) fn drive(app: &mut Runtime) -> Effects {
-    let mut tasks = Vec::new();
+pub(super) fn drive(app: &mut Runtime) {
     let waiting: Vec<_> = app.state.runs.notices.iter().filter(|(_, queue)| queue.front().is_some_and(|notice| notice.ask))
         .map(|(session, _)| SessionId::from(session.as_str())).collect();
-    tasks.extend(waiting.iter().filter_map(|id| release(app, id)));
-    Effects::batch(tasks)
+    for id in waiting { release(app, &id); }
 }
 
 pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool) -> Attempt {
-    let Some(run) = run(app, key) else { return Attempt::Done(Effects::none()); };
-    let Some((start, execution)) = run.pending_agent(path) else { return Attempt::Done(Effects::none()); };
+    let Some(run) = run(app, key) else { return Attempt::Done; };
+    let Some((start, execution)) = run.pending_agent(path) else { return Attempt::Done; };
     if run.status == RunStatus::Paused {
-        return Attempt::Retry(Effects::none());
+        return Attempt::Retry;
     }
     if let Err(error) = policy(app, &key.0) { return refuse(app, key, path, &error); }
     let args = match start_args(app, key, start) {
@@ -799,19 +787,19 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
             Ok(native::Route::Session(reason)) if execution == Execution::Auto => {
                 let run = run_mut(app, key).unwrap();
                 run.set_clock(now_ms());
-                if !run.session_fallback(path, reason) { return Attempt::Done(Effects::none()); }
+                if !run.session_fallback(path, reason) { return Attempt::Done; }
                 if let Err(error) = save(app, &key.0, &app.state.runs.active[key].run) {
                     app.notify(format!("Can't save jam node fallback: {error}"));
                     return refuse(app, key, path, "run_record_unavailable");
                 }
             }
-            Err("too_many_children") => return Attempt::Retry(Effects::none()),
+            Err("too_many_children") => return Attempt::Retry,
             Ok(native::Route::Session(reason)) | Err(reason) => return refuse(app, key, path, reason),
         }
     }
     if !room {
         wait_for_host_capacity(app, key, path);
-        return Attempt::Retry(Effects::none());
+        return Attempt::Retry;
     }
     let mut args = args;
     let (start, _) = self::run(app, key).unwrap().pending_agent(path).unwrap();
@@ -822,7 +810,8 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
         Ok(result) => {
             let Some(session) = result["session"].as_str().map(str::to_owned) else { return refuse(app, key, path, "missing session"); };
             if let Err(reason) = enroll(app, key, path, &session, &args) {
-                return Attempt::Done(Effects::batch([Effects::close(&session), advance(app, key, |run| run.launch_refused(path, reason))]));
+                app.closing.push(session);
+                return refuse(app, key, path, reason);
             }
             let runs = &mut app.state.runs;
             let run = &mut runs.active.get_mut(key).unwrap().run;
@@ -833,15 +822,16 @@ pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &str, room: bool
             run.set_clock(now_ms());
             run.started(path, &session, args["model"].as_str().map(str::to_owned), args["effort"].as_str().map(str::to_owned));
             report_step(app, key);
-            Attempt::Launched(Effects::none())
+            Attempt::Launched
         }
-        Err(error) if matches!(error.as_str(), "session_starting" | "too_many_children" | "host_capacity") => Attempt::Retry(Effects::none()),
+        Err(error) if matches!(error.as_str(), "session_starting" | "too_many_children" | "host_capacity") => Attempt::Retry,
         Err(error) => refuse(app, key, path, &error),
     }
 }
 
 fn refuse(app: &mut Runtime, key: &Key, path: &str, reason: &str) -> Attempt {
-    Attempt::Done(advance(app, key, |run| run.launch_refused(path, reason)))
+    advance(app, key, |run| run.launch_refused(path, reason));
+    Attempt::Done
 }
 
 pub(super) fn policy(app: &Runtime, root: &str) -> Result<(), String> {

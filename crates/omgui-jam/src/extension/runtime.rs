@@ -34,13 +34,8 @@ pub(super) struct Runtime<'a> {
     pub host: RefCell<&'a mut dyn Host>,
     pub services: &'a mut Services,
     pub state: &'a mut State,
-}
-
-pub(super) struct Effects(Vec<HostCall>);
-impl Effects {
-    pub fn none() -> Self { Self(Vec::new()) }
-    pub fn batch(tasks: impl IntoIterator<Item = Self>) -> Self { Self(tasks.into_iter().flat_map(|e| e.0).collect()) }
-    pub fn close(session: &str) -> Self { Self(vec![HostCall::Interrupt { session: session.into(), close: true }]) }
+    // Interrupt only after applying all run actions for the current request.
+    pub closing: Vec<String>,
 }
 
 impl Runtime<'_> {
@@ -56,8 +51,10 @@ impl Runtime<'_> {
     pub fn report<T, E: std::fmt::Display>(&self, title: &str, result: Result<T, E>) -> Option<T> {
         match result { Ok(value) => Some(value), Err(error) => { self.notify(format!("{title}: {error}")); None } }
     }
-    pub fn launch(&self, effects: Effects) {
-        for call in effects.0 { self.report("Jam host request", self.call(call)); }
+    pub fn close_sessions(&mut self) {
+        for session in std::mem::take(&mut self.closing) {
+            self.report("Jam host request", self.call(HostCall::Interrupt { session, close: true }));
+        }
     }
     pub fn notice(&self, session: &str, prompt: Prompt, request: Option<&str>, steer: bool) -> bool {
         let message = Message { session: session.into(), text: prompt.text, context: prompt.context, by: "jam".into(), request: request.map(str::to_owned), steer };
@@ -67,7 +64,7 @@ impl Runtime<'_> {
     pub fn flush(&mut self) {
         loop {
             match self.services.events.try_recv() {
-                Ok(event) => { let tasks = pings::event(self, event); self.launch(tasks); }
+                Ok(event) => pings::event(self, event),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
@@ -102,18 +99,18 @@ impl Queue {
     }
 }
 
-pub(super) enum Attempt { Launched(Effects), Done(Effects), Retry(Effects) }
+pub(super) enum Attempt { Launched, Done, Retry }
 pub(super) fn admit(app: &mut Runtime, data: Value) -> RpcResult {
     let request = data["request"].as_str().ok_or("missing request")?;
     let Some((key, mut path)) = app.state.admission.0.remove(request) else { return Ok(Value::Null); };
     let room = data["room"] == true;
     let attempt = if data["program"] == true { exec::launch_queued(app, &key, &mut path, room) }
         else { runner::launch_queued(app, &key, &path, room) };
-    let (effects, result) = match attempt {
-        Attempt::Retry(effects) => { app.state.admission.0.insert(request.into(), (key, path)); (effects, "retry") }
-        Attempt::Launched(effects) => (effects, "launched"),
-        Attempt::Done(effects) => (effects, "done"),
+    let result = match attempt {
+        Attempt::Retry => { app.state.admission.0.insert(request.into(), (key, path)); "retry" }
+        Attempt::Launched => "launched",
+        Attempt::Done => "done",
     };
-    app.launch(effects);
+    app.close_sessions();
     Ok(json!(result))
 }

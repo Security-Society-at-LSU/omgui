@@ -6,7 +6,7 @@ use omgui_bus::SessionId;
 use omgui_harness_api::Prompt;
 use crate::{USER, board::{Event, Unread}};
 
-use super::{ root_of, runner, Runtime, Effects};
+use super::{ root_of, runner, Runtime};
 
 #[derive(Default)]
 pub(super) struct Queue {
@@ -16,23 +16,23 @@ pub(super) struct Queue {
 
 struct Pending { root: String, pings: Vec<Arc<String>>, urgent: bool, capacity_blocked: bool }
 
-pub(crate) fn event(app: &mut Runtime, event: Event) -> Effects {
+pub(crate) fn event(app: &mut Runtime, event: Event) {
     let (root, author, channel, mentions, post, reply, direct) = match event {
         Event::Posted { root, post, channel, author, mentions } if !mentions.is_empty() => (root, author, channel, mentions, Some(post), None, Vec::new()),
         Event::Replied { root, post, reply, channel, author, post_author, mentions } => (root, author, channel, mentions, Some(post), Some(reply), vec![post_author]),
         Event::Channel { root, name, by, added } => (root, by, name, Vec::new(), None, None, added),
-        _ => return Effects::none(),
+        _ => return,
     };
-    let Ok(board) = app.services.boards.load(&root) else { return Effects::none() };
+    let Ok(board) = app.services.boards.load(&root) else { return };
     let mut seen = HashSet::new();
     let channel_add = post.is_none().then_some(channel.as_str());
     let targets: Vec<_> = direct.iter().map(String::as_str).chain(mentions.iter().filter_map(|label| board.by_label(label).map(|member| member.id.as_str())))
         .filter(|&id| id != USER && id != author && board.can_see(id, &channel) && seen.insert(id)
             && !runner::suppress_ping(app, id, channel_add)).collect();
-    if targets.is_empty() { return Effects::none(); }
+    if targets.is_empty() { return; }
     let label = board.label(&author);
     let notice = if let Some(post) = post {
-        let Some(thread) = board.post(&post) else { return Effects::none() };
+        let Some(thread) = board.post(&post) else { return };
         if let Some(reply) = reply {
             format!("{channel} {post}/{reply} @{} replied: {}", label, thread.title)
         } else {
@@ -52,42 +52,41 @@ pub(crate) fn event(app: &mut Runtime, event: Event) -> Effects {
         pending.pings.push(Arc::clone(&notice));
         pending.urgent |= channel_add.is_none();
     }
-    Effects::batch(targets.into_iter().map(|id| release(app, &SessionId::from(id))))
+    for id in targets { release(app, &SessionId::from(id)); }
 }
 
 pub(super) fn discard(app: &mut Runtime, member: &str) { app.state.pings.pending.remove(member); }
 
-pub(super) fn release(app: &mut Runtime, id: &SessionId) -> Effects {
+pub(super) fn release(app: &mut Runtime, id: &SessionId) {
     let member = id.as_str();
     let queue = &app.state.pings;
-    let Some(pending) = queue.pending.get(member) else { return Effects::none() };
-    if queue.steering.contains_key(id) { return Effects::none(); }
+    let Some(pending) = queue.pending.get(member) else { return };
+    if queue.steering.contains_key(id) { return; }
     if runner::suppress_ping(app, member, None) {
         discard(app, member);
-        return Effects::none();
+        return;
     }
     if root_of(app, member).as_deref() != Some(pending.root.as_str()) {
         discard(app, member);
-        return Effects::none();
+        return;
     }
     let steer = member == pending.root && pending.urgent;
     let mut prompt = pending.prompt();
     pings_context(app, member, &mut prompt);
     if !app.notice(member, prompt, Some("ping"), steer) {
         app.state.pings.pending.get_mut(member).unwrap().capacity_blocked = true;
-        return Effects::none();
+        return;
     }
     let queue = &mut app.state.pings;
     let pending = queue.pending.remove(member).unwrap();
     queue.steering.insert(id.clone(), pending);
-    Effects::none()
 }
 
 fn pings_context(app: &mut Runtime, member: &str, prompt: &mut Prompt) {
     if root_of(app, member).as_deref() != Some(member) { attach_context(app, member, prompt); }
 }
 
-pub(super) fn delivered(app: &mut Runtime, id: &SessionId, rejected: bool) -> Effects {
+pub(super) fn delivered(app: &mut Runtime, id: &SessionId, rejected: bool) {
     let queue = &mut app.state.pings;
     if let Some(pending) = queue.steering.remove(id) && rejected { queue.requeue_rejected(id.as_str(), pending); }
     release(app, id)
@@ -116,10 +115,10 @@ impl Queue {
     }
 }
 
-pub(crate) fn release_blocked(app: &mut Runtime, skip: &SessionId) -> Effects {
+pub(crate) fn release_blocked(app: &mut Runtime, skip: &SessionId) {
     let blocked: Vec<_> = app.state.pings.pending.iter().filter(|(member, pending)| pending.capacity_blocked && member.as_str() != skip.as_str())
         .map(|(member, _)| SessionId::from(member.as_str())).collect();
-    Effects::batch(blocked.into_iter().map(|id| release(app, &id)))
+    for id in blocked { release(app, &id); }
 }
 
 pub fn attach_context(app: &mut Runtime, member: &str, prompt: &mut Prompt) {

@@ -51,13 +51,13 @@ pub(super) fn handle(app: &mut Runtime, session: &str, request: serde_json::Valu
             {
                 super::open(app, &root)?;
                 let effective = runner::settings_for_root(app, &root)?;
-                let effects = runner::start_library_config(app, &root, &name, &entry, &source, effective, |effective| {
+                runner::start_library_config(app, &root, &name, &entry, &source, effective, |effective| {
                     let cwd = effective.cwd.as_deref().ok_or_else(changed)?;
                     let current = find(&project_dir(cwd, &effective.jam.project_dir)?, &name)?;
                     if current != entry || read(&current)? != source { return Err(changed()); }
                     Ok(())
                 })?;
-                app.launch(effects);
+                app.close_sessions();
             }
             None
         }

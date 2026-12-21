@@ -7,7 +7,7 @@ use crate::board::{CONTENT_MAX, TITLE_MAX};
 use crate::run::{Action, Exec, FaultKind, NodeState, PendingExec, ResolvedInvocation, Run, Status};
 use crate::USER;
 use super::runner::{self, Key};
-use super::{Runtime, Effects, runtime::Attempt};
+use super::{Runtime, runtime::Attempt};
 use crate::run::RunStatus;
 
 #[derive(Default)]
@@ -21,16 +21,16 @@ struct Running {
     status: Option<Status>,
 }
 
-pub(super) fn event(app: &mut Runtime, mut data: Value) -> Effects {
-    let Some(request) = data["request"].as_str() else { return Effects::none(); };
+pub(super) fn event(app: &mut Runtime, mut data: Value) {
+    let Some(request) = data["request"].as_str() else { return; };
     let programs = &mut app.state.exec.running;
-    let Some((address, running)) = programs.iter_mut().find(|(_, r)| r.request == request) else { return Effects::none(); };
+    let Some((address, running)) = programs.iter_mut().find(|(_, r)| r.request == request) else { return; };
     if data["result"].is_null() {
         if let Some(status) = data["line"].as_str().and_then(Status::parse) {
             running.status = Some(status);
             let _ = app.call(HostCall::Changed { path: "runs".into() });
         }
-        return Effects::none();
+        return;
     }
     let address = address.clone();
     let entry = programs.remove(&address).unwrap();
@@ -39,7 +39,7 @@ pub(super) fn event(app: &mut Runtime, mut data: Value) -> Effects {
     complete(app, key, path, entry, result)
 }
 
-fn complete(app: &mut Runtime, key: Key, path: String, entry: Running, result: ProcessResult) -> Effects {
+fn complete(app: &mut Runtime, key: Key, path: String, entry: Running, result: ProcessResult) {
         finish(app, &key, &path, entry.main, |run| {
             let ProcessResult { code, stdout, stderr, fault } = result;
             if fault {
@@ -52,10 +52,10 @@ fn complete(app: &mut Runtime, key: Key, path: String, entry: Running, result: P
         })
 }
 
-pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, reviewed: Option<&str>) -> Effects {
+pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, reviewed: Option<&str>) {
     let key = (root.to_owned(), id.to_owned());
-    let Some(run) = runner::run(app, &key) else { return Effects::none() };
-    let Some(exec) = run.held_exec(path) else { return Effects::none() };
+    let Some(run) = runner::run(app, &key) else { return };
+    let Some(exec) = run.held_exec(path) else { return };
     if !yes {
         let main = exec.main.clone();
         return finish(app, &key, path, main, |run| run.denied(path));
@@ -65,7 +65,7 @@ pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, r
         Ok(cwd) => exec.resolve(&cwd),
         Err(error) => {
             app.notify(format!("Can't approve jam program: {error}"));
-            return Effects::none();
+            return;
         }
     };
     let pending_key = pending.and_then(PendingExec::reviewed_key);
@@ -73,25 +73,25 @@ pub fn approve(app: &mut Runtime, root: &str, id: &str, path: &str, yes: bool, r
         return hold(app, &key, path, &invocation);
     }
     if reviewed != pending_key {
-        return Effects::none();
+        return;
     }
     let result = app.services.boards.approve_command(root, invocation.approval_key());
-    if app.report("Can't approve jam program", result.map_err(|error| error.message)).is_none() { return Effects::none(); }
+    if app.report("Can't approve jam program", result.map_err(|error| error.message)).is_none() { return; }
     let mut released = None;
-    let task = runner::advance(app, &key, |run| {
+    runner::advance(app, &key, |run| {
         run.program_approved(path, USER);
         released = run.release(path).pop();
         Vec::new()
     });
-    let launch = match released {
-        Some(Action::Exec(exec)) => admit(app, &key, exec, invocation, USER),
-        None => Effects::none(),
+    match released {
+        Some(Action::Exec(exec)) => app.queue(&key, exec.path, true),
+        None => {},
         Some(_) => unreachable!("releasing a program only emits a program launch"),
-    };
-    Effects::batch([task, launch, runner::drive(app)])
+    }
+    runner::drive(app);
 }
 
-pub(super) fn start(app: &mut Runtime, key: &Key, exec: Exec) -> Effects {
+pub(super) fn start(app: &mut Runtime, key: &Key, exec: Exec) {
     let id = program_id(&key.1, &exec.path);
     let enrolled = (|| {
         let boards = &app.services.boards;
@@ -101,7 +101,7 @@ pub(super) fn start(app: &mut Runtime, key: &Key, exec: Exec) -> Effects {
     })();
     app.report("Can't enroll jam program", enrolled);
     match authorized(app, key, &exec) {
-        Ok(Authorization::Approved(invocation, by)) => admit(app, key, exec, invocation, by),
+        Ok(Authorization::Approved(..)) => app.queue(key, exec.path, true),
         Ok(Authorization::Pending(invocation)) => hold(app, key, &exec.path, &invocation),
         Err(error) => spawn(app, key, exec.path, exec.main, Err(error)),
     }
@@ -122,29 +122,29 @@ fn authorized(app: &Runtime, key: &Key, exec: &Exec) -> Result<Authorization, St
     Ok(Authorization::Approved(invocation, if full { "jam mode" } else { USER }))
 }
 
-fn admit(app: &mut Runtime, key: &Key, exec: Exec, _invocation: ResolvedInvocation, _by: &str) -> Effects {
-    app.queue(key, exec.path, true);
-    Effects::none()
-}
-
 pub(super) fn launch_queued(app: &mut Runtime, key: &Key, path: &mut String, room: bool) -> Attempt {
-    let Some(run) = runner::run(app, key) else { return Attempt::Done(Effects::none()); };
-    let Some(exec) = run.running_exec(path) else { return Attempt::Done(Effects::none()); };
-    if run.status == RunStatus::Paused { return Attempt::Retry(Effects::none()); }
+    let Some(run) = runner::run(app, key) else { return Attempt::Done; };
+    let Some(exec) = run.running_exec(path) else { return Attempt::Done; };
+    if run.status == RunStatus::Paused { return Attempt::Retry; }
     match authorized(app, key, exec) {
         Ok(_) if !room => {
             runner::wait_for_host_capacity(app, key, path);
-            Attempt::Retry(Effects::none())
+            Attempt::Retry
         }
         Ok(Authorization::Approved(invocation, by)) => {
             let program = Program { invocation, label: exec.label.clone(), env: exec.env.clone(), timeout_ms: exec.timeout_ms };
             let main = exec.main.clone();
-            Attempt::Launched(dispatch(app, key, std::mem::take(path), main, program, by))
+            dispatch(app, key, std::mem::take(path), main, program, by);
+            Attempt::Launched
         }
-        Ok(Authorization::Pending(invocation)) => Attempt::Done(hold(app, key, path, &invocation)),
+        Ok(Authorization::Pending(invocation)) => {
+            hold(app, key, path, &invocation);
+            Attempt::Done
+        }
         Err(error) => {
             let main = exec.main.clone();
-            Attempt::Done(spawn(app, key, std::mem::take(path), main, Err(error)))
+            spawn(app, key, std::mem::take(path), main, Err(error));
+            Attempt::Done
         }
     }
 }
@@ -153,13 +153,12 @@ fn working_directory(app: &Runtime, root: &str, previous: Option<&PendingExec>) 
     runner::root_cwd(app, root).or_else(|error| previous.map(|exec| PathBuf::from(&exec.cwd)).ok_or(error))
 }
 
-fn hold(app: &mut Runtime, key: &Key, path: &str, invocation: &ResolvedInvocation) -> Effects {
-    let task = runner::advance(app, key, |run| {
+fn hold(app: &mut Runtime, key: &Key, path: &str, invocation: &ResolvedInvocation) {
+    runner::advance(app, key, |run| {
         run.hold(path, invocation);
         Vec::new()
     });
     app.notify(format!("Jam program {path} needs approval. Open the Jam tile to review its command."));
-    task
 }
 
 struct Program {
@@ -169,16 +168,16 @@ struct Program {
     timeout_ms: u64,
 }
 
-fn dispatch(app: &mut Runtime, key: &Key, path: String, main: String, program: Program, by: &str) -> Effects {
-    let status = runner::advance(app, key, |run| {
+fn dispatch(app: &mut Runtime, key: &Key, path: String, main: String, program: Program, by: &str) {
+    runner::advance(app, key, |run| {
         run.program_dispatched(&path, &program.invocation);
         run.program_approved(&path, by);
         Vec::new()
     });
-    Effects::batch([status, spawn(app, key, path, main, Ok(program))])
+    spawn(app, key, path, main, Ok(program));
 }
 
-fn spawn(app: &mut Runtime, key: &Key, path: String, main: String, program: Result<Program, String>) -> Effects {
+fn spawn(app: &mut Runtime, key: &Key, path: String, main: String, program: Result<Program, String>) {
     let result = program.and_then(|program| {
         let command = &program.invocation;
         let executable = command.executable().ok_or_else(|| format!("Could not find executable for {}", command.display_command()))?;
@@ -194,7 +193,6 @@ fn spawn(app: &mut Runtime, key: &Key, path: String, main: String, program: Resu
     match result {
         Ok(request) => {
             app.state.exec.running.insert((key.clone(), path), Running { request, main, status: None });
-            Effects::none()
         }
         Err(error) => complete(app, key.clone(), path, Running { request: String::new(), main, status: None }, ProcessResult::fault(error)),
     }
@@ -206,9 +204,9 @@ pub(super) fn kill(app: &mut Runtime, key: &Key, path: String) {
     post(app, key, &path, &entry.main, "cancelled", "Program stopped.");
 }
 
-fn finish(app: &mut Runtime, key: &Key, path: &str, main: String, step: impl FnOnce(&mut Run) -> Vec<Action>) -> Effects {
+fn finish(app: &mut Runtime, key: &Key, path: &str, main: String, step: impl FnOnce(&mut Run) -> Vec<Action>) {
     let mut report = None;
-    let task = runner::advance(app, key, |run| {
+    runner::advance(app, key, |run| {
         let actions = step(run);
         report = run.nodes.iter().find(|node| node.path == path && matches!(node.state, NodeState::Done | NodeState::Failed))
             .map(|node| (node.outcome.clone(), node.summary.clone()));
@@ -217,7 +215,7 @@ fn finish(app: &mut Runtime, key: &Key, path: &str, main: String, step: impl FnO
     if let Some((outcome, summary)) = report {
         post(app, key, path, &main, outcome.as_deref().unwrap_or("failed"), summary.as_deref().unwrap_or_default());
     }
-    Effects::batch([task, runner::drive(app)])
+    runner::drive(app);
 }
 
 fn program_id(run: &str, path: &str) -> String { format!("program:{run}:{path}") }

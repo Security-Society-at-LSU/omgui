@@ -10,6 +10,9 @@ fn pause_prevents_starts_resume_continues_and_cancel_interrupts_live_nodes() {
     app.update("lead",actions::JamAction::Pause { run:id.clone() }).unwrap();
     assert!(app.host.borrow().closed.is_empty());
     app.done("worker-1","ok");
+    assert_eq!(app.host.borrow().closed, ["worker-1"]);
+    app.event("worker-1", EventKind::Closed);
+    assert_eq!(app.host.borrow().closed, ["worker-1"]);
     assert_eq!(app.latest().status,RunStatus::Paused);
     assert!(app.host.borrow().queue.is_empty());
     app.update("lead",actions::JamAction::Resume { run:id.clone() }).unwrap();

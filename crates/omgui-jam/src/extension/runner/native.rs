@@ -1,4 +1,4 @@
-use super::{Effects, Key, Runtime, Start, advance, drive, enroll, opening_prompt, append_prompt, refuse, run, save, Attempt, Value, json, HostCall};
+use super::{Key, Runtime, Start, advance, drive, enroll, opening_prompt, append_prompt, refuse, run, save, Attempt, Value, json, HostCall};
 
 pub(super) struct Binding {
     pub(super) key: Key,
@@ -43,49 +43,51 @@ pub(super) fn launch(app: &mut Runtime, key: &Key, path: &str, mut args: Value) 
     let active = app.state.runs.active.get_mut(key).unwrap();
     let main = active.run.pending_agent(path).unwrap().0.main.clone();
     active.run.set_clock(super::now_ms());
-    if !active.run.native_intent(path, &key.0, &attempt_id) { return Attempt::Done(Effects::none()); }
+    if !active.run.native_intent(path, &key.0, &attempt_id) { return Attempt::Done; }
     let saved = save(app, &key.0, &app.state.runs.active[key].run);
     if app.report("Can't save native jam worker intent", saved).is_none() {
-        return Attempt::Done(advance(app, key, |run| run.native_failed(path, "run_record_unavailable")));
+        advance(app, key, |run| run.native_failed(path, "run_record_unavailable"));
+        return Attempt::Done;
     }
     append_prompt(&mut args, opening_prompt(app, &key.0, &member, None));
     let tools: Vec<_> = super::super::board_specs().iter().map(|spec| spec.tool.name.as_str())
         .filter(|name| !matches!(*name, "jam_graph_write" | "jam_incident")).collect();
     let call = HostCall::Native { session: key.0.clone(), operation: "start".into(), args: json!({"delegate":args,"attempt":attempt_id,"member":member,"tools":tools}) };
-    if let Err(error) = app.call(call) { return Attempt::Done(advance(app, key, |run| run.native_failed(path, &error))); }
+    if let Err(error) = app.call(call) {
+        advance(app, key, |run| run.native_failed(path, &error));
+        return Attempt::Done;
+    }
     let settings = Some((args["model"].as_str().map(str::to_owned), args["effort"].as_str().map(str::to_owned)));
     app.state.runs.native.insert(member, Binding { key: key.clone(), path: path.into(), main, attempt_id, owner_session: key.0.clone(), settings });
-    Attempt::Launched(Effects::none())
+    Attempt::Launched
 }
 
-pub(super) fn recover(app: &mut Runtime, key: &Key, path: String, owner_session: String, attempt_id: String, worker_id: Option<String>, main: String) -> Effects {
-    let Some(run) = run(app, key) else { return Effects::none(); };
-    if !run.native_attempt_live(&path, &attempt_id) { return Effects::none(); }
+pub(super) fn recover(app: &mut Runtime, key: &Key, path: String, owner_session: String, attempt_id: String, worker_id: Option<String>, main: String) {
+    let Some(run) = run(app, key) else { return; };
+    if !run.native_attempt_live(&path, &attempt_id) { return; }
     let member = run.member_id(&path);
-    if app.state.runs.native.contains_key(&member) { return Effects::none(); }
+    if app.state.runs.native.contains_key(&member) { return; }
     let call = HostCall::Native { session: owner_session.clone(), operation: "recover".into(), args: json!({"attempt":attempt_id,"worker":worker_id}) };
     if let Err(error) = app.call(call) { return advance(app, key, |run| run.native_failed(&path, &error)); }
     app.state.runs.native.insert(member, Binding { key: key.clone(), path, main, attempt_id, owner_session, settings: None });
-    Effects::none()
 }
 
-pub(super) fn stop(app: &mut Runtime, _key: &Key, owner_session: String, attempt_id: String) -> Effects {
+pub(super) fn stop(app: &mut Runtime, owner_session: String, attempt_id: String) {
     app.state.runs.native.retain(|_, binding| binding.attempt_id != attempt_id);
     app.report("Cancel native worker", app.call(HostCall::Native { session: owner_session, operation: "cancel".into(), args: json!({"attempt":attempt_id}) }));
-    Effects::none()
 }
 
-pub(super) fn owner_closed(app: &mut Runtime, owner: &str) -> Effects {
+pub(super) fn owner_closed(app: &mut Runtime, owner: &str) {
     let attempts: Vec<_> = app.state.runs.native.iter().filter(|(_, binding)| binding.owner_session == owner)
         .map(|(member, binding)| (member.clone(), binding.attempt_id.clone())).collect();
-    Effects::batch(attempts.into_iter().map(|(member, attempt)| settle(app, &member, &attempt, End::Failed("native_worker_owner_lost"))))
+    for (member, attempt) in attempts { settle(app, &member, &attempt, End::Failed("native_worker_owner_lost")); }
 }
 
 enum End<'a> { Completed, Failed(&'a str) }
 
-fn settle(app: &mut Runtime, member: &str, attempt: &str, end: End) -> Effects {
+fn settle(app: &mut Runtime, member: &str, attempt: &str, end: End) {
     let bindings = &mut app.state.runs.native;
-    if !bindings.get(member).is_some_and(|binding| binding.attempt_id == attempt) { return Effects::none(); }
+    if !bindings.get(member).is_some_and(|binding| binding.attempt_id == attempt) { return; }
     let binding = bindings.remove(member).unwrap();
     advance(app, &binding.key, |run| {
         if !run.native_attempt_live(&binding.path, attempt) { return Vec::new(); }
@@ -118,8 +120,8 @@ pub(in crate::extension) fn worker_started(app: &mut Runtime, data: Value) -> om
     Ok(json!(started(app, &member, attempt, worker, settings)))
 }
 
-pub(in crate::extension) fn worker_end(app: &mut Runtime, attempt: &str, error: Option<&str>) -> Effects {
-    let Some(member) = app.state.runs.native.iter().find(|(_,b)| b.attempt_id == attempt).map(|(member, _)| member.clone()) else { return Effects::none(); };
-    let effect = settle(app, &member, attempt, error.map_or(End::Completed, End::Failed));
-    Effects::batch([effect, drive(app)])
+pub(in crate::extension) fn worker_end(app: &mut Runtime, attempt: &str, error: Option<&str>) {
+    let Some(member) = app.state.runs.native.iter().find(|(_,b)| b.attempt_id == attempt).map(|(member, _)| member.clone()) else { return; };
+    settle(app, &member, attempt, error.map_or(End::Completed, End::Failed));
+    drive(app);
 }
