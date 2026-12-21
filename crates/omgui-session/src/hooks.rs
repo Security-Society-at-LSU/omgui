@@ -185,8 +185,7 @@ pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option
         size += chunk.len();
         chunks.push(chunk);
     }
-    let conversation: String = chunks.into_iter().rev().collect();
-    if conversation.is_empty() { return None }
+    if size == 0 { return None }
     let (ask, shape, reply) = if alternatives {
         (
             format!("Reply with up to {PREDICTION_CHOICES} different messages they might send next, one per line, most likely first, each exactly as the user would type it."),
@@ -204,7 +203,8 @@ pub fn predict_prompt(model: Summarize, dom: &Dom, alternatives: bool) -> Option
          {shape}\n\
          - No confident guess: reply exactly {NO_PREDICTION}\n\n<conversation>\n"
     );
-    let input = format!("{conversation}</conversation>\n\nReply with {reply}, or {NO_PREDICTION}.\n");
+    let mut input: String = chunks.into_iter().rev().collect();
+    let _ = writeln!(input, "</conversation>\n\nReply with {reply}, or {NO_PREDICTION}.");
     Some(async move {
         let Ok(reply) = model(instructions, input).await.inspect_err(|error| tracing::debug!(%error, "prompt prediction failed")) else { return Vec::new() };
         if alternatives { parse_predictions(&reply) } else { parse_prediction(&reply).into_iter().collect() }
@@ -226,15 +226,15 @@ fn parse_prediction(reply: &str) -> Option<String> {
 }
 
 fn parse_predictions(reply: &str) -> Vec<String> {
-    let lines: Vec<&str> = reply.lines().map(strip_list_marker).filter(|line| !line.trim().is_empty()).collect();
+    let mut lines = reply.lines().map(strip_list_marker).filter(|line| !line.trim().is_empty()).enumerate().peekable();
     let (mut choices, mut seen) = (Vec::new(), std::collections::HashSet::new());
-    for (at, line) in lines.iter().enumerate() {
-        if choices.len() == PREDICTION_CHOICES { break }
+    while let Some((at, line)) = lines.next() {
         if choices.is_empty() && line.contains(NO_PREDICTION) { return Vec::new() }
         let Some(text) = parse_prediction(line) else { continue };
-        if at == 0 && at + 1 < lines.len() && text.ends_with(':') { continue }
+        if at == 0 && text.ends_with(':') && lines.peek().is_some() { continue }
         let key = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
         if seen.insert(if key.is_empty() { text.clone() } else { key }) { choices.push(text) }
+        if choices.len() == PREDICTION_CHOICES { break }
     }
     choices
 }

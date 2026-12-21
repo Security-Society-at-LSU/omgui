@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use omgui_core_api::{Dom, attr, projects::ProjectMember};
 use omgui_util_api::LockExt;
 use omgui_util_api::error::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, MutexGuard, Weak};
 
 struct Metadata {
@@ -88,7 +88,7 @@ impl CatalogEntry {
 #[derive(Default)]
 pub struct Catalog {
     live: HashMap<SessionId, (Weak<SessionWriter>, u64, CatalogEntry)>,
-    saved: Vec<(String, Option<JournalFingerprint>, CatalogEntry)>,
+    saved: BTreeMap<String, (Option<JournalFingerprint>, CatalogEntry)>,
 }
 
 enum CatalogSource<'a> {
@@ -99,16 +99,13 @@ enum CatalogSource<'a> {
 impl Catalog {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &CatalogEntry)> {
         self.live.iter().map(|(id, (_, _, value))| (id.as_str(), value))
-            .chain(self.saved.iter().map(|(id, _, value)| (id.as_str(), value)))
+            .chain(self.saved.iter().map(|(id, (_, value))| (id.as_str(), value)))
     }
 
     pub fn entry(&mut self, id: &str) -> &mut CatalogEntry {
         if let Some((_, _, value)) = self.live.get_mut(id) { return value; }
-        let i = self.saved.binary_search_by(|(key, ..)| key.as_str().cmp(id)).unwrap_or_else(|i| {
-            self.saved.insert(i, (id.to_owned(), None, CatalogEntry::default()));
-            i
-        });
-        &mut self.saved[i].2
+        if !self.saved.contains_key(id) { self.saved.insert(id.to_owned(), Default::default()); }
+        &mut self.saved.get_mut(id).expect("saved session was just registered").1
     }
 
     fn refresh(&mut self, library: &Library, mut visit: impl FnMut(&str, &mut CatalogEntry, CatalogSource<'_>) -> Result<()>) -> Result<()> {
@@ -134,17 +131,13 @@ impl Catalog {
                 refresh(id, &mut entry.2, CatalogSource::Live(dom, &journal));
             });
         }
-        let saved = &mut self.saved;
-        saved.retain_mut(|(id, at, value)| {
+        self.saved.retain(|id, (at, value)| {
             let Some(current) = disk.remove(id) else { return false };
             if *at != Some(current) { *at = Some(current); *value = CatalogEntry::default(); }
             true
         });
-        if !disk.is_empty() {
-            saved.extend(disk.into_iter().map(|(id, at)| (id, Some(at), CatalogEntry::default())));
-            saved.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        }
-        for (id, at, value) in saved {
+        self.saved.extend(disk.into_iter().map(|(id, at)| (id, (Some(at), CatalogEntry::default()))));
+        for (id, (at, value)) in &mut self.saved {
             refresh(id, value, CatalogSource::Saved(at.expect("refreshed journal")));
         }
         Ok(())

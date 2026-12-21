@@ -23,7 +23,7 @@ impl Form {
         let required = schema.get("required").and_then(Json::as_array);
         let mut fields = Vec::with_capacity(properties.len());
         for (name, mut prop) in properties {
-            let ty = field_type(&name, &prop)?;
+            let ty = field_type(&name, &mut prop)?;
             let default = prop.get_mut("default").map(Json::take);
             let required = required.is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(name.as_str())));
             fields.push(Field { name, ty, required, default });
@@ -68,27 +68,31 @@ impl Form {
 
 fn unsupported(field: &str, ty: impl std::fmt::Display) -> String { format!("field `{field}` has unsupported type `{ty}`") }
 
-fn choices(prop: &Json) -> Option<Vec<Json>> {
-    if let Some(values) = prop.get("enum").and_then(Json::as_array) { return Some(values.clone()); }
-    let items = prop.get("oneOf").or_else(|| prop.get("anyOf")).and_then(Json::as_array)?;
+fn choices(prop: &mut Json) -> Option<Vec<Json>> {
+    if let Some(values) = prop.get_mut("enum").and_then(Json::as_array_mut) { return Some(std::mem::take(values)); }
+    let key = if prop.get("oneOf").is_some() { "oneOf" } else { "anyOf" };
+    let items = prop.get_mut(key)?.as_array_mut()?;
     if items.is_empty() { return None; }
-    items.iter().map(|item| item.get("const").cloned()).collect()
+    items.iter_mut().map(|item| item.get_mut("const").map(Json::take)).collect()
 }
 
-fn field_type(name: &str, prop: &Json) -> Result<FieldType, String> {
+fn field_type(name: &str, prop: &mut Json) -> Result<FieldType, String> {
     if let Some(values) = choices(prop) { return Ok(FieldType::Enum { values }); }
     if prop.get("type").and_then(Json::as_str) == Some("array")
-        && let Some(values) = prop.get("items").and_then(choices)
+        && let Some(values) = prop.get_mut("items").and_then(choices)
     {
         return Ok(FieldType::Multi { values });
     }
     let ty = match prop.get("type") {
         None => "string",
         Some(Json::String(t)) => t.as_str(),
-        Some(Json::Array(types)) => match types.iter().filter_map(Json::as_str).filter(|t| *t != "null").collect::<Vec<_>>()[..] {
-            [t] => t,
-            _ => return Err(unsupported(name, Json::Array(types.clone()))),
-        },
+        Some(raw @ Json::Array(types)) => {
+            let mut names = types.iter().filter_map(Json::as_str).filter(|t| *t != "null");
+            match (names.next(), names.next()) {
+                (Some(t), None) => t,
+                _ => return Err(unsupported(name, raw)),
+            }
+        }
         Some(other) => return Err(unsupported(name, other)),
     };
     Ok(match ty {

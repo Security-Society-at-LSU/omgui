@@ -296,16 +296,12 @@ pub fn activity_label(activity: &Activity) -> &'static str {
 }
 
 pub fn outcome_label(r: &RunResult, exit_code: Option<i64>) -> Option<String> {
-    if r.aborted == Some(true) {
-        Some("Aborted".into())
-    } else if r.error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
-        Some("Error".into())
-    } else {
-        match exit_code {
-            Some(0) => Some("Success".into()),
-            Some(code) => Some(format!("Exited with code {code}")),
-            None => None,
-        }
+    match exit_code {
+        _ if r.aborted == Some(true) => Some("Aborted".into()),
+        _ if r.error.as_deref().is_some_and(|e| !e.trim().is_empty()) => Some("Error".into()),
+        Some(0) => Some("Success".into()),
+        Some(code) => Some(format!("Exited with code {code}")),
+        None => None,
     }
 }
 
@@ -319,20 +315,13 @@ pub fn agent_title<'a>(job: &'a Node, details: Option<&'a RunDetails>) -> &'a st
         .unwrap_or_else(|| job_label(job))
 }
 
-pub fn agent_activity_text(job: &Node, details: Option<&RunDetails>) -> Option<String> {
-    let tool = details
-        .and_then(|d| d.current_tool.as_ref())
-        .map(|tool| tool.name.as_str())
-        .or_else(|| attr_of(job, attr::CURRENT_TOOL));
-    let activity = details.and_then(|d| d.activity.as_ref());
-    match activity {
-        Some(Activity::WritingCall) => Some(tool.map_or_else(
-            || "Writing a tool call".into(),
-            |name| format!("Writing tool call: {name}"),
-        )),
-        Some(Activity::RunningTool) | None if tool.is_some() => tool.map(|name| format!("Running {name}")),
-        Some(activity) => Some(activity_label(activity).into()),
-        None => details.and_then(|d| d.stage.as_ref().or(d.last_intent.as_ref())).cloned(),
+fn agent_activity_text(job: &Node, details: &RunDetails) -> Option<String> {
+    let tool = details.current_tool.as_ref().map(|tool| tool.name.as_str()).or_else(|| attr_of(job, attr::CURRENT_TOOL));
+    match (details.activity.as_ref(), tool) {
+        (Some(Activity::WritingCall), Some(name)) => Some(format!("Writing tool call: {name}")),
+        (Some(Activity::RunningTool) | None, Some(name)) => Some(format!("Running {name}")),
+        (Some(activity), _) => Some(activity_label(activity).into()),
+        (None, _) => details.stage.as_ref().or(details.last_intent.as_ref()).cloned(),
     }
 }
 
@@ -428,7 +417,7 @@ impl SectionBuilder {
 fn project_run(
     item: &mut AgentItem,
     job: &Node,
-    details: Option<&RunDetails>,
+    details: &RunDetails,
     usage: Option<&Node>,
     parent_tool: Option<&str>,
     parent_agent: Option<&str>,
@@ -440,36 +429,32 @@ fn project_run(
     section.field("Agent type", attr_of(job, attr::AGENT));
     section.field("Parent tool call", parent_tool);
     section.field("Parent agent", parent_agent);
-    section.flag("Transcript available", details.and_then(|d| d.transcript_available).or(item.has_transcript.then_some(true)));
-    if let Some(d) = details {
-        section.field("Definition source", d.source.as_deref());
-        section.field("Description", d.description.as_deref());
-        section.field("Task", d.task.as_deref());
-        if d.assignment.as_deref().map(str::trim) != d.task.as_deref().map(str::trim) {
-            section.field("Assignment", d.assignment.as_deref());
-        }
-        section.value("Batch position", d.index.map(|i| i.saturating_add(1)));
-        section.flag("Spawned in background", d.background);
+    section.flag("Transcript available", details.transcript_available.or(item.has_transcript.then_some(true)));
+    section.field("Definition source", details.source.as_deref());
+    section.field("Description", details.description.as_deref());
+    section.field("Task", details.task.as_deref());
+    if details.assignment.as_deref().map(str::trim) != details.task.as_deref().map(str::trim) {
+        section.field("Assignment", details.assignment.as_deref());
     }
+    section.value("Batch position", details.index.map(|i| i.saturating_add(1)));
+    section.flag("Spawned in background", details.background);
     section.finish("Assignment");
 
     if running {
-        let activity = details.and_then(|d| d.activity.as_ref()).map(activity_label);
+        let activity = details.activity.as_ref().map(activity_label);
         section.field("Activity", activity.or(item.waiting_for_input.then_some("Waiting for input")));
     }
-    if let Some(d) = details {
-        section.time("Last update", d.last_update_ms);
-        section.field(if running { "Stage" } else { "Last reported stage" }, d.stage.as_deref());
-        section.field("Last intent", d.last_intent.as_deref());
-        section.value(
-            "Agent-reported completion estimate",
-            d.completion_percent.map(|p| format!("{p}%")),
-        );
-        if running {
-            section.retry("Retry", d.retry.as_ref());
-        }
-        section.retry("Retry failure", d.retry_failure.as_ref());
+    section.time("Last update", details.last_update_ms);
+    section.field(if running { "Stage" } else { "Last reported stage" }, details.stage.as_deref());
+    section.field("Last intent", details.last_intent.as_deref());
+    section.value(
+        "Agent-reported completion estimate",
+        details.completion_percent.map(|p| format!("{p}%")),
+    );
+    if running {
+        section.retry("Retry", details.retry.as_ref());
     }
+    section.retry("Retry failure", details.retry_failure.as_ref());
     section.finish("State and activity");
 
     let usage_model = usage.and_then(|u| attr_of(u, attr::MODEL));
@@ -480,19 +465,17 @@ fn project_run(
     let context_tokens = job.int_attr(attr::CONTEXT_TOKENS);
     let context_window = job.int_attr(attr::CONTEXT_WINDOW);
     section.field("Model", job_model);
-    if let Some(d) = details {
-        section.field("Thinking level", d.thinking_level.as_deref());
-        section.field("Model role", d.model_role.as_deref());
-        section.value(
-            "Model override",
-            (!d.model_override.is_empty()).then(|| d.model_override.join(", ")),
-        );
-        section.flag("Fallback model", d.model_fallback);
-        section.field("Routing note", d.model_route.as_deref());
-        section.flag("Advisor attached", d.advisor);
-        section.value("Requests", d.requests);
-        section.value("Tool calls", d.tool_count);
-    }
+    section.field("Thinking level", details.thinking_level.as_deref());
+    section.field("Model role", details.model_role.as_deref());
+    section.value(
+        "Model override",
+        (!details.model_override.is_empty()).then(|| details.model_override.join(", ")),
+    );
+    section.flag("Fallback model", details.model_fallback);
+    section.field("Routing note", details.model_route.as_deref());
+    section.flag("Advisor attached", details.advisor);
+    section.value("Requests", details.requests);
+    section.value("Tool calls", details.tool_count);
     if let Some(u) = usage {
         section.value("Total tokens", total_tokens);
         for (title, key) in [
@@ -512,25 +495,23 @@ fn project_run(
     section.finish("Model and usage");
 
     if running {
-        if let Some(tool) = details.and_then(|d| d.current_tool.as_ref()) {
+        if let Some(tool) = details.current_tool.as_ref() {
             section.tool("Current tool", tool, Some(now_ms));
         } else {
             section.field("Current tool", attr_of(job, attr::CURRENT_TOOL));
         }
     }
-    if let Some(d) = details {
-        for tool in &d.recent_tools {
-            section.tool("Recent tool", tool, None);
-        }
-        for output in &d.recent_output {
-            section.field("Recent output preview", Some(output.as_str()));
-        }
+    for tool in &details.recent_tools {
+        section.tool("Recent tool", tool, None);
+    }
+    for output in &details.recent_output {
+        section.field("Recent output preview", Some(output.as_str()));
     }
     section.finish("Recent activity");
 
     let exit_code = job.int_attr(attr::EXIT_CODE);
     section.value("Exit code", exit_code);
-    let outcome = details.and_then(|d| d.result.as_ref());
+    let outcome = details.result.as_ref();
     if let Some(r) = outcome {
         section.field("Outcome", outcome_label(r, exit_code).as_deref());
         section.field("Error", r.error.as_deref());
@@ -634,7 +615,7 @@ pub fn project_session_activity(
     let omp = dom.root().and_then(|n| n.str_attr(attr::HARNESS)) == Some("omp");
     let agents = ordered.into_iter().map(|((presence, waiting_for_input), job, child_id, open_local, detached)| {
         let running = presence == AgentPresence::Live;
-        let details_data = RunDetails::from_job(job);
+        let mut details_data = RunDetails::from_job(job);
         let usage = dom.children_of_kind(job.id, ElementKind::Usage).next();
         let pending = running && details_data.as_ref().and_then(|d| d.pending) == Some(true);
         let (status_label, tone) = status_presentation(job, running, pending);
@@ -677,7 +658,7 @@ pub fn project_session_activity(
                 .filter_map(|&n| Some(((attr_of(n, attr::ID)?, n.id), n))).collect::<BTreeMap<_, _>>());
             runs.range((parent, NodeId(0))..(parent, job.id)).next_back().map(|(_, &n)| job_label(n))
         });
-        project_run(&mut item, job, details_data.as_ref(), usage, tool, parent, now_ms);
+        project_run(&mut item, job, details_data.get_or_insert_default(), usage, tool, parent, now_ms);
         item
     }).collect();
 

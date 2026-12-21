@@ -62,12 +62,13 @@ fn forks_hang_under_their_turns_and_cycles_become_roots() {
         ),
         (
             vec![
+                info("child", Some(("a", 1)), &[]),
                 info("a", Some(("b", 1)), &[]),
                 info("b", Some(("a", 1)), &[]),
                 info("d", Some(("d", 1)), &[]),
             ],
             "x",
-            &["S a", "S b", "S d"],
+            &["S child", "S a", "S b", "S d"],
         ),
     ];
     for (family, current, want) in cases {

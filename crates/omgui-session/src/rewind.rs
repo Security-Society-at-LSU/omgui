@@ -158,42 +158,38 @@ fn write(live: &Live, state: Option<Record>, expected: Option<u64>) -> Result<()
     live.journal.sync()
 }
 
-pub fn truncate_from(dom: &Dom, target: NodeId) -> Vec<NodeId> {
-    let Some(node) = dom.get(target) else { return Vec::new() };
+fn truncate_from(dom: &Dom, target: NodeId) -> Option<impl Iterator<Item = NodeId> + '_> {
+    let node = dom.get(target)?;
     let turn = if node.kind == ElementKind::Turn { target } else { node.parent };
-    let Some(turn_node) = dom.get(turn).filter(|n| n.kind == ElementKind::Turn) else { return Vec::new() };
-    let mut timeline = dom.children(turn_node.parent)
+    let turn_node = dom.get(turn).filter(|n| n.kind == ElementKind::Turn)?;
+    let partial = target != turn && turn_node.children.first() != Some(&target);
+    let tail = partial.then(|| turn_node.children.iter().copied().skip_while(move |id| *id != target));
+    let timeline = dom.children(turn_node.parent)
         .filter(|n| matches!(n.kind, ElementKind::Turn | ElementKind::Compaction))
-        .skip_while(|n| n.id != turn);
-    let mut removals = Vec::new();
-    if target != turn && turn_node.children.first() != Some(&target) {
-        removals.extend(turn_node.children.iter().copied().skip_while(|id| *id != target));
-        timeline.next();
-    }
-    removals.extend(timeline.map(|n| n.id));
-    removals
+        .skip_while(move |n| n.id != turn)
+        .skip(usize::from(partial));
+    Some(tail.into_iter().flatten().chain(timeline.map(|n| n.id)))
 }
 
 pub fn begin(live: &Live, source_revision: u64, target: NodeId, draft: &str) -> Result<NodeId> {
     let _guard = live.rewind.locked();
-    let (id, session_id, removals, attachments) = live.writer.with_dom(|dom| {
-        if dom.seq() != source_revision { return fail(Errc::Conflict, "rewind selection is stale"); }
-        if read(dom)?.is_some() {
-            return fail(Errc::Busy, "the previous rewind still needs recovery");
-        }
-        if !dom.get(target).is_some_and(|node| node.is_user_message() || node.kind == ElementKind::Turn) {
-            return fail(Errc::InvalidArgument, "rewind requires a user message or turn");
-        }
-        let message = dom.get(target).filter(|node| node.is_user_message())
-            .or_else(|| dom.children(target).find(|node| node.is_user_message()));
+    let (id, session_id, first, attachments) = live.writer.with_dom(|dom| {
+        Errc::Conflict.reject_if(dom.seq() != source_revision, "rewind selection is stale")?;
+        Errc::Busy.reject_if(read(dom)?.is_some(), "the previous rewind still needs recovery")?;
+        let message = match dom.get(target) {
+            Some(node) if node.is_user_message() => Some(node),
+            Some(node) if node.kind == ElementKind::Turn => dom.children(target).find(|node| node.is_user_message()),
+            _ => return fail(Errc::InvalidArgument, "rewind requires a user message or turn"),
+        };
         let attachments = message.map(DraftAttachments::from_message).transpose()?.unwrap_or_default();
-        Ok((NodeId(dom.seq() + 1), crate::session_id(dom)?.to_owned(), truncate_from(dom, target), attachments))
+        let first = truncate_from(dom, target).and_then(|mut ids| ids.next());
+        Ok((NodeId(dom.seq() + 1), crate::session_id(dom)?.to_owned(), first, attachments))
     })?;
-    let first = removals.first().ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "rewind point is outside the timeline"))?;
+    let first = first.ok_or_else(|| omgui_util_api::error::err(Errc::NotFound, "rewind point is outside the timeline"))?;
     let mut checkpoint = None;
     for patch in live.journal.patches(1)? {
         let patch = patch?;
-        if patch.node == *first && matches!(patch.op, Op::Insert { .. }) {
+        if patch.node == first && matches!(patch.op, Op::Insert { .. }) {
             checkpoint = Some(patch.seq - 1);
             break;
         }
@@ -206,14 +202,12 @@ pub fn begin(live: &Live, source_revision: u64, target: NodeId, draft: &str) -> 
 }
 
 fn validate_receipt(op: &Operation, receipt: &ConfirmedReceipt, root: &Node) -> Result<()> {
-    if receipt.binding != op.binding
+    Errc::Conflict.reject_if(receipt.binding != op.binding
         || (receipt.omp_todos.is_some() && root.str_attr(attr::HARNESS) != Some("omp"))
         || receipt.root_attrs.iter().any(|(key, _)| key != attr::NATIVE_ID
-            && (!key.starts_with("x-") || matches!(key.as_str(), attr::EDITOR_FILES | attr::PENDING_REWIND | OMP_REWIND_TODOS_ATTR)))
-    {
-        return fail(Errc::Conflict, "rewind receipt does not match the operation or contains an invalid session attribute");
-    }
-    Ok(())
+            && (!key.starts_with("x-") || matches!(key.as_str(), attr::EDITOR_FILES | attr::PENDING_REWIND | OMP_REWIND_TODOS_ATTR))),
+        "rewind receipt does not match the operation or contains an invalid session attribute",
+    )
 }
 
 fn project_receipt(receipt: &RewindReceipt) -> Result<ConfirmedReceipt> {
@@ -248,9 +242,7 @@ pub fn confirm(live: &Live, operation: NodeId, receipt: &RewindReceipt) -> Resul
 
 pub fn reject(live: &Live, operation: NodeId) -> Result<()> {
     let _guard = live.rewind.locked();
-    if !matches!(current(live, operation)?.phase, Phase::Pending) {
-        return fail(Errc::Conflict, "confirmed rewind cannot be rejected");
-    }
+    Errc::Conflict.reject_if(!matches!(current(live, operation)?.phase, Phase::Pending), "confirmed rewind cannot be rejected")?;
     write(live, None, None)
 }
 
@@ -278,7 +270,7 @@ fn verified_revision(live: &Live, op: &Operation, root: &Node, receipt: &Confirm
             _ => return fail(Errc::Conflict, "session changed during rewind; its journal has been preserved"),
         }
     }
-    if !confirmed { return fail(Errc::Corrupt, "rewind journal has no corresponding confirmation"); }
+    Errc::Corrupt.reject_if(!confirmed, "rewind journal has no corresponding confirmation")?;
     Ok(revision)
 }
 
@@ -325,10 +317,9 @@ pub fn recover(live: &Live) -> Result<Option<Recovery>> {
         Phase::Confirmed(receipt) => {
             live.journal.sync()?;
             let before = live.journal.load_at(op.source_revision)?;
-            let removals = truncate_from(&before, op.binding.target);
-            if crate::session_id(&before)? != op.binding.session_id || removals.is_empty() {
-                return fail(Errc::Corrupt, "rewind target is absent from the recorded timeline");
-            }
+            let removals: Vec<_> = truncate_from(&before, op.binding.target).into_iter().flatten().collect();
+            Errc::Corrupt.reject_if(crate::session_id(&before)? != op.binding.session_id || removals.is_empty(),
+                "rewind target is absent from the recorded timeline")?;
             let source = before.root().ok_or_else(crate::no_session)?;
             let root = source.id;
             let revision = verified_revision(live, &op, source, receipt, &removals)?;
@@ -366,41 +357,25 @@ pub(crate) fn fork_draft(dom: &Dom, draft: RewindDraft) -> Result<Draft> {
 pub fn stage_draft(live: &Live, draft: impl Into<RewindDraft>) -> Result<()> {
     let draft = draft.into();
     let _guard = live.rewind.locked();
-    let (revision, session_id) = live.writer.with_dom(|dom| {
-        if read(dom)?.is_some() { return fail(Errc::Conflict, "the destination already has a recovery draft"); }
-        Ok((dom.seq(), crate::session_id(dom)?.to_owned()))
+    let (revision, patch) = live.writer.with_dom(|dom| {
+        Errc::Conflict.reject_if(read(dom)?.is_some(), "the destination already has a recovery draft")?;
+        fork_draft(dom, draft).map(|patch| (dom.seq(), patch))
     })?;
-    let draft = EditorDraft { operation: NodeId(revision + 1), session_id, text: draft.text, attachments: draft.attachments, submission: None };
-    write(live, Some(Record::EditorDraft(draft)), Some(revision))
+    live.writer.commit_if_revision(revision, patch)?;
+    live.journal.sync()
 }
 
 pub fn update_draft(live: &Live, operation: NodeId, text: &str) -> Result<bool> {
-    update_editor(live, operation, text, None)
-}
-
-pub fn draft_attachments(live: &Live, operation: NodeId) -> Result<DraftAttachments> {
-    let draft = editor_draft(live, operation)?;
-    let mut attachments = draft.attachments;
-    if let Some(submission) = draft.submission { attachments.include(DraftAttachments { files: Vec::new(), ..submission.attachments }); }
-    Ok(attachments)
-}
-
-pub fn update_editor(live: &Live, operation: NodeId, text: &str, attachments: Option<DraftAttachments>) -> Result<bool> {
-    save_editor(live, operation, text, attachments, false)
-}
-
-pub fn save_editor(live: &Live, operation: NodeId, text: &str, attachments: Option<DraftAttachments>, keep_empty: bool) -> Result<bool> {
     let _guard = live.rewind.locked();
     let mut saved = editor_draft(live, operation)?;
-    if text.is_empty() && attachments.as_ref().unwrap_or(&saved.attachments).files.is_empty() && saved.submission.is_none() && !keep_empty {
+    if text.is_empty() && saved.attachments.files.is_empty() && saved.submission.is_none() {
         write(live, None, None)?;
         return Ok(false);
     }
-    if saved.text == text && attachments.as_ref().is_none_or(|files| files == &saved.attachments) {
+    if saved.text == text {
         live.journal.sync()?;
     } else {
         saved.text = text.to_owned();
-        if let Some(files) = attachments { saved.attachments = files; }
         write(live, Some(Record::EditorDraft(saved)), None)?;
     }
     Ok(true)
@@ -409,10 +384,8 @@ pub fn save_editor(live: &Live, operation: NodeId, text: &str, attachments: Opti
 pub fn submit_draft(live: &Live, operation: NodeId, text: &str) -> Result<NodeId> {
     let _guard = live.rewind.locked();
     let mut saved = editor_draft(live, operation)?;
-    if saved.submission.is_some() {
-        return fail(Errc::Busy, "Wait for the recovered prompt to finish sending");
-    }
-    if saved.text.trim() != text { return fail(Errc::Conflict, "The submitted text does not match the saved recovered draft"); }
+    Errc::Busy.reject_if(saved.submission.is_some(), "Wait for the recovered prompt to finish sending")?;
+    Errc::Conflict.reject_if(saved.text.trim() != text, "The submitted text does not match the saved recovered draft")?;
     let revision = live.writer.seq();
     let id = NodeId(revision + 1);
     saved.text.clear();
@@ -508,9 +481,7 @@ fn recover_draft(live: &Live, saved: EditorDraft) -> Result<Option<Recovery>> {
 
 pub fn consume(live: &Live, operation: NodeId) -> Result<()> {
     let _guard = live.rewind.locked();
-    if editor_draft(live, operation)?.submission.is_some() {
-        return fail(Errc::Busy, "recovered draft delivery is still active");
-    }
+    Errc::Busy.reject_if(editor_draft(live, operation)?.submission.is_some(), "recovered draft delivery is still active")?;
     write(live, None, None)
 }
 

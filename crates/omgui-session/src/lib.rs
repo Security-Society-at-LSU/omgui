@@ -34,19 +34,19 @@ fn append_context(config: &mut SessionConfig, text: &str) {
 
 fn translated_history(dom: &Dom) -> Result<String> {
     let session = dom.root().ok_or_else(no_session)?;
-    let mut covered = std::collections::HashSet::new();
     let mut summaries = std::collections::HashMap::new();
     for node in dom.children_of_kind(session.id, ElementKind::Compaction) {
         let mut ids = node.attr(attr::COVERS).and_then(Value::as_list).unwrap_or_default().iter()
-            .filter_map(|id| u64::try_from(id.as_int()?).ok()).map(NodeId).filter(|id| dom.contains(*id)).peekable();
-        if let Some(&first) = ids.peek() { summaries.insert(first, node.text.as_str()); }
-        covered.extend(ids);
+            .filter_map(|id| u64::try_from(id.as_int()?).ok()).map(NodeId).filter(|id| dom.contains(*id));
+        if let Some(first) = ids.next() { summaries.insert(first, Some(node.text.as_str())); }
+        for id in ids { summaries.entry(id).or_insert(None); }
     }
     let mut history = String::new();
     for node in dom.children(session.id) {
-        if let Some(text) = summaries.get(&node.id) {
+        let summary = summaries.get(&node.id);
+        if let Some(Some(text)) = summary {
             let _ = write!(history, "Summary of earlier turns:\n{text}\n\n");
-        } else if node.kind == ElementKind::Turn && !covered.contains(&node.id) {
+        } else if node.kind == ElementKind::Turn && summary.is_none() {
             push_turn(dom, node, &mut history);
             history.push('\n');
         }
@@ -90,10 +90,7 @@ pub async fn fork(adapter: &dyn Adapter, library: &Library, source: &Dom, config
         return start_linked(adapter, library, config, &translated_history(source)?, old_id, seq).await;
     }
     let writer = library.fork_with(old_id, seq, &config.session_id, |dom| adapter.prepare_fork(dom))?.writer;
-    if writer.with_dom(|dom| dom.root().is_none()) {
-        return Err(no_session());
-    }
-    let dom = writer.with_dom(Dom::clone);
+    let dom = writer.with_dom(|dom| dom.root().map(|_| dom.clone())).ok_or_else(no_session)?;
     adapter.fork(config, &dom, writer).await
 }
 

@@ -77,13 +77,11 @@ pub fn collect_family_ids(
     let mut family = Vec::new();
     let mut queue = vec![top];
     let mut parents_with_children = HashSet::new();
-    seen.clear();
     while let Some(id) = queue.pop() {
-        if !seen.insert(id) { continue; }
         family.push(id.to_owned());
         if let Some(branches) = children.get(id) {
             parents_with_children.insert(id.to_owned());
-            queue.extend(branches);
+            queue.extend(branches.iter().copied().filter(|&child| child != top));
         }
     }
     (family, parents_with_children)
@@ -99,18 +97,25 @@ pub fn project_session_tree(
     for (i, s) in sessions.iter().enumerate() {
         by_id.entry(&s.id).or_insert(i);
     }
-    let declared: Vec<_> = sessions
-        .iter()
-        .map(|s| s.parent.as_deref().and_then(|p| by_id.get(p).copied()))
-        .collect();
     let mut children = vec![Vec::new(); n];
-    let parent: Vec<_> = declared.iter().enumerate().map(|(i, &edge)| {
-        let p = edge?;
-        if (0..n).try_fold(p, |at, _| declared[at]).is_some() { return None; }
-        children[p].push(i);
-        Some(p)
-    }).collect();
-    for list in &mut children {
+    let mut pending = Vec::new();
+    for (i, session) in sessions.iter().enumerate() {
+        match session.parent.as_deref().and_then(|p| by_id.get(p)) {
+            Some(&p) => children[p].push(i),
+            None => pending.push(i),
+        }
+    }
+    let mut parent = vec![None; n];
+    let mut rooted = vec![false; n];
+    while let Some(i) = pending.pop() {
+        rooted[i] = true;
+        for &child in &children[i] {
+            parent[child] = Some(i);
+            pending.push(child);
+        }
+    }
+    for (i, list) in children.iter_mut().enumerate() {
+        if !rooted[i] { list.clear(); }
         list.sort_by_key(|&c| (!sessions[c].delegated, sessions[c].forked_at.unwrap_or(0), &sessions[c].id));
     }
     let current = by_id.get(current_id).copied();

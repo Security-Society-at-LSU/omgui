@@ -191,36 +191,24 @@ fn message_notice(node: &Node) -> bool {
         && (node.str_attr(attr::KIND) == Some("warning") || node.str_attr(attr::STATUS) == Some("error"))
 }
 
-#[derive(Clone, Copy)]
-enum Notice {
-    Error,
-    PromptError,
-    Info,
-}
-
 #[derive(Deserialize)]
 struct NoticeMessage<'a> {
     #[serde(borrow)]
     message: Cow<'a, str>,
 }
 
-impl Notice {
-    fn of(node: &Node) -> Option<Self> {
-        match (node.str_attr(attr::HARNESS)?, node.str_attr(attr::TYPE)?) {
-            ("codex" | "claude-code" | "acp" | "opencode" | "omp2", "error") => Some(Self::Error),
-            ("omp", "prompt_error") => Some(Self::PromptError),
-            ("omp", "notice") => Some(Self::Info),
-            _ => None,
-        }
-    }
-
-    fn detail(self, node: &Node) -> Option<String> {
-        if matches!(self, Self::Error) { return metadata(&node.text); }
-        let raw = if node.text.is_empty() { node.str_attr(attr::RAW)? } else { &node.text };
-        if raw.len() > MAX_NOTICE_BYTES { return None; }
-        let notice: NoticeMessage<'_> = serde_json::from_str(raw).ok()?;
-        metadata(&notice.message)
-    }
+fn notice(node: &Node) -> Option<(&'static str, Option<String>)> {
+    let label = match (node.str_attr(attr::HARNESS)?, node.str_attr(attr::TYPE)?) {
+        ("codex" | "claude-code" | "acp" | "opencode" | "omp2", "error") => return Some(("Session error", metadata(&node.text))),
+        ("omp", "prompt_error") => "Session error",
+        ("omp", "notice") => "Session notice",
+        _ => return None,
+    };
+    let raw = if node.text.is_empty() { node.str_attr(attr::RAW) } else { Some(node.text.as_str()) };
+    let detail = raw.filter(|raw| raw.len() <= MAX_NOTICE_BYTES)
+        .and_then(|raw| serde_json::from_str::<NoticeMessage<'_>>(raw).ok())
+        .and_then(|notice| metadata(&notice.message));
+    Some((label, detail))
 }
 
 fn nesting(dom: &Dom, node: &Node, chat: &mut Option<NodeId>) -> (Option<String>, Vec<String>) {
@@ -319,9 +307,7 @@ impl<'a> Projection<'a> {
                 (RowKind::Decision, label, node.str_attr(attr::TITLE).and_then(metadata), None)
             }
             E::Ext => {
-                let notice = Notice::of(node)?;
-                let detail = notice.detail(node);
-                let label = if matches!(notice, Notice::Info) { "Session notice" } else { "Session error" };
+                let (label, detail) = notice(node)?;
                 let chat = detail.as_ref().map(|_| node.id);
                 (RowKind::Error, label, detail, chat)
             }

@@ -3,7 +3,6 @@ pub mod form;
 use omgui_core_api::{DecisionStatus, Dom, ElementKind, Node, attr};
 use omgui_core_api::NodeId;
 use omgui_core_api::{DecisionKind as K, answer};
-use serde::{Deserialize, de::value::{Error, StrDeserializer}};
 
 use form::Form;
 use omgui_session_view::session_activity::linked_call;
@@ -27,7 +26,7 @@ impl Decision {
         let strings = |name: &str| -> Vec<String> { node.attr(name).map(|v| v.str_items().map(str::to_owned).collect()).unwrap_or_default() };
         let attr_text = |name: &str| node.str_attr(name).map(str::to_owned);
         let call = linked_call(dom, node).or_else(|| dom.ancestors(node.id).find(|n| n.kind == ElementKind::Call));
-        let kind = K::deserialize(StrDeserializer::<Error>::new(node.str_attr(attr::KIND)?)).ok()?;
+        let kind = K::parse(node.str_attr(attr::KIND)?)?;
         let tool = call.and_then(|c| c.str_attr(attr::TOOL)).map(str::to_owned);
         let target = call.filter(|_| kind == K::Approval).zip(tool.as_deref()).and_then(|(call, tool)| file_target(dom, call, tool));
         Some(Self {
@@ -87,8 +86,7 @@ impl Decision {
     }
 
     pub fn summary(&self) -> String {
-        let first = self.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-        let first = self.target.as_deref().unwrap_or(first);
+        let first = self.target.as_deref().unwrap_or_else(|| self.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""));
         let lead = if self.kind == K::Approval && self.tool.is_some() { self.tool.as_ref() } else { self.title.as_ref() };
         match lead {
             Some(lead) if first.is_empty() => lead.clone(),
