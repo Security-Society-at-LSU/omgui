@@ -38,8 +38,7 @@ export function tileLifecycle({
   mounted?: ReadonlyMap<Tile, unknown>;
 }) {
   const docked = panes.flatMap(pane => pane.tabs);
-  const placed = new Set([...docked, ...windows.keys()]);
-  for (const pane of hidden) for (const tile of pane.tabs) placed.add(tile);
+  const placed = new Set([...docked, ...windows.keys(), ...hidden.flatMap(pane => pane.tabs)]);
   const instanceIds = new Map<UserTileInstance, string>();
   for (const tile of placed) {
     if (!isBuiltinInstance(tile)) instanceIds.set(tile, parseUserTileInstance(tile)!.definitionId);
@@ -145,27 +144,7 @@ function selectTab(state: LayoutState, pane: Pane, active: Tile, tabs = pane.tab
   return focusPane(state, pane.id);
 }
 
-type Cut = {root: Tree; sibling: Tree; split: Split; after: boolean};
-
-function cutPane(node: Tree, pane: Pane): Cut | undefined {
-  if (node.type === 'pane') return;
-  if (node.first === pane) return {root: node.second, sibling: node.second, split: node, after: false};
-  if (node.second === pane) return {root: node.first, sibling: node.first, split: node, after: true};
-  const first = cutPane(node.first, pane);
-  if (first) return {...first, root: {...node, first: first.root}};
-  const second = cutPane(node.second, pane);
-  if (second) return {...second, root: {...node, second: second.root}};
-}
-
 type PaneDirection = 'left' | 'right' | 'up' | 'down';
-
-type PaneRect = {
-  readonly id: string;
-  readonly left: number;
-  readonly top: number;
-  readonly right: number;
-  readonly bottom: number;
-};
 
 const GEOMETRY_EPSILON = 1e-9;
 
@@ -177,70 +156,68 @@ function outranks(candidate: number[], current: number[]): boolean {
   return false;
 }
 
-function collectPaneRects(
-  node: Tree,
-  left = 0,
-  top = 0,
-  width = 1,
-  height = 1,
-  result: PaneRect[] = [],
-): PaneRect[] {
-  if (node.type === 'pane') {
-    result.push({id: node.id, left, top, right: left + width, bottom: top + height});
-    return result;
-  }
-  if (node.axis === 'row') {
-    const firstWidth = width * node.ratio;
-    collectPaneRects(node.first, left, top, firstWidth, height, result);
-    collectPaneRects(node.second, left + firstWidth, top, width - firstWidth, height, result);
-  } else {
-    const firstHeight = height * node.ratio;
-    collectPaneRects(node.first, left, top, width, firstHeight, result);
-    collectPaneRects(node.second, left, top + firstHeight, width, height - firstHeight, result);
-  }
-  return result;
+function span(start: number, size: number) {
+  const end = start + size;
+  return {start, end, size, center: (start + end) / 2};
 }
 
-export function adjacentPaneInDirection(
-  tree: Tree,
-  paneId: string,
-  direction: PaneDirection,
-): string | null {
-  const rects = collectPaneRects(tree);
-  const source = rects.find(rect => rect.id === paneId);
+type Bounds = Record<Split['axis'], ReturnType<typeof span>>;
+
+function paneBounds(tree: Tree) {
+  const panes = new Map<string, Bounds>();
+  function visit(node: Tree, bounds: Bounds) {
+    if (node.type === 'pane') {
+      panes.set(node.id, bounds);
+      return;
+    }
+    const {axis, ratio} = node;
+    const {start, size} = bounds[axis];
+    const first = size * ratio;
+    visit(node.first, {...bounds, [axis]: span(start, first)});
+    visit(node.second, {...bounds, [axis]: span(start + first, size - first)});
+  }
+  visit(tree, {row: span(0, 1), column: span(0, 1)});
+  return panes;
+}
+
+export function adjacentPaneInDirection(tree: Tree, paneId: string, direction: PaneDirection): string | null {
+  const panes = paneBounds(tree);
+  const source = panes.get(paneId);
   if (!source) return null;
 
-  const horizontal = direction === 'left' || direction === 'right';
-  const start = horizontal ? 'top' : 'left';
-  const end = horizontal ? 'bottom' : 'right';
-  const center = (rect: PaneRect) => (rect[start] + rect[end]) / 2;
-  const sourceCenter = center(source);
+  const axis = direction === 'left' || direction === 'right' ? 'row' : 'column';
+  const cross = axis === 'row' ? 'column' : 'row';
+  const forward = direction === 'right' || direction === 'down';
+  const {start, end, center} = source[cross];
   let best: {id: string; rank: number[]} | undefined;
-
-  for (const candidate of rects) {
-    if (candidate.id === source.id) continue;
-    const gap = direction === 'left' ? source.left - candidate.right
-      : direction === 'right' ? candidate.left - source.right
-      : direction === 'up' ? source.top - candidate.bottom
-      : candidate.top - source.bottom;
+  for (const [id, candidate] of panes) {
+    if (id === paneId) continue;
+    const gap = forward ? candidate[axis].start - source[axis].end : source[axis].start - candidate[axis].end;
     if (gap < -GEOMETRY_EPSILON) continue;
-
-    const overlap = Math.min(candidate[end], source[end]) - Math.max(candidate[start], source[start]);
+    const side = candidate[cross];
+    const overlap = Math.min(end, side.end) - Math.max(start, side.start);
     if (overlap <= GEOMETRY_EPSILON) continue;
-
-    const rank = [gap, -overlap, Math.abs(center(candidate) - sourceCenter), candidate.top, candidate.left];
-    if (!best || outranks(rank, best.rank)) best = {id: candidate.id, rank};
+    const rank = [gap, -overlap, Math.abs(side.center - center), candidate.column.start, candidate.row.start];
+    if (!best || outranks(rank, best.rank)) best = {id, rank};
   }
   return best?.id ?? null;
 }
 
-function afterCut(state: LayoutState, pane: Pane, cut: Cut): LayoutState {
-  return {
-    ...state,
-    root: cut.root,
-    focus: state.focus === pane.id ? adjacentPane(cut.sibling, cut.after).id : state.focus,
-    maximized: state.maximized === pane.id ? null : state.maximized,
-  };
+function removePane(state: LayoutState, pane: Pane, hide = false): LayoutState {
+  const next = {...state};
+  next.root = updateTree(state.root, node => {
+    if (node.type === 'pane' || (node.first !== pane && node.second !== pane)) return node;
+    const after = node.second === pane;
+    const sibling = after ? node.first : node.second;
+    if (state.focus === pane.id) next.focus = adjacentPane(sibling, after).id;
+    if (state.maximized === pane.id) next.maximized = null;
+    if (hide) {
+      const placement = {split: node.id, beside: sibling.id, axis: node.axis, ratio: node.ratio, after};
+      next.hidden = [...(state.hidden ?? []), {...pane, placement}];
+    }
+    return sibling;
+  });
+  return next.root === state.root ? state : next;
 }
 
 function withoutTab<T extends Pane>(pane: T, tile: Tile): T | null {
@@ -256,20 +233,18 @@ function removeTab(state: LayoutState, pane: Pane | undefined, tile: Tile): Layo
   if (!pane) return removeHiddenTab(state, tile);
   const remaining = withoutTab(pane, tile);
   if (remaining) return {...state, root: replaceNode(state.root, pane.id, remaining)};
-  const cut = cutPane(state.root, pane);
-  return cut ? afterCut(state, pane, cut) : state;
+  return removePane(state, pane);
+}
+
+function hiddenPane(state: LayoutState, tile: Tile) {
+  return state.hidden?.find(pane => pane.tabs.includes(tile));
 }
 
 function removeHiddenTab(state: LayoutState, tile: Tile): LayoutState {
-  const {hidden} = state;
-  if (!hidden) return state;
-  const index = hidden.findIndex(pane => pane.tabs.includes(tile));
-  if (index < 0) return state;
-  const remaining = withoutTab(hidden[index], tile);
-  const next = hidden.slice();
-  if (remaining) next[index] = remaining;
-  else next.splice(index, 1);
-  return {...state, hidden: next};
+  const pane = hiddenPane(state, tile);
+  if (!pane) return state;
+  const remaining = withoutTab(pane, tile);
+  return {...state, hidden: state.hidden?.flatMap(item => item === pane ? remaining ?? [] : item)};
 }
 
 function addToSplit(root: Tree, beside: string, pane: Pane, split: string, axis: Split['axis'], ratio: number, after: boolean): Tree {
@@ -282,7 +257,7 @@ function restorePane(state: LayoutState, pane: HiddenPane, active = pane.active)
   const {placement, ...stack} = pane;
   const beside = placement && findNode(state.root, placement.beside) ? placement.beside : state.focus;
   const root = addToSplit(
-    state.root, beside, active === stack.active ? stack : {...stack, active},
+    state.root, beside, {...stack, active},
     placement?.split ?? nextId(state, 'split'), placement?.axis ?? 'row', placement?.ratio ?? 0.5, placement?.after ?? true,
   );
   return {...state, root, focus: pane.id, maximized: null, hidden: state.hidden?.filter(item => item !== pane)};
@@ -299,7 +274,7 @@ function hasRoom(state: LayoutState): boolean {
 function moveTile(state: LayoutState, target: Pane, action: Extract<LayoutAction, {type: 'move'}>): LayoutState {
   const {tile, zone, before} = action;
   const source = findTile(state.root, tile);
-  if (!source && !state.hidden?.some(pane => pane.tabs.includes(tile)) && !hasRoom(state)) return state;
+  if (!source && !hiddenPane(state, tile) && !hasRoom(state)) return state;
   if (zone === 'center') {
     const from = source === target ? target.tabs.indexOf(tile) : -1;
     const marker = before === undefined ? -1 : target.tabs.indexOf(before);
@@ -345,7 +320,7 @@ export function reducer(state: LayoutState, action: LayoutAction): LayoutState {
   if (next === state || !next.minimums || !['replace', 'close', 'open'].includes(action.type)) return next;
   let result = next;
   for (const tile of Object.keys(next.minimums) as Tile[]) {
-    if (!findTile(next.root, tile) && !next.hidden?.some(pane => pane.tabs.includes(tile))) result = withMinimum(result, tile);
+    if (!findTile(next.root, tile) && !hiddenPane(next, tile)) result = withMinimum(result, tile);
   }
   return result;
 }
@@ -384,19 +359,14 @@ function applyAction(state: LayoutState, action: LayoutAction): LayoutState {
     case 'select': return pane.tabs.includes(action.tile) ? selectTab(state, pane, action.tile) : state;
     case 'maximize': return {...state, focus: pane.id, maximized: state.maximized === pane.id ? null : pane.id};
     case 'open': {
-      const hidden = state.hidden?.find(item => item.tabs.includes(action.tile));
+      const hidden = hiddenPane(state, action.tile);
       if (hidden) return restorePane(state, hidden, action.tile);
       if (!hasRoom(state)) return state;
       const tabs = pane.active === 'blank' && pane.tabs.length === 1 ? [action.tile] : [...pane.tabs, action.tile];
       return selectTab(state, pane, action.tile, tabs);
     }
     case 'move': return moveTile(state, pane, action);
-    case 'hide': {
-      const cut = cutPane(state.root, pane);
-      if (!cut) return state;
-      const placement = {split: cut.split.id, beside: cut.sibling.id, axis: cut.split.axis, ratio: cut.split.ratio, after: cut.after};
-      return {...afterCut(state, pane, cut), hidden: [...(state.hidden ?? []), {...pane, placement}]};
-    }
+    case 'hide': return removePane(state, pane, true);
     case 'swap': {
       const target = findNode(state.root, action.target);
       if (target?.type !== 'pane' || target === pane) return state;
@@ -421,7 +391,7 @@ export function revealTileAction(state: LayoutState, tile: Tile, beside: Tile): 
   const source = findTile(state.root, tile);
   if (source) {
     if (source !== besidePane || source.tabs.length === 1) return open;
-  } else if (state.hidden?.some(pane => pane.tabs.includes(tile)) || !hasRoom(state)) {
+  } else if (hiddenPane(state, tile) || !hasRoom(state)) {
     return open;
   }
   return {type: 'move', tile, pane: besidePane.id, zone: 'right'};

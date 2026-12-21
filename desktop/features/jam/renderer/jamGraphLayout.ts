@@ -36,8 +36,8 @@ function lists<T>(length: number): T[][] {
 function ranks(count: number, links: Link[], edges: readonly Edge[]) {
   const forward = lists<number>(count);
   const deferred: Link[] = [];
-  const incoming = new Uint32Array(count);
-  const add = (from: number, to: number) => { forward[from].push(to); incoming[to]++; };
+  const hasParent = new Uint8Array(count);
+  const add = (from: number, to: number) => { forward[from].push(to); hasParent[to] = 1; };
   for (const link of links) {
     if (edges[link.index].maxVisits !== undefined) deferred.push(link);
     else add(link.from, link.to);
@@ -45,9 +45,8 @@ function ranks(count: number, links: Link[], edges: readonly Edge[]) {
 
   const seen = new Uint32Array(count);
   const pending: number[] = [];
-  let stamp = 0;
-  for (const {from, to} of deferred) {
-    stamp++;
+  for (const {from, to, index} of deferred) {
+    const stamp = index + 1;
     pending.push(to);
     seen[to] = stamp;
     while (pending.length && seen[from] !== stamp) {
@@ -61,41 +60,27 @@ function ranks(count: number, links: Link[], edges: readonly Edge[]) {
     if (seen[from] !== stamp) add(from, to);
   }
 
-  const marks = new Uint8Array(count);
   const cursor = new Uint32Array(count);
+  const postorder: number[] = [];
   const visit = (start: number) => {
-    if (marks[start]) return;
+    if (cursor[start]) return;
     pending.push(start);
-    marks[start] = 1;
     while (pending.length) {
       const at = pending[pending.length - 1];
-      const i = cursor[at]++;
-      if (i === forward[at].length) {
-        marks[at] = 2;
-        pending.pop();
-        continue;
-      }
-      const next = forward[at][i];
-      if (marks[next] === 1) {
-        forward[at][i] = -1;
-        incoming[next]--;
-      } else if (!marks[next]) {
-        marks[next] = 1;
-        pending.push(next);
-      }
+      const next = forward[at][cursor[at]++];
+      if (next === undefined) postorder.push(pending.pop()!);
+      else if (!cursor[next]) pending.push(next);
     }
   };
-  for (let i = 0; i < count; i++) if (!incoming[i]) visit(i);
+  for (let i = 0; i < count; i++) if (!hasParent[i]) visit(i);
   for (let i = 0; i < count; i++) visit(i);
 
   const rank = new Uint32Array(count);
-  for (let i = 0; i < count; i++) if (!incoming[i]) pending.push(i);
-  for (let i = 0; i < pending.length; i++) {
-    const at = pending[i];
+  const ranked = new Uint8Array(count);
+  for (const at of postorder.reverse()) {
+    ranked[at] = 1;
     for (const next of forward[at]) {
-      if (next < 0) continue;
-      rank[next] = Math.max(rank[next], rank[at] + 1);
-      if (!--incoming[next]) pending.push(next);
+      if (!ranked[next]) rank[next] = Math.max(rank[next], rank[at] + 1);
     }
   }
   return rank;

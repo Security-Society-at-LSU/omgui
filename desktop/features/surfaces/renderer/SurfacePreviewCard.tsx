@@ -5,7 +5,7 @@ import {
   useState,
   type CSSProperties,
 } from 'react';
-import {Button, Icon, Text} from '@astryxdesign/core';
+import {Button, HStack, Icon, Text, VStack} from '@astryxdesign/core';
 import {FileText, Globe, Image, LayoutPanelLeft, Monitor} from 'lucide-react';
 import type {SurfacePreview} from '../shared/api';
 import {drawPicture} from './drawPicture';
@@ -52,6 +52,8 @@ export function SurfacePreviewCard({name, description, kind, preview, active, bu
     return () => controller.abort();
   }, [ready]);
 
+  const unavailable = state === 'unavailable';
+  const spacing = unavailable ? 3 : 2;
   const showDescription = description && description !== name;
   const accessibleLabel = showDescription ? `Open ${name} — ${description}` : `Open ${name}`;
   const metaText = ready && formatMeta(ready, kind);
@@ -72,43 +74,40 @@ export function SurfacePreviewCard({name, description, kind, preview, active, bu
       data-busy={busy}
       data-state={state}
     >
-      <span className="surface-preview-body" style={{'--surface-preview-ratio': String(ratio)} as CSSProperties}>
-        {state !== 'unavailable' && (
-          <span className="surface-preview-frame">
-            {ready && <canvas ref={canvasRef} className="surface-preview-canvas" aria-hidden="true" />}
-            {badge && <span className="surface-preview-badge" data-badge={live ? 'live' : 'pages'}>
+      {!unavailable && (
+        <Text type="inherit" display="block" className="surface-preview-frame"
+          style={{'--surface-preview-ratio': String(ratio)} as CSSProperties}>
+          {ready && <canvas ref={canvasRef} className="surface-preview-canvas" aria-hidden="true" />}
+          {badge && (
+            <HStack as="span" align="center" gap={1} paddingBlock={0.5} paddingInline={2}
+              className="surface-preview-badge" data-badge={live ? 'live' : 'pages'}>
               {live && <span className="surface-preview-live-dot" aria-hidden="true" />}
               {badge}
-            </span>}
-          </span>
-        )}
-        <span className="surface-preview-caption">
-          <span className="surface-preview-icon" aria-hidden="true">
-            <Icon icon={KIND_ICONS[kind]} color="secondary" style={{strokeWidth: 1.75}} />
-          </span>
-          <span className="surface-preview-text">
-            <span className="surface-preview-headline">
-              <span className="surface-preview-name">{name}</span>
-              {metaText && (
-                <span className="surface-preview-meta">
-                  <Text type="supporting">{metaText}</Text>
-                </span>
-              )}
-            </span>
-            {showDescription && (
-              <span className="surface-preview-description" title={description}>
-                <Text type="supporting">{description}</Text>
-              </span>
-            )}
-          </span>
-          <span className="surface-preview-open">
-            <span className="surface-preview-open-label">
-              <Text type="supporting">Open in Surfaces</Text>
-            </span>
-            <Icon icon="externalLink" size="xsm" color="secondary" />
-          </span>
-        </span>
-      </span>
+            </HStack>
+          )}
+        </Text>
+      )}
+      <HStack as="span" className="surface-preview-caption" align="center"
+        gap={spacing} paddingBlock={spacing} paddingInline={3}>
+        <Icon icon={KIND_ICONS[kind]} size={unavailable ? 'lg' : 'sm'} color="secondary" style={{strokeWidth: 1.75}} />
+        <VStack as="span" className="surface-preview-text">
+          <HStack as="span" className="surface-preview-headline" gap={2}>
+            <Text type="supporting" color="primary" weight="semibold" maxLines={1} className="surface-preview-name">
+              {name}
+            </Text>
+            {metaText && <Text type="supporting" className="surface-preview-meta">{metaText}</Text>}
+          </HStack>
+          {showDescription && (
+            <Text type="supporting" maxLines={1} hasTruncateTooltip={false}>
+              <span title={description}>{description}</span>
+            </Text>
+          )}
+        </VStack>
+        <HStack as="span" className="surface-preview-open" align="center" gap={1}>
+          <Text type="supporting" className="surface-preview-open-label">Open in Surfaces</Text>
+          <Icon icon="externalLink" size="xsm" color="secondary" />
+        </HStack>
+      </HStack>
     </Button>
   );
 }

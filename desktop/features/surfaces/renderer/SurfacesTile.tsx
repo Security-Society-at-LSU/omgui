@@ -9,7 +9,7 @@ import {
 } from '@astryxdesign/core';
 import {TileTabs} from '../../../ui/TileTabs';
 import {SURFACE_FRAME_WAIT_MS, SURFACES_WAIT_MS} from '../shared/surfaces';
-import type {SurfaceDocument, SurfaceEntry, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
+import type {SurfaceDocument, SurfaceEntry, SurfaceFrame, SurfacePage, SurfacesApi, SurfacesSnapshot} from '../shared/api';
 import {
   activeSurface, browserNote, captureNote, followSurfaces, InputQueue, kindLabel, LAUNCHER, linkAt, modifiers,
   mouseButton, nextZoom, placement, tabLabel, toSurface, wheelDelta, ZOOM,
@@ -18,12 +18,7 @@ import {useCompact} from '../../../ui/responsive';
 import {bindTileZoom, stepTileScale} from '../../../ui/tileZoom';
 import './surfaces.css';
 
-const RETRY_MS = 2_000;
 const RERENDER_MS = 150;
-
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => window.setTimeout(resolve, ms));
-}
 
 interface SurfacesTileProps {
   sessionId: string | null;
@@ -54,27 +49,25 @@ function SurfacesPane({sessionId, isVisible, isDetached, api, request, instance,
   const selecting = request && handled !== request;
   useEffect(() => {
     if (!isVisible) return;
-    let disposed = false;
     let pendingRequest = selecting ? request : undefined;
-    void followSurfaces(
+    return followSurfaces<SurfacesSnapshot, string>(
       revision => backend.surfacesSnapshot(sessionId, revision, revision === null ? 0 : SURFACES_WAIT_MS),
       next => {
+        setLoadError(null);
+        if (!next) return;
         setSnapshot(next);
         if (pendingRequest) {
-          const request = pendingRequest;
-          pendingRequest = undefined;
-          const found = next.open.some(entry => entry.uri === request.uri);
-          setChoice(found ? request.uri : LAUNCHER);
+          const {uri} = pendingRequest;
+          const found = next.open.some(entry => entry.uri === uri);
+          setChoice(found ? uri : LAUNCHER);
           setActionError(found ? null : 'That surface is no longer open.');
-          setHandled(request);
+          setHandled(pendingRequest);
+          pendingRequest = undefined;
         }
+        return next.revision;
       },
-      () => setLoadError(null),
       error => setLoadError(errorMessage(error)),
-      () => delay(RETRY_MS),
-      () => !disposed,
     );
-    return () => { disposed = true; };
   }, [backend, isVisible, isDetached, sessionId, refresh, request]);
 
   const open = snapshot?.open ?? [];
@@ -247,8 +240,6 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
   const canvas = useRef<HTMLCanvasElement>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [size, setSize] = useState<{width: number; height: number} | null>(null);
-  const sizeRef = useRef(size);
-  sizeRef.current = size;
   const uri = entry.uri;
 
   const queue = useMemo(() => new InputQueue(
@@ -260,31 +251,23 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
 
   useEffect(() => {
     if (!isVisible) return;
-    let disposed = false;
-    void (async () => {
-      let generation: number | null = null;
-      while (!disposed) {
-        try {
-          const frame = await api.surfacesFrame(sessionId, uri, generation, SURFACE_FRAME_WAIT_MS);
-          if (disposed) return;
-          if (!frame) continue;
-          generation = frame.generation;
-          setProblem(frame.problem);
-          if (frame.data && canvas.current) {
-            await drawPicture(canvas.current, frame.data, frame.mime);
-            setSize(current => current?.width === frame.width && current.height === frame.height
-              ? current : {width: frame.width, height: frame.height});
-          }
-        } catch (error) {
-          if (disposed) return;
-          setProblem(errorMessage(error));
-          generation = null;
-          await delay(RETRY_MS);
+    const stop = followSurfaces<SurfaceFrame, number>(
+      generation => api.surfacesFrame(sessionId, uri, generation, SURFACE_FRAME_WAIT_MS),
+      async (frame, signal) => {
+        if (!frame) return;
+        const {data, mime, width, height} = frame;
+        setProblem(frame.problem);
+        if (data && canvas.current) {
+          const drawn = await drawPicture(canvas.current, data, mime, {signal});
+          if (!drawn || signal.aborted) return frame.generation;
+          setSize(current => current?.width === width && current.height === height ? current : {width, height});
         }
-      }
-    })();
+        return frame.generation;
+      },
+      error => setProblem(errorMessage(error)),
+    );
     return () => {
-      disposed = true;
+      stop();
       void api.surfacesRelease(sessionId, uri).catch(() => {});
     };
   }, [api, isVisible, sessionId, uri]);
@@ -313,14 +296,13 @@ function PixelSurface({api, sessionId, entry, isVisible, skipResize}: SurfacePro
 
   const surfacePoint = useCallback((event: {clientX: number; clientY: number}, clamp: boolean) => {
     const element = canvas.current;
-    const picture = sizeRef.current;
-    if (!element || !picture) return null;
+    if (!element || !size) return null;
     const box = element.getBoundingClientRect();
-    const place = placement(box, picture);
+    const place = placement(box, size);
     if (!place) return null;
-    const point = toSurface({x: event.clientX - box.left, y: event.clientY - box.top}, place, picture, clamp);
+    const point = toSurface({x: event.clientX - box.left, y: event.clientY - box.top}, place, size, clamp);
     return point && {point, place};
-  }, []);
+  }, [size]);
 
   useEffect(() => {
     const element = canvas.current;

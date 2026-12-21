@@ -1,12 +1,11 @@
-import {Button, HStack, Icon, Text, TextInput, Token} from '@astryxdesign/core';
+import {Button, HStack, Icon, Text, Token} from '@astryxdesign/core';
 import {
   DropdownMenu, DropdownMenuDivider, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSubMenu,
 } from '@astryxdesign/core/DropdownMenu';
-import {useLayoutEffect, useRef, useState} from 'react';
+import {useLayoutEffect, useRef} from 'react';
 import {InputIcon} from '../../../ui/InputIcons';
-import type {ModelPickerProps} from './MobileModelSheet';
+import {useModelPicker, type ModelPickerProps} from './MobileModelSheet';
 import {modelMark} from './ModelMarks';
-import {filterModels} from './modelIdentity';
 
 interface DesktopModelMenuProps extends ModelPickerProps {
   provider?: string;
@@ -29,15 +28,11 @@ function presetTitle(role: string, model: string) {
   </HStack>;
 }
 
-export function DesktopModelMenu({
-  isDefaultOpen, modelLabel, effortLabel, models, hasSearch, model, onModel, efforts, effort, onEffort,
-  effortNote, isDisabled, isEffortDisabled, provider, presets, onRole, hasModel,
-}: DesktopModelMenuProps) {
-  const [open, setOpen] = useState(false);
-  useLayoutEffect(() => { if (isDefaultOpen) setOpen(true); }, [isDefaultOpen]);
+export function DesktopModelMenu(props: DesktopModelMenuProps) {
+  const {isDefaultOpen, modelLabel, models, model, onModel, effort, isDisabled, provider, presets, onRole, hasModel} = props;
+  const {open, setOpen, onOpenChange, resetSearch, search, filteredModels, noMatches, effortLabel} = useModelPicker(props);
+  useLayoutEffect(() => { if (isDefaultOpen) setOpen(true); }, [isDefaultOpen, setOpen]);
   const results = useRef<HTMLDivElement>(null);
-  const [query, setQuery] = useState('');
-  const {filteredModels, noMatches} = filterModels(models, hasSearch ? query : '');
   const undo = models.find(item => item.isAction);
   const check = <Icon icon="check" size="sm" color="blue" />;
   const active = presets.find(item => item.active);
@@ -45,10 +40,7 @@ export function DesktopModelMenu({
 
   return (
     <DropdownMenu placement="above" alignment="end" menuWidth={width} isMenuOpen={open}
-      onOpenChange={next => {
-        setOpen(next);
-        if (!next) setQuery('');
-      }}
+      onOpenChange={onOpenChange}
       renderTrigger={trigger => (
         <Button {...trigger} label={`Model: ${modelLabel}`} variant="ghost" size="sm"
           className="session-control-trigger model-menu-trigger" isDisabled={isDisabled}
@@ -69,24 +61,23 @@ export function DesktopModelMenu({
           label={presetTitle(item.name, item.label)} endContent={item.active && check} />)}
       </DropdownMenuRadioGroup>
       {(hasModel || presets.length > 0) && <DropdownMenuDivider />}
-      {effortLabel && <DropdownMenuSubMenu isDisabled={isEffortDisabled} description={effortNote}
+      {effortLabel && <DropdownMenuSubMenu isDisabled={effort.isDisabled} description={effort.disabledMessage}
         label={setting('Effort', effortLabel)}>
-        <DropdownMenuRadioGroup className="model-menu-choices" label="Effort" value={effort} onChange={onEffort}>
-          {efforts.map(item => <DropdownMenuRadioItem key={item.value} value={item.value} label={item.label} endContent={item.value === effort && check} />)}
+        <DropdownMenuRadioGroup className="model-menu-choices" label="Effort" value={effort.value} onChange={effort.onChange}>
+          {effort.options.map(item => <DropdownMenuRadioItem key={item.value} {...item} endContent={item.value === effort.value && check} />)}
         </DropdownMenuRadioGroup>
       </DropdownMenuSubMenu>}
       {effortLabel && <DropdownMenuDivider />}
-      <DropdownMenuSubMenu label="More models" menuWidth={width} onOpenChange={next => { if (!next) setQuery(''); }}
-        header={hasSearch && <TextInput label="Search models" isLabelHidden placeholder="Search models"
-          value={query} onChange={setQuery} size="sm" onKeyDown={event => {
-            if (event.nativeEvent.isComposing || !['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
-            const rows = results.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]');
-            if (!rows?.length) return;
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.key === 'Enter') rows[0].click();
-            else rows[event.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
-          }} autoComplete="off" hasSpellCheck={false} />}>
+      <DropdownMenuSubMenu label="More models" menuWidth={width} onOpenChange={resetSearch}
+        header={search('sm', event => {
+          if (event.nativeEvent.isComposing || !['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
+          const rows = results.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]');
+          if (!rows?.length) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.key === 'Enter') rows[0].click();
+          else rows[event.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
+        })}>
         {noMatches && <DropdownMenuItem label="No matching models" isDisabled />}
         <DropdownMenuRadioGroup ref={results} className="model-menu-choices" label="Model" value={model} onChange={onModel}>
           {filteredModels.map(item => !item.isAction && <DropdownMenuRadioItem key={item.value}

@@ -72,16 +72,9 @@ export function captureNote(snapshot: SurfacesSnapshot): {text: string; warning:
   return null;
 }
 
-interface Size {
-  width: number;
-  height: number;
-}
-
-interface Placement {
-  scale: number;
-  x: number;
-  y: number;
-}
+type Size = Pick<SurfaceEntry, 'width' | 'height'>;
+type Point = {x: number; y: number};
+type Placement = Point & {scale: number};
 
 export function placement(box: Size, size: Size): Placement | null {
   if (box.width <= 0 || box.height <= 0 || size.width <= 0 || size.height <= 0) return null;
@@ -89,8 +82,7 @@ export function placement(box: Size, size: Size): Placement | null {
   return {scale, x: (box.width - size.width * scale) / 2, y: (box.height - size.height * scale) / 2};
 }
 
-export function toSurface(point: {x: number; y: number}, place: Placement, size: Size, clamp: boolean):
-  {x: number; y: number} | null {
+export function toSurface(point: Point, place: Placement, size: Size, clamp: boolean): Point | null {
   const x = (point.x - place.x) / place.scale;
   const y = (point.y - place.y) / place.scale;
   if (x >= 0 && y >= 0 && x < size.width && y < size.height) return {x, y};
@@ -213,31 +205,33 @@ export class InputQueue {
   }
 }
 
-export async function followSurfaces(
-  read: (revision: string | null) => Promise<SurfacesSnapshot | null>,
-  show: (snapshot: SurfacesSnapshot) => void,
-  clear: () => void,
+export function followSurfaces<T, Cursor extends string | number>(
+  read: (cursor: Cursor | null) => Promise<T | null>,
+  show: (next: T | null, signal: AbortSignal) => Cursor | undefined | Promise<Cursor | undefined>,
   fail: (error: unknown) => void,
-  retry: () => Promise<void>,
-  running: () => boolean,
-): Promise<void> {
-  let revision: string | null = null;
-  while (running()) {
+) {
+  const controller = new AbortController();
+  const {signal} = controller;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  async function follow() {
+    let cursor: Cursor | null = null;
     try {
-      const next = await read(revision);
-      if (!running()) return;
-      if (next) {
-        revision = next.revision;
-        show(next);
+      while (!signal.aborted) {
+        const next = await read(cursor);
+        if (signal.aborted) return;
+        cursor = await show(next, signal) ?? cursor;
       }
-      clear();
     } catch (error) {
-      if (!running()) return;
+      if (signal.aborted) return;
       fail(error);
-      revision = null;
-      await retry();
+      retry = setTimeout(follow, 2_000);
     }
   }
+  void follow();
+  return () => {
+    controller.abort();
+    clearTimeout(retry);
+  };
 }
 
 export function nextZoom(zoom: number, larger: boolean): number {

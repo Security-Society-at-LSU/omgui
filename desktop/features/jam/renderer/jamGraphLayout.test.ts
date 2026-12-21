@@ -26,6 +26,24 @@ test('parallel branches advance to one join and keep both dependency labels', ()
   assert.deepEqual(graph.outgoing[0], []);
 });
 
+test('root order orients cycles while the longest path sets the join column', () => {
+  const graph = layoutJamGraph(nodes('b', 'a', 'first', 'second', 'step', 'x', 'y'), [
+    {from: 'first', to: 'a', label: ''},
+    {from: 'a', to: 'b', label: ''},
+    {from: 'b', to: 'a', label: ''},
+    {from: 'second', to: 'step', label: ''},
+    {from: 'step', to: 'b', label: ''},
+    {from: 'step', to: 'a', label: ''},
+    {from: 'x', to: 'y', label: ''},
+    {from: 'y', to: 'x', label: ''},
+  ]);
+  const [b, a, first, second, step, x, y] = graph.nodes;
+  assert.ok(first.x < step.x && step.x < a.x && a.x < b.x);
+  assert.equal(first.x, second.x);
+  assert.equal(x.x, first.x);
+  assert.equal(y.x, step.x);
+});
+
 test('visit-limited cycle returns do not reverse the forward path', () => {
   const graph = layoutJamGraph(nodes('fix', 'check', 'review'), [
     {from: 'fix', to: 'check', label: 'done', maxVisits: 3},

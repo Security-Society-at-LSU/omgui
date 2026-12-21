@@ -418,10 +418,13 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     const savedEffort = !isDraft && state.effortSupported && !state.bound && state.effort !== 'off' ? state.effort : null;
     const effortOptions = (savedEffort ? [savedEffort] : efforts).map(value => ({value, label: effortLabel(value)}));
     if (efforts.length && !effort) effortOptions.unshift({value: emptyChoice, label: 'Default'});
-    const effortValue = savedEffort ?? effort ?? emptyChoice;
-    const effortNote = savedEffort ? 'Resume the session to change effort' : undefined;
-    const isEffortDisabled = disabled || Boolean(savedEffort);
-    const onEffort = (value: string) => void change('effort', value);
+    const effortControl = {
+      options: effortOptions,
+      value: savedEffort ?? effort ?? emptyChoice,
+      disabledMessage: savedEffort ? 'Resume the session to change effort' : undefined,
+      isDisabled: disabled || Boolean(savedEffort),
+      onChange: (value: string) => void change('effort', value),
+    };
     const resetModel = session && hasReset ? () => void applySelection(session, {kind: 'resetModel'}) : undefined;
     const showModel = Boolean(plan.hasModels || state.modelUnavailable || hasReset);
     if (waitingForModel || plan.manualModel || (!showModel && !mobile)) {
@@ -433,7 +436,7 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
         </Button> : plan.manualModel && <ModelEntry model={plan.effectiveModel} isOmp={state.harness === 'omp'}
           disabled={disabled} label={plan.manualLabel} onSet={value => void change('model', value)} onReset={resetModel} />}
         {effortOptions.length > 0 && <Selector {...selectorProps} label="Effort" startIcon={<InputIcon name="effort" />}
-          value={effortValue} options={effortOptions} isDisabled={isEffortDisabled} disabledMessage={effortNote} onChange={onEffort} />}
+          {...effortControl} />}
       </>;
     }
     if (!showModel && !effortOptions.length) return null;
@@ -449,12 +452,11 @@ function Controls({session, harness, project = null, workspaceRevision, onContro
     return <Picker key="model-picker" isDefaultOpen={openingModel} provider={plan.providerLabel} presets={presets}
       onRole={(name: string) => void change('role', name)} hasModel={Boolean(effectiveModel)}
       modelLabel={showModel ? modelValue === emptyChoice && inheritedLabel ? inheritedLabel : plan.displayLabels.get(modelValue) ?? modelValue : null}
-      effortLabel={effortOptions.length > 0 ? effortOptions.find(option => option.value === effortValue)?.label ?? 'Default' : null}
       models={showModel ? plan.options : []}
       hasSearch={showModel && plan.hasSearch} model={modelValue} feedback={actionMessage}
       onModel={value => value === resetChoice ? resetModel?.() : void change('model', value)}
-      efforts={effortOptions} effort={effortValue} onEffort={onEffort} effortNote={effortNote}
-      isDisabled={disabled || (showModel && !plan.hasModels && !hasReset)} isEffortDisabled={isEffortDisabled} />;
+      effort={effortControl}
+      isDisabled={disabled || (showModel && !plan.hasModels && !hasReset)} />;
   }
 
   return (

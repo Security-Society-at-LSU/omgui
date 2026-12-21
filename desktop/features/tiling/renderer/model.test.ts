@@ -787,6 +787,23 @@ test('adjacentPaneInDirection navigates split geometry without wrapping', () => 
   assert.equal(adjacentPaneInDirection(asymmetric, 'br', 'up'), 'tr');
 });
 
+test('directional focus prefers adjacent panes, then breaks near ties by center and position', () => {
+  const row = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'terminal', zone: 'right'});
+  const middle = reducer(row, {type: 'move', pane: 'chat', tile: 'files', zone: 'bottom'});
+  assert.equal(adjacentPaneInDirection(middle.root, 'sidebar', 'right'), 'chat');
+  const stacked = reducer(defaultLayout(), {type: 'move', pane: 'chat', tile: 'files', zone: 'bottom'});
+  const root = split(stacked.root);
+  const right = split(root.second);
+  const nearTie = {...root, second: {...right, ratio: 0.5 - 1e-10}};
+  assert.equal(adjacentPaneInDirection(nearTie, 'sidebar', 'right'), 'chat');
+  const transposed: Tree = {...nearTie, axis: 'column', second: {...nearTie.second, axis: 'row'}};
+  assert.equal(adjacentPaneInDirection(transposed, 'sidebar', 'down'), 'chat');
+
+  const grid = split(reducer(stacked, {type: 'move', pane: 'sidebar', tile: 'btw', zone: 'top'}).root);
+  const offset = {...grid, first: {...split(grid.first), ratio: 0.25}, second: {...right, ratio: 0.625}};
+  assert.equal(adjacentPaneInDirection(offset, 'sidebar', 'right'), right.second.id);
+});
+
 function uuid(n: number): string {
   return `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 }

@@ -1,6 +1,6 @@
 import {client} from './client';
 import {newUserTile, type UserTileDef, type UnavailableUserTile, type UserTileInstance} from '../../user-tiles/shared/api';
-import {Activity, createContext, useContext, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {Activity, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {extensionRegistry} from '../../extensions/shared/api';
 import type {CSSProperties, DragEvent as ReactDragEvent, KeyboardEvent, PointerEvent, ReactNode, RefObject} from 'react';
 import {createPortal} from 'react-dom';
@@ -11,7 +11,7 @@ import {DetachedTile, TileMount, useDetachedTiles} from './detach';
 import {observeResize} from '../../../ui/sharedResizeObserver';
 import {isMobileBrowser} from '../../../ui/responsive';
 import {formatShortcut, KEYMAP, paneShortcut, matchShortcut, zoomDirection, type LayoutShortcutId, type WorkspaceShortcutId} from '../../../ui/keymap';
-import {CommandPicker, TileGroups, SwitchTileButton, type PickerAction} from './CommandPicker';
+import {CommandPicker, MenuContents, PickerItem, TileGroups, type PickerAction} from './CommandPicker';
 import {builtinTiles, builtinKind, nextBuiltinInstance, isBuiltinInstance, type BuiltinInstance, isCoreTile, type BuiltinTile, type CoreTile, type LayoutState, type TileMinimum, type Pane, type Split, type Tile, type Tree} from '../shared/api';
 import {MAX_RATIO, MIN_RATIO, validMinimum} from '../shared/layout';
 import {tileCategory, tileMetadata, describeTile, tileScope, type TileIcon} from './catalog';
@@ -93,82 +93,8 @@ function refocusTab() {
   });
 }
 
-const MenuQuery = createContext<readonly string[]>([]);
-
 function resetMenuScroll(event: React.ToggleEvent<HTMLElement>) {
   if (event.newState === 'closed') event.currentTarget.scrollTop = 0;
-}
-
-function MenuContents({filter, children}: {filter?: ReactNode; children: ReactNode}) {
-  const [query, setQuery] = useState('');
-  const search = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    search.current?.focus({preventScroll: true});
-  }, []);
-  const terms = useMemo(() => query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [query]);
-  function navigate(event: KeyboardEvent<HTMLElement>) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
-    const root = event.currentTarget;
-    const input = root.querySelector('input');
-    if (event.key === 'Escape' && query) {
-      event.preventDefault();
-      setQuery('');
-      input?.focus();
-      return;
-    }
-    if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(event.key)) return;
-    const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('.tile-menu-item:enabled'))
-      .filter(button => button.getClientRects().length);
-    const index = buttons.findIndex(button => button === event.target);
-    if (event.key === 'Enter') {
-      if (event.target !== input || !terms.length) return;
-      event.preventDefault();
-      buttons[0]?.click();
-    } else {
-      event.preventDefault();
-      const next = event.key === 'ArrowDown' ? index + 1 : index < 0 ? buttons.length - 1 : index - 1;
-      (buttons[next] ?? input)?.focus();
-    }
-  }
-
-  return <VStack gap={0} className="tile-menu-content" onKeyDown={navigate} data-filtering={terms.length || undefined}>
-    <HStack className="tile-menu-search" vAlign="center" gap={2} padding={1} wrap="wrap">
-      <VStack style={{flex: '1 1 15ch', minWidth: 0}}>
-        <TextInput ref={search} label="Search menu" isLabelHidden startIcon="search" size="sm" width="100%" hasClear
-          autoComplete="off" hasSpellCheck={false} placeholder="Search menu…" value={query} onChange={setQuery} />
-      </VStack>
-      {filter && <VStack style={{flexShrink: 0}}>{filter}</VStack>}
-    </HStack>
-    <MenuQuery.Provider value={terms}>{children}</MenuQuery.Provider>
-    {terms.length > 0 && <Text className="tile-menu-empty" role="status" color="secondary">No matches</Text>}
-  </VStack>;
-}
-
-function MenuItem({label, icon, tile, disabled, switchTo, onClick}: {
-  label: string; icon?: GlyphName; tile?: Tile | UserTileDef; switchTo?: PickerAction['switchTo']; disabled?: boolean; onClick: () => void;
-}) {
-  const terms = useContext(MenuQuery);
-  const scope = tileScope(tile);
-  const text = (label + ' ' + (scope ?? '')).toLocaleLowerCase();
-  if (terms.length && !terms.every(term => text.includes(term))) return null;
-  const item = <Button className="tile-menu-item" size="sm" variant="ghost" width="100%" label={label}
-    icon={icon && <Glyph name={icon} />} isDisabled={disabled} onClick={onClick} aria-description={scope} />;
-  if (!switchTo) return item;
-  return <HStack gap={1} vAlign="center" width="100%">
-    {item}
-    <SwitchTileButton title={switchTo.title}
-      onClick={event => {
-        event.currentTarget.closest<HTMLElement>('[popover]')?.hidePopover();
-        switchTo.run();
-      }} />
-  </HStack>;
-}
-
-function TileMenuChoices({choices, render, grouped = true}: {
-  choices: readonly TileChoice[]; render: (choice: TileChoice) => ReactNode; grouped?: boolean;
-}) {
-  const terms = useContext(MenuQuery);
-  return <TileGroups items={choices} category={choice => tileCategory(choice.value)} filtering={!grouped || !!terms.length} render={render} />;
 }
 
 type SplitZone = Exclude<Zone, 'center'>;
@@ -951,7 +877,7 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
         else apply(action);
       };
       const item = (label: string, action: MenuAction, disabled?: boolean) =>
-        <MenuItem label={label} disabled={disabled} onClick={choose(action)} />;
+        <PickerItem label={label} disabled={disabled} run={choose(action)} />;
       const retry = author.status === 'error' && item('Retry loading user tiles', () => {
         author.retry();
         refocusTab();
@@ -986,22 +912,22 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
           </>}
           {edit && item('Edit tile', () => author.open({mode: 'edit', id: edit}, host))}
           {retry}
-          <MenuItem label="Create tile" icon="plus" onClick={choose(() => author.open({mode: 'create'}, host))} />
-          <MenuItem label="Manage tiles" icon="script" onClick={choose(() => author.open(undefined, host))} />
+          <PickerItem label="Create tile" icon={<Glyph name="plus" />} run={choose(() => author.open({mode: 'create'}, host))} />
+          <PickerItem label="Manage tiles" icon={<Glyph name="script" />} run={choose(() => author.open(undefined, host))} />
         </>;
       }
       const others = allPanes.filter(other => other !== pane);
       const quick = mode === 'quickAdd';
       const paneChoice = mode === 'swap' || mode === 'restore';
       const back = !quick && <>
-        <MenuItem label="Back" icon="chevronLeft" onClick={() => navigate(null)} />
+        <PickerItem label="Back" icon={<Glyph name="chevronLeft" />} run={() => navigate(null)} />
         <Text className="tile-menu-caption">{paneChoice ? 'Choose a pane' : 'Choose a tile'}</Text>
       </>;
-      const restore = (other: Pane) => <MenuItem key={other.id} tile={other.active} label={`Restore ${titleFor(other.active)} pane`}
-        onClick={choose({type: 'restore', pane: other.id})} />;
+      const restore = (other: Pane) => <PickerItem key={other.id} description={tileScope(other.active)} label={`Restore ${titleFor(other.active)} pane`}
+        run={choose({type: 'restore', pane: other.id})} />;
       if (mode === 'restore') return <>{back}{hidden.map(restore)}</>;
-      if (mode === 'swap') return <>{back}{others.map(other => <MenuItem key={other.id} tile={other.active}
-        label={`${titleFor(other.active)} pane`} onClick={choose({type: 'swap', pane: id, target: other.id})} />)}</>;
+      if (mode === 'swap') return <>{back}{others.map(other => <PickerItem key={other.id} description={tileScope(other.active)}
+        label={`${titleFor(other.active)} pane`} run={choose({type: 'swap', pane: id, target: other.id})} />)}</>;
 
       const adding = quick || mode === 'add';
       const choices = mode === 'move' ? others.flatMap(other => other.tabs.map(choiceFor))
@@ -1023,17 +949,18 @@ export function TileWorkbench({profileSlug, tiles, renderUserTile, definitions, 
         {back}
         {quick && retry}
         {quick && !canAdd && <Text className="tile-menu-caption">Tile limit reached. Close a tile or replace it in Arrange layout.</Text>}
-        <TileMenuChoices choices={choices} grouped={mode !== 'move'} render={choice => {
+        <TileGroups items={choices} category={choice => tileCategory(choice.value)} flat={mode === 'move'} render={choice => {
           const label = typeof choice.value === 'string' && !isBuiltinInstance(choice.value) && !adding
             ? `${mode === 'replace' ? 'Restore' : 'Move'} ${choice.label}` : choice.label;
-          return <MenuItem key={choice.key} label={label} icon={choice.icon} tile={choice.value} switchTo={choice.switchTo} onClick={choose(() => {
-            const tile = makeTile(choice);
-            if (mode === 'replace') {
-              redock(active, false);
-              apply({type: 'replace', pane: id, tile});
-            } else if (mode === 'add' || mode === 'quickAdd') apply({type: 'open', pane: id, tile});
-            else apply({type: 'move', tile, pane: id, zone: mode === 'move' ? 'center' : mode});
-          })} />;
+          return <PickerItem key={choice.key} label={label} icon={<Glyph name={choice.icon} />} description={tileScope(choice.value)}
+            switchTo={choice.switchTo} onDismiss={dismiss} run={() => {
+              const tile = makeTile(choice);
+              if (mode === 'replace') {
+                redock(active, false);
+                apply({type: 'replace', pane: id, tile});
+              } else if (adding) apply({type: 'open', pane: id, tile});
+              else apply({type: 'move', tile, pane: id, zone: mode === 'move' ? 'center' : mode});
+            }} />;
         }} />
         {hiddenChoices.length > 0 && <Text className="tile-menu-caption">Hidden panes</Text>}
         {hiddenChoices.map(restore)}

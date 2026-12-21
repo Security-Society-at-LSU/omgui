@@ -33,64 +33,30 @@ export function filterModels(models: readonly ModelPickerOptionPlan[], query: st
   return {filteredModels, noMatches: Boolean(term) && !filteredModels.some(item => !item.isAction)};
 }
 
-type BrandedProvider = {label: string; brand: ModelBrand};
+const UPSTREAM_VENDORS = new Map<string, ModelBrand>([
+  ['anthropic', 'anthropic'], ['claude', 'anthropic'], ['openai', 'openai'],
+  ['google', 'google'], ['gemini', 'google'], ['mistral', 'mistral'], ['mistralai', 'mistral'],
+]);
 
-const UPSTREAM_VENDORS: Record<string, BrandedProvider> = {
-  anthropic: {label: 'Anthropic', brand: 'anthropic'},
-  claude: {label: 'Claude', brand: 'anthropic'},
-  openai: {label: 'OpenAI', brand: 'openai'},
-  google: {label: 'Google', brand: 'google'},
-  gemini: {label: 'Gemini', brand: 'google'},
-  mistral: {label: 'Mistral', brand: 'mistral'},
-  mistralai: {label: 'Mistral', brand: 'mistral'},
-};
-
-const FIRST_PARTY_PROVIDERS: Record<string, BrandedProvider> = {
+const FIRST_PARTY_PROVIDERS = new Map<string, ModelBrand>([
   ...UPSTREAM_VENDORS,
-  'claude-code': {label: 'Claude Code', brand: 'anthropic'},
-  'openai-codex': {label: 'OpenAI Codex', brand: 'openai'},
-  'azure-openai': {label: 'Azure OpenAI', brand: 'openai'},
-  'azure-openai-responses': {label: 'Azure OpenAI', brand: 'openai'},
-  codex: {label: 'Codex', brand: 'openai'},
-  'google-ai': {label: 'Google AI', brand: 'google'},
-  'google-gemini': {label: 'Google Gemini', brand: 'google'},
-  'google-gemini-cli': {label: 'Google Gemini', brand: 'google'},
-  'gemini-cli': {label: 'Gemini CLI', brand: 'google'},
-};
+  ['claude-code', 'anthropic'], ['openai-codex', 'openai'], ['codex', 'openai'],
+  ['azure-openai', 'openai'], ['azure-openai-responses', 'openai'],
+  ['google-ai', 'google'], ['google-gemini', 'google'], ['google-gemini-cli', 'google'], ['gemini-cli', 'google'],
+]);
 
-const OTHER_PROVIDER_LABELS: Record<string, string> = {
-  'google-vertex': 'Google Vertex',
-  'google-antigravity': 'Google Antigravity',
-  openrouter: 'OpenRouter',
-  'amazon-bedrock': 'Amazon Bedrock',
-  'aws-bedrock': 'AWS Bedrock',
-  bedrock: 'Bedrock',
-  vertex: 'Vertex AI',
-  vertexai: 'Vertex AI',
-  'vertex-ai': 'Vertex AI',
-  'github-copilot': 'GitHub Copilot',
-  xai: 'xAI',
-  'x-ai': 'xAI',
-  deepseek: 'DeepSeek',
-  groq: 'Groq',
-  together: 'Together',
-  'together-ai': 'Together AI',
-  togetherai: 'Together AI',
-  fireworks: 'Fireworks',
-  'fireworks-ai': 'Fireworks AI',
-  perplexity: 'Perplexity',
-  cerebras: 'Cerebras',
-  cohere: 'Cohere',
-  ollama: 'Ollama',
-  lmstudio: 'LM Studio',
-  'lm-studio': 'LM Studio',
-  litellm: 'LiteLLM',
-  opencode: 'OpenCode',
-  antigravity: 'Antigravity',
-  vercel: 'Vercel',
-  huggingface: 'Hugging Face',
-  azure: 'Azure',
-};
+const PROVIDER_LABELS = new Map([
+  'Anthropic', 'Claude', 'OpenAI', 'Google', 'Gemini', 'Mistral', 'Claude Code', 'OpenAI Codex',
+  'Azure OpenAI', 'Codex', 'Google AI', 'Google Gemini', 'Gemini CLI', 'Google Vertex', 'Google Antigravity',
+  'OpenRouter', 'Amazon Bedrock', 'AWS Bedrock', 'Bedrock', 'Vertex AI', 'GitHub Copilot', 'xAI', 'DeepSeek',
+  'Groq', 'Together', 'Together AI', 'Fireworks', 'Fireworks AI', 'Perplexity', 'Cerebras', 'Cohere',
+  'Ollama', 'LM Studio', 'LiteLLM', 'OpenCode', 'Antigravity', 'Vercel', 'Azure',
+].map(label => [label.toLowerCase().replaceAll(' ', '-'), label]));
+const PROVIDER_ALIASES = new Map([
+  ['mistralai', 'Mistral'], ['azure-openai-responses', 'Azure OpenAI'], ['google-gemini-cli', 'Google Gemini'],
+  ['vertex', 'Vertex AI'], ['vertexai', 'Vertex AI'], ['x-ai', 'xAI'], ['togetherai', 'Together AI'],
+  ['lmstudio', 'LM Studio'], ['huggingface', 'Hugging Face'],
+]);
 
 const CLAUDE_FAMILY = /^claude(?:$|[-._:\s/])/;
 const OPENAI_FAMILY = /^(?:gpt|chatgpt|o[134]|codex)(?:$|[-._:\s/])/;
@@ -114,17 +80,16 @@ export function parseModelId(id: string): ParsedModelId {
 
 export function humanizeProvider(provider: string): string {
   const key = provider.toLowerCase();
-  if (Object.hasOwn(FIRST_PARTY_PROVIDERS, key)) return FIRST_PARTY_PROVIDERS[key].label;
-  return Object.hasOwn(OTHER_PROVIDER_LABELS, key) ? OTHER_PROVIDER_LABELS[key] : provider;
+  return PROVIDER_LABELS.get(key) ?? PROVIDER_ALIASES.get(key) ?? provider;
 }
 
 function modelBrand({provider, modelPath, upstreamVendor, leafId}: ParsedModelId, harness?: string | null): ModelBrand | null {
   if (provider !== null) {
-    const key = provider.toLowerCase();
-    if (Object.hasOwn(FIRST_PARTY_PROVIDERS, key)) return FIRST_PARTY_PROVIDERS[key].brand;
+    const brand = FIRST_PARTY_PROVIDERS.get(provider.toLowerCase());
+    if (brand) return brand;
 
     const vendor = upstreamVendor?.toLowerCase() ?? modelPath.toLowerCase().match(DOTTED_VENDOR_PREFIX)?.[1];
-    if (vendor) return Object.hasOwn(UPSTREAM_VENDORS, vendor) ? UPSTREAM_VENDORS[vendor].brand : null;
+    if (vendor) return UPSTREAM_VENDORS.get(vendor) ?? null;
   }
 
   const normalized = leafId.toLowerCase();
