@@ -88,11 +88,7 @@ impl RpcChild {
             return Ok(status);
         }
         #[cfg(windows)]
-        {
-            let status = self.inner.inner_mut().wait().await;
-            let _ = self.inner.start_kill();
-            status
-        }
+        { omgui_workload::process::wait_leader_and_kill_job(&mut *self.inner).await }
         #[cfg(not(windows))]
         self.inner.wait().await
     }

@@ -1000,7 +1000,11 @@ async fn execute_native(program: &Path, args: &[String], cwd: &Path, timeout: Du
     let (mut stdout, mut stderr) = take_output(&mut child);
     let collected = tokio::time::timeout(timeout, async {
         let (stdout, stderr) = tokio::join!(drain(stdout.take()), drain(stderr.take()));
-        (stdout, stderr, child.wait().await)
+        #[cfg(windows)]
+        let status = omgui_workload::process::wait_leader_and_kill_job(&mut *child).await;
+        #[cfg(not(windows))]
+        let status = child.wait().await;
+        (stdout, stderr, status)
     })
     .await;
     match collected {
