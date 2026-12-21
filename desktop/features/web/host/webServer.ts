@@ -2,6 +2,8 @@ import {createHash, randomBytes, randomInt, randomUUID} from 'node:crypto';
 import {readFile, rename, rm, writeFile} from 'node:fs/promises';
 import {once} from 'node:events';
 import {createServer, type IncomingMessage, type Server, type ServerResponse} from 'node:http';
+import {promisify} from 'node:util';
+import {brotliCompress, constants, gzip} from 'node:zlib';
 import {extname, join} from 'node:path';
 import type {SessionChangesMessage} from '../../../app/shared/ipc';
 import type {WebServerState} from '../shared/api';
@@ -34,7 +36,23 @@ const contentTypes = new Map(Object.entries({
 
 const sharedAssets = new Set(['/workspace.js', '/workspace.css', '/tile-host.worker.js', '/composerGlow.worker.js', '/temml.js']);
 
-function digest(token: string) {
+const brotli = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+
+function encoding(header = '') {
+  const weights = new Map<string, number>();
+  for (const item of header.toLowerCase().split(',')) {
+    const [name, weight] = item.trim().split(/\s*;\s*q\s*=\s*/);
+    weights.set(name, weight === undefined ? 1 : Number(weight));
+  }
+  const quality = (name: string) => weights.get(name) ?? weights.get('*') ?? 0;
+  const br = quality('br'), gz = quality('gzip');
+  const minimum = weights.get('identity') ?? 0;
+  if (br > 0 && br >= minimum && br >= gz) return 'br';
+  if (gz > 0 && gz >= minimum) return 'gzip';
+}
+
+function digest(token: string | Buffer) {
   return createHash('sha256').update(token).digest('hex');
 }
 
@@ -49,6 +67,7 @@ function event(stream: ServerResponse, name: string, data = '{}') {
 }
 
 export class WebServer {
+  private readonly compressed = new Map<string, {etag: string; body: Promise<Buffer>}>();
   private readonly devices = new Map<string, Client>();
   private readonly store: string;
   private origin: string | null = null;
@@ -160,6 +179,7 @@ export class WebServer {
 
   private async stop() {
     this.origin = null;
+    this.compressed.clear();
     clearInterval(this.pulse);
     this.pulse = undefined;
     const server = this.server;
@@ -225,6 +245,32 @@ export class WebServer {
     }
   }
 
+  private async asset(req: IncomingMessage, res: ServerResponse, file: string, mime: string, bytes: Buffer) {
+    const etag = 'W/"' + digest(bytes) + '"';
+    const compressible = bytes.length > 1024 && (sharedAssets.has(file) || file === '/index.css');
+    const immutable = /^\/assets\/[\w.-]+-[A-Z0-9]{8}\.woff2?$/.test(file);
+    const headers = {
+      'Content-Type': mime, ETag: etag,
+      'Cache-Control': immutable ? 'private, max-age=31536000, immutable' : 'private, no-cache',
+      ...(compressible && {Vary: 'Accept-Encoding'}),
+    };
+    if (req.headers['if-none-match']?.split(',').some(tag => ['*', etag, etag.slice(2)].includes(tag.trim()))) {
+      return res.writeHead(304, headers).end();
+    }
+    const coding = compressible && encoding(req.headers['accept-encoding']);
+    if (!coding) return res.writeHead(200, headers).end(bytes);
+    const key = coding + file;
+    let entry = this.compressed.get(key);
+    if (entry?.etag !== etag) {
+      const body = coding === 'br' ? brotli(bytes, {params: {[constants.BROTLI_PARAM_QUALITY]: 5}}) : gzipAsync(bytes);
+      entry = {etag, body};
+      this.compressed.set(key, entry);
+      body.catch(() => { if (this.compressed.get(key) === entry) this.compressed.delete(key); });
+    }
+    const data = await entry.body;
+    return res.writeHead(200, {...headers, 'Content-Encoding': coding}).end(data);
+  }
+
   private async route(req: IncomingMessage, res: ServerResponse) {
     const path = req.url!;
     const json = (data: unknown) => res.writeHead(200, {'Content-Type': 'application/json'}).end(encodeWire(data));
@@ -238,7 +284,7 @@ export class WebServer {
       const root = shared ? join(this.assets, '..', 'renderer') : this.assets;
       const bytes = await readFile(join(root, file)).catch(() => null);
       if (!bytes) return res.writeHead(404).end();
-      return res.writeHead(200, {'Content-Type': mime}).end(bytes);
+      return this.asset(req, res, file, mime, bytes);
     }
     const key = req.headers.cookie?.split(/;\s*/).find(value => value.startsWith(`${cookie}=`))?.slice(cookie.length + 1);
     let client = key ? this.devices.get(digest(key)) : undefined;

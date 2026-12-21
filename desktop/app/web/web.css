@@ -99,6 +99,7 @@
   inline-size: var(--spacing-1-5);
 }
 
+.web-prompt button,
 [data-mobile-nav] .chat-header-row > button,
 .session-sidebar[data-mobile] :is(.sidebar-top, .sidebar-tools) button {
   min-inline-size: 2.75rem;

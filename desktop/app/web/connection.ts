@@ -196,7 +196,7 @@ export function createWebConnection(env: WebEnv, protocol: WebProtocol) {
       if (result.approved !== true) update({phase: 'pending', code: 'code' in result ? String(result.code) : undefined});
       listen();
     } catch {
-      if (run === generation) update({phase: 'offline'});
+      if (run === generation) failedAttempt();
     }
   }
 

@@ -93,7 +93,7 @@ export function WebAppPanel() {
             <Button size="sm" label="Copy address" isDisabled={busy}
               onClick={() => void run(async () => { await api.copy(); setNotice('Address copied.'); })} />
           </HStack>
-          <Text as="p" type="supporting">Open this address in a browser on a device signed in to your tailnet, or scan the code.</Text>
+          <Text as="p" type="supporting">Connect your phone to the same Tailscale network. Scan the QR code or open the address, tap Request access, then compare the six digits.</Text>
         </VStack>
       </HStack>
     </VStack>}
